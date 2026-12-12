@@ -21,7 +21,7 @@ Qwen3.5-0.8B Q4_0，llama.cpp b13171，溫度 0，關閉提示快取與思考模
 
 </details>
 
-若要重跑，可依 [README](../README.md) 啟動獨立測試服務，在專案根目錄的另一個終端機執行以下命令。第一行是一題連線測試，第二行送出七次獨立請求。它們不會訓練模型或呼叫教師 API。
+若要重現上表，用 `./inference/serve 0.8-fast` 啟動 Q4_0。若要測新的預設 Q8_0，請依 [README](../README.md) 準備權重後執行 `./inference/serve`。在專案根目錄的另一個終端機執行以下命令。第一行是一題連線測試，第二行送出七次獨立請求。它們不會訓練模型或呼叫教師 API。
 
 ```bash
 python3 evaluation/smoke.py

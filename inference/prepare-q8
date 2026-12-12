@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Reproduce the Q8_0 used in the CPU comparison without replacing existing weights.
+set -euo pipefail
+
+runtime="${LLM_RUNTIME:-$HOME/local-llm}"
+model=Qwen3.5-0.8B
+target="$runtime/models/$model-Q8_0.gguf"
+if [[ -s "$target" ]]; then
+    echo "Keeping existing $target"
+    exit 0
+fi
+quantize="$runtime/bin/llama-quantize"
+if [[ ! -x "$quantize" ]]; then
+    echo "Missing executable: $quantize" >&2
+    exit 1
+fi
+mkdir -p "$runtime/models"
+work=$(mktemp -d "$runtime/models/.prepare-q8.XXXXXXXX")
+trap 'rm -f -- "$work/source.gguf" "$work/output.gguf"; rmdir -- "$work"' EXIT
+
+url="https://huggingface.co/unsloth/$model-GGUF/resolve/main/$model-BF16.gguf"
+sha=cedf89af31c9041b601fa58303285bc46d99c51baee1b13f5e919626ca526ee5
+curl --fail --location --retry 2 --show-error --silent --output "$work/source.gguf" "$url"
+printf '%s  %s\n' "$sha" "$work/source.gguf" | sha256sum --check
+"$quantize" "$work/source.gguf" "$work/output.gguf" Q8_0 2
+test -s "$work/output.gguf"
+ln -T "$work/output.gguf" "$target"
+echo "Ready: $target"
