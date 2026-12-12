@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Run an isolated llama.cpp test instance without changing the active service.
+set -euo pipefail
+
+runtime="${LLM_RUNTIME:-$HOME/local-llm}"
+size="${1:-0.8-fast}"
+quant=Q4_K_M
+case "$size" in
+    0.8-fast) size=0.8; quant=Q4_0 ;;
+    0.8|2|4) ;;
+    *) echo "Usage: $0 [0.8-fast|0.8|2|4] [port]" >&2; exit 2 ;;
+esac
+model="$runtime/models/Qwen3.5-${size}B-${quant}.gguf"
+exec "$runtime/bin/llama-server" -m "$model" --alias "qwen3.5-${size}b" \
+    --host 127.0.0.1 --port "${2:-18082}" --offline --cors-origins localhost \
+    --no-mmproj -t 2 -tb 2 -c 8192 -np 1 --cache-ram 0 --reasoning off
