@@ -1,0 +1,57 @@
+# Credentials and local configuration
+.env
+.env.*
+*.env
+*.env.*
+kaggle.json
+.kaggle/
+.netrc
+*.pem
+*.key
+secrets/
+credentials*.json
+
+# Model files, local builds and experiment outputs
+models/
+weights/
+checkpoints/
+adapters/
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.ckpt
+*.tar.gz
+*.zip
+runs/
+logs/
+outputs/
+wandb/
+artifacts/
+*.log
+
+# Private data, transcripts and memory
+data/
+datasets/
+private/
+*.jsonl
+*.parquet
+*.sqlite*
+*.db
+memory.json
+notes-*.tmp
+history.json
+handover.txt
+
+# Python, notebooks and editors
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.vscode/
+.idea/
+.DS_Store
