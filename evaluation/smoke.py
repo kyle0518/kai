@@ -6,7 +6,7 @@ import time
 import urllib.request
 
 
-def run(port):
+def run(port, *, messages=None, expected="BRAVO"):
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     base = f"http://127.0.0.1:{port}"
     with client.open(base + "/props", timeout=10) as response:
@@ -16,7 +16,7 @@ def run(port):
 
     payload = {
         "model": model,
-        "messages": [
+        "messages": messages if messages is not None else [
             {"role": "user", "content": "這次會議的代號是 ALPHA。"},
             {"role": "assistant", "content": "已記下會議代號 ALPHA。"},
             {"role": "user", "content": "更正，已改為 BRAVO。現在的代號是什麼？只輸出代號。"},
@@ -56,9 +56,10 @@ def run(port):
         "weights": props.get("model_path", "").split("/")[-1],
         "context": props["default_generation_settings"]["n_ctx"],
         "answer": answer,
-        "exact_match": answer.strip() == "BRAVO",
+        "exact_match": answer.strip() == expected,
         "first_text_s": first,
         "total_s": round(time.monotonic() - start, 3),
+        "prompt_tokens": timings.get("prompt_n"),
         "tokens_per_second": timings.get("predicted_per_second"),
     }
 
