@@ -1,0 +1,4 @@
+opencc==1.4.2
+pyarrow==26.0.1
+tokenizers==0.23.3
+numpy==2.5.5
