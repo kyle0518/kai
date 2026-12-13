@@ -49,21 +49,17 @@ python3 evaluation/smoke.py
 | `2` | `Qwen3.5-2B-Q4_K_M.gguf` |
 | `4` | `Qwen3.5-4B-Q4_K_M.gguf` |
 
-## Kai Benchmark v0.1
+## Kai Chat v0.2
 
-[題庫清單、抽樣方式與重建步驟](docs/benchmarks.md)涵蓋 9 套公開基準、84 題 Kai 記憶測試和 2 套備用題庫。已有資料時可離線核對來源與首輪 667 筆樣本，不會呼叫模型。
-
-```bash
-.venv/bin/python -m evaluation.benchmarks.prepare --check
-```
-
-[評測工具](docs/evaluation.md)預設用 Qwen3.5-0.8B Q8_0，啟動獨立的本機 llama.cpp 服務。開發時跑 Quick（30 題，本機實測 45.6 秒），微調後跑 Standard（334 題），發版前跑 Full（首輪 667 題）。
+預設用三輪中文對話評估自然度、連貫性和需求達成。每 10 題有 8 段聊天和 2 題生活常識。常識單獨計分。題目隨程式提供，只需 Python 標準函式庫即可檢查清單，不必下載公開題庫。
 
 ```bash
-.venv/bin/python -m evaluation.runner --profile quick --output runs/quick-01
+python3 -m evaluation.runner --dry-run
+python3 -m evaluation.runner --profile quick --output runs/chat-01
+python3 -m evaluation.review runs/chat-01 --interactive
 ```
 
-每次測試請指定新的輸出目錄。可用 `--dry-run` 先確認題數，或在中斷後加 `--resume` 接續原本的測試。
+Quick 有 8 段聊天，Standard（預設）有 24 段，Full 有 48 段。每次都在本機獨立啟動 Q8_0。常識會自動判分，聊天可逐段評分並儲存進度。詳見[操作與評分示例](docs/evaluation.md)。[v0.1 公開題庫與記憶診斷](docs/benchmarks.md)仍可用 `--suite legacy` 執行。
 
 ## 實驗資料
 

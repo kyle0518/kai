@@ -6,7 +6,8 @@ from pathlib import Path
 from statistics import mean, median
 
 from .benchmarks.memory import score as memory_score
-from .benchmarks.sources import ROOT, digest
+from .benchmarks.chat import DIMENSIONS, examples
+from .profiles import catalog
 
 
 def summarize(records):
@@ -52,22 +53,67 @@ def load_reviews(folder):
         with path.open() as f:
             for row in map(json.loads, f):
                 uid = row['id']
-                if uid in verdicts or (row['correct'] is not None and type(row['correct']) is not bool):
+                if uid.startswith('kai_chat:'):
+                    scores = row.get('scores')
+                    if (not isinstance(scores, dict) or set(scores) != set(DIMENSIONS)
+                            or 'correct' in row or any(v is not None and
+                            (type(v) is not int or v not in (0, 1, 2)) for v in scores.values())):
+                        raise ValueError(f'Invalid chat scores: {uid}')
+                elif row['correct'] is not None and type(row['correct']) is not bool:
+                    raise ValueError(f'Invalid verdict: {uid}')
+                if uid in verdicts:
                     raise ValueError(f'Invalid or duplicate review: {uid}')
                 verdicts[uid] = row
     return verdicts
 
 
+def chat_summary(records):
+    done = [r for r in records if 'skipped' not in r]
+    scored = [r for r in done if 'scores' in r]
+    averages = {key: round(mean(r['scores'][key] for r in scored), 3)
+                for key in DIMENSIONS if scored}
+    return dict(n=len(scored), pending=len(done) - len(scored), averages=averages,
+                turns=sum(len(r['answers']) for r in done),
+                empty=sum(not a.strip() for r in done for a in r['answers']),
+                limited=sum(c['stop'] == 'limit' for r in done for c in r['calls']))
+
+
+def chat_breakdown(records, stats):
+    overall = chat_summary(records)
+    groups = {group: chat_summary([r for r in records if r.get('group') == group])
+              for group in dict.fromkeys(r['group'] for r in records if 'group' in r)}
+    stats.update(chat=overall, groups=groups)
+    lines = ['', '## 多輪對話品質', '',
+             f"完成 {overall['turns']} 輪回答，空回答 {overall['empty']} 輪，"
+             f"達輸出上限 {overall['limited']} 輪。每項 0–2 分，三項都評完才計入平均。",
+             '', '| 情境 | 已評 | 待評 | ' + ' | '.join(DIMENSIONS) + ' |',
+             '|---|---:|---:|---:|---:|---:|']
+    for label, result in [('整體', overall), *groups.items()]:
+        values = [f"{result['averages'][d]:.2f}" if result['n'] else '—' for d in DIMENSIONS]
+        lines.append(f"| {label} | {result['n']} | {result['pending']} | " + ' | '.join(values) + ' |')
+    notes = [r for r in records if r.get('note')]
+    if notes:
+        lines += ['', '### 逐段觀察', '']
+        for r in notes:
+            limited = [str(i) for i, c in enumerate(r['calls'], 1) if c['stop'] == 'limit']
+            stops = f"（第 {'、'.join(limited)} 輪達上限）" if limited else ''
+            lines.append(f"- `{r['id']}` {r['group']}{stops}　{' '.join(r['note'].splitlines())}")
+    return lines
+
+
 def report(folder):
     config = json.loads((folder / 'config.json').read_text())
-    manifest_path = ROOT / 'v01/manifest.json'
-    if config['manifest'] != digest(manifest_path):
+    manifest, checksum = catalog(config.get('suite', 'legacy'))
+    if config['manifest'] != checksum:
         raise ValueError('Prepared data changed since this run')
-    manifest = json.loads(manifest_path.read_text())['sets']
+    manifest = manifest['sets']
     summary = {}
     reviews = load_reviews(folder)
     differences = []
+    chat_lines = []
     title = f"Kai · {config['engine']['weights']} · {config['mode']}"
+    if config.get('suite') == 'chat':
+        title += ' · Chat v0.2'
     if 'profile' in config:
         title += ' · ' + config['profile'].title()
     lines = [f'# {title}', '']
@@ -75,7 +121,13 @@ def report(folder):
     if timing.exists():
         elapsed = json.loads(timing.read_text())['elapsed_s']
         lines += [f'累計執行時間 {elapsed:.1f} 秒（含模型載入與服務關閉）。', '']
-    lines += ['選項機率只在候選間比較。生成回答按題型判分，待複核及超長題另列。',
+    if 'kai_chat' in config['sets']:
+        lines += ['聊天提示　' + config.get('chat_style', '無額外系統提示'), '']
+    table_start = len(lines)
+    legend = ('聊天以完整對話評分，生活常識另計正確率。兩者不合併。'
+              if config.get('suite') == 'chat' else
+              '選項機率只在候選間比較。生成回答按題型判分，待複核及超長題另列。')
+    lines += [legend,
              '', '| 題庫 | 已處理 / 預定 | 最高機率 | 生成答對 | 格式錯誤 | 待複核 | 超長 |',
              '|---|---:|---:|---:|---:|---:|---:|']
     for name in config['sets']:
@@ -91,12 +143,24 @@ def report(folder):
         if selected is not None and [r['id'] for r in records] != selected[:len(records)]:
             raise ValueError('Result IDs do not match profile for ' + name)
         reviewed = 0
+        if name == 'kai_chat':
+            expected = {q['id']: (q, g) for q, g in examples(name)}
         for row in records:
             if row['id'] in reviews:
                 verdict = reviews.pop(row['id'])
                 if not row.get('review') or verdict['answers'] != row['answers']:
                     raise ValueError('Review must match saved answers for ' + row['id'])
-                if verdict['correct'] is not None:
+                if name == 'kai_chat':
+                    question, grade = expected[row['id']]
+                    if (verdict['turns'] != question['turns'] or verdict['grading'] != grade
+                            or verdict.get('style') != config.get('chat_style')):
+                        raise ValueError('Chat prompt or rubric changed for ' + row['id'])
+                    if None not in verdict['scores'].values():
+                        row['scores'] = verdict['scores']
+                        row['note'] = verdict.get('note', '')
+                        row.pop('review')
+                        reviewed += 1
+                elif verdict['correct'] is not None:
                     row['generated_correct'] = verdict['correct']
                     row.pop('review')
                     reviewed += 1
@@ -116,6 +180,8 @@ def report(folder):
             if 'memory_likelihood' in stats:
                 stats['memory_likelihood']['abstained_known'] = [
                     sum(r['likelihood']['prediction'] == 'UNKNOWN' for r in known), len(known)]
+        if name == 'kai_chat':
+            chat_lines = chat_breakdown(records, stats)
         summary[name] = stats
         invalid = stats['generate']['invalid_format'] if any('format_valid' in r for r in records) else '—'
         lines.append(f"| {name} | {len(records)}/{total} | {ratio(stats, 'likelihood')} | "
@@ -125,6 +191,8 @@ def report(folder):
                 differences.append(r['id'])
     if reviews:
         raise ValueError('Unmatched review IDs')
+    if chat_lines:
+        lines[table_start:table_start] = chat_lines[1:] + ['', '## 題庫進度與常識成績', '']
     if differences:
         lines += ['', '## 兩種方式答案不同的題號', '', ', '.join(differences)]
     for name, stats in summary.items():
