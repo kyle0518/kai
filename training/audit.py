@@ -28,13 +28,13 @@ def flags(text):
     return 'pass'
 
 
-def audit(count, show):
+def audit(count, show, folder=OUT):
     started = time.monotonic()
     if digest(TOKENIZER)!=TOKEN_SHA:
         raise ValueError('Wrong tokenizer')
     tok=Tokenizer.from_file(str(TOKENIZER))
-    ids=np.memmap(OUT/'train.u32', mode='r', dtype='<u4')
-    index=pq.read_table(OUT/'train.parquet', columns=['source','offset','tokens'])
+    ids=np.memmap(folder/'train.u32', mode='r', dtype='<u4')
+    index=pq.read_table(folder/'train.parquet', columns=['source','offset','tokens'])
     web=np.flatnonzero(index['source'].to_numpy()!='wiki')
     sample=np.random.default_rng(7183).choice(web,size=count,replace=False)
     counts=Counter()
@@ -55,5 +55,10 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--count',type=int,default=3000)
     parser.add_argument('--show',type=int,default=0,help='preview N local snippets per group')
-    args=parser.parse_args()
-    audit(args.count,args.show)
+    parser.add_argument('--v2', action='store_true', help='use the screened and refilled dataset')
+    args = parser.parse_args()
+    folder = OUT
+    if args.v2:
+        from .refill import DEST
+        folder = DEST
+    audit(args.count,args.show,folder)

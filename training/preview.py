@@ -23,7 +23,7 @@ def web(shard, start, count):
                 proc.terminate()
 
 
-def mixed(split, start, count):
+def mixed(split, start, count, folder=OUT):
     import numpy as np
     import pyarrow.parquet as pq
     from tokenizers import Tokenizer
@@ -31,8 +31,8 @@ def mixed(split, start, count):
     if checksum(TOKENIZER) != TOKEN_SHA:
         raise ValueError('Wrong token vocabulary')
     tok = Tokenizer.from_file(str(TOKENIZER))
-    ids = np.memmap(OUT/(split+'.u32'), mode='r', dtype='<u4')
-    for batch in pq.ParquetFile(OUT/(split+'.parquet')).iter_batches(batch_size=4096):
+    ids = np.memmap(folder/(split+'.u32'), mode='r', dtype='<u4')
+    for batch in pq.ParquetFile(folder/(split+'.parquet')).iter_batches(batch_size=4096):
         if start >= len(batch):
             start -= len(batch)
             continue
@@ -56,13 +56,18 @@ if __name__ == '__main__':
     parser.add_argument('--start', type=int, default=0)
     parser.add_argument('--count', type=int, default=3)
     parser.add_argument('--chars', type=int, default=400)
+    parser.add_argument('--v2', action='store_true', help='use the screened and refilled dataset')
     args = parser.parse_args()
+    folder = OUT
+    if args.v2:
+        from .refill import DEST
+        folder = DEST
     if args.start < 0 or min(args.count, args.chars) < 1:
         parser.error('check start, count and chars')
     if args.web is not None:
         records = web(args.web, args.start, args.count)
-    elif OUT.exists():
-        records = mixed(args.split, args.start, args.count)
+    elif folder.exists():
+        records = mixed(args.split, args.start, args.count, folder)
     else:
         parser.error('Mixed dataset not built yet. Use --web 1 for cleaned text.')
     for source, shard, row, text in records:
