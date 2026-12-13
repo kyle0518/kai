@@ -68,16 +68,28 @@ def report(folder):
     reviews = load_reviews(folder)
     differences = []
     title = f"Kai · {config['engine']['weights']} · {config['mode']}"
-    lines = [f'# {title}', '', '選項機率只在候選間比較。生成回答按題型判分，待複核及超長題另列。',
+    if 'profile' in config:
+        title += ' · ' + config['profile'].title()
+    lines = [f'# {title}', '']
+    timing = folder / 'timing.json'
+    if timing.exists():
+        elapsed = json.loads(timing.read_text())['elapsed_s']
+        lines += [f'累計執行時間 {elapsed:.1f} 秒（含模型載入與服務關閉）。', '']
+    lines += ['選項機率只在候選間比較。生成回答按題型判分，待複核及超長題另列。',
              '', '| 題庫 | 已處理 / 預定 | 最高機率 | 生成答對 | 格式錯誤 | 待複核 | 超長 |',
              '|---|---:|---:|---:|---:|---:|---:|']
     for name in config['sets']:
         spec = manifest[name]
         total = spec['count'] if config['full'] else len(spec['pilot'])
         total = min(total, config['limit'] or total)
+        selected = config.get('selected', {}).get(name)
+        if selected is not None:
+            total = len(selected)
         records = [json.loads(p.read_text()) for p in sorted((folder / name).glob('*.json'))]
         if len({r['id'] for r in records}) != len(records) or len(records) > total:
             raise ValueError('Unexpected or duplicate records in ' + name)
+        if selected is not None and [r['id'] for r in records] != selected[:len(records)]:
+            raise ValueError('Result IDs do not match profile for ' + name)
         reviewed = 0
         for row in records:
             if row['id'] in reviews:
