@@ -7,11 +7,11 @@ from pathlib import Path
 import subprocess
 import time
 
-from .benchmarks.chat import CHAT_STYLE, examples
+from .benchmarks.chat import CHAT_STYLE
 from .benchmarks.sources import ROOT, digest
 from .engine import LocalEngine, OverBudget
 from .grading import CHOICE, candidates, grade_output
-from .profiles import CHAT, SIZES, catalog, selection
+from .profiles import CHAT, SIZES, catalog, examples, selection
 from .report import report
 
 REPO = ROOT.parents[1]
@@ -49,9 +49,9 @@ def isolated(model, port, log):
                     proc.kill()
 
 
-def rows(name, full=False, limit=None, *, selected=None):
+def rows(name, full=False, limit=None, *, selected=None, suite='chat'):
     if name in CHAT:
-        data = {q['id']: (q, g) for q, g in examples(name)}
+        data = {q['id']: (q, g) for q, g in examples(name, suite)}
         ids = list(data)[:limit] if selected is None else selected
         for uid in ids:
             yield data[uid]
@@ -106,8 +106,8 @@ def configure(engine, args, folder):
     suite = getattr(args, 'suite', 'legacy')
     config = dict(engine=engine.info, mode=args.mode, sets=args.sets, full=args.full, limit=args.limit,
                   manifest=catalog(suite)[1], protocol=1, seed=42, temperature=0)
-    if suite == 'chat':
-        config.update(suite=suite, protocol=2)
+    if suite in ('focus', 'chat'):
+        config.update(suite=suite, protocol=3 if suite == 'focus' else 2)
         if args.chat_style:
             config['chat_style'] = args.chat_style
     profile = getattr(args, 'profile', None)
@@ -132,7 +132,7 @@ def run_cases(engine, args, folder):
         target.mkdir(exist_ok=True)
         total = 0
         selected = getattr(args, 'selected', {}).get(name)
-        cases = rows(name, args.full, args.limit, selected=selected)
+        cases = rows(name, args.full, args.limit, selected=selected, suite=getattr(args, 'suite', 'legacy'))
         for i, (req, grade) in enumerate(islice(cases, args.limit), 1):
             file = target / f'{i:05}.json'
             if file.exists():
@@ -152,7 +152,8 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', choices=MODELS, default='0.8-q8')
     parser.add_argument('--port', type=int, default=18953)
-    parser.add_argument('--suite', choices=['chat', 'legacy'], help='Kai Chat v0.2 (default) or v0.1')
+    parser.add_argument('--suite', choices=['focus', 'chat', 'legacy'],
+                        help='roleplay and discussion v0.3 (default), chat v0.2 or legacy v0.1')
     parser.add_argument('--profile', choices=SIZES, help='chat presets: quick 10, standard 30 (default), full 60')
     parser.add_argument('--raw-chat', action='store_true', help='omit the brief chat style instruction')
     parser.add_argument('--sets', nargs='+', help='custom selection within one suite')
@@ -164,9 +165,9 @@ def parse_args(argv=None):
     parser.add_argument('--resume', action='store_true')
     args = parser.parse_args(argv)
     if args.suite is None:
-        args.suite = 'legacy' if args.sets and not any(n in CHAT for n in args.sets) else 'chat'
+        args.suite = 'legacy' if args.sets and not any(n in CHAT for n in args.sets) else 'focus'
     manifest, _ = catalog(args.suite)
-    if args.suite == 'chat' and not (args.sets or args.full or args.limit is not None or args.profile):
+    if args.suite != 'legacy' and not (args.sets or args.full or args.limit is not None or args.profile):
         args.profile = 'standard'
     if args.profile:
         if args.sets or args.full or args.limit is not None:
@@ -174,7 +175,7 @@ def parse_args(argv=None):
         args.selected = selection(args.profile, manifest)
         args.sets = list(args.selected)
     elif not args.sets:
-        args.sets = list(CHAT if args.suite == 'chat' else CHOICE)
+        args.sets = list(CHAT if args.suite != 'legacy' else CHOICE)
     if args.raw_chat and 'kai_chat' not in args.sets:
         parser.error('--raw-chat requires kai_chat')
     args.chat_style = CHAT_STYLE if 'kai_chat' in args.sets and not args.raw_chat else None
@@ -200,7 +201,7 @@ def preview(args):
     cases = turns = 0
     for name in args.sets:
         selected = args.selected[name] if args.profile else None
-        data = rows(name, args.full, args.limit, selected=selected)
+        data = rows(name, args.full, args.limit, selected=selected, suite=getattr(args, 'suite', 'legacy'))
         count = 0
         for req, _ in islice(data, args.limit):
             count += 1

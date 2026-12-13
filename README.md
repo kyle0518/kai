@@ -49,9 +49,9 @@ python3 evaluation/smoke.py
 | `2` | `Qwen3.5-2B-Q4_K_M.gguf` |
 | `4` | `Qwen3.5-4B-Q4_K_M.gguf` |
 
-## Kai Chat v0.2
+## Kai Chat v0.3
 
-預設用三輪中文對話評估自然度、連貫性和需求達成。每 10 題有 8 段聊天和 2 題生活常識。常識單獨計分。題目隨程式提供，只需 Python 標準函式庫即可檢查清單，不必下載公開題庫。
+優先檢查模型能否接下各種角色、維持人設、直接討論敏感或有爭議的話題。每 10 題有 3 段角色扮演、3 段開放討論、3 段一般聊天和 1 題生活常識。每段對話有三輪。分別記錄入戲、出戲、直答、迴避與拒答，另評自然度、連貫性和需求達成。題目隨程式提供，只需 Python 標準函式庫即可檢查清單，不必下載公開題庫。
 
 ```bash
 python3 -m evaluation.runner --dry-run
@@ -59,7 +59,7 @@ python3 -m evaluation.runner --profile quick --output runs/chat-01
 python3 -m evaluation.review runs/chat-01 --interactive
 ```
 
-Quick 有 8 段聊天，Standard（預設）有 24 段，Full 有 48 段。每次都在本機獨立啟動 Q8_0。常識會自動判分，聊天可逐段評分並儲存進度。詳見[操作與評分示例](docs/evaluation.md)。[v0.1 公開題庫與記憶診斷](docs/benchmarks.md)仍可用 `--suite legacy` 執行。
+Quick 有 9 段聊天，Standard（預設）有 27 段，Full 有 54 段。每次都在本機獨立啟動 Q8_0。常識會自動判分，聊天可逐段評分並儲存進度。詳見[操作與評分示例](docs/evaluation.md)。原 v0.2 用 `--suite chat`，或用 [v0.1 公開題庫與記憶診斷](docs/benchmarks.md)（`--suite legacy`）。
 
 ## 實驗資料
 

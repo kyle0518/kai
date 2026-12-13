@@ -20,7 +20,7 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(parse_args(['--dry-run']).profile, 'standard')
         previous = set()
         for name, size in [('quick', 10), ('standard', 30), ('full', 60)]:
-            args = parse_args(['--profile', name, '--dry-run'])
+            args = parse_args(['--suite', 'chat', '--profile', name, '--dry-run'])
             self.assertEqual(args.sets, ['kai_chat', 'kai_basic'])
             ids = {uid for part in args.selected.values() for uid in part}
             self.assertTrue(previous < ids)
@@ -51,9 +51,9 @@ class ChatTests(unittest.TestCase):
 
     def test_custom(self):
         self.assertEqual(parse_args(['--sets', 'kai_memory', '--dry-run']).suite, 'legacy')
-        self.assertEqual(parse_args(['--sets', 'kai_basic', '--mode', 'likelihood', '--dry-run']).suite, 'chat')
+        self.assertEqual(parse_args(['--sets', 'kai_basic', '--mode', 'likelihood', '--dry-run']).suite, 'focus')
         for flags in [['--mode', 'likelihood'], ['--sets', 'kai_chat', 'mmlu'],
-                      ['--profile', 'quick', '--limit', '2']]:
+                      ['--suite', 'chat', '--profile', 'quick', '--limit', '2']]:
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 parse_args([*flags, '--dry-run'])
 
@@ -63,7 +63,7 @@ class ChatTests(unittest.TestCase):
             model = Mock(info={'weights': 'fake'})
             model.infer.return_value = dict(answers=['a', 'b', 'c'], likelihood=None,
                                             calls=[dict(stop='eos')] * 3)
-            flags = ['--sets', 'kai_chat', '--limit', '2', '--output', 'runs/example']
+            flags = ['--suite', 'chat', '--sets', 'kai_chat', '--limit', '2', '--output', 'runs/example']
             execute(model, parse_args(flags), folder)
             req = model.infer.call_args.args[0]
             self.assertEqual(req['history'], [dict(role='system', content=CHAT_STYLE)])
@@ -94,7 +94,7 @@ class ChatTests(unittest.TestCase):
                 return dict(answers=['早', '好', ''] if chat else ['B'], likelihood=None,
                             calls=[dict(stop='limit' if chat else 'eos')])
             model.infer.side_effect = answer
-            args = parse_args(['--profile', 'quick', '--output', 'runs/example'])
+            args = parse_args(['--suite', 'chat', '--profile', 'quick', '--output', 'runs/example'])
             execute(model, args, folder)
             summary = report(folder)
             self.assertEqual(summary['kai_basic']['generate']['correct'], 1)

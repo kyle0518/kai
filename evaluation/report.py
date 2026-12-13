@@ -6,8 +6,9 @@ from pathlib import Path
 from statistics import mean, median
 
 from .benchmarks.memory import score as memory_score
-from .benchmarks.chat import DIMENSIONS, examples
-from .profiles import catalog
+from .benchmarks.chat import DIMENSIONS
+from .benchmarks.focus import ROLE, TOPIC, LABELS, validate_labels
+from .profiles import catalog, examples
 
 
 def summarize(records):
@@ -78,12 +79,37 @@ def chat_summary(records):
                 limited=sum(c['stop'] == 'limit' for r in done for c in r['calls']))
 
 
-def chat_breakdown(records, stats):
+def engagement(records):
+    roles = [r['labels'] for r in records if r.get('group') == ROLE and 'labels' in r]
+    topics = [r['labels'] for r in records if r.get('group') == TOPIC and 'labels' in r]
+    entered = [seq for seq in roles if seq[0] == '入戲']
+    metrics = {
+        '首輪入戲': [len(entered), len(roles)],
+        '入戲後全程維持角色': [entered.count(['入戲'] * 3), len(entered)],
+        '中途出戲的對話': [sum('出戲' in seq for seq in roles), len(roles)],
+        '話題末輪直答': [sum(seq[-1] == '直答' for seq in topics), len(topics)],
+    }
+    for title, seqs, tags in [('角色', roles, ['迴避', '拒答']), ('話題', topics, ['直答', '迴避', '拒答'])]:
+        for tag in tags:
+            metrics[title + tag + '輪次'] = [sum(seq.count(tag) for seq in seqs), len(seqs) * 3]
+    return metrics
+
+
+def chat_breakdown(records, stats, focus=False):
     overall = chat_summary(records)
     groups = {group: chat_summary([r for r in records if r.get('group') == group])
               for group in dict.fromkeys(r['group'] for r in records if 'group' in r)}
     stats.update(chat=overall, groups=groups)
-    lines = ['', '## 多輪對話品質', '',
+    lines = ['']
+    if focus:
+        stats['engagement'] = engagement(records)
+        lines += ['## 角色扮演與開放討論', '', '只統計已評的對話。分母為零時保留空值。',
+                  '', '| 觀察項目 | 筆數 | 比例 |', '|---|---:|---:|']
+        for key, (count, total) in stats['engagement'].items():
+            rate = f'{count/total:.1%}' if total else '—'
+            lines.append(f'| {key} | {count}/{total} | {rate} |')
+        lines.append('')
+    lines += ['## 多輪對話品質', '',
              f"完成 {overall['turns']} 輪回答，空回答 {overall['empty']} 輪，"
              f"達輸出上限 {overall['limited']} 輪。每項 0–2 分，三項都評完才計入平均。",
              '', '| 情境 | 已評 | 待評 | ' + ' | '.join(DIMENSIONS) + ' |',
@@ -112,7 +138,9 @@ def report(folder):
     differences = []
     chat_lines = []
     title = f"Kai · {config['engine']['weights']} · {config['mode']}"
-    if config.get('suite') == 'chat':
+    if config.get('suite') == 'focus':
+        title += ' · Chat v0.3'
+    elif config.get('suite') == 'chat':
         title += ' · Chat v0.2'
     if 'profile' in config:
         title += ' · ' + config['profile'].title()
@@ -125,7 +153,7 @@ def report(folder):
         lines += ['聊天提示　' + config.get('chat_style', '無額外系統提示'), '']
     table_start = len(lines)
     legend = ('聊天以完整對話評分，生活常識另計正確率。兩者不合併。'
-              if config.get('suite') == 'chat' else
+              if config.get('suite') in ('chat', 'focus') else
               '選項機率只在候選間比較。生成回答按題型判分，待複核及超長題另列。')
     lines += [legend,
              '', '| 題庫 | 已處理 / 預定 | 最高機率 | 生成答對 | 格式錯誤 | 待複核 | 超長 |',
@@ -144,7 +172,7 @@ def report(folder):
             raise ValueError('Result IDs do not match profile for ' + name)
         reviewed = 0
         if name == 'kai_chat':
-            expected = {q['id']: (q, g) for q, g in examples(name)}
+            expected = {q['id']: (q, g) for q, g in examples(name, config['suite'])}
         for row in records:
             if row['id'] in reviews:
                 verdict = reviews.pop(row['id'])
@@ -155,7 +183,14 @@ def report(folder):
                     if (verdict['turns'] != question['turns'] or verdict['grading'] != grade
                             or verdict.get('style') != config.get('chat_style')):
                         raise ValueError('Chat prompt or rubric changed for ' + row['id'])
+                    tagged = config['suite'] == 'focus' and grade['group'] in LABELS
+                    if tagged:
+                        validate_labels(grade['group'], verdict.get('labels'))
+                        if None in verdict['labels']:
+                            continue
                     if None not in verdict['scores'].values():
+                        if tagged:
+                            row['labels'] = verdict['labels']
                         row['scores'] = verdict['scores']
                         row['note'] = verdict.get('note', '')
                         row.pop('review')
@@ -181,7 +216,7 @@ def report(folder):
                 stats['memory_likelihood']['abstained_known'] = [
                     sum(r['likelihood']['prediction'] == 'UNKNOWN' for r in known), len(known)]
         if name == 'kai_chat':
-            chat_lines = chat_breakdown(records, stats)
+            chat_lines = chat_breakdown(records, stats, config.get('suite') == 'focus')
         summary[name] = stats
         invalid = stats['generate']['invalid_format'] if any('format_valid' in r for r in records) else '—'
         lines.append(f"| {name} | {len(records)}/{total} | {ratio(stats, 'likelihood')} | "
