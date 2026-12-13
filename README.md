@@ -42,6 +42,14 @@ python3 evaluation/smoke.py
 | `2` | `Qwen3.5-2B-Q4_K_M.gguf` |
 | `4` | `Qwen3.5-4B-Q4_K_M.gguf` |
 
+## Kai Benchmark v0.1
+
+[題庫清單、抽樣方式與重建步驟](docs/benchmarks.md)涵蓋 9 套公開基準、84 題 Kai 記憶測試和 2 套備用題庫。已有資料時可離線核對來源與首輪 667 筆樣本，不會呼叫模型。
+
+```bash
+.venv/bin/python -m evaluation.benchmarks.prepare --check
+```
+
 ## 實驗資料
 
 模型和執行檔留在倉庫外。私人對話、筆記、Kaggle 憑證及訓練輸出不提交。比較實驗時記錄模型版本、量化、取樣參數、快取狀態和測試集版本。訓練資料與保留評估樣本分開管理。

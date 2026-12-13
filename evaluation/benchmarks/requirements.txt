@@ -1,0 +1,9 @@
+# Tested on the Kai VPS with CPython 3.14
+pyarrow==26.0.1
+tokenizers==0.23.3
+PyYAML==6.0.4
+numpy==2.5.5
+scipy==1.18.1
+nltk==3.10.4
+wonderwords==2.2.0
+tqdm==4.70.1
