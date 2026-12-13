@@ -7,10 +7,11 @@ from pathlib import Path
 import subprocess
 import time
 
+from .benchmarks.chat import CHAT_STYLE, examples
 from .benchmarks.sources import ROOT, digest
 from .engine import LocalEngine, OverBudget
 from .grading import CHOICE, candidates, grade_output
-from .profiles import TOTALS, selection
+from .profiles import CHAT, SIZES, catalog, selection
 from .report import report
 
 REPO = ROOT.parents[1]
@@ -49,6 +50,12 @@ def isolated(model, port, log):
 
 
 def rows(name, full=False, limit=None, *, selected=None):
+    if name in CHAT:
+        data = {q['id']: (q, g) for q, g in examples(name)}
+        ids = list(data)[:limit] if selected is None else selected
+        for uid in ids:
+            yield data[uid]
+        return
     info = json.loads((READY / 'manifest.json').read_text())['sets'][name]
     folder = READY / name
     for file in ('requests.jsonl', 'grades.jsonl'):
@@ -96,8 +103,13 @@ def save(path, obj):
 
 
 def configure(engine, args, folder):
+    suite = getattr(args, 'suite', 'legacy')
     config = dict(engine=engine.info, mode=args.mode, sets=args.sets, full=args.full, limit=args.limit,
-                  manifest=digest(READY / 'manifest.json'), protocol=1, seed=42, temperature=0)
+                  manifest=catalog(suite)[1], protocol=1, seed=42, temperature=0)
+    if suite == 'chat':
+        config.update(suite=suite, protocol=2)
+        if args.chat_style:
+            config['chat_style'] = args.chat_style
     profile = getattr(args, 'profile', None)
     if profile:
         config.update(profile=profile, selected=args.selected)
@@ -127,6 +139,8 @@ def run_cases(engine, args, folder):
                 if json.loads(file.read_text())['id'] != req['id']:
                     raise ValueError(f'Unexpected case in {file}')
             else:
+                if name == 'kai_chat' and args.chat_style:
+                    req = dict(req, history=[dict(role='system', content=args.chat_style)])
                 save(file, evaluate(engine, req, grade, args.mode))
             total += 1
             if i == 1 or i % 10 == 0:
@@ -138,8 +152,10 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', choices=MODELS, default='0.8-q8')
     parser.add_argument('--port', type=int, default=18953)
-    parser.add_argument('--profile', choices=TOTALS, help='fixed v0.1 pilot: quick 30, standard 334, full 667')
-    parser.add_argument('--sets', nargs='+', help='custom selection (default: the three MCQ sets)')
+    parser.add_argument('--suite', choices=['chat', 'legacy'], help='Kai Chat v0.2 (default) or v0.1')
+    parser.add_argument('--profile', choices=SIZES, help='chat presets: quick 10, standard 30 (default), full 60')
+    parser.add_argument('--raw-chat', action='store_true', help='omit the brief chat style instruction')
+    parser.add_argument('--sets', nargs='+', help='custom selection within one suite')
     parser.add_argument('--mode', choices=['likelihood', 'generate', 'both'], default='both')
     parser.add_argument('--full', action='store_true', help='use the complete split instead of pilot')
     parser.add_argument('--limit', type=int, help='maximum cases per benchmark')
@@ -147,14 +163,21 @@ def parse_args(argv=None):
     parser.add_argument('--output', type=Path, help='new directory under runs/ (required for inference)')
     parser.add_argument('--resume', action='store_true')
     args = parser.parse_args(argv)
-    manifest = json.loads((READY / 'manifest.json').read_text())
+    if args.suite is None:
+        args.suite = 'legacy' if args.sets and not any(n in CHAT for n in args.sets) else 'chat'
+    manifest, _ = catalog(args.suite)
+    if args.suite == 'chat' and not (args.sets or args.full or args.limit is not None or args.profile):
+        args.profile = 'standard'
     if args.profile:
         if args.sets or args.full or args.limit is not None:
             parser.error('--profile cannot be combined with --sets, --full, or --limit')
         args.selected = selection(args.profile, manifest)
         args.sets = list(args.selected)
     elif not args.sets:
-        args.sets = list(CHOICE)
+        args.sets = list(CHAT if args.suite == 'chat' else CHOICE)
+    if args.raw_chat and 'kai_chat' not in args.sets:
+        parser.error('--raw-chat requires kai_chat')
+    args.chat_style = CHAT_STYLE if 'kai_chat' in args.sets and not args.raw_chat else None
     if not args.dry_run and args.output is None:
         parser.error('--output is required unless using --dry-run')
     if args.dry_run and args.resume:
@@ -168,7 +191,7 @@ def parse_args(argv=None):
     for name in args.sets:
         if name not in manifest['sets'] or (not args.full and not manifest['sets'][name]['pilot']):
             parser.error(f'No such split: {name}')
-        if args.mode == 'likelihood' and name not in (*CHOICE, 'kai_memory'):
+        if args.mode == 'likelihood' and name not in (*CHOICE, 'kai_memory', 'kai_basic'):
             parser.error('likelihood requires a closed set of candidates')
     return args
 
@@ -184,7 +207,7 @@ def preview(args):
             turns += len(req['turns'])
         cases += count
         print(f'{name:15} {count:5}')
-    print(f'{args.profile or "custom"}: {cases} cases, {turns} turns, no inference')
+    print(f'{args.suite} {args.profile or "custom"}: {cases} cases, {turns} turns, no inference')
 
 
 def main():

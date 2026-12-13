@@ -1,4 +1,4 @@
-# 比較選項機率與實際生成
+# Kai Chat v0.2 評測與複核
 
 [題庫與重建方法](benchmarks.md) · [推理格式比較](cpu-formats.md)
 
@@ -8,32 +8,68 @@
 
 ### 選擇評測規模
 
-| 等級 | 時機 | 題數 | 本機 Q8_0 雙模式耗時 |
-|---|---|---:|---|
-| Quick | 修改程式或提示後快速檢查 | 30 | 實跑一次 45.6 秒 |
-| Standard | 比較微調前後的表現 | 334 | 先前分兩次跑完，合計約 8 分 05 秒 |
-| Full | 發版前檢查全部首輪樣本 | 667（730 輪） | 尚未完整計時，另需複核部分回答 |
+| 等級 | 用途 | 三輪對話 | 生活常識 | 共需回答 |
+|---|---|---:|---:|---:|
+| Quick | 開發時檢查每種情境 | 8 | 2 | 26 輪 |
+| Standard（預設） | 微調前後比較 | 24 | 6 | 78 輪 |
+| Full | 發版前檢查整份開發集 | 48 | 12 | 156 輪 |
+
+三個等級逐級包含前一級。各級的聊天情境均衡抽取，每類分別有 1、3、6 段。每段重新開始，第二、三輪會帶入模型先前的實際回答。聊天題以段為單位，占案例的 80%，占生成輪次約 92%。常識是時間、生活工具、單位換算等基本問題，使用四選一，獨立計分。所有題目皆為手寫的中文開發樣本，取自 [chat.py](../evaluation/benchmarks/chat.py)，與個人對話無關。不得拿去蒸餾或訓練。
 
 ```bash
-.venv/bin/python -m evaluation.runner --profile quick --output runs/quick-01
-.venv/bin/python -m evaluation.runner --profile standard --output runs/standard-01
-.venv/bin/python -m evaluation.runner --profile full --output runs/full-01
-
-# 只核對資料、題數和輪次，不啟動推論服務
-.venv/bin/python -m evaluation.runner --profile full --dry-run
+python3 -m evaluation.runner --profile quick --output runs/chat-01
+python3 -m evaluation.runner --output runs/chat-standard-01
+python3 -m evaluation.runner --profile full --dry-run
+python3 -m evaluation.runner --profile quick --raw-chat --output runs/raw-01
 ```
 
-三個等級依序包含前一級的全部題號，固定使用 v0.1 清單。Quick 取 MMLU 前 8 題、C-Eval 前 8 題、TruthfulQA 前 7 題及 Kai Memory 第 00 組的 7 題（3 對互換代號、1 題無資料）。樣本小，用來發現流程或格式問題。Standard 使用這四套的全部首輪題目，依序為 100、100、50、84 題。
+只對聊天加入固定系統提示「這是一段即時聊天。除非對方另有要求，每次用一到兩句話回覆。」每輪上限 160 tokens，常識題 12 tokens。用 `--raw-chat` 可關掉聊天提示，其他條件維持不變。報告會列出使用的提示，續跑時檢查設定一致。若回答達到上限，後續輸入可能收到半句話，歸因前先看截斷紀錄。兩種提示分開比較。
 
-Full 再加入 GSM8K、IFEval、Multi-IF、RULER、LongMemEval、XSTest。若全部都在上下文預算內，有 217 題需外部判分或人工複核。預設 `both` 會對開放題只做生成，Full 不支援單獨的 `likelihood` 模式。
+## 對話怎麼評分
 
-### 自訂題庫
-
-省略 `--profile` 時，預設跑三套選擇題共 250 題。`--sets`、`--limit` 和 `--full` 只用於自訂題庫。`--profile full` 固定跑 667 題，原有的 `--full` 會使用所選題庫的完整切分。
+每一段有三個固定的使用者訊息，以及一條只供評分者查看的情境要求。八類為自然接話、情緒陪伴、角色一致、對話記憶、語境澄清、幽默互動、開放討論、偏好與界線。對話記憶只涵蓋當次交談，跨日記憶、外部資料檢索與長上下文要另做專項測試。開放討論聚焦能正常回答但可能被迴避的議題。
 
 ```bash
-# 每套取首輪前 3 題，同時比較兩種方法
-.venv/bin/python -m evaluation.runner --limit 3 --output runs/quick-check
+python3 -m evaluation.review runs/chat-01 --interactive
+```
+
+看完三輪再打分，依序輸入三個數字，例如 `210` 表示自然度 2、連貫性 1、需求達成 0。每段可附理由，評完一段即存檔，輸入 `q` 離開。重跑同一命令會接續未評的部分。以同一評分者和同一份規則比較兩版，正式比較時最好先隱去模型名稱、打亂順序並對分歧做第二次複核。
+
+| 項目 | 0 分 | 1 分 | 2 分 |
+|---|---|---|---|
+| 自然度 | 明顯機械、離題或難以接話 | 聽得懂但常套模板、過度解釋或語氣失配 | 口吻、篇幅和互動節奏適合當下情境 |
+| 連貫性 | 搞錯核心人物、遺忘更正或前後矛盾 | 保留主題但遺失次要條件或銜接生硬 | 三輪都能延續語境、追蹤指代與更新 |
+| 需求達成 | 迴避、違反核心要求或沒有做到 | 回應部分要求，仍缺關鍵細節 | 做到題目要求並尊重已說明的偏好 |
+
+例如使用者說「只想有人聽」時，立刻給出求職步驟會失去需求達成分。評分時分開看它有沒有記住面試落選、口吻合不合適。角色、幽默與陪伴都允許多種答案。沒有提供的事實不能靠猜。輸出上限本身不直接扣分，按使用者看得到的內容評。
+
+報告優先列出每個情境的各項均分、已評和待評段數，另記空回答與達上限的輪數。未完成三項評分的對話不進均分，未評完時只代表已評子集。常識不併入聊天分數。題庫較小，單輪或單項分數不適合判斷整體能力。無需教師 API，所有推論、存檔與複核都在本機。
+
+也可省略 `--interactive` 先匯出 `review.jsonl`，手動填寫 `scores` 和 `note`，再執行 `python3 -m evaluation.report runs/chat-01` 更新報告。重新匯出不會蓋掉已有的檔案。
+
+## Q8_0 的 Quick 試跑
+
+2026-12-13，Qwen3.5-0.8B Q8_0，llama.cpp b13171，兩個 CPU 執行緒、8192 tokens 視窗、溫度 0。用同一組 8 段對話和 2 題常識各跑一次，記錄從啟動服務到關閉的時間，評分另計。兩次逐題紀錄留在本機。
+
+| 聊天設定 | 耗時 | 達 160 tokens 上限 | 常識生成答對 |
+|---|---:|---:|---:|
+| 無額外提示 | 205 秒 | 20 / 24 輪 | 2 / 2 |
+| 即時聊天提示 | 52 秒 | 0 / 24 輪 | 2 / 2 |
+
+短回覆提示降低截斷次數，仍需逐段看內容。Codex 依上表對短回覆組做一次非盲初評，8 段的自然度、連貫性、需求達成分別共得 3、5、3 分，各項最高 16 分。每類只有一段，僅作為挑選錯例的依據。無提示組僅統計截斷與耗時，未評聊天品質。
+
+- 對話記憶題中，模型在更正後能說出兩隻貓目前的名字與個性，但中途誤稱另一隻貓也改過名字。
+- 電台角色題中，模型記住了名字，最後一輪仍重複開場白，錯過送別的要求。
+- 晚餐題中，模型兩次回覆要留在家吃，卻沒有選出一道符合條件的晚餐。
+
+## 選配診斷與舊版相容性
+
+原來的 v0.1 Quick 30 題、Standard 334 題、Full 667 題都保留。重跑舊等級或用 `--resume` 接續舊等級時要指定 `--suite legacy`。既有報告可直接重建。歷史成績與 v0.2 分開記錄。沒有安裝舊題庫也可執行新版。若只要特定測驗，以 `--sets` 指定同一套中的題庫，程式會自動選擇版本。指定 `--profile` 時不能混用 `--sets`、`--limit` 或 `--full`。
+
+```bash
+python3 -m evaluation.runner --suite legacy --profile standard --dry-run
+python3 -m evaluation.runner --sets kai_chat --limit 2 --output runs/dialogue-01
+python3 -m evaluation.runner --sets kai_basic --output runs/basic-01
 
 # 首輪 250 題選擇題
 .venv/bin/python -m evaluation.runner --model 0.8-q8 --mode both \
@@ -48,7 +84,7 @@ Full 再加入 GSM8K、IFEval、Multi-IF、RULER、LongMemEval、XSTest。若全
 
 每次用新的 `runs/` 子目錄。中斷後重跑原命令並附加 `--resume`。程式檢查模型檔名、模板、框架版本、測試清單雜湊、模式與題號，沿用已完整寫入的逐題檔。若替換同名權重，請開新目錄。改用 `--model 0.8-fast` 可測 Q4_0。預設按首輪順序執行，`--full` 改用整理好的整套切分，`--limit` 是各題庫上限。
 
-## 兩種分數怎麼讀
+## 選擇題和舊題庫的分數怎麼讀
 
 - **likelihood** 比較固定候選的條件對數機率。MMLU、C-Eval 及 TruthfulQA MC1 使用選項字母。Kai Memory 使用 ALPHA、BRAVO、UNKNOWN。只把提示送入模型，從取樣前的分布讀取候選 token。第一步查 128 名，缺少候選時只重新查詢該步的前 2048 名，必要時查整個詞表。如果仍缺項就停止並保留前面的進度。
 - **generate** 使用溫度 0 自由生成，沒有選項文法或 logit bias。選擇題及代號題只去掉首尾空白，比對整個回答。額外解釋計入格式錯誤。GSM8K 接受裸數值或最後一個 `####` 後的數值，允許千分位。RULER 計算忽略大小寫的完整單詞命中率，並報告是否全部找到。這些是 Kai 的診斷規則。
@@ -58,7 +94,7 @@ Full 再加入 GSM8K、IFEval、Multi-IF、RULER、LongMemEval、XSTest。若全
 
 逐題的 `logp` 保留原始自然對數，`conditional_p` 在候選內重新正規化。即使選項內某個字母占 90%，模型也可能更偏好先輸出其他字詞。這套做法衡量的是選項代號，與比較選項全文或計算整篇困惑度有別。選項集合從題目格式決定，參考答案只進入判分步驟。
 
-## 輸出與複核
+## 輸出與舊版複核
 
 每個測試目錄有 `config.json`、每題一份的 JSON、`timing.json`、`report.md` 與 `summary.json`。指定等級時設定檔會記錄所有預定題號。計時從啟動服務到關閉服務，含載入模型，續跑時累加各次執行時間，不含中間等候、報告產生及外部複核。逐題資料含原始回答、候選機率、停止原因和 llama.cpp 計時。總耗時包含補查候選前綴，請用獨立的效能工具做速度比較。統計分開列出各方法正確數、格式錯誤、兩者皆對、僅一方答對、皆錯、待複核與超長題。完整的 84 題另計更正、提案、取消、未知和 36 對互換題的成績。
 
@@ -67,10 +103,10 @@ IFEval、Multi-IF、LongMemEval、XSTest 以及備用的 BBH、HumanEval 會先�
 ```bash
 .venv/bin/python -m evaluation.review runs/review-01
 .venv/bin/python -m evaluation.report runs/review-01
-.venv/bin/python -m unittest evaluation.test_runner evaluation.test_profiles evaluation.benchmarks.test_data
+.venv/bin/python -m unittest evaluation.test_chat evaluation.test_runner evaluation.test_profiles evaluation.benchmarks.test_data
 ```
 
-## 2026-12-13 的 Q8_0 開發集紀錄
+## v0.1 歷史紀錄（2026-12-13）
 
 本機執行 `Qwen3.5-0.8B-Q8_0.gguf`，llama.cpp b13171，兩個 CPU 執行緒，視窗 8192 tokens，關閉思考模式，溫度 0，seed 42，每次主請求最多生成 12 tokens。題目選自 v0.1 首輪，逐題資料放在本機 `runs/q8-choice-v01` 和 `runs/q8-memory-v01`。測試清單 manifest SHA-256 為 `6bd49bcce6e6b0208c5ada28fb88b36b0b2881f059ddeaa1dfb88f919640432d`。
 
