@@ -63,6 +63,8 @@ Quick 有 9 段聊天，Standard（預設）有 27 段，Full 有 54 段。每�
 
 ## 繁中 mid-training 資料
 
+[1B 混合語料與 Kaggle 讀取範例](docs/corpus-1b.md)涵蓋百科和四個網頁來源。下方命令只處理其中的百科資料。
+
 [清理與打包流程](docs/midtraining.md)以 Qwen3.5-0.8B-Base 的分詞器處理繁體中文正文，保留各種題材。原始檔與相依套件就緒後，在專案根目錄執行以下命令。已有成品時可直接從第二行開始。
 
 ```bash

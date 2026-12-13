@@ -1,0 +1,9 @@
+[package]
+name="kai-filter"
+version="0.1.0"
+edition="2021"
+publish=false
+[dependencies]
+serde_json="1"
+unicode-normalization="0.1"
+sha2="0.10"
