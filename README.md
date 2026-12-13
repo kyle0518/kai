@@ -61,6 +61,16 @@ python3 -m evaluation.review runs/chat-01 --interactive
 
 Quick 有 9 段聊天，Standard（預設）有 27 段，Full 有 54 段。每次都在本機獨立啟動 Q8_0。常識會自動判分，聊天可逐段評分並儲存進度。詳見[操作與評分示例](docs/evaluation.md)。原 v0.2 用 `--suite chat`，或用 [v0.1 公開題庫與記憶診斷](docs/benchmarks.md)（`--suite legacy`）。
 
+## 繁中 mid-training 資料
+
+[清理與打包流程](docs/midtraining.md)以 Qwen3.5-0.8B-Base 的分詞器處理繁體中文正文，保留各種題材。原始檔與相依套件就緒後，在專案根目錄執行以下命令。已有成品時可直接從第二行開始。
+
+```bash
+.venv/bin/python -m training.prepare
+.venv/bin/python -m training.prepare --check --sample 3
+.venv/bin/python -m training.package
+```
+
 ## 實驗資料
 
 模型和執行檔留在倉庫外。私人對話、筆記、Kaggle 憑證及訓練輸出不提交。比較實驗時記錄模型版本、量化、取樣參數、快取狀態和測試集版本。訓練資料與保留評估樣本分開管理。
