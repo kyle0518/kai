@@ -10,6 +10,7 @@ import time
 from .benchmarks.sources import ROOT, digest
 from .engine import LocalEngine, OverBudget
 from .grading import CHOICE, candidates, grade_output
+from .profiles import TOTALS, selection
 from .report import report
 
 REPO = ROOT.parents[1]
@@ -47,13 +48,15 @@ def isolated(model, port, log):
                     proc.kill()
 
 
-def rows(name, full=False, limit=None):
+def rows(name, full=False, limit=None, *, selected=None):
     info = json.loads((READY / 'manifest.json').read_text())['sets'][name]
     folder = READY / name
     for file in ('requests.jsonl', 'grades.jsonl'):
         if digest(folder / file) != info['hashes'][file]:
             raise ValueError(f'Invalid {name}/{file}')
-    chosen = None if full else info['pilot'][:limit]
+    chosen = selected
+    if chosen is None and not full:
+        chosen = info['pilot'][:limit]
     if chosen == []:
         raise ValueError(f'No pilot cases for {name}. Use --full.')
     wanted = set(chosen or [])
@@ -92,20 +95,33 @@ def save(path, obj):
     tmp.replace(path)
 
 
-def execute(engine, args, folder):
+def configure(engine, args, folder):
     config = dict(engine=engine.info, mode=args.mode, sets=args.sets, full=args.full, limit=args.limit,
                   manifest=digest(READY / 'manifest.json'), protocol=1, seed=42, temperature=0)
+    profile = getattr(args, 'profile', None)
+    if profile:
+        config.update(profile=profile, selected=args.selected)
     meta = folder / 'config.json'
     if meta.exists():
         if json.loads(meta.read_text()) != config:
             raise ValueError('Run configuration changed. Use a different --output.')
     else:
         save(meta, config)
+
+
+def execute(engine, args, folder):
+    configure(engine, args, folder)
+    run_cases(engine, args, folder)
+
+
+def run_cases(engine, args, folder):
     for name in args.sets:
         target = folder / name
         target.mkdir(exist_ok=True)
         total = 0
-        for i, (req, grade) in enumerate(islice(rows(name, args.full, args.limit), args.limit), 1):
+        selected = getattr(args, 'selected', {}).get(name)
+        cases = rows(name, args.full, args.limit, selected=selected)
+        for i, (req, grade) in enumerate(islice(cases, args.limit), 1):
             file = target / f'{i:05}.json'
             if file.exists():
                 if json.loads(file.read_text())['id'] != req['id']:
@@ -118,18 +134,31 @@ def execute(engine, args, folder):
         print(f'{name} complete ({total})', flush=True)
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', choices=MODELS, default='0.8-q8')
     parser.add_argument('--port', type=int, default=18953)
-    parser.add_argument('--sets', nargs='+', default=list(CHOICE))
+    parser.add_argument('--profile', choices=TOTALS, help='fixed v0.1 pilot: quick 30, standard 334, full 667')
+    parser.add_argument('--sets', nargs='+', help='custom selection (default: the three MCQ sets)')
     parser.add_argument('--mode', choices=['likelihood', 'generate', 'both'], default='both')
     parser.add_argument('--full', action='store_true', help='use the complete split instead of pilot')
     parser.add_argument('--limit', type=int, help='maximum cases per benchmark')
-    parser.add_argument('--output', type=Path, required=True, help='directory under runs/')
+    parser.add_argument('--dry-run', action='store_true', help='check selection without starting inference')
+    parser.add_argument('--output', type=Path, help='new directory under runs/ (required for inference)')
     parser.add_argument('--resume', action='store_true')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     manifest = json.loads((READY / 'manifest.json').read_text())
+    if args.profile:
+        if args.sets or args.full or args.limit is not None:
+            parser.error('--profile cannot be combined with --sets, --full, or --limit')
+        args.selected = selection(args.profile, manifest)
+        args.sets = list(args.selected)
+    elif not args.sets:
+        args.sets = list(CHOICE)
+    if not args.dry_run and args.output is None:
+        parser.error('--output is required unless using --dry-run')
+    if args.dry_run and args.resume:
+        parser.error('--dry-run cannot resume a run')
     if not 1 <= args.port <= 65535 or args.port == 18081:
         parser.error('Use a valid test port other than the daily service on 18081')
     if args.limit is not None and args.limit < 1:
@@ -141,19 +170,51 @@ def main():
             parser.error(f'No such split: {name}')
         if args.mode == 'likelihood' and name not in (*CHOICE, 'kai_memory'):
             parser.error('likelihood requires a closed set of candidates')
+    return args
+
+
+def preview(args):
+    cases = turns = 0
+    for name in args.sets:
+        selected = args.selected[name] if args.profile else None
+        data = rows(name, args.full, args.limit, selected=selected)
+        count = 0
+        for req, _ in islice(data, args.limit):
+            count += 1
+            turns += len(req['turns'])
+        cases += count
+        print(f'{name:15} {count:5}')
+    print(f'{args.profile or "custom"}: {cases} cases, {turns} turns, no inference')
+
+
+def main():
+    args = parse_args()
+    if args.dry_run:
+        preview(args)
+        return
     folder = args.output.resolve()
     if not folder.is_relative_to(REPO / 'runs') or folder == REPO / 'runs':
-        parser.error('Choose an output directory under runs/')
+        raise SystemExit('Choose an output directory under runs/')
     if args.resume:
         if not (folder / 'config.json').is_file():
-            parser.error('No run to resume')
+            raise SystemExit('No run to resume')
     elif folder.exists():
-        parser.error('Directory exists. Choose a new --output or use --resume.')
+        raise SystemExit('Directory exists. Choose a new --output or use --resume.')
     else:
         folder.mkdir(parents=True)
-    with isolated(args.model, args.port, folder / 'server.log') as engine:
-        print(engine.info, flush=True)
-        execute(engine, args, folder)
+    timing = folder / 'timing.json'
+    elapsed = json.loads(timing.read_text())['elapsed_s'] if timing.exists() else 0
+    accepted = False
+    start = time.monotonic()
+    try:
+        with isolated(args.model, args.port, folder / 'server.log') as engine:
+            print(engine.info, flush=True)
+            configure(engine, args, folder)
+            accepted = True
+            run_cases(engine, args, folder)
+    finally:
+        if accepted:
+            save(timing, dict(elapsed_s=round(elapsed + time.monotonic() - start, 3)))
     report(folder)
 
 

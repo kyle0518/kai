@@ -57,11 +57,13 @@ python3 evaluation/smoke.py
 .venv/bin/python -m evaluation.benchmarks.prepare --check
 ```
 
-[雙模式評估工具](docs/evaluation.md)會啟動獨立的本機 llama.cpp 服務。下列範例使用 Q8_0，在 MMLU、C-Eval、TruthfulQA 各取三題，同時比較選項機率與自由生成。
+[評測工具](docs/evaluation.md)預設用 Qwen3.5-0.8B Q8_0，啟動獨立的本機 llama.cpp 服務。開發時跑 Quick（30 題，本機實測 45.6 秒），微調後跑 Standard（334 題），發版前跑 Full（首輪 667 題）。
 
 ```bash
-.venv/bin/python -m evaluation.runner --mode both --limit 3 --output runs/first-check
+.venv/bin/python -m evaluation.runner --profile quick --output runs/quick-01
 ```
+
+每次測試請指定新的輸出目錄。可用 `--dry-run` 先確認題數，或在中斷後加 `--resume` 接續原本的測試。
 
 ## 實驗資料
 

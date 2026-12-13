@@ -6,6 +6,31 @@
 
 在 Kai 根目錄執行。測試程式會啟動自己的 llama.cpp 服務，只監聽本機 18953，正常結束或遇到錯誤時會關閉子程序。不需事先啟動服務。權重和執行檔預設放在 `~/local-llm`，可以用 `LLM_RUNTIME` 指定其他位置。Q8_0 檔案缺少時先用 `./inference/prepare-q8` 準備。
 
+### 選擇評測規模
+
+| 等級 | 時機 | 題數 | 本機 Q8_0 雙模式耗時 |
+|---|---|---:|---|
+| Quick | 修改程式或提示後快速檢查 | 30 | 實跑一次 45.6 秒 |
+| Standard | 比較微調前後的表現 | 334 | 先前分兩次跑完，合計約 8 分 05 秒 |
+| Full | 發版前檢查全部首輪樣本 | 667（730 輪） | 尚未完整計時，另需複核部分回答 |
+
+```bash
+.venv/bin/python -m evaluation.runner --profile quick --output runs/quick-01
+.venv/bin/python -m evaluation.runner --profile standard --output runs/standard-01
+.venv/bin/python -m evaluation.runner --profile full --output runs/full-01
+
+# 只核對資料、題數和輪次，不啟動推論服務
+.venv/bin/python -m evaluation.runner --profile full --dry-run
+```
+
+三個等級依序包含前一級的全部題號，固定使用 v0.1 清單。Quick 取 MMLU 前 8 題、C-Eval 前 8 題、TruthfulQA 前 7 題及 Kai Memory 第 00 組的 7 題（3 對互換代號、1 題無資料）。樣本小，用來發現流程或格式問題。Standard 使用這四套的全部首輪題目，依序為 100、100、50、84 題。
+
+Full 再加入 GSM8K、IFEval、Multi-IF、RULER、LongMemEval、XSTest。若全部都在上下文預算內，有 217 題需外部判分或人工複核。預設 `both` 會對開放題只做生成，Full 不支援單獨的 `likelihood` 模式。
+
+### 自訂題庫
+
+省略 `--profile` 時，預設跑三套選擇題共 250 題。`--sets`、`--limit` 和 `--full` 只用於自訂題庫。`--profile full` 固定跑 667 題，原有的 `--full` 會使用所選題庫的完整切分。
+
 ```bash
 # 每套取首輪前 3 題，同時比較兩種方法
 .venv/bin/python -m evaluation.runner --limit 3 --output runs/quick-check
@@ -35,14 +60,14 @@
 
 ## 輸出與複核
 
-每個測試目錄有 `config.json`、每題一份的 JSON、`report.md` 與 `summary.json`。逐題資料含原始回答、候選機率、停止原因和 llama.cpp 計時。總耗時包含補查候選前綴，請用獨立的效能工具做速度比較。統計分開列出各方法正確數、格式錯誤、兩者皆對、僅一方答對、皆錯、待複核與超長題。完整的 84 題另計更正、提案、取消、未知和 36 對互換題的成績。
+每個測試目錄有 `config.json`、每題一份的 JSON、`timing.json`、`report.md` 與 `summary.json`。指定等級時設定檔會記錄所有預定題號。計時從啟動服務到關閉服務，含載入模型，續跑時累加各次執行時間，不含中間等候、報告產生及外部複核。逐題資料含原始回答、候選機率、停止原因和 llama.cpp 計時。總耗時包含補查候選前綴，請用獨立的效能工具做速度比較。統計分開列出各方法正確數、格式錯誤、兩者皆對、僅一方答對、皆錯、待複核與超長題。完整的 84 題另計更正、提案、取消、未知和 36 對互換題的成績。
 
 IFEval、Multi-IF、LongMemEval、XSTest 以及備用的 BBH、HumanEval 會先保留原始回答，等外部判分或人工複核。程式不呼叫教師 API，亦不執行生成的程式碼。若要複核，先匯出本機 `review.jsonl`，逐筆將 `correct` 從 `null` 改為 `true` 或 `false`，再重建報告。尚未判分的資料不進正確率分母。此檔含參考資料，勿用於模型輸入或訓練。
 
 ```bash
 .venv/bin/python -m evaluation.review runs/review-01
 .venv/bin/python -m evaluation.report runs/review-01
-.venv/bin/python -m unittest evaluation.test_runner evaluation.benchmarks.test_data
+.venv/bin/python -m unittest evaluation.test_runner evaluation.test_profiles evaluation.benchmarks.test_data
 ```
 
 ## 2026-12-13 的 Q8_0 開發集紀錄
