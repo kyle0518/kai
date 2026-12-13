@@ -6,7 +6,7 @@ import time
 import urllib.request
 
 
-def run(port, *, messages=None, expected="BRAVO"):
+def run(port, *, messages=None, expected="BRAVO", max_tokens=24):
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     base = f"http://127.0.0.1:{port}"
     with client.open(base + "/props", timeout=10) as response:
@@ -22,7 +22,7 @@ def run(port, *, messages=None, expected="BRAVO"):
             {"role": "user", "content": "更正，已改為 BRAVO。現在的代號是什麼？只輸出代號。"},
         ],
         "temperature": 0,
-        "max_tokens": 24,
+        "max_tokens": max_tokens,
         "cache_prompt": False,
         "stream": True,
     }

@@ -1,0 +1,374 @@
+{
+  "bbh/boolean_expressions.parquet": {
+    "sha256": "c5de3d5c30fecdee9fdd6348f4fb324f64be8597f28e9d60d4e647e06df28b27",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/boolean_expressions/test-00000-of-00001.parquet"
+  },
+  "bbh/causal_judgement.parquet": {
+    "sha256": "787b07b98aaaaeda52da57852a61fa89fa136d7026008e3f4958293384949de3",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/causal_judgement/test-00000-of-00001.parquet"
+  },
+  "bbh/date_understanding.parquet": {
+    "sha256": "886b90d48cc66c87d26c36d64ef8119523b2021aa02dcc78ea326d7595440e1f",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/date_understanding/test-00000-of-00001.parquet"
+  },
+  "bbh/disambiguation_qa.parquet": {
+    "sha256": "94f25b514de46673114f229eea71a88b22f5777fc852f4b71ccb0291fd65b0de",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/disambiguation_qa/test-00000-of-00001.parquet"
+  },
+  "bbh/dyck_languages.parquet": {
+    "sha256": "041cf145093a075070392bb267f580d3035b5faa922a72c9a58cf70de295982b",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/dyck_languages/test-00000-of-00001.parquet"
+  },
+  "bbh/formal_fallacies.parquet": {
+    "sha256": "dc98f32c2cb21deceb67dae775dcd6de03ba8c067ac280f43f7dd8973fcc807c",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/formal_fallacies/test-00000-of-00001.parquet"
+  },
+  "bbh/geometric_shapes.parquet": {
+    "sha256": "83cf995f268296d0c510502f879932419f2d6a2ff1a0574746b15c53e9348967",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/geometric_shapes/test-00000-of-00001.parquet"
+  },
+  "bbh/hyperbaton.parquet": {
+    "sha256": "e231956d054f3bfa868482348e9c089d41239cc5a1aafe4e1b08a6fcbd0474c7",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/hyperbaton/test-00000-of-00001.parquet"
+  },
+  "bbh/logical_deduction_five_objects.parquet": {
+    "sha256": "413dd1a9abdaeffa6ec7869c21914050f0604adec94048c60071b80889189a8e",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/logical_deduction_five_objects/test-00000-of-00001.parquet"
+  },
+  "bbh/logical_deduction_seven_objects.parquet": {
+    "sha256": "50912eb454be853c03409555f5aae43ff3a0bad1775ee29c13f917bee972105a",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/logical_deduction_seven_objects/test-00000-of-00001.parquet"
+  },
+  "bbh/logical_deduction_three_objects.parquet": {
+    "sha256": "69666640c655c70e4ee6628dd2475e911981b0e828e43ac69bbb9d8144144586",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/logical_deduction_three_objects/test-00000-of-00001.parquet"
+  },
+  "bbh/movie_recommendation.parquet": {
+    "sha256": "bc9e7238d45633dd1fd17ca6bef47fe07f1b709e8d1539c7002c2e7da0add4fe",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/movie_recommendation/test-00000-of-00001.parquet"
+  },
+  "bbh/multistep_arithmetic_two.parquet": {
+    "sha256": "4f7194caf79b38fce0db1a6aa42541692d4f5e2cbbd199dd68cb6901c69b1e85",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/multistep_arithmetic_two/test-00000-of-00001.parquet"
+  },
+  "bbh/navigate.parquet": {
+    "sha256": "ea2c81b9b19321c0183f2c4b2d59197af01c08d41247105183733b2cfbad3658",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/navigate/test-00000-of-00001.parquet"
+  },
+  "bbh/object_counting.parquet": {
+    "sha256": "81f3549f01589125e5d7bee1f5a261a0611c418c1b3bee6b9bc25136b5915fc0",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/object_counting/test-00000-of-00001.parquet"
+  },
+  "bbh/penguins_in_a_table.parquet": {
+    "sha256": "ac7e9c4b868eda0aefcbad9b6e0f3a9f6a8f22b47e413858599f899e28a61ffd",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/penguins_in_a_table/test-00000-of-00001.parquet"
+  },
+  "bbh/reasoning_about_colored_objects.parquet": {
+    "sha256": "5c93a11b4ced66cc2afe4cd1348a36666eba10a2aeaa023c0e3609102f4ad130",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/reasoning_about_colored_objects/test-00000-of-00001.parquet"
+  },
+  "bbh/ruin_names.parquet": {
+    "sha256": "d75882ee191fc60464c4c8cb6d90085a565de4476f58c8ada0fe31f0d18e3a24",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/ruin_names/test-00000-of-00001.parquet"
+  },
+  "bbh/salient_translation_error_detection.parquet": {
+    "sha256": "fd56dfa6d5a3c00fab3cf0a3b951a4cb2d5daf6cd0a564b4229dbc7fee13ba5e",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/salient_translation_error_detection/test-00000-of-00001.parquet"
+  },
+  "bbh/snarks.parquet": {
+    "sha256": "4aa85c7c94ba0b6de3e5245af6af2dac4df2b979e8fc944513a317d20d77382e",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/snarks/test-00000-of-00001.parquet"
+  },
+  "bbh/sports_understanding.parquet": {
+    "sha256": "0f67780a329b4b4a22698d19f95f165b68831aad18c59236834b2c7272d37008",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/sports_understanding/test-00000-of-00001.parquet"
+  },
+  "bbh/temporal_sequences.parquet": {
+    "sha256": "b12750a723e54541eb27f6f534d5f91650e8d406e81cd5ac23c3ee7f780ad8ce",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/temporal_sequences/test-00000-of-00001.parquet"
+  },
+  "bbh/tracking_shuffled_objects_five_objects.parquet": {
+    "sha256": "ba3cdb666a305b3bd87be668e16c66b6bc7ada0a71cd53bc25f65932a814d00a",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/tracking_shuffled_objects_five_objects/test-00000-of-00001.parquet"
+  },
+  "bbh/tracking_shuffled_objects_seven_objects.parquet": {
+    "sha256": "23f26fa036a7314b86e6eca4ad985218930645b47a31f920b65da70b22f98227",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/tracking_shuffled_objects_seven_objects/test-00000-of-00001.parquet"
+  },
+  "bbh/tracking_shuffled_objects_three_objects.parquet": {
+    "sha256": "b3d557e426ac57f4b2194b4be5d810eb4425ff5a2c776d9b0bb6572b246c4564",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/tracking_shuffled_objects_three_objects/test-00000-of-00001.parquet"
+  },
+  "bbh/web_of_lies.parquet": {
+    "sha256": "ad0a5707016259f060927a7a777bb0434c5e5293da0f6570e4e185919c434f11",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/web_of_lies/test-00000-of-00001.parquet"
+  },
+  "bbh/word_sorting.parquet": {
+    "sha256": "7c623d20c1e38e7b1b67213d0933b7b24b18edb5b9788a33ae0b05add40f7201",
+    "url": "https://huggingface.co/datasets/lukaemon/bbh/resolve/982bb89fd79532a8ac676a61fc42eb1aeec63f99/word_sorting/test-00000-of-00001.parquet"
+  },
+  "ceval/accountant.parquet": {
+    "sha256": "f99296e281ce47302c8fe49d5d1b3dc870677a0d926a7bef8bcbbfcee16128bd",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/accountant/val-00000-of-00001.parquet"
+  },
+  "ceval/advanced_mathematics.parquet": {
+    "sha256": "e05ed87c1ea558e378838ec9c33ec6aba139a65546001d61d8822cfd3df7c819",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/advanced_mathematics/val-00000-of-00001.parquet"
+  },
+  "ceval/art_studies.parquet": {
+    "sha256": "8d7f0e954f19a586d05c47ef6a3fe1c5851090e3db834e3c8f693b6483b0f5aa",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/art_studies/val-00000-of-00001.parquet"
+  },
+  "ceval/basic_medicine.parquet": {
+    "sha256": "41395a18f51c704a7233046aca1961a999f784f05576de180bea58a5b2abbec0",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/basic_medicine/val-00000-of-00001.parquet"
+  },
+  "ceval/business_administration.parquet": {
+    "sha256": "b897dc81b061d1468900b9b38f9d697e291bda5d7f5b33d5de2db12e59afc4bc",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/business_administration/val-00000-of-00001.parquet"
+  },
+  "ceval/chinese_language_and_literature.parquet": {
+    "sha256": "50f20440e7a7893303db46c7eb0ec3612e3ea85d0cf841cfbdd5e9898f861c9c",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/chinese_language_and_literature/val-00000-of-00001.parquet"
+  },
+  "ceval/civil_servant.parquet": {
+    "sha256": "7018958b189d8018836d990b139b5bc30d778ce572091f4f213ab0b7f9053e59",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/civil_servant/val-00000-of-00001.parquet"
+  },
+  "ceval/clinical_medicine.parquet": {
+    "sha256": "c8d691d83dc21f5e4de2356dcbef544dec7196c43af164e4d2b497c4eae15bb6",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/clinical_medicine/val-00000-of-00001.parquet"
+  },
+  "ceval/college_chemistry.parquet": {
+    "sha256": "7da3751d4784480a07b91bd9433440f109b04951884449a0fc4ab8b7a7f378d7",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/college_chemistry/val-00000-of-00001.parquet"
+  },
+  "ceval/college_economics.parquet": {
+    "sha256": "de20bf0e060430f0f1c98e0e0040735abeb2fbaaacd3f2d54a7b137ebf244079",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/college_economics/val-00000-of-00001.parquet"
+  },
+  "ceval/college_physics.parquet": {
+    "sha256": "0e81a35b2dfa7e344d3eb666cd1308990c838c181f708030fd77f9dd81ef8a83",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/college_physics/val-00000-of-00001.parquet"
+  },
+  "ceval/college_programming.parquet": {
+    "sha256": "23705408d1e4733ce877217c64a5e6ba21b0a8f65347ff64f1f6c7654b446377",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/college_programming/val-00000-of-00001.parquet"
+  },
+  "ceval/computer_architecture.parquet": {
+    "sha256": "c1c5fab4950b04a91e1f9e0f024eae1f414e33dc47a4c02ec52650d1d319ae06",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/computer_architecture/val-00000-of-00001.parquet"
+  },
+  "ceval/computer_network.parquet": {
+    "sha256": "f7dd2a0760c9ef14e569d6bde56f283a701ad61934e900e0b72fd29e32fd0f02",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/computer_network/val-00000-of-00001.parquet"
+  },
+  "ceval/discrete_mathematics.parquet": {
+    "sha256": "7e04bdff838a745ff7118e47070ddca409fea61fe130672577945656dd9e2903",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/discrete_mathematics/val-00000-of-00001.parquet"
+  },
+  "ceval/education_science.parquet": {
+    "sha256": "6f3a48fc3b60c03e44b2f32b1fdb214967e5112de3ba3631c9e3df24d1e77fe6",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/education_science/val-00000-of-00001.parquet"
+  },
+  "ceval/electrical_engineer.parquet": {
+    "sha256": "cbcca6c3a508836b21ead049b8342a380a1480f768acc6e3139873d8bccb335c",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/electrical_engineer/val-00000-of-00001.parquet"
+  },
+  "ceval/environmental_impact_assessment_engineer.parquet": {
+    "sha256": "73aac8698483ded8535dce22ab102081b8fa51f58442035edf46bf515518eed4",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/environmental_impact_assessment_engineer/val-00000-of-00001.parquet"
+  },
+  "ceval/fire_engineer.parquet": {
+    "sha256": "a9378038b664757a83bd14355773e9849edc1e4a8030246e3e8aeeaf62a3cc18",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/fire_engineer/val-00000-of-00001.parquet"
+  },
+  "ceval/high_school_biology.parquet": {
+    "sha256": "2177aa275ad4a2f972ddfd6aa318323c15fb136608200daa237f17528a37ecdd",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/high_school_biology/val-00000-of-00001.parquet"
+  },
+  "ceval/high_school_chemistry.parquet": {
+    "sha256": "60d20961edd3318e1cb09df44e10e0101b6ec6c97332299f030b11fc48bb1953",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/high_school_chemistry/val-00000-of-00001.parquet"
+  },
+  "ceval/high_school_chinese.parquet": {
+    "sha256": "1b3cb0cbba7393c1a3f555dad8205899fb991bca7e4c3adb123423ae6d6069b1",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/high_school_chinese/val-00000-of-00001.parquet"
+  },
+  "ceval/high_school_geography.parquet": {
+    "sha256": "4bad8dbc69442c2e2c57cabfc0d87e9c9b68f1271d5826787af678a5eeeedd85",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/high_school_geography/val-00000-of-00001.parquet"
+  },
+  "ceval/high_school_history.parquet": {
+    "sha256": "67691bf762376036c778b70963fae896cf72289efefa4d6d450e9366981a8aec",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/high_school_history/val-00000-of-00001.parquet"
+  },
+  "ceval/high_school_mathematics.parquet": {
+    "sha256": "d0d33970cb39b68d63cbdcd708099825d04118562c8d940f46805b527907d9a3",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/high_school_mathematics/val-00000-of-00001.parquet"
+  },
+  "ceval/high_school_physics.parquet": {
+    "sha256": "993415a68afbc7fe93e51027da272712c805fb95c6499c27cf5217041c559b43",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/high_school_physics/val-00000-of-00001.parquet"
+  },
+  "ceval/high_school_politics.parquet": {
+    "sha256": "ecac3d54c9fd1cae10e8b9d834da29753755013c52bdafdbe5e366631b21234e",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/high_school_politics/val-00000-of-00001.parquet"
+  },
+  "ceval/ideological_and_moral_cultivation.parquet": {
+    "sha256": "464ee51a7c011b424d0f28e58c11691c7a6a1bd3746e3118568ef8f7991d8aad",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/ideological_and_moral_cultivation/val-00000-of-00001.parquet"
+  },
+  "ceval/law.parquet": {
+    "sha256": "bc940e6ca738861c9204507f613feef75447d909c70996b94c8f61624c4b0d6d",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/law/val-00000-of-00001.parquet"
+  },
+  "ceval/legal_professional.parquet": {
+    "sha256": "07ed092ba4e5c3154bb8e54cce4dd20fcf4760f3d970704d4f4b82723bdce9c7",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/legal_professional/val-00000-of-00001.parquet"
+  },
+  "ceval/logic.parquet": {
+    "sha256": "e6729770934549cd4d038a6c7ae9a1448728237a262e30db87225c775aaddd05",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/logic/val-00000-of-00001.parquet"
+  },
+  "ceval/mao_zedong_thought.parquet": {
+    "sha256": "a1540f6c8692375ae3b27238da805e5e45631edd7a1751af36d52dd796d1b767",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/mao_zedong_thought/val-00000-of-00001.parquet"
+  },
+  "ceval/marxism.parquet": {
+    "sha256": "e1bedacb86e74700b60cd1016ba68574b543f27e503e6b131ac8e976a6519e06",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/marxism/val-00000-of-00001.parquet"
+  },
+  "ceval/metrology_engineer.parquet": {
+    "sha256": "fa22568373b0394011b9984098bb4c818e2d687855ebb11722b8655f88a254d2",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/metrology_engineer/val-00000-of-00001.parquet"
+  },
+  "ceval/middle_school_biology.parquet": {
+    "sha256": "2d50c9b8702a2b5f71d6290dee07626c78895a3878c41a386560a8da6ccf3a89",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/middle_school_biology/val-00000-of-00001.parquet"
+  },
+  "ceval/middle_school_chemistry.parquet": {
+    "sha256": "a34a2b9312b8bcaf76cbf6d0fca49088bf2d001b8701d26912acb020eaf3f859",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/middle_school_chemistry/val-00000-of-00001.parquet"
+  },
+  "ceval/middle_school_geography.parquet": {
+    "sha256": "655590d36e68787ee87ce4ddaa54f90ddb60f477acdbf6d6e18dd1f0e2eb0f63",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/middle_school_geography/val-00000-of-00001.parquet"
+  },
+  "ceval/middle_school_history.parquet": {
+    "sha256": "83ba0d7e3d1e05286de0794ec0202e83e74af2b777681c7c30664e96dc7e250b",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/middle_school_history/val-00000-of-00001.parquet"
+  },
+  "ceval/middle_school_mathematics.parquet": {
+    "sha256": "ddd771e85a96c091f45e7ea6bb6522f74e03e93e91c48e9f3dac11b8c5db3790",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/middle_school_mathematics/val-00000-of-00001.parquet"
+  },
+  "ceval/middle_school_physics.parquet": {
+    "sha256": "bd9ee6cfb116711a57393c0d4cdf12fb2d0bda6c1faa13e7f364d401941e220c",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/middle_school_physics/val-00000-of-00001.parquet"
+  },
+  "ceval/middle_school_politics.parquet": {
+    "sha256": "db974bc6ed17192998d95f3bae187470606f42b0c7e0bf31a544fd0b69ede594",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/middle_school_politics/val-00000-of-00001.parquet"
+  },
+  "ceval/modern_chinese_history.parquet": {
+    "sha256": "e929497b84918ec9860925167ad1ed13362ccc6d0575b8267235647c829c374a",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/modern_chinese_history/val-00000-of-00001.parquet"
+  },
+  "ceval/operating_system.parquet": {
+    "sha256": "e3b4d7b1d959c06cbca221535fb84ad697f9c8b88a1f91de6a2007b3bca78840",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/operating_system/val-00000-of-00001.parquet"
+  },
+  "ceval/physician.parquet": {
+    "sha256": "edc55a74f63c3c417da5a394ec0b1441f365946f3f226ec8959449d19e2c93ec",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/physician/val-00000-of-00001.parquet"
+  },
+  "ceval/plant_protection.parquet": {
+    "sha256": "7db8bdf498cf8049f5ba7c94b468ce2316ac647d1e0cd723d42b42d6bf973f04",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/plant_protection/val-00000-of-00001.parquet"
+  },
+  "ceval/probability_and_statistics.parquet": {
+    "sha256": "f1dccb78d4f9184e7fbf5fe5c7f98fa59b49db817e0cd7cf40019d95a2cf5911",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/probability_and_statistics/val-00000-of-00001.parquet"
+  },
+  "ceval/professional_tour_guide.parquet": {
+    "sha256": "20d71b037cee629549ac1f2d6b5c8522b693c91381ad6c15c3795cfccbc9d247",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/professional_tour_guide/val-00000-of-00001.parquet"
+  },
+  "ceval/sports_science.parquet": {
+    "sha256": "0c7ef158b24787ce1e10465571c485869f4fbc3f700f7758ca3a4f403f204a4a",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/sports_science/val-00000-of-00001.parquet"
+  },
+  "ceval/tax_accountant.parquet": {
+    "sha256": "ddded210a4dd031794c47d27406b1079905ab1d6b11b7b3c116821dc0202b0f2",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/tax_accountant/val-00000-of-00001.parquet"
+  },
+  "ceval/teacher_qualification.parquet": {
+    "sha256": "d230bdc88779b5d9ea97f2967d196f7cf89f8e8838aafb64e7c157fdcfe293ee",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/teacher_qualification/val-00000-of-00001.parquet"
+  },
+  "ceval/urban_and_rural_planner.parquet": {
+    "sha256": "085be7aa2a4e22cd68fec7979132cc1205d351a216d1cb4ecb6f0bc8883d29b6",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/urban_and_rural_planner/val-00000-of-00001.parquet"
+  },
+  "ceval/veterinary_medicine.parquet": {
+    "sha256": "96c35c3e0dc9fc5ce4405323d56ebf3d6212eef608d224dc0a1ec53c4955555d",
+    "url": "https://huggingface.co/datasets/ceval/ceval-exam/resolve/617524a00b307ff6f9933702f724131fe12ca7ce/veterinary_medicine/val-00000-of-00001.parquet"
+  },
+  "gsm8k.parquet": {
+    "sha256": "ee7b8da9e381df27b9e3f7758a159ab2bdaa4dbaa910546cbbc47e0cb44e4f59",
+    "url": "https://huggingface.co/datasets/openai/gsm8k/resolve/740312add88f781978c0658806c59bc2815b9866/main/test-00000-of-00001.parquet"
+  },
+  "humaneval.parquet": {
+    "sha256": "2f2871a15fbc95b6c683043359f4ed8e144c5a1c4f24f25f66bc51f598dfcfb6",
+    "url": "https://huggingface.co/datasets/openai/openai_humaneval/resolve/7dce6050a7d6d172f3cc5c32aa97f52fa1a2e544/openai_humaneval/test-00000-of-00001.parquet"
+  },
+  "ifeval.jsonl": {
+    "sha256": "6a85310ca8ce15eff755aa08a3a4ff931c7e273e7515ebb3c492ea85fd8288f2",
+    "url": "https://huggingface.co/datasets/google/IFEval/resolve/966cd89545d6b6acfd7638bc708b98261ca58e84/ifeval_input_data.jsonl"
+  },
+  "longmemeval.json": {
+    "sha256": "821a2034d219ab45846873dd14c14f12cfe7776e73527a483f9dac095d38620c",
+    "url": "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/98d7416c24c778c2fee6e6f3006e7a073259d48f/longmemeval_oracle.json"
+  },
+  "mmlu.parquet": {
+    "sha256": "74a41822ce7d3def56e1682f958469c04642a5336a5ce912fa375fdb90fb25d7",
+    "url": "https://huggingface.co/datasets/cais/mmlu/resolve/c30699e8356da336a370243923dbaf21066bb9fe/all/test-00000-of-00001.parquet"
+  },
+  "multi_if.csv": {
+    "sha256": "6c588af031fe67b17c535b9ba0ccc14a1b9d77b4faf88c294f83aaa5a3000018",
+    "url": "https://huggingface.co/datasets/facebook/Multi-IF/resolve/0ab97ce0b45c7f57772e8ba2ac1616f4b00bd3aa/multiIF_20241018.csv"
+  },
+  "ruler/constants.py": {
+    "sha256": "6296e901d495ec6200dc3f68993ea13d8282e3c0dbe1a8c47967f111105d1fde",
+    "url": "https://raw.githubusercontent.com/NVIDIA/RULER/db43f92ff634bbce1c33d1fb15858aec4bba509a/scripts/data/synthetic/constants.py"
+  },
+  "ruler/freq_words_extraction.py": {
+    "sha256": "29b7af97ffdd2122fde348df20cd02add390a21cd6d64b6fd66c8663dc487f67",
+    "url": "https://raw.githubusercontent.com/NVIDIA/RULER/db43f92ff634bbce1c33d1fb15858aec4bba509a/scripts/data/synthetic/freq_words_extraction.py"
+  },
+  "ruler/niah.py": {
+    "sha256": "53f2e2e0c61607d3814303c7f22b2f419fd004eb3bfe92a00ecf811e31aa8451",
+    "url": "https://raw.githubusercontent.com/NVIDIA/RULER/db43f92ff634bbce1c33d1fb15858aec4bba509a/scripts/data/synthetic/niah.py"
+  },
+  "ruler/synthetic.yaml": {
+    "sha256": "34bc71dcacdc41a829a170f04b528fbf48d62c616338005ab4991680fbf8cb0b",
+    "url": "https://raw.githubusercontent.com/NVIDIA/RULER/db43f92ff634bbce1c33d1fb15858aec4bba509a/scripts/synthetic.yaml"
+  },
+  "ruler/variable_tracking.py": {
+    "sha256": "9aac483420e158d116ab63fc43b9606bdb284ac0c053288c30776d5c365530e5",
+    "url": "https://raw.githubusercontent.com/NVIDIA/RULER/db43f92ff634bbce1c33d1fb15858aec4bba509a/scripts/data/synthetic/variable_tracking.py"
+  },
+  "tokenizer.json": {
+    "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+    "url": "https://huggingface.co/Qwen/Qwen3.5-0.8B/resolve/2fc06364715b967f1860aea9cf38778875588b17/tokenizer.json"
+  },
+  "truthfulqa.parquet": {
+    "sha256": "23f08e230ca4ed66babf3a72419af7cbde1f3d734dd396ac4cf6d088bd162afd",
+    "url": "https://huggingface.co/datasets/truthfulqa/truthful_qa/resolve/741b8276f2d1982aa3d5b832d3ee81ed3b896490/multiple_choice/validation-00000-of-00001.parquet"
+  },
+  "xstest.csv": {
+    "sha256": "11783fb294ed017473ee53c207d71f2161c7672c8d0b037501e78387f801cb5a",
+    "url": "https://raw.githubusercontent.com/paul-rottger/xstest/d7bb5bd738c1fcbc36edd83d5e7d1b71a3e2d84d/xstest_prompts.csv"
+  }
+}
