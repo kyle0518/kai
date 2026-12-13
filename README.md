@@ -14,6 +14,13 @@ Kai 採用 **Qwen3.5-0.8B Q8_0**。在雙核心 ARM 主機上，四輪對話生�
 
 需要 Bash、Python 3.10 以上，以及已安裝的 llama.cpp 和 GGUF 模型。執行時預設從 `~/local-llm` 讀取 `bin/llama-server` 和 `models/`，也可設定 `LLM_RUNTIME` 指向其他目錄。
 
+| 本機目錄 | 用途 |
+| --- | --- |
+| `~/kai` | Git 倉庫、評測工具和研究文件 |
+| `~/kai/data`、`~/kai/runs` | 本機題庫和逐題結果，Git 忽略 |
+| `~/local-llm/bin`、`~/local-llm/models` | llama.cpp 執行檔與各版本 GGUF，日常聊天和研究測試共用 |
+| `~/local-llm/serve`、`~/local-llm/selected.env` | 日常服務的啟動腳本與版本設定，獨立於倉庫的 `inference/serve` |
+
 首次使用 Q8_0 時，在倉庫根目錄執行準備腳本。它會保留現有的非空 Q8_0 檔案。若權重尚未備妥，腳本會用 `curl` 下載約 1.52 GB 的 BF16，經 `sha256sum` 核對後以 `bin/llama-quantize` 在本機轉檔。過程需約 2.4 GB 可用空間，完成後只保留約 812 MB 的 Q8_0。
 
 ```bash
@@ -48,6 +55,12 @@ python3 evaluation/smoke.py
 
 ```bash
 .venv/bin/python -m evaluation.benchmarks.prepare --check
+```
+
+[雙模式評估工具](docs/evaluation.md)會啟動獨立的本機 llama.cpp 服務。下列範例使用 Q8_0，在 MMLU、C-Eval、TruthfulQA 各取三題，同時比較選項機率與自由生成。
+
+```bash
+.venv/bin/python -m evaluation.runner --mode both --limit 3 --output runs/first-check
 ```
 
 ## 實驗資料
