@@ -2,7 +2,7 @@
 import hashlib
 import json
 
-from .benchmarks import chat
+from .benchmarks import chat, focus
 from .benchmarks.sources import ROOT, digest
 from .grading import CHOICE
 
@@ -13,17 +13,23 @@ CHAT = ('kai_chat', 'kai_basic')
 SIZES = {'quick': 10, 'standard': 30, 'full': 60}
 
 
+def examples(name, suite):
+    return focus.examples(name) if suite == 'focus' else chat.examples(name)
+
+
 def catalog(suite):
     if suite == 'legacy':
         path = ROOT / 'v01/manifest.json'
         return json.loads(path.read_text()), digest(path)
-    if suite != 'chat':
+    if suite not in ('chat', 'focus'):
         raise ValueError(suite)
-    data = {name: list(chat.examples(name)) for name in CHAT}
+    data = {name: list(examples(name, suite)) for name in CHAT}
     sets = {name: dict(count=len(rows), pilot=[q['id'] for q, _ in rows])
             for name, rows in data.items()}
     payload = json.dumps([chat.DIMENSIONS, data], sort_keys=True).encode()
-    return dict(sets=sets), hashlib.sha256(payload).hexdigest()
+    if suite == 'focus':
+        payload += json.dumps(focus.LABELS, sort_keys=True).encode()
+    return dict(sets=sets, suite=suite), hashlib.sha256(payload).hexdigest()
 
 
 def selection(profile, manifest):
@@ -31,8 +37,9 @@ def selection(profile, manifest):
     sets = manifest['sets']
     if 'kai_chat' in sets:
         count = SIZES[profile]
+        basic = count // (10 if manifest['suite'] == 'focus' else 5)
         selected = {name: sets[name]['pilot'][:n] for name, n in
-                    zip(CHAT, (count * 4 // 5, count // 5))}
+                    zip(CHAT, (count - basic, basic))}
     else:
         count = TOTALS[profile]
         names = FULL if profile == 'full' else STANDARD

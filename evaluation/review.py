@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from .benchmarks.chat import DIMENSIONS
+from .benchmarks.focus import LABELS, validate_labels
 from .profiles import catalog
 from .report import load_reviews, report
 from .runner import rows
@@ -22,7 +23,7 @@ def review_queue(folder):
                 results[record['id']] = record
         if not results:
             continue
-        for question, grade in rows(name, full=True):
+        for question, grade in rows(name, full=True, suite=config.get('suite', 'legacy')):
             uid = question['id']
             if uid in results:
                 record = results.pop(uid)
@@ -30,6 +31,8 @@ def review_queue(folder):
                 if name == 'kai_chat':
                     fields = dict(scores=dict.fromkeys(DIMENSIONS), note='', style=config.get('chat_style'),
                                   stops=[call['stop'] for call in record['calls']])
+                    if config['suite'] == 'focus' and grade['group'] in LABELS:
+                        fields['labels'] = [None] * len(question['turns'])
                 yield dict(id=uid, turns=question['turns'], answers=record['answers'],
                            grading=grade, **fields)
         if results:
@@ -48,13 +51,16 @@ def interactive(folder):
             if any(row[k] != saved[k] for k in ('turns', 'answers', 'grading', 'style')):
                 raise ValueError('Review does not match ' + row['id'])
             row.update(scores=saved['scores'], note=saved.get('note', ''))
+            if 'labels' in row:
+                row['labels'] = saved['labels']
+                validate_labels(row['grading']['group'], row['labels'])
     if existing:
         raise ValueError('Unmatched review IDs')
     path = folder / 'review.jsonl'
     print('聊天提示　' + (queue[0]['style'] or '無額外系統提示'))
     print('每項 0、1、2 分。0 為明顯失敗，1 為部分達成，2 為達成。')
     for row in queue:
-        if None not in row['scores'].values():
+        if None not in row['scores'].values() and None not in row.get('labels', []):
             continue
         print(f"\n{row['id']}　{row['grading']['group']}")
         for i, (turn, answer) in enumerate(zip(row['turns'], row['answers'], strict=True)):
@@ -69,6 +75,24 @@ def interactive(folder):
             if len(value) == 3 and set(value) <= set('012'):
                 break
         row['scores'] = dict(zip(DIMENSIONS, map(int, value)))
+        if 'labels' in row:
+            group = row['grading']['group']
+            choices = dict(enumerate(LABELS[group], 1))
+            print('　'.join(f'{k} {v}' for k, v in choices.items()))
+            while True:
+                value = input('依序輸入三輪的狀態代號，q 離開 > ').strip()
+                if value == 'q':
+                    return
+                if len(value) != 3 or not set(value) <= set(map(str, choices)):
+                    continue
+                labels = [choices[int(c)] for c in value]
+                try:
+                    validate_labels(group, labels)
+                except ValueError:
+                    print('先入戲才能判為出戲。')
+                    continue
+                row['labels'] = labels
+                break
         row['note'] = input('簡短理由（可留空）> ').strip()
         tmp = path.with_suffix('.tmp')
         tmp.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in queue))
