@@ -10,7 +10,7 @@
 
 | 順序 | 工作 | 交付 |
 |---|---|---|
-| 1 | [準備繁中語料](docs/midtraining.md) | 依繁體用字與正文品質清理各類百科文章。下一批補有授權的自然敘事和訪談，保留每個來源與去重紀錄 |
+| 1 | [準備繁中語料](docs/midtraining.md) | [1B 繁中語料](docs/corpus-1b.md)混合百科和網頁，驗證集獨立保留。下一批優先補授權清楚的自然敘事與訪談 |
 | 2 | Kaggle 上用 Qwen3.5-0.8B-Base 做繁中 mid-training | 可續跑的 checkpoint、驗證 loss、實際 tokens/s 與繁中生成抽查 |
 | 3 | 以教師 API 生成多輪對話示範，蒸餾 SFT | 能入戲、接續劇情與討論不同議題的候選模型 |
 | 4 | [Kai Chat v0.3](docs/evaluation.md) 驗收與 Q8_0 部署 | 與現有聊天模型同題比較，保留原版供回退 |
