@@ -4,12 +4,21 @@
 
 先跑 GPU 通路，再把同一份資料與設定搬到 TPU 做一個更新步。這兩個測試回答的是「資料、loss、accelerator 和 adapter 能否接起來」，不是「微調後有沒有變好」。首輪不要同時改模型、資料與硬體。
 
+## 啟動順序
+
+1. 先從下面準備種子資料。首次驗證不需要取得大型訓練資料。
+2. 在 [GPU smoke](#gpu-smoke) 或 [TPU smoke](#tpu-smoke) 擇一跑一個更新步，檢查輸出後再擴大。建議從 GPU 開始。
+3. 結束試跑後，用 [Full SFT](#full-sft) 切換正式資料並另開 run；要接上原 run 的進度，用 [Resume](#resume)。
+4. 完成後用 [04 評估入口](stages/04-evaluation.md) 與原版同題比較；只有存在具體錯例才考慮 [03 後訓練](stages/03-post-training.md)。
+
 ## 先準備資料
 
-從 repo 根目錄執行：
+從 repo 根目錄執行。資料和輸出都放到 `/kaggle/working`，不需要修改私人輸入裡的唯讀 checkout：
 
 ```bash
-python -m training.prepare_sft --output data/sft-v1
+set -e
+python -m training.prepare_sft --output /kaggle/working/sft-v1
+python -m training.prepare_sft --output /kaggle/working/sft-v1 --check
 ```
 
 內建繁中示範用來驗證流程，並非足以發版的訓練量。正式實驗請匯入授權明確的對話，保存來源和版本，人工抽查自然度、事實及需求達成。任何同源改寫應按情境家族分組，不可跨訓練、驗證和封存測試。不要把舊的 1B 正文 token 當成對話樣本，也不要把封存題交給教師生成教材。[資料與評估](sft-data-eval.md)
@@ -18,9 +27,9 @@ python -m training.prepare_sft --output data/sft-v1
 
 私人 repo 用你自己的授權方式取用，或把程式與資料作為私人輸入掛載。避免在 Notebook cell、輸出或 repo 中放入 token。第一次下載 [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 需要網路；若 Notebook 不開網路，先將權重和依賴準備為私人輸入。輸出資料夾放在可寫的 `/kaggle/working`，不要寫入唯讀輸入。
 
-以下使用 Bash；在 Notebook 請將每段命令放進 `%%bash` cell，先 `cd` 到專案根目錄。不同 cell 不會保留 shell 變數。若專案掛在唯讀目錄，將上方資料輸出與下文 `data/sft-v1` 一起改成 `/kaggle/working/sft-v1`。`--train` 和 `--validation` 必須指向同一批資料，並保留 `manifest.json`。預設使用這個[固定版本](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc)；離線可在訓練、檢查及評估都加 `--model /kaggle/input/你的模型目錄`，目錄必須包含原始 safetensors、設定、tokenizer 和聊天模板。
+以下使用 Bash；在 Notebook 請將每段命令放進 `%%bash` cell，第一行是 `%%bash`，接著 `cd` 到專案根目錄。不同 cell 不會保留 shell 變數。`--train` 和 `--validation` 必須指向同一批資料，並保留 `manifest.json`。預設使用這個[固定版本](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc)；離線可在訓練、檢查及評估都加 `--model /kaggle/input/你的模型目錄`，目錄必須包含原始 safetensors、設定、tokenizer 和聊天模板。
 
-### GPU：保留映像中的 CUDA PyTorch
+### GPU smoke
 
 先檢查 [Kaggle 映像](https://github.com/Kaggle/docker-python) 實際可見的裝置。以下假設已有相容的 PyTorch（CPU 測試版為 2.9.0），不要安裝 TPU wheel 到 GPU 工作階段。先只做一個完整的 optimizer 更新。
 
@@ -28,14 +37,14 @@ python -m training.prepare_sft --output data/sft-v1
 set -e
 python -m pip install -r training/requirements-sft.txt
 python -c 'import torch; assert torch.cuda.is_available(); print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(), torch.cuda.mem_get_info())'
-python -m training.sft --train data/sft-v1/train.jsonl --validation data/sft-v1/validation.jsonl --dry-run --max-length 256
+python -m training.sft --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl --dry-run --max-length 256
 python -m training.sft \
-  --train data/sft-v1/train.jsonl --validation data/sft-v1/validation.jsonl \
+  --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl \
   --output /kaggle/working/kai-gpu-smoke --device cuda \
   --max-steps 1 --max-length 256 --gradient-accumulation 1
 ```
 
-### TPU：獨立環境、單裝置、實驗性
+### TPU smoke
 
 另開 [Kaggle TPU v5e-8](https://www.kaggle.com/product-announcements/607202) 或其他受支援的 TPU runtime，確認目前帳號有可選硬體。這裡採 [TorchTPU](https://docs.cloud.google.com/tpu/docs/pytorch-on-tpu) 原生 PyTorch 後端，不混用[已棄用的 PyTorch/XLA](https://docs.pytorch.org/xla/release/r2.9/)。下列安裝組合使用 Linux x86-64、Python 3.12。先裝 PyTorch CPU wheel 是為避免安裝 CUDA 依賴；運算裝置仍必須是 TPU。不必先初始化 JAX 或 TensorFlow。
 
@@ -46,13 +55,51 @@ py=/tmp/kai-tpu-env/bin/python
 "$py" -m pip install torch==2.12.0 --index-url https://download.pytorch.org/whl/cpu
 "$py" -m pip install torch_tpu==0.3.0 libtpu==0.0.54 -r training/requirements-sft.txt
 "$py" -c 'import torch, torch_tpu; print(torch.__version__, torch.tpu.get_device_properties()); print(torch.ones(1, device="tpu", dtype=torch.bfloat16).cpu())'
+"$py" -m training.sft --help
 "$py" -m training.sft \
-  --train data/sft-v1/train.jsonl --validation data/sft-v1/validation.jsonl \
+  --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl \
   --output /kaggle/working/kai-tpu-smoke --device tpu \
   --max-steps 1 --max-length 256 --gradient-accumulation 1
 ```
 
 這是單一裝置 eager 訓練，不是 8 顆晶片的分散式版本。先驗證 BF16 tensor，再驗證混合注意力前後向、optimizer 更新、adapter 寫出。若執行環境或 Gated DeltaNet 算子不相容，記錄硬體、套件版本、第一個錯誤與 traceback，改跑 GPU 基線。這兩個模式都不會靜默切換成 CPU。評估可把 TPU 輸出中的 `adapter/` 作為私人輸入掛到另一次 GPU session。
+
+### Resume
+
+下面接 GPU 試跑的第 1 步；原設定不變，只把總更新步上限改為第 2 步。續跑一定寫新目錄。若改用下次 session 的私人掛載，把 `--resume` 換成該掛載的完整 checkpoint 路徑。
+
+```bash
+set -e
+python -m training.sft \
+  --train /kaggle/working/sft-v1/train.jsonl \
+  --validation /kaggle/working/sft-v1/validation.jsonl \
+  --device cuda --max-length 256 --gradient-accumulation 1 --max-steps 2 \
+  --resume /kaggle/working/kai-gpu-smoke/checkpoint.pt \
+  --output /kaggle/working/kai-gpu-resume
+```
+
+換到 TPU 時要在 TPU 環境呼叫 Python，保持相同精度與腳本；不要用 GPU FP16 checkpoint 在 TPU BF16 強行恢復。換精度、資料或底模時開新實驗。
+
+### Full SFT
+
+把正式授權、審核並切好的 `train.jsonl`、`validation.jsonl`、`manifest.json` 一起放到 `/kaggle/working/sft-v2`；見[準備正式教材](sft-data-eval.md#2-準備正式教材)。建議從同一底模開始，不接 smoke 的 optimizer。以下假設 GPU 套件已安裝：
+
+```bash
+set -e
+data=/kaggle/working/sft-v2
+run=/kaggle/working/kai-sft-v2
+python -m training.prepare_sft --check --output "$data"
+python -m training.sft --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
+  --max-length 512 --dry-run
+python -m training.sft --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
+  --device cuda --output "$run" --max-length 512 --epochs 1 \
+  --method rslora --rank 16 --alpha 8 --learning-rate 1e-4 \
+  --batch-size 1 --gradient-accumulation 16 --save-every 50
+python -m evaluation.sft --device cuda --profile quick \
+  --adapter "$run/adapter" --output /kaggle/working/kai-sft-v2-eval
+```
+
+若 `--dry-run` 報樣本太長，先看出錯行、評估合理上下文並重切資料或調整 `--max-length`，不要把答案裁掉。完整實驗請保存 `run.json`、`metrics.jsonl`、`checkpoint.pt`、`summary.json`、`adapter/` 及獨立評估資料夾。
 
 ### 如何判斷跑完
 

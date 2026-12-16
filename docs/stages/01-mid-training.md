@@ -4,6 +4,36 @@
 
 **狀態：有 0.8B 時期的正文處理、稽核與索引工具；沒有把 2B 全文續訓宣稱為已實作。** 對話主線先用 [Qwen3.5-2B 指令版](https://huggingface.co/Qwen/Qwen3.5-2B) 微調。只有錯例顯示詞彙、閱讀或語體是瓶頸，才走這條較貴的支線。它不能直接修復「懂題意卻答非所問」或讓模型記得跨次對話。
 
+## 入口與目前狀態
+
+先選下面其中一條備料路徑。命令從 repo 根目錄執行；正文依賴可透過 `python -m pip install -r training/requirements.txt` 安裝。這一步**只備料，不更新權重**。
+
+| 現況 | 要執行的入口 | 需要的檔案 |
+|---|---|---|
+| 從乾淨環境準備百科 | 按[來源與環境](../midtraining.md#資料來源與環境)下載固定分片和 tokenizer，再跑 `python -m training.prepare`、`python -m training.prepare --check --sample 3`。需要移轉再跑 `python -m training.package`。 | 已授權的原始 Parquet 分片及原版分詞器；輸出在 `data/zh-tw/prepared/wiki-zh-hant-v1/` |
+| 已有 1B v2 | 把成品解壓到 `data/zh-tw/prepared/kai-zh-hant-1b-v2/`，跑 `python -m training.refill --check` 和 `python -m training.preview --v2 --count 3` | `manifest.json`、`train.u32`、`validation.u32` 和兩份 Parquet 索引 |
+| 重建 1B v2 | 依 [v1 重建](../corpus-1b.md#重建)和 [v2 清理步驟](../corpus-1b-v2.md#操作)逐步執行，不把 1B 重建排成 SFT 的必要條件 | 固定來源、原版分詞器、暫存與磁碟空間 |
+
+**只想先把 2B 聊天跑起來：** 跳到 [02 SFT](02-sft.md)，不要把 `.u32` 餵給 `training.sft`。
+
+## 外接 2B 續訓後交接到 SFT
+
+本階段沒有 repo 內建的 2B 正文訓練命令。要跑研究組 B1/B2，請在 GPU 環境以 [Transformers Causal LM／Trainer](https://huggingface.co/docs/transformers/en/tasks/language_modeling) 為入口，另外準備正文訓練腳本和分組資料：
+
+1. 使用 [Qwen3.5-2B-Base 固定快照](https://huggingface.co/Qwen/Qwen3.5-2B-Base/tree/b1485b2fa6dfa1287294f269f5fb618e03d52d7c)。正文 loader 可沿用本 repo 的 `training.qwen.load_model(model, revision, dtype=...)` 取文字權重；分詞用 `AutoTokenizer.from_pretrained(model, revision=..., trust_remote_code=False)`，不是 SFT 的 `load_tokenizer`。Base 的[原始 tokenizer 設定](https://huggingface.co/Qwen/Qwen3.5-2B-Base/blob/b1485b2fa6dfa1287294f269f5fb618e03d52d7c/tokenizer_config.json)以 `<|endoftext|>` 結束正文，SFT 以 `<|im_end|>` 結束助理回合，兩者不能混用。
+2. 用已審核、分割的正文重新分詞，先以單篇切片準備 `input_ids`、`attention_mask` 和 `labels`。在 padding 位置用 `-100`，不要把真實文件末尾的 EOS 一起遮掉；若 PAD 和 EOS 共用 ID，要按 attention mask 判斷。Trainer 的首次驗證設定 `max_steps=1`，核對 next-token loss 有限、存檔重載可復現，再開始下方 0.25M token 小實驗。不要把對話 SFT 的末輪遮罩套到正文。
+3. 交接時另存可獨立載入的 safetensors 權重與設定（正文 LoRA 要先合併到**同一 Base**並做等價性驗證）。保留同一詞表及 token IDs，為 **SFT 專用的副本**設定官方相容模板，把 `tokenizer.eos_token` 設為已存在的 `<|im_end|>`，再以 `tokenizer.save_pretrained(...)` 存進該副本。不要覆蓋正文 checkpoint，也不要從指令版拷貝模型設定檔。如果詞表、模板或權重有缺漏，停止並回頭修正。
+
+以已準備 [02 的對話資料](02-sft.md) 和剛匯出的本機副本實跑交接預檢：
+
+```bash
+python -m training.sft --model /path/to/2b-midtrain-chat-snapshot \
+  --train data/sft-v1/train.jsonl --validation data/sft-v1/validation.jsonl \
+  --max-length 512 --dry-run
+```
+
+已用固定版的官方 Base tokenizer 驗證：正文 EOS 是 248044；副本切成 248046 後，Kai 模板檢查和一筆助理回合的編碼能通過。上方預檢只載入 tokenizer、檢查資料與監督 token，不會驗證模型權重。成功後去掉 `--dry-run`，按 [02](02-sft.md) 加上裝置及新輸出目錄做一次更新。不要用 `--resume` 讀取正文訓練的 optimizer。
+
 ## 1. 做能歸因的比較
 
 | 組別 | 權重 → 訓練 | 回答的問題 |

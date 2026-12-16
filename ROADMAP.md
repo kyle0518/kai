@@ -6,15 +6,15 @@
 
 **主實驗先做 00 → 02 → 04。** 以同一版 2B 指令模型為對照，先驗證少量、可追溯的繁中示範是否改善口語和對話狀態。只有觀察到明確瓶頸才加 01 或 03。既有 0.8B 的 ARM 部署留作獨立的產品對照，不拿不同尺寸模型之間的落差當微調效果。
 
-| 階段與文件 | 何時啟動 | 產物與是否繼續的判準 | 本版狀態 |
-|---|---|---|---|
-| 00 [固定基準與題庫](docs/stages/04-evaluation.md) | 任何訓練前 | 固定模型 revision、模板、解碼、評測版與算力預算。先測原版，保存逐題回答。 | 可執行 |
-| 01 [語言適應 / Mid-training](docs/stages/01-mid-training.md) | 指令微調後仍持續混用簡體、語域不合，或另測 Base 起點 | 2B 分詞稽核、正文留出 loss、一般能力回歸；同一 SFT 後仍比直接微調好才保留。 | 既有正文處理；2B 續訓是研究支線 |
-| 02 [多輪示範 / SFT](docs/stages/02-sft.md) | 預設首輪 | 審核過的對話、訓練／驗證分割、rsLoRA 或 LoRA adapter、可續跑 checkpoint；先驗證 loss、遮罩與重載。 | 可執行，硬體需在目標 runtime 驗證 |
-| 03 [偏好、蒸餾與 RL](docs/stages/03-post-training.md) | SFT 後有重複錯誤，且能定義可信偏好或可驗證回饋 | 先做低成本對照，再投入取樣；用獨立題檢查獎勵是否真的對應使用者需求。 | 條件式研究計畫，非現成訓練器 |
-| 04 [盲評、回歸與部署](docs/stages/04-evaluation.md) | 每個候選版本 | 原版與 adapter 同題比較、人工判讀；通過後再驗證量化版本、延遲、記憶體和回退。 | HF 比較與既有 Kai Chat 可執行；完整發版門檻待實測 |
+| 階段與文件 | 何時啟動 | 入口與交付 |
+|---|---|---|
+| 00 [固定基準與題庫](docs/stages/04-evaluation.md#可執行入口) | 訓練前 | `python -m evaluation.sft`，不給 adapter。保存原版逐題回答及版本、模板、解碼設定。 |
+| 01 [語言適應 / Mid-training](docs/stages/01-mid-training.md#入口與目前狀態) | 指令微調後仍持續混用字體、語域不合，或另測 Base 起點 | `training.prepare`／`training.refill --check` 備料、稽核。**2B 正文續訓需外接 Trainer**；同樣 SFT 後仍比直接微調好才保留。 |
+| 02 [多輪示範 / SFT](docs/stages/02-sft.md) | 預設首輪 | `training.prepare_sft` → `training.sft`。交付 PEFT adapter、可續跑 checkpoint 和監督 token／loss。先走 [GPU 單步驗證](docs/kaggle-sft.md#gpu-smoke)，再視需要試 [TPU](docs/kaggle-sft.md#tpu-smoke)。 |
+| 03 [偏好、蒸餾與 RL](docs/stages/03-post-training.md#start-post-training) | SFT 有重複錯誤，且能定義可信回饋 | 以同一 SFT checkpoint 建對照。可走本 repo 的 SFT 對照入口；**蒸餾／DPO／RLVR 需外接**，按該頁方法及資料契約。 |
+| 04 [盲評、回歸與部署](docs/stages/04-evaluation.md#可執行入口) | 每個候選版本 | `evaluation.sft --adapter ...`、複核後 `--report-only`。通過後再驗證等量化版本、延遲、記憶體與回退。 |
 
-[資料與評測指令](docs/sft-data-eval.md) · [Kaggle 操作](docs/kaggle-sft.md)。下方保留原本的 0.8B 工程路線和研究筆記；其中的參數、預估量與實績不代表新版 2B 的結果。
+[README 快速通路](README.md#快速通路一個-gpu-更新步) · [資料與評測指令](docs/sft-data-eval.md) · [Kaggle GPU／TPU 環境與續跑](docs/kaggle-sft.md)。下方保留 0.8B 工程路線和研究筆記；其中的參數、預估量與實績不代表新版 2B 的結果。
 
 ## 歷史路線：0.8B 與 ARM
 

@@ -1,6 +1,6 @@
 # 2B 對話資料與配對評估
 
-[階段總表](../ROADMAP.md) · [Kaggle 訓練](kaggle-sft.md) · [評估與發版標準](stages/04-evaluation.md)
+[README 快速通路](../README.md#快速通路一個-gpu-更新步) · [階段總表](../ROADMAP.md) · [Kaggle 訓練](kaggle-sft.md) · [評估與發版標準](stages/04-evaluation.md)
 
 從 repo 根目錄執行。資料清理、核對、題庫預覽、人工評分重算及下列單元測試只需 Python 3.10+。實際分詞與模型生成另需 [訓練環境](kaggle-sft.md)。
 

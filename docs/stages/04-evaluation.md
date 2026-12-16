@@ -4,6 +4,26 @@
 
 這也是 **00 基準**。先凍結比較方法、測原版，再啟動訓練。目標是讓能回答的題目獲得有用的繁體中文回答；有答案、沒說「不能」或文字看似繁中，都不等於答得好。必要時坦白資訊不足，不能為了降低拒答率而捏造事實。
 
+## 可執行入口
+
+先依 [Kaggle GPU 指引](../kaggle-sft.md#gpu-smoke)準備 PyTorch 與評估依賴。評估不做權重更新，也不需要 TPU；若 adapter 是在 TPU 訓練的，保留該次 run 的 `run.json` 及 `adapter/` 一起移到 CPU／CUDA 機器。兩次都用同一模型 revision、profile、裝置精度與解碼上限。若傳 `--model /path/to/snapshot` 或 `--revision ...`，基準和配對 run 都用相同選項。
+
+```bash
+# 00：只確認題目和次數時，不需權重或 GPU。
+python -m evaluation.sft --dry-run --profile quick
+# 正式基準：請先保存未微調的回答。
+python -m evaluation.sft --device cuda --profile quick --output runs/baseline-2b
+
+# 04：同一份底模先停用、再啟用已產生的 adapter。
+python -m evaluation.sft --device cuda --profile quick \
+  --adapter runs/sft-smoke/adapter --output runs/eval-smoke
+
+# 完成 runs/eval-smoke/review.jsonl 的盲評後重算，不重新載入模型。
+python -m evaluation.sft --report-only --output runs/eval-smoke
+```
+
+以 [README 的 02 smoke](../../README.md#快速通路一個-gpu-更新步) 輸出為例；正式評估把 `--adapter` 改成正式訓練的輸出。研讀 `report.md` 和 `summary.json` 前先確定 `config.json` 中的模型與 adapter 摘要正確。未評的人工欄位是「—」，不是零誤拒。兩份 Kai Chat review 檔與基準／adapter 停用行為詳見[盲評步驟](../sft-data-eval.md#4-盲評與重算)。
+
 ## A. 已提供的評測
 
 | 觀測面向 | 資料、輸入與判讀 | 用途 |
