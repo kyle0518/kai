@@ -2,6 +2,8 @@
 
 [階段計畫與參數](stages/02-sft.md) · [資料及評估](sft-data-eval.md) · [訓練入口](../training/sft.py)
 
+已登入 Kaggle CLI、想直接推私人 Notebook？請走 [自動打包與提交](kaggle-cli.md)。這一頁是手動在 Notebook 操作的對照指引。
+
 先跑 GPU 通路，再把同一份資料與設定搬到 TPU 做一個更新步。這兩個測試回答的是「資料、loss、accelerator 和 adapter 能否接起來」，不是「微調後有沒有變好」。首輪不要同時改模型、資料與硬體。
 
 ## 啟動順序

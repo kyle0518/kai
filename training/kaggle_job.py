@@ -1,0 +1,264 @@
+"""Run a single Kai Kaggle job from settings JSON. Performs no Kaggle API calls."""
+import argparse
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from .qwen import MODEL_ID, MODEL_REVISION
+
+ROOT = Path(__file__).resolve().parents[1]
+KAGGLE_ROOT = Path('/kaggle')
+REQ = ROOT / 'training/requirements-sft.txt'
+TPU_TORCH = 'torch==2.12.0+cpu'
+TPU_DEPS = ['torch_tpu==0.3.0', 'libtpu==0.0.54']
+POSITIVE = {'batch_size': 1, 'epochs': 1, 'rank': 16, 'alpha': 8, 'save_every': 50}
+OPTIONAL_POSITIVE = ('max_steps', 'max_length', 'gradient_accumulation')
+PATHS = ('data', 'model', 'resume', 'wheelhouse')
+DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None, method='rslora',
+                learning_rate=1e-4, seed=42, evaluate=False, install_dependencies=True,
+                **POSITIVE, **dict.fromkeys((*PATHS, *OPTIONAL_POSITIVE)))
+
+
+def child_of(path, root):
+    return path != root and path.is_relative_to(root)
+
+
+def normalize_settings(raw, root=KAGGLE_ROOT):
+    """Validate config and apply defaults without touching files or devices."""
+    if not isinstance(raw, dict):
+        raise ValueError('Settings must be a JSON object')
+    if unknown := raw.keys() - DEFAULTS.keys():
+        raise ValueError(f'Unknown job settings: {", ".join(sorted(unknown))}')
+    cfg = {**DEFAULTS, **raw}
+    if type(cfg['version']) is not int or cfg['version'] != 1:
+        raise ValueError('Expected settings version 1')
+    if cfg['device'] not in ('cuda', 'tpu') or cfg['mode'] not in ('smoke', 'train'):
+        raise ValueError('Set device to cuda or tpu, and mode to smoke or train')
+    for key in ('evaluate', 'install_dependencies'):
+        if type(cfg[key]) is not bool:
+            raise ValueError(f'{key} must be a boolean')
+    if cfg['evaluate'] and cfg['device'] == 'tpu':
+        raise ValueError('Run paired evaluation separately on CUDA/CPU for a TPU adapter')
+    if cfg['wheelhouse'] is not None and not cfg['install_dependencies']:
+        raise ValueError('wheelhouse requires install_dependencies=true')
+    if cfg['method'] not in ('rslora', 'lora'):
+        raise ValueError('method must be rslora or lora')
+    for key in (*POSITIVE, *OPTIONAL_POSITIVE):
+        value = cfg[key]
+        if value is None and key in OPTIONAL_POSITIVE:
+            continue
+        if type(value) is not int or value < 1:
+            raise ValueError(f'{key} must be a positive integer')
+    if type(cfg['seed']) is not int or not 0 <= cfg['seed'] < 2**32:
+        raise ValueError('seed must be a nonnegative 32-bit integer')
+    lr = cfg['learning_rate']
+    if type(lr) not in (int, float) or not 0 < lr < math.inf:
+        raise ValueError('learning_rate must be positive and finite')
+    working, inputs = root / 'working', root / 'input'
+    mode = cfg['mode']
+    if mode == 'train' and not cfg['data']:
+        raise ValueError('mode=train requires a prepared data directory, not the built-in smoke seed')
+    if cfg['output'] is None:
+        cfg['output'] = str(working / ('kai-' + cfg['device'] + '-' + mode))
+    for key in (*PATHS, 'output'):
+        value = cfg[key]
+        if key != 'output' and value is None:
+            continue
+        allowed = (working,) if key == 'output' else (working, inputs)
+        if not isinstance(value, str) or not value or any(c in value for c in '\r\n\x00'):
+            raise ValueError(f'{key} must be an absolute mounted path')
+        path = Path(value)
+        if '..' in path.parts or not any(child_of(path, prefix) for prefix in allowed):
+            raise ValueError(f'{key} must be inside {" or ".join(map(str, allowed))}')
+        cfg[key] = str(path)
+    if cfg['max_length'] is None:
+        cfg['max_length'] = 256 if mode == 'smoke' else 512
+    if cfg['gradient_accumulation'] is None:
+        cfg['gradient_accumulation'] = 1 if mode == 'smoke' else 16
+    if cfg['max_steps'] is None and mode == 'smoke':
+        cfg['max_steps'] = 1
+    return cfg
+
+
+def read_settings(path):
+    def no_duplicates(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f'Duplicate settings key: {key}')
+            result[key] = value
+        return result
+    return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=no_duplicates)
+
+
+def check_paths(cfg, kaggle_root):
+    working = kaggle_root / 'working'
+    out = Path(cfg['output'])
+    if not working.is_dir() or not child_of(out.resolve(), working.resolve()):
+        raise ValueError(f'Output must resolve inside writable {working}')
+    if out.exists() or out.is_symlink():
+        raise FileExistsError(f'Use a new output directory: {out}')
+    for key in PATHS:
+        if cfg[key] is None:
+            continue
+        p = Path(cfg[key])
+        if not (p.is_file() if key == 'resume' else p.is_dir()):
+            raise FileNotFoundError(f'{key} is not mounted: {p}')
+
+
+def execute(argv, env):
+    subprocess.run(list(map(str, argv)), cwd=ROOT, env=env, check=True)
+
+
+def python_runtime(cfg, temp, env):
+    """Retain CUDA-enabled torch for GPU; use an independent TorchTPU venv."""
+    if not cfg['install_dependencies']:
+        return sys.executable
+    cuda = cfg['device'] == 'cuda'
+    venv = temp / 'venv'
+    cmd = [sys.executable, '-m', 'venv']
+    if cuda:
+        cmd.append('--system-site-packages')
+    execute([*cmd, venv], env)
+    python = venv / 'bin/python'
+    pip = [python, '-m', 'pip', '--disable-pip-version-check', 'install', '--no-cache-dir']
+    wheelhouse = cfg['wheelhouse']
+    source = ['--no-index', '--find-links', wheelhouse] if wheelhouse else []
+    if not cuda:
+        execute([*pip, *(source or ['--index-url', 'https://download.pytorch.org/whl/cpu']),
+                 TPU_TORCH], env)
+    execute([*pip, *source, '-r', REQ, *([] if cuda else TPU_DEPS)], env)
+    return python
+
+
+def preflight(python, cfg, env):
+    # The child Python sees the installed versions; the Notebook needs no imports.
+    check = """
+from importlib.metadata import version
+from pathlib import Path
+import sys
+
+for line in Path(sys.argv[2]).read_text().splitlines():
+    line = line.strip()
+    if not line or line.startswith('#'):
+        continue
+    name, expected = line.split('==')
+    if version(name) != expected:
+        raise RuntimeError(f'{name} must be {expected}; found {version(name)}')
+import torch
+if sys.argv[1] == 'cuda':
+    if not torch.cuda.is_available():
+        raise RuntimeError('CUDA unavailable: choose a GPU accelerator in kernels push')
+    print(f'CUDA {torch.version.cuda} / {torch.cuda.get_device_name()} / Torch {torch.__version__}')
+    print(torch.ones(1, device='cuda').cpu())
+else:
+    import torch_tpu
+    print(f'Torch {torch.__version__} / torch_tpu {version("torch-tpu")} / libtpu {version("libtpu")}')
+    print(torch.tpu.get_device_properties())
+    print(torch.ones(1, device='tpu', dtype=torch.bfloat16).cpu())
+from transformers import Qwen3_5ForCausalLM
+from peft import PeftModel
+"""
+    execute([python, '-c', check, cfg['device'], REQ], env)
+
+
+def train_job(python, cfg, data, out, env):
+    args = ['--train', data / 'train.jsonl', '--validation', data / 'validation.jsonl',
+            '--max-length', cfg['max_length']]
+    if cfg['model']:
+        args.extend(('--model', cfg['model']))
+    execute([python, '-m', 'training.sft', *args, '--dry-run'], env)
+    for key in ('device', 'max_steps', 'epochs', 'gradient_accumulation', 'batch_size',
+                'method', 'rank', 'alpha', 'learning_rate', 'save_every', 'seed', 'resume'):
+        if cfg[key] is not None:
+            args.extend(('--' + key.replace('_', '-'), cfg[key]))
+    execute([python, '-m', 'training.sft', *args, '--output', out / 'train'], env)
+    required = ('run.json', 'summary.json', 'metrics.jsonl', 'checkpoint.pt',
+                'adapter/adapter_config.json', 'adapter/adapter_model.safetensors',
+                'adapter/chat_template.jinja', 'adapter/tokenizer.json')
+    if missing := [f for f in required if not (out / 'train' / f).is_file()]:
+        raise RuntimeError(f'Trainer did not write expected outputs: {missing}')
+    summary = read_settings(out / 'train/summary.json')
+    if not (summary['step'] > summary['start_step']
+            and summary['supervised_tokens_this_run'] > 0
+            and all(math.isfinite(summary[k])
+                    for k in ('validation_loss_before', 'validation_loss_after'))):
+        raise RuntimeError('Training completed without a verifiable update')
+    return summary
+
+
+def run(cfg, kaggle_root=KAGGLE_ROOT):
+    check_paths(cfg, kaggle_root)
+    out = Path(cfg['output'])
+    out.mkdir(parents=True)
+    record = dict(settings=cfg, model=cfg['model'] or MODEL_ID,
+                  revision=None if cfg['model'] else MODEL_REVISION)
+
+    def mark(phase, status='running', **info):
+        record.update(phase=phase, status=status, updated=datetime.now(timezone.utc).isoformat(), **info)
+        tmp = out / '.job.json.tmp'
+        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False) + '\n',
+                       encoding='utf-8')
+        tmp.replace(out / 'job.json')
+        print(f'Kai Kaggle job: {phase} / {status}', flush=True)
+
+    mark('prepare')
+    env = os.environ.copy()
+    env.setdefault('TOKENIZERS_PARALLELISM', 'false')
+    if cfg['model']:
+        env['HF_HUB_OFFLINE'] = '1'
+    scratch = kaggle_root / 'temp'
+    try:
+        with TemporaryDirectory(prefix='kai-job-', dir=scratch if scratch.is_dir() else None) as tmp:
+            temp = Path(tmp)
+            # Do not include the snapshot/cache, environment or seed in notebook outputs.
+            env.setdefault('HF_HOME', str(temp / 'hf'))
+            data = Path(cfg['data']) if cfg['data'] else temp / 'seed-data'
+            if cfg['data'] is None:
+                execute([sys.executable, '-m', 'training.prepare_sft', '--output', data], env)
+            execute([sys.executable, '-m', 'training.prepare_sft', '--check', '--output', data], env)
+            if not all((data / f).is_file() for f in ('train.jsonl', 'validation.jsonl')):
+                raise ValueError('Use reviewed train/validation splits, not unreviewed candidates')
+            mark('environment')
+            python = python_runtime(cfg, temp, env)
+            preflight(python, cfg, env)
+            mark('train')
+            summary = train_job(python, cfg, data, out, env)
+            if cfg['evaluate']:
+                mark('evaluate', training=summary)
+                model = ['--model', cfg['model']] if cfg['model'] else []
+                execute([python, '-m', 'evaluation.sft', *model, '--device', 'cuda',
+                         '--adapter', out / 'train/adapter', '--output', out / 'eval'], env)
+                if not (out / 'eval/summary.json').is_file():
+                    raise RuntimeError('Evaluation did not write a summary')
+            mark('done', 'complete', training=summary)
+    except (Exception, KeyboardInterrupt) as exc:
+        # Leave completed artifacts and the last stage in the Notebook's output/logs.
+        mark(record['phase'], 'failed', error=type(exc).__name__)
+        raise
+    return record
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--settings', type=Path, required=True, help='job JSON from the launcher')
+    parser.add_argument('--validate-only', action='store_true',
+                        help='print resolved defaults without installing or downloading anything')
+    args = parser.parse_args(argv)
+    try:
+        cfg = normalize_settings(read_settings(args.settings))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    if args.validate_only:
+        print(json.dumps(cfg, ensure_ascii=False, indent=2, allow_nan=False))
+        return cfg
+    return run(cfg)
+
+
+if __name__ == '__main__':
+    main()

@@ -31,7 +31,7 @@
 
 ## 2.3　從檢查到可續跑
 
-先依 [Kaggle 安裝與單步測試](../kaggle-sft.md) 準備套件。以下是本機／可寫 checkout 的 Bash 範例；每次換新的輸出目錄。在 Kaggle 可直接使用該頁以 `/kaggle/working` 為輸出路徑的命令。
+可先用 [Kaggle CLI 打包與提交](../kaggle-cli.md) 走單步、正式訓練或續跑。若在 Notebook 手動執行，先依 [Kaggle 安裝與單步測試](../kaggle-sft.md) 準備套件。以下是本機／可寫 checkout 的 Bash 範例；每次換新的輸出目錄。在 Kaggle 可直接使用該頁以 `/kaggle/working` 為輸出路徑的命令。
 
 ```bash
 python -m training.prepare_sft --output data/sft-v1
