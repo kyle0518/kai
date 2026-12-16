@@ -61,6 +61,14 @@ python3 -m evaluation.review runs/chat-01 --interactive
 
 Quick 有 9 段聊天，Standard（預設）有 27 段，Full 有 54 段。每次都在本機獨立啟動 Q8_0。常識會自動判分，聊天可逐段評分並儲存進度。詳見[操作與評分示例](docs/evaluation.md)。原 v0.2 用 `--suite chat`，或用 [v0.1 公開題庫與記憶診斷](docs/benchmarks.md)（`--suite legacy`）。
 
+## Qwen3.5-2B 繁中對話微調
+
+先用既有指令版 **Qwen3.5-2B** 建立基準，再加 LoRA，確認繁中用語、正常請求的直答率及多輪狀態追蹤是否改善。原本的 0.8B ARM 部署、Kai Chat 與 1B 正文語料流程維持不變。1B 正文語料屬於 mid-training，不直接當成對話 SFT 教材。
+
+- [2B 分階段規劃與決策標準](ROADMAP.md)
+- [Kaggle GPU／TPU 操作與驗收](docs/kaggle-sft.md)
+- [對話資料格式與評測](docs/sft-data-eval.md)
+
 ## 繁中 mid-training 資料
 
 目前使用 [1B v2 清理補量版](docs/corpus-1b-v2.md)。[v1 來源與 Kaggle 讀取範例](docs/corpus-1b.md)涵蓋百科和四個網頁來源。下方命令只處理其中的百科資料。
