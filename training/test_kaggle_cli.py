@@ -71,8 +71,21 @@ class BuildTests(unittest.TestCase):
         self.assertNotIn('kaggle', self.read(cli.CODE_FILE)['metadata'])
         self.assertFalse(self.read('kai-plan.json')['job']['install_dependencies'])
 
+    def test_experimental_bundle_contains_full_reproducible_settings(self):
+        flags = self.build('--architecture', 'loop', '--architecture-layers', '8,9,10,11',
+                           '--loop-repeats', '2', '--evaluate')
+        plan = self.read('kai-plan.json')
+        self.assertEqual(flags['machine_shape'], 'NvidiaTeslaT4')
+        self.assertEqual(plan['job']['architecture'], 'loop')
+        self.assertEqual(plan['job']['architecture_layers'], [8, 9, 10, 11])
+        self.assertEqual(plan['job']['loop_repeats'], 2)
+        self.assertIn('training/architecture.py', plan['code_files'])
+        self.assertIn('training/architecture_config.py', plan['code_files'])
+
     def test_refuse_inconsistent_settings(self):
         for args in (('--device', 'tpu', '--accelerator', 'NvidiaTeslaT4'),
+                     ('--device', 'tpu', '--architecture', 'moe'),
+                     ('--architecture', 'loop', '--architecture-layers', '8,11'),
                      ('--device', 'tpu', '--evaluate'),
                      ('--mode', 'train'),
                      ('--model', '/kaggle/input/qwen'),

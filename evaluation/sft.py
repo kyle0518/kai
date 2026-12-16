@@ -10,6 +10,7 @@ import re
 from time import perf_counter
 
 from training import qwen
+from training.architecture_config import read_architecture
 from training.prepare_sft import digest, file_hash
 from training.zh_tw import HAN, SIMPLIFIED
 from . import runner
@@ -35,23 +36,29 @@ class HFEngine:
         dtype = (torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8
                  else torch.float16) if device == 'cuda' else torch.float32
         self.device = torch.device(device)
+        self.dtype = dtype
+        self.model_name = args.model
+        self.adapter = args.adapter
+        architecture = read_architecture(args.adapter) if args.adapter else {'architecture': 'dense'}
+        self.architecture = architecture if architecture['architecture'] != 'dense' else None
+        self.variant = 'base'
+        self.use_cache = not (self.architecture and self.architecture['architecture'] == 'loop')
         self.tokenizer = qwen.load_tokenizer(args.model, args.revision)
-        model = qwen.load_model(args.model, args.revision, dtype=dtype)
-        revision = qwen.revision_for(args.model, args.revision)
+        revision = self.revision = qwen.revision_for(args.model, args.revision)
         self.info = dict(weights=args.model, revision=revision, device=device, dtype=str(dtype),
                          transformers=version('transformers'), torch=version('torch'),
-                         template_sha256=hashlib.sha256(self.tokenizer.chat_template.encode()).hexdigest(),
-                         context=model.config.max_position_embeddings)
+                         template_sha256=hashlib.sha256(self.tokenizer.chat_template.encode()).hexdigest())
         local = Path(args.model)
         if local.is_dir():
             self.info['snapshots'] = {p.name: file_hash(p) for p in local.iterdir()
                                       if p.suffix in {'.json', '.safetensors', '.jinja'}}
         if args.adapter:
-            from peft import PeftModel
-
             cfg = json.loads((args.adapter / 'adapter_config.json').read_text(encoding='utf-8'))
-            if cfg.get('peft_type') != 'LORA' or cfg.get('bias') != 'none' or cfg.get('modules_to_save'):
-                raise ValueError('Expected a LoRA-only Kai adapter with unmodified base weights')
+            allowed = {'kai_router'} if self.architecture and self.architecture['architecture'] == 'moe' else set()
+            modules = cfg.get('modules_to_save') or []
+            if (cfg.get('peft_type') != 'LORA' or cfg.get('bias') != 'none'
+                    or not isinstance(modules, list) or set(modules) != allowed):
+                raise ValueError('This Kai adapter must save only LoRA and, for MoE, its kai_router')
             if revision and (cfg.get('base_model_name_or_path') != args.model or
                              cfg.get('revision') not in (None, revision)):
                 raise ValueError('Adapter and base model/revision do not match')
@@ -62,11 +69,49 @@ class HFEngine:
                     raise ValueError('Training and evaluation chat templates do not match')
                 if signature.get('snapshots') and signature['snapshots'] != self.info.get('snapshots'):
                     raise ValueError('Local base checkpoint differs from the training snapshot')
+                trained_arch = signature.get('architecture')
+                if isinstance(trained_arch, dict) and trained_arch.get('architecture') == 'dense':
+                    trained_arch = None
+                if trained_arch != self.architecture:
+                    raise ValueError('Adapter architecture does not match the training run')
             self.info.update(adapter=str(args.adapter), adapter_sha256=file_hash(
                 args.adapter / 'adapter_model.safetensors'), adapter_config_sha256=digest(cfg),
                 peft=version('peft'))
-            model = PeftModel.from_pretrained(model, str(args.adapter), is_trainable=False)
+        if self.architecture:
+            self.info.update(architecture=self.architecture, generation_use_cache=self.use_cache)
+
+        # Preserve dense PEFT's one-load toggle. Research comparisons need the real unmodified
+        # dense checkpoint, not the same modified network with its adapter disabled.
+        model = self._load_stock()
+        self.info['context'] = model.config.max_position_embeddings
+        if self.adapter and not self.architecture:
+            model = self._load_adapter(model)
         self.model = model.to(self.device).eval()
+
+    def _load_stock(self):
+        return qwen.load_model(self.model_name, self.revision, dtype=self.dtype)
+
+    def _load_adapter(self, model):
+        from peft import PeftModel
+        return PeftModel.from_pretrained(model, str(self.adapter), is_trainable=False)
+
+    def select_experiment_variant(self, name):
+        if not self.architecture or name not in ('base', 'adapter'):
+            raise ValueError('Expected a paired experimental variant')
+        if name == self.variant:
+            return
+        # Drop the preceding device allocation before rebuilding on the same device.
+        self.model = None
+        if self.device.type == 'cuda':
+            import torch
+            torch.cuda.empty_cache()
+        model = self._load_stock()
+        if name == 'adapter':
+            from training.architecture import apply_architecture
+            cfg = {k: v for k, v in self.architecture.items() if k != 'version'}
+            model = self._load_adapter(apply_architecture(model, **cfg))
+        self.model = model.to(self.device).eval()
+        self.variant = name
 
     def infer(self, req, options, generate):
         import torch
@@ -79,7 +124,7 @@ class HFEngine:
         tokenizer = self.tokenizer
         stops = [tokenizer.eos_token_id, tokenizer.pad_token_id]
         config = GenerationConfig(do_sample=False, num_beams=1, max_new_tokens=req['max_tokens'],
-                                  use_cache=True, eos_token_id=stops, pad_token_id=stops[-1])
+                                  use_cache=self.use_cache, eos_token_id=stops, pad_token_id=stops[-1])
         for i, text in enumerate(req['turns']):
             history.append(dict(role='user', content=text))
             rendered = qwen.render_prompt(tokenizer, history)
@@ -204,8 +249,17 @@ def report(folder):
                 stream.write(json.dumps(row, ensure_ascii=False) + '\n')
     stats = {name: summarize(list(items.values())) for name, items in records.items()}
     summary = dict(metrics=stats)
+    architecture = cfg['engine'].get('architecture')
+    if architecture:
+        summary['architecture'] = architecture
+        summary['generation_use_cache'] = cfg['engine']['generation_use_cache']
     lines = ['# Kai · Qwen3.5 繁中對話診斷', '', '題目是開發集，非發版成績。人工欄位只計已複核題；— 表示尚無評分。',
              '', '| 指標 | ' + ' | '.join(records) + ' |', '| --- |' + ' ---: |' * len(records)]
+    if architecture:
+        lines[2:2] = [f"原始 dense 文字主幹 vs. {architecture['architecture']}＋微調權重；"
+                      '這不是同架構關掉 LoRA 的比較。',
+                     'Loop 首版兩組都不使用生成快取。耗時不可拿去宣稱已達部署效能。'
+                     if architecture['architecture'] == 'loop' else '', '']
     for metric, title in TITLES.items():
         cells = [s[metric] for s in stats.values()]
         lines.append('| ' + title + ' | ' + ' | '.join(f'{a}/{b}' if b else '—' for a, b in cells) + ' |')
@@ -254,7 +308,11 @@ def run(engine, args):
     for name in variants:
         dest = folder / name
         (dest / 'cases').mkdir(parents=True, exist_ok=True)
-        context = engine.model.disable_adapter() if name == 'base' and args.adapter else nullcontext()
+        if engine.info.get('architecture'):
+            engine.select_experiment_variant(name)
+            context = nullcontext()
+        else:
+            context = engine.model.disable_adapter() if name == 'base' and args.adapter else nullcontext()
         with context:
             for i, (req, grade) in enumerate(cases()):
                 path = dest / 'cases' / f'{i:03}.json'
@@ -286,7 +344,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', default=qwen.MODEL_ID)
     parser.add_argument('--revision', help='Hub revision (default pinned for Qwen/Qwen3.5-2B)')
-    parser.add_argument('--adapter', type=Path, help='also evaluate this local PEFT adapter')
+    parser.add_argument('--adapter', type=Path, help='evaluate this local PEFT adapter (includes Kai architecture metadata)')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     parser.add_argument('--profile', choices=runner.SIZES, help='also run Kai Chat v0.3 per model')

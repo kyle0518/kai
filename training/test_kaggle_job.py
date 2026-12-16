@@ -62,6 +62,19 @@ class KaggleJobTests(unittest.TestCase):
             with self.subTest(input_=input_), self.assertRaisesRegex(ValueError, error):
                 self.config(**input_)
 
+    def test_architecture_commands_are_canonical_and_tpu_fails_closed(self):
+        baseline = self.config()
+        self.assertEqual(job.architecture_args(baseline), [])
+        loop = self.config(architecture='loop', architecture_layers='8,9', loop_repeats=3)
+        self.assertEqual(self.config(**loop), loop)
+        self.assertEqual(job.architecture_args(loop),
+                         ['--architecture', 'loop', '--architecture-layers', '8,9', '--loop-repeats', 3])
+        moe = self.config(architecture='moe', architecture_layers=[11], moe_experts=2)
+        self.assertEqual(job.architecture_args(moe),
+                         ['--architecture', 'moe', '--architecture-layers', '11', '--moe-experts', 2])
+        with self.assertRaisesRegex(ValueError, 'require CUDA'):
+            self.config(device='tpu', architecture='loop')
+
     def test_runtime_keeps_cuda_and_finds_offline_tpu_wheels(self):
         with patch.object(job, 'execute') as called:
             python = job.python_runtime(self.config(), self.root / 'temp', {})
@@ -106,7 +119,15 @@ class KaggleJobTests(unittest.TestCase):
 
         snapshot = self.root / 'input/tiny'
         tiny_model(snapshot)
-        cfg = self.config(model=str(snapshot), install_dependencies=False, evaluate=True, max_length=1024)
+        for architecture in ('dense', 'loop', 'moe'):
+            with self.subTest(architecture=architecture):
+                self.check_worker_artifacts(snapshot, architecture)
+
+    def check_worker_artifacts(self, snapshot, architecture):
+        cfg = self.config(model=str(snapshot), install_dependencies=False, evaluate=True,
+                          max_length=512, architecture=architecture,
+                          architecture_layers='0' if architecture != 'dense' else None,
+                          output=str(self.root / 'working' / architecture))
         commands = []
         execute = job.execute
 
@@ -131,11 +152,17 @@ class KaggleJobTests(unittest.TestCase):
                           'training.sft', 'training.sft', 'evaluation.sft'])
         out = Path(cfg['output'])
         self.assertEqual({p.name for p in out.iterdir()}, {'train', 'eval', 'job.json'})
-        self.assertTrue((out / 'train/adapter/adapter_model.safetensors').is_file())
+        adapter = out / 'train/adapter'
+        self.assertTrue((adapter / 'adapter_model.safetensors').is_file())
+        self.assertEqual(job.read_architecture(adapter)['architecture'], architecture)
         self.assertTrue((out / 'train/checkpoint.pt').is_file())
         self.assertTrue((out / 'eval/review.jsonl').is_file())
+        if architecture != 'dense':
+            self.assertEqual(job.read_settings(out / 'eval/summary.json')['architecture']['architecture'],
+                             architecture)
         self.assertEqual(job.read_settings(out / 'job.json'), record)
         self.assertFalse(any((self.root / 'temp').iterdir()))
+
 
 
 if __name__ == '__main__':

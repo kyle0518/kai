@@ -11,6 +11,7 @@ import random
 from time import perf_counter
 
 from . import prepare_sft, qwen
+from .architecture_config import ARCHITECTURE_FILE, ARCHITECTURES, architecture_settings
 
 # Qwen3.5 has both full-attention and Gated DeltaNet blocks.
 TARGETS = ['q_proj', 'k_proj', 'v_proj', 'o_proj', 'in_proj_qkv', 'out_proj']
@@ -90,12 +91,25 @@ def collate(examples, pad, device):
                 logits_to_keep=tensor(positions), use_cache=False), tensor(labels)
 
 
-def loss_sum(model, batch, pad, device):
+def cross_entropy_sum(logits, labels):
     import torch.nn.functional as F
 
-    inputs, labels = collate(batch, pad, device)
-    logits = model(**inputs).logits
     return F.cross_entropy(logits.flatten(0, 1).float(), labels.flatten(), reduction='sum')
+
+
+def loss_sum(model, batch, pad, device):
+    inputs, labels = collate(batch, pad, device)
+    return cross_entropy_sum(model(**inputs).logits, labels)
+
+
+def moe_terms(model, batch, pad, device):
+    from .architecture import capture_routes, routing_balance
+
+    inputs, labels = collate(batch, pad, device)
+    with capture_routes() as routes:
+        logits = model(**inputs).logits
+    balance, counts = routing_balance(routes, inputs['attention_mask'])
+    return cross_entropy_sum(logits, labels), balance, counts
 
 
 def batches(examples, n):
@@ -135,24 +149,45 @@ def create_model(args, dtype, device, hardware):
     from peft import LoraConfig, TaskType, get_peft_model
 
     base = qwen.load_model(args.model, args.revision, dtype=dtype)
+    settings = args.architecture_config
+    targets, extra_modules = TARGETS.copy(), None
+    if settings['architecture'] != 'dense':
+        from .architecture import ROUTER, apply_architecture, expert_lora_targets
+
+        apply_architecture(base, settings['architecture'], settings['layers'],
+                           settings['repeats'], settings['experts'])
+        if settings['architecture'] == 'moe':
+            expert_targets = expert_lora_targets(base)
+            if len(expert_targets) != 3 * len(settings['layers']) * settings['experts']:
+                raise RuntimeError('Every expert needs gate/up/down LoRA targets')
+            targets.extend(expert_targets)
+            extra_modules = [ROUTER]
     found = {name.split('.')[-1] for name, module in base.named_modules()
              if isinstance(module, torch.nn.Linear)}
     if set(TARGETS) - found:
         raise ValueError(f'Missing Qwen3.5 LoRA targets: {sorted(set(TARGETS) - found)}')
     config = LoraConfig(
-        task_type=TaskType.CAUSAL_LM, target_modules=TARGETS, r=args.rank,
+        task_type=TaskType.CAUSAL_LM, target_modules=targets, r=args.rank,
+        modules_to_save=extra_modules,
         lora_alpha=args.alpha, use_rslora=args.method == 'rslora', lora_dropout=0.0,
         bias='none', revision=args.revision)
     base.config.use_cache = False
     base.activation_checkpointing_enable(activation_checkpointing_kwargs={'use_reentrant': False})
     model = get_peft_model(base, config)
     trainable = {k: p for k, p in model.named_parameters() if p.requires_grad}
-    if not trainable or any('lora_' not in k or p.dtype != torch.float32 for k, p in trainable.items()):
-        raise RuntimeError('Expected only fp32 LoRA weights to be trainable')
+    def supported(name):
+        return 'lora_' in name or (extra_modules and f'.{extra_modules[0]}.modules_to_save.' in name)
+
+    if not trainable or any(not supported(k) or p.dtype != torch.float32 for k, p in trainable.items()):
+        raise RuntimeError('Expected only fp32 LoRA weights and optional MoE routers to be trainable')
+    if extra_modules and sum(f'.{extra_modules[0]}.modules_to_save.' in k
+                             for k in trainable) != len(settings['layers']):
+        raise RuntimeError('Expected one saved trainable router per MoE layer')
     # Count model, gradients and Adam moments. Activations/logits are additional.
     count = sum(p.numel() for p in trainable.values())
     required = sum(p.numel() * p.element_size() for p in model.parameters()) + 12 * count
-    hardware.update(trainable_parameters=count, parameter_and_optimizer_bytes=required)
+    hardware.update(trainable_parameters=count, parameter_and_optimizer_bytes=required,
+                    total_parameters=sum(p.numel() for p in model.parameters()))
     if required >= hardware.get('free_bytes', hardware.get('total_bytes', math.inf)):
         raise RuntimeError('Model and optimizer alone exceed available accelerator memory')
     return model.to(device)
@@ -174,20 +209,32 @@ def validate(model, examples, batch_size, pad, device):
     return total / token_count(examples)
 
 
-def update(model, optimizer, scaler, examples, batch_size, pad, device):
+def update(model, optimizer, scaler, examples, batch_size, pad, device, *, routing=None):
     import torch
+
+    if routing is not None:
+        from .architecture import BALANCE_WEIGHT
 
     model.train()
     count = token_count(examples)
     # Normalize by *all* supervised tokens in the optimizer step, including a short last batch.
     for _ in range(12):
         optimizer.zero_grad(set_to_none=True)
-        total = 0.
+        total, total_balance, total_routes = 0., 0., None
         for group in batches(examples, batch_size):
-            loss = loss_sum(model, group, pad, device) / count
-            total = total + loss.detach()
+            if routing is None:
+                ce = loss_sum(model, group, pad, device) / count
+                loss = ce
+            else:
+                ce, balance, assigned = moe_terms(model, group, pad, device)
+                ce = ce / count
+                balance = balance * (token_count(group) / count)
+                loss = ce + BALANCE_WEIGHT * balance
+                total_balance = total_balance + balance.detach()
+                total_routes = assigned if total_routes is None else total_routes + assigned
+            total = total + ce.detach()
             scaler.scale(loss).backward()
-        if not torch.isfinite(total).item():
+        if not torch.isfinite(total + total_balance).item():
             raise FloatingPointError('Non-finite train loss')
         scaler.unscale_(optimizer)
         norm = torch.nn.utils.clip_grad_norm_(
@@ -197,6 +244,9 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device):
         scaler.step(optimizer)
         scaler.update()
         if scaler.get_scale() >= old_scale:
+            if routing is not None:
+                routing.update(router_balance_loss=total_balance.item(),
+                               route_counts=total_routes.to(torch.int64).tolist())
             return total.item(), norm.item()
         # An FP16 overflow skipped the update. Retry exactly the same examples at lower scale.
     raise FloatingPointError('Persistent FP16 overflow; no optimizer step completed')
@@ -241,6 +291,9 @@ def write_json(path, obj):
 
 
 def run(args):
+    settings = args.architecture_config
+    if settings['architecture'] != 'dense' and args.device == 'tpu':
+        raise ValueError('Loop/MoE research prototypes require CUDA or CPU, not TPU')
     manifest = verify_inputs(args.train, args.validation)
     if not args.dry_run:
         if args.output.exists():
@@ -281,7 +334,17 @@ def run(args):
                      template_sha256=hashlib.sha256(tokenizer.chat_template.encode()).hexdigest(),
                      data=splits, seed=args.seed, batch_size=args.batch_size,
                      gradient_accumulation=args.gradient_accumulation, method=args.method,
-                     rank=args.rank, alpha=args.alpha, targets=TARGETS, lr=args.learning_rate)
+                     rank=args.rank, alpha=args.alpha,
+                     targets=sorted(model.peft_config['default'].target_modules), lr=args.learning_rate)
+    if settings['architecture'] != 'dense':
+        from . import architecture, architecture_config
+
+        signature['architecture'] = settings
+        signature['source_sha256'].update(
+            {Path(f).name: prepare_sft.file_hash(Path(f))
+             for f in (architecture.__file__, architecture_config.__file__)})
+        if settings['architecture'] == 'moe':
+            signature['router_balance_weight'] = architecture.BALANCE_WEIGHT
     start = resume(args.resume, signature, model, optimizer, scaler) if args.resume else 0
     if start >= stop:
         raise ValueError('Nothing to resume: increase --epochs or --max-steps (absolute step cap)')
@@ -303,13 +366,18 @@ def run(args):
                 if epoch * steps_per_epoch + index < start:
                     continue
                 t0 = perf_counter()
-                loss, norm = update(model, optimizer, scaler, examples, args.batch_size, pad, device)
+                routing = {} if settings['architecture'] == 'moe' else None
+                loss, norm = update(model, optimizer, scaler, examples, args.batch_size, pad, device,
+                                    routing=routing)
                 seconds = perf_counter() - t0
                 step += 1
                 n = token_count(examples)
                 tokens += n
                 row = dict(step=step, epoch=epoch + 1, loss=loss, grad_norm=norm,
                            supervised_tokens=n, seconds=seconds, supervised_tokens_per_second=n / seconds)
+                if routing is not None:
+                    row['router_balance_loss'] = routing['router_balance_loss']
+                    row['routing'] = dict(zip(settings['layers'], routing['route_counts'], strict=True))
                 if device.type == 'cuda':
                     row['peak_allocated_bytes'] = torch.cuda.max_memory_allocated()
                 print(json.dumps(row, allow_nan=False), file=log, flush=True)
@@ -324,6 +392,8 @@ def run(args):
     model.save_pretrained(out / 'adapter', state_dict=adapter_state(model),
                           safe_serialization=True, save_embedding_layers=False)
     tokenizer.save_pretrained(out / 'adapter')
+    if settings['architecture'] != 'dense':
+        write_json(out / 'adapter' / ARCHITECTURE_FILE, settings)
     summary = dict(start_step=start, step=step, supervised_tokens_this_run=tokens,
                    validation_loss_before=before, validation_loss_after=after)
     write_json(out / 'summary.json', summary)
@@ -339,6 +409,10 @@ def main(argv=None):
     p.add_argument('--model', default=qwen.MODEL_ID)
     p.add_argument('--revision')
     p.add_argument('--device', choices=('cuda', 'tpu', 'cpu'), default='cuda')
+    p.add_argument('--architecture', choices=ARCHITECTURES, default='dense')
+    p.add_argument('--architecture-layers', help='ascending, zero-indexed layer IDs, e.g. 8,9,10,11')
+    p.add_argument('--loop-repeats', type=int, help='total passes over the loop block (default: 2)')
+    p.add_argument('--moe-experts', type=int, help='experts per selected MoE layer (default: 2)')
     p.add_argument('--method', choices=('rslora', 'lora'), default='rslora')
     p.add_argument('--learning-rate', type=float, default=1e-4)
     p.add_argument('--seed', type=int, default=42)
@@ -354,6 +428,11 @@ def main(argv=None):
     if any(value <= 0 or not math.isfinite(value) for key, value in vars(args).items()
            if type(value) in (int, float) and key != 'seed'):
         p.error('Training sizes and learning rate must be positive and finite')
+    try:
+        args.architecture_config = architecture_settings(
+            args.architecture, args.architecture_layers, args.loop_repeats, args.moe_experts)
+    except ValueError as e:
+        p.error(str(e))
     return run(args)
 
 

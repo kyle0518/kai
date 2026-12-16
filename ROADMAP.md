@@ -13,6 +13,7 @@
 | 02 [多輪示範 / SFT](docs/stages/02-sft.md) | 預設首輪 | `training.prepare_sft` → `training.sft`。交付 PEFT adapter、可續跑 checkpoint 和監督 token／loss。先走 [GPU 單步驗證](docs/kaggle-sft.md#gpu-smoke)，再視需要試 [TPU](docs/kaggle-sft.md#tpu-smoke)。 |
 | 03 [偏好、蒸餾與 RL](docs/stages/03-post-training.md#start-post-training) | SFT 有重複錯誤，且能定義可信回饋 | 以同一 SFT checkpoint 建對照。可走本 repo 的 SFT 對照入口；**蒸餾／DPO／RLVR 需外接**，按該頁方法及資料契約。 |
 | 04 [盲評、回歸與部署](docs/stages/04-evaluation.md#可執行入口) | 每個候選版本 | `evaluation.sft --adapter ...`、複核後 `--report-only`。通過後再驗證等量化版本、延遲、記憶體與回退。 |
+| 05 [架構變更](README.md#05-架構變更研究選配) | 02 的 2B 基準可重載，且有可歸因的推理或任務干擾錯誤 | `training.sft --architecture loop`／`moe`，以及 Kaggle CLI 對應旗標。固定 Loop 不做生成快取，先用一層 Top-1 MoE 測可行性；同一底模與資料跑 dense 對照。 |
 
 [README 快速通路](README.md#快速通路一個-gpu-更新步) · [資料與評測指令](docs/sft-data-eval.md) · [Kaggle CLI 提交](docs/kaggle-cli.md) · [Kaggle GPU／TPU 環境與續跑](docs/kaggle-sft.md)。下方保留 0.8B 工程路線和研究筆記；其中的參數、預估量與實績不代表新版 2B 的結果。
 

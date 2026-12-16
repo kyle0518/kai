@@ -21,7 +21,8 @@ ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTesla
                 'tpu': ('TpuV5E8', 'TpuV6E8')}
 # Do not package .git, auth files, fixtures, notebooks, arbitrary input data, or user outputs.
 RUNTIME = (
-    'training/kaggle_job.py', 'training/prepare_sft.py', 'training/qwen.py',
+    'training/kaggle_job.py', 'training/architecture.py', 'training/architecture_config.py',
+    'training/prepare_sft.py', 'training/qwen.py',
     'training/requirements-sft.txt', 'training/sft.py', 'training/sft_seed.json', 'training/zh_tw.py',
     'evaluation/engine.py', 'evaluation/grading.py', 'evaluation/profiles.py',
     'evaluation/report.py', 'evaluation/runner.py', 'evaluation/sft.py', 'evaluation/smoke.py',
@@ -162,7 +163,9 @@ def build(args):
                     gradient_accumulation=args.gradient_accumulation, batch_size=args.batch_size,
                     method=args.method, rank=args.rank, alpha=args.alpha, learning_rate=args.learning_rate,
                     save_every=args.save_every, seed=args.seed, evaluate=args.evaluate,
-                    install_dependencies=not args.no_install, wheelhouse=args.wheelhouse)
+                    install_dependencies=not args.no_install, wheelhouse=args.wheelhouse,
+                    architecture=args.architecture, architecture_layers=args.architecture_layers,
+                    loop_repeats=args.loop_repeats, moe_experts=args.moe_experts)
     # Normalize once locally to catch bad options without registering a Kaggle job.
     job = normalize_settings(settings)
     archive = package_code()
@@ -236,6 +239,11 @@ def main(argv=None):
     nb.add_argument('--no-install', action='store_true', help='trust preinstalled runtime dependencies')
     nb.add_argument('--wheelhouse', help='mounted folder of compatible dependencies for offline install')
     nb.add_argument('--evaluate', action='store_true', help='include paired Qwen evaluation on CUDA only')
+    nb.add_argument('--architecture', choices=('dense', 'loop', 'moe'), default='dense',
+                    help='experimental loop/moe are CUDA only; defaults to stock dense')
+    nb.add_argument('--architecture-layers', help='comma-separated zero-based text layer indices')
+    nb.add_argument('--loop-repeats', type=int, help='number of visits to the shared Loop block')
+    nb.add_argument('--moe-experts', type=int, help='number of top-1 MoE experts per converted layer')
     nb.add_argument('--method', default='rslora', choices=('rslora', 'lora'))
     nb.add_argument('--learning-rate', type=float, default=1e-4)
     for key, default in (('max-steps', None), ('max-length', None), ('gradient-accumulation', None),

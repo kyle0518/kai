@@ -84,4 +84,26 @@ kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
 - Notebook 的 `job.json` 記錄選項及檢查結果；`train/` 是訓練產物，CUDA 加 `--evaluate` 才有 `eval/`。用 `kernels logs` 看執行，`kernels output` 取結果。
 - 找不到資料先查 Dataset 狀態、掛載及帳號權限。序列太長先做[分詞預檢](sft-data-eval.md#2-準備正式教材)。缺裝置、網路或套件時先修第一個錯誤，不直接開長跑。
 
+
+## 4. Loop 和 MoE
+
+Dense 仍是預設。架構功能是 [05 的研究原型](../README.md#05-架構變更研究選配)，只在 CUDA 路徑提交，不與 TPU 混用。先跑單步，再決定是否用正式資料。
+
+```bash
+owner=YOUR_KAGGLE_USERNAME
+python -m training.kaggle_cli build \
+  --kernel "$owner/kai-loop-smoke" --device cuda \
+  --architecture loop --architecture-layers 8,9,10,11 --loop-repeats 2 \
+  --output runs/kaggle/loop-smoke
+kaggle kernels push -p runs/kaggle/loop-smoke --accelerator NvidiaTeslaT4
+
+python -m training.kaggle_cli build \
+  --kernel "$owner/kai-moe-smoke" --device cuda \
+  --architecture moe --architecture-layers 11 --moe-experts 2 \
+  --output runs/kaggle/moe-smoke
+kaggle kernels push -p runs/kaggle/moe-smoke --accelerator NvidiaTeslaT4
+```
+
+打包前檢查 GPU 配額和 `kai-plan.json`；想先只登記，不運算，用 `--no-run`。跑完需保留 `train/adapter/kai_architecture.json`、adapter 權重和 `train/run.json`。`--evaluate` 可在 CUDA 接配對評估，但 Loop 全程無生成快取較慢，建議先下載 adapter 再跑一輪短評估。MoE 不需要 router 人工標籤；訓練資料留兩種以上任務和獨立驗證家族。
+
 CLI 語法見[官方 kernels 指令](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels.md)與 [Notebook metadata 格式](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels_metadata.md)。本次未替你上傳、執行 Kaggle 或使用配額。

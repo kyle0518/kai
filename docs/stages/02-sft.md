@@ -64,6 +64,8 @@ python -m evaluation.sft --adapter runs/sft-01/adapter --output runs/eval-01
 | `adapter/` | PEFT safetensors、adapter 設定與 tokenizer；不含完整底模或 optimizer。換機評估要提供同一底模。 |
 | `summary.json` | 本次起迄步數、監督 token、更新前後驗證 CE。續跑的「前」是載入 checkpoint 後，不是原版 2B。 |
 
+想做 Loop 或 MoE 請改走 [05 的獨立實驗](../../README.md#05-架構變更研究選配)。不指定架構時，這一章仍跑原本的 dense 微調；不可跨架構續跑 optimizer checkpoint。
+
 ## 2.4　決策次序
 
 | 實驗 | 控制變因 | 進階或停止條件 |
