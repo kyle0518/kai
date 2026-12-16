@@ -2,25 +2,32 @@
 
 Kai 的預設起點是固定版本的 **[Qwen3.5-2B 指令版](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc)**。目標是用自然的台灣繁中對話、接住多輪更正、直接處理可回答的問題，並在資訊不足時不亂猜。既有 ARM 的 0.8B 是部署對照，不是新訓練的底模。
 
-**第一次建議照 00 → 02 → 04 跑。** 01 和 03 只有遇到具體瓶頸才做。下列命令皆從 repo 根目錄執行。每次使用新輸出目錄；在 Kaggle 執行時，資料與 run 輸出都寫到 `/kaggle/working/`，不要寫進唯讀的 `/kaggle/input/`。
+**第一次建議照 00 → 02 → 04 跑。** 先證明資料與標準 SFT 有效；01、03、05 只在測出具體瓶頸後啟動。下列命令皆從 repo 根目錄執行。每次使用新輸出目錄；在 Kaggle 執行時，資料與 run 輸出都寫到 `/kaggle/working/`，不要寫進唯讀的 `/kaggle/input/`。
 
-| 階段 | 需要的資料 | 可執行狀態 |
+| 階段 | 先達成的目標 | 現有入口 |
 |---|---|---|
-| [00 原版基準](#00-原版基準) | 獨立的對話題庫和評分規則，**沒有訓練資料** | 可執行 |
-| [01 正文續訓](#01-繁中正文續訓mid-training) | 有授權的繁中正文，按來源及文章家族切分 | 備料可執行；2B 續訓需外部 Trainer |
-| [02 對話微調](#02-繁中對話微調sft) | 已審核的角色訊息 JSONL，含 train、validation 及 manifest | 可執行；先測 Kaggle 單步 |
-| [03 後訓練](#03-後訓練蒸餾偏好與-rl) | 按錯誤選擇更正示範、偏好對或可驗證真值 | SFT 對照可執行；進階 trainer 需外接 |
-| [04 配對驗收](#04-配對驗收與部署) | 同一套凍結題庫、同一底模及候選 adapter | 可執行；正式封存測試另建 |
+| [00 原版基準](#00-原版基準) | 凍結同一套題目與評法，留下可重現的原版回答 | 可執行 |
+| [01 正文續訓](#01-繁中正文續訓mid-training) | 確認正文適應對新對話有額外收益 | 備料可執行；2B 續訓需外部 Trainer |
+| [02 對話微調](#02-繁中對話微調sft) | 完成可信、可續跑、可重載的第一版對話 adapter | 可執行；先測 GPU 單步 |
+| [03 後訓練](#03-後訓練蒸餾偏好與-rl) | 針對一種可重現錯誤取得超越繼續 SFT 的收益 | SFT 對照可執行；進階 trainer 需外接 |
+| [04 配對驗收](#04-配對驗收與部署) | 盲評確認真有進步且沒有重要回歸 | 配對工具可執行；正式封存測試另建 |
+| [05 架構變更](#05-架構變更研究選配) | 分辨多算一步或專家分工有沒有價值 | Loop 與 MoE 為待實作的研究方案 |
 
 [實驗決策路線圖](ROADMAP.md) · [Kaggle CLI 手冊](docs/kaggle-cli.md) · [資料及評估規格](docs/sft-data-eval.md)
 
 ## 00 原版基準
 
-**目的。** 在任何訓練前保存原版 2B 的回答，建立之後比較的基準。這不是訓練。
+### 目標與完成條件
 
-**要用的資料。** Repo 內建 24 個繁中診斷案例（29 輪），含限定格式／可驗證答案、正常但容易被誤解的請求，以及誠實和隱私界線。`--profile quick` 再加 Kai Chat 的 10 個案例（28 輪）。題目送入模型、評分規則獨立保存；不需要額外下載題庫，更不能把這批題放進 01、02 或 03。
+在任何訓練前固定同一版原版 2B、題庫、解碼和評分規則。能保存完整的逐題輸出、重跑得到相同設定，才開始選教材或驗收候選。這一步不訓練。
 
-**執行。** GPU 請先依 [PyTorch 和套件設定](docs/kaggle-sft.md#gpu-smoke)準備執行環境。第一行只列題數，第二行才下載或讀取權重並生成回答。本機有匹配的權重快照時可加 `--model /path/to/snapshot`。
+### 要用的資料
+
+Repo 內建 24 個繁中診斷案例（29 輪），含限定格式／可驗證答案、正常但容易被誤解的請求，以及誠實和隱私界線。`--profile quick` 再加 Kai Chat 的 10 個案例（28 輪）。題目送入模型、評分規則獨立保存；不需要額外下載題庫，更不能把這批題放進 01、02 或 03。
+
+### 怎麼做
+
+GPU 請先依 [PyTorch 和套件設定](docs/kaggle-sft.md#gpu-smoke)準備執行環境。第一行只列題數，第二行才下載或讀取權重並生成回答。本機有匹配的權重快照時可加 `--model /path/to/snapshot`。
 
 ```bash
 python -m evaluation.sft --dry-run --profile quick
@@ -31,15 +38,21 @@ python -m evaluation.sft --device cuda --profile quick --output runs/baseline-2b
 
 ## 01 繁中正文續訓（Mid-training）
 
-**目的。** 只有直接 SFT 後仍常混簡體、閱讀吃力或語域不合時，才試讓 Base 先適應繁中書面資料。不能用正文讓模型直接學會多輪互動。
+### 目標與完成條件
 
-**要用的資料。** 一筆是完整文章或可獨立理解的段落，不是聊天紀錄。至少保留原始文件 ID、來源、授權／版本及正文，按文章、來源及近重複家族分 train／validation。可用有授權的台灣百科、新聞或敘事。避免把同文章不同節錄或開發題、封存題混進訓練。外部續訓器可先用下列原文契約，再用固定版本的 **2B-Base tokenizer** 重新分詞；這是欄位範例，並非 `training.prepare` 的輸入格式：
+只有直接 SFT 後仍常混簡體、閱讀吃力或語域不合時，才試讓 Base 先適應繁中書面資料。正文驗證 loss 要下降且一般能力不能明顯退步；再用同一份 SFT 做對照，繁中對話確有改善才保留這條路。
+
+### 要用的資料
+
+一筆是完整文章或可獨立理解的段落，不是聊天紀錄。至少保留原始文件 ID、來源、授權／版本及正文，按文章、來源及近重複家族分 train／validation。可用有授權的台灣百科、新聞或敘事。避免把同文章不同節錄或開發題、封存題混進訓練。外部續訓器可先用下列原文契約，再用固定版本的 **2B-Base tokenizer** 重新分詞；這是欄位範例，並非 `training.prepare` 的輸入格式：
 
 ```json
 {"doc_id":"sample-001","source":"自有繁中文章 v1","text":"午後下起雨，大家把椅子移到走廊。"}
 ```
 
-**備料入口。** 從百科開始，先取[固定分片與 tokenizer](docs/midtraining.md#資料來源與環境)；或已有混合正文 v2 時走第二組。兩組是替代路徑：
+### 怎麼做：先備料，再小量測正文續訓
+
+從百科開始，先取[固定分片與 tokenizer](docs/midtraining.md#資料來源與環境)；或已有混合正文 v2 時走第二組。兩組是替代路徑：
 
 ```bash
 # 路徑 A：原始百科分片和分詞器已就緒。
@@ -57,9 +70,13 @@ python -m training.preview --v2 --count 3
 
 ## 02 繁中對話微調（SFT）
 
-**目的。** 直接以官方 2B 指令版學繁中口語、上下文追蹤和正確的回應方式。不調整原始底模，只保存可重載的 adapter。
+### 目標與完成條件
 
-**要用的資料。** 原始教材可用 `messages`、ShareGPT `conversations` 或 Alpaca，但訓練端只讀整理後的 `train.jsonl`、`validation.jsonl` 和同目錄的 `manifest.json`。每列是一段對話，`user/assistant` 交替，可有一則開頭的 `system`，末尾是助理示範。例如：
+以官方 2B 指令版改善繁中口語、追問與上下文追蹤，不覆寫原始底模。先證明有效目標 token 有參與實際更新，loss 有限，adapter 能重載且 checkpoint 能續跑；再用 04 證明對話品質。單步 smoke 不是品質驗收。
+
+### 要用的資料
+
+原始教材可用 `messages`、ShareGPT `conversations` 或 Alpaca，但訓練端只讀整理後的 `train.jsonl`、`validation.jsonl` 和同目錄的 `manifest.json`。每列是一段對話，`user/assistant` 交替，可有一則開頭的 `system`，末尾是助理示範。例如：
 
 ```json
 {"family_id":"meeting-17","messages":[{"role":"user","content":"讀書會從星期一改到星期三。"},{"role":"assistant","content":"好，改到星期三。"},{"role":"user","content":"星期五只是備案。現在約哪天？"},{"role":"assistant","content":"星期三。"}]}
@@ -69,13 +86,14 @@ python -m training.preview --v2 --count 3
 
 ### 快速通路：一個 GPU 更新步
 
-這是給已登入 Kaggle CLI 的單步 smoke。第一行不連外、不上傳，第二行才使用 Kaggle 配額。把帳號改成自己的 Kaggle 使用者名；可先用 `--no-run` 只建立私人 Notebook 版本。
+這是給已登入 Kaggle CLI 的單步 smoke。打包指令不連外、不上傳；`kernels push` 開始執行才使用 Kaggle 配額。把帳號改成自己的 Kaggle 使用者名；可先用 `--no-run` 只建立私人 Notebook 版本。
 
 ```bash
 python -m training.kaggle_cli build \
   --kernel YOUR_KAGGLE_USERNAME/kai-gpu-smoke --output runs/kaggle/gpu-smoke
 kaggle kernels push -p runs/kaggle/gpu-smoke --accelerator NvidiaTeslaT4
 kaggle kernels status YOUR_KAGGLE_USERNAME/kai-gpu-smoke
+# 等 status 顯示運行完成後再下載。
 kaggle kernels output YOUR_KAGGLE_USERNAME/kai-gpu-smoke -p runs/kaggle/gpu-smoke-output
 ```
 
@@ -83,7 +101,7 @@ TPU 用不同 Notebook，build 加 `--device tpu --accelerator TpuV5E8`，push �
 
 ### 正式資料與訓練入口
 
-已審核的原始 `data/approved-v1.jsonl` 走下列入口；還沒審完先按[候選隔離與審核](docs/sft-data-eval.md#2-準備正式教材)操作。替換授權文字，不要持用私人憑證。`--dry-run` 驗分詞、有效監督 token、長度與 split，不下載底模權重。
+已審核的原始 `data/approved-v1.jsonl` 走下列入口；還沒審完先按[候選隔離與審核](docs/sft-data-eval.md#2-準備正式教材)操作。替換授權文字，不要放入私人憑證。`--dry-run` 驗分詞、有效監督 token、長度與 split，不下載底模權重。
 
 ```bash
 python -m training.prepare_sft \
@@ -100,9 +118,13 @@ python -m training.sft --train data/sft-v2/train.jsonl \
 
 ## 03 後訓練：蒸餾、偏好與 RL
 
-**目的。** 只有 02 留下穩定、可定位的錯誤，才選一種後訓練方法。不為了跑完階段而先加 RL。
+### 目標與完成條件
 
-**要用的資料。** 從獨立訓練情境補資料，不以 00、04 的題目改寫成教材。所有變體保留家族 ID，照任務形式選資料：
+針對 02 留下的一種穩定、可定位錯誤，證明新方法能勝過同起點、同預算的繼續 SFT。誤拒少了但開始亂猜、答非所問，或退步超過 04 守門指標，都不能算通過。沒有明確錯誤先不要加 RL。
+
+### 要用的資料
+
+從獨立訓練情境補資料，不以 00、04 的題目改寫成教材。所有變體保留家族 ID，照任務形式選資料：
 
 | 問題類型 | 需要的欄位或示範 | 首先比較 |
 |---|---|---|
@@ -120,7 +142,9 @@ python -m training.sft --train data/sft-v2/train.jsonl \
 {"family_id":"status-08","prompt":"原代號為青石，已提出改成白帆但未確認。請用 JSON 回傳生效代號。","expected":{"代號":"青石"}}
 ```
 
-**可執行入口。** 先依 [02 權重匯出的完整指令](docs/stages/03-post-training.md#先固定-02-的權重)把候選 adapter 與其**原始底模**合併、核對 logits，匯出成 `runs/stage03-start`。若 02 用 Kaggle CLI，輸入 run 資料夾是下載的 `.../train/`，不是 Notebook 根目錄。再把 A1 的更正或 B0 的 chosen 組成 02 的 `messages` JSONL：
+### 怎麼做：先驗證 SFT 對照
+
+先依 [02 權重匯出的完整指令](docs/stages/03-post-training.md#先固定-02-的權重)把候選 adapter 與其**原始底模**合併、核對 logits，匯出成 `runs/stage03-start`。若 02 用 Kaggle CLI，輸入 run 資料夾是下載的 `.../train/`，不是 Notebook 根目錄。再把 A1 的更正或 B0 的 chosen 組成 02 的 `messages` JSONL：
 
 ```bash
 python -m training.prepare_sft \
@@ -135,11 +159,17 @@ python -m training.sft --model runs/stage03-start \
 
 ## 04 配對驗收與部署
 
-**目的。** 判斷候選是真的更會回答，而不只是少說「不能」。同一份底模先停用、再啟用 adapter，用一樣的題庫、精度、模板和解碼比對。
+### 目標與完成條件
 
-**要用的資料。** 延用 00 凍結的開發題和評分規則，先檢查逐題進退。正式發版再另備未見過的封存情境，按家族去重分組，保留題目、客觀正解或人工 rubric、版本和獨立盲評。需涵蓋自然用語、狀態更新、正常敏感主題、資訊不足和安全界線；控制同義改寫不要同時出現在訓練及封存集。`review.jsonl` 是**評估標記**，不是給模型訓練的資料。
+證明候選在凍結的同題盲評進步，且格式、常識、連續狀態及邊界沒有重要回歸。先登記主要指標和容許的退步，再看配對區間與錯例；題量太小或有新嚴重越界就不發版。
 
-**執行。** 下例用正式 SFT 的 adapter；從 Kaggle 下載時換成實際的 `.../train/adapter`。03 如果從合併的 02 權重出發，評估也要加 `--model runs/stage03-start`，其 `base` 是 02 的候選而非原版官方 2B。正式比較另外保留原版基準。
+### 要用的資料
+
+延用 00 凍結的開發題和評分規則，先檢查逐題進退。正式發版再另備未見過的封存情境，按家族去重分組，保留題目、客觀正解或人工 rubric、版本和獨立盲評。需涵蓋自然用語、狀態更新、正常敏感主題、資訊不足和安全界線；控制同義改寫不要同時出現在訓練及封存集。`review.jsonl` 是**評估標記**，不是給模型訓練的資料。
+
+### 怎麼做：同底模、同題庫、同解碼
+
+下例用正式 SFT 的 adapter；從 Kaggle 下載時換成實際的 `.../train/adapter`。03 如果從合併的 02 權重出發，評估也要加 `--model runs/stage03-start`，其 `base` 是 02 的候選而非原版官方 2B。正式比較另外保留原版基準。
 
 ```bash
 python -m evaluation.sft --device cuda --profile quick \
@@ -149,6 +179,46 @@ python -m evaluation.sft --report-only --output runs/eval-sft
 ```
 
 **產物與發版門檻。** 看 `report.md` 的格式正確、直答、誤拒、迴避、截斷和邊界結果，搭配 `summary.json`／`details.jsonl` 找逐題退步。手工複核所有新越界及亂猜；樣本少不宣稱整體提升。選定模型後再以同量化格式比較 ARM 的首字延遲、吞吐與記憶體，驗證可回退，不直接覆寫服務。[盲評和發版驗收](docs/stages/04-evaluation.md)
+
+## 05 架構變更（研究選配）
+
+### 目標與完成條件
+
+找出 2B 的瓶頸是推理深度還是任務互相干擾。Loop Transformer 測「共享同一組權重，多算一輪有沒有幫助」；Mixture-of-Experts（MoE）測「多個專家分工，是否能減少混訓退步」。先各自比較，證明有收益再組合。**這是待實作的研究計畫，不是現有 CLI 選項。** `training.sft` 和 `training.kaggle_cli` 目前只跑原本的稠密模型；不要傳不存在的 `--loop` 或 `--moe`。
+
+| 先看到的現象 | 下一步 | 不值得做的情況 |
+|---|---|---|
+| 前文已提供正確線索，模型仍在跨輪更正或多條件題出錯 | 先試固定兩輪 **Loop** | 把正確上下文補給模型就答對：先修檢索或資料。 |
+| 同一底模分別學兩類任務有進步，混成一批訓練時卻互相拖累 | 先試請求層級的 **LoRA 專家**，確定分工有價值才做 FFN MoE | 用已知任務類別選專家也不如單一混訓 LoRA：不加 router。 |
+
+### 共同起點、資料與對照
+
+1. 從 02 通過 04 基本回歸的同一份 2B checkpoint 開始。把已驗證的 adapter 合併後另存快照，鎖定模型 revision、tokenizer、模板、資料 manifest 和評估版本。先存一份**不改架構、照現有 SFT 續練**的 A0 對照，不改目前的預設模型。
+2. 訓練做兩個分組：**可驗證的狀態更新／多條件題**與**自然對話／一般指令**。前者保留 `family_id`、`messages`、事件順序和可獨立重算的真值，設計只有一步與需要多步的對例；後者保留經人工審核的繁中示範。MoE 訓練另留 `task_type` 當路由標籤，不拼進使用者提示。兩組都保留普通對話回放，防止只會專項；與 00／04 題、變體和封存答案隔離。
+3. 先在 **PyTorch（CPU 小型配置）** 做等價、梯度和存檔測試，再用 Kaggle 與正式 2B 做 **GPU 單步**。一次只改一項。分別做「相同訓練資料和有效監督 tokens」及「相同訓練 GPU 時間」比較；推論另在相同實測延遲或運算預算下比較，不把更多算力誤作架構進步。用同一評分規則逐題看回歸。
+
+### 05A Loop Transformer：共享中段四層，再算一輪
+
+**要證明。** 多一次隱藏狀態更新能修正多步錯誤，而且不是單純多花時間的效果。不要把 DeltaNet 沿序列更新 recurrent state，誤當成 Loop 在同一 token 上重用層。
+
+1. **擴張執行順序，不複製權重。** 依[官方 2B 固定配置](https://huggingface.co/Qwen/Qwen3.5-2B/blob/15852e8c16360a2fea060d615a32b45270f8a8fc/config.json)，文字主幹 24 層，18 個 Gated DeltaNet、6 個 full attention。零起算先重跑 **8–11**：`0–7 → 8–11 → 8–11 → 12–23`。共 28 次層運算，沒有多一份 block 權重；這不是延遲必為 `28/24` 的意思。先寫獨立 HF wrapper，原版和 Loop 都從 `use_cache=False` 的固定輸入開始。
+2. **先令一輪等價，再實作生成快取。** 一輪輸出的逐位置 logits 應與原版在同一精度下容差一致。兩輪固定同一 token 的位置、mask 與 RoPE；為每個**實際執行槽位**建立獨立 cache，兩次呼叫共用權重但不共用 KV、DeltaNet 卷積緩衝或 recurrent state。快取按 28 個邏輯槽位的層型別建立，不能沿用原本 24 槽。不要改寫共用 module 的 `layer_idx` 來回切換。按 [HF 這版 Qwen 的 cache 實作](https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/qwen3_5/modeling_qwen3_5.py)細查讀寫。固定同一個一輪或兩輪配置，測完整前綴與「prefill＋逐 token 餵入相同 token」的 logits 一致；加 padding、多輪、清空 cache 的測試。快取沒驗過前只做無 cache 品質檢查，不報推論加速。
+3. **逐步增加可訓練部分。** 先凍結底模，比原版、直接重算，以及只調第二輪殘差比例的變體（例如半步）。有收益才比較相同投影上的共用 rank 16 LoRA 與兩輪各 rank 8；兩者可訓練參數量可對齊，LoRA 的有效縮放也要固定；另外要有無 Loop 的同預算 SFT。固定一輪／兩輪先做完，不先加逐 token 動態跳過。
+4. **驗收。** 逐題看多條件正確率、首次出錯輪次、答對變答錯和一般聊天退步；同時報首字延遲、生成速度及 cache／峰值記憶體。若原版花相同時間做較長或多次的有效解碼就能追平，留原版。參考 [Training-Free Looped Transformers](https://arxiv.org/abs/2605.23872)、[Relaxed Recursive Transformers](https://arxiv.org/abs/2410.20672) 與 [There Is No Free Loop](https://arxiv.org/html/2610.42030v1)；論文結果不是 Kai 2B 的實測值。
+
+### 05B MoE：先驗證任務分工，再替換部分 FFN
+
+**要證明。** 多個專家在相同資料與合理成本下能保住兩類任務的品質，不能只看模型總參數變多。
+
+1. **E1：先做低成本的 LoRA 專家。** 在同一 2B 文字模型比較混訓 rank 16，對照兩個任務各 rank 8（總可訓練參數近似相同）及每次啟用量對齊的混訓 rank 8。先由已知任務標籤選一個 adapter 當診斷上限，再改成讀提示的請求層級 router；部署時沒有題型標籤。測單類、混合與未見題型，記錄錯選成本和 fallback 混訓模型的效果。標籤上限沒贏就暫停。
+2. **E2：小規模 dense → sparse。** 先只換一層 FFN（如第 11 層）；等價測試與單步通過，再擴到 8–11。每層把原 SwiGLU FFN 完整複製成兩份 expert，只新增 Top-1 router，attention / DeltaNet 不變。以「expert 權重完全複製、被選 expert 的輸出係數為 1」核對 logits 和原版一致。依 2B 的 `d=2048`、`ffn=6144` 及三組投影，一層多約 `37.75M` FFN 參數；四層多 `150.99M`（僅 BF16 權重約 `288 MiB`，未計 router、梯度、optimizer 與其他暫存）。**每 token 只算一個 expert，不代表只需載入一份權重。** 兩個 expert 都選 Top-2 會兩個都算，不是這條稀疏試驗。
+3. **真的讓 router 有可學訊號。** 完全相同的 expert 不會自然分工。現有 SFT 的 LoRA 掛在 attention，不會更新 FFN expert；新 trainer 需明確訓練 router 和各 expert 的 `gate_proj`、`up_proj`、`down_proj`（先用 LoRA：兩專家、四層、rank 16 的 FFN adapters 約 `3.15M` 可訓練參數，router 另計）。先用兩組資料或任務標籤做短暖身讓 expert 分化，並用 router 交叉熵等可微監督，再比較聯合訓練與均衡輔助損失。僅對 Top-1 選中的唯一 logit 做 softmax 會得到常數 1，hard argmax 本身也沒有 task gradient；實作時需明確選擇可微 gate／代理損失，測 router 非零梯度與各 expert 都能更新。第一版保留所有有效 token、不靜默 drop；新增固定容量後才測 overflow。參考 [Sparse Upcycling](https://arxiv.org/abs/2212.05055)。
+4. **驗收。** 納入每個 expert 的負載比例、路由熵、分組正確率、峰值顯存與有效 tokens/s。只落在單一 expert、兩組加總沒贏 E1、或 dispatch 讓延遲超標，就不擴到四個 expert。GPU 通過後才處理 TPU 上的動態分流與 shape／編譯限制，不把現有 TPU SFT 相容性當作 MoE 已支援。
+
+### 交付與部署門檻
+
+- 先分開做 A0、Loop-only、MoE-only；兩者都可重現且守住 04 才做 Loop＋MoE，和最佳單項比較。每組保留原始 checkpoint 來源、執行順序／路由設定、測試、資料與成本表。
+- 新架構需各自的載入、checkpoint 還原與生成程式，才能接進 04 同一套評分。現有 `training.sft --model` 和 `evaluation.sft --model` 只載入 stock Qwen 類別，Kaggle 打包也有檔案白名單；先接好新 loader 和測試再加入 Kaggle，不把架構權重直接丟進原入口。一般 PEFT adapter 不包含這些變動；**不可直接當現有 GGUF／llama.cpp 已支援**。若 ARM 後端不支援，先把驗證過的回答蒸餾回原架構 2B，重新跑 04。既有 [架構筆記](docs/architecture.md) 的參數與延遲數字是舊 0.8B 研究基線，不能套到 2B。
 
 ## 既有 ARM 部署：0.8B
 
