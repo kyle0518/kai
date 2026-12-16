@@ -9,6 +9,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from .architecture_config import architecture_settings, read_architecture
 from .qwen import MODEL_ID, MODEL_REVISION
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +22,7 @@ OPTIONAL_POSITIVE = ('max_steps', 'max_length', 'gradient_accumulation')
 PATHS = ('data', 'model', 'resume', 'wheelhouse')
 DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None, method='rslora',
                 learning_rate=1e-4, seed=42, evaluate=False, install_dependencies=True,
+                architecture='dense', architecture_layers=None, loop_repeats=None, moe_experts=None,
                 **POSITIVE, **dict.fromkeys((*PATHS, *OPTIONAL_POSITIVE)))
 
 
@@ -39,6 +41,12 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         raise ValueError('Expected settings version 1')
     if cfg['device'] not in ('cuda', 'tpu') or cfg['mode'] not in ('smoke', 'train'):
         raise ValueError('Set device to cuda or tpu, and mode to smoke or train')
+    arch = job_architecture(cfg)
+    if arch['architecture'] != 'dense' and cfg['device'] == 'tpu':
+        raise ValueError('Experimental Loop and MoE jobs require CUDA, not TPU')
+    cfg.update(architecture_layers=arch['layers'] if arch['architecture'] != 'dense' else None,
+               loop_repeats=arch['repeats'] if arch['architecture'] == 'loop' else None,
+               moe_experts=arch['experts'] if arch['architecture'] == 'moe' else None)
     for key in ('evaluate', 'install_dependencies'):
         if type(cfg[key]) is not bool:
             raise ValueError(f'{key} must be a boolean')
@@ -83,6 +91,23 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     if cfg['max_steps'] is None and mode == 'smoke':
         cfg['max_steps'] = 1
     return cfg
+
+
+def job_architecture(cfg):
+    return architecture_settings(cfg['architecture'], cfg['architecture_layers'],
+                                 cfg['loop_repeats'], cfg['moe_experts'])
+
+
+def architecture_args(cfg):
+    # Forward only supported, mode-specific options into the ordinary trainer CLI.
+    arch = job_architecture(cfg)
+    kind = arch['architecture']
+    if kind == 'dense':
+        return []
+    args = ['--architecture', kind, '--architecture-layers', ','.join(map(str, arch['layers']))]
+    args.extend(('--loop-repeats', arch['repeats']) if kind == 'loop'
+                else ('--moe-experts', arch['experts']))
+    return args
 
 
 def read_settings(path):
@@ -172,6 +197,7 @@ def train_job(python, cfg, data, out, env):
             '--max-length', cfg['max_length']]
     if cfg['model']:
         args.extend(('--model', cfg['model']))
+    args.extend(architecture_args(cfg))
     execute([python, '-m', 'training.sft', *args, '--dry-run'], env)
     for key in ('device', 'max_steps', 'epochs', 'gradient_accumulation', 'batch_size',
                 'method', 'rank', 'alpha', 'learning_rate', 'save_every', 'seed', 'resume'):
@@ -183,6 +209,9 @@ def train_job(python, cfg, data, out, env):
                 'adapter/chat_template.jinja', 'adapter/tokenizer.json')
     if missing := [f for f in required if not (out / 'train' / f).is_file()]:
         raise RuntimeError(f'Trainer did not write expected outputs: {missing}')
+    arch = job_architecture(cfg)
+    if arch['architecture'] != 'dense' and read_architecture(out / 'train/adapter') != arch:
+        raise RuntimeError('Adapter is missing its matching, validated architecture description')
     summary = read_settings(out / 'train/summary.json')
     if not (summary['step'] > summary['start_step']
             and summary['supervised_tokens_this_run'] > 0

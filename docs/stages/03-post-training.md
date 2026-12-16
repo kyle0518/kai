@@ -10,7 +10,7 @@
 
 ### 先固定 02 的權重
 
-從 repo 根目錄、已裝 [SFT 套件](../kaggle-sft.md#gpu-smoke) 的環境執行。下面範例在 CPU 合併選定 run，讀取其 `run.json` 中的底模與 revision，不透過 `adapter_config.json` 猜模型；FP32 2B 底模權重本身約 7 GiB，需留足額外 RAM 和磁碟空間。離線 weight snapshot 必須仍在原路徑，或在同一環境以等同快照重建。檢查固定提示的下一 token logits 通過才寫新目錄；正式比較仍需做 [04](04-evaluation.md)。
+此合併範例只接受 **dense LoRA**。Loop／MoE 需要架構描述和相應模型重建，不能先合併成原版 dense，不然會失去架構變更。研究模型走 [05 的重載和評估](../../README.md#05-架構變更研究選配)。從 repo 根目錄、已裝 [SFT 套件](../kaggle-sft.md#gpu-smoke) 的環境執行。下面範例在 CPU 合併選定 run，讀取其 `run.json` 中的底模與 revision，不透過 `adapter_config.json` 猜模型；FP32 2B 底模權重本身約 7 GiB，需留足額外 RAM 和磁碟空間。離線 weight snapshot 必須仍在原路徑，或在同一環境以等同快照重建。檢查固定提示的下一 token logits 通過才寫新目錄；正式比較仍需做 [04](04-evaluation.md)。
 
 ```bash
 set -e
@@ -22,9 +22,12 @@ import sys
 import torch
 from peft import PeftModel
 from training import qwen
+from training.architecture_config import read_architecture
 from training.prepare_sft import file_hash
 
 run, out = map(Path, sys.argv[1:])
+if read_architecture(run / "adapter")["architecture"] != "dense":
+    raise ValueError("Only dense LoRA can be merged with this script; keep the research architecture metadata")
 if out.exists():
     raise FileExistsError(f"Use a new output directory: {out}")
 sig = json.loads((run / "run.json").read_text(encoding="utf-8"))["signature"]
