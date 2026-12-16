@@ -4,41 +4,64 @@
 
 Kai 是面向雙核心 ARM 主機的小型語言模型研究專案。我們關注模型能否直接回應有爭議但可回答的問題，並區分不必要的拒答與缺乏證據時的合理保留。同時測量多輪對話的狀態更新、跨次記憶和生成延遲。第一組基準使用 Qwen3.5-0.8B 與 llama.cpp，並與 2B、4B 比較。詳見[效能紀錄](docs/baseline.md)。
 
-## Qwen3.5-2B 繁中對話：從這裡開始
+## Qwen3.5-2B 訓練階段
 
-目標是讓同一個 2B 模型用自然的台灣繁中回應可回答的請求、記住多輪更正，並在缺少證據時誠實保留。**第一輪走 00 → 02 → 04，不必先做 01 或 03。**
+**預設從官方 Qwen3.5-2B 指令版開始。** 第一輪走 **00 → 02 → 04**。01 和 03 是碰到明確瓶頸才做的選配實驗；不必先跑 10 億 token，也不用先上 RL。
 
-| 階段 | 入口 | 輸入 → 產出 |
-|---|---|---|
-| [00 原版基準](docs/stages/04-evaluation.md#可執行入口) | `python -m evaluation.sft`（不帶 `--adapter`） | 官方指令版 2B → 逐題診斷、原始回答和評估設定 |
-| [01 正文適應](docs/stages/01-mid-training.md#入口與目前狀態)（選配） | `python -m training.prepare` 準備百科，或 `python -m training.refill --check` 驗既有混合正文 | 正文與索引 → 可稽核資料；**2B 續訓無內建 runner**，[接法見階段頁](docs/stages/01-mid-training.md#外接-2b-續訓後交接到-sft) |
-| [02 對話 SFT](docs/stages/02-sft.md) | `python -m training.prepare_sft` → `python -m training.sft` | 已審核的多輪對話 → LoRA adapter、可續訓 checkpoint、驗證 loss |
-| [03 後訓練](docs/stages/03-post-training.md#start-post-training)（選配） | 先匯出 02 權重，用 `training.sft --model ...` 跑同預算對照；再按錯誤類型選上游訓練器 | SFT 候選、訓練家族或偏好對 → 新候選；**沒有整合的 DPO／SDFT／RLVR runner** |
-| [04 對照驗收](docs/stages/04-evaluation.md#可執行入口) | `python -m evaluation.sft --adapter ...` | 同一底模加／不加 adapter → 配對診斷、盲評檔和報告，沒有權重更新 |
+### 00：建立原版基準
 
-### 快速通路：一個 GPU 更新步
-
-從 repo 根目錄執行。先切到有 CUDA PyTorch 的環境，依 [Kaggle GPU／TPU 操作指引](docs/kaggle-sft.md) 安裝套件。在 Kaggle 唯讀掛載時，把下列 `data/`、`runs/` 路徑一起改到 `/kaggle/working/`；每次使用新的輸出目錄。
+先測原版的繁中用語、多輪更正、可答問題的直答，以及缺乏資訊時是否會亂猜。把原版結果留著，才能判斷 02 有沒有改善。以下第一行只列題數，第二行才載入模型。
 
 ```bash
-# 00：先保存原版。--dry-run --profile quick 可只列題數，不載入權重。
+python -m evaluation.sft --dry-run --profile quick
 python -m evaluation.sft --device cuda --profile quick --output runs/baseline-2b
+```
 
-# 02：只驗證訓練通路，不是正式訓練量。
+### 01：繁中正文適應（選配）
+
+如果 02 後仍有明顯用語或閱讀瓶頸，再比較正文適應是否有幫助。有既有 1B v2 時跑 `python -m training.refill --check`；從百科開始則按[正文備料](docs/stages/01-mid-training.md#入口與目前狀態)抓固定分片後跑 `python -m training.prepare`。兩者都只處理資料，**不是 2B 訓練命令**。要跑 2B 正文續訓，接[外部 causal-LM Trainer 與權重交接步驟](docs/stages/01-mid-training.md#外接-2b-續訓後交接到-sft)。
+
+### 02：繁中對話 SFT
+
+用有授權、已審核的多輪對話訓練小型 adapter，保留原始底模和可續跑 checkpoint。主程式是 `python -m training.sft`，[完整參數及輸出](docs/stages/02-sft.md)；新手先驗證單步，不用種子資料做正式品質結論。
+
+#### 快速通路：一個 GPU 更新步
+
+本機已登入 Kaggle CLI 時，在 repo 根目錄產生私人 Notebook。第一行**只打包**；第二行才上傳並用配額。把帳號換成自己的 Kaggle 使用者名。
+
+```bash
+python -m training.kaggle_cli build \
+  --kernel YOUR_KAGGLE_USERNAME/kai-gpu-smoke --output runs/kaggle/gpu-smoke
+kaggle kernels push -p runs/kaggle/gpu-smoke --accelerator NvidiaTeslaT4
+```
+
+[CLI 操作、TPU、正式資料、續跑與下載](docs/kaggle-cli.md) · [手動 Kaggle GPU／TPU 環境](docs/kaggle-sft.md)。已有本機 GPU 或想先檢查資料而不提交任務，可直接跑：
+
+```bash
 python -m training.prepare_sft --output data/sft-v1
 python -m training.sft \
   --train data/sft-v1/train.jsonl --validation data/sft-v1/validation.jsonl \
   --device cuda --max-steps 1 --max-length 256 --gradient-accumulation 1 \
   --output runs/sft-smoke
-
-# 04：同一底模先停用、再啟用 adapter，使用一致解碼。
-python -m evaluation.sft --device cuda --profile quick \
-  --adapter runs/sft-smoke/adapter --output runs/eval-smoke
 ```
 
-不帶模型參數會用固定版本的 Qwen3.5-2B，首次實際執行時需要取得權重。只驗通路時，可把 00 換成題目預覽；04 仍會自己跑一次原版。想先只驗資料與分詞，把 02 的訓練命令加上 `--dry-run`；這一步只需 tokenizer。TPU 要另開相容的 TorchTPU runtime、按指引安裝，再把 **訓練**的 `--device cuda` 改為 `--device tpu`；評估仍用 CUDA 或 CPU。CPU 小模型已驗證程式通路，**完整 2B 與 Kaggle GPU／TPU 尚未實跑**，不能從一個更新步或內建 seed 推論品質。
+先依 [GPU 環境](docs/kaggle-sft.md#gpu-smoke)裝套件；只是檢查資料與分詞時加 `--dry-run`。Kaggle TPU 路徑會先辨識裝置，無法用 TPU 不會靜默切回 CPU。
 
-[分階段規劃](ROADMAP.md) · [正式資料準備、配對盲評與重算](docs/sft-data-eval.md)
+### 03：蒸餾、偏好或 RL（選配）
+
+如果 SFT 仍有可重現的錯誤，先從 02 adapter 做[合併與同預算 SFT 對照](docs/stages/03-post-training.md#start-post-training)。再依關鍵失敗選擇外接 SDFT、DPO、GRPO 或 SDPO。前者有可執行範例，進階 trainer **尚未整合至本 repo**；不要把 02 的 optimizer checkpoint 交給別種方法。
+
+### 04：配對評估與部署驗收
+
+用完全相同的底模、題目和解碼，先停用、再啟用 adapter。Kaggle 訓練的 `train/adapter` 從 CLI 下載後，改成其路徑；本機單步結果的命令如下：
+
+```bash
+python -m evaluation.sft --device cuda --profile quick \
+  --adapter runs/sft-smoke/adapter --output runs/eval-smoke
+python -m evaluation.sft --report-only --output runs/eval-smoke
+```
+
+先填 `review.jsonl` 再使用第二行重算人工指標。[資料與盲評](docs/sft-data-eval.md) · [發版門檻與回退](docs/stages/04-evaluation.md) · [路線全表](ROADMAP.md)。小模型已在 CPU 驗證程式通路，正式 2B 品質與實際 Kaggle GPU／TPU 仍須實跑。
 
 ## 既有 ARM 部署：0.8B
 
