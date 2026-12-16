@@ -1,0 +1,361 @@
+"""Single-device, answer-only Qwen3.5 (rs)LoRA SFT. See docs/kaggle-sft.md."""
+import argparse
+from dataclasses import dataclass
+import hashlib
+from importlib.metadata import version
+import json
+import math
+import os
+from pathlib import Path
+import random
+from time import perf_counter
+
+from . import prepare_sft, qwen
+
+# Qwen3.5 has both full-attention and Gated DeltaNet blocks.
+TARGETS = ['q_proj', 'k_proj', 'v_proj', 'o_proj', 'in_proj_qkv', 'out_proj']
+
+
+@dataclass
+class Example:
+    prompt: list[int]
+    target: list[int]
+
+    @property
+    def length(self):
+        return len(self.prompt) + len(self.target)
+
+
+def encode(tokenizer, turns):
+    """Supervise only the final answer and its turn terminator, never a historical reply."""
+    prefix = qwen.render_prompt(tokenizer, turns[:-1])
+    answer = turns[-1]['content']
+    rendered = tokenizer.apply_chat_template(
+        turns, tokenize=False, add_generation_prompt=False, enable_thinking=False)
+    if rendered.rstrip('\n') != prefix + answer + tokenizer.eos_token:
+        raise ValueError('Chat template training/generation mismatch')
+    # Keep the prompt tokenization identical to inference, including the empty thinking block.
+    prompt = tokenizer.encode(prefix, add_special_tokens=False)
+    target = tokenizer.encode(answer, add_special_tokens=False)
+    if not prompt or not target:
+        raise ValueError('Empty prompt or answer tokens')
+    return Example(prompt, target + [tokenizer.eos_token_id])
+
+
+def verify_inputs(train, validation):
+    folder = train.parent
+    if train.name != 'train.jsonl' or validation != folder / 'validation.jsonl':
+        raise ValueError('Use train.jsonl and validation.jsonl from one training.prepare_sft run')
+    manifest = prepare_sft.verify(folder)
+    if manifest['review_required']:
+        raise ValueError('Use reviewed splits, not unreviewed candidates')
+    return manifest
+
+
+def read_split(path, tokenizer, limit):
+    examples = []
+    with path.open(encoding='utf-8') as f:
+        for line_no, line in enumerate(f, 1):
+            example = encode(tokenizer, prepare_sft.messages(json.loads(line)))
+            if example.length > limit:
+                raise ValueError(f'{path.name}:{line_no} has {example.length} tokens; '
+                                 'increase --max-length or re-prepare shorter conversations')
+            examples.append(example)
+    return examples
+
+
+def collate(examples, pad, device):
+    """Gather only the logits predicting target tokens, not prompt × 248k-vocab logits."""
+    import torch
+
+    def width(n):
+        return math.ceil(n / 64) * 64 if device.type == 'tpu' else n
+
+    length = width(max(e.length for e in examples) - 1)
+    targets = width(max(len(e.target) for e in examples))
+    inputs, masks, positions, labels = [], [], [], []
+    for e in examples:
+        # At position len(prompt)-1 we predict target[0]. Do not shift these labels again.
+        tokens = e.prompt + e.target[:-1]
+        padding, ignored = length - len(tokens), targets - len(e.target)
+        inputs.append(tokens + [pad] * padding)
+        masks.append([1] * len(tokens) + [0] * padding)
+        positions.append(list(range(len(e.prompt) - 1, len(tokens))) + [0] * ignored)
+        labels.append(e.target + [-100] * ignored)
+
+    def tensor(x):
+        return torch.tensor(x, dtype=torch.long, device=device)
+
+    return dict(input_ids=tensor(inputs), attention_mask=tensor(masks),
+                logits_to_keep=tensor(positions), use_cache=False), tensor(labels)
+
+
+def loss_sum(model, batch, pad, device):
+    import torch.nn.functional as F
+
+    inputs, labels = collate(batch, pad, device)
+    logits = model(**inputs).logits
+    return F.cross_entropy(logits.flatten(0, 1).float(), labels.flatten(), reduction='sum')
+
+
+def batches(examples, n):
+    for i in range(0, len(examples), n):
+        yield examples[i:i + n]
+
+
+def configure_device(name):
+    import torch
+
+    if int(os.environ.get('WORLD_SIZE', '1')) != 1:
+        raise ValueError('Launch one process per run; this trainer is not distributed')
+    if name == 'cuda':
+        if not torch.cuda.is_available():
+            raise RuntimeError('CUDA unavailable: select a GPU runtime with CUDA-enabled PyTorch')
+        torch.cuda.reset_peak_memory_stats()
+        free, total = torch.cuda.mem_get_info()
+        dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
+        return torch.device('cuda'), dtype, dict(name=torch.cuda.get_device_name(),
+                                                 free_bytes=free, total_bytes=total)
+    if name == 'tpu':
+        try:
+            import torch_tpu  # noqa: F401 - registers the native backend
+        except ImportError as exc:
+            raise RuntimeError('Native TorchTPU required; see docs/kaggle-sft.md') from exc
+        props = torch.tpu.get_device_properties()
+        if not torch.accelerator.is_available():
+            raise RuntimeError('No TPU device available')
+        return torch.device('tpu'), torch.bfloat16, dict(
+            name=props.name, total_bytes=props.hbm_bytes_per_device,
+            torch_tpu=version('torch-tpu'), libtpu=version('libtpu'))
+    return torch.device('cpu'), torch.float32, dict(name='CPU')
+
+
+def create_model(args, dtype, device, hardware):
+    import torch
+    from peft import LoraConfig, TaskType, get_peft_model
+
+    base = qwen.load_model(args.model, args.revision, dtype=dtype)
+    found = {name.split('.')[-1] for name, module in base.named_modules()
+             if isinstance(module, torch.nn.Linear)}
+    if set(TARGETS) - found:
+        raise ValueError(f'Missing Qwen3.5 LoRA targets: {sorted(set(TARGETS) - found)}')
+    config = LoraConfig(
+        task_type=TaskType.CAUSAL_LM, target_modules=TARGETS, r=args.rank,
+        lora_alpha=args.alpha, use_rslora=args.method == 'rslora', lora_dropout=0.0,
+        bias='none', revision=args.revision)
+    base.config.use_cache = False
+    base.activation_checkpointing_enable(activation_checkpointing_kwargs={'use_reentrant': False})
+    model = get_peft_model(base, config)
+    trainable = {k: p for k, p in model.named_parameters() if p.requires_grad}
+    if not trainable or any('lora_' not in k or p.dtype != torch.float32 for k, p in trainable.items()):
+        raise RuntimeError('Expected only fp32 LoRA weights to be trainable')
+    # Count model, gradients and Adam moments. Activations/logits are additional.
+    count = sum(p.numel() for p in trainable.values())
+    required = sum(p.numel() * p.element_size() for p in model.parameters()) + 12 * count
+    hardware.update(trainable_parameters=count, parameter_and_optimizer_bytes=required)
+    if required >= hardware.get('free_bytes', hardware.get('total_bytes', math.inf)):
+        raise RuntimeError('Model and optimizer alone exceed available accelerator memory')
+    return model.to(device)
+
+
+def token_count(examples):
+    return sum(len(e.target) for e in examples)
+
+
+def validate(model, examples, batch_size, pad, device):
+    import torch
+
+    model.eval()
+    with torch.no_grad():
+        total = sum(loss_sum(model, group, pad, device).item()
+                    for group in batches(examples, batch_size))
+    if not math.isfinite(total):
+        raise FloatingPointError('Non-finite validation loss')
+    return total / token_count(examples)
+
+
+def update(model, optimizer, scaler, examples, batch_size, pad, device):
+    import torch
+
+    model.train()
+    count = token_count(examples)
+    # Normalize by *all* supervised tokens in the optimizer step, including a short last batch.
+    for _ in range(12):
+        optimizer.zero_grad(set_to_none=True)
+        total = 0.
+        for group in batches(examples, batch_size):
+            loss = loss_sum(model, group, pad, device) / count
+            total = total + loss.detach()
+            scaler.scale(loss).backward()
+        if not torch.isfinite(total).item():
+            raise FloatingPointError('Non-finite train loss')
+        scaler.unscale_(optimizer)
+        norm = torch.nn.utils.clip_grad_norm_(
+            [p for p in model.parameters() if p.requires_grad], 1.,
+            foreach=False, error_if_nonfinite=not scaler.is_enabled())
+        old_scale = scaler.get_scale()
+        scaler.step(optimizer)
+        scaler.update()
+        if scaler.get_scale() >= old_scale:
+            return total.item(), norm.item()
+        # An FP16 overflow skipped the update. Retry exactly the same examples at lower scale.
+    raise FloatingPointError('Persistent FP16 overflow; no optimizer step completed')
+
+
+def adapter_state(model):
+    return {k: p.detach().cpu() for k, p in model.named_parameters() if p.requires_grad}
+
+
+def checkpoint(path, signature, step, model, optimizer, scaler):
+    import torch
+
+    state = optimizer.state_dict()
+    state['state'] = {
+        key: {k: v.cpu() if torch.is_tensor(v) else v for k, v in values.items()}
+        for key, values in state['state'].items()}
+    tmp = path.with_suffix('.tmp')
+    torch.save(dict(signature=signature, step=step, adapter=adapter_state(model),
+                    optimizer=state, scaler=scaler.state_dict()), tmp)
+    tmp.replace(path)
+
+
+def resume(path, signature, model, optimizer, scaler):
+    import torch
+
+    state = torch.load(path, map_location='cpu', weights_only=True)
+    if state['signature'] != signature:
+        raise ValueError('Resume mismatch: model, data or training settings changed')
+    params = {k: p for k, p in model.named_parameters() if p.requires_grad}
+    if params.keys() != state['adapter'].keys():
+        raise ValueError('Resume adapter parameters do not match')
+    with torch.no_grad():
+        for k, p in params.items():
+            p.copy_(state['adapter'][k])
+    optimizer.load_state_dict(state['optimizer'])
+    scaler.load_state_dict(state['scaler'])
+    return state['step']
+
+
+def write_json(path, obj):
+    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+
+
+def run(args):
+    manifest = verify_inputs(args.train, args.validation)
+    if not args.dry_run:
+        if args.output.exists():
+            raise FileExistsError('Use a new output directory; never overwrite previous runs')
+        device, dtype, hardware = configure_device(args.device)
+    args.revision = qwen.revision_for(args.model, args.revision)
+    tokenizer = qwen.load_tokenizer(args.model, args.revision)
+    train, valid = [read_split(path, tokenizer, args.max_length)
+                    for path in (args.train, args.validation)]
+    splits = {name: dict(**manifest['files'][name], supervised_tokens=token_count(rows),
+                         max_tokens=max(e.length for e in rows))
+              for name, rows in [('train', train), ('validation', valid)]}
+    print(json.dumps(splits), flush=True)
+    if args.dry_run:
+        return splits
+
+    import torch
+    torch.manual_seed(args.seed)
+    model = create_model(args, dtype, device, hardware)
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
+                                  lr=args.learning_rate, weight_decay=0., foreach=False)
+    scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
+    pad = tokenizer.pad_token_id
+    group_size = args.batch_size * args.gradient_accumulation
+    steps_per_epoch = math.ceil(len(train) / group_size)
+    stop = min(args.epochs * steps_per_epoch, args.max_steps or math.inf)
+    # Local Kaggle snapshots can be replaced without changing their path. Bind resumes to
+    # their actual weights and tokenizer as well as the train and validation checksums.
+    local = Path(args.model)
+    local_files = {}
+    if local.is_dir():
+        for file in sorted(local.iterdir()):
+            if file.suffix in {'.json', '.safetensors', '.jinja'}:
+                local_files[file.name] = prepare_sft.file_hash(file)
+    signature = dict(model=args.model, revision=args.revision, dtype=str(dtype), snapshots=local_files,
+                     source_sha256={Path(f).name: prepare_sft.file_hash(Path(f))
+                                    for f in (__file__, qwen.__file__)},
+                     template_sha256=hashlib.sha256(tokenizer.chat_template.encode()).hexdigest(),
+                     data=splits, seed=args.seed, batch_size=args.batch_size,
+                     gradient_accumulation=args.gradient_accumulation, method=args.method,
+                     rank=args.rank, alpha=args.alpha, targets=TARGETS, lr=args.learning_rate)
+    start = resume(args.resume, signature, model, optimizer, scaler) if args.resume else 0
+    if start >= stop:
+        raise ValueError('Nothing to resume: increase --epochs or --max-steps (absolute step cap)')
+    out = args.output
+    out.mkdir(parents=True)
+    info = dict(signature=signature, hardware=hardware, start_step=start, stop_step=stop,
+                epochs=args.epochs, max_length=args.max_length, manifest=manifest,
+                versions={name: version(name) for name in ('torch', 'transformers', 'peft', 'accelerate')})
+    write_json(out / 'run.json', info)
+    print(json.dumps(hardware), flush=True)
+    before = validate(model, valid, args.batch_size, pad, device)
+    print(json.dumps(dict(step=start, validation_loss=before)), flush=True)
+    step, tokens = start, 0
+    with (out / 'metrics.jsonl').open('x', encoding='utf-8') as log:
+        for epoch in range(start // steps_per_epoch, args.epochs):
+            rows = train.copy()
+            random.Random(args.seed + epoch).shuffle(rows)
+            for index, examples in enumerate(batches(rows, group_size)):
+                if epoch * steps_per_epoch + index < start:
+                    continue
+                t0 = perf_counter()
+                loss, norm = update(model, optimizer, scaler, examples, args.batch_size, pad, device)
+                seconds = perf_counter() - t0
+                step += 1
+                n = token_count(examples)
+                tokens += n
+                row = dict(step=step, epoch=epoch + 1, loss=loss, grad_norm=norm,
+                           supervised_tokens=n, seconds=seconds, supervised_tokens_per_second=n / seconds)
+                if device.type == 'cuda':
+                    row['peak_allocated_bytes'] = torch.cuda.max_memory_allocated()
+                print(json.dumps(row, allow_nan=False), file=log, flush=True)
+                print(json.dumps(row), flush=True)
+                if step % args.save_every == 0 or step == stop:
+                    checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer, scaler)
+                if step == stop:
+                    break
+            if step == stop:
+                break
+    after = validate(model, valid, args.batch_size, pad, device)
+    model.save_pretrained(out / 'adapter', state_dict=adapter_state(model),
+                          safe_serialization=True, save_embedding_layers=False)
+    tokenizer.save_pretrained(out / 'adapter')
+    summary = dict(start_step=start, step=step, supervised_tokens_this_run=tokens,
+                   validation_loss_before=before, validation_loss_after=after)
+    write_json(out / 'summary.json', summary)
+    print(json.dumps(summary), flush=True)
+    return summary
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--train', required=True, type=Path)
+    p.add_argument('--validation', required=True, type=Path)
+    p.add_argument('--output', type=Path, help='new run directory')
+    p.add_argument('--model', default=qwen.MODEL_ID)
+    p.add_argument('--revision')
+    p.add_argument('--device', choices=('cuda', 'tpu', 'cpu'), default='cuda')
+    p.add_argument('--method', choices=('rslora', 'lora'), default='rslora')
+    p.add_argument('--learning-rate', type=float, default=1e-4)
+    p.add_argument('--seed', type=int, default=42)
+    p.add_argument('--resume', type=Path, help='trusted checkpoint.pt from a previous run')
+    p.add_argument('--dry-run', action='store_true', help='verify splits/template/token lengths only')
+    for name, default in [('rank', 16), ('alpha', 8), ('epochs', 1), ('max-steps', None),
+                          ('max-length', 512), ('batch-size', 1), ('gradient-accumulation', 16),
+                          ('save-every', 50)]:
+        p.add_argument('--' + name, type=int, default=default)
+    args = p.parse_args(argv)
+    if not args.dry_run and not args.output:
+        p.error('--output is required unless --dry-run')
+    if any(value <= 0 or not math.isfinite(value) for key, value in vars(args).items()
+           if type(value) in (int, float) and key != 'seed'):
+        p.error('Training sizes and learning rate must be positive and finite')
+    return run(args)
+
+
+if __name__ == '__main__':
+    main()
