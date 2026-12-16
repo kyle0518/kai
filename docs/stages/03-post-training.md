@@ -2,7 +2,81 @@
 
 [路線圖](../../ROADMAP.md) · [02 SFT](02-sft.md) · [04 評估](04-evaluation.md)
 
-**狀態：研究規劃，不是現成的 RL 訓練入口。** 先用可重載的 2B SFT adapter 作為起點。每次開實驗都保留「相同算力繼續 SFT」這條對照。模型已達標就停，不為了跑完演算法清單再消耗 Kaggle 配額。
+**狀態：SFT 對照可跑；進階 trainer 待整合。** 先用可重載的 2B SFT adapter 作為起點。每次開實驗都保留「相同算力繼續 SFT」這條對照。模型已達標就停，不為了跑完演算法清單再消耗 Kaggle 配額。
+
+## Start post-training
+
+目前本 repo 能直接跑的是 **A0/A1、B0、C1 的 SFT 對照**，不是 SDFT、DPO 或 RLVR 本身。場景和答案換了，不能用 `--resume` 延續原 optimizer。先將選定的 02 產物匯出成 03 的共同起點，再用新資料、全新的 optimizer 和 adapter 開跑。保留 02 的 `run.json`、`checkpoint.pt`、`adapter/`；不覆寫。
+
+### 先固定 02 的權重
+
+從 repo 根目錄、已裝 [SFT 套件](../kaggle-sft.md#gpu-smoke) 的環境執行。下面範例在 CPU 合併選定 run，讀取其 `run.json` 中的底模與 revision，不透過 `adapter_config.json` 猜模型；FP32 2B 底模權重本身約 7 GiB，需留足額外 RAM 和磁碟空間。離線 weight snapshot 必須仍在原路徑，或在同一環境以等同快照重建。檢查固定提示的下一 token logits 通過才寫新目錄；正式比較仍需做 [04](04-evaluation.md)。
+
+```bash
+set -e
+python - /kaggle/working/kai-sft-v2 /kaggle/working/kai-stage03-start <<'PY'
+import json
+from pathlib import Path
+import sys
+
+import torch
+from peft import PeftModel
+from training import qwen
+from training.prepare_sft import file_hash
+
+run, out = map(Path, sys.argv[1:])
+if out.exists():
+    raise FileExistsError(f"Use a new output directory: {out}")
+sig = json.loads((run / "run.json").read_text(encoding="utf-8"))["signature"]
+for filename, expected in sig.get("snapshots", {}).items():
+    if file_hash(Path(sig["model"]) / filename) != expected:
+        raise ValueError(f"Local base snapshot changed: {filename}")
+base = qwen.load_model(sig["model"], sig["revision"], dtype=torch.float32)
+tok = qwen.load_tokenizer(run / "adapter")
+model = PeftModel.from_pretrained(base, str(run / "adapter"), is_trainable=False).eval()
+prompt = qwen.render_prompt(tok, [{"role": "user", "content": "請用一句話問候。"}])
+inputs = tok(prompt, add_special_tokens=False, return_tensors="pt")
+with torch.no_grad():
+    before = model(**inputs, logits_to_keep=1, use_cache=False).logits.clone()
+    merged = model.merge_and_unload(safe_merge=True).eval()
+    after = merged(**inputs, logits_to_keep=1, use_cache=False).logits
+    torch.testing.assert_close(after, before, rtol=2e-3, atol=2e-3)
+merged.save_pretrained(out)
+tok.save_pretrained(out)
+PY
+```
+
+### 跑低成本的 SFT 對照
+
+先把人工審核的錯例、更好的偏好回覆（`chosen`）或判定器通過的樣本轉為 [SFT 對話格式](../sft-data-eval.md)。三組各用自己的資料目錄和 run。以下以 A1 錯例對照為例；來源聲明須符合實際權利，不要把評估題回流進訓練。先跑一個新更新步，確認起始權重、資料與輸出後才跑正式對照。
+
+```bash
+set -e
+data=/kaggle/working/kai-stage03-a1-data
+model=/kaggle/working/kai-stage03-start
+run=/kaggle/working/kai-stage03-a1-smoke
+python -m training.prepare_sft --input /kaggle/working/a1-reviewed.jsonl \
+  --license '自有或可供微調使用的資料；換成實際授權紀錄' \
+  --confirm-rights --reviewed --output "$data"
+python -m training.sft --model "$model" --train "$data/train.jsonl" \
+  --validation "$data/validation.jsonl" --output "$run" --device cuda \
+  --max-steps 1 --gradient-accumulation 1
+python -m evaluation.sft --model "$model" --adapter "$run/adapter" \
+  --device cuda --output /kaggle/working/kai-stage03-a1-check
+```
+
+此處評估的 `base` 是合併過的 **02 SFT**，不是原版官方 2B。正式實驗另留原版 2B 的 00 紀錄與 02 評估；不同分支用相同資料比例、解碼、評估題及實測時間預算比較。
+
+### 進階入口（上游 TRL，尚未整合）
+
+上游連結是實作入口，不是 Kai 的一鍵命令。需另建與 [SFT](02-sft.md) 隔離的環境、固定 TRL 版本和實驗依賴，先在 GPU 以小資料驗證載入、模板、梯度與存檔。絕不把 02 的 `checkpoint.pt` 當下列 trainer 的 checkpoint，也不把乾跑或 API 可匯入當作已完成訓練。
+
+| 方法 | 上游入口 | 送入前需準備 |
+|---|---|---|
+| SDFT | [實驗範例與 `SDFTTrainer`](https://huggingface.co/docs/trl/sdft_trainer) | 同一 tokenizer、本機合併的 02 權重、`prompt` 與僅教師可見的 `privileged_context`。 |
+| DPO | [`DPOTrainer`](https://huggingface.co/docs/trl/dpo_trainer)；相容版可用 `trl dpo --help` 看參數 | `prompt`、`chosen`、`rejected`，固定與策略相同的 02 起點作參考。 |
+| RLVR | [`GRPOTrainer`](https://huggingface.co/docs/trl/grpo_trainer) | 02 起點、`prompt` 與真值，接經 C0 測試的獨立判定函式作 `reward_funcs`；先不啟用獨立 rollout 伺服器。 |
+| SDPO | [實驗性 `SDPOTrainer`](https://huggingface.co/docs/trl/sdpo_trainer) | `prompt`、通過獨立判定的回饋；依固定版 API 提供教師的 `privileged_context`，並確認學生輸入不含回饋。 |
 
 ## 3.0　先決定哪種監督訊號值得花算力
 

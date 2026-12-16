@@ -4,6 +4,17 @@
 
 **可執行**：先用官方對話權重做單卡參數高效微調。這條路徑不要求先訓練 1B tokens 的正文，也不用先買教師 API。要回答的是「同一個 2B，哪一種資料或更新方式能改善台灣繁中對話？」不能拿 0.8B 與 2B 的原始能力差距當作 SFT 成果。
 
+## 2.0　選擇訓練入口
+
+| 要做什麼 | 入口 | 成功時會得到什麼 |
+|---|---|---|
+| 檢查 CLI 與資料 | `python -m training.sft --help`；準備資料後加 `--dry-run` | 只載入 tokenizer，不下載底模權重；列出兩個 split 的樣本數、監督 token 數、最長序列。 |
+| 第一次在 Kaggle 更新 | [GPU smoke](../kaggle-sft.md#gpu-smoke)；TPU 改走 [TPU smoke](../kaggle-sft.md#tpu-smoke) | 一次 optimizer 更新、有限 loss、可重載的 `adapter/` 和 `checkpoint.pt`；不是品質驗收。 |
+| 同設定恢復訓練 | `python -m training.sft … --resume 上次的checkpoint.pt` | 恢復 adapter、AdamW、scaler 與資料進度，沿用原設定並寫到新目錄。 |
+| 正式 2B 對話 SFT | [完整 SFT 指令](../kaggle-sft.md#full-sft) | 用已審核的資料跑一整個 epoch，輸出可供 04 階段比較的 adapter。 |
+
+`--train` 與 `--validation` 必須指向同一批 `train.jsonl` 和 `validation.jsonl`；同層需有 `manifest.json`。先 import 套件與檢查硬體，再使用 GPU/TPU 配額，不要直接從正式訓練開始。
+
 ## 2.1　模型和資料契約
 
 - 起點是 [Qwen/Qwen3.5-2B 官方 post-trained 快照](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc)，不是 Base、GGUF 或把 0.8B adapter 套到 2B。使用 [Qwen3_5ForCausalLM](https://huggingface.co/docs/transformers/model_doc/qwen3_5) 僅載入語言主幹。若改走 [01](01-mid-training.md)，先匯出可單獨載入的相同架構 safetensors 快照，保留相容 tokenizer 與聊天模板；用 `--model 本機目錄` 開新實驗，不用 `--resume` 接不同目標的 optimizer。
@@ -20,7 +31,7 @@
 
 ## 2.3　從檢查到可續跑
 
-先依 [Kaggle 安裝與單步測試](../kaggle-sft.md) 準備套件。以下從 repo 根目錄執行；每次換新的輸出目錄。
+先依 [Kaggle 安裝與單步測試](../kaggle-sft.md) 準備套件。以下是本機／可寫 checkout 的 Bash 範例；每次換新的輸出目錄。在 Kaggle 可直接使用該頁以 `/kaggle/working` 為輸出路徑的命令。
 
 ```bash
 python -m training.prepare_sft --output data/sft-v1
@@ -40,6 +51,8 @@ python -m training.sft "${args[@]}" --device cuda --output runs/sft-01 \
   --max-length 512 --batch-size 1 --gradient-accumulation 16 --save-every 50
 python -m evaluation.sft --adapter runs/sft-01/adapter --output runs/eval-01
 ```
+
+若要用同一份資料續跑，請保持 `--model`、精度、資料、template、seed、batch、累積步數、方法、rank 和學習率一致；可增加 `--epochs` 或 `--max-steps`。例如 smoke 的 `--max-steps 1` 停在第 1 步，改 2 只會再更新一次。不同資料不能用 `--resume`，請看 [03 的權重銜接](03-post-training.md#start-post-training)。
 
 `--device tpu` 另開 TorchTPU 環境，只用一個裝置，先做單步、再做續跑；不把 8 顆晶片的 HBM 視為單機共享記憶體。若環境或 operator 不支援，保留錯誤和版本，改以新 GPU run 驗證，不把 CPU 跑通當成 TPU 成功。Kaggle 斷線前將輸出保存為**私人**版本；下一個 session 可從唯讀掛載路徑讀取 checkpoint，再寫新目錄。
 
