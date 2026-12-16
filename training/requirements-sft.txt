@@ -1,0 +1,6 @@
+# Install the appropriate PyTorch build first (see docs/kaggle-sft.md).
+transformers==5.27.1
+tokenizers==0.23.3
+peft==0.22.0
+accelerate==1.16.0
+safetensors==0.8.0
