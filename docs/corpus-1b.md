@@ -22,9 +22,9 @@
 在 `/home/ubuntu/kai` 開啟終端機。第一行預覽第 1 片初篩網頁，第二行從成品解碼第 101 至 103 篇，第三行查看驗證集。用 `--chars` 限制每篇顯示字數。預覽只在本機執行。
 
 ```bash
-.venv/bin/python -m training.preview --web 1
-.venv/bin/python -m training.preview --start 100 --count 3
-.venv/bin/python -m training.preview --split validation --chars 200
+.venv/bin/python3 -m training.preview --web 1
+.venv/bin/python3 -m training.preview --start 100 --count 3
+.venv/bin/python3 -m training.preview --split validation --chars 200
 ```
 
 ## 使用方式
@@ -74,17 +74,17 @@ assert ids[-1] == 248044
 使用專案根目錄、既有 [wiki-zh-hant-v1](midtraining.md) 和相同 Python 環境。另需 curl、zstd、cmp 和 Rust/Cargo。只下載分片，不會傳送資料或呼叫付費 API。
 
 ```bash
-.venv/bin/python -m training.fetch_web
+.venv/bin/python3 -m training.fetch_web
 cargo build --locked --release --manifest-path training/web_filter/Cargo.toml
-.venv/bin/python -m training.clean_web
-RAYON_NUM_THREADS=2 .venv/bin/python -m training.mix --zip
+.venv/bin/python3 -m training.clean_web
+RAYON_NUM_THREADS=2 .venv/bin/python3 -m training.mix --zip
 ```
 
-為節省時間，可在清理開始後另開程序執行 `RAYON_NUM_THREADS=2 .venv/bin/python -m training.encode_web --wait`，並以 `training.mix --pipeline --zip` 取代最後一步。分片按完成順序落盤，混合時依編號讀取。若清理已完成而分詞中斷，在原程序結束後用一般模式重跑最後一步即可重用已核驗的分片。更改清理或分詞規則時應換用新的暫存目錄。
+為節省時間，可在清理開始後另開程序執行 `RAYON_NUM_THREADS=2 .venv/bin/python3 -m training.encode_web --wait`，並以 `training.mix --pipeline --zip` 取代最後一步。分片按完成順序落盤，混合時依編號讀取。若清理已完成而分詞中斷，在原程序結束後用一般模式重跑最後一步即可重用已核驗的分片。更改清理或分詞規則時應換用新的暫存目錄。
 
 ```bash
-.venv/bin/python -m training.mix --check
-.venv/bin/python -m unittest training.test_mix training.test_prepare
+.venv/bin/python3 -m training.mix --check
+.venv/bin/python3 -m unittest training.test_mix training.test_prepare
 cargo test --locked --release --manifest-path training/web_filter/Cargo.toml
 ```
 
@@ -92,7 +92,7 @@ cargo test --locked --release --manifest-path training/web_filter/Cargo.toml
 
 ## 快速品質抽查
 
-在成品目錄建立後，`.venv/bin/python -m training.audit --count 3000 --show 3` 只抽讀網頁訓練文章，每類顯示至多三筆。固定亂數種子 7183，依篇等機率抽取，非依 token 加權。省略 `--show` 只印統計，不呼叫 API，也不寫入正文。
+在成品目錄建立後，`.venv/bin/python3 -m training.audit --count 3000 --show 3` 只抽讀網頁訓練文章，每類顯示至多三筆。固定亂數種子 7183，依篇等機率抽取，非依 token 加權。省略 `--show` 只印統計，不呼叫 API，也不寫入正文。
 
 對每篇移除空白及標點後，計算 8 字滑動片段的重複比例，即 1 減去不重複片段數除以全部片段數。若指定金融或促銷詞出現至少六次，且平均每百字至少一次，則標記為密集。重複比例達 35%，或詞彙密集且重複比例達 15%，排入優先複核。其他重複比例達 20% 或詞彙密集者排入一般複核。這是定位疑似問題的工具，正當的金融討論、格式化教學、歌詞及反覆句也可能被標記。標記比例不能直接當作垃圾資料比例。
 

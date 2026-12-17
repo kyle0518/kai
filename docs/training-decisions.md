@@ -65,9 +65,9 @@
 安裝 README 的 CPU 套件後，從 repo 根目錄執行。前兩個命令完全離線，第三個另需已建好的 Linux x86-64 llama.cpp（見 [CPU 部署](../README.md#cpu)）。測試資料都是合成的，不會用 Kaggle 帳號、配額或發布模型。
 
 ```bash
-python -m unittest training.test_prepare_stage training.test_prepare_sft training.test_rl training.test_full
-python -m unittest training.test_kaggle_chain
-KAI_LLAMA_DIR=runs/llama.cpp python -m unittest training.test_qat
+python3 -m unittest training.test_prepare_stage training.test_prepare_sft training.test_rl training.test_full
+python3 -m unittest training.test_kaggle_chain
+KAI_LLAMA_DIR=runs/llama.cpp python3 -m unittest training.test_qat
 ```
 
 - **四段交接**：從產生的 Notebook 解出真實程式，在暫存目錄模擬掛載，將裝置改成 CPU 並替換環境預檢。先用一個無關提示讓微型 Qwen3.5 學會抽樣兩個數字，避免隨機權重幾乎不可能答對並寫出 EOS。CPT、SFT、RL 和 QAT 各更新一次；分別執行全量 Loop 與舊版 rsLoRA，檢查父 checkpoint 或 adapter 的雜湊、權重確實改變、RL 得分有差異且梯度非零。真實取樣與計分沒有替身。這驗證的是管線，不是解題能力，也未涵蓋雲端安裝、顯存或 Kaggle 服務。

@@ -27,7 +27,7 @@
 用 GitHub Codespaces 開啟本 repo 時，[開發容器](.devcontainer/devcontainer.json) 會安裝輕量 CLI 並跑離線測試；在終端機執行 `source .venv/bin/activate`。本機則在自己的 Python 3.12 環境執行。兩者都從 repo 根目錄開始。先登入 [Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md)；`U` 填 Kaggle 帳號，不一定等於 GitHub 帳號。以下輸出目錄都要用新的。
 
 ```bash
-python -m pip install -r training/requirements-cli.txt  # Codespaces 已安裝可略過
+python3 -m pip install -r training/requirements-cli.txt  # Codespaces 已安裝可略過
 kaggle auth login  # 已登入可略過
 U=YOUR_KAGGLE_USERNAME  # 換成你的 Kaggle 帳號（小寫）
 ```
@@ -35,7 +35,7 @@ U=YOUR_KAGGLE_USERNAME  # 換成你的 Kaggle 帳號（小寫）
 **A. 通路檢查：種子資料、1 步、約三分鐘配額。** 確認雙卡分層、全量參數與 Loop 展開。
 
 ```bash
-python -m training.kaggle_cli build --kernel "$U/kai-sft-check" \
+python3 -m training.kaggle_cli build --kernel "$U/kai-sft-check" \
   --method full --architecture loop --loop-init damped --output runs/smoke
 kaggle kernels push -p runs/smoke --accelerator NvidiaTeslaT4
 kaggle kernels status "$U/kai-sft-check"
@@ -49,7 +49,7 @@ cat runs/download/kai-sft-check/train/run.json
 **B. 真實情況：你自己的資料、2 步、真實長度。** 只有這一步會用你實際的序列長度與累積量記憶體，並真的寫出一次 checkpoint。需要先上傳自己的資料集，做法見 [01 CPT](#cpt)。
 
 ```bash
-python -m training.kaggle_cli build --kernel "$U/kai-sft-real" --mode train \
+python3 -m training.kaggle_cli build --kernel "$U/kai-sft-real" --mode train \
   --method full --architecture loop --loop-init damped \
   --from-dataset "$U/kai-books" --max-length 1024 --gradient-accumulation 16 \
   --max-steps 2 --save-every 1 --output runs/real
@@ -72,7 +72,7 @@ ls -lh runs/download/kai-sft-real/train/checkpoint.pt
 
 資料怎麼清洗與上傳，見 [01 CPT](#cpt)；各階段的掛載與續跑細節見 [Kaggle 手冊](docs/kaggle-cli.md)。
 
-**本機訓練／評估**先安裝對應裝置的 PyTorch，再安裝 `python -m pip install -r training/requirements-sft.txt`。先用 `python -m evaluation.sft --dry-run --profile quick` 看題數，再以 `python -m evaluation.sft --device cuda --profile quick --output runs/base` 留下原版結果。
+**本機訓練／評估**先安裝對應裝置的 PyTorch，再安裝 `python3 -m pip install -r training/requirements-sft.txt`。先用 `python3 -m evaluation.sft --dry-run --profile quick` 看題數，再以 `python3 -m evaluation.sft --device cuda --profile quick --output runs/base` 留下原版結果。
 
 **跨階段**用 `--from-kernel`，它會掛載前一個已完成的 Notebook 輸出，檢查底模、模板、權重及訓練紀錄，重設 optimizer。**同一階段中斷**才用 `--kernel-source "$U/舊作業" --resume /kaggle/input/.../train/checkpoint.pt`，保留相同資料、起始權重、架構和設定；`--max-steps` 是累計上限。掛載目錄不符預設時，改用 `--dataset-source` 搭配 `--data`、`--kernel-source` 搭配 `--init-full` 指向實際路徑。見 [Kaggle 手冊](docs/kaggle-cli.md)。
 
@@ -113,22 +113,22 @@ ls -lh runs/download/kai-sft-real/train/checkpoint.pt
 
 ```
 封面                      整行等於「封面」才丟
-search: 版權所有           整行任何位置出現就丟
-short: search: 版權所有    同上，但只判 80 字以內的短行
+search: 第\s*\d+\s*頁      整行任何位置出現就丟
+short: search: 下一頁      同上，但只判 80 字以內的短行
 ```
 
 內建那份是電子書樣板。網頁、字幕、逐字稿、OCR 的樣板不同，要另寫一份：`--rules` 追加，`--no-default-rules` 只用自己那份。規則檔的 SHA-256 會寫進 manifest。
 
 ```bash
 IN=data/zh-tw/raw
-OUT=data/zh-tw/prepared/books-zh-hant-v3.jsonl
+OUT=data/zh-tw/prepared/zh-hant.jsonl     # 這批資料的名字，自己取
 
-# 逐段清洗，寫成 JSONL 並附一份 manifest
-python -m training.clean_text --input "$IN" --output "$OUT" \
-  --manifest data/zh-tw/prepared/books-zh-hant-v3.manifest.json
+# 逐段清洗，寫成 JSONL；manifest 記下規則檔雜湊與丟棄原因
+python3 -m training.clean_text --input "$IN" --output "$OUT" \
+  --manifest data/zh-tw/prepared/zh-hant.manifest.json
 
 # 驗證：重讀輸出，確認沒有殘留樣板
-python -m training.clean_text --output "$OUT" --check
+python3 -m training.clean_text --output "$OUT" --check
 ```
 
 用自訂規則時，`--check` 要帶同樣的 `--rules`，否則會拿預設規則重判，把你自己保留的段落報成殘留。兩個子目錄不要放同名的 `.txt`，否則直接報錯。
@@ -138,13 +138,13 @@ python -m training.clean_text --output "$OUT" --check
 **切分、打包、上傳：前三步在本機，只有最後一步連網。**
 
 ```bash
+OUT=data/zh-tw/prepared/zh-hant.jsonl     # 上面的輸出
 RIGHTS='換成實際來源、版本、授權與用途'
 LICENSE='換成 Kaggle 認可的授權名稱'
 
-python -m training.prepare_stage cpt \
-  --input data/zh-tw/prepared/books-zh-hant-v1.jsonl \
-  --license "$RIGHTS" --output data/cpt
-python -m training.kaggle_cli stage-data --stage cpt --prepared data/cpt \
+python3 -m training.prepare_stage cpt \
+  --input "$OUT" --license "$RIGHTS" --output data/cpt
+python3 -m training.kaggle_cli stage-data --stage cpt --prepared data/cpt \
   --dataset "$U/kai-text" --license "$LICENSE" \
   --license-description "$RIGHTS" --output runs/upload-cpt
 kaggle datasets create -p runs/upload-cpt -t
@@ -162,13 +162,13 @@ kaggle datasets version -p runs/upload-cpt2 -m "說明這次改了什麼"
 **資料集就緒後送訓。**
 
 ```bash
-python -m training.kaggle_cli build --stage cpt --mode train --kernel "$U/kai-cpt" \
+python3 -m training.kaggle_cli build --stage cpt --mode train --kernel "$U/kai-cpt" \
   --from-dataset "$U/kai-text" --architecture loop --loop-init damped \
   --max-steps 100 --output runs/job-cpt
 kaggle kernels push -p runs/job-cpt --accelerator NvidiaTeslaT4
 ```
 
-本機入口 `python -m training.cpt --architecture loop --train data/cpt/train.jsonl --validation data/cpt/validation.jsonl --output runs/cpt`。Adafactor 相對步長上限 `3e-4`，驗證最多 128 個視窗。先看同一批正文的驗證 loss，再比較「CPT＋SFT」和「相同預算的直接 SFT」。只改善正文 loss 不算對話進步。
+本機入口 `python3 -m training.cpt --architecture loop --train data/cpt/train.jsonl --validation data/cpt/validation.jsonl --output runs/cpt`。Adafactor 相對步長上限 `3e-4`，驗證最多 128 個視窗。先看同一批正文的驗證 loss，再比較「CPT＋SFT」和「相同預算的直接 SFT」。只改善正文 loss 不算對話進步。
 
 </details>
 
@@ -187,20 +187,20 @@ kaggle kernels push -p runs/job-cpt --accelerator NvidiaTeslaT4
 先去除個資、控制符、重複與保留題；同題改寫共用 `family_id`。沒加 `--reviewed` 只會產生候選池，不能訓練。可在已裝訓練套件時加 `--max-length 512` 預篩；超長對話預設報錯，不截斷答案。
 
 ```bash
-python -m training.prepare_sft --input private/dialogues.jsonl \
+python3 -m training.prepare_sft --input private/dialogues.jsonl \
   --license "$RIGHTS" --reviewed --output data/sft
-python -m training.kaggle_cli stage-data --stage sft --prepared data/sft \
+python3 -m training.kaggle_cli stage-data --stage sft --prepared data/sft \
   --dataset "$U/kai-chat" --license "$LICENSE" \
   --license-description "$RIGHTS" --output runs/upload-sft
 kaggle datasets create -p runs/upload-sft -t
 # 接 CPT 會繼承 Loop；直接做 Loop SFT 就把 --from-kernel "$U/kai-cpt" 換成 --architecture loop。
-python -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft" \
+python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft" \
   --from-dataset "$U/kai-chat" --from-kernel "$U/kai-cpt" \
   --max-steps 100 --evaluate --output runs/job-sft
 kaggle kernels push -p runs/job-sft --accelerator NvidiaTeslaT4
 ```
 
-本機入口 `python -m training.sft --train data/sft/train.jsonl --validation data/sft/validation.jsonl --init-full runs/cpt --output runs/sft`。Adafactor 相對步長上限 `2e-4`，先用 batch 1。比較時用不同 Notebook 名稱和輸出目錄。`--evaluate` 跑固定診斷，不含額外 Kai Chat quick 題。詳見 [資料與評測規格](docs/sft-data-eval.md)。
+本機入口 `python3 -m training.sft --train data/sft/train.jsonl --validation data/sft/validation.jsonl --init-full runs/cpt --output runs/sft`。Adafactor 相對步長上限 `2e-4`，先用 batch 1。比較時用不同 Notebook 名稱和輸出目錄。`--evaluate` 跑固定診斷，不含額外 Kai Chat quick 題。詳見 [資料與評測規格](docs/sft-data-eval.md)。
 
 </details>
 
@@ -219,20 +219,20 @@ kaggle kernels push -p runs/job-sft --accelerator NvidiaTeslaT4
 `answer` 必須是字串，挑唯一正解、長度能含 EOS 的樣本。相同提示不同答案會報錯。每題預設串行取樣 4 次，正常結束且去頭尾空白後完全相等才給 1 分。用其餘樣本的均分當基線，僅對新生成 token 做一次策略更新，不額外載入 critic。全對或全錯都跳過；整輪沒有得分差會寫 `no_signal`，不假裝產生新權重。
 
 ```bash
-python -m training.prepare_stage rl --input private/tasks.jsonl \
+python3 -m training.prepare_stage rl --input private/tasks.jsonl \
   --license "$RIGHTS" --output data/rl
-python -m training.kaggle_cli stage-data --stage rl --prepared data/rl \
+python3 -m training.kaggle_cli stage-data --stage rl --prepared data/rl \
   --dataset "$U/kai-tasks" --license "$LICENSE" \
   --license-description "$RIGHTS" --output runs/upload-rl
 kaggle datasets create -p runs/upload-rl -t
 # SFT 及資料集就緒後：
-python -m training.kaggle_cli build --stage rl --mode train --kernel "$U/kai-rl" \
+python3 -m training.kaggle_cli build --stage rl --mode train --kernel "$U/kai-rl" \
   --from-dataset "$U/kai-tasks" --from-kernel "$U/kai-sft" \
   --group-size 4 --max-new-tokens 32 --max-steps 20 --output runs/job-rl
 kaggle kernels push -p runs/job-rl --accelerator NvidiaTeslaT4
 ```
 
-本機入口 `python -m training.rl --data data/rl --init-full runs/sft --output runs/rl`。先檢查 `metrics.jsonl` 的 `exact`、`ended`、`skipped`，全錯時檢查題目難度、答案格式與長度，全對則換更難的題。Adafactor 相對步長上限 `2e-5`，一次只看一題；以未見題的貪婪解碼驗證，未勝過 SFT 就不要沿用。
+本機入口 `python3 -m training.rl --data data/rl --init-full runs/sft --output runs/rl`。先檢查 `metrics.jsonl` 的 `exact`、`ended`、`skipped`，全錯時檢查題目難度、答案格式與長度，全對則換更難的題。Adafactor 相對步長上限 `2e-5`，一次只看一題；以未見題的貪婪解碼驗證，未勝過 SFT 就不要沿用。
 
 </details>
 
@@ -247,13 +247,13 @@ kaggle kernels push -p runs/job-rl --accelerator NvidiaTeslaT4
 <summary>以 Q4_0 為目標微調，再與直接量化公平比較</summary>
 
 ```bash
-python -m training.kaggle_cli build --stage qat --mode train --kernel "$U/kai-qat" \
+python3 -m training.kaggle_cli build --stage qat --mode train --kernel "$U/kai-qat" \
   --from-dataset "$U/kai-chat" --from-kernel "$U/kai-rl" \
   --max-steps 20 --learning-rate 5e-5 --output runs/job-qat
 kaggle kernels push -p runs/job-qat --accelerator NvidiaTeslaT4
 ```
 
-跳過 RL 就改接 `"$U/kai-sft"`。本機入口 `python -m training.sft --stage qat --train data/sft/train.jsonl --validation data/sft/validation.jsonl --init-full runs/rl --output runs/qat`。
+跳過 RL 就改接 `"$U/kai-sft"`。本機入口 `python3 -m training.sft --stage qat --train data/sft/train.jsonl --validation data/sft/validation.jsonl --init-full runs/rl --output runs/qat`。
 
 全量模式每次前向把符合條件的 decoder 線性層按 32 個權重一組模擬 Q4_0，反向用 STE 傳回梯度，更新所有文字參數。詞嵌入、輸出頭及不對齊的矩陣仍參與訓練，但不模擬 Q4_0。不能用訓練 loss 代替 GGUF 測試。對照組必須從相同父權重、相同量化配方匯出。
 
@@ -273,10 +273,10 @@ Linux CPU 開發機需 Git、CMake、C++ 工具鏈與足夠的模型快取、權
 JOB=kai-qat
 kaggle kernels output "$U/$JOB" -p "runs/download-$JOB"
 RUN="runs/download-$JOB/$JOB/train"
-python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.0
-python -m pip install -r training/requirements-sft.txt sentencepiece protobuf requests
+python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.0
+python3 -m pip install -r training/requirements-sft.txt sentencepiece protobuf requests
 bash inference/build-cpu runs/llama.cpp
-python -m training.export_cpu --full-run "$RUN" --llama-dir runs/llama.cpp \
+python3 -m training.export_cpu --full-run "$RUN" --llama-dir runs/llama.cpp \
   --threads 4 --bench --compare-q8 --output "runs/cpu-$JOB"
 runs/llama.cpp/build/bin/llama-cli -m "runs/cpu-$JOB/kai-q4_0.gguf" \
   -ngl 0 -t 4 --offline --no-mmproj --reasoning off -c 2048
@@ -287,7 +287,7 @@ runs/llama.cpp/build/bin/llama-cli -m "runs/cpu-$JOB/kai-q4_0.gguf" \
 **用相同 CPU 實測兩個檔案**（Linux，僅監聽本機）。下例每種格式測 3 次固定長度，再跑 14 個代號更正／拒猜案例。`--memory` 是對話記憶題；程序峰值 RAM 另記在 `peak_kib`。
 
 ```bash
-python -m evaluation.cpu_formats --bin runs/llama.cpp/build/bin --threads 4 \
+python3 -m evaluation.cpu_formats --bin runs/llama.cpp/build/bin --threads 4 \
   --fixed 128 32 3 --memory \
   "Q4=runs/cpu-$JOB/kai-q4_0.gguf" "Q8=runs/cpu-$JOB/kai-q8_0.gguf" \
   > "runs/cpu-$JOB/comparison.jsonl"
@@ -295,7 +295,7 @@ python -m evaluation.cpu_formats --bin runs/llama.cpp/build/bin --threads 4 \
 
 檢查 `empty`、`exact`、`first`（首個可見文字秒數）及 `timing.predicted_per_second`；空回答算錯，不能從分母中刪除。固定長度測試只用於效能，不列入答對率。
 
-**不要只看速度**：在同一 CPU、執行緒與上下文比較 PTQ、QAT 和 Q8_0 的逐題回答、記憶體與延遲。全量浮點版本先用 `python -m evaluation.sft --device cpu --profile quick --full-run "$RUN" --output "runs/review-$JOB"`，人工標記後再 `python -m evaluation.sft --report-only --output "runs/review-$JOB"`。這個分數不是 GGUF 分數，仍須在 CPU 成品上重驗。
+**不要只看速度**：在同一 CPU、執行緒與上下文比較 PTQ、QAT 和 Q8_0 的逐題回答、記憶體與延遲。全量浮點版本先用 `python3 -m evaluation.sft --device cpu --profile quick --full-run "$RUN" --output "runs/review-$JOB"`，人工標記後再 `python3 -m evaluation.sft --report-only --output "runs/review-$JOB"`。這個分數不是 GGUF 分數，仍須在 CPU 成品上重驗。
 
 </details>
 
@@ -320,7 +320,7 @@ python -m evaluation.cpu_formats --bin runs/llama.cpp/build/bin --threads 4 \
 
 ```bash
 for arch in dense loop; do
-  python -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft-$arch" \
+  python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft-$arch" \
     --from-dataset "$U/kai-chat" --method full --architecture "$arch" \
     --max-steps 100 --evaluate --output "runs/job-$arch"
 done
@@ -350,17 +350,17 @@ kaggle kernels push -p runs/job-dense --accelerator NvidiaTeslaT4
 
 ```bash
 for d in fixes retain; do
-  python -m training.prepare_sft --input "private/$d.jsonl" --license "$RIGHTS" \
+  python3 -m training.prepare_sft --input "private/$d.jsonl" --license "$RIGHTS" \
     --reviewed --validation-fraction 0.25 --output "data/$d"
 done
-python -m training.edit --init-adapter runs/sft/adapter --layer 15 \
+python3 -m training.edit --init-adapter runs/sft/adapter --layer 15 \
   --data data/fixes --retain data/retain --steps 8 --max-relative-change 0.05 \
   --output runs/edit-15
 ```
 
 1. `--layer 15` 是零起算的候選，不是宣稱最佳。只更新該層輸出投影的 LoRA B，固定其他權重。從保留集訓練部分估計需保護的低維方向，將每次改動投影到其正交補空間，預設改動量不超過原 B 矩陣範數的 5%。
 2. 讀 `summary.json`：修正集驗證 NLL 要降低，保留集增加不能超過 0.01。再暫時撤下本次增量，`validation_ablated` 必須重現編輯前的結果。任何一項失敗都不輸出 adapter；通過才可把 `runs/edit-15/adapter` 交給 QAT 或匯出器。
-3. 用 `python -m evaluation.sft --device cuda --profile quick --adapter runs/edit-15/adapter --output runs/review-edit` 重跑，另比父版與編輯版的逐題輸出。NLL 是初篩，不代表已答對或完全無副作用。若有退步，直接換回未修改的父版。
+3. 用 `python3 -m evaluation.sft --device cuda --profile quick --adapter runs/edit-15/adapter --output runs/review-edit` 重跑，另比父版與編輯版的逐題輸出。NLL 是初篩，不代表已答對或完全無副作用。若有退步，直接換回未修改的父版。
 
 **與 abliteration 的差異**：這裡消融的是這一次局部編輯的增量，檢查效應可否逆轉；不是全模型移除拒答方向。正常題誤拒、資訊不足時亂猜及不當回覆要分開計分，不能用總拒答率代替品質。
 

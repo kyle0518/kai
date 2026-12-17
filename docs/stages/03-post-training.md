@@ -60,13 +60,13 @@ set -e
 data=/kaggle/working/kai-stage03-a1-data
 model=/kaggle/working/kai-stage03-start
 run=/kaggle/working/kai-stage03-a1-smoke
-python -m training.prepare_sft --input /kaggle/working/a1-reviewed.jsonl \
+python3 -m training.prepare_sft --input /kaggle/working/a1-reviewed.jsonl \
   --license '自有或可供微調使用的資料；換成實際授權紀錄' \
   --reviewed --output "$data"
-python -m training.sft --method rslora --model "$model" --train "$data/train.jsonl" \
+python3 -m training.sft --method rslora --model "$model" --train "$data/train.jsonl" \
   --validation "$data/validation.jsonl" --output "$run" --device cuda \
   --max-steps 1 --gradient-accumulation 1
-python -m evaluation.sft --model "$model" --adapter "$run/adapter" \
+python3 -m evaluation.sft --model "$model" --adapter "$run/adapter" \
   --device cuda --output /kaggle/working/kai-stage03-a1-check
 ```
 

@@ -14,7 +14,7 @@
 
 ```bash
 owner=YOUR_KAGGLE_USERNAME
-python -m training.kaggle_cli build \
+python3 -m training.kaggle_cli build \
   --kernel "$owner/kai-gpu-smoke" --device cuda \
   --output runs/kaggle/gpu-smoke
 ```
@@ -37,7 +37,7 @@ kaggle kernels output "$owner/kai-gpu-smoke" -p runs/kaggle/gpu-smoke-output
 
 ```bash
 owner=YOUR_KAGGLE_USERNAME
-python -m training.kaggle_cli build \
+python3 -m training.kaggle_cli build \
   --kernel "$owner/kai-tpu-smoke" --device tpu --method rslora --accelerator TpuV5E8 \
   --output runs/kaggle/tpu-smoke
 kaggle kernels push -p runs/kaggle/tpu-smoke --accelerator TpuV5E8
@@ -53,7 +53,7 @@ kaggle kernels logs "$owner/kai-tpu-smoke"
 
 ```bash
 owner=YOUR_KAGGLE_USERNAME
-python -m training.kaggle_cli stage-data \
+python3 -m training.kaggle_cli stage-data \
   --prepared data/sft-v2 --dataset "$owner/kai-sft-v2" \
   --license other --license-description '換成實際授權紀錄' \
   --output runs/kaggle/sft-v2-upload
@@ -66,7 +66,7 @@ kaggle datasets status "$owner/kai-sft-v2"
 ```bash
 owner=YOUR_KAGGLE_USERNAME
 input="/kaggle/input/datasets/$owner/kai-sft-v2"  # 換成畫面上實際路徑
-python -m training.kaggle_cli build \
+python3 -m training.kaggle_cli build \
   --kernel "$owner/kai-gpu-train-v2" --device cuda --mode train \
   --dataset-source "$owner/kai-sft-v2" --data "$input" \
   --epochs 1 --max-length 512 --gradient-accumulation 16 \
@@ -93,13 +93,13 @@ kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
 
 ```bash
 owner=YOUR_KAGGLE_USERNAME
-python -m training.kaggle_cli build \
+python3 -m training.kaggle_cli build \
   --kernel "$owner/kai-loop-smoke" --device cuda \
   --architecture loop --architecture-layers 8,9,10,11 --loop-repeats 2 \
   --output runs/kaggle/loop-smoke
 kaggle kernels push -p runs/kaggle/loop-smoke --accelerator NvidiaTeslaT4
 
-python -m training.kaggle_cli build \
+python3 -m training.kaggle_cli build \
   --kernel "$owner/kai-moe-smoke" --device cuda \
   --method rslora --architecture moe --architecture-layers 11 --moe-experts 2 \
   --output runs/kaggle/moe-smoke
@@ -129,7 +129,7 @@ kaggle kernels push -p runs/kaggle/moe-smoke --accelerator NvidiaTeslaT4
 
 ```bash
 # 當預設掛載路徑不合時用這組。路徑換成你 Notebook 看見的實際目錄。
-python -m training.kaggle_cli build --kernel "$owner/kai-rl-explicit" \
+python3 -m training.kaggle_cli build --kernel "$owner/kai-rl-explicit" \
   --stage rl --mode train --dataset-source "$owner/kai-tasks" \
   --data /kaggle/input/kai-tasks --kernel-source "$owner/kai-sft" \
   --init-full /kaggle/input/kai-sft/kai-sft/train \

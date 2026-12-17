@@ -19,8 +19,8 @@
 
 ```bash
 set -e
-python -m training.prepare_sft --output /kaggle/working/sft-v1
-python -m training.prepare_sft --output /kaggle/working/sft-v1 --check
+python3 -m training.prepare_sft --output /kaggle/working/sft-v1
+python3 -m training.prepare_sft --output /kaggle/working/sft-v1 --check
 ```
 
 內建繁中示範用來驗證流程，並非足以發版的訓練量。正式實驗請匯入授權明確的對話，保存來源和版本，人工抽查自然度、事實及需求達成。任何同源改寫應按情境家族分組，不可跨訓練、驗證和封存測試。不要把舊的 1B 正文 token 當成對話樣本，也不要把封存題交給教師生成教材。[資料與評估](sft-data-eval.md)
@@ -37,10 +37,10 @@ python -m training.prepare_sft --output /kaggle/working/sft-v1 --check
 
 ```bash
 set -e
-python -m pip install -r training/requirements-sft.txt
+python3 -m pip install -r training/requirements-sft.txt
 python -c 'import torch; assert torch.cuda.is_available(); print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(), torch.cuda.mem_get_info())'
-python -m training.sft --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl --dry-run --max-length 256
-python -m training.sft \
+python3 -m training.sft --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl --dry-run --max-length 256
+python3 -m training.sft \
   --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl \
   --output /kaggle/working/kai-gpu-smoke --device cuda \
   --max-steps 1 --max-length 256 --gradient-accumulation 1
@@ -52,7 +52,7 @@ python -m training.sft \
 
 ```bash
 set -e
-python -m venv /tmp/kai-tpu-env
+python3 -m venv /tmp/kai-tpu-env
 py=/tmp/kai-tpu-env/bin/python
 "$py" -m pip install torch==2.12.0 --index-url https://download.pytorch.org/whl/cpu
 "$py" -m pip install torch_tpu==0.3.0 libtpu==0.0.54 -r training/requirements-sft.txt
@@ -72,7 +72,7 @@ py=/tmp/kai-tpu-env/bin/python
 
 ```bash
 set -e
-python -m training.sft \
+python3 -m training.sft \
   --train /kaggle/working/sft-v1/train.jsonl \
   --validation /kaggle/working/sft-v1/validation.jsonl \
   --device cuda --max-length 256 --gradient-accumulation 1 --max-steps 2 \
@@ -90,14 +90,14 @@ python -m training.sft \
 set -e
 data=/kaggle/working/sft-v2
 run=/kaggle/working/kai-sft-v2
-python -m training.prepare_sft --check --output "$data"
-python -m training.sft --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
+python3 -m training.prepare_sft --check --output "$data"
+python3 -m training.sft --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
   --max-length 512 --dry-run
-python -m training.sft --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
+python3 -m training.sft --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
   --device cuda --output "$run" --max-length 512 --epochs 1 \
   --method full --learning-rate 2e-4 \
   --batch-size 1 --gradient-accumulation 16 --save-every 50
-python -m evaluation.sft --device cuda --profile quick \
+python3 -m evaluation.sft --device cuda --profile quick \
   --full-run "$run" --output /kaggle/working/kai-sft-v2-eval
 ```
 
@@ -109,7 +109,7 @@ python -m evaluation.sft --device cuda --profile quick \
 
 ```bash
 cat /kaggle/working/kai-gpu-smoke/summary.json
-python -m evaluation.sft --device cuda \
+python3 -m evaluation.sft --device cuda \
   --full-run /kaggle/working/kai-gpu-smoke \
   --output /kaggle/working/kai-eval-smoke
 ```

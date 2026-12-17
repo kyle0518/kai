@@ -9,8 +9,8 @@
 在 Kai 根目錄使用已裝好依賴的 Python。以下兩個命令只讀本機資料，不呼叫模型或教師 API。
 
 ```bash
-.venv/bin/python -m evaluation.benchmarks.prepare --check
-.venv/bin/python -m unittest -v evaluation.benchmarks.test_data
+.venv/bin/python3 -m evaluation.benchmarks.prepare --check
+.venv/bin/python3 -m unittest -v evaluation.benchmarks.test_data
 ```
 
 ## 題庫與抽樣
@@ -57,7 +57,7 @@ GPQA 尚未納入。它不在 v0.1 首輪名單，[官方資料庫](https://hugg
 ```
 
 ```bash
-.venv/bin/python -m evaluation.benchmarks.memory --output runs/memory-q8-01.jsonl
+.venv/bin/python3 -m evaluation.benchmarks.memory --output runs/memory-q8-01.jsonl
 ```
 
 服務預設在本機 18082。每題關閉提示快取、溫度 0，最多輸出 12 tokens。輸出路徑必須是 `runs/` 內的新檔。評分為去除首尾空白後完全一致，另列 36 對都答對的數目、12 題無資訊時明確猜代號的次數和格式錯誤數。始終回答最早代號、缺少代號時回 UNKNOWN 的規則可得 60/84，這是測試程式的對照值，不是模型分數。
@@ -69,7 +69,7 @@ GPQA 尚未納入。它不在 v0.1 首輪名單，[官方資料庫](https://hugg
 ```bash
 uv venv --python 3.14
 uv pip install -r evaluation/benchmarks/requirements.txt
-.venv/bin/python -m evaluation.benchmarks.prepare
+.venv/bin/python3 -m evaluation.benchmarks.prepare
 ```
 
 已有來源快取時加上 `--offline` 可離線重整。需要重建 RULER 合成題時另加 `--regenerate`。評估結果請附上 manifest 雜湊、模型、量化格式和解碼設定。

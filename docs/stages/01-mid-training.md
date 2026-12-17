@@ -2,16 +2,16 @@
 
 [總表](../../ROADMAP.md) · [下一階段：SFT](02-sft.md) · [既有正文 v2](../corpus-1b-v2.md)
 
-**2B 指令版 CPT 已有內建入口**：先用 `python -m training.prepare_stage cpt` 審核原始正文，再用 `python -m training.cpt` 或 Kaggle `--stage cpt` 做全量更新；需要 Loop 時第一段加 `--architecture loop`，SFT 用 `--init-full runs/cpt` 接續。完整命令、欄位與驗收見 [01 CPT](../../README.md#cpt)。不需要重建 1B token，也不會讀取以下歷史 `.u32` 成品。下面另列 Base 模型的獨立研究流程，不是這條指令版全量主線。
+**2B 指令版 CPT 已有內建入口**：先用 `python3 -m training.prepare_stage cpt` 審核原始正文，再用 `python3 -m training.cpt` 或 Kaggle `--stage cpt` 做全量更新；需要 Loop 時第一段加 `--architecture loop`，SFT 用 `--init-full runs/cpt` 接續。完整命令、欄位與驗收見 [01 CPT](../../README.md#cpt)。不需要重建 1B token，也不會讀取以下歷史 `.u32` 成品。下面另列 Base 模型的獨立研究流程，不是這條指令版全量主線。
 
 ## 入口與目前狀態
 
-若要重現舊版 0.8B 語料實驗，選下面其中一條備料路徑。命令從 repo 根目錄執行；正文依賴可透過 `python -m pip install -r training/requirements.txt` 安裝。這一步**只備料，不更新權重**。
+若要重現舊版 0.8B 語料實驗，選下面其中一條備料路徑。命令從 repo 根目錄執行；正文依賴可透過 `python3 -m pip install -r training/requirements.txt` 安裝。這一步**只備料，不更新權重**。
 
 | 現況 | 要執行的入口 | 需要的檔案 |
 |---|---|---|
-| 從乾淨環境準備百科 | 按[來源與環境](../midtraining.md#資料來源與環境)下載固定分片和 tokenizer，再跑 `python -m training.prepare`、`python -m training.prepare --check --sample 3`。需要移轉再跑 `python -m training.package`。 | 已授權的原始 Parquet 分片及原版分詞器；輸出在 `data/zh-tw/prepared/wiki-zh-hant-v1/` |
-| 已有 1B v2 | 把成品解壓到 `data/zh-tw/prepared/kai-zh-hant-1b-v2/`，跑 `python -m training.refill --check` 和 `python -m training.preview --v2 --count 3` | `manifest.json`、`train.u32`、`validation.u32` 和兩份 Parquet 索引 |
+| 從乾淨環境準備百科 | 按[來源與環境](../midtraining.md#資料來源與環境)下載固定分片和 tokenizer，再跑 `python3 -m training.prepare`、`python3 -m training.prepare --check --sample 3`。需要移轉再跑 `python3 -m training.package`。 | 已授權的原始 Parquet 分片及原版分詞器；輸出在 `data/zh-tw/prepared/wiki-zh-hant-v1/` |
+| 已有 1B v2 | 把成品解壓到 `data/zh-tw/prepared/kai-zh-hant-1b-v2/`，跑 `python3 -m training.refill --check` 和 `python3 -m training.preview --v2 --count 3` | `manifest.json`、`train.u32`、`validation.u32` 和兩份 Parquet 索引 |
 | 重建 1B v2 | 依 [v1 重建](../corpus-1b.md#重建)和 [v2 清理步驟](../corpus-1b-v2.md#操作)逐步執行，不把 1B 重建排成 SFT 的必要條件 | 固定來源、原版分詞器、暫存與磁碟空間 |
 
 **只想先把 2B 聊天跑起來：** 跳到 [02 SFT](02-sft.md)，不要把 `.u32` 餵給 `training.sft`。
@@ -27,7 +27,7 @@
 以已準備 [02 的對話資料](02-sft.md) 和剛匯出的本機副本實跑交接預檢：
 
 ```bash
-python -m training.sft --model /path/to/2b-midtrain-chat-snapshot \
+python3 -m training.sft --model /path/to/2b-midtrain-chat-snapshot \
   --train data/sft-v1/train.jsonl --validation data/sft-v1/validation.jsonl \
   --max-length 512 --dry-run
 ```
@@ -51,9 +51,9 @@ python -m training.sft --model /path/to/2b-midtrain-chat-snapshot \
 2. 有本機正文、索引與舊版依賴時才執行下列既有命令。缺資料時不要把「找到程式碼」當成「已有 10 億 token 可訓練」。
 
 ```bash
-python -m training.refill --check
-python -m training.preview --v2 --count 3
-python -m training.audit --v2 --count 3000
+python3 -m training.refill --check
+python3 -m training.preview --v2 --count 3
+python3 -m training.audit --v2 --count 3000
 ```
 
 3. **2B 分詞相容性是硬條件。** 舊 `.u32` 是 0.8B-Base 的 ID。鎖定 2B-Base revision，比對詞表、正規化、pre-tokenizer、特殊 token 與 EOS；抽樣時涵蓋台語混寫、全形符號、程式和段落邊界。除非完整驗證兩者 token 序列相同，否則從有授權的原文重編並重建 offset、長度、雜湊。不可只因詞表大小相同就重用。
