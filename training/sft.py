@@ -256,7 +256,7 @@ def adapter_state(model):
     return {k: p.detach().cpu() for k, p in model.named_parameters() if p.requires_grad}
 
 
-def checkpoint(path, signature, step, model, optimizer, scaler):
+def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None):
     import torch
 
     state = optimizer.state_dict()
@@ -265,11 +265,11 @@ def checkpoint(path, signature, step, model, optimizer, scaler):
         for key, values in state['state'].items()}
     tmp = path.with_suffix('.tmp')
     torch.save(dict(signature=signature, step=step, adapter=adapter_state(model),
-                    optimizer=state, scaler=scaler.state_dict()), tmp)
+                    optimizer=state, scaler=scaler.state_dict(), extra=extra), tmp)
     tmp.replace(path)
 
 
-def resume(path, signature, model, optimizer, scaler):
+def resume(path, signature, model, optimizer, scaler, *, extra=None):
     import torch
 
     state = torch.load(path, map_location='cpu', weights_only=True)
@@ -283,6 +283,8 @@ def resume(path, signature, model, optimizer, scaler):
             p.copy_(state['adapter'][k])
     optimizer.load_state_dict(state['optimizer'])
     scaler.load_state_dict(state['scaler'])
+    if extra is not None:
+        extra.update(state.get('extra') or {})
     return state['step']
 
 
