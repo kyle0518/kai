@@ -48,3 +48,16 @@
 [How to Loop Your Transformer](https://arxiv.org/abs/2610.40325)比較了固定參數與固定算力下不同的循環範圍。該工作從頭訓練的結果不能直接套到既有的 Qwen3.5。先用中段 4 層做一次額外運算；Loop 共用權重，但不同次的快取狀態不能共用。現在只驗無快取路徑，現成的 dense 匯出器拒絕實驗架構。
 
 [SLEA](https://arxiv.org/abs/2612.16371)強調多語編輯的正確性與局部性須分開量；[OR-Bench](https://arxiv.org/abs/2405.20947)提示正常問題遭誤拒需要獨立測量。用未見改寫與無關保留題做檢查，不以拒答總數下降作為唯一目標。針對單一業務事實或正常問題誤拒的修正，優先採可撤回的局部調整；不能把這種測試當成整體模型無副作用的證明。
+
+## 5. 如何重現工程驗證
+
+安裝 README 的 CPU 套件後，從 repo 根目錄執行。前兩個命令完全離線，第三個另需已建好的 Linux x86-64 llama.cpp（見 [CPU 部署](../README.md#cpu)）。測試資料都是合成的，不會用 Kaggle 帳號、配額或發布模型。
+
+```bash
+python -m unittest training.test_prepare_stage training.test_prepare_sft training.test_rl
+python -m unittest training.test_kaggle_chain
+KAI_LLAMA_DIR=runs/llama.cpp python -m unittest training.test_qat
+```
+
+- **四段交接**：從產生的 Notebook 解出真實程式，在暫存目錄模擬掛載，將裝置改成 CPU 並替換環境預檢。先用一個無關提示讓微型 Qwen3.5 學會抽樣兩個數字，避免隨機權重幾乎不可能答對並寫出 EOS。CPT、SFT、RL 和 QAT 各更新一次；檢查每段父 adapter 的雜湊、權重確實改變、RL 得分有差異且梯度非零。真實取樣與計分沒有替身。這驗證的是管線，不是解題能力，也未涵蓋雲端安裝、顯存或 Kaggle 服務。
+- **Q4_0 數值**：把含零值與正負等幅極值的 65,536 個權重先轉 F16，比對模擬器與本機編譯的 `quantize_row_q4_0_ref` → `dequantize_row_q4_0`。容許誤差為零。沒設 `KAI_LLAMA_DIR` 會略過這個原生測試。通過只表示這些浮點輸入的參考格點一致，不表示整個量化模型與訓練代理等價。

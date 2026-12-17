@@ -17,25 +17,51 @@ from . import kaggle_cli as cli, kaggle_job as job
 from .test_sft import tiny_model
 
 
+def two_answer_snapshot(folder):
+    """Fit a tiny synthetic policy with two likely numbers, not a language benchmark."""
+    import torch
+    from . import qwen
+    tiny_model(folder)
+    model = qwen.load_model(str(folder), dtype=torch.float32)
+    tok = qwen.load_tokenizer(str(folder))
+    # Tiny random policies almost never sample both a correct answer and EOS.
+    # Give this one a noisy binary prior on a separate prompt, not a test answer key.
+    prompt = qwen.render_prompt(tok, [{'role': 'user', 'content': '請猜一個數字。'}])
+    prefix = tok.encode(prompt, add_special_tokens=False)
+    examples = torch.tensor([prefix + tok.encode(x, add_special_tokens=False) + [tok.eos_token_id]
+                             for x in ('7', '8')])
+    labels = examples.clone()
+    labels[:, :len(prefix)] = -100
+    opt = torch.optim.AdamW(model.parameters(), lr=.02)
+    for _ in range(30):
+        opt.zero_grad(set_to_none=True)
+        loss = model(input_ids=examples, labels=labels, use_cache=False).loss
+        loss.backward()
+        opt.step()
+    model.save_pretrained(folder)
+
+
 @unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers', 'peft')),
                      'install training/requirements-sft.txt plus PyTorch')
 class StageChainTests(unittest.TestCase):
-    def test_cpt_sft_qat_offline(self):
+    def test_cpt_sft_rl_qat_offline(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(patch.dict(os.environ, {'HF_HUB_OFFLINE': '1', 'OMP_NUM_THREADS': '1'}))
         for folder in ('input', 'temp', 'working'):
             (root / folder).mkdir()
-        tiny_model(root / 'input/tiny')
+        two_answer_snapshot(root / 'input/tiny')
         previous = None
         last_hash = None
         real_subprocess = job.subprocess.run
 
-        for stage in ('cpt', 'sft', 'qat'):
+        for stage in ('cpt', 'sft', 'rl', 'qat'):
             slug, folder = f'kai-{stage}', root / f'upload-{stage}'
             argv = ['build', '--kernel', 'owner/' + slug, '--stage', stage, '--output', str(folder),
                     '--offline', '--no-install', '--model', '/kaggle/input/tiny',
                     '--dataset-source', 'owner/tiny-model', '--max-length', '512']
+            if stage == 'rl':
+                argv.extend(['--group-size', '12', '--max-new-tokens', '6'])
             if previous:
                 argv.extend(['--from-kernel', 'owner/' + previous])
             cli.main(argv)
@@ -65,7 +91,15 @@ class StageChainTests(unittest.TestCase):
             self.assertEqual(signature['stage'], stage)
             if last_hash is not None:
                 self.assertEqual(signature['parent']['adapter_sha256'], last_hash)
-            last_hash = job.read_settings(result / 'train/summary.json')['adapter_sha256']
+            summary = job.read_settings(result / 'train/summary.json')
+            self.assertNotEqual(summary['adapter_sha256'], last_hash)
+            last_hash = summary['adapter_sha256']
+            if stage == 'rl':
+                metrics = (result / 'train/metrics.jsonl').read_text().splitlines()
+                updated = [json.loads(line) for line in metrics if 'policy_loss' in line]
+                self.assertEqual(len(updated), 1)
+                self.assertTrue(0 < updated[0]['exact'] < 1)
+                self.assertGreater(updated[0]['grad_norm'], 0)
             (root / 'input' / slug).mkdir()
             result.rename(root / 'input' / slug / slug)
             previous = slug
