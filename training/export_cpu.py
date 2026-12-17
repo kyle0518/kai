@@ -1,4 +1,4 @@
-"""Merge one verified dense Kai adapter, convert to GGUF, then exercise a CPU-only runtime."""
+"""Export verified full weights or a dense adapter, then exercise GGUF on CPU."""
 from __future__ import annotations
 
 import argparse
@@ -10,7 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from . import lineage, prepare_sft, qwen, sft
+from . import full, lineage, prepare_sft, qwen, sft
 
 LLAMA_REVISION = 'e2dd959dea2a65f86019e6e99ad0c593d58eded1'
 PROBE = '請用繁體中文打招呼。'
@@ -56,6 +56,80 @@ def merge(adapter, model, revision, folder, precision):
     return prompt, dict(parent=parent, model=model, revision=revision, merge_dtype=precision,
                         relative_rms_logit_error=delta / scale,
                         template_sha256=lineage.template_hash(tokenizer))
+
+
+def materialize(model, schedule):
+    """Give each logical visit its own physical weights and KV/DeltaNet cache index.
+
+    Reuse the first copy of each layer to keep the CPU peak below two full models.
+    Do NOT use this for training: it deliberately unties the repeated block.
+    """
+    from copy import deepcopy
+    import torch
+
+    decoder = model.model
+    original, types = decoder.layers, list(model.config.layer_types)
+    if set(schedule) != set(range(len(original))):
+        raise ValueError('Unroll schedule must cover every physical layer')
+    seen = set()
+    layers = torch.nn.ModuleList()
+    for index, slot in enumerate(schedule):
+        layer = deepcopy(original[slot]) if slot in seen else original[slot]
+        seen.add(slot)
+        attention = layer.linear_attn if types[slot] == 'linear_attention' else layer.self_attn
+        attention.layer_idx = index
+        if hasattr(attention, 'config'):
+            attention.config = model.config
+        layers.append(layer)
+    decoder.layers = layers
+    model.config.num_hidden_layers = len(layers)
+    model.config.layer_types = [types[slot] for slot in schedule]
+    decoder.config = model.config
+
+
+def export_full(run, model, revision, folder, precision):
+    """Convert a shared, trained checkpoint to an ordinary cache-compatible HF model."""
+    import torch
+    from .architecture import LoopBackbone, loop_schedule
+
+    revision = qwen.revision_for(model, revision)
+    tok = qwen.load_tokenizer(model, revision)
+    parent = full.inspect(run, 'export', model, revision, tok, lineage.snapshot(model))
+    candidate = qwen.load_model(model, revision, dtype=getattr(torch, precision))
+    full.initialize(candidate, run, parent)
+    prompt = qwen.render_prompt(tok, [dict(role='user', content=PROBE)])
+    inputs = tok(prompt, add_special_tokens=False, return_tensors='pt')
+    arch = parent['architecture']
+    decoder = candidate.model
+    physical = len(decoder.layers)
+    schedule = tuple(range(physical))
+
+    @torch.no_grad()
+    def logits():
+        return candidate.eval()(**inputs, use_cache=False, logits_to_keep=1).logits.float()
+
+    if arch['architecture'] == 'loop':
+        schedule = loop_schedule(physical, arch['layers'], arch['repeats'])
+        candidate.model = LoopBackbone(decoder, schedule)
+    reference = logits()
+    if len(schedule) != physical:
+        candidate.model = decoder
+        materialize(candidate, schedule)
+    else:
+        candidate.model = decoder
+    actual = logits()
+    relative = ((actual - reference).square().mean().sqrt().item()
+                / max(1., reference.square().mean().sqrt().item()))
+    if not math.isfinite(relative) or relative > 1e-5:
+        raise ValueError(f'Unrolled model and shared loop disagree before quantization: {relative}')
+    candidate.config.use_cache = candidate.generation_config.use_cache = True
+    candidate.generation_config.eos_token_id = [tok.eos_token_id, tok.pad_token_id]
+    candidate.generation_config.pad_token_id = tok.pad_token_id
+    candidate.save_pretrained(folder, safe_serialization=True)
+    tok.save_pretrained(folder)
+    return prompt, dict(parent=parent, model=model, revision=revision, export_dtype=precision,
+                        physical_layers=physical, exported_layers=len(schedule), schedule=schedule,
+                        relative_rms_logit_error=relative, template_sha256=lineage.template_hash(tok))
 
 
 def invoke(command, *, capture=False):
@@ -118,7 +192,10 @@ def run(args):
         folder = Path(tmp) / 'export'
         folder.mkdir()
         hf = (folder if args.keep_hf else Path(tmp)) / 'hf'
-        prompt, info = merge(args.adapter, args.model, args.revision, hf, args.merge_dtype)
+        if args.full_run:
+            prompt, info = export_full(args.full_run, args.model, args.revision, hf, args.merge_dtype)
+        else:
+            prompt, info = merge(args.adapter, args.model, args.revision, hf, args.merge_dtype)
         gc.collect()  # Release the CPU backbone before spawning the converter.
         files = convert(hf, folder, llama, args.threads, prompt, bench=args.bench,
                         compare_q8=args.compare_q8, keep_f16=args.keep_f16)
@@ -133,7 +210,9 @@ def run(args):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--adapter', type=Path, required=True)
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument('--full-run', type=Path, help='verified full SFT, RL or QAT run directory')
+    source.add_argument('--adapter', type=Path, help='legacy dense Kai adapter')
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--llama-dir', type=Path, required=True)
     p.add_argument('--model', default=qwen.MODEL_ID)
