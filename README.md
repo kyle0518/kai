@@ -50,39 +50,70 @@ cat runs/download/kai-sft-check/train/run.json
 <details>
 <summary><strong>正式資料怎麼上傳？如何改跑本機、續跑或評估？</strong></summary>
 
-每個章節先清洗本機檔案，再建 Kaggle 私人 Dataset。先設定來源與授權，只有逐筆檢查過、確實獲准使用及上傳的資料才加確認旗標。格式是 UTF-8 JSONL，一行一筆；欄位範例不是完整資料集，分割至少需要兩個獨立家族。
+每個章節先清洗本機檔案，再建 Kaggle 私人 Dataset。四步在本機完成，第五步才連網；只上傳清洗後的產物，原始檔案與憑證不進上傳資料夾。
 
-**書籍 TXT 先過 `clean_books`。** 輸入是 `data/zh-tw/raw/` 底下任意子目錄的 `.txt`，一本書一個檔；輸出是一行一本書的 JSONL，欄位為 `doc_id`、`family_id`、`source`、`paragraphs`、`chars`、`tokens`、`text`。
+**1. 放好原始檔。** 放在 `data/zh-tw/raw/` 底下任意子目錄，一本書一個 UTF-8 `.txt`。檔名就是 `doc_id`，兩個子目錄不要出現同名檔案，否則會被拒絕。
+
+```bash
+find data/zh-tw/raw -name '*.txt' | wc -l
+```
+
+**2. 清洗成 JSONL。** 一行一本書，欄位 `doc_id`、`family_id`、`source`、`paragraphs`、`chars`、`tokens`、`text`。
 
 ```bash
 python -m training.clean_books \
   --output data/zh-tw/prepared/books-zh-hant-v1.jsonl \
   --manifest data/zh-tw/prepared/books-zh-hant-v1.manifest.json
+```
+
+移除閱讀器介面（`閱讀方向`、`返回 0%`、`本章第 N 頁`）、版權頁與 ISBN、出版者資訊、簡體字段落、網址、跨頁重複的長段落；保留 `「對。」` 這類短對話，短引號行不受漢字比例門檻限制。`family_id` 等於書名，切分時整本歸邊，驗證集不會與訓練集共用來源。這一步不記錄授權。
+
+```bash
 python -m training.clean_books --output data/zh-tw/prepared/books-zh-hant-v1.jsonl --check
 ```
 
-它移除電子書閱讀器介面（`閱讀方向`、`返回 0%`、`本章第 N 頁`）、版權頁與 ISBN、出版者資訊、簡體字段落、網址，以及跨頁重複的長段落，並保留 `「對。」` 這類短對話。長度門檻套在長行，短引號對話不受漢字比例限制。每本書是一個 `family_id`，切分時整本歸邊，驗證集不會與訓練集共用來源。`--check` 重讀輸出，確認沒有殘留字樣。這一步不記錄授權，`--license` 是下一步 `prepare_stage` 才寫進 manifest。
-
-接著設定來源與授權，把 JSONL 切成 train/validation，再只上傳那三個檔：
+**3. 切成 train/validation。** 產物是 `train.jsonl`、`validation.jsonl`、`manifest.json`。
 
 ```bash
 RIGHTS='換成實際來源、版本、授權與用途'
-LICENSE='換成 Kaggle 接受的實際授權名稱'
 
 python -m training.prepare_stage cpt \
   --input data/zh-tw/prepared/books-zh-hant-v1.jsonl \
   --license "$RIGHTS" --output data/cpt
-
-# 範例：CPT 用 cpt / kai-text；SFT 用 sft / kai-chat；RL 用 rl / kai-tasks。
-stage_data() {
-  python -m training.kaggle_cli stage-data --stage "$1" --prepared "data/$1" \
-    --dataset "$U/$2" --license "$LICENSE" --license-description "$RIGHTS" \
-    --output "runs/upload-$1" || return
-  kaggle datasets create -p "runs/upload-$1" -t
-}
 ```
 
-`stage_data` 會上傳，預設私人，不要加 `--public`。等 `kaggle datasets status "$U/kai-text"` 等確認可用再送相應訓練。只取清洗後的 `manifest.json`、`train.jsonl`、`validation.jsonl`，不打包原始資料、金鑰或本地權重。正規表示式與保留題過濾無法代替人工審查。
+`--license` 寫進 manifest；`--input` 沒帶它會直接報錯。驗證集按 family 抽約 10%，至少需要兩個獨立 family，太少時比例會被抬成整組。`--output` 不接受已存在的目錄，重跑要換路徑。
+
+**4. 產生上傳資料夾。** 仍在本機，只挑三個資料檔。
+
+```bash
+U=kylefri
+LICENSE='換成 Kaggle 認可的授權名稱'
+
+python -m training.kaggle_cli stage-data --stage cpt --prepared data/cpt \
+  --dataset "$U/kai-books" --license "$LICENSE" \
+  --license-description "$RIGHTS" --output runs/upload-cpt
+```
+
+產物四個檔：`dataset-metadata.json`、`manifest.json`、`train.jsonl`、`validation.jsonl`。原始 `.txt`、金鑰、權重都不會被帶上去。同樣拒絕覆蓋既有目錄。SFT 與 RL 只要換 `--stage` 和 `--prepared`（`data/sft`、`data/rl`）。
+
+**5. 上傳成私人 Dataset。** 這一步才連網。
+
+```bash
+kaggle datasets create -p runs/upload-cpt -t
+kaggle datasets status "$U/kai-books"
+kaggle datasets files  "$U/kai-books"
+```
+
+`create` 預設私人，**不要加 `-u`**，那是公開；`-t` 是 `--keep-tabular`。`status` 要等到 `ready`，中途會出現 `processing`；`files` 應列出三個資料檔。名稱不合規則或授權名稱不被接受時，錯誤訊息會列出可用值。
+
+換資料只能開新版本，舊版永久保留：
+
+```bash
+kaggle datasets version -p runs/upload-cpt2 -m "說明這次改了什麼"
+```
+
+訓練時用 `--from-dataset "$U/kai-books"` 掛載，自動找不到路徑再補 `--data`。人工複查不可省：正規表示式與保留題過濾擋不掉語意改寫、翻譯腔或個人資料。
 
 **本機訓練／評估**先安裝對應裝置的 PyTorch，再安裝 `python -m pip install -r training/requirements-sft.txt`。先用 `python -m evaluation.sft --dry-run --profile quick` 看題數，再以 `python -m evaluation.sft --device cuda --profile quick --output runs/base` 留下原版結果。
 
