@@ -99,6 +99,7 @@ def enable_full(model):
     """One hook per physical decoder projection, including shared Loop weights."""
     if not getattr(model, '_kai_full', False) or getattr(model, '_kai_qat', False):
         raise ValueError('Expected a fresh full-training model')
+    host = hasattr(model, '_kai_host_weights')
     active, ignored = [], []
     for name, layer in model.model.named_modules():
         if not isinstance(layer, torch.nn.Linear):
@@ -106,12 +107,16 @@ def enable_full(model):
         if layer.in_features % BLOCK:
             ignored.append(name)
             continue
-        if not layer.weight.requires_grad or layer.weight.dtype != torch.float32:
-            raise ValueError(f'Expected a trainable FP32 weight for {name}')
-        layer.forward = MethodType(full_forward, layer)
+        if not layer.weight.requires_grad or layer.weight.dtype != (torch.bfloat16 if host else torch.float32):
+            raise ValueError(f'Unexpected full QAT weight for {name}')
+        if not host:
+            layer.forward = MethodType(full_forward, layer)
         active.append(name)
     if not active:
         raise ValueError('No Q4_0-compatible decoder projections')
+    if host:
+        from .tpu_full import record_qat
+        record_qat(model)
     model._kai_qat = True
     return dict(scheme='full-q4_0-f16-grid-ste-v1', block_size=BLOCK, projections=active,
                 frozen=0, non_aligned=ignored, simulation='decoder-linear-weights-only')

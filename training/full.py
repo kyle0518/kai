@@ -1,4 +1,4 @@
-"""Full language-model updates, with one optimizer and at most two CUDA devices.
+"""Full language-model updates, with one optimizer: CPU, split CUDA, or TorchTPU with FP32 CPU masters.
 
 No PEFT wrappers, no detached device dispatch and no FP16 optimizer parameters.
 One checkpoint is both the resumable training state and the next stage's input.
@@ -58,8 +58,8 @@ def create(args, dtype, device, hardware):
     import torch
     from .architecture import LoopBackbone, apply_architecture, damp_loop
 
-    if args.device == 'tpu' or args.architecture_config['architecture'] == 'moe':
-        raise ValueError('Full training supports dense/loop on CPU or CUDA, not TPU or MoE')
+    if args.architecture_config['architecture'] == 'moe':
+        raise ValueError('Full training supports dense/loop, not MoE')
     model = qwen.load_model(args.model, args.revision, dtype=torch.float32)
     model.requires_grad_(True)
     settings = args.architecture_config
@@ -99,13 +99,18 @@ def create(args, dtype, device, hardware):
             layer.to('cuda:0' if i < split else 'cuda:1')
         model.model.layers = layers
         torch.cuda.empty_cache()
+    elif args.device == 'tpu':
+        from . import tpu_full
+        tpu_full.place(model, device, hardware)
+        parts = [dict(device=str(device), first_layer=0, end_layer=len(model.model.layers),
+                      bf16_weight_gradient_bytes=hardware['compute_weight_gradient_bytes'])]
     else:
         model.to(device)
     if model.config.tie_word_embeddings:
         model.tie_weights()
         if model.lm_head.weight is not model.model.embed_tokens.weight:
             raise RuntimeError('Input/output weight tying was lost')
-    params = list(model.parameters())
+    params = list(weights(model).values())
     n = sum(p.numel() for p in params)
     if not n or any(not p.requires_grad or p.dtype != torch.float32 for p in params):
         raise RuntimeError('Every text parameter must be trainable and stored in FP32')
@@ -124,14 +129,39 @@ def precision(model):
             if dtype is not None else nullcontext())
 
 
+def weights(model):
+    masters = getattr(model, '_kai_host_weights', None)
+    return masters if masters is not None else dict(model.named_parameters())
+
+
+def gradient_parameters(model):
+    if hasattr(model, '_kai_host_weights'):
+        from .tpu_full import take_gradients
+        return take_gradients(model)
+    return [p for p in model.parameters() if p.requires_grad]
+
+
+def refreshed(model):
+    if hasattr(model, '_kai_host_weights'):
+        from .tpu_full import refresh
+        refresh(model)
+
+
+def zero_grad(model, optimizer):
+    optimizer.zero_grad(set_to_none=True)
+    if hasattr(model, '_kai_host_weights'):
+        model.zero_grad(set_to_none=True)
+
+
 def optimizer(model, lr):
     import torch
     # Use FP32 parameters and factored second moments (no parameter-sized momentum).
-    return torch.optim.Adafactor(model.parameters(), lr=lr, eps=(1e-16, 1e-3), foreach=False)
+    return torch.optim.Adafactor(weights(model).values(), lr=lr, eps=(1e-16, 1e-3), foreach=False)
 
 
 def signature(args):
     return dict(optimizer=OPTIMIZER, storage_dtype='float32', architecture=args.architecture_config,
+                **({'placement': 'bf16-replica-fp32-host-v1'} if args.device == 'tpu' else {}),
                 loop_init=args.loop_init, targets=['all_text_parameters'])
 
 
@@ -167,16 +197,17 @@ def initialize(model, folder, parent):
             sig['architecture'] != parent['architecture'] or sig['loop_init'] != parent['loop_init'] or
             sig['method'] != 'full' or sig['stage'] != parent['stage']):
         raise ValueError('Checkpoint does not belong to the specified full run')
-    params = dict(model.named_parameters())
-    weights = state['full']
-    if params.keys() != weights.keys():
+    params = weights(model)
+    saved = state['full']
+    if params.keys() != saved.keys():
         raise ValueError('Full model parameter names do not match')
     with torch.no_grad():
         for name, param in params.items():
-            value = weights[name]
+            value = saved[name]
             if value.dtype != torch.float32 or value.shape != param.shape:
                 raise ValueError(f'Invalid full parameter: {name}')
             param.copy_(value)
+    refreshed(model)
     return model
 
 

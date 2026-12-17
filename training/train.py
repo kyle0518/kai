@@ -137,9 +137,9 @@ def configure_device(name):
             import torch_tpu  # noqa: F401 - registers the native backend
         except ImportError as exc:
             raise RuntimeError('Native TorchTPU required; see docs/kaggle-sft.md') from exc
-        props = torch.tpu.get_device_properties()
-        if not torch.accelerator.is_available():
+        if not torch.accelerator.is_available() or torch.accelerator.current_accelerator().type != 'tpu':
             raise RuntimeError('No TPU device available')
+        props = torch.tpu.get_device_properties()
         return torch.device('tpu'), torch.bfloat16, dict(
             name=props.name, total_bytes=props.hbm_bytes_per_device,
             torch_tpu=version('torch-tpu'), libtpu=version('libtpu'))
@@ -223,7 +223,7 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, routi
     count = token_count(examples)
     # Normalize by *all* supervised tokens in the optimizer step, including a short last batch.
     for _ in range(12):
-        optimizer.zero_grad(set_to_none=True)
+        full.zero_grad(model, optimizer)
         total, total_balance, total_routes = 0., 0., None
         for group in batches(examples, batch_size):
             if routing is None:
@@ -244,12 +244,13 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, routi
             full.check_gradients(model)
         scaler.unscale_(optimizer)
         norm = torch.nn.utils.clip_grad_norm_(
-            [p for p in model.parameters() if p.requires_grad], 1.,
+            full.gradient_parameters(model), 1.,
             foreach=False, error_if_nonfinite=not scaler.is_enabled())
         old_scale = scaler.get_scale()
         scaler.step(optimizer)
         scaler.update()
         if scaler.get_scale() >= old_scale:
+            full.refreshed(model)
             if routing is not None:
                 routing.update(router_balance_loss=total_balance.item(),
                                route_counts=total_routes.to(torch.int64).tolist())
@@ -272,7 +273,7 @@ def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None):
     tmp = path.with_suffix('.tmp')
     if signature.get('method') == 'full':
         # One model copy on disk, even with tied embeddings and repeated layers.
-        weights = {'full': {k: p.detach() for k, p in model.named_parameters()}}
+        weights = {'full': {k: p.detach() for k, p in full.weights(model).items()}}
     else:
         weights = {'adapter': adapter_state(model)}
     torch.save(dict(signature=signature, step=step, **weights,
@@ -286,7 +287,7 @@ def resume(path, signature, model, optimizer, scaler, *, extra=None):
     state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
     if state['signature'] != signature:
         raise ValueError('Resume mismatch: model, data or training settings changed')
-    params = {k: p for k, p in model.named_parameters() if p.requires_grad}
+    params = {k: p for k, p in full.weights(model).items() if p.requires_grad}
     weights = state['full' if signature.get('method') == 'full' else 'adapter']
     if params.keys() != weights.keys():
         raise ValueError('Resume parameters do not match')
@@ -295,6 +296,7 @@ def resume(path, signature, model, optimizer, scaler, *, extra=None):
             if p.shape != weights[k].shape or p.dtype != weights[k].dtype:
                 raise ValueError(f'Resume parameter mismatch: {k}')
             p.copy_(weights[k])
+    full.refreshed(model)
     optimizer.load_state_dict(state['optimizer'])
     scaler.load_state_dict(state['scaler'])
     if extra is not None:
@@ -314,20 +316,22 @@ def run(args):
 def train(args, stack):
     whole = args.method == 'full'
     settings = args.architecture_config
-    if whole and (args.device == 'tpu' or settings['architecture'] == 'moe' or args.init_adapter):
-        raise ValueError('Use full on CUDA/CPU for dense or loop; pass --init-full instead of --init-adapter')
+    if whole and (settings['architecture'] == 'moe' or args.init_adapter):
+        raise ValueError('Use full for dense or loop; pass --init-full instead of --init-adapter')
+    if not whole and args.device == 'tpu' and args.stage != 'sft':
+        raise ValueError('TPU adapter jobs support dense SFT only; select --method full for other stages')
     if not whole and (args.init_full or args.loop_init):
         raise ValueError('--init-full and --loop-init require --method full')
-    if settings['architecture'] != 'dense' and args.device == 'tpu':
+    if not whole and settings['architecture'] != 'dense' and args.device == 'tpu':
         raise ValueError('Loop/MoE research prototypes require CUDA or CPU, not TPU')
     if not whole and settings['architecture'] != 'dense' and (args.stage != 'sft' or args.init_adapter):
         raise ValueError('Loop/MoE research prototypes must start from stock SFT')
-    if args.stage == 'qat' and (not (args.init_full or args.init_adapter) or args.device == 'tpu'):
-        raise ValueError('QAT needs an SFT or RL --init-full or --init-adapter and CUDA/CPU')
+    if args.stage == 'qat' and not (args.init_full or args.init_adapter):
+        raise ValueError('QAT needs an SFT or RL --init-full or --init-adapter ')
     if args.stage == 'cpt':
         from . import cpt, prepare_stage
-        if args.init_adapter or args.init_full or args.device == 'tpu':
-            raise ValueError('Start CPT from a fresh CPU or CUDA backbone')
+        if args.init_adapter or args.init_full:
+            raise ValueError('Start CPT from a fresh backbone')
         if args.train.name != 'train.jsonl' or args.validation != args.train.parent / 'validation.jsonl':
             raise ValueError('Supply the two files from a single CPT split')
         manifest = prepare_stage.verify(args.train.parent, 'cpt')
@@ -398,6 +402,9 @@ def train(args, stack):
     if whole:
         signature.update(full.signature(args))
         signature['source_sha256']['full.py'] = prepare_sft.file_hash(Path(full.__file__))
+        if args.device == 'tpu':
+            from . import tpu_full
+            signature['source_sha256']['tpu_full.py'] = prepare_sft.file_hash(Path(tpu_full.__file__))
     else:
         signature.update(rank=args.rank, alpha=args.alpha,
                          targets=sorted(model.peft_config['default'].target_modules))
@@ -450,6 +457,8 @@ def train(args, stack):
                 if routing is not None:
                     row['router_balance_loss'] = routing['router_balance_loss']
                     row['routing'] = dict(zip(settings['layers'], routing['route_counts'], strict=True))
+                if device.type == 'tpu':
+                    row['peak_allocated_tpu_bytes'] = torch.accelerator.max_memory_allocated()
                 if device.type == 'cuda':
                     row['peak_allocated_bytes'] = torch.cuda.max_memory_allocated()
                     if whole:
@@ -462,7 +471,7 @@ def train(args, stack):
                     break
             if step == stop:
                 break
-    optimizer.zero_grad(set_to_none=True)
+    full.zero_grad(model, optimizer)
     after = validate(model, valid, args.batch_size, pad, device)
     if whole:
         artifact = full.result(out)

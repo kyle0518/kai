@@ -65,7 +65,7 @@ class StageJobTests(unittest.TestCase):
             job.resolve_mounts(cfg, self.root)
 
     def test_invalid_stage_settings(self):
-        for raw in (dict(stage='cpt', device='tpu'), dict(stage='rl'), dict(stage='qat'),
+        for raw in (dict(stage='cpt', device='tpu', method='rslora'), dict(stage='rl'), dict(stage='qat'),
                     dict(stage='sft', group_size=2), dict(stage='cpt', from_kernel='user/kai-sft'),
                     dict(stage='sft', method='rslora', architecture='loop', from_kernel='user/kai-cpt'),
                     dict(stage='rl', from_kernel='u/kai-sft', group_size=1),
