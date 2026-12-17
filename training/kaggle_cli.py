@@ -6,6 +6,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -33,6 +34,7 @@ RUNTIME = (
     'evaluation/benchmarks/sources.py',
 )
 DATA_FILES = ('manifest.json', 'train.jsonl', 'validation.jsonl')
+STAGED_FILES = (*DATA_FILES, 'dataset-metadata.json')
 OWNER = re.compile(r'[a-z0-9][a-z0-9_-]{0,49}')
 SLUG = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*')
 
@@ -85,6 +87,25 @@ def resource(value, minimum=3):
     if len(items) != 2 or not OWNER.fullmatch(items[0]):
         raise ValueError(f'Expected Kaggle owner/slug: {value!r}')
     return items[0], slug(items[1], minimum)
+
+
+def staged_directory(out, populate):
+    """Rewrite this tool's own staging directory; refuse any other existing path."""
+    out = Path(out)
+    if out.exists() or out.is_symlink():
+        if out.is_symlink() or not out.is_dir():
+            raise FileExistsError(f'Not a staging directory: {out}')
+        stray = sorted({p.name for p in out.iterdir()} - set(STAGED_FILES))
+        if stray:
+            raise FileExistsError(f'{out} holds files this tool did not write: {stray}')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out.parent) as td:
+        stage = Path(td) / 'build'
+        stage.mkdir()
+        populate(stage)
+        out.mkdir(exist_ok=True)
+        for path in stage.iterdir():
+            os.replace(path, out / path.name)
 
 
 def new_directory(out, populate):
@@ -225,7 +246,8 @@ def stage_data(args):
             id=args.dataset, title=args.dataset.split('/')[1].replace('-', ' '),
             licenses=[dict(name=args.license)], description=args.license_description))
 
-    new_directory(args.output, populate)
+    # Re-running must land in the same folder, because `kaggle datasets version` takes it.
+    staged_directory(args.output, populate)
     cmd = shlex.join(['kaggle', 'datasets', 'create', '-p', str(args.output), '-t'])
     print(f'Staged locally: {args.output} (contains reviewed {args.stage} data; not uploaded)')
     print(f'Upload as private after confirming data rights: {cmd}')

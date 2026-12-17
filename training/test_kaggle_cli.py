@@ -110,6 +110,20 @@ class BuildTests(unittest.TestCase):
         with patch('subprocess.run', side_effect=AssertionError), self.assertRaisesRegex(ValueError, 'checksum'):
             exec(compile(source, '<tampered Notebook>', 'exec'), {})
 
+    def test_stage_data_can_be_rerun_in_the_same_folder(self):
+        raw = self.root / 'prepared-rerun'
+        with redirect_stdout(io.StringIO()):
+            prepare_sft.main(['--output', str(raw)])
+        opts = ['stage-data', '--dataset', 'testuser/kai-rerun', '--license', 'other',
+                '--license-description', 'Test fixture']
+        for _ in range(2):
+            with redirect_stdout(io.StringIO()):
+                cli.main(opts + ['--prepared', str(raw), '--output', str(self.target)])
+        self.assertEqual({p.name for p in self.target.iterdir()}, set(cli.STAGED_FILES))
+        (self.target / 'notes.txt').write_text('mine', encoding='utf-8')
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cli.main(opts + ['--prepared', str(raw), '--output', str(self.target)])
+
     def test_stage_only_reviewed_files(self):
         raw = self.root / 'prepared'
         with redirect_stdout(io.StringIO()):
