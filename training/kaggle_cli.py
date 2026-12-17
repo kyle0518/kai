@@ -13,7 +13,7 @@ import shutil
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-from . import prepare_sft
+from . import prepare_sft, prepare_stage
 
 ROOT = Path(__file__).resolve().parents[1]
 CODE_FILE = 'kai-training.ipynb'
@@ -21,6 +21,7 @@ ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTesla
                 'tpu': ('TpuV5E8', 'TpuV6E8')}
 # Do not package .git, auth files, fixtures, notebooks, arbitrary input data, or user outputs.
 RUNTIME = (
+    'training/prepare_stage.py', 'training/cpt.py', 'training/rl.py', 'training/qat.py',
     'training/kaggle_job.py', 'training/architecture.py', 'training/architecture_config.py',
     'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
     'training/requirements-sft.txt', 'training/sft.py', 'training/sft_seed.json', 'training/zh_tw.py',
@@ -145,11 +146,15 @@ def build(args):
     accelerator = args.accelerator or available[0]
     if accelerator not in available:
         raise ValueError(f'{accelerator} cannot be used with {args.device}; select from {", ".join(available)}')
+    if args.from_dataset:
+        args.dataset_source.append(args.from_dataset)
+    if args.from_kernel:
+        args.kernel_source.append(args.from_kernel)
     for ref in args.dataset_source + args.kernel_source:
         resource(ref)
     dataset_sources = list(dict.fromkeys(args.dataset_source))
     kernel_sources = list(dict.fromkeys(args.kernel_source))
-    if any((args.data, args.model, args.resume, args.wheelhouse)) and not (dataset_sources or kernel_sources):
+    if any((args.data, args.model, args.resume, args.wheelhouse, args.init_adapter)) and not (dataset_sources or kernel_sources):
         raise ValueError('Mounted paths need a --dataset-source or --kernel-source')
     if args.offline and not args.model:
         raise ValueError('--offline requires --model pointing to an attached pinned snapshot')
@@ -157,7 +162,10 @@ def build(args):
         raise ValueError('--offline requires --no-install or an attached --wheelhouse')
     if args.no_install and args.wheelhouse:
         raise ValueError('--wheelhouse is used for package installation; omit --no-install')
-    settings = dict(version=1, device=args.device, mode=args.mode, data=args.data, model=args.model,
+    settings = dict(version=1, stage=args.stage, init_adapter=args.init_adapter,
+                    from_kernel=args.from_kernel, from_dataset=args.from_dataset,
+                    group_size=args.group_size, max_new_tokens=args.max_new_tokens,
+                    device=args.device, mode=args.mode, data=args.data, model=args.model,
                     resume=args.resume, output=args.working_output or f'/kaggle/working/{name}',
                     max_steps=args.max_steps, max_length=args.max_length, epochs=args.epochs,
                     gradient_accumulation=args.gradient_accumulation, batch_size=args.batch_size,
@@ -199,7 +207,12 @@ def stage_data(args):
         raise ValueError('Supply the actual license and usage rights; private upload does not grant rights')
     if any((args.prepared / f).is_symlink() for f in DATA_FILES):
         raise ValueError('Dataset files must be regular files, not symlinks')
-    manifest = prepare_sft.verify(args.prepared)
+    def verify(folder):
+        if args.stage in ('cpt', 'rl'):
+            return prepare_stage.verify(folder, args.stage)
+        return prepare_sft.verify(folder)
+
+    manifest = verify(args.prepared)
     if manifest['review_required']:
         raise ValueError('Do not upload the unreviewed candidate pool as training data')
 
@@ -207,14 +220,14 @@ def stage_data(args):
         for name in DATA_FILES:
             shutil.copyfile(args.prepared / name, folder / name)
         # Check the copied data, not only the source, before creating the upload metadata.
-        prepare_sft.verify(folder)
+        verify(folder)
         write_json(folder / 'dataset-metadata.json', dict(
             id=args.dataset, title=args.dataset.split('/')[1].replace('-', ' '),
             licenses=[dict(name=args.license)], description=args.license_description))
 
     new_directory(args.output, populate)
     cmd = shlex.join(['kaggle', 'datasets', 'create', '-p', str(args.output), '-t'])
-    print(f'Staged locally: {args.output} (contains reviewed dialogs; not uploaded)')
+    print(f'Staged locally: {args.output} (contains reviewed {args.stage} data; not uploaded)')
     print(f'Upload as private after confirming data rights: {cmd}')
     print(f'Check readiness: kaggle datasets status {args.dataset}')
     return name
@@ -229,10 +242,16 @@ def main(argv=None):
     nb.add_argument('--working-output', help='new output directory below /kaggle/working')
     nb.add_argument('--device', choices=ACCELERATORS, default='cuda')
     nb.add_argument('--accelerator', help='Kaggle machine shape matching --device')
+    nb.add_argument('--stage', choices=('cpt', 'sft', 'rl', 'qat'), default='sft')
+    nb.add_argument('--init-adapter', help='mounted previous run adapter path, with sibling run and summary')
+    nb.add_argument('--from-kernel', help='attach an owner/slug and find its standard Kai train/adapter')
+    nb.add_argument('--from-dataset', help='attach an owner/slug and find its prepared split')
+    nb.add_argument('--group-size', type=int, help='RL only: samples per prompt (default: 4)')
+    nb.add_argument('--max-new-tokens', type=int, help='RL only: generated tokens including EOS')
     nb.add_argument('--mode', choices=('smoke', 'train'), default='smoke')
     nb.add_argument('--data', help='mounted folder containing the reviewed split and manifest')
     nb.add_argument('--model', help='mounted official-format local model snapshot; default pinned Qwen3.5-2B')
-    nb.add_argument('--resume', help='trusted mounted checkpoint.pt from same SFT run settings')
+    nb.add_argument('--resume', help='trusted mounted checkpoint.pt from the same stage and settings')
     nb.add_argument('--dataset-source', action='append', default=[], help='attach an owner/slug dataset')
     nb.add_argument('--kernel-source', action='append', default=[], help='attach outputs of an owner/slug notebook')
     nb.add_argument('--offline', action='store_true', help='disable internet; provide a snapshot and deps')
@@ -245,12 +264,13 @@ def main(argv=None):
     nb.add_argument('--loop-repeats', type=int, help='number of visits to the shared Loop block')
     nb.add_argument('--moe-experts', type=int, help='number of top-1 MoE experts per converted layer')
     nb.add_argument('--method', default='rslora', choices=('rslora', 'lora'))
-    nb.add_argument('--learning-rate', type=float, default=1e-4)
+    nb.add_argument('--learning-rate', type=float)
     for key, default in (('max-steps', None), ('max-length', None), ('gradient-accumulation', None),
                          ('epochs', 1), ('batch-size', 1), ('rank', 16), ('alpha', 8), ('save-every', 50), ('seed', 42)):
         nb.add_argument('--' + key, type=int, default=default)
     nb.set_defaults(function=build)
-    data = sub.add_parser('stage-data', help='stage only verified SFT files and private upload metadata')
+    data = sub.add_parser('stage-data', help='stage only verified split files and private upload metadata')
+    data.add_argument('--stage', choices=('cpt', 'sft', 'rl', 'qat'), default='sft')
     data.add_argument('--prepared', required=True, type=Path)
     data.add_argument('--dataset', required=True, help='Kaggle owner/dataset-slug')
     data.add_argument('--output', required=True, type=Path, help='new local upload directory')
