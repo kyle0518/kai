@@ -34,7 +34,7 @@
 - Codespaces：[開發容器](.devcontainer/devcontainer.json) 會裝輕量 CLI 並跑離線測試，終端機先 `source .venv/bin/activate`
 - 本機：自己的 Python 3.12 環境
 
-先登入 [Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md)。帳號不用寫進指令：上面會從 `~/.kaggle/credentials.json` 取出來存到 `~/.kai.env`，每個區塊開頭 `source` 它。Kaggle 帳號不一定等於 GitHub 帳號；輸出目錄一律用新的。
+先登入 [Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md)。帳號不用寫進指令：上面會從 `~/.kaggle/credentials.json` 取出來存到 `~/.kai.env`，每個區塊開頭 `source` 它。Kaggle 帳號不一定等於 GitHub 帳號。`prepare_stage` 的輸出目錄必須是新的；`build` 與 `stage-data` 可以重跑同一個目錄覆蓋。
 
 ```bash
 python3 -m pip install -r training/requirements-cli.txt  # Codespaces 已安裝可略過
@@ -209,7 +209,7 @@ kaggle datasets version -p runs/upload-cpt -m "說明這次改了什麼"
 
 授權名稱不被接受時，錯誤訊息會列出可用值。人工複查不可省：正規表示式與保留題過濾擋不掉語意改寫、翻譯腔或個人資料。
 
-**資料集就緒後送訓。**
+**資料集就緒後送訓。** 改參數就重跑同一條 `build`，它會覆蓋 `runs/job-cpt`（裡面有別的檔案會拒絕），push 之後就是新版本。
 
 ```bash
 source ~/.kai.env   # U：你的 Kaggle 帳號
