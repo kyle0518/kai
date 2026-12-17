@@ -158,9 +158,12 @@ def convert(hf, out, llama, threads, prompt, *, bench=False, compare_q8=False, k
         output = invoke([bins / 'llama-completion', '-m', gguf, '-ngl', 0, '-t', threads,
                          '-c', 512, '-n', 16, '--temp', 0, '--seed', 42, '--no-warmup',
                          '--no-conversation', '--no-display-prompt', '-p', prompt], capture=True)
+        response = output.strip()
+        if not response:
+            raise ValueError(f'CPU decode produced no visible text: {gguf.name}')
         results[name] = dict(file=gguf.name, sha256=prepare_sft.file_hash(gguf),
-                             bytes=gguf.stat().st_size, probe=PROBE, response=output.strip(),
-                             visible_response=bool(output.strip()))
+                             bytes=gguf.stat().st_size, probe=PROBE, response=response,
+                             visible_response=True)
         if bench:
             raw = invoke([bins / 'llama-bench', '-m', gguf, '-ngl', 0, '-t', threads,
                           '-p', 128, '-n', 32, '-r', 3, '-o', 'json'], capture=True)

@@ -6,9 +6,19 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
+import unicodedata
 import urllib.request
 
 ALIAS = 'kai-cpu'
+
+
+def visible_stats(answer, elapsed):
+    """Count displayed characters and end-to-end Han throughput, including prefill."""
+    visible = [c for c in answer if not c.isspace()]
+    han = sum(unicodedata.name(c, '').startswith(('CJK UNIFIED IDEOGRAPH-',
+                                                  'CJK COMPATIBILITY IDEOGRAPH-')) for c in visible)
+    return dict(visible_chars=len(visible), visible_han_chars=han,
+                visible_han_per_s=round(han / elapsed, 3) if elapsed > 0 else None)
 
 
 def cases():
@@ -92,7 +102,8 @@ class Server:
             turns.append(dict(role='user', content=question))
             answer, timing, first, elapsed = self.chat(turns, limit, True)
             turns.append(dict(role='assistant', content=answer))
-            self.record('chat', i, timing, first=first, total=elapsed, empty=not answer.strip())
+            self.record('chat', i, timing, first=first, total=elapsed, empty=not answer.strip(),
+                        **visible_stats(answer, elapsed))
 
     def quality(self):
         query = '目前專案代號是什麼？只回覆代號。資料不足只回覆 UNKNOWN。'
@@ -101,7 +112,7 @@ class Server:
             answer, timing, first, elapsed = self.chat(turns, 12, False)
             self.record('memory', i, timing, kind=kind, exact=answer.strip() == target,
                         expected=target, actual=answer.strip(), first=first, total=elapsed,
-                        empty=not answer.strip())
+                        empty=not answer.strip(), **visible_stats(answer, elapsed))
 
     def fixed(self, length, output, repeats):
         def tokens(content):

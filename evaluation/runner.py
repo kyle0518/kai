@@ -1,11 +1,13 @@
 """Evaluate Kai on the local llama.cpp service. Run from the repo root."""
 import argparse
 from contextlib import contextmanager
+import hashlib
 from itertools import islice
 import json
 from pathlib import Path
 import subprocess
 import time
+from uuid import uuid4
 
 from .benchmarks.chat import CHAT_STYLE
 from .benchmarks.sources import ROOT, digest
@@ -21,9 +23,25 @@ MODELS = {'0.8-q8': '0.8B-Q8_0', '0.8-fast': '0.8B-Q4_0', '0.8': '0.8B-Q4_K_M',
 
 
 @contextmanager
-def isolated(model, port, log):
-    with log.open('a') as stream, subprocess.Popen(
-            [REPO / 'inference/serve', model, str(port)], stdout=stream, stderr=stream) as proc:
+def isolated(model, port, log, *, gguf=None, llama_bin=None, threads=2):
+    if gguf is None:
+        command = [REPO / 'inference/serve', model, str(port)]
+        expected_name = f'Qwen3.5-{MODELS[model]}.gguf'
+    else:
+        gguf = gguf.resolve(strict=True)
+        llama_bin = llama_bin.resolve(strict=True)
+        with gguf.open('rb') as weights:
+            if weights.read(4) != b'GGUF':
+                raise ValueError('Not a GGUF file')
+            weights.seek(0)
+            sha256 = hashlib.file_digest(weights, 'sha256').hexdigest()
+        alias = f'kai-eval-{uuid4().hex}'
+        command = [llama_bin, '-m', gguf, '--alias', alias, '-ngl', '0',
+                   '--host', '127.0.0.1', '--port', str(port), '--offline', '--no-mmproj',
+                   '-t', str(threads), '-tb', str(threads), '-c', '8192',
+                   '-np', '1', '--cache-ram', '0', '--reasoning', 'off']
+        expected_name = gguf.name
+    with log.open('a') as stream, subprocess.Popen(command, stdout=stream, stderr=stream) as proc:
         try:
             for _ in range(300):
                 if proc.poll() is not None:
@@ -31,14 +49,20 @@ def isolated(model, port, log):
                 try:
                     engine = LocalEngine(port)
                     if engine.request('/health').get('status') == 'ok':
+                        if gguf is not None:
+                            active = engine.request('/v1/models')['data']
+                            if not any(item['id'] == alias for item in active):
+                                raise RuntimeError('Unexpected GGUF service on port')
                         break
                 except OSError:
                     pass
                 time.sleep(.2)
             else:
                 raise TimeoutError('llama.cpp did not start')
-            if proc.poll() is not None or engine.info['weights'] != f'Qwen3.5-{MODELS[model]}.gguf':
+            if proc.poll() is not None or engine.info['weights'] != expected_name:
                 raise RuntimeError('Unexpected service on port')
+            if gguf is not None:
+                engine.info.update(weights_sha256=sha256, threads=threads)
             yield engine
         finally:
             if proc.poll() is None:
@@ -150,7 +174,11 @@ def run_cases(engine, args, folder):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--model', choices=MODELS, default='0.8-q8')
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument('--model', choices=MODELS, default='0.8-q8')
+    source.add_argument('--gguf', type=Path, help='evaluate your own local GGUF on CPU')
+    parser.add_argument('--llama-bin', type=Path, help='path to llama-server (only with --gguf)')
+    parser.add_argument('--threads', type=int, help='CPU threads for --gguf (default: 2)')
     parser.add_argument('--port', type=int, default=18953)
     parser.add_argument('--suite', choices=['focus', 'chat', 'legacy'],
                         help='roleplay and discussion v0.3 (default), chat v0.2 or legacy v0.1')
@@ -164,6 +192,13 @@ def parse_args(argv=None):
     parser.add_argument('--output', type=Path, help='new directory under runs/ (required for inference)')
     parser.add_argument('--resume', action='store_true')
     args = parser.parse_args(argv)
+    if args.gguf is None and (args.llama_bin is not None or args.threads is not None):
+        parser.error('--llama-bin and --threads require --gguf')
+    if args.threads is not None and args.threads < 1:
+        parser.error('--threads must be positive')
+    if args.gguf is not None:
+        args.llama_bin = args.llama_bin or REPO / 'runs/llama.cpp/build/bin/llama-server'
+        args.threads = args.threads or 2
     if args.suite is None:
         args.suite = 'legacy' if args.sets and not any(n in CHAT for n in args.sets) else 'focus'
     manifest, _ = catalog(args.suite)
@@ -231,7 +266,8 @@ def main():
     accepted = False
     start = time.monotonic()
     try:
-        with isolated(args.model, args.port, folder / 'server.log') as engine:
+        local = dict(gguf=args.gguf, llama_bin=args.llama_bin, threads=args.threads) if args.gguf else {}
+        with isolated(args.model, args.port, folder / 'server.log', **local) as engine:
             print(engine.info, flush=True)
             configure(engine, args, folder)
             accepted = True

@@ -1,17 +1,20 @@
 """Offline tests for scoring, attribution, prompt handling and restart behavior."""
 import argparse
+from contextlib import redirect_stderr
+import hashlib
+import io
 import json
 import math
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from .engine import LocalEngine, OverBudget, candidate_scores
 from .grading import candidates, grade_output, number
 from .report import report, summarize
 from .review import review_queue
-from .runner import evaluate, execute, rows
+from .runner import evaluate, execute, isolated, parse_args, rows
 
 
 def distribution(items):
@@ -157,3 +160,49 @@ class EngineTests(unittest.TestCase):
             args.limit = 3
             with self.assertRaisesRegex(ValueError, 'configuration'):
                 execute(self.model, args, folder)
+
+
+class GGUFFixtureTests(unittest.TestCase):
+    def test_custom_cli_source_and_invalid_combinations(self):
+        args = parse_args(['--gguf', 'model.gguf', '--profile', 'quick', '--dry-run'])
+        self.assertEqual(args.gguf, Path('model.gguf'))
+        self.assertEqual(args.threads, 2)
+        self.assertEqual(args.llama_bin.name, 'llama-server')
+        for invalid in (['--gguf', 'model.gguf', '--model', '2'],
+                        ['--threads', '4'], ['--gguf', 'model.gguf', '--threads', '0']):
+            with self.subTest(invalid=invalid), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parse_args([*invalid, '--dry-run'])
+
+    def test_uses_cpu_exact_artifact_and_records_its_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = b'GGUF-test-data'
+            gguf = root / 'release.gguf'
+            gguf.write_bytes(data)
+            llama = root / 'llama-server'
+            llama.touch()
+            engine = Mock()
+            engine.info = dict(weights=gguf.name, template_sha256='template')
+            with patch('evaluation.runner.subprocess.Popen') as launch, \
+                    patch('evaluation.runner.LocalEngine', return_value=engine):
+                proc = launch.return_value.__enter__.return_value
+                proc.poll.return_value = None
+
+                def request(path):
+                    args = launch.call_args.args[0]
+                    return ({'status': 'ok'} if path == '/health' else
+                            {'data': [{'id': args[args.index('--alias') + 1]}]})
+
+                engine.request.side_effect = request
+                with isolated('0.8-q8', 18953, root / 'server.log',
+                              gguf=gguf, llama_bin=llama, threads=4) as loaded:
+                    self.assertEqual(loaded.info['weights_sha256'], hashlib.sha256(data).hexdigest())
+                    self.assertEqual(loaded.info['template_sha256'], 'template')
+                    self.assertEqual(loaded.info['threads'], 4)
+                args = launch.call_args.args[0]
+                self.assertEqual(args[args.index('-m') + 1], gguf)
+                self.assertEqual(args[args.index('-ngl') + 1], '0')
+                self.assertEqual(args[args.index('--host') + 1], '127.0.0.1')
+                self.assertEqual(args[args.index('-t') + 1], '4')
+                proc.terminate.assert_called_once()

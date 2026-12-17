@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -41,6 +42,27 @@ class ExportTests(unittest.TestCase):
         self.assertTrue(results['q4_0']['visible_response'])
         self.assertEqual(set(results), {'q4_0', 'q8_0'})
         self.assertTrue((out / 'bench-q4_0.json').is_file())
+
+    def test_empty_cpu_decode_does_not_publish_export(self):
+        llama, out = self.root / 'llama', self.root / 'published'
+        for path in ('convert_hf_to_gguf.py', 'build/bin/llama-quantize', 'build/bin/llama-completion'):
+            target = llama / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.touch()
+
+        def fake(command, *, capture=False):
+            if 'llama-quantize' in str(command[0]):
+                Path(command[-3]).write_bytes(b'GGUF' + b'\0' * 1024)
+            if 'llama-completion' in str(command[0]):
+                return ' \n\t'
+
+        with patch.object(export, 'export_full', return_value=('prompt', {})), \
+                patch.object(export, 'invoke', side_effect=fake):
+            with self.assertRaisesRegex(ValueError, 'produced no visible text'):
+                export.run(SimpleNamespace(output=out, llama_dir=llama, full_run=self.root / 'run',
+                                           bench=False, compare_q8=False, keep_f16=False, keep_hf=False,
+                                           model=None, revision=None, merge_dtype='float32', threads=2))
+        self.assertFalse(out.exists())
 
     @unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers', 'peft')),
                          'install training/requirements-sft.txt plus PyTorch')
