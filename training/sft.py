@@ -303,6 +303,8 @@ def train(args, stack):
         raise ValueError('Loop/MoE research prototypes require CUDA or CPU, not TPU')
     if settings['architecture'] != 'dense' and (args.stage != 'sft' or args.init_adapter):
         raise ValueError('Loop/MoE research prototypes must start from stock SFT')
+    if args.stage == 'qat' and (not args.init_adapter or args.device == 'tpu'):
+        raise ValueError('QAT needs an SFT or RL --init-adapter and CUDA/CPU')
     if args.stage == 'cpt':
         from . import cpt, prepare_stage
         if args.init_adapter or args.device == 'tpu':
@@ -349,6 +351,9 @@ def train(args, stack):
     model = create_model(args, dtype, device, hardware)
     if parent:
         lineage.initialize(model, args.init_adapter, parent)
+    if args.stage == 'qat':
+        from . import qat
+        scheme = qat.enable(model)
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
                                   lr=args.learning_rate, weight_decay=0., foreach=False)
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
@@ -366,6 +371,9 @@ def train(args, stack):
                      gradient_accumulation=args.gradient_accumulation, method=args.method,
                      rank=args.rank, alpha=args.alpha,
                      targets=sorted(model.peft_config['default'].target_modules), lr=args.learning_rate)
+    if args.stage == 'qat':
+        signature['quantization'] = scheme
+        signature['source_sha256']['qat.py'] = prepare_sft.file_hash(Path(qat.__file__))
     if args.stage == 'cpt':
         signature['max_length'] = args.max_length
         signature['source_sha256']['cpt.py'] = prepare_sft.file_hash(Path(cpt.__file__))
@@ -438,7 +446,7 @@ def train(args, stack):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--stage', choices=('sft', 'cpt'), default='sft')
+    p.add_argument('--stage', choices=('sft', 'cpt', 'qat'), default='sft')
     p.add_argument('--init-adapter', type=Path, help='previous stage adapter, with run.json + summary.json beside it')
     p.add_argument('--validation-windows', type=int, default=128, help='bounded CPT validation sample')
     p.add_argument('--train', required=True, type=Path)
@@ -462,7 +470,7 @@ def main(argv=None):
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
     if args.learning_rate is None:
-        args.learning_rate = 5e-5 if args.stage == 'cpt' else 1e-4
+        args.learning_rate = {'cpt': 5e-5, 'sft': 1e-4, 'qat': 5e-6}[args.stage]
     if args.max_length < 2:
         p.error('--max-length must be at least two')
     if not args.dry_run and not args.output:
