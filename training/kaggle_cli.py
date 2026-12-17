@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pprint
 import re
 import shlex
 import shutil
@@ -66,6 +67,8 @@ try:
     env = dict(os.environ, PYTHONUNBUFFERED='1')
     if not ALLOW_INTERNET:
         env.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
+    # Logs are the only record of which build ran, so print it before training starts.
+    print('Kai code sha256:', KAI_CODE_SHA256, flush=True)
     subprocess.run([sys.executable, '-u', '-m', 'training.kaggle_job', '--settings', str(settings)],
                    cwd=KAI_REPO, env=env, check=True)
 finally:
@@ -130,7 +133,7 @@ def manifest_digest(hashes):
     return hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def summary(job, checksum, config=None):
+def summary(job, checksum, config=None, folder=None):
     """Readable header: what this job is, and where to read the code it embeds."""
     config = config or {}
     datasets = ', '.join(f'`{name}`' for name in (config.get('dataset_sources') or [])) or '（未掛資料集）'
@@ -150,12 +153,12 @@ def summary(job, checksum, config=None):
         '不必下載 GitHub 或上傳另一份程式 Dataset。要在本機逐檔比對，執行：',
         '',
         '```bash',
-        'python3 -m training.kaggle_cli unpack --job runs/job-cpt --output /tmp/job-cpt-code',
+        f'python3 -m training.kaggle_cli unpack --job {folder or "<build 的 --output>"} --output /tmp/job-code',
         '```',
     ]
 
 
-def notebook(job, internet, files, config=None):
+def notebook(job, internet, files, config=None, folder=None):
     hashes = file_hashes(files)
 
     def code(ident, source):
@@ -163,9 +166,12 @@ def notebook(job, internet, files, config=None):
                     execution_count=None, outputs=[])
 
     header = dict(cell_type='markdown', id='kai-plan', metadata={},
-                  source=[line + '\n' for line in summary(job, manifest_digest(hashes), config)])
-    settings = (f'JOB = {job!r}\nALLOW_INTERNET = {internet!r}\n'
-                f'KAI_HASHES = {hashes!r}\n\n{SETUP}\n')
+                  source=[line + '\n' for line in summary(job, manifest_digest(hashes), config, folder)])
+    # One setting per line; a single 5 KB line is unreadable in the Kaggle editor.
+    settings = (f'JOB = {pprint.pformat(job, width=100, sort_dicts=False)}\n'
+                f'KAI_CODE_SHA256 = {manifest_digest(hashes)!r}\n'
+                f'ALLOW_INTERNET = {internet!r}\n'
+                f'KAI_HASHES = {pprint.pformat(hashes, width=100, sort_dicts=False)}\n\n{SETUP}\n')
     cells = [header, code('kai-setup', settings)]
     for i, (name, body) in enumerate(files.items()):
         cells.append(code(f'kai-file-{i:02}', f'{MAGIC}{name}\n{body}'))
@@ -224,7 +230,7 @@ def build(args):
 
     def populate(folder):
         write_json(folder / 'kernel-metadata.json', config)
-        write_json(folder / CODE_FILE, notebook(job, not args.offline, files, config))
+        write_json(folder / CODE_FILE, notebook(job, not args.offline, files, config, str(args.output)))
         write_json(folder / 'kai-plan.json', {
             'source_format': FORMAT, 'code_sha256': manifest_digest(hashes), 'file_sha256': hashes,
             'code_files': list(RUNTIME), 'job': job, 'accelerator': accelerator,
@@ -284,8 +290,10 @@ def unpack(args):
         from zipfile import ZipFile
 
         values = literals(''.join(cells[1]['source']))
+        if 'ENCODED_ARCHIVE' not in values or list(values.get('SOURCE_FILES') or []) != names:
+            raise ValueError('Legacy notebook checksum or allowlist mismatch')
         payload = base64.b64decode(values['ENCODED_ARCHIVE'], validate=True)
-        if hashlib.sha256(payload).hexdigest() != plan['code_sha256'] or list(values['SOURCE_FILES']) != names:
+        if hashlib.sha256(payload).hexdigest() != plan['code_sha256']:
             raise ValueError('Legacy notebook checksum or allowlist mismatch')
         with ZipFile(io.BytesIO(payload)) as archive:
             if archive.namelist() != names or sum(x.file_size for x in archive.infolist()) > 8_000_000:
