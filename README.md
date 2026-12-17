@@ -87,7 +87,6 @@ python -m training.prepare_stage cpt \
 **4. 產生上傳資料夾。** 仍在本機，只挑三個資料檔。
 
 ```bash
-U=kylefri
 LICENSE='換成 Kaggle 認可的授權名稱'
 
 python -m training.kaggle_cli stage-data --stage cpt --prepared data/cpt \
@@ -135,10 +134,15 @@ kaggle datasets version -p runs/upload-cpt2 -m "說明這次改了什麼"
 
 `doc_id` 必填。同篇節錄用同一 ID；不同版本或近似內容用同一 `family_id`。短於 12 個漢字、可疑個資、控制符、明顯簡體及重複文章會被過濾。從原始正文重新分詞，不沿用舊版 `.u32`。每篇獨立，以 `<|endoftext|>` 分界，切窗時重疊一個上下文 token，不重複計算標籤。
 
+這裡的過濾只處理 JSONL 裡的一行文字。來源是整本書的 `.txt`、混有閱讀器介面與版權頁時，先跑 `training.clean_books`，參數見上方「正式資料怎麼上傳？」步驟 2；`$RIGHTS` 與 `$LICENSE` 在步驟 3、4 設定，`$U` 沿用最上方的值。
+
 ```bash
 python -m training.prepare_stage cpt --input private/articles.jsonl \
   --license "$RIGHTS" --output data/cpt
-stage_data cpt kai-text
+python -m training.kaggle_cli stage-data --stage cpt --prepared data/cpt \
+  --dataset "$U/kai-text" --license "$LICENSE" \
+  --license-description "$RIGHTS" --output runs/upload-cpt
+kaggle datasets create -p runs/upload-cpt -t
 # 資料集就緒後：
 python -m training.kaggle_cli build --stage cpt --mode train --kernel "$U/kai-cpt" \
   --from-dataset "$U/kai-text" --architecture loop --loop-init damped \
@@ -167,7 +171,10 @@ kaggle kernels push -p runs/job-cpt --accelerator NvidiaTeslaT4
 ```bash
 python -m training.prepare_sft --input private/dialogues.jsonl \
   --license "$RIGHTS" --reviewed --output data/sft
-stage_data sft kai-chat
+python -m training.kaggle_cli stage-data --stage sft --prepared data/sft \
+  --dataset "$U/kai-chat" --license "$LICENSE" \
+  --license-description "$RIGHTS" --output runs/upload-sft
+kaggle datasets create -p runs/upload-sft -t
 # 接 CPT 會繼承 Loop；直接做 Loop SFT 就把 --from-kernel "$U/kai-cpt" 換成 --architecture loop。
 python -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft" \
   --from-dataset "$U/kai-chat" --from-kernel "$U/kai-cpt" \
@@ -196,7 +203,10 @@ kaggle kernels push -p runs/job-sft --accelerator NvidiaTeslaT4
 ```bash
 python -m training.prepare_stage rl --input private/tasks.jsonl \
   --license "$RIGHTS" --output data/rl
-stage_data rl kai-tasks
+python -m training.kaggle_cli stage-data --stage rl --prepared data/rl \
+  --dataset "$U/kai-tasks" --license "$LICENSE" \
+  --license-description "$RIGHTS" --output runs/upload-rl
+kaggle datasets create -p runs/upload-rl -t
 # SFT 及資料集就緒後：
 python -m training.kaggle_cli build --stage rl --mode train --kernel "$U/kai-rl" \
   --from-dataset "$U/kai-tasks" --from-kernel "$U/kai-sft" \
