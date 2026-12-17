@@ -1,0 +1,46 @@
+# 訓練配方為什麼這樣選？
+
+[操作入口](../README.md) · [資料與評測](sft-data-eval.md) · [架構對照](architecture-lab.md)
+
+目標是台灣繁中對話，在一般 CPU 上可部署；不是追求訓練步數、極低位元數或最高訓練 reward。以下區分**已實作**和**可實驗**。論文的模型、語言與預算都不同，不能直接借用分數。
+
+## 1. 同一個模型，兩條有意義的對照
+
+權重固定 [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc)，不是另一份 Base。依[模型配置](https://huggingface.co/Qwen/Qwen3.5-2B/blob/15852e8c16360a2fea060d615a32b45270f8a8fc/config.json)和 [Transformers 的 Qwen3.5 文字類別](https://huggingface.co/docs/transformers/en/model_doc/qwen3_5)，只載文字主幹。官方 [Qwen3 技術報告](https://arxiv.org/abs/2505.09388)是多階段訓練的參考，並非 3.5-2B 的實驗報告。
+
+| 實驗 | 如何區分有效的改進 | 失敗時 |
+|---|---|---|
+| SFT 與 CPT → SFT | 相同示範、種子、模板及相同 SFT 監督 token，另記 CPT 成本；再做等總算力對照 | 捨棄 CPT，保留直接 SFT |
+| SFT、繼續 SFT 與 RLOO | 從同一 SFT 出發，同題源、同等 GPU 秒數；比較未見題精確率、截斷與聊天盲評 | 回到 SFT，先修正題目或驗證器 |
+| PTQ、QAT → PTQ 與 Q8_0 | 同一父權重、同一量化器 SHA、同一主機、同一解碼設定，分離量化與訓練效果 | 保留較好的 PTQ 或 Q8_0 |
+| Loop 與 dense | 同資料、同模型；既比同更新量，也比同延遲或同 FLOPs | 若得不償失，不換架構 |
+
+**CPT。** 此處是指令模型的領域續訓，不是從零預訓練。[Replay on Demand](https://arxiv.org/abs/2609.40089)提醒不要只看適應新資料的能力，也要看舊能力遺忘。因此用新文章驗證 loss 加固定聊天與一般能力回歸共同決定。現行程式用獨立文章與固定切分，沒有冒稱實作論文的動態重播。用 `--validation-windows` 限制驗證成本時請固定資料順序，正式驗收要涵蓋不同來源。
+
+**SFT。** 採 [rsLoRA](https://arxiv.org/abs/2312.03732) 的 `alpha / sqrt(rank)` 縮放。完整注意力與 Gated DeltaNet 兩類投影都覆蓋；開啟 activation checkpointing。僅計算末輪答案位置的詞表 logits，梯度累積按有效目標 token 數正規化。這是針對 Kaggle GPU 記憶體的工程折衷，不代表優於全參數訓練。預設單程序、單 GPU；T4 用 FP16 加動態 loss scaling，支援的較新 GPU 用 BF16。不要用兩張卡的 VRAM 總和規劃單一程序。
+
+## 2. 有正解才做 RLVR
+
+[RLOO](https://arxiv.org/abs/2402.14740) 是策略梯度，**不是 DPO 或 PPO**。每次對一個 prompt 串行取樣 `G` 個完整回答，取樣與計分都用同一份策略；不套截斷取樣分佈，不重用上一輪的 rollout。令 `Aᵢ = rᵢ − mean(rⱼ, j ≠ i)`，最小化：
+
+```text
+− (1/G) Σᵢ Aᵢ Σₜ log πθ(yᵢₜ | x, yᵢ,<t)
+```
+
+不按個別回答長度除，也不按組內標準差縮放；[Dr. GRPO 分析](https://arxiv.org/abs/2503.20783)討論了相關偏差。[DAPO](https://arxiv.org/abs/2503.14476)的動態取樣啟發我們記錄全同分組：它們沒有學習訊號，不執行 Adam 更新。這不是完整 DAPO。若要跨步重用樣本，需另外處理策略漂移，參考 [RFPO 的偏差分析](https://arxiv.org/abs/2611.38446)。
+
+現行版本沒有外部 reward model、critic、KL reference 或工具執行。答案僅去首尾空白後比對、必須正常結束；沒有解析任意程式碼，不能拿來評自由作文。先看 `exact`、`ended`、有效組比例與未見題，再用完全獨立的聊天評估檢查偏移。小步數、低學習率與可丟棄 adapter 是成本控制，不是防止過擬合的保證。
+
+## 3. 從 CPU 量化器倒推訓練
+
+[Reasoning-QAT](https://arxiv.org/abs/2601.14888)研究了 PTQ 起點與蒸餾；[QUASAR](https://arxiv.org/abs/2608.13966)分析了浮點與離散空間的落差。這裡採用較省資源的**合併投影 fake quant＋末輪交叉熵**，不載入第二份教師。未實作其完整蒸餾或重建演算法。像 [E8-QAT](https://arxiv.org/abs/2610.27699) 的格點碼本不等於可直接給目標 CPU 使用的 GGUF，暫不做為出貨配方。
+
+1. `training.qat` 模擬 [GGML 固定版本的 Q4_0 參考量化](https://github.com/ggml-org/llama.cpp/blob/e2dd959dea2a65f86019e6e99ad0c593d58eded1/ggml/src/ggml-quants.c)：先轉 F16，以每列連續 32 個權重分組，取第一個絕對最大值的帶號值除以 −8，整數範圍 −8 至 7，儲存尺度為 F16。反向用直通梯度。這和「凍結一個 4-bit 模型、另外加浮點 adapter」不同。
+2. 訓練只儲存 adapter，不儲存代理權重。部署從原始底模重新真合併，檢驗固定提示的合併前後 logits，使用 [官方轉換器](https://github.com/ggml-org/llama.cpp/blob/e2dd959dea2a65f86019e6e99ad0c593d58eded1/conversion/qwen.py) 的 `--no-mtp` 轉文字 GGUF，最後用 `llama-quantize --pure --token-embedding-type Q8_0 --output-tensor-type Q8_0`。投影順序、硬體算術、不對齊矩陣與輸出頭仍可能造成差異，必須測真檔。
+3. `export.json` 是相容性記錄，不是品質結論。`bench-*.json` 分開量 prompt processing 與逐 token 生成，不是完整聊天延遲。在目標機用 `llama-cli` 重跑封存題並記錄首字、RSS 與吞吐；保留 Q8_0 和原始 adapter 供回退。
+
+## 4. 架構與局部編輯的界線
+
+[How to Loop Your Transformer](https://arxiv.org/abs/2610.40325)比較了固定參數與固定算力下不同的循環範圍。該工作從頭訓練的結果不能直接套到既有的 Qwen3.5。先用中段 4 層做一次額外運算；Loop 共用權重，但不同次的快取狀態不能共用。現在只驗無快取路徑，現成的 dense 匯出器拒絕實驗架構。
+
+[SLEA](https://arxiv.org/abs/2612.16371)強調多語編輯的正確性與局部性須分開量；[OR-Bench](https://arxiv.org/abs/2405.20947)提示正常問題遭誤拒需要獨立測量。用未見改寫與無關保留題做檢查，不以拒答總數下降作為唯一目標。針對單一業務事實或正常問題誤拒的修正，優先採可撤回的局部調整；不能把這種測試當成整體模型無副作用的證明。
