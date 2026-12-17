@@ -120,14 +120,20 @@ short: search: 版權所有    同上，但只判 80 字以內的短行
 內建那份是電子書樣板。網頁、字幕、逐字稿、OCR 的樣板不同，要另寫一份：`--rules` 追加，`--no-default-rules` 只用自己那份。規則檔的 SHA-256 會寫進 manifest。
 
 ```bash
-find data/zh-tw/raw -name '*.txt' | wc -l   # 檔名就是 doc_id，子目錄不可有同名檔
-python -m training.clean_text \
-  --output data/zh-tw/prepared/books-zh-hant-v1.jsonl \
-  --manifest data/zh-tw/prepared/books-zh-hant-v1.manifest.json
-python -m training.clean_text --output data/zh-tw/prepared/books-zh-hant-v1.jsonl --check
+IN=data/zh-tw/raw
+OUT=data/zh-tw/prepared/books-zh-hant-v3.jsonl
+
+# 逐段清洗，寫成 JSONL 並附一份 manifest
+python -m training.clean_text --input "$IN" --output "$OUT" \
+  --manifest data/zh-tw/prepared/books-zh-hant-v3.manifest.json
+
+# 驗證：重讀輸出，確認沒有殘留樣板
+python -m training.clean_text --output "$OUT" --check
 ```
 
-`files` 與 `documents` 必須相等；不相等代表有檔案被整篇丟掉，`dropped` 會列出原因。`--check` 重讀輸出，確認沒有殘留。`--output` 不接受已存在的檔名，換一批資料就換版本號（`v2`、`v3`）。這一步不記錄授權。
+用自訂規則時，`--check` 要帶同樣的 `--rules`，否則會拿預設規則重判，把你自己保留的段落報成殘留。兩個子目錄不要放同名的 `.txt`，否則直接報錯。
+
+`files` 與 `documents` 必須相等；不相等代表有檔案被整篇丟掉，`dropped` 會列出原因。`--output` 不接受已存在的檔名，換一批資料就換一個新檔名。這一步不記錄授權。
 
 **切分、打包、上傳：前三步在本機，只有最後一步連網。**
 
