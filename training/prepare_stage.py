@@ -13,7 +13,7 @@ from .zh_tw import HAN, SIMPLIFIED
 
 SCHEMA = {'cpt': 'kai-cpt-v1', 'rl': 'kai-rlvr-v1'}
 # The trainer scores at most --validation-windows blocks, so holding out more is waste.
-DEFAULT_VALIDATION_TOKENS = 130000
+DEFAULT_VALIDATION_TOKENS = 100000
 # Smoke data only. No web scrape, answer model, hidden instruction or external API.
 SEEDS = {
     'cpt': [
@@ -273,7 +273,7 @@ def main(argv=None):
                    help='hold out this share of families instead of a token budget')
     p.add_argument('--validation-tokens', type=int, default=DEFAULT_VALIDATION_TOKENS,
                    help='hold out whole families until about this many tokens; the trainer only '
-                        'scores the first --validation-windows of them (default 130000)')
+                        'scores the first --validation-windows of them (default 100000)')
     p.add_argument('--keep-validation', type=Path,
                    help='earlier split whose validation families must stay in validation')
     args = p.parse_args(argv)
