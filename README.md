@@ -90,14 +90,14 @@ ls -lh runs/download/kai-sft-real/train/checkpoint.pt
 
 範例只示範欄位，長度不代表需求：**一行應該是一整篇文章或一整章，約 1000 token 以上**（中文約 1400–1700 字）。一行只有幾十個字時，1024 token 的視窗幾乎全是空的，訓練效率會低到沒有意義。
 
-一個檔案就是完整一篇時，`doc_id` 與 `family_id` 用同一個名字即可（`clean_books` 就是這樣做）。只有把一本書拆成多個 `doc_id`（例如分章）時，才需要共用一個 `family_id`，讓切分時整本歸同一邊。
+一個檔案就是完整一篇時，`doc_id` 與 `family_id` 用同一個名字即可（`clean_books` 就是這樣做）。只有把同一個來源拆成多個 `doc_id`（例如一本書分章、一個網站分頁）時，才需要共用一個 `family_id`，讓切分時整批歸同一邊。
 
 <details>
 <summary>清洗、送訓、驗收</summary>
 
 `doc_id` 必填。同篇節錄用同一 ID；不同版本或近似內容用同一 `family_id`。短於 12 個漢字、可疑個資、控制符、明顯簡體及重複文章會被過濾。從原始正文重新分詞，不沿用舊版 `.u32`。每篇獨立，以 `<|endoftext|>` 分界，切窗時重疊一個上下文 token，不重複計算標籤。
 
-**來源是整本書的 `.txt` 時先清洗。** 電子書匯出檔會混入閱讀器介面（`閱讀方向`、`返回 0%`、`本章第 N 頁`）、版權頁與 ISBN、出版者資訊、簡體字段落、網址及跨頁重複段落。`clean_books` 逐段過濾並保留 `「對。」` 這類短對話，再把一本書綁成一個 `family_id`，切分時整本歸邊。
+**TXT 進 CPT 前先過 `clean_books`。** 它不假設來源，處理的是「匯出或抓取順手帶進來的樣板」：頁碼與章節標記、目錄與封面、版權與出版資訊、網址、跨頁重複段落、簡體段。目前內建的黑名單來自電子書匯出檔（`閱讀方向`、`返回 0%`、`本章第 N 頁`、ISBN、出版者）；換成網頁、字幕、逐字稿或 OCR，樣板不會相同，這些規則多數不會命中，仍要自己抽查殘留。它保留 `「對。」` 這類短對話，並把每個 `.txt` 綁成一個 `family_id`，切分時整個檔案歸同一邊。
 
 ```bash
 find data/zh-tw/raw -name '*.txt' | wc -l   # 檔名就是 doc_id，子目錄不可有同名檔
@@ -107,7 +107,7 @@ python -m training.clean_books \
 python -m training.clean_books --output data/zh-tw/prepared/books-zh-hant-v1.jsonl --check
 ```
 
-輸出是一行一本書，欄位 `doc_id`、`family_id`、`source`、`paragraphs`、`chars`、`tokens`、`text`。`files` 與 `documents` 必須相等，不相等代表有書被整本丟掉，`dropped` 會列出原因。`--check` 重讀輸出，確認沒有殘留字樣。這一步不記錄授權。
+輸出是一行一篇文件，欄位 `doc_id`、`family_id`、`source`、`paragraphs`、`chars`、`tokens`、`text`。`files` 與 `documents` 必須相等，不相等代表有檔案被整篇丟掉，`dropped` 會列出原因。`--check` 重讀輸出，確認沒有殘留字樣。`--output` 不接受已存在的檔名，換一批資料就換版本號（`v2`、`v3`），舊的不會被覆蓋。這一步不記錄授權。
 
 **切分、打包、上傳：前三步在本機，只有最後一步連網。**
 
