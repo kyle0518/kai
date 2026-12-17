@@ -1,7 +1,7 @@
 """Single-device, answer-only Qwen3.5 (rs)LoRA SFT. See docs/kaggle-sft.md."""
 import argparse
 from dataclasses import dataclass
-import hashlib
+from contextlib import ExitStack
 from importlib.metadata import version
 import json
 import math
@@ -10,7 +10,7 @@ from pathlib import Path
 import random
 from time import perf_counter
 
-from . import prepare_sft, qwen
+from . import lineage, prepare_sft, qwen
 from .architecture_config import ARCHITECTURE_FILE, ARCHITECTURES, architecture_settings
 
 # Qwen3.5 has both full-attention and Gated DeltaNet blocks.
@@ -291,21 +291,53 @@ def write_json(path, obj):
 
 
 def run(args):
+    with ExitStack() as stack:
+        return train(args, stack)
+
+
+def train(args, stack):
     settings = args.architecture_config
     if settings['architecture'] != 'dense' and args.device == 'tpu':
         raise ValueError('Loop/MoE research prototypes require CUDA or CPU, not TPU')
-    manifest = verify_inputs(args.train, args.validation)
+    if settings['architecture'] != 'dense' and (args.stage != 'sft' or args.init_adapter):
+        raise ValueError('Loop/MoE research prototypes must start from stock SFT')
+    if args.stage == 'cpt':
+        from . import cpt, prepare_stage
+        if args.init_adapter or args.device == 'tpu':
+            raise ValueError('Start CPT from a fresh CPU or CUDA backbone')
+        if args.train.name != 'train.jsonl' or args.validation != args.train.parent / 'validation.jsonl':
+            raise ValueError('Supply the two files from a single CPT split')
+        manifest = prepare_stage.verify(args.train.parent, 'cpt')
+    else:
+        manifest = verify_inputs(args.train, args.validation)
     if not args.dry_run:
         if args.output.exists():
             raise FileExistsError('Use a new output directory; never overwrite previous runs')
         device, dtype, hardware = configure_device(args.device)
     args.revision = qwen.revision_for(args.model, args.revision)
     tokenizer = qwen.load_tokenizer(args.model, args.revision)
-    train, valid = [read_split(path, tokenizer, args.max_length)
-                    for path in (args.train, args.validation)]
-    splits = {name: dict(**manifest['files'][name], supervised_tokens=token_count(rows),
-                         max_tokens=max(e.length for e in rows))
-              for name, rows in [('train', train), ('validation', valid)]}
+    local_files = lineage.snapshot(args.model) if args.init_adapter or not args.dry_run else {}
+    parent = None
+    if args.init_adapter:
+        parent = lineage.inspect(args.init_adapter, args.stage, args.model, args.revision,
+                                 tokenizer, local_files)
+        if (parent['rank'], parent['alpha'], parent['method'], parent['targets']) != (
+                args.rank, args.alpha, args.method, sorted(TARGETS)):
+            raise ValueError('Use the same rank, alpha, method and targets as the parent adapter')
+    if args.stage == 'cpt':
+        train = cpt.Corpus(args.train, tokenizer, args.max_length)
+        stack.callback(train.close)
+        valid = cpt.Corpus(args.validation, tokenizer, args.max_length, cap=args.validation_windows)
+        stack.callback(valid.close)
+        splits = {name: dict(**manifest['files'][name], supervised_tokens=rows.supervised,
+                             max_tokens=rows.longest, used_windows=len(rows))
+                  for name, rows in [('train', train), ('validation', valid)]}
+    else:
+        train, valid = [read_split(path, tokenizer, args.max_length)
+                        for path in (args.train, args.validation)]
+        splits = {name: dict(**manifest['files'][name], supervised_tokens=token_count(rows),
+                             max_tokens=max(e.length for e in rows))
+                  for name, rows in [('train', train), ('validation', valid)]}
     print(json.dumps(splits), flush=True)
     if args.dry_run:
         return splits
@@ -313,6 +345,8 @@ def run(args):
     import torch
     torch.manual_seed(args.seed)
     model = create_model(args, dtype, device, hardware)
+    if parent:
+        lineage.initialize(model, args.init_adapter, parent)
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
                                   lr=args.learning_rate, weight_decay=0., foreach=False)
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
@@ -322,20 +356,17 @@ def run(args):
     stop = min(args.epochs * steps_per_epoch, args.max_steps or math.inf)
     # Local Kaggle snapshots can be replaced without changing their path. Bind resumes to
     # their actual weights and tokenizer as well as the train and validation checksums.
-    local = Path(args.model)
-    local_files = {}
-    if local.is_dir():
-        for file in sorted(local.iterdir()):
-            if file.suffix in {'.json', '.safetensors', '.jinja'}:
-                local_files[file.name] = prepare_sft.file_hash(file)
-    signature = dict(model=args.model, revision=args.revision, dtype=str(dtype), snapshots=local_files,
+    signature = dict(stage=args.stage, parent=parent, model=args.model, revision=args.revision, dtype=str(dtype), snapshots=local_files,
                      source_sha256={Path(f).name: prepare_sft.file_hash(Path(f))
                                     for f in (__file__, qwen.__file__)},
-                     template_sha256=hashlib.sha256(tokenizer.chat_template.encode()).hexdigest(),
+                     template_sha256=lineage.template_hash(tokenizer),
                      data=splits, seed=args.seed, batch_size=args.batch_size,
                      gradient_accumulation=args.gradient_accumulation, method=args.method,
                      rank=args.rank, alpha=args.alpha,
                      targets=sorted(model.peft_config['default'].target_modules), lr=args.learning_rate)
+    if args.stage == 'cpt':
+        signature['max_length'] = args.max_length
+        signature['source_sha256']['cpt.py'] = prepare_sft.file_hash(Path(cpt.__file__))
     if settings['architecture'] != 'dense':
         from . import architecture, architecture_config
 
@@ -360,11 +391,12 @@ def run(args):
     step, tokens = start, 0
     with (out / 'metrics.jsonl').open('x', encoding='utf-8') as log:
         for epoch in range(start // steps_per_epoch, args.epochs):
-            rows = train.copy()
+            rows = list(range(len(train)))
             random.Random(args.seed + epoch).shuffle(rows)
-            for index, examples in enumerate(batches(rows, group_size)):
+            for index, indices in enumerate(batches(rows, group_size)):
                 if epoch * steps_per_epoch + index < start:
                     continue
+                examples = [train[i] for i in indices]
                 t0 = perf_counter()
                 routing = {} if settings['architecture'] == 'moe' else None
                 loss, norm = update(model, optimizer, scaler, examples, args.batch_size, pad, device,
@@ -395,6 +427,7 @@ def run(args):
     if settings['architecture'] != 'dense':
         write_json(out / 'adapter' / ARCHITECTURE_FILE, settings)
     summary = dict(start_step=start, step=step, supervised_tokens_this_run=tokens,
+                   adapter_sha256=prepare_sft.file_hash(out / 'adapter/adapter_model.safetensors'),
                    validation_loss_before=before, validation_loss_after=after)
     write_json(out / 'summary.json', summary)
     print(json.dumps(summary), flush=True)
@@ -403,6 +436,9 @@ def run(args):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--stage', choices=('sft', 'cpt'), default='sft')
+    p.add_argument('--init-adapter', type=Path, help='previous stage adapter, with run.json + summary.json beside it')
+    p.add_argument('--validation-windows', type=int, default=128, help='bounded CPT validation sample')
     p.add_argument('--train', required=True, type=Path)
     p.add_argument('--validation', required=True, type=Path)
     p.add_argument('--output', type=Path, help='new run directory')
@@ -414,7 +450,7 @@ def main(argv=None):
     p.add_argument('--loop-repeats', type=int, help='total passes over the loop block (default: 2)')
     p.add_argument('--moe-experts', type=int, help='experts per selected MoE layer (default: 2)')
     p.add_argument('--method', choices=('rslora', 'lora'), default='rslora')
-    p.add_argument('--learning-rate', type=float, default=1e-4)
+    p.add_argument('--learning-rate', type=float)
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--resume', type=Path, help='trusted checkpoint.pt from a previous run')
     p.add_argument('--dry-run', action='store_true', help='verify splits/template/token lengths only')
@@ -423,6 +459,10 @@ def main(argv=None):
                           ('save-every', 50)]:
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
+    if args.learning_rate is None:
+        args.learning_rate = 5e-5 if args.stage == 'cpt' else 1e-4
+    if args.max_length < 2:
+        p.error('--max-length must be at least two')
     if not args.dry_run and not args.output:
         p.error('--output is required unless --dry-run')
     if any(value <= 0 or not math.isfinite(value) for key, value in vars(args).items()

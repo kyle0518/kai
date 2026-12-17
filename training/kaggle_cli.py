@@ -22,7 +22,7 @@ ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTesla
 # Do not package .git, auth files, fixtures, notebooks, arbitrary input data, or user outputs.
 RUNTIME = (
     'training/kaggle_job.py', 'training/architecture.py', 'training/architecture_config.py',
-    'training/prepare_sft.py', 'training/qwen.py',
+    'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
     'training/requirements-sft.txt', 'training/sft.py', 'training/sft_seed.json', 'training/zh_tw.py',
     'evaluation/engine.py', 'evaluation/grading.py', 'evaluation/profiles.py',
     'evaluation/report.py', 'evaluation/runner.py', 'evaluation/sft.py', 'evaluation/smoke.py',
