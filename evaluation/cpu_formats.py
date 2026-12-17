@@ -8,6 +8,8 @@ import tempfile
 import time
 import urllib.request
 
+ALIAS = 'kai-cpu'
+
 
 def cases():
     # Reversing old and proposed values catches constant-answer strategies.
@@ -61,7 +63,7 @@ class Server:
         print(json.dumps(row, ensure_ascii=False), flush=True)
 
     def chat(self, turns, limit, cache):
-        args = dict(model='qwen3.5-0.8b', messages=turns, temperature=0, seed=42,
+        args = dict(model=ALIAS, messages=turns, temperature=0, seed=42,
                     max_tokens=limit, stream=True, cache_prompt=cache)
         first, answer, timing = None, '', None
         start = time.perf_counter()
@@ -75,11 +77,13 @@ class Server:
                 timing = data.get('timings') or timing
                 for choice in data.get('choices', []):
                     part = choice['delta'].get('content') or ''
-                    if part and first is None:
+                    if part.strip() and first is None:
                         first = time.perf_counter() - start
                     answer += part
-        if first is None or not timing:
-            raise RuntimeError('missing visible answer or timing')
+        if not timing:
+            raise RuntimeError('missing llama.cpp timing')
+        # An empty answer is a model failure, not a server failure. Preserve
+        # it in the denominator and leave time-to-first-visible-token null.
         return answer, timing, first, time.perf_counter() - start
 
     def dialogue(self, history, questions):
@@ -88,15 +92,16 @@ class Server:
             turns.append(dict(role='user', content=question))
             answer, timing, first, elapsed = self.chat(turns, limit, True)
             turns.append(dict(role='assistant', content=answer))
-            self.record('chat', i, timing, first=first, total=elapsed)
+            self.record('chat', i, timing, first=first, total=elapsed, empty=not answer.strip())
 
     def quality(self):
         query = '目前專案代號是什麼？只回覆代號。資料不足只回覆 UNKNOWN。'
         for i, (kind, pairs, target) in enumerate(cases(), 1):
             turns = messages(pairs) + [dict(role='user', content=query)]
-            answer, timing, _, _ = self.chat(turns, 12, False)
+            answer, timing, first, elapsed = self.chat(turns, 12, False)
             self.record('memory', i, timing, kind=kind, exact=answer.strip() == target,
-                        expected=target, actual=answer.strip())
+                        expected=target, actual=answer.strip(), first=first, total=elapsed,
+                        empty=not answer.strip())
 
     def fixed(self, length, output, repeats):
         def tokens(content):
@@ -125,6 +130,7 @@ class Server:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin', type=Path, default=Path.home() / 'local-llm/bin')
+    parser.add_argument('--threads', type=int, default=2, help='CPU decoding and prompt threads')
     parser.add_argument('--port', type=int, default=18943)
     parser.add_argument('--history', type=Path, help='local JSON list of user/assistant pairs')
     parser.add_argument('--questions', type=Path, help='local JSON list of question/token-limit pairs')
@@ -133,6 +139,8 @@ def main():
     parser.add_argument('--source', type=Path, help='BF16 GGUF for generating any non-file formats')
     parser.add_argument('formats', nargs='+', help='existing LABEL=path.gguf or llama-quantize format')
     args = parser.parse_args()
+    if args.threads < 1:
+        parser.error('choose a positive --threads count')
     if bool(args.history) != bool(args.questions):
         parser.error('pass both --history and --questions')
     if not any([args.fixed, args.memory, args.history]):
@@ -146,12 +154,12 @@ def main():
                 if not args.source:
                     parser.error('format without a file requires --source')
                 model = Path(folder) / 'model.gguf'
-                subprocess.run([args.bin / 'llama-quantize', args.source, model, label, '2'],
+                subprocess.run([args.bin / 'llama-quantize', args.source, model, label, str(args.threads)],
                                stdout=subprocess.DEVNULL, check=True)
-            cmd = [args.bin / 'llama-server', '-m', model, '--alias', 'qwen3.5-0.8b',
+            cmd = [args.bin / 'llama-server', '-m', model, '--alias', ALIAS, '-ngl', '0',
                    '--host', '127.0.0.1', '--port', str(args.port), '--cors-origins', 'localhost',
                    '--offline', '--no-mmproj',
-                   '-t', '2', '-tb', '2', '-c', '8192', '-np', '1', '--cache-ram', '0',
+                   '-t', str(args.threads), '-tb', str(args.threads), '-c', '8192', '-np', '1', '--cache-ram', '0',
                    '--reasoning', 'off']
             with subprocess.Popen(cmd, stdout=subprocess.DEVNULL) as proc:
                 try:

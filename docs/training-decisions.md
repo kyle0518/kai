@@ -19,6 +19,10 @@
 
 **SFT。** 採 [rsLoRA](https://arxiv.org/abs/2312.03732) 的 `alpha / sqrt(rank)` 縮放。完整注意力與 Gated DeltaNet 兩類投影都覆蓋；開啟 activation checkpointing。僅計算末輪答案位置的詞表 logits，梯度累積按有效目標 token 數正規化。這是針對 Kaggle GPU 記憶體的工程折衷，不代表優於全參數訓練。預設單程序、單 GPU；T4 用 FP16 加動態 loss scaling，支援的較新 GPU 用 BF16。不要用兩張卡的 VRAM 總和規劃單一程序。
 
+### 2B 配置預檢（不是顯存實測）
+
+用上述固定模型的 `config.json` 在 PyTorch `meta` 裝置建文字模型，未下載或訓練 2B 權重。24 層包含 18 個線性注意力、6 個完整注意力層。文字模型共 1,881,825,088 個參數，預設 rank 16 在 60 個投影訓練 5,013,504 個參數；QAT 另模擬 126 個凍結的 decoder 線性投影。FP16 權重加 FP32 adapter、梯度與兩份 Adam 狀態的理論下限為 `(2 × 1,881,825,088 + 16 × 5,013,504) / 2³⁰ ≈ 3.58 GiB`。尚未計入 logits、啟動值、反向暫存、QAT 中間矩陣、CUDA context 或記憶體碎片；真正預算看 T4 單步 `metrics.jsonl` 的 `peak_allocated_bytes` 與系統剩餘空間，不據此推斷一定跑得下。
+
 ## 2. 有正解才做 RLVR
 
 [RLOO](https://arxiv.org/abs/2402.14740) 是策略梯度，**不是 DPO 或 PPO**。每次對一個 prompt 串行取樣 `G` 個完整回答，取樣與計分都用同一份策略；不套截斷取樣分佈，不重用上一輪的 rollout。令 `Aᵢ = rᵢ − mean(rⱼ, j ≠ i)`，最小化：

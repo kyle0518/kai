@@ -200,6 +200,14 @@ runs/llama.cpp/build/bin/llama-cli -m "runs/cpu-$JOB/kai-q4_0.gguf" \
 
 第一次建置後重用 `runs/llama.cpp`。匯出器會先比較合併前後 logits，再以 CPU 讀回 GGUF 解碼。核對 `export.json` 的 SHA-256、`visible_response`、實際回答，以及 `bench-*.json` 的提示處理及生成速度。空白回答不算通過。`--compare-q8` 產生同一候選的 Q8_0 對照。切換候選時重跑匯出且使用新資料夾。
 
+**用相同 CPU 實測兩個檔案**（Linux，僅監聽本機）。下例每種格式測 3 次固定長度，再跑 14 個代號更正／拒猜案例。`--memory` 是對話記憶題；程序峰值 RAM 另記在 `peak_kib`。
+
+```bash
+python -m evaluation.cpu_formats --bin runs/llama.cpp/build/bin --threads 4   --fixed 128 32 3 --memory   "Q4=runs/cpu-$JOB/kai-q4_0.gguf" "Q8=runs/cpu-$JOB/kai-q8_0.gguf"   > "runs/cpu-$JOB/comparison.jsonl"
+```
+
+檢查 `empty`、`exact`、`first`（首個可見文字秒數）及 `timing.predicted_per_second`；空回答算錯，不能從分母中刪除。固定長度測試只用於效能，不列入答對率。
+
 **不要只看速度**：在同一 CPU、執行緒與上下文比較 PTQ、QAT 和 Q8_0 的逐題回答、記憶體與延遲。HF 版本先用 `python -m evaluation.sft --device cpu --profile quick --adapter "$A" --output "runs/review-$JOB"`，人工標記後再 `python -m evaluation.sft --report-only --output "runs/review-$JOB"`。這個分數不是 GGUF 分數，仍須在 CPU 成品上重驗。
 
 </details>
