@@ -81,13 +81,14 @@ class KaggleJobTests(unittest.TestCase):
         self.assertEqual(python, self.root / 'temp/venv/bin/python')
         calls = [cmd.args[0] for cmd in called.call_args_list]
         self.assertIn('--system-site-packages', calls[0])
+        self.assertIn('--without-pip', calls[0], 'image pip must be reused, not bootstrapped')
         self.assertNotIn(job.TPU_TORCH, calls[-1])
         wheelhouse = str(self.root / 'input/wheels')
         with patch.object(job, 'execute') as called:
             job.python_runtime(self.config(device='tpu', method='rslora', wheelhouse=wheelhouse), self.root / 'temp', {})
         calls = [cmd.args[0] for cmd in called.call_args_list]
         self.assertEqual(len(calls), 3)
-        self.assertNotIn('--system-site-packages', calls[0])
+        self.assertIn('--without-pip', calls[0])
         self.assertIn(job.TPU_TORCH, calls[1])
         self.assertIn('torch_tpu==0.3.0', calls[2])
         self.assertTrue(all('--no-index' in cmd and wheelhouse in cmd for cmd in calls[1:]))

@@ -230,15 +230,17 @@ def execute(argv, env):
 
 
 def python_runtime(cfg, temp, env):
-    """Retain CUDA-enabled torch for GPU; use an independent TorchTPU venv."""
+    """Retain CUDA-enabled torch for GPU; use an independent TorchTPU venv.
+
+    Kaggle's /usr/bin/python3 has no working ensurepip, so a plain `python -m venv`
+    dies before the image has a pip. Create the environment without pip and let the
+    venv python import the image's pip through --system-site-packages instead.
+    """
     if not cfg['install_dependencies']:
         return sys.executable
     cuda = cfg['device'] == 'cuda'
     venv = temp / 'venv'
-    cmd = [sys.executable, '-m', 'venv']
-    if cuda:
-        cmd.append('--system-site-packages')
-    execute([*cmd, venv], env)
+    execute([sys.executable, '-m', 'venv', '--without-pip', '--system-site-packages', venv], env)
     python = venv / 'bin/python'
     pip = [python, '-m', 'pip', '--disable-pip-version-check', 'install', '--no-cache-dir']
     wheelhouse = cfg['wheelhouse']
