@@ -32,9 +32,9 @@
 環境兩種，都從 repo 根目錄開始：
 
 - Codespaces：[開發容器](.devcontainer/devcontainer.json) 會裝輕量 CLI 並跑離線測試，終端機先 `source .venv/bin/activate`
-- 本機：自己的 Python 3.12 環境
+- 本機：Python 3.12 環境
 
-先登入 [Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md)。帳號不用寫進指令：上面會從 `~/.kaggle/credentials.json` 取出來存到 `~/.kai.env`，每個區塊開頭 `source` 它。Kaggle 帳號不一定等於 GitHub 帳號。`prepare_stage` 的輸出目錄必須是新的；`build` 與 `stage-data` 可以重跑同一個目錄覆蓋。
+先登入 [Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md)。帳號不用寫進指令：下方可從 `~/.kaggle/credentials.json` 取使用者名稱，存到 `~/.kai.env`，每個區塊開頭 `source` 它。若該檔沒有 `username`，自行在 `~/.kai.env` 寫入 `U=你的Kaggle帳號`，不要寫 API token。Kaggle 帳號不一定等於 GitHub 帳號。`prepare_stage` 的輸出目錄必須是新的；`build` 與 `stage-data` 可以重跑同一個目錄覆蓋。
 
 ```bash
 python3 -m pip install -r training/requirements-cli.txt  # Codespaces 已安裝可略過
@@ -119,7 +119,7 @@ python3 -m training.kaggle_cli build --kernel "$U/kai-tpu-probe" --device tpu \
 {"doc_id":"river-02","family_id":"river","text":"雨停後溪水退去，步道留下一層薄泥，清潔隊隔日清晨進場沖洗。"}
 ```
 
-範例只示範欄位，長度不代表需求：**一行應該是一整篇文章或一整章，約 1000 token 以上**（中文約 1400–1700 字）。一行只有幾十個字時，1024 token 的視窗幾乎全是空的，訓練效率會低到沒有意義。
+範例只示範欄位，長度不代表需求：**一行應該是一整篇文章或一整章**。以訓練窗長 512 為例，優先保留足以填滿至少一個視窗的自然段落群；1000 tokens 左右的文章可涵蓋約兩個視窗。漢字數／1.5 只是打包時的估算，實際長度以底模 tokenizer 為準。大量只有幾十字的行較難保留長上下文，也容易讓同批序列的填充增加。
 
 一個檔案就是完整一篇時，`doc_id` 與 `family_id` 用同一個名字即可（`clean_text` 就是這樣做）。只有把同一個來源拆成多個 `doc_id`（例如一本書分章、一個網站分頁）時，才需要共用一個 `family_id`，讓切分時整批歸同一邊。
 
@@ -201,15 +201,17 @@ kaggle datasets create -p runs/upload-cpt -t
 kaggle datasets status "$U/kai-cpt-corpus"
 ```
 
+新增資料後，可用 `python3 -m training.prepare_stage cpt --check --output data/cpt-v2 --keep-validation data/cpt` 確認新版完整保留舊驗證資料。
+
 - `--license` 必填；`--output` 不能是已存在的目錄。被硬殺（`kill -9`、斷電）會在輸出目錄旁留下 `.kai-split-*` 暫存目錄，直接刪掉即可。
-- 驗證集按整本書抽，至少要兩個獨立 family。
-- 之後加資料帶 `--keep-validation data/cpt`。不帶的話即使 `seed` 相同，驗證書也可能被推回訓練（實測 30 個 seed 有 13 個會變），前後兩次的 loss 就不能比。
-- 驗證集用 `--validation-tokens`（預設 10 萬）指定，程式挑整本書直到湊滿，塞不下的那本會跳過而不是硬塞 —— 不會留下既沒訓練、也沒被評到的書。訓練端最多讀 128 個視窗（約 13 萬 token），保留量略低於這個上限，整本粒度造成的誤差也不會撞到截斷；要按比例抽才用 `--validation-fraction`。
+- 訓練與驗證要能按來源分開，輸入至少要有兩個獨立 family。
+- 之後加資料時，帶 `--keep-validation data/cpt` 並指定新的 `--output`。程式會核對舊切分，再把每筆舊驗證資料所在的新 family 整組留在驗證；只要有任何舊驗證資料缺失或被清洗排除，就中止，不會默默把舊題移進訓練。新 family 可能新增內容；需要直接比較兩次 loss 時，另外固定同一份驗證檔。
+- `--validation-tokens`（預設 10 萬）是**估算**預算，按切分後的完整 family 累計；太大的新 family 會跳過。舊驗證 family 不受預算縮減影響；若沒有任何 family 塞得下，至少仍保留一組。訓練實際限制是 `--validation-windows`，所以被分到驗證不保證每個視窗都會計分。要按 family 比例抽才用 `--validation-fraction`。
 
 `stage-data` 可以重跑同一個 `runs/upload-*`，它只會覆蓋自己寫的那四個檔；裡面若有別的檔案就直接拒絕。所以換資料的流程是重跑 `stage-data`，再開新版本（舊版永久保留）：
 
 ```bash
-# 重跑 step-data 會覆蓋同一個資料夾，接著用同一個資料夾開新版本
+# 重跑 stage-data 會覆蓋同一個資料夾，接著用同一個資料夾開新版本
 kaggle datasets version -p runs/upload-cpt -m "說明這次改了什麼"
 ```
 
@@ -229,13 +231,14 @@ python3 -m training.kaggle_cli build --stage cpt --mode train --kernel "$U/kai-c
 kaggle kernels push -p runs/job-cpt --accelerator NvidiaTeslaT4
 ```
 
-- 想知道 Notebook 實際跑什麼：`python3 -m training.kaggle_cli unpack --job runs/job-cpt --output /tmp/job-cpt-code`，解出 29 個檔案，與 repo 一字不差
+- 想知道 Notebook 實際跑什麼：`python3 -m training.kaggle_cli unpack --job runs/job-cpt --output /tmp/job-cpt-code`，解出該作業實際嵌入的程式，可逐檔比對
 - 本機跑：`python3 -m training.cpt --architecture loop --train data/cpt/train.jsonl --validation data/cpt/validation.jsonl --output runs/cpt`
-- Adafactor，相對步長上限 `3e-4`，驗證最多 128 個視窗
+- Adafactor，相對步長上限 `3e-4`，預設驗證最多 128 個視窗。範例 100 步不是完整跑完語料；實際訓練量看 `summary.json` 的 `supervised_tokens_this_run`。
 - 先看同一批正文的驗證 loss，再比「CPT＋SFT」與「相同預算的直接 SFT」
 - 只改善正文 loss 不算對話進步
 
 </details>
+
 
 <a id="sft"></a>
 ## 02 · SFT：用示範教模型怎麼回答
@@ -247,26 +250,40 @@ kaggle kernels push -p runs/job-cpt --accelerator NvidiaTeslaT4
 ```
 
 <details>
-<summary>從官方模型或 CPT 接續，做兩組可比較的實驗</summary>
+<summary>清洗、送訓、驗收</summary>
 
-先去除個資、控制符、重複與保留題；同題改寫共用 `family_id`。沒加 `--reviewed` 只會產生候選池，不能訓練。可在已裝訓練套件時加 `--max-length 512` 預篩；超長對話預設報錯，不截斷答案。
+**一行一段對話。**
 
-**1. 資料。** 清洗示範資料（少了 `--reviewed` 只會產生候選池）、打包、上傳。
+| 欄位 | 必填 | 說明 |
+|---|---|---|
+| `messages` | 是 | 使用 `role`、`content` 記錄逐輪對話，最後一輪是要學的助理答案 |
+| `family_id` | 否 | 同題改寫、同一情境的變體用同一個值，避免切到訓練與驗證兩邊 |
+
+清洗會擋掉個資樣式、控制符、重複資料與保留題，但不取代人工審閱。未加 `--reviewed` 只會產生候選池。裝好訓練相依套件後，可加 `--max-length 512` 用 tokenizer 預篩；訓練預設不會靜默截斷過長答案。
+
+**切分、打包、上傳。** 三段指令在同一條 shell 執行。設定這批對話的實際來源與授權，不沿用 CPT 的書籍標註。
 
 ```bash
-source ~/.kai.env   # U、RIGHTS、LICENSE 沿用上面的設定
-python3 -m training.prepare_sft --input private/dialogues.jsonl \
+source ~/.kai.env
+OUT=private/dialogues.jsonl
+RIGHTS='填入對話的實際來源、版本與使用許可'
+LICENSE=other
+
+# 1. 切分：人工確認後才加 --reviewed
+python3 -m training.prepare_sft --input "$OUT" \
   --license "$RIGHTS" --reviewed --output data/sft
-```
 
-```bash
+# 2. 打包：本機驗證已審閱的切分
 python3 -m training.kaggle_cli stage-data --stage sft --prepared data/sft \
   --dataset "$U/kai-sft-dialogues" --license "$LICENSE" \
   --license-description "$RIGHTS" --output runs/upload-sft
+
+# 3. 上傳：私有資料集，狀態成為 ready 後才送訓
 kaggle datasets create -p runs/upload-sft -t
+kaggle datasets status "$U/kai-sft-dialogues"
 ```
 
-**2. 送訓。** 接 CPT 會繼承 Loop；直接做 Loop SFT 就把 `--from-kernel "$U/kai-cpt"` 換成 `--architecture loop`。
+**資料集就緒後送訓。** 接 CPT 時會繼承其架構；直接做 Loop SFT 則把 `--from-kernel "$U/kai-cpt"` 換成 `--architecture loop`；dense 對照不指定 Loop。不同實驗用不同 Notebook 名稱與輸出目錄。
 
 ```bash
 python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft" \
@@ -275,12 +292,10 @@ python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-s
 kaggle kernels push -p runs/job-sft --accelerator NvidiaTeslaT4
 ```
 
-- 本機跑：`python3 -m training.train --train data/sft/train.jsonl --validation data/sft/validation.jsonl --init-full runs/cpt --output runs/sft`
-- Adafactor，相對步長上限 `2e-4`，先用 batch 1
-- 比較時用不同 Notebook 名稱與輸出目錄
-- `--evaluate` 跑固定診斷，不含額外 Kai Chat quick 題；詳見 [資料與評測規格](docs/sft-data-eval.md)
+**怎麼驗收。** 在同一組未見題比較自然繁中、跨輪更正、台灣用語與資訊不足時是否亂猜。`--evaluate` 跑固定診斷，不含額外 Kai Chat quick 題；詳見[資料與評測規格](docs/sft-data-eval.md)。本機入口是 `python3 -m training.train --train data/sft/train.jsonl --validation data/sft/validation.jsonl --init-full runs/cpt --output runs/sft`。Adafactor 相對步長上限 `2e-4`，先用 batch 1。
 
 </details>
+
 
 <a id="rl"></a>
 ## 03 · RL：只獎勵可以驗證的答案
@@ -292,26 +307,41 @@ kaggle kernels push -p runs/job-sft --accelerator NvidiaTeslaT4
 ```
 
 <details>
-<summary>建立可驗證題目、執行 RLOO、判斷沒訊號時怎麼辦</summary>
+<summary>清洗、送訓、驗收</summary>
 
-`answer` 必須是字串，挑唯一正解、長度能含 EOS 的樣本。相同提示不同答案會報錯。每題預設串行取樣 4 次，正常結束且去頭尾空白後完全相等才給 1 分。用其餘樣本的均分當基線，僅對新生成 token 做一次策略更新，不額外載入 critic。全對或全錯都跳過；整輪沒有得分差會寫 `no_signal`，不假裝產生新權重。
+**一行一題，有唯一正解。**
 
-**1. 資料。** 驗證題目格式、去重、切分，打包後上傳。
+| 欄位 | 必填 | 說明 |
+|---|---|---|
+| `prompt` | 是 | 可讀懂且可自動評分的指令 |
+| `answer` | 是 | 唯一正解，數字也要用字串 |
+| `family_id` | 否 | 題型相同、只換數字或措辭的變體放同一組 |
+
+相同提示若有不同答案會報錯。每題預設串行取樣 4 次，正常結束且去頭尾空白後完全相等才給 1 分。RLOO 用其他樣本的平均得分當基線，只對新生成 tokens 做策略更新，不額外載入 critic。全對或全錯都跳過；整輪沒有得分差就記為 `no_signal`。
+
+**切分、打包、上傳。** 在同一條 shell 執行，記錄這份題庫的實際來源與授權。
 
 ```bash
-source ~/.kai.env   # U、RIGHTS、LICENSE 沿用上面的設定
-python3 -m training.prepare_stage rl --input private/tasks.jsonl \
+source ~/.kai.env
+OUT=private/tasks.jsonl
+RIGHTS='填入題庫的實際來源、版本與使用許可'
+LICENSE=other
+
+# 1. 切分：驗證格式、去重，按題組留驗證集
+python3 -m training.prepare_stage rl --input "$OUT" \
   --license "$RIGHTS" --output data/rl
-```
 
-```bash
+# 2. 打包：上傳前在本機驗證
 python3 -m training.kaggle_cli stage-data --stage rl --prepared data/rl \
   --dataset "$U/kai-rl-tasks" --license "$LICENSE" \
   --license-description "$RIGHTS" --output runs/upload-rl
+
+# 3. 上傳：私有資料集
 kaggle datasets create -p runs/upload-rl -t
+kaggle datasets status "$U/kai-rl-tasks"
 ```
 
-**2. 送訓。** SFT 與資料集都就緒後才跑。
+**資料集就緒後送訓。** 接上驗收通過的 SFT 權重。
 
 ```bash
 python3 -m training.kaggle_cli build --stage rl --mode train --kernel "$U/kai-rl" \
@@ -320,33 +350,45 @@ python3 -m training.kaggle_cli build --stage rl --mode train --kernel "$U/kai-rl
 kaggle kernels push -p runs/job-rl --accelerator NvidiaTeslaT4
 ```
 
-本機入口 `python3 -m training.rl --data data/rl --init-full runs/sft --output runs/rl`。先檢查 `metrics.jsonl` 的 `exact`、`ended`、`skipped`，全錯時檢查題目難度、答案格式與長度，全對則換更難的題。Adafactor 相對步長上限 `2e-5`，一次只看一題；以未見題的貪婪解碼驗證，未勝過 SFT 就不要沿用。
+**怎麼驗收。** 先看 `metrics.jsonl` 的 `exact`、`ended`、`skipped`。全錯時檢查難度、答案格式與生成長度；全對時換具挑戰的題。最後用**未見題的貪婪解碼**比較與 SFT 的正確率，不靠訓練獎勵上升交卷。沒有改善就保留 SFT。本機入口是 `python3 -m training.rl --data data/rl --init-full runs/sft --output runs/rl`；Adafactor 相對步長上限 `2e-5`，一次只看一題。
 
 </details>
+
 
 <a id="qat"></a>
 ## 04 · QAT：補回 4-bit 量化造成的損失
 
-**目的**：先把 SFT 或 RL 成品直接送到 05，確認 PTQ 的品質損失，再決定是否花 GPU 時間修復。**QAT 輸出仍是全量浮點權重，不是 GGUF。**
+**目的**：先把 SFT 或 RL 成品送到 05 做直接量化（PTQ）。只有觀察到品質損失，才花 GPU 時間做量化感知訓練（QAT）。**QAT 輸出仍是全量浮點權重，不是 GGUF。**
 
-沿用 02 的 `messages` 格式。選實際會出現的多輪對話、數字、繁中專有名詞與短答，不放驗收題。
+```json
+{"family_id":"station-no-03","messages":[{"role":"user","content":"集合在南門三號出口。更正：南門五號，不是三號。請只回覆出口編號。"},{"role":"assistant","content":"5"}]}
+```
 
 <details>
-<summary>以 Q4_0 為目標微調，再與直接量化公平比較</summary>
+<summary>選資料、送訓、驗收</summary>
 
-資料同 SFT，起始權重是 RL（或 SFT）的完整成品；產物是全量浮點權重，不是 GGUF。
+**一行一段對話。**
+
+| 欄位 | 必填 | 說明 |
+|---|---|---|
+| `messages` | 是 | 沿用 02 的資料格式，涵蓋常見的多輪、數字、專名與短答 |
+| `family_id` | 否 | 同一情境的變體放一起，不把 05 驗收題拿來訓練 |
+
+**1. 準備資料與父權重。** 最短路徑直接用 02 的私有 SFT 資料集。若需要更貼近使用情境的新資料，按 02 的清洗、切分、打包、上傳流程，另建 `kai-qat-dialogues`，並替換下方 `--from-dataset`。先用父權重做一份 PTQ 對照。以下選用 RL；跳過 RL 就改接 `"$U/kai-sft"`。
+
+**2. 送訓。** 產生 Notebook 後再推上 Kaggle 執行。
 
 ```bash
-source ~/.kai.env   # U 沿用上面的設定
+source ~/.kai.env
 python3 -m training.kaggle_cli build --stage qat --mode train --kernel "$U/kai-qat" \
   --from-dataset "$U/kai-sft-dialogues" --from-kernel "$U/kai-rl" \
   --max-steps 20 --learning-rate 5e-5 --output runs/job-qat
 kaggle kernels push -p runs/job-qat --accelerator NvidiaTeslaT4
 ```
 
-跳過 RL 就改接 `"$U/kai-sft"`。本機入口 `python3 -m training.train --stage qat --train data/sft/train.jsonl --validation data/sft/validation.jsonl --init-full runs/rl --output runs/qat`。
+全量模式在前向讓符合條件的 decoder 線性層每 32 個權重一組模擬 Q4_0，再用 STE 近似傳回梯度。詞嵌入、輸出頭及尺寸不對齊的矩陣仍參與訓練，但不模擬 Q4_0。本機入口是 `python3 -m training.train --stage qat --train data/sft/train.jsonl --validation data/sft/validation.jsonl --init-full runs/rl --output runs/qat`。
 
-全量模式每次前向把符合條件的 decoder 線性層按 32 個權重一組模擬 Q4_0，反向用 STE 傳回梯度，更新所有文字參數。詞嵌入、輸出頭及不對齊的矩陣仍參與訓練，但不模擬 Q4_0。不能用訓練 loss 代替 GGUF 測試。對照組必須從相同父權重、相同量化配方匯出。
+**3. 驗收。** 把 QAT 與其父權重用 05 的**同一份量化配方**各匯出；固定 CPU、執行緒、上下文和提示，比實際 GGUF 的答對率、繁中品質、延遲與記憶體。不能用訓練 loss 代替這組對照。
 
 </details>
 
@@ -356,9 +398,15 @@ kaggle kernels push -p runs/job-qat --accelerator NvidiaTeslaT4
 **目的**：讀回通過驗收的全量 checkpoint，必要時展開 Loop，得到可單獨執行的 `kai-q4_0.gguf`。預設保留較高精度的 Q8_0 詞嵌入／輸出頭。
 
 <details>
-<summary>下載、展開、量化、測速、開啟對話</summary>
+<summary>下載、匯出、驗收</summary>
 
-Linux CPU 開發機需 Git、CMake、C++ 工具鏈與足夠的模型快取、權重展開及轉換暫存空間。所有操作在 repo 根目錄執行。範例選 `kai-qat`；要測直接量化，改為 `kai-sft` 或 `kai-rl`。保留下載的整個 `train/`，不只複製權重檔。
+Linux CPU 開發機需 Git、CMake、C++ 工具鏈與足夠的模型快取、權重展開及轉換暫存空間。所有操作在 repo 根目錄執行。範例選 `kai-qat`；要測直接量化，改為 `kai-sft` 或 `kai-rl`。本階段不用準備新的訓練資料。
+
+| 輸入／輸出 | 必要內容 | 用途 |
+|---|---|---|
+| `train/` | `checkpoint.pt`、`run.json`、`summary.json` | 還原權重與架構、核對訓練來源 |
+| `kai-q4_0.gguf` | 量化成品 | 實際在 CPU 測試與對話 |
+| `export.json` | SHA-256、探針回覆、工具版本 | 驗證測到的就是準備交付的檔案 |
 
 **1. 抓回輸出。** 保留下載的整個 `train/`，不只權重檔。
 
@@ -384,7 +432,7 @@ python3 -m training.export_cpu --full-run "$RUN" --llama-dir runs/llama.cpp \
   --threads 4 --bench --compare-q8 --output "runs/cpu-$JOB"
 ```
 
-**4. 讀回對話。** 用 CPU 生成一次，確認答案不是空的。
+**4. 讀回對話。** 匯出器會先用 CPU 對話提示做一次相容性檢查；若只得到空白，不會發布這次匯出。正常出字也不等於品質達標，還要親自讀回成品。
 
 ```bash
 runs/llama.cpp/build/bin/llama-cli -m "runs/cpu-$JOB/kai-q4_0.gguf" \
@@ -396,7 +444,7 @@ runs/llama.cpp/build/bin/llama-cli -m "runs/cpu-$JOB/kai-q4_0.gguf" \
 - 核對 `export.json` 的 SHA-256、`visible_response`、實際回答，以及 `bench-*.json` 的提示處理與生成速度；空白回答不算通過
 - `--compare-q8` 產生同一候選的 Q8_0 對照；切換候選要重跑匯出並用新的資料夾
 
-**用相同 CPU 實測兩個檔案**（Linux，僅監聽本機）。下例每種格式測 3 次固定長度，再跑 14 個代號更正／拒猜案例。`--memory` 是對話記憶題；程序峰值 RAM 另記在 `peak_kib`。
+**5. 用相同 CPU 實測兩個檔案。**（Linux，僅監聽本機）。下例每種格式測 3 次固定長度，再跑 14 個代號更正／拒猜案例。`--memory` 是對話記憶題；程序峰值 RAM 另記在 `peak_kib`。
 
 ```bash
 # 逐題比對兩個檔案：固定長度測速、對話記憶題與 14 個更正題，結果寫成 jsonl
@@ -406,12 +454,22 @@ python3 -m evaluation.cpu_formats --bin runs/llama.cpp/build/bin --threads 4 \
   > "runs/cpu-$JOB/comparison.jsonl"
 ```
 
-檢查 `empty`、`exact`、`first`（首個可見文字秒數）及 `timing.predicted_per_second`；空回答算錯，不能從分母中刪除。固定長度測試只用於效能，不列入答對率。
+檢查 `empty`、`exact`、`first`（首個可見文字秒數）及 `timing.predicted_per_second`。多輪實測可帶 `--history` 和 `--questions`（格式見 `--help`），用 `visible_han_per_s` 比從送出請求到收到完整答案的每秒可見漢字；長輸入的預填速度可另加 `--fixed 1024 32 3 --fixed 8064 32 3`。空回答算錯，不能從分母中刪除。固定長度測試只用於效能，不列入答對率。
 
+**6. 用同一套題目評最終 GGUF。** 可以直接指定匯出的檔案，不用替換官方底模。Q8_0 或 PTQ 對照同樣跑一遍，改用不同輸出目錄。
+
+```bash
+python3 -m evaluation.runner --gguf "runs/cpu-$JOB/kai-q4_0.gguf" \
+  --llama-bin runs/llama.cpp/build/bin/llama-server --threads 4 \
+  --suite focus --profile quick --mode generate --output "runs/eval-$JOB-q4"
+```
+
+- `config.json` 記錄成品 SHA-256、聊天模板雜湊與執行緒數，可以確認每份分數對到正確檔案。
 - 同一 CPU、執行緒、上下文下比較 PTQ、QAT、Q8_0 的逐題回答、記憶體與延遲
 - 全量浮點版先跑 `python3 -m evaluation.sft --device cpu --profile quick --full-run "$RUN" --output "runs/review-$JOB"`
 - 人工標記後再 `python3 -m evaluation.sft --report-only --output "runs/review-$JOB"`
-- 這個分數不是 GGUF 分數，仍要在 CPU 成品上重驗
+- 這個分數不是 GGUF 分數；在 CPU 成品上重驗繁中用語、事實與多輪更正。額外記錄長提示的首字延遲與每秒可見中文字，避免出現 tokens/s 看似很快、實際還要等很久的情況。
+- [雙核 ARM 的原版 2B Q4_K_M 基準](docs/baseline.md)是單機實測參考（8.53 tokens/s、熱首字 4.46 秒、峰值 2.85 GiB），**不是 Kai 2B 或 Loop 的成績**。
 
 </details>
 
@@ -430,9 +488,9 @@ python3 -m evaluation.cpu_formats --bin runs/llama.cpp/build/bin --threads 4 \
 預設迴圈是 `0–7 → 8–11 → 8–11 → 12–23`。`damped` 在**第一次載入**時把所選層的注意力輸出（含 DeltaNet）和 MLP 輸出投影除以輪數；之後讓模型繼續學，不會每步、續跑或換階段再除。不是凍結主幹。可用 `--architecture-layers 8,9,10,11 --loop-repeats 2` 明確指定區間與總輪數。
 
 <details>
-<summary>不用 CPT，直接比較 Loop SFT 與 dense</summary>
+<summary>準備資料、送訓、驗收</summary>
 
-用 02 的同一份對話資料，分別執行兩個私人作業。`build` 不會提交，確認參數與配額後才分別 `push`。
+**輸入沿用 02。** 用同一份對話資料，分別執行兩個私人作業，不另切驗證集。`build` 不會提交，確認參數與配額後才分別 `push`。
 
 ```bash
 source ~/.kai.env   # U：你的 Kaggle 帳號
@@ -445,7 +503,7 @@ kaggle kernels push -p runs/job-loop --accelerator NvidiaTeslaT4
 kaggle kernels push -p runs/job-dense --accelerator NvidiaTeslaT4
 ```
 
-每條線後續都用自己的 `--from-kernel`，不能跨架構續跑。Loop 在訓練及共享權重評測時不開快取；匯出器會複製重跑的層，分配獨立的 KV／DeltaNet 快取索引。預設 2B 會增加 **228,877,280** 個匯出參數，換取標準 CPU runtime 相容性。先比等資料、等更新量，再比等 GPU 時間、CPU 延遲和記憶體。完整比較見[架構實驗](docs/architecture-lab.md)。
+**怎麼驗收。** 每條線後續都用自己的 `--from-kernel`，不能跨架構續跑。Loop 在訓練及共享權重評測時不開快取；匯出器會複製重跑的層，分配獨立的 KV／DeltaNet 快取索引。預設 2B 會增加 **228,877,280** 個匯出參數，換取標準 CPU runtime 相容性。先比等資料、等更新量，再比等 GPU 時間、CPU 延遲和記憶體。完整比較見[架構實驗](docs/architecture-lab.md)。
 
 </details>
 
@@ -457,9 +515,9 @@ kaggle kernels push -p runs/job-dense --accelerator NvidiaTeslaT4
 **目的**：只修正一類正常問題的誤拒或穩定的事實錯誤，避免改動無關能力。像每日庫存這種常變的事實，交給查詢工具，不用改權重。
 
 <details>
-<summary>準備修正集、保留集，做單層編輯與消融驗證</summary>
+<summary>準備資料、編輯、驗收</summary>
 
-先留下能重現錯誤的 dense SFT 或 RL adapter。兩份 JSONL 都沿用 02 的對話格式。**修正集**放已核對的正常回答及不同說法；**保留集**放模型原本答對、與修正目標無關的題目，各至少兩個獨立家族，每份最多 128 筆。另留完全沒用來選層或調參的題目做人評。
+**輸入是能重現錯誤的 dense SFT 或 RL adapter。**兩份 JSONL 都沿用 02 的對話格式。**修正集**放已核對的正常回答及不同說法；**保留集**放模型原本答對、與修正目標無關的題目，各至少兩個獨立家族，每份最多 128 筆。另留完全沒用來選層或調參的題目做人評。
 
 ```json
 {"family_id":"library-a","messages":[{"role":"user","content":"海角社區閱覽室星期一有開嗎？"},{"role":"assistant","content":"海角社區閱覽室週一休館。"}]}

@@ -62,7 +62,7 @@ class PrepareStageTests(unittest.TestCase):
         self.write([dict(doc_id=f'doc{i}', text=t) for i, t in enumerate(seeds[:4])])
         first = self.root / 'v1'
         stage.prepare('cpt', first, [self.source], 'internal', .5)
-        kept = stage.previous_validation(first)
+        kept = stage.previous_validation(first, 'cpt')
         self.assertEqual(len(kept), 2)
 
         more = self.root / 'more.jsonl'
@@ -70,27 +70,93 @@ class PrepareStageTests(unittest.TestCase):
                                 for i, t in enumerate(seeds[4:], 4)), encoding='utf-8')
         second = self.root / 'v2'
         meta = stage.prepare('cpt', second, [self.source, more], 'internal', .5, keep=kept)
-        after = stage.previous_validation(second)
-        self.assertTrue(kept <= after, 'a family left validation when data was added')
+        after = stage.previous_validation(second, 'cpt')
+        self.assertTrue(kept.keys() <= after.keys(), 'a row left validation when data was added')
         self.assertEqual(len(after), 3)
         self.assertEqual(meta['kept_from_previous'], 2)
 
     def test_unknown_kept_families_are_refused(self):
         self.write([dict(doc_id=f'doc{i}', text=t) for i, t in enumerate(
             [row['text'] for row in stage.SEEDS['cpt']][:4])])
-        with self.assertRaisesRegex(ValueError, 'previous validation families'):
-            stage.prepare('cpt', self.root / 'v1', [self.source], 'internal', .5, keep={'nope'})
+        with self.assertRaisesRegex(ValueError, 'previous validation rows'):
+            stage.prepare('cpt', self.root / 'v1', [self.source], 'internal', .5, keep={'nope': 'family'})
+        self.assertFalse((self.root / 'v1').exists())
 
     def test_budget_holds_out_whole_books_up_to_the_trainer_limit(self):
         seeds = [row['text'] for row in stage.SEEDS['cpt']]
         self.write([dict(doc_id=f'doc{i}', text=t) for i, t in enumerate(seeds)])
         loose = stage.prepare('cpt', self.root / 'loose', [self.source], 'internal', budget=120)
-        held = stage.previous_validation(self.root / 'loose')
+        held = set(stage.previous_validation(self.root / 'loose', 'cpt').values())
         self.assertLessEqual(loose['validation_tokens'], 120)
         self.assertLessEqual(len(held), len(seeds) // 2)
         tight = stage.prepare('cpt', self.root / 'tight', [self.source], 'internal', budget=1)
-        self.assertEqual(len(stage.previous_validation(self.root / 'tight')), 1)
+        self.assertEqual(len(set(stage.previous_validation(self.root / 'tight', 'cpt').values())), 1)
         self.assertGreater(tight['validation_tokens'], 1, 'at least one whole book is held out')
+
+    def test_added_chapters_cannot_move_prior_validation_after_a_root_change(self):
+        text = stage.SEEDS['cpt'][0]['text']
+        rows = [dict(doc_id=f'{i}-1', family_id=f'work-{i}', text=f'{text} 編號 {i}')
+                for i in range(12)]
+        self.write(rows)
+        first = self.root / 'legacy'
+        stage.prepare('cpt', first, [self.source], 'internal')
+        prior = stage.previous_validation(first, 'cpt')
+        uid = max(prior, key=prior.get)
+        book = next(row['family_id'] for row in rows if stage.identity('cpt', row) == uid)
+        chapters = [dict(doc_id=f'{book}-{i}', family_id=book, text=f'{text} 續章編號 {i}')
+                    for i in range(20, 80)]
+        # Prove this fixture really changes the root, not merely the number of chapters.
+        self.assertLess(min(stage.identity('cpt', row) for row in chapters), prior[uid])
+        self.write(rows + chapters)
+        updated = self.root / 'updated'
+        with redirect_stdout(io.StringIO()):
+            stage.main(['cpt', '--input', str(self.source), '--license', 'internal',
+                        '--output', str(updated), '--keep-validation', str(first)])
+            stage.main(['cpt', '--check', '--output', str(updated),
+                        '--keep-validation', str(first)])
+        retained = stage.previous_validation(updated, 'cpt')
+        self.assertTrue(prior.keys() <= retained.keys())
+        self.assertNotEqual(retained[uid], prior[uid])
+        self.assertTrue(all(retained[stage.identity('cpt', row)] == retained[uid] for row in chapters))
+        validation = (updated / 'validation.jsonl').read_text(encoding='utf-8').splitlines()
+        expected = sum(stage.tokens(json.loads(row)['text']) for row in validation)
+        self.assertEqual(stage.verify(updated, 'cpt')['validation_tokens'], expected)
+
+    def test_pin_merger_cannot_silently_sacrifice_training_or_validation(self):
+        a, b, c, *_ = stage.SEEDS['cpt']
+        self.write([a, b, c])
+        first = self.root / 'first'
+        stage.prepare('cpt', first, [self.source], 'internal')
+        prior = stage.previous_validation(first, 'cpt')
+        pinned, = prior
+        others = [row for row in [a, b, c] if stage.identity('cpt', row) != pinned]
+        # Alias one training row and the only old held-out row; the other remains independent.
+        with_bridge = [dict(row, family_id='bridge') if row != others[1] else row for row in [a, b, c]]
+        self.write(with_bridge)
+        updated = self.root / 'updated'
+        stage.prepare('cpt', updated, [self.source], 'internal', keep=prior)
+        self.assertEqual(len(stage.previous_validation(updated, 'cpt')), 2)
+        # Now bridge the last family too. In particular, do not unpin a family to make a split.
+        self.write([dict(row, family_id='bridge') for row in [a, b, c]] + [stage.SEEDS['cpt'][3]])
+        stage.prepare('cpt', self.root / 'merged', [self.source], 'internal', keep=prior)
+        with self.assertRaisesRegex(ValueError, 'no training split'):
+            stage.hold_out(['alpha', 'beta'], {'alpha': 10, 'beta': 10},
+                           budget=100, keep={'alpha', 'beta'})
+
+    def test_missing_previous_rows_abort_instead_of_keeping_a_partial_split(self):
+        rows = stage.SEEDS['rl']
+        self.write(rows)
+        first = self.root / 'first'
+        stage.prepare('rl', first, [self.source], 'internal')
+        prior = stage.previous_validation(first, 'rl')
+        lost = next(iter(prior))
+        self.write([row for row in rows if stage.identity('rl', row) != lost])
+        with self.assertRaisesRegex(ValueError, '1 previous validation rows are missing'):
+            stage.prepare('rl', self.output, [self.source], 'internal', keep=prior)
+        self.assertFalse(self.output.exists())
+        stage.prepare('rl', self.output, [self.source], 'internal')
+        with self.assertRaisesRegex(ValueError, 'previous validation rows are not in validation'):
+            stage.verify(self.output, 'rl', previous_ids=prior)
 
     def test_held_out_family(self):
         secret = next(iter(stage.audit.reserved_turns()))

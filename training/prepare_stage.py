@@ -91,7 +91,7 @@ def spool(stage, inputs, tmp, reserved):
     # Keep text on disk. Linked documents, aliases, duplicate prompts and declared
     # near-duplicate families cannot bridge the two splits.
     groups, seen, blocked = audit.Families(), {}, set()
-    counts, sources, weight = Counter(), [], Counter()
+    counts, sources, row_weights = Counter(), [], {}
     with tmp.open('w', encoding='utf-8') as dest:
         for index, path in enumerate(inputs or [None]):
             if path and path.suffix.lower() != '.jsonl':
@@ -127,22 +127,28 @@ def spool(stage, inputs, tmp, reserved):
                     counts['duplicate'] += 1
                     continue
                 seen[uid] = payload.get('answer')
-                weight[groups.root(uid)] += tokens(payload.get('text') or payload.get('prompt') or '')
+                row_weights[uid] = tokens(payload.get('text') or payload.get('prompt') or '')
                 record = dict(id=uid, source=index, row=line, **payload)
                 dest.write(json.dumps(record, ensure_ascii=False) + '\n')
     excluded = {groups.root(uid) for uid in blocked}
     kept = {uid: groups.root(uid) for uid in seen if groups.root(uid) not in excluded}
+    # Later duplicate rows can connect two families after their weights were counted.
+    # Aggregate only after all unions, using the final roots of accepted rows.
+    weight = Counter()
+    for uid, group in kept.items():
+        weight[group] += row_weights[uid]
     counts.update(accepted=len(kept), held_out_family=len(seen) - len(kept))
     return kept, weight, dict(counts=dict(counts), sources=sources)
 
 
-def verify(folder, stage):
+def verify(folder, stage, *, previous_ids=()):
     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
     reserved = audit.Holdout()
     if (manifest.get('schema') != SCHEMA[stage] or manifest.get('review_required') is not False
             or manifest.get('held_out_sha256') != reserved.sha256):
         raise ValueError('Wrong stage, unreviewed examples or changed holdout')
     ids, groups = set(), set()
+    missing = set(previous_ids)
     for split in ['train', 'validation']:
         file = folder / f'{split}.jsonl'
         metadata = manifest['files'][split]
@@ -161,28 +167,32 @@ def verify(folder, stage):
                     raise ValueError('Unexpected fields, duplicate or held-out example')
                 families.add(row['family_id'])
                 ids.add(uid)
+                if split == 'validation':
+                    missing.discard(uid)
         if groups & families or n != metadata['rows'] or not n:
             raise ValueError('Train/validation leakage, empty split or wrong row count')
         groups |= families
     if len(ids) != manifest['counts']['accepted']:
         raise ValueError('Wrong total count')
+    if missing:
+        raise ValueError(f'{len(missing)} previous validation rows are not in validation')
     return manifest
 
 
-def previous_validation(folder):
-    """Family ids that an earlier split kept out of training."""
-    path = Path(folder) / 'validation.jsonl'
-    if not path.is_file():
-        raise FileNotFoundError(f'No validation.jsonl under {folder}')
-    return {json.loads(line)['family_id'] for line in path.read_text(encoding='utf-8').splitlines()
-            if line.strip()}
+def previous_validation(folder, stage):
+    """Verified old row IDs and their old families, not unstable union-find roots alone."""
+    folder = Path(folder)
+    verify(folder, stage)
+    with (folder / 'validation.jsonl').open(encoding='utf-8') as stream:
+        return {row['id']: row['family_id'] for row in map(json.loads, stream)}
 
 
 def hold_out(groups, weight, *, fraction=None, budget=None, keep=None):
     """Whole families for validation, never more than the trainer will actually score."""
-    chosen = [g for g in groups if keep and g in keep]
-    if keep and not chosen:
-        raise ValueError('None of the previous validation families are in this data')
+    pinned = set(keep or ())
+    chosen = [g for g in groups if g in pinned]
+    if len(chosen) == len(groups):
+        raise ValueError('Previous validation families now cover every usable family; no training split')
     held = sum(weight.get(g, 0) for g in chosen)
     size = None if fraction is None else max(1, min(len(groups) - 1, round(fraction * len(groups))))
     # Never put more than half the corpus out of reach, however small the budget is.
@@ -204,8 +214,6 @@ def hold_out(groups, weight, *, fraction=None, budget=None, keep=None):
         # smallest one that still fits; fall back to the smallest of all if none does.
         pool = [g for g in groups if weight.get(g, 0) <= budget] or groups
         chosen = [min(pool, key=lambda g: weight.get(g, 0))]
-    if len(chosen) >= len(groups):
-        chosen = chosen[:-1]
     return chosen, sum(weight.get(g, 0) for g in chosen)
 
 
@@ -217,6 +225,8 @@ def prepare(stage, output, inputs=None, license_name=None, fraction=None, seed=4
         raise ValueError('Expected 0 < validation fraction < 1')
     if fraction is None and budget is None:
         budget = DEFAULT_VALIDATION_TOKENS
+    if budget is not None and budget < 1:
+        raise ValueError('Expected a positive validation token budget')
     if output.exists() or output.is_symlink():
         raise FileExistsError(f'Choose a new output: {output}')
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -229,13 +239,19 @@ def prepare(stage, output, inputs=None, license_name=None, fraction=None, seed=4
         groups = sorted(set(kept.values()), key=lambda g: audit.digest([seed, g]))
         if len(groups) < 2:
             raise ValueError('Need at least two usable independent families: ' + str(manifest['counts']))
-        # A validation set that changes between builds makes runs incomparable, so the
-        # families held out last time stay held out; only the shortfall is topped up.
-        order, held_tokens = hold_out(groups, weight, fraction=fraction, budget=budget, keep=keep)
+        # More chapters or aliases can change the canonical root. Resolve each old
+        # validation row against the new graph, then preserve its entire family.
+        previous_ids = set(keep or ())
+        missing = previous_ids.difference(kept)
+        if missing:
+            raise ValueError(f'{len(missing)} previous validation rows are missing from usable input; '
+                             'provide the prior rows or start a separately tracked split')
+        pinned = {kept[uid] for uid in previous_ids}
+        order, held_tokens = hold_out(groups, weight, fraction=fraction, budget=budget, keep=pinned)
         held = set(order)
         manifest.update(schema=SCHEMA[stage], seed=seed, validation_fraction=fraction,
                         validation_budget=budget, validation_tokens=held_tokens,
-                        kept_from_previous=len([g for g in order if keep and g in keep]),
+                        kept_from_previous=len(pinned), kept_from_previous_rows=len(previous_ids),
                         license=license_name or 'Kai synthetic smoke examples',
                         held_out_sha256=reserved.sha256, review_required=False, files={},
                         pipeline_sha256=audit.file_hash(Path(__file__)))
@@ -255,7 +271,7 @@ def prepare(stage, output, inputs=None, license_name=None, fraction=None, seed=4
             manifest['files'][name] = dict(rows=counts[name], sha256=audit.file_hash(folder / f'{name}.jsonl'))
         (folder / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n',
                                                encoding='utf-8')
-        verify(folder, stage)
+        verify(folder, stage, previous_ids=previous_ids)
         folder.rename(output)
     return manifest
 
@@ -273,20 +289,20 @@ def main(argv=None):
     p.add_argument('--validation-fraction', type=float,
                    help='hold out this share of families instead of a token budget')
     p.add_argument('--validation-tokens', type=int, default=DEFAULT_VALIDATION_TOKENS,
-                   help='hold out whole families until about this many tokens; the trainer only '
-                        'scores the first --validation-windows of them (default 100000)')
+                   help='estimated token budget for whole families; prior validation can exceed it '
+                        '(default 100000)')
     p.add_argument('--keep-validation', type=Path,
-                   help='earlier split whose validation families must stay in validation')
+                   help='verified earlier split whose rows must remain in validation (also with --check)')
     args = p.parse_args(argv)
     if args.input and not (args.license or '').strip():
         p.error('--input requires --license')
     if not args.input and args.license:
         p.error('--license applies only to --input')
     budget = None if args.validation_fraction else args.validation_tokens
-    manifest = (verify(args.output, args.stage) if args.check else
+    prior = previous_validation(args.keep_validation, args.stage) if args.keep_validation else {}
+    manifest = (verify(args.output, args.stage, previous_ids=prior) if args.check else
                 prepare(args.stage, args.output, args.input, args.license, args.validation_fraction,
-                        args.seed, previous_validation(args.keep_validation) if args.keep_validation else None,
-                        budget))
+                        args.seed, prior, budget))
     print(json.dumps({k: manifest[k] for k in ('schema', 'counts', 'files')}, ensure_ascii=False))
 
 
