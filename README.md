@@ -95,17 +95,29 @@ ls -lh runs/download/kai-sft-real/train/checkpoint.pt
 <details>
 <summary>清洗、送訓、驗收</summary>
 
-`doc_id` 必填。同篇節錄用同一 ID；不同版本或近似內容用同一 `family_id`。短於 12 個漢字、可疑個資、控制符、明顯簡體及重複文章會被過濾。從原始正文重新分詞，不沿用舊版 `.u32`。每篇獨立，以 `<|endoftext|>` 分界，切窗時重疊一個上下文 token，不重複計算標籤。
+**一行一篇，三個欄位。**
 
-**TXT 進 CPT 前先過 `clean_text`。** 它按規則檔移除樣板：頁碼與章節標記、目錄與封面、版權與出版資訊、網址、跨頁重複段落、簡體段；保留 `「對。」` 這類短對話。每個 `.txt` 綁成一個 `family_id`，切分時整個檔案歸同一邊。
+| 欄位 | 必填 | 說明 |
+|---|---|---|
+| `text` | 是 | 正文，去掉樣板後的自然段落 |
+| `doc_id` | 是 | 這篇的 ID；用檔名即可 |
+| `family_id` | 否 | 同來源共用一個值，避免切分時被拆到兩邊 |
 
-樣板規則放在 `training/rules/export-boilerplate.txt`，一行一條正則，`#` 開頭是註解：
+會被丟掉的整行：漢字少於 12 個、出現簡體字、含控制符或個資樣式、與另一行完全重複。通過的行重新分詞，不沿用舊版 `.u32`；每行獨立，文末加 `<|endoftext|>`，切窗時重疊一個 token，每個標籤只計算一次 loss。
 
-- 沒有前綴 → 整行比對（`fullmatch`）
-- `search:` → 整行任何位置出現就丟
-- `short:` → 只比對 80 字以內的短行，可與 `search:` 疊加
+**手上的 TXT 先過 `clean_text`。**
 
-內建那份只涵蓋電子書匯出檔的樣板。來源是網頁、字幕、逐字稿或 OCR 時，這些規則大多不會命中，要自己寫一份，用 `--rules 你的檔案` 追加，或 `--no-default-rules` 只用自己的。規則檔的 SHA-256 會寫進 manifest，事後查得到當時用了哪一版。
+它移除頁碼、章節標記、目錄、封面、版權與出版資訊、網址、跨頁重複段落、簡體段；保留 `「對。」` 這種短對話。每個 `.txt` 成為一篇文件，也是一個 `family_id`。
+
+規則寫在 `training/rules/export-boilerplate.txt`，一行一條，`#` 開頭是註解：
+
+```
+封面                      整行等於「封面」才丟
+search: 版權所有           整行任何位置出現就丟
+short: search: 版權所有    同上，但只判 80 字以內的短行
+```
+
+內建那份是電子書樣板。網頁、字幕、逐字稿、OCR 的樣板不同，要另寫一份：`--rules` 追加，`--no-default-rules` 只用自己那份。規則檔的 SHA-256 會寫進 manifest。
 
 ```bash
 find data/zh-tw/raw -name '*.txt' | wc -l   # 檔名就是 doc_id，子目錄不可有同名檔
@@ -115,7 +127,7 @@ python -m training.clean_text \
 python -m training.clean_text --output data/zh-tw/prepared/books-zh-hant-v1.jsonl --check
 ```
 
-輸出是一行一篇文件，欄位 `doc_id`、`family_id`、`source`、`paragraphs`、`chars`、`tokens`、`text`。`files` 與 `documents` 必須相等，不相等代表有檔案被整篇丟掉，`dropped` 會列出原因。`--check` 重讀輸出，確認沒有殘留字樣。`--output` 不接受已存在的檔名，換一批資料就換版本號（`v2`、`v3`），舊的不會被覆蓋。這一步不記錄授權。
+`files` 與 `documents` 必須相等；不相等代表有檔案被整篇丟掉，`dropped` 會列出原因。`--check` 重讀輸出，確認沒有殘留。`--output` 不接受已存在的檔名，換一批資料就換版本號（`v2`、`v3`）。這一步不記錄授權。
 
 **切分、打包、上傳：前三步在本機，只有最後一步連網。**
 
