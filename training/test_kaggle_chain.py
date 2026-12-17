@@ -45,6 +45,14 @@ def two_answer_snapshot(folder):
                      'install training/requirements-sft.txt plus PyTorch')
 class StageChainTests(unittest.TestCase):
     def test_cpt_sft_rl_qat_offline(self):
+        self.replay('rslora')
+
+    def test_full_loop_cpt_sft_rl_qat_offline(self):
+        self.replay('full')
+
+    def replay(self, method):
+        whole = method == 'full'
+        key = 'checkpoint_sha256' if whole else 'adapter_sha256'
         root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(patch.dict(os.environ, {'HF_HUB_OFFLINE': '1', 'OMP_NUM_THREADS': '1'}))
@@ -60,6 +68,12 @@ class StageChainTests(unittest.TestCase):
             argv = ['build', '--kernel', 'owner/' + slug, '--stage', stage, '--output', str(folder),
                     '--offline', '--no-install', '--model', '/kaggle/input/tiny',
                     '--dataset-source', 'owner/tiny-model', '--max-length', '512']
+            if not whole:
+                argv.extend(['--method', method])
+            elif stage == 'cpt':
+                argv.extend(['--architecture', 'loop', '--architecture-layers', '0,1'])
+            elif stage == 'sft':
+                argv.append('--evaluate')
             if stage == 'rl':
                 argv.extend(['--group-size', '12', '--max-new-tokens', '6'])
             if previous:
@@ -78,6 +92,8 @@ class StageChainTests(unittest.TestCase):
                     args = list(map(str, command))
                     if '--device' in args:
                         args[args.index('--device') + 1] = 'cpu'
+                    if 'evaluation.sft' in args:
+                        args.extend(['--max-new-tokens', '1'])
                     real_subprocess(args, cwd=cwd, env=env, check=True)
 
                 with patch.object(job, 'preflight'), patch.object(job, 'execute', side_effect=cpu_execute):
@@ -90,10 +106,19 @@ class StageChainTests(unittest.TestCase):
             signature = job.read_settings(result / 'train/run.json')['signature']
             self.assertEqual(signature['stage'], stage)
             if last_hash is not None:
-                self.assertEqual(signature['parent']['adapter_sha256'], last_hash)
+                self.assertEqual(signature['parent'][key], last_hash)
             summary = job.read_settings(result / 'train/summary.json')
-            self.assertNotEqual(summary['adapter_sha256'], last_hash)
-            last_hash = summary['adapter_sha256']
+            self.assertNotEqual(summary[key], last_hash)
+            last_hash = summary[key]
+            self.assertEqual(signature['method'], method)
+            if whole:
+                self.assertEqual(signature['architecture']['architecture'], 'loop')
+                self.assertEqual(signature['loop_init'], 'damped')
+                self.assertFalse((result / 'train/adapter').exists())
+                self.assertTrue((result / 'train/checkpoint.pt').is_file())
+                if stage == 'sft':
+                    report = job.read_settings(result / 'eval/summary.json')
+                    self.assertEqual(set(report['metrics']), {'base', 'full'})
             if stage == 'rl':
                 metrics = (result / 'train/metrics.jsonl').read_text().splitlines()
                 updated = [json.loads(line) for line in metrics if 'policy_loss' in line]

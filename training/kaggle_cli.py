@@ -154,7 +154,7 @@ def build(args):
         resource(ref)
     dataset_sources = list(dict.fromkeys(args.dataset_source))
     kernel_sources = list(dict.fromkeys(args.kernel_source))
-    if any((args.data, args.model, args.resume, args.wheelhouse, args.init_adapter)) and not (dataset_sources or kernel_sources):
+    if any((args.data, args.model, args.resume, args.wheelhouse, args.init_adapter, args.init_full)) and not (dataset_sources or kernel_sources):
         raise ValueError('Mounted paths need a --dataset-source or --kernel-source')
     if args.offline and not args.model:
         raise ValueError('--offline requires --model pointing to an attached pinned snapshot')
@@ -162,7 +162,7 @@ def build(args):
         raise ValueError('--offline requires --no-install or an attached --wheelhouse')
     if args.no_install and args.wheelhouse:
         raise ValueError('--wheelhouse is used for package installation; omit --no-install')
-    settings = dict(version=1, stage=args.stage, init_adapter=args.init_adapter,
+    settings = dict(version=1, stage=args.stage, init_adapter=args.init_adapter, init_full=args.init_full,
                     from_kernel=args.from_kernel, from_dataset=args.from_dataset,
                     group_size=args.group_size, max_new_tokens=args.max_new_tokens,
                     device=args.device, mode=args.mode, data=args.data, model=args.model,
@@ -173,7 +173,7 @@ def build(args):
                     save_every=args.save_every, seed=args.seed, evaluate=args.evaluate,
                     install_dependencies=not args.no_install, wheelhouse=args.wheelhouse,
                     architecture=args.architecture, architecture_layers=args.architecture_layers,
-                    loop_repeats=args.loop_repeats, moe_experts=args.moe_experts)
+                    loop_repeats=args.loop_repeats, loop_init=args.loop_init, moe_experts=args.moe_experts)
     # Normalize once locally to catch bad options without registering a Kaggle job.
     job = normalize_settings(settings)
     archive = package_code()
@@ -243,8 +243,9 @@ def main(argv=None):
     nb.add_argument('--device', choices=ACCELERATORS, default='cuda')
     nb.add_argument('--accelerator', help='Kaggle machine shape matching --device')
     nb.add_argument('--stage', choices=('cpt', 'sft', 'rl', 'qat'), default='sft')
+    nb.add_argument('--init-full', help='mounted previous full run (train directory)')
     nb.add_argument('--init-adapter', help='mounted previous run adapter path, with sibling run and summary')
-    nb.add_argument('--from-kernel', help='attach an owner/slug and find its standard Kai train/adapter')
+    nb.add_argument('--from-kernel', help='attach and locate the previous Kai training output')
     nb.add_argument('--from-dataset', help='attach an owner/slug and find its prepared split')
     nb.add_argument('--group-size', type=int, help='RL only: samples per prompt (default: 4)')
     nb.add_argument('--max-new-tokens', type=int, help='RL only: generated tokens including EOS')
@@ -258,15 +259,16 @@ def main(argv=None):
     nb.add_argument('--no-install', action='store_true', help='trust preinstalled runtime dependencies')
     nb.add_argument('--wheelhouse', help='mounted folder of compatible dependencies for offline install')
     nb.add_argument('--evaluate', action='store_true', help='include paired Qwen evaluation on CUDA only')
-    nb.add_argument('--architecture', choices=('dense', 'loop', 'moe'), default='dense',
-                    help='experimental loop/moe are CUDA only; defaults to stock dense')
+    nb.add_argument('--architecture', choices=('dense', 'loop', 'moe'),
+                    help='fresh full jobs default to dense, later stages inherit their parent architecture')
     nb.add_argument('--architecture-layers', help='comma-separated zero-based text layer indices')
     nb.add_argument('--loop-repeats', type=int, help='number of visits to the shared Loop block')
+    nb.add_argument('--loop-init', choices=('damped', 'repeat'), help='full loop: damped residuals or plain repeats')
     nb.add_argument('--moe-experts', type=int, help='number of top-1 MoE experts per converted layer')
-    nb.add_argument('--method', default='rslora', choices=('rslora', 'lora'))
+    nb.add_argument('--method', default='full', choices=('full', 'rslora', 'lora'))
     nb.add_argument('--learning-rate', type=float)
     for key, default in (('max-steps', None), ('max-length', None), ('gradient-accumulation', None),
-                         ('epochs', 1), ('batch-size', 1), ('rank', 16), ('alpha', 8), ('save-every', 50), ('seed', 42)):
+                         ('epochs', 1), ('batch-size', 1), ('rank', None), ('alpha', None), ('save-every', 50), ('seed', 42)):
         nb.add_argument('--' + key, type=int, default=default)
     nb.set_defaults(function=build)
     data = sub.add_parser('stage-data', help='stage only verified split files and private upload metadata')
