@@ -84,8 +84,13 @@ ls -lh runs/download/kai-sft-real/train/checkpoint.pt
 **目的**：補足詞彙、語域與行文。這裡對同一個指令版做領域續訓，不偷偷換成 Base。若直接 SFT 已更好，就跳過本段。
 
 ```json
-{"doc_id":"report-2026-01","family_id":"river","text":"午後雨勢逐漸變大，河岸步道暫時封閉，請遊客改走堤頂道路。"}
+{"doc_id":"river-01","family_id":"river","text":"午後雨勢逐漸變大，河岸步道暫時封閉，請遊客改走堤頂道路。"}
+{"doc_id":"river-02","family_id":"river","text":"雨停後溪水退去，步道留下一層薄泥，清潔隊隔日清晨進場沖洗。"}
 ```
+
+範例只示範欄位，長度不代表需求：**一行應該是一整篇文章或一整章，約 1000 token 以上**（中文約 1400–1700 字）。一行只有幾十個字時，1024 token 的視窗幾乎全是空的，訓練效率會低到沒有意義。
+
+一個檔案就是完整一篇時，`doc_id` 與 `family_id` 用同一個名字即可（`clean_books` 就是這樣做）。只有把一本書拆成多個 `doc_id`（例如分章）時，才需要共用一個 `family_id`，讓切分時整本歸同一邊。
 
 <details>
 <summary>清洗、送訓、驗收</summary>
