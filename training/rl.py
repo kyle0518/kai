@@ -9,7 +9,7 @@ from pathlib import Path
 import random
 from time import perf_counter
 
-from . import lineage, prepare_sft, prepare_stage, qwen, sft
+from . import full, lineage, prepare_sft, prepare_stage, qwen, sft
 from .architecture_config import architecture_settings
 
 
@@ -55,12 +55,12 @@ def rollout(model, tokenizer, prompt, device, budget, *, sample):
     # processors: the training log probability must match the sampling policy.
     config = GenerationConfig(
         max_new_tokens=budget, do_sample=sample, temperature=1., top_k=0 if sample else 50,
-        top_p=1., use_cache=True, num_beams=1,
+        top_p=1., use_cache=not getattr(model, '_kai_no_cache', False), num_beams=1,
         eos_token_id=[tokenizer.eos_token_id, tokenizer.pad_token_id],
         pad_token_id=tokenizer.pad_token_id)
     x = torch.tensor([prompt], dtype=torch.long, device=device)
     model.eval()
-    with torch.no_grad():
+    with torch.no_grad(), full.precision(model):
         output = model.generate(input_ids=x, attention_mask=torch.ones_like(x),
                                 generation_config=config)
     return output[0, len(prompt):].tolist()
@@ -95,6 +95,8 @@ def policy_step(model, optimizer, scaler, prompt, samples, rewards, pad, device)
             scaler.scale(loss).backward()
         if not torch.isfinite(objective).item():
             raise FloatingPointError('Non-finite policy objective')
+        if getattr(model, '_kai_full', False):
+            full.check_gradients(model)
         scaler.unscale_(optimizer)
         norm = torch.nn.utils.clip_grad_norm_(
             [p for p in model.parameters() if p.requires_grad], 1.,
@@ -115,9 +117,18 @@ def run(args):
     args.revision = qwen.revision_for(args.model, args.revision)
     tok = qwen.load_tokenizer(args.model, args.revision)
     snaps = lineage.snapshot(args.model)
-    parent = lineage.inspect(args.init_adapter, 'rl', args.model, args.revision, tok, snaps)
-    if parent['targets'] != sorted(sft.TARGETS):
-        raise ValueError('Use a stock dense SFT adapter')
+    whole = args.init_full is not None
+    if whole:
+        parent = full.inspect(args.init_full, 'rl', args.model, args.revision, tok, snaps)
+        args.method = 'full'
+        args.architecture_config = parent['architecture']
+        args.loop_init = parent['loop_init']
+    else:
+        parent = lineage.inspect(args.init_adapter, 'rl', args.model, args.revision, tok, snaps)
+        if parent['targets'] != sorted(sft.TARGETS):
+            raise ValueError('Use a stock dense SFT adapter')
+        args.method, args.rank, args.alpha = parent['method'], parent['rank'], parent['alpha']
+        args.architecture_config = architecture_settings()
     train, valid = [list(tasks(data / f'{split}.jsonl', tok, args.max_length, args.max_new_tokens))
                     for split in ('train', 'validation')]
     valid = valid[:args.validation_prompts]
@@ -129,27 +140,35 @@ def run(args):
     import torch
 
     device, dtype, hardware = sft.configure_device(args.device)
-    args.method, args.rank, args.alpha = parent['method'], parent['rank'], parent['alpha']
-    args.architecture_config = architecture_settings()
     torch.manual_seed(args.seed)
     from transformers import GenerationConfig
     model = sft.create_model(args, dtype, device, hardware)
     model.generation_config = GenerationConfig()  # no inherited sampling processors
     if getattr(model.config, 'attention_dropout', 0):
         raise ValueError('On-policy re-scoring requires disabled dropout')
-    lineage.initialize(model, args.init_adapter, parent)
-    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
-                                  lr=args.learning_rate, weight_decay=0., foreach=False)
+    if whole:
+        full.initialize(model, args.init_full, parent)
+        optimizer = full.optimizer(model, args.learning_rate)
+    else:
+        lineage.initialize(model, args.init_adapter, parent)
+        optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
+                                      lr=args.learning_rate, weight_decay=0., foreach=False)
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
     signature = dict(stage='rl', objective='rloo-exact-v1', parent=parent, model=args.model,
                      revision=args.revision, dtype=str(dtype), snapshots=snaps,
                      template_sha256=lineage.template_hash(tok), data=manifest['files'],
-                     seed=args.seed, method=args.method, rank=args.rank, alpha=args.alpha,
-                     targets=parent['targets'], lr=args.learning_rate, group_size=args.group_size,
+                     seed=args.seed, method=args.method, lr=args.learning_rate, group_size=args.group_size,
                      max_length=args.max_length, max_new_tokens=args.max_new_tokens,
                      validation_prompts=args.validation_prompts,
                      source_sha256={Path(f).name: prepare_sft.file_hash(Path(f))
                                     for f in (__file__, qwen.__file__, sft.__file__, lineage.__file__)})
+    if whole:
+        from . import architecture, architecture_config
+        signature.update(full.signature(args))
+        signature['source_sha256'].update({Path(f).name: prepare_sft.file_hash(Path(f))
+                                            for f in (full.__file__, architecture.__file__, architecture_config.__file__)})
+    else:
+        signature.update(rank=args.rank, alpha=args.alpha, targets=parent['targets'])
     cursor = {}
     step = start = sft.resume(args.resume, signature, model, optimizer, scaler,
                               extra=cursor) if args.resume else 0
@@ -164,6 +183,7 @@ def run(args):
     before = evaluate(model, tok, valid, device, args.max_new_tokens)
     print(json.dumps(dict(step=start, validation=before)), flush=True)
     attempts, skipped, tokens = offset, 0, 0
+    saved_attempt = None
     with (out / 'metrics.jsonl').open('x', encoding='utf-8') as log:
         for epoch in range(offset // len(train), args.epochs):
             order = list(range(len(train)))
@@ -192,12 +212,16 @@ def run(args):
                     step += 1
                     tokens += current['sampled_tokens']
                     current.update(policy_loss=loss, grad_norm=norm)
+                    optimizer.zero_grad(set_to_none=True)
                     if step % args.save_every == 0 or step == args.max_steps:
                         sft.checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer,
                                        scaler, extra={'attempts': attempts})
+                        saved_attempt = attempts
                 current.update(step=step, seconds=perf_counter() - began)
                 if device.type == 'cuda':
                     current['peak_allocated_bytes'] = torch.cuda.max_memory_allocated()
+                    if whole:
+                        current['peak_allocated_per_gpu'] = full.peaks(hardware)
                 line = json.dumps(current, allow_nan=False)
                 print(line, file=log, flush=True)
                 print(line, flush=True)
@@ -209,16 +233,20 @@ def run(args):
         sft.write_json(out / 'summary.json', dict(start_step=start, step=step, attempts=attempts,
                                                  skipped_this_run=skipped, validation_before=before,
                                                  status='no_signal'))
-        raise RuntimeError('No mixed-reward groups; check task difficulty, format or length. No RL adapter written.')
-    sft.checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer, scaler,
-                   extra={'attempts': attempts})
+        raise RuntimeError('No mixed-reward groups; check task difficulty, format or length. No RL weights written.')
+    if saved_attempt != attempts:
+        sft.checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer, scaler,
+                       extra={'attempts': attempts})
     after = evaluate(model, tok, valid, device, args.max_new_tokens)
-    model.save_pretrained(out / 'adapter', state_dict=sft.adapter_state(model),
-                          safe_serialization=True, save_embedding_layers=False)
-    tok.save_pretrained(out / 'adapter')
+    if whole:
+        artifact = full.result(out)
+    else:
+        model.save_pretrained(out / 'adapter', state_dict=sft.adapter_state(model),
+                              safe_serialization=True, save_embedding_layers=False)
+        tok.save_pretrained(out / 'adapter')
+        artifact = dict(adapter_sha256=prepare_sft.file_hash(out / 'adapter/adapter_model.safetensors'))
     result = dict(start_step=start, step=step, attempts=attempts, skipped_this_run=skipped,
-                  policy_tokens_this_run=tokens, validation_before=before, validation_after=after,
-                  adapter_sha256=prepare_sft.file_hash(out / 'adapter/adapter_model.safetensors'))
+                  policy_tokens_this_run=tokens, validation_before=before, validation_after=after, **artifact)
     sft.write_json(out / 'summary.json', result)
     print(json.dumps(result), flush=True)
     return result
@@ -227,7 +255,9 @@ def run(args):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--data', type=Path, required=True)
-    p.add_argument('--init-adapter', type=Path, required=True)
+    parent = p.add_mutually_exclusive_group(required=True)
+    parent.add_argument('--init-full', type=Path, help='full SFT run directory; inherits the loop settings')
+    parent.add_argument('--init-adapter', type=Path, help='legacy dense SFT adapter')
     p.add_argument('--output', type=Path)
     p.add_argument('--model', default=qwen.MODEL_ID)
     p.add_argument('--revision')
@@ -235,12 +265,14 @@ def main(argv=None):
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--resume', type=Path)
     p.add_argument('--dry-run', action='store_true')
-    p.add_argument('--learning-rate', type=float, default=1e-6)
+    p.add_argument('--learning-rate', type=float)
     for name, default in [('max-steps', 100), ('epochs', 1), ('max-length', 512),
                           ('max-new-tokens', 32), ('group-size', 4), ('save-every', 10),
                           ('validation-prompts', 32)]:
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
+    if args.learning_rate is None:
+        args.learning_rate = full.LR['rl'] if args.init_full else 1e-6
     if not args.output and not args.dry_run:
         p.error('--output is required unless --dry-run')
     if args.group_size < 2 or args.max_new_tokens < 2 or args.max_new_tokens >= args.max_length:

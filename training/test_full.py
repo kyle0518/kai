@@ -103,3 +103,30 @@ class FullTests(unittest.TestCase):
             f.write(b'changed')
         with self.assertRaisesRegex(ValueError, 'checkpoint changed'):
             self.train('sft', 'bad', '--init-full', str(src))
+
+    def test_sampled_rl_and_full_qat_inherit_loop(self):
+        import torch
+        from . import rl
+        from .test_kaggle_chain import two_answer_snapshot
+
+        two_answer_snapshot(self.model)
+        prepare_stage.prepare('rl', self.root / 'rl')
+        self.train('sft', 'teacher', *self.loop)
+        args = ['--device', 'cpu', '--model', str(self.model), '--init-full', str(self.root / 'teacher'),
+                '--data', str(self.root / 'rl'), '--max-new-tokens', '6', '--group-size', '12',
+                '--max-steps', '1']
+        result = rl.main([*args, '--output', str(self.root / 'student')])
+        self.assertGreater(result['policy_tokens_this_run'], 0)
+        a, b = self.load('teacher'), self.load('student')
+        self.assertEqual(a['signature']['architecture'], b['signature']['architecture'])
+        self.assertNotIn('adapter', b)
+        self.assertTrue(any(not torch.equal(v, b['full'][k]) for k, v in a['full'].items()))
+        self.train('qat', 'quant', '--init-full', str(self.root / 'student'))
+        c = self.load('quant')
+        self.assertEqual(c['signature']['architecture'], a['signature']['architecture'])
+        self.assertEqual(c['signature']['parent']['checkpoint_sha256'], result['checkpoint_sha256'])
+        self.assertEqual(c['signature']['quantization']['frozen'], 0)
+        self.assertEqual(len(c['optimizer']['state']), len(c['full']))
+        self.assertIn('layers.0.mlp.down_proj', c['signature']['quantization']['projections'])
+        self.assertFalse(torch.equal(b['full']['model.layers.0.mlp.down_proj.weight'],
+                                     c['full']['model.layers.0.mlp.down_proj.weight']))
