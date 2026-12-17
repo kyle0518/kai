@@ -9,7 +9,7 @@
 | 要做什麼 | 入口 | 成功時會得到什麼 |
 |---|---|---|
 | 檢查 CLI 與資料 | `python3 -m training.train --help`；準備資料後加 `--dry-run` | 只載入 tokenizer，不下載底模權重；列出兩個 split 的樣本數、監督 token 數、最長序列。 |
-| 第一次在 Kaggle 更新 | [GPU smoke](../kaggle-sft.md#gpu-smoke)；TPU 僅 [rsLoRA 實驗](../kaggle-sft.md#tpu-smoke) | 一次 optimizer 更新、有限 loss、可重載的全量 `checkpoint.pt`；不是品質驗收。 |
+| 第一次在 Kaggle 更新 | [GPU smoke](../kaggle-sft.md#gpu-smoke)；[TPU 硬體驗證和全量 SFT](../kaggle-cli.md#tpu) | 一次 optimizer 更新、有限 loss、可重載的全量 `checkpoint.pt`；不是品質驗收。 |
 | 同設定恢復訓練 | `python3 -m training.train … --resume 上次的checkpoint.pt` | 恢復全量權重、Adafactor、scaler 與資料進度，沿用原設定並寫到新目錄。 |
 | 正式 2B 對話 SFT | [完整 SFT 指令](../kaggle-sft.md#full-sft) | 用已審核的資料跑一整個 epoch，輸出可供 04 階段比較的全量 run。 |
 
@@ -54,7 +54,7 @@ python3 -m evaluation.sft --full-run runs/sft-01 --output runs/eval-01
 
 若要用同一份資料續跑，請保持 `--model`、精度、資料、template、seed、batch、累積步數、方法、架構和學習率一致；可增加 `--epochs` 或 `--max-steps`。例如 smoke 的 `--max-steps 1` 停在第 1 步，改 2 只會再更新一次。不同資料不能用 `--resume`，請看 [03 的權重銜接](03-post-training.md#start-post-training)。
 
-僅舊版 `--method rslora --device tpu` 另開 TorchTPU 環境，只用一個裝置，先做單步、再做續跑；不把 8 顆晶片的 HBM 視為單機共享記憶體。若環境或 operator 不支援，保留錯誤和版本，改以新 GPU run 驗證，不把 CPU 跑通當成 TPU 成功。Kaggle 斷線前將輸出保存為**私人**版本；下一個 session 可從唯讀掛載路徑讀取 checkpoint，再寫新目錄。
+全量 TPU 使用 `--method full --device tpu`，只用一個裝置，先做單步、再做續跑；不把 8 顆晶片的 HBM 視為單機共享記憶體。若環境或 operator 不支援，保留錯誤和版本，改以新 GPU run 驗證，不把 CPU 跑通當成 TPU 成功。Kaggle 斷線前將輸出保存為**私人**版本；下一個 session 可從唯讀掛載路徑讀取 checkpoint，再寫新目錄。
 
 | 產物 | 用途 |
 |---|---|

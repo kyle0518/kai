@@ -33,19 +33,41 @@ kaggle kernels output "$owner/kai-gpu-smoke" -p runs/kaggle/gpu-smoke-output
 
 下載後確認 `kai-gpu-smoke/train/summary.json` 的 `step=1`、有限驗證 loss 和 `format=kai-full-text-v1`，並保留 `train/checkpoint.pt`。在 `train/run.json` 檢查 `signature.method=full`、訓練參數量等於總參數量，`hardware.partitions` 應列出兩張卡；`train/metrics.jsonl` 會逐卡記錄 PyTorch 峰值。Kaggle 的 `NvidiaTeslaT4` 提供兩卡，全量模式在單程序分層，沒有用 DDP 複製兩個模型。單張 T4 放不下本設定，不會退回 adapter。有 L4 配額可同時把 build 和 push 的 `--accelerator` 改成 `NvidiaL4`，不要只在提交時換成不同類型的硬體。
 
-## 2. TPU：獨立的舊版 adapter 試驗，不是全量路徑
+<a id="tpu"></a>
+## 2. TPU：先驗證硬體，再做 Qwen3.5-2B 全量訓練
+
+**第一步：硬體 probe（不下載模型、不需要資料集）。** 在 Kaggle 真正的 TPU 上建立有線性與完整注意力的兩層微型 Qwen，執行 BF16 前後向、全量更新、FP32 checkpoint 回讀。它只檢查算子和執行環境，不驗證 2B 是否放得下。預設會連網安裝相依套件；執行以下的 `push` 才會用配額。
 
 ```bash
 owner=YOUR_KAGGLE_USERNAME
-python3 -m training.kaggle_cli build \
-  --kernel "$owner/kai-tpu-smoke" --device tpu --method rslora --accelerator TpuV5E8 \
-  --output runs/kaggle/tpu-smoke
-kaggle kernels push -p runs/kaggle/tpu-smoke --accelerator TpuV5E8
-kaggle kernels status "$owner/kai-tpu-smoke"
-kaggle kernels logs "$owner/kai-tpu-smoke"
+accel=TpuV5E8  # 有 v6e 配額可改 TpuV6E8；build 和 push 一律選同一種
+python3 -m training.kaggle_cli build --kernel "$owner/kai-tpu-probe" \
+  --device tpu --accelerator "$accel" --mode probe --architecture loop --output runs/tpu-probe
+kaggle kernels push -p runs/tpu-probe --accelerator "$accel"
+kaggle kernels status "$owner/kai-tpu-probe"
+# 等 status 是 complete 再下載
+kaggle kernels output "$owner/kai-tpu-probe" -p runs/out-probe
+cat runs/out-probe/kai-tpu-probe/probe.json
 ```
 
-這是實驗性路徑。worker 依 [TorchTPU 版本規格](kaggle-sft.md#tpu-smoke)準備環境，先驗證 TPU 上的 BF16 算子。生成的 Notebook 不帶 CPU/GPU image pin。CLI 接受名稱不代表你的帳號有配額或已分配 TPU；若檢查失敗，讀第一個錯誤，不會靜默以 CPU 續跑。`--evaluate` 僅 CUDA 可用；TPU 產物下載後移到 CUDA／CPU 評估。
+通過條件：`job.json` 為 `complete`，`probe.json` 有 `synthetic=true`、`device=tpu`（可帶 `:0`）、`update_steps=1`、正的 `grad_norm` 與已改變的權重名稱。無 TPU 不會退到 CPU。可將 `--architecture loop` 換成 `dense`。probe 的 Loop 固定重訪第 0–1 層兩次；它不是正式模型或可接續的 checkpoint。
+
+**第二步：真實 2B 一步 SFT。** 通過 probe 後，另外建立 Notebook；這次會下載指定版本的 Qwen3.5-2B，使用內建短對話並保留完整 checkpoint。
+
+```bash
+python3 -m training.kaggle_cli build --kernel "$owner/kai-tpu-smoke" \
+  --device tpu --accelerator "$accel" --mode smoke --stage sft --method full \
+  --architecture loop --output runs/tpu-smoke
+kaggle kernels push -p runs/tpu-smoke --accelerator "$accel"
+kaggle kernels status "$owner/kai-tpu-smoke"
+kaggle kernels output "$owner/kai-tpu-smoke" -p runs/out-smoke
+cat runs/out-smoke/kai-tpu-smoke/train/summary.json
+cat runs/out-smoke/kai-tpu-smoke/train/run.json
+```
+
+確認 `step=1`、loss 有限、`signature.method=full`，`hardware.trainable_parameters=hardware.total_parameters`、`compute_dtype=bfloat16`、`optimizer_device=cpu`，並確認 `train/checkpoint.pt` 可下載。做正式 CPT、SFT、RL、QAT 時沿用[下方各段指令](#stages)，每次 build 加 `--device tpu --accelerator "$accel"`，push 指定同一 accelerator。新訓練可指定 dense 或 damped Loop，後續階段用 `--from-kernel` 繼承；MoE 不支援。配對評估請另用 CPU／CUDA 讀取 `train/`，TPU build 不接受 `--evaluate`。
+
+**目前是單晶片，不是八晶片分散式。** [TorchTPU](https://docs.cloud.google.com/tpu/docs/pytorch-on-tpu) 晶片執行 BF16 的全部權重與梯度；主機 RAM 保留 FP32 權重，以 Adafactor 更新後再同步回晶片。1.88B 參數僅 BF16 權重＋梯度約 **7.01 GiB HBM**；主機 FP32 權重＋梯度約 **14.02 GiB RAM**，另須預留 activation、optimizer、載入與 checkpoint 的空間。不是把八顆 HBM 合併；每次更新來回傳整份梯度／權重，速度需實測。RL 使用無 KV cache 的分桶生成，QAT 在主機計算 Q4_0 權重；兩者都可能比 GPU 慢。完整模型和真實 Kaggle TPU 尚未在本 repo 驗證，開長訓前先用自己的序列長度試短跑。失敗時執行 `kaggle kernels logs "$owner/kai-tpu-smoke"` 查第一個錯誤；不要把裝置不可用或缺少算子當成通過。
 
 ## 3. 接入自己的資料和正式訓練
 
@@ -126,7 +148,7 @@ kaggle kernels push -p runs/kaggle/moe-smoke --accelerator NvidiaTeslaT4
 - **跨階段**：`--from-kernel OWNER/SLUG` 掛載前一個 Notebook，支援 `/kaggle/input/SLUG` 和 `/kaggle/input/notebooks/OWNER/SLUG`，在其中尋找含 `checkpoint.pt` 的 `SLUG/train` 或 `train`。找不到、找到兩份、有自訂 `--working-output`，請改用下方的顯式路徑。要保留同層 `run.json` 和 `summary.json`，不能只帶 checkpoint 檔。
 - **同階段續跑**：仍要提供原始輸入及前一階段的起始權重，再加 `--kernel-source OWNER/PARTIAL --resume /kaggle/input/.../checkpoint.pt`。checkpoint 比對來源檔案雜湊和資料版本。RL 額外記錄已嘗試題組數；若上一輪已跑完，需增加 `--epochs` 或 `--max-steps` 絕對上限。只使用自己信任的 checkpoint。
 - **驗收**：RL 看 `validation_before/after.exact`、`policy_tokens_this_run` 和跳過組數；沒有混合得分組，會停止並留 `no_signal` 摘要。其他三段看 `validation_loss_before/after` 與監督 token。`--evaluate` 是浮點模型的短診斷，不等於正式 GGUF 的評測。
-- **裝置**：全量四段僅在 CUDA 提交；RL 一次一題，串行取樣。區分 `--init-full`（讀全量 run 目錄）、`--resume`（同階段 checkpoint 檔）和 `--method rslora --init-adapter`（獨立的舊版 adapter 支線）；不可混搭。
+- **裝置**：四段支援 CUDA 或單晶片 TPU 全量訓練；RL 一次一題，串行取樣。區分 `--init-full`（讀全量 run 目錄）、`--resume`（同階段 checkpoint 檔）和 `--method rslora --init-adapter`（獨立的舊版 adapter 支線）；不可混搭。
 
 ```bash
 # 當預設掛載路徑不合時用這組。路徑換成你 Notebook 看見的實際目錄。
