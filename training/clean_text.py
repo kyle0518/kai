@@ -12,7 +12,7 @@ from .prepare_sft import CONTROL, PRIVATE, file_hash
 from .zh_tw import HAN, SIMPLIFIED
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_RULES = ROOT / 'training/rules/ebook.txt'
+DEFAULT_RULES = ROOT / 'training/rules/non_prose.txt'
 
 # Structural rules: they hold for any source, so they stay in code.
 PERCENT = re.compile(r'^\d+(?:\.\d+)?\s*%$')
