@@ -146,18 +146,23 @@ RIGHTS='私人持有之繁中電子書；僅供本專案訓練，不公開、不
 # Kaggle 的授權欄位：非公開授權填 other；資料本身是公眾授權才填 CC0-1.0、CC-BY-4.0、MIT 等
 LICENSE=other
 
+# 切分：驗證、去重、同一本書綁成一個 family，抽完驗證集寫成三個檔
 python3 -m training.prepare_stage cpt \
   --input "$OUT" --license "$RIGHTS" --output data/cpt
+# 打包：在副本上再驗一次 manifest，寫好 dataset-metadata.json，不上傳
 python3 -m training.kaggle_cli stage-data --stage cpt --prepared data/cpt \
   --dataset "$U/kai-text" --license "$LICENSE" \
   --license-description "$RIGHTS" --output runs/upload-cpt
+# 上傳：建立私有資料集；-t 保留 tabular 格式，不要加 -u（那是公開）
 kaggle datasets create -p runs/upload-cpt -t
+# 等到 ready，Notebook 才掛得到 /kaggle/input/kai-text
 kaggle datasets status "$U/kai-text"
 ```
 
-`prepare_stage` 產出 `train.jsonl`、`validation.jsonl`、`manifest.json`；`--license` 寫進 manifest，沒帶會直接報錯；`--output` 不接受已存在的目錄，驗證集按 family 抽約 10%，至少要兩個獨立 family。之後再加資料要帶 `--keep-validation data/cpt` 沿用舊的驗證書：不帶的話即使 `seed` 相同，也可能有幾本從驗證被推回訓練（小語料實測 30 個 seed 有 13 個會變），前後兩次的 loss 就不能比。驗證集不必大：訓練只讀前 128 個視窗（約 13 萬 token），抽超過就是白白少掉訓練資料。以 115 本書、8M token 為例，`--validation-fraction 0.03` 抽到 3 本（約 19 萬 token）剛好；書變多時比例要下修，目標是「至少 2 本、約 13 萬 token 以上」。`stage-data` 只挑那三個檔再加一份 `dataset-metadata.json`，原始 `.txt`、金鑰與權重都不會被帶上去。`datasets create` 預設私人，**不要加 `-u`**，那是公開；`-t` 是 `--keep-tabular`。`status` 要等到 `ready`，中途會出現 `processing`。換資料只能開新版本，舊版永久保留：
+`--license` 沒帶會直接報錯；`--output` 不接受已存在的目錄。驗證集按 family 抽，至少要兩個獨立 family；之後加資料帶 `--keep-validation data/cpt`，否則即使 `seed` 相同也可能有幾本從驗證被推回訓練（小語料實測 30 個 seed 有 13 個會變），前後兩次的 loss 就不能比。驗證集不必大：訓練只讀前 128 個視窗（約 13 萬 token），115 本書、8M token 用 `--validation-fraction 0.03`（3 本、約 19 萬 token）剛好；書變多比例要下修，目標是「至少 2 本、13 萬 token 以上」。原始 `.txt`、金鑰與權重都不會被帶上去。`status` 中途是 `processing`，要等到 `ready`。換資料只能開新版本，舊版永久保留：
 
 ```bash
+# 換一批資料時開新版本；舊版永久保留
 kaggle datasets version -p runs/upload-cpt2 -m "說明這次改了什麼"
 ```
 
@@ -166,9 +171,11 @@ kaggle datasets version -p runs/upload-cpt2 -m "說明這次改了什麼"
 **資料集就緒後送訓。**
 
 ```bash
+# 產生 notebook 與 kernel-metadata.json；--from-dataset 讓它掛載上面的資料集
 python3 -m training.kaggle_cli build --stage cpt --mode train --kernel "$U/kai-cpt" \
   --from-dataset "$U/kai-text" --architecture loop --loop-init damped \
   --max-steps 100 --output runs/job-cpt
+# 推到 Kaggle 執行；權重與資料都在雲端，本機只留設定
 kaggle kernels push -p runs/job-cpt --accelerator NvidiaTeslaT4
 ```
 
@@ -191,16 +198,20 @@ kaggle kernels push -p runs/job-cpt --accelerator NvidiaTeslaT4
 先去除個資、控制符、重複與保留題；同題改寫共用 `family_id`。沒加 `--reviewed` 只會產生候選池，不能訓練。可在已裝訓練套件時加 `--max-length 512` 預篩；超長對話預設報錯，不截斷答案。
 
 ```bash
+# 清洗示範資料；少了 --reviewed 只會產生候選池，不能訓練
 python3 -m training.prepare_sft --input private/dialogues.jsonl \
   --license "$RIGHTS" --reviewed --output data/sft
+# 打包成資料集目錄（一樣只帶三個檔）
 python3 -m training.kaggle_cli stage-data --stage sft --prepared data/sft \
   --dataset "$U/kai-chat" --license "$LICENSE" \
   --license-description "$RIGHTS" --output runs/upload-sft
+# 上傳：私有資料集
 kaggle datasets create -p runs/upload-sft -t
 # 接 CPT 會繼承 Loop；直接做 Loop SFT 就把 --from-kernel "$U/kai-cpt" 換成 --architecture loop。
 python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft" \
   --from-dataset "$U/kai-chat" --from-kernel "$U/kai-cpt" \
   --max-steps 100 --evaluate --output runs/job-sft
+# 執行；輸出留在 Notebook，之後用 kernels output 抓回來
 kaggle kernels push -p runs/job-sft --accelerator NvidiaTeslaT4
 ```
 
@@ -223,16 +234,20 @@ kaggle kernels push -p runs/job-sft --accelerator NvidiaTeslaT4
 `answer` 必須是字串，挑唯一正解、長度能含 EOS 的樣本。相同提示不同答案會報錯。每題預設串行取樣 4 次，正常結束且去頭尾空白後完全相等才給 1 分。用其餘樣本的均分當基線，僅對新生成 token 做一次策略更新，不額外載入 critic。全對或全錯都跳過；整輪沒有得分差會寫 `no_signal`，不假裝產生新權重。
 
 ```bash
+# 驗證題目格式、去重、寫成 train/validation
 python3 -m training.prepare_stage rl --input private/tasks.jsonl \
   --license "$RIGHTS" --output data/rl
+# 打包成資料集目錄
 python3 -m training.kaggle_cli stage-data --stage rl --prepared data/rl \
   --dataset "$U/kai-tasks" --license "$LICENSE" \
   --license-description "$RIGHTS" --output runs/upload-rl
+# 上傳：私有資料集
 kaggle datasets create -p runs/upload-rl -t
 # SFT 及資料集就緒後：
 python3 -m training.kaggle_cli build --stage rl --mode train --kernel "$U/kai-rl" \
   --from-dataset "$U/kai-tasks" --from-kernel "$U/kai-sft" \
   --group-size 4 --max-new-tokens 32 --max-steps 20 --output runs/job-rl
+# 執行；輸出留在 Notebook，用 kernels output 抓回
 kaggle kernels push -p runs/job-rl --accelerator NvidiaTeslaT4
 ```
 
@@ -251,9 +266,11 @@ kaggle kernels push -p runs/job-rl --accelerator NvidiaTeslaT4
 <summary>以 Q4_0 為目標微調，再與直接量化公平比較</summary>
 
 ```bash
+# 產生 QAT 作業：資料同上，起始權重是 RL（或 SFT）的完整成品
 python3 -m training.kaggle_cli build --stage qat --mode train --kernel "$U/kai-qat" \
   --from-dataset "$U/kai-chat" --from-kernel "$U/kai-rl" \
   --max-steps 20 --learning-rate 5e-5 --output runs/job-qat
+# 執行；這裡只做量化感知微調，產物是全量浮點權重，不是 GGUF
 kaggle kernels push -p runs/job-qat --accelerator NvidiaTeslaT4
 ```
 
@@ -274,14 +291,16 @@ kaggle kernels push -p runs/job-qat --accelerator NvidiaTeslaT4
 Linux CPU 開發機需 Git、CMake、C++ 工具鏈與足夠的模型快取、權重展開及轉換暫存空間。所有操作在 repo 根目錄執行。範例選 `kai-qat`；要測直接量化，改為 `kai-sft` 或 `kai-rl`。保留下載的整個 `train/`，不只複製權重檔。
 
 ```bash
-JOB=kai-qat
-kaggle kernels output "$U/$JOB" -p "runs/download-$JOB"
-RUN="runs/download-$JOB/$JOB/train"
-python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.0
-python3 -m pip install -r training/requirements-sft.txt sentencepiece protobuf requests
-bash inference/build-cpu runs/llama.cpp
+JOB=kai-qat                                              # 要匯出的 Notebook
+kaggle kernels output "$U/$JOB" -p "runs/download-$JOB"   # 抓回完整輸出，不只權重檔
+RUN="runs/download-$JOB/$JOB/train"                      # 訓練輸出目錄，權重與 summary 在此
+python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.0   # CPU 版 PyTorch
+python3 -m pip install -r training/requirements-sft.txt sentencepiece protobuf requests  # 匯出器依賴
+bash inference/build-cpu runs/llama.cpp                  # 編譯 llama.cpp，第一次久，之後重用
+# 展開 Loop 層、轉 GGUF、跑測速並輸出 Q8_0 對照
 python3 -m training.export_cpu --full-run "$RUN" --llama-dir runs/llama.cpp \
   --threads 4 --bench --compare-q8 --output "runs/cpu-$JOB"
+# 用 CPU 讀回 GGUF 生成，確認答案不是空的
 runs/llama.cpp/build/bin/llama-cli -m "runs/cpu-$JOB/kai-q4_0.gguf" \
   -ngl 0 -t 4 --offline --no-mmproj --reasoning off -c 2048
 ```
@@ -291,6 +310,7 @@ runs/llama.cpp/build/bin/llama-cli -m "runs/cpu-$JOB/kai-q4_0.gguf" \
 **用相同 CPU 實測兩個檔案**（Linux，僅監聽本機）。下例每種格式測 3 次固定長度，再跑 14 個代號更正／拒猜案例。`--memory` 是對話記憶題；程序峰值 RAM 另記在 `peak_kib`。
 
 ```bash
+# 逐題比對兩個檔案：固定長度測速、對話記憶題與 14 個更正題，結果寫成 jsonl
 python3 -m evaluation.cpu_formats --bin runs/llama.cpp/build/bin --threads 4 \
   --fixed 128 32 3 --memory \
   "Q4=runs/cpu-$JOB/kai-q4_0.gguf" "Q8=runs/cpu-$JOB/kai-q8_0.gguf" \
