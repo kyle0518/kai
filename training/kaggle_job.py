@@ -43,8 +43,8 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     cfg = {**DEFAULTS, **raw}
     if type(cfg['version']) is not int or cfg['version'] != 1:
         raise ValueError('Expected settings version 1')
-    if cfg['device'] not in ('cuda', 'tpu') or cfg['mode'] not in ('smoke', 'train'):
-        raise ValueError('Set device to cuda or tpu, and mode to smoke or train')
+    if cfg['device'] not in ('cuda', 'tpu') or cfg['mode'] not in ('smoke', 'train', 'probe'):
+        raise ValueError('Set device to cuda or tpu, and mode to smoke, train or probe')
     stage = cfg['stage']
     if not isinstance(stage, str) or stage not in STAGE_LR:
         raise ValueError('Expected cpt, sft, rl or qat')
@@ -94,7 +94,22 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         raise ValueError('Use group_size and max_new_tokens only for RL')
     if cfg['architecture'] is None and not (whole and parent):
         cfg['architecture'] = 'dense'
+    if cfg['mode'] == 'probe':
+        if cfg['device'] != 'tpu' or stage != 'sft' or not whole or cfg['evaluate']:
+            raise ValueError('probe requires --device tpu, full, and no train stage or evaluation override')
+        if any(cfg[k] for k in ('data', 'model', 'resume', 'init_full', 'init_adapter', 'from_dataset', 'from_kernel')):
+            raise ValueError('probe constructs its own synthetic Qwen; do not supply model, data or prior runs')
+        fixed = {'max_steps': 1, 'gradient_accumulation': 1, 'batch_size': 1, 'epochs': 1,
+                 'max_length': 6, 'seed': 42, 'save_every': 50, 'learning_rate': STAGE_LR['sft']}
+        if any(cfg[k] is not None and cfg[k] != val for k, val in fixed.items()):
+            raise ValueError('probe has fixed synthetic inputs and one update; use smoke to customize training')
+        cfg.update(fixed)
+        if cfg['architecture'] == 'loop' and cfg['architecture_layers'] is None:
+            cfg['architecture_layers'] = [0, 1]
     arch = job_architecture(cfg)
+    if cfg['mode'] == 'probe' and arch['architecture'] == 'loop' and (
+            arch['layers'] != [0, 1] or arch['repeats'] != 2 or cfg['loop_init'] not in (None, 'damped')):
+        raise ValueError('probe uses a damped loop over its two-layer synthetic model')
     if cfg['loop_init'] is not None:
         if not whole or arch['architecture'] != 'loop' or cfg['loop_init'] not in ('damped', 'repeat'):
             raise ValueError('loop_init requires a full Loop job and must be damped or repeat')
@@ -354,6 +369,9 @@ def run(cfg, kaggle_root=KAGGLE_ROOT):
     record = dict(settings=cfg, model=cfg['model'] or MODEL_ID,
                   revision=None if cfg['model'] else MODEL_REVISION)
 
+    if cfg['mode'] == 'probe':
+        record.update(model='synthetic-qwen3.5-2-layer', revision=None)
+
     def mark(phase, status='running', **info):
         record.update(phase=phase, status=status, updated=datetime.now(timezone.utc).isoformat(), **info)
         tmp = out / '.job.json.tmp'
@@ -373,6 +391,22 @@ def run(cfg, kaggle_root=KAGGLE_ROOT):
             temp = Path(tmp)
             # Do not include the snapshot/cache, environment or seed in notebook outputs.
             env.setdefault('HF_HOME', str(temp / 'hf'))
+            if cfg['mode'] == 'probe':
+                env['HF_HUB_OFFLINE'] = '1'
+                mark('environment')
+                python = python_runtime(cfg, temp, env)
+                preflight(python, cfg, env)
+                mark('tpu_probe')
+                execute([python, '-m', 'training.tpu_probe', '--architecture', cfg['architecture'],
+                         '--output', out / 'probe.json'], env)
+                evidence = read_settings(out / 'probe.json')
+                if not (evidence.get('synthetic') is True and evidence.get('update_steps') == 1
+                        and evidence.get('device', '').split(':')[0] == 'tpu'
+                        and evidence.get('architecture') == cfg['architecture']
+                        and evidence.get('grad_norm', 0) > 0 and evidence.get('checkpoint_bytes', 0) > 0):
+                    raise RuntimeError('Incomplete evidence for a native TPU update')
+                mark('done', 'complete', probe=evidence)
+                return record
             data = Path(cfg['data']) if cfg['data'] else temp / 'seed-data'
             custom = cfg['stage'] in ('cpt', 'rl')
             prep = ['training.prepare_stage', cfg['stage']] if custom else ['training.prepare_sft']

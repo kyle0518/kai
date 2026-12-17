@@ -76,7 +76,7 @@ class StageChainTests(unittest.TestCase):
             elif stage == 'sft':
                 argv.append('--evaluate')
             if stage == 'rl':
-                argv.extend(['--group-size', '12', '--max-new-tokens', '6'])
+                argv.extend(['--group-size', '64', '--max-new-tokens', '6'])
             if previous:
                 argv.extend(['--from-kernel', 'owner/' + previous])
             cli.main(argv)

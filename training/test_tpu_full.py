@@ -33,6 +33,33 @@ class BuildTPUTests(unittest.TestCase):
                 self.assertEqual(kaggle_job.normalize_settings(plan['job']), plan['job'])
                 prev = cfg['id']
 
+    def test_download_free_probe_and_rejection_of_other_devices(self):
+        self.enterContext(redirect_stdout(io.StringIO()))
+        root = Path(self.enterContext(TemporaryDirectory()))
+        out = root/'notebook'
+        kaggle_cli.main(['build', '--kernel', 'owner/kai-tpu-probe', '--device', 'tpu', '--mode', 'probe',
+                         '--architecture', 'loop', '--offline', '--no-install', '--output', str(out)])
+        cfg = json.loads((out/'kai-plan.json').read_text())['job']
+        self.assertEqual(kaggle_job.normalize_settings(cfg), cfg)
+        self.assertEqual(cfg['architecture_layers'], [0,1])
+        self.assertIn('training/tpu_probe.py', json.loads((out/'kai-plan.json').read_text())['code_files'])
+        for override in ({'device':'cuda'}, {'architecture_layers':[0]}, {'method':'rslora'}, {'max_steps': 2}):
+            with self.assertRaises(ValueError): kaggle_job.normalize_settings({**cfg, **override})
+        cfg['output'] = str(root/'working/probe')
+        (root/'working').mkdir()
+        seen = []
+        def execute(argv, env):
+            self.assertIn('training.tpu_probe', argv)
+            self.assertEqual(env['HF_HUB_OFFLINE'], '1')
+            seen.append(argv)
+            Path(argv[-1]).write_text(json.dumps(dict(synthetic=True, update_steps=1, device='cpu',
+                                                       architecture='loop', grad_norm=1, checkpoint_bytes=2)))
+        with patch.object(kaggle_job, 'preflight'), patch.object(kaggle_job, 'execute', side_effect=execute):
+            with self.assertRaisesRegex(RuntimeError, 'native TPU'):
+                kaggle_job.run(cfg, root)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(json.loads((Path(cfg['output'])/'job.json').read_text())['status'], 'failed')
+
 
 @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers', 'peft')), 'install training dependencies')
 class HostUpdateTests(unittest.TestCase):
@@ -59,6 +86,17 @@ class HostUpdateTests(unittest.TestCase):
                            '--validation', str(folder/'validation.jsonl'), '--output', str(self.root/name),
                            '--batch-size', '1', '--gradient-accumulation', '1', '--max-length', '512',
                            '--max-steps', '1', *extra])
+
+    def test_synthetic_two_attention_probe(self):
+        from . import train, tpu_probe
+        device, dtype, hw = train.configure_device('tpu')
+        for arch in ('dense', 'loop'):
+            result = tpu_probe.probe(self.root/f'{arch}.json', arch, device, dtype, dict(hw))
+            self.assertEqual(result['update_steps'], 1)
+            self.assertEqual(result['layers'], ['linear_attention', 'full_attention'])
+            self.assertGreaterEqual(len(result['verified_changed_weights']), 4)
+            self.assertGreater(result['checkpoint_bytes'], 0)
+            self.assertGreater(result['grad_norm'], 0)
 
     def test_real_gradients_resume_and_cross_stage_transfer(self):
         import torch
@@ -105,6 +143,20 @@ class HostUpdateTests(unittest.TestCase):
         parent=full.inspect(self.root/'q1','eval',str(self.snap),None,qwen.load_tokenizer(str(self.snap)),lineage.snapshot(str(self.snap)))
         full.initialize(model,self.root/'q1',parent)
         for k,p in model.named_parameters(): torch.testing.assert_close(p,quant['full'][k],rtol=0,atol=0)
+
+    def test_bucketed_decode_matches_unpadded_greedy(self):
+        import torch
+        from . import qwen, rl, train
+        from .test_kaggle_chain import two_answer_snapshot
+        two_answer_snapshot(self.snap)
+        tokenizer = qwen.load_tokenizer(str(self.snap))
+        device, dtype, _ = train.configure_device('tpu')
+        model = qwen.load_model(str(self.snap), dtype=dtype).to(device)
+        model._kai_no_cache = True
+        for length in (3, 64, 65):
+            prompt = [tokenizer.pad_token_id + 4] * length
+            stock = rl.rollout(model, tokenizer, prompt, device, 3, sample=False)
+            self.assertEqual(rl.bucketed_rollout(model, tokenizer, prompt, device, 3, sample=False), stock)
 
     def test_qat_publishes_exact_grid_and_fails_if_one_chip_is_too_small(self):
         import torch

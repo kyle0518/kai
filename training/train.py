@@ -327,7 +327,7 @@ def train(args, stack):
     if not whole and settings['architecture'] != 'dense' and (args.stage != 'sft' or args.init_adapter):
         raise ValueError('Loop/MoE research prototypes must start from stock SFT')
     if args.stage == 'qat' and not (args.init_full or args.init_adapter):
-        raise ValueError('QAT needs an SFT or RL --init-full or --init-adapter ')
+        raise ValueError('QAT needs an SFT or RL --init-full or --init-adapter')
     if args.stage == 'cpt':
         from . import cpt, prepare_stage
         if args.init_adapter or args.init_full:
