@@ -1,0 +1,230 @@
+"""Stream reviewed CPT documents or verifiable RL tasks into disjoint, audited JSONL splits."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unicodedata
+
+from . import prepare_sft as audit
+from .zh_tw import HAN, SIMPLIFIED
+
+SCHEMA = {'cpt': 'kai-cpt-v1', 'rl': 'kai-rlvr-v1'}
+# Smoke data only. No web scrape, answer model, hidden instruction or external API.
+SEEDS = {
+    'cpt': [
+        {'doc_id': str(i), 'text': text} for i, text in enumerate((
+            '清晨的市場飄著豆漿香，攤商忙著整理當季蔬果，把價牌放到架子上。',
+            '圖書館的還書箱全天開放。閉館後歸還的書籍，館員會在次日處理。',
+            '社區步道沿著溪岸蜿蜒，雨季容易積水，出發前記得先查天氣預報。',
+            '若要搭區間車前往小鎮，請先看清楚停靠車站，並預留轉乘的時間。',
+            '雨後山林雲霧繚繞，陽光穿過樹梢，照亮蕨類葉片上的水珠。',
+            '寫會議紀錄時，應分清楚提案與決議，列出每項工作的負責人及期限。',
+        ))
+    ],
+    'rl': [
+        {'prompt': prompt, 'answer': answer} for prompt, answer in (
+            ('一週有幾天？只填阿拉伯數字。', '7'),
+            ('請只輸出大寫英文字母 A。', 'A'),
+            ('從「山、海、花」選出第二個字，只回覆該字。', '海'),
+            ('請只寫出十進位的 3 加 4 的結果。', '7'),
+            ('只回覆「晴」這個字，不要引號。', '晴'),
+            ('排序 4、2、5，僅輸出最小的阿拉伯數字。', '2'),
+        )
+    ],
+}
+
+
+def clean(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError('missing_text')
+    value = unicodedata.normalize('NFC', value.replace('\r\n', '\n').replace('\r', '\n')).strip()
+    if audit.CONTROL.search(value):
+        raise ValueError('control_token')
+    if audit.PRIVATE.search(value):
+        raise ValueError('possible_private_data')
+    return value
+
+
+def fields(stage, row):
+    if not isinstance(row, dict):
+        raise ValueError('bad_schema')
+    if stage == 'cpt':
+        text = clean(row.get('text'))
+        if len(HAN.findall(text)) < 12:
+            raise ValueError('insufficient_han')
+        if not SIMPLIFIED.isdisjoint(text):
+            raise ValueError('simplified_text')
+        return {'text': text}
+    prompt, answer = clean(row.get('prompt')), clean(row.get('answer'))
+    if not HAN.search(prompt) or not SIMPLIFIED.isdisjoint(answer):
+        raise ValueError('script')
+    return {'prompt': prompt, 'answer': answer}
+
+
+def identity(stage, payload):
+    # Punctuation is meaningful in exact-format tasks. Do not flatten "1.2" to "12".
+    if stage == 'rl':
+        return audit.digest(' '.join(payload['prompt'].split()))
+    return audit.digest(audit.key(payload['text']))
+
+
+def sample(stage, path, source):
+    if path is None:
+        rows = SEEDS[stage]
+        source.update(sha256=audit.digest(rows), rows=len(rows))
+        yield from enumerate(rows, 1)
+    else:
+        yield from audit.read_rows(path, None, 0, source)
+
+
+def spool(stage, inputs, tmp, reserved):
+    # Keep text on disk. Linked documents, aliases, duplicate prompts and declared
+    # near-duplicate families cannot bridge the two splits.
+    groups, seen, blocked = audit.Families(), {}, set()
+    counts, sources = Counter(), []
+    with tmp.open('w', encoding='utf-8') as dest:
+        for index, path in enumerate(inputs or [None]):
+            if path and path.suffix.lower() != '.jsonl':
+                raise ValueError('Expected newline-delimited .jsonl input')
+            source = {'file': path.name if path else 'synthetic-smoke'}
+            sources.append(source)
+            for line, raw in sample(stage, path, source):
+                counts['sampled'] += 1
+                try:
+                    row = json.loads(raw) if isinstance(raw, bytes) else raw
+                    payload = fields(stage, row)
+                    if stage == 'cpt':
+                        doc = clean(row.get('doc_id'))
+                    label = clean(row['family_id']) if 'family_id' in row else None
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    counts['invalid_json'] += 1
+                    continue
+                except ValueError as e:
+                    counts[str(e)] += 1
+                    continue
+                uid = identity(stage, payload)
+                if stage == 'cpt':
+                    groups.link(uid, audit.digest(['doc_id', doc]))
+                if label:
+                    groups.link(uid, audit.digest(['family_id', label]))
+                if reserved.overlaps([audit.key(value) for value in payload.values()]):
+                    blocked.add(uid)
+                    counts['held_out'] += 1
+                    continue
+                if uid in seen:
+                    if stage == 'rl' and seen[uid] != payload['answer']:
+                        raise ValueError(f'Conflicting answers for the same prompt at source {index}:{line}')
+                    counts['duplicate'] += 1
+                    continue
+                seen[uid] = payload.get('answer')
+                record = dict(id=uid, source=index, row=line, **payload)
+                dest.write(json.dumps(record, ensure_ascii=False) + '\n')
+    excluded = {groups.root(uid) for uid in blocked}
+    kept = {uid: groups.root(uid) for uid in seen if groups.root(uid) not in excluded}
+    counts.update(accepted=len(kept), held_out_family=len(seen) - len(kept))
+    return kept, dict(counts=dict(counts), sources=sources)
+
+
+def verify(folder, stage):
+    manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
+    reserved = audit.Holdout()
+    if (manifest.get('schema') != SCHEMA[stage] or manifest.get('review_required') is not False
+            or manifest.get('held_out_sha256') != reserved.sha256):
+        raise ValueError('Wrong stage, unreviewed examples or changed holdout')
+    ids, groups = set(), set()
+    for split in ['train', 'validation']:
+        file = folder / f'{split}.jsonl'
+        metadata = manifest['files'][split]
+        if audit.file_hash(file) != metadata['sha256']:
+            raise ValueError(f'Checksum mismatch: {split}')
+        families = set()
+        with file.open(encoding='utf-8') as stream:
+            n = 0
+            for n, line in enumerate(stream, 1):
+                row = json.loads(line)
+                payload = fields(stage, row)
+                uid = identity(stage, payload)
+                if (set(row) != {'id', 'source', 'row', 'family_id', *payload}
+                        or not payload.items() <= row.items() or uid in ids or uid != row['id']
+                        or reserved.overlaps([audit.key(t) for t in payload.values()])):
+                    raise ValueError('Unexpected fields, duplicate or held-out example')
+                families.add(row['family_id'])
+                ids.add(uid)
+        if groups & families or n != metadata['rows'] or not n:
+            raise ValueError('Train/validation leakage, empty split or wrong row count')
+        groups |= families
+    if len(ids) != manifest['counts']['accepted']:
+        raise ValueError('Wrong total count')
+    return manifest
+
+
+def prepare(stage, output, inputs=None, license_name=None, fraction=.1, seed=42):
+    if inputs and not (license_name or '').strip():
+        raise ValueError('Record the source, version and license')
+    if not 0 < fraction < 1:
+        raise ValueError('Expected 0 < validation fraction < 1')
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(f'Choose a new output: {output}')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    reserved = audit.Holdout()
+    with TemporaryDirectory(dir=output.parent) as td:
+        tmp, folder = Path(td) / 'rows', Path(td) / 'ready'
+        folder.mkdir()
+        kept, manifest = spool(stage, inputs, tmp, reserved)
+        groups = sorted(set(kept.values()), key=lambda g: audit.digest([seed, g]))
+        if len(groups) < 2:
+            raise ValueError('Need at least two usable independent families: ' + str(manifest['counts']))
+        held = set(groups[:max(1, min(len(groups) - 1, round(fraction * len(groups))))])
+        manifest.update(schema=SCHEMA[stage], seed=seed, validation_fraction=fraction,
+                        license=license_name or 'Kai synthetic smoke examples',
+                        held_out_sha256=reserved.sha256, review_required=False, files={},
+                        pipeline_sha256=audit.file_hash(Path(__file__)))
+        counts = Counter()
+        with (tmp.open(encoding='utf-8') as rows,
+              (folder / 'train.jsonl').open('w', encoding='utf-8') as train,
+              (folder / 'validation.jsonl').open('w', encoding='utf-8') as validation):
+            for line in rows:
+                row = json.loads(line)
+                if row['id'] not in kept:
+                    continue
+                row['family_id'] = kept[row['id']]
+                name, dest = ('validation', validation) if row['family_id'] in held else ('train', train)
+                dest.write(json.dumps(row, ensure_ascii=False) + '\n')
+                counts[name] += 1
+        for name in ['train', 'validation']:
+            manifest['files'][name] = dict(rows=counts[name], sha256=audit.file_hash(folder / f'{name}.jsonl'))
+        (folder / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n',
+                                               encoding='utf-8')
+        verify(folder, stage)
+        folder.rename(output)
+    return manifest
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('stage', choices=SCHEMA)
+    p.add_argument('--output', type=Path, required=True)
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--input', type=Path, nargs='+')
+    mode.add_argument('--smoke', action='store_true', help='use tiny synthetic data for plumbing only')
+    mode.add_argument('--check', action='store_true')
+    p.add_argument('--license', help='source, version and license or permission')
+    p.add_argument('--confirm-rights', action='store_true')
+    p.add_argument('--reviewed', action='store_true')
+    p.add_argument('--seed', type=int, default=42)
+    p.add_argument('--validation-fraction', type=float, default=.1)
+    args = p.parse_args(argv)
+    if args.input and not (args.confirm_rights and args.reviewed and (args.license or '').strip()):
+        p.error('Custom data requires --license, --confirm-rights and --reviewed')
+    if not args.input and (args.license or args.confirm_rights or args.reviewed):
+        p.error('Review and license flags apply only to --input')
+    manifest = (verify(args.output, args.stage) if args.check else
+                prepare(args.stage, args.output, args.input, args.license, args.validation_fraction, args.seed))
+    print(json.dumps({k: manifest[k] for k in ('schema', 'counts', 'files')}, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()
