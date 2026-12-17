@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Build the tested CPU-only llama.cpp tools without changing an existing checkout.
+set -euo pipefail
+out="$1"
+if [[ -e "$out" || -L "$out" ]]; then
+    echo "Choose a new source directory: $out" >&2
+    exit 2
+fi
+commit=$(python -c 'from training.export_cpu import LLAMA_REVISION; print(LLAMA_REVISION)')
+git init -q "$out"
+git -C "$out" remote add origin https://github.com/ggml-org/llama.cpp.git
+git -C "$out" fetch --depth 1 origin "$commit"
+git -C "$out" checkout -q --detach "$commit"
+test "$(git -C "$out" rev-parse HEAD)" = "$commit"
+cmake -S "$out" -B "$out/build" -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_CUDA=OFF -DGGML_METAL=OFF -DGGML_NATIVE=OFF \
+    -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_OPENSSL=OFF
+cmake --build "$out/build" --config Release -j 2 \
+    --target llama-quantize llama-completion llama-bench llama-cli llama-server

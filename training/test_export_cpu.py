@@ -1,0 +1,78 @@
+"""Offline export tests; set KAI_LLAMA_DIR and KAI_TINY_QWEN for native integration."""
+from contextlib import redirect_stdout
+from importlib.util import find_spec
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from . import export_cpu as export, prepare_sft, sft
+from .test_sft import tiny_model
+
+
+class ExportTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_q4_recipe_and_no_gpu(self):
+        hf, out = self.root / 'hf', self.root / 'export'
+        hf.mkdir()
+        out.mkdir()
+        calls = []
+
+        def fake(command, *, capture=False):
+            calls.append(command)
+            if 'llama-quantize' in str(command[0]):
+                Path(command[-3]).write_bytes(b'GGUF' + b'\0' * 1024)
+            if 'llama-completion' in str(command[0]):
+                self.assertEqual(command[command.index('-ngl') + 1], 0)
+                self.assertEqual(command[-1], '對話範本')
+                return '哈囉！'
+            if 'llama-bench' in str(command[0]):
+                return '[{"avg_ts":1.0}]'
+        with patch.object(export, 'invoke', side_effect=fake):
+            results = export.convert(hf, out, self.root, 2, '對話範本', bench=True, compare_q8=True)
+        self.assertIn('--no-mtp', calls[0])
+        self.assertIn('--pure', calls[1])
+        self.assertIn('--token-embedding-type', calls[1])
+        self.assertTrue(results['q4_0']['visible_response'])
+        self.assertEqual(set(results), {'q4_0', 'q8_0'})
+        self.assertTrue((out / 'bench-q4_0.json').is_file())
+
+    @unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers', 'peft')),
+                         'install training/requirements-sft.txt plus PyTorch')
+    def test_merge_reload_and_optional_gguf(self):
+        import torch
+        from . import qwen
+
+        self.enterContext(patch.dict(os.environ, {'HF_HUB_OFFLINE': '1'}))
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.addCleanup(torch.set_num_threads, torch.get_num_threads())
+        torch.set_num_threads(1)
+        if os.getenv('KAI_TINY_QWEN'):
+            model = os.environ['KAI_TINY_QWEN']
+        else:
+            model = str(self.root / 'tiny')
+            tiny_model(Path(model))
+        data, run = self.root / 'data', self.root / 'run'
+        prepare_sft.main(['--output', str(data)])
+        sft.main(['--model', model, '--device', 'cpu', '--train', str(data / 'train.jsonl'),
+                  '--validation', str(data / 'validation.jsonl'), '--gradient-accumulation', '1',
+                  '--max-steps', '1', '--output', str(run)])
+        hf = self.root / 'merged'
+        _, info = export.merge(run / 'adapter', model, None, hf, 'float32')
+        self.assertLess(info['relative_rms_logit_error'], .002)
+        self.assertEqual(qwen.load_tokenizer(str(hf)).eos_token, '<|im_end|>')
+        reloaded = qwen.load_model(str(hf), dtype=torch.float32)
+        self.assertTrue(torch.isfinite(reloaded(torch.tensor([[1, 2]])).logits).all())
+        if os.getenv('KAI_TINY_QWEN') and os.getenv('KAI_LLAMA_DIR'):
+            # The default byte-only unit-test tokenizer isn't a llama.cpp Qwen tokenizer.
+            out = self.root / 'cpu'
+            export.main(['--adapter', str(run / 'adapter'), '--model', model, '--output', str(out),
+                         '--llama-dir', os.environ['KAI_LLAMA_DIR'], '--threads', '2', '--bench'])
+            self.assertTrue((out / 'kai-q4_0.gguf').is_file())
+            self.assertTrue(json.loads((out / 'bench-q4_0.json').read_text()))
+            self.assertFalse((out / 'kai-f16.gguf').exists())
