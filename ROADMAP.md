@@ -15,7 +15,7 @@
 | [Loop／MoE](README.md#loop) | 同一算力下是否比直接增加 dense 訓練划算 | `--architecture loop` 可接全量四段，匯出時展開。MoE 僅支援獨立的 `--method rslora` 實驗。 |
 | [局部編輯](README.md#edit) | 修正目標錯誤、無關題維持、移除增量能回復 | `training.edit` 只調整一層 LoRA B，驗證不通過時不輸出新權重。 |
 
-先用 **SFT → 直接量化** 建立成本與品質對照。正式加入 CPT、RL 或 QAT 時，每次只引入一項變動；保留所有 run 的版本、資料 SHA、optimizer 及驗收結果。四段皆以 Kaggle 雙 T4 全量訓練為主。TPU 只供另開 rsLoRA SFT 試驗。下方保留 0.8B 舊工程筆記，切勿把舊效能數字或參數量套用到 2B。
+先用 **SFT → 直接量化** 建立成本與品質對照。正式加入 CPT、RL 或 QAT 時，每次只引入一項變動；保留所有 run 的版本、資料 SHA、optimizer 及驗收結果。四段皆以 Kaggle 雙 T4 全量訓練為主。另可用[單晶片 TPU 全量路徑](docs/kaggle-cli.md#tpu)：先做原生硬體 probe，再試 2B；八晶片分散式未實作。下方保留 0.8B 舊工程筆記，切勿把舊效能數字或參數量套用到 2B。
 
 ## 歷史路線：0.8B 與 ARM
 

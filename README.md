@@ -43,7 +43,7 @@ kaggle auth login  # 已登入可略過
 echo "U=$(python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/.kaggle/credentials.json")))["username"])')" > ~/.kai.env
 ```
 
-**A. 通路檢查：種子資料、1 步、約三分鐘配額。** 確認雙卡分層、全量參數與 Loop 展開。
+**A. 通路檢查：種子資料、1 步。** 確認雙卡分層、全量參數與 Loop 展開。
 
 ```bash
 source ~/.kai.env   # U：你的 Kaggle 帳號
@@ -61,13 +61,13 @@ cat runs/download/kai-sft-check/train/run.json
 - `run.json` 要有 `method=full`、`trainable_parameters=total_parameters`、`physical_layers=24`、`logical_layers=28`、兩個 `partitions`
 - 內建 64 筆示範只驗通路，不代表可交付的模型
 
-**B. 真實情況：你自己的資料、2 步、真實長度。** 只有這一步會用你實際的序列長度與累積量記憶體，並真的寫出一次 checkpoint。需要先上傳自己的資料集，做法見 [01 CPT](#cpt)。
+**B. 真實情況：你自己的資料、2 步、真實長度。** 這一步用你的真實序列長度與梯度累積量測記憶體，並檢查第二次 checkpoint 能否替換第一次。需要先上傳自己的資料集，做法見 [02 SFT：清洗與上傳對話資料](#sft)。以 batch 1、梯度累積 16 跑滿兩步，先備妥至少 32 筆訓練對話及獨立驗證集。
 
 ```bash
 source ~/.kai.env   # U：你的 Kaggle 帳號
-python3 -m training.kaggle_cli build --kernel "$U/kai-sft-real" --mode train \
+python3 -m training.kaggle_cli build --kernel "$U/kai-sft-real" --mode train --stage sft \
   --method full --architecture loop --loop-init damped \
-  --from-dataset "$U/kai-cpt-corpus" --max-length 1024 --gradient-accumulation 16 \
+  --from-dataset "$U/kai-sft-dialogues" --max-length 1024 --gradient-accumulation 16 \
   --max-steps 2 --save-every 1 --output runs/real
 kaggle kernels push -p runs/real --accelerator NvidiaTeslaT4 -t 3600
 kaggle kernels output "$U/kai-sft-real" -p runs/download
@@ -76,12 +76,20 @@ ls -lh runs/download/kai-sft-real/train/checkpoint.pt
 
 `metrics.jsonl` 每行有 `peak_allocated_per_gpu` 與 `supervised_tokens_per_second`，用這四個數字決定後續排程：
 
-1. 兩張卡的峰值都明顯低於 16 GiB。這是實測，不是估算；逼近上限就先降 `--max-length` 或 `--gradient-accumulation`。
+1. 檢查兩張卡的實際峰值是否都留有餘裕；逼近上限就先降 `--max-length` 或 microbatch 大小。
 2. `checkpoint.pt` 約 7 GiB 且下載成功，代表 `/kaggle/working` 容得下原子替換需要的兩份。
-3. `supervised_tokens_per_second` 乘可用秒數再打八折，就是單次執行能跑的 token 上限。
+3. `supervised_tokens_per_second` 是更新期間的吞吐量。估算正式時程時，另計模型載入、驗證、存檔及下載時間。
 4. 下載回來的 checkpoint 能當 `--resume` 的輸入，中斷後才接得回去。
 
 每段的 `train/checkpoint.pt` 含全量 FP32 參數、optimizer 和續跑狀態，約 **7 GiB**。原子替換時暫時需要兩份空間。保留同層 `run.json`、`summary.json`，只讀自己信任的產物。GPU 不夠會報錯，不會偷偷切換 LoRA。
+
+**改用 Kaggle TPU？** 先跑不下載 2B 的微型 probe，通過後才跑正式模型。CPT／SFT／RL／QAT 可做全量 dense 或 Loop；目前只用一顆 TPU，主機保存 FP32 權重，**不是八晶片並行**。以下 build 不耗配額，實際 push 與驗收見 [TPU 兩步教學](docs/kaggle-cli.md#tpu)。
+
+```bash
+source ~/.kai.env
+python3 -m training.kaggle_cli build --kernel "$U/kai-tpu-probe" --device tpu \
+  --mode probe --architecture loop --output runs/tpu-probe
+```
 
 <details>
 <summary><strong>改跑本機、續跑與評估</strong></summary>
@@ -441,7 +449,7 @@ kaggle kernels push -p runs/job-dense --accelerator NvidiaTeslaT4
 
 </details>
 
-> **舊版對照**：`--method rslora` 或 `--method lora` 才走 adapter；Top-1 MoE 和下方局部編輯只支援對應的 adapter 實驗，不能接在全量主線上。TPU 仍是獨立的 rsLoRA SFT 試驗。
+> **舊版對照**：`--method rslora` 或 `--method lora` 才走 adapter；Top-1 MoE 和下方局部編輯只支援對應的 adapter 實驗，不能接在全量主線上。TPU 全量路徑與舊版 rsLoRA SFT 是不同模式，詳見 [TPU 教學](docs/kaggle-cli.md#tpu)。
 
 <a id="edit"></a>
 ## 研究選配 · 權重編輯

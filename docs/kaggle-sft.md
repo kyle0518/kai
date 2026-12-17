@@ -4,12 +4,12 @@
 
 已登入 Kaggle CLI、想直接推私人 Notebook？請走 [自動打包與提交](kaggle-cli.md)。這一頁是手動在 Notebook 操作的對照指引。
 
-先跑全量 GPU 通路，目標是兩張 T4。TPU 是另外的 rsLoRA 實驗，兩者都只驗證資料、loss、裝置與權重存取。不要把單步成功當成品質提升。
+先跑全量 GPU 通路，目標是兩張 T4。也可用單晶片 TPU 加主機 FP32 optimizer 做全量訓練；兩者的 smoke 都只驗證資料、loss、裝置與權重存取。不要把單步成功當成品質提升。
 
 ## 啟動順序
 
 1. 先從下面準備種子資料。首次驗證不需要取得大型訓練資料。
-2. 在 [GPU smoke](#gpu-smoke) 跑一個全量更新步（[TPU smoke](#tpu-smoke) 僅 adapter），檢查輸出後再擴大。建議從 GPU 開始。
+2. 在 [GPU smoke](#gpu-smoke) 跑一個全量更新步（TPU 先做[硬體 probe 再跑 2B smoke](kaggle-cli.md#tpu)），檢查輸出後再擴大。建議從 GPU 開始。
 3. 結束試跑後，用 [Full SFT](#full-sft) 切換正式資料並另開 run；要接上原 run 的進度，用 [Resume](#resume)。
 4. 完成後用 [04 評估入口](stages/04-evaluation.md) 與原版同題比較；只有存在具體錯例才考慮 [03 後訓練](stages/03-post-training.md)。
 
@@ -52,19 +52,19 @@ python3 -m training.train \
 
 ```bash
 set -e
-python3 -m venv /tmp/kai-tpu-env
+python3 -m venv --without-pip --system-site-packages /tmp/kai-tpu-env
 py=/tmp/kai-tpu-env/bin/python
-"$py" -m pip install torch==2.12.0 --index-url https://download.pytorch.org/whl/cpu
+"$py" -m pip install torch==2.12.0+cpu --index-url https://download.pytorch.org/whl/cpu
 "$py" -m pip install torch_tpu==0.3.0 libtpu==0.0.54 -r training/requirements-sft.txt
 "$py" -c 'import torch, torch_tpu; print(torch.__version__, torch.tpu.get_device_properties()); print(torch.ones(1, device="tpu", dtype=torch.bfloat16).cpu())'
-"$py" -m training.train --help
+"$py" -m training.tpu_probe --architecture loop --output /kaggle/working/probe.json
 "$py" -m training.train \
   --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl \
-  --output /kaggle/working/kai-tpu-smoke --method rslora --device tpu \
+  --output /kaggle/working/kai-tpu-smoke --method full --device tpu \
   --max-steps 1 --max-length 256 --gradient-accumulation 1
 ```
 
-這是單一裝置 eager 訓練，不是 8 顆晶片的分散式版本。先驗證 BF16 tensor，再驗證混合注意力前後向、optimizer 更新、adapter 寫出。若執行環境或 Gated DeltaNet 算子不相容，記錄硬體、套件版本、第一個錯誤與 traceback，改跑 GPU 基線。這兩個模式都不會靜默切換成 CPU。評估可把 TPU 輸出中的 `adapter/` 作為私人輸入掛到另一次 GPU session。
+這是單晶片全量訓練，並非八晶片分散式。先由 probe 驗證混合注意力前後向、梯度、權重更新、checkpoint 回讀，再試 2B。上方兩步也可從 [Kaggle CLI](kaggle-cli.md#tpu) 直接建置。若無 TPU 或原生算子不支援，保留第一個錯誤與 traceback，另開 GPU 基線，不會靜默以 CPU 續跑。評估時下載整個 `train/` 並使用 `--full-run`；僅舊版 LoRA／rsLoRA 產出 `adapter/`。
 
 ### Resume
 
