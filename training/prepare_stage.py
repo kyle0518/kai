@@ -221,7 +221,8 @@ def prepare(stage, output, inputs=None, license_name=None, fraction=None, seed=4
         raise FileExistsError(f'Choose a new output: {output}')
     output.parent.mkdir(parents=True, exist_ok=True)
     reserved = audit.Holdout()
-    with TemporaryDirectory(dir=output.parent) as td:
+    # Named so a killed run leaves something recognisable next to --output.
+    with TemporaryDirectory(dir=output.parent, prefix='.kai-split-') as td:
         tmp, folder = Path(td) / 'rows', Path(td) / 'ready'
         folder.mkdir()
         kept, weight, manifest = spool(stage, inputs, tmp, reserved)

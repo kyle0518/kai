@@ -183,7 +183,7 @@ kaggle datasets create -p runs/upload-cpt -t
 kaggle datasets status "$U/kai-text"
 ```
 
-- `--license` 必填；`--output` 不能是已存在的目錄。
+- `--license` 必填；`--output` 不能是已存在的目錄。被硬殺（`kill -9`、斷電）會在輸出目錄旁留下 `.kai-split-*` 暫存目錄，直接刪掉即可。
 - 驗證集按整本書抽，至少要兩個獨立 family。
 - 之後加資料帶 `--keep-validation data/cpt`。不帶的話即使 `seed` 相同，驗證書也可能被推回訓練（實測 30 個 seed 有 13 個會變），前後兩次的 loss 就不能比。
 - 驗證集用 `--validation-tokens`（預設 10 萬）指定，程式挑整本書直到湊滿，塞不下的那本會跳過而不是硬塞 —— 不會留下既沒訓練、也沒被評到的書。訓練端最多讀 128 個視窗（約 13 萬 token），保留量略低於這個上限，整本粒度造成的誤差也不會撞到截斷；要按比例抽才用 `--validation-fraction`。
