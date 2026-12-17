@@ -1,0 +1,213 @@
+"""Full language-model updates, with one optimizer and at most two CUDA devices.
+
+No PEFT wrappers, no detached device dispatch and no FP16 optimizer parameters.
+One checkpoint is both the resumable training state and the next stage's input.
+"""
+from contextlib import nullcontext
+import json
+from pathlib import Path
+
+from . import lineage, prepare_sft, qwen
+from .architecture_config import architecture_settings
+
+# torch.optim.Adafactor uses a *relative* step size, not AdamW's absolute LR.
+LR = {'cpt': 3e-4, 'sft': 2e-4, 'rl': 2e-5, 'qat': 5e-5}
+OPTIMIZER = 'torch-adafactor-fp32-v1'
+FORMAT = 'kai-full-text-v1'
+
+
+def cost(p):
+    """FP32 weights, gradients and Adafactor state; 1D parameters are unfactored."""
+    factors = p.numel() if p.ndim < 2 else p.numel() // p.shape[-1] + p.numel() // p.shape[-2]
+    return 8 * p.numel() + 4 * factors
+
+
+def plan(model, devices, settings):
+    """Pick a contiguous split, counting tied input/output only once.
+
+    Leave room for the largest single-tensor Adafactor update on each device.
+    This is a lower bound: activations, logits and library workspaces are extra.
+    """
+    layers = model.model.layers
+    blocks = [list(layer.parameters()) for layer in layers]
+    inside = {id(p) for group in blocks for p in group}
+    shared = [p for p in model.parameters() if id(p) not in inside]
+    if devices not in (1, 2) or len(layers) < devices:
+        raise ValueError('Use one or two devices with at least one decoder layer each')
+    candidates = [len(layers)] if devices == 1 else range(1, len(layers))
+    selected = settings['layers']
+
+    def footprint(params):
+        return (sum(map(cost, params)), max(4 * p.numel() for p in params))
+
+    def layout(split):
+        groups = [shared + [p for layer in blocks[:split] for p in layer]]
+        if devices == 2:
+            groups.append([p for layer in blocks[split:] for p in layer])
+        return [footprint(group) for group in groups]
+
+    def score(split):
+        traffic = bool(selected and selected[0] < split <= selected[-1])
+        return max(sum(pair) for pair in layout(split)), traffic
+
+    split = min(candidates, key=score)
+    return split, layout(split)
+
+
+def create(args, dtype, device, hardware):
+    import torch
+    from .architecture import LoopBackbone, apply_architecture, damp_loop
+
+    if args.device == 'tpu' or args.architecture_config['architecture'] == 'moe':
+        raise ValueError('Full training supports dense/loop on CPU or CUDA, not TPU or MoE')
+    model = qwen.load_model(args.model, args.revision, dtype=torch.float32)
+    model.requires_grad_(True)
+    settings = args.architecture_config
+    count = min(torch.cuda.device_count(), 2) if device.type == 'cuda' else 1
+    split, memory = plan(model, count, settings)
+    parts = []
+    for i, (static, temporary) in enumerate(memory):
+        part = dict(first_layer=0 if not i else split,
+                    end_layer=split if not i else len(model.model.layers),
+                    parameters_gradients_state_bytes=static, largest_update_bytes=temporary)
+        if device.type == 'cuda':
+            torch.cuda.reset_peak_memory_stats(i)
+            free, total = torch.cuda.mem_get_info(i)
+            part.update(device=f'cuda:{i}', free_bytes=free, total_bytes=total)
+            if static + temporary >= free:
+                raise RuntimeError(f'cuda:{i} cannot hold the FP32 full-training state and largest '
+                                   'Adafactor update. Use two T4s or a larger GPU; no LoRA fallback.')
+        parts.append(part)
+    if settings['architecture'] == 'loop':
+        apply_architecture(model, 'loop', settings['layers'], settings['repeats'])
+        if not args.init_full and not args.resume and args.loop_init == 'damped':
+            damp_loop(model)
+    elif count == 2:
+        # Use the same explicit, cache-free forward to cross devices with autograd.
+        model.model = LoopBackbone(model.model, tuple(range(len(model.model.layers))))
+    model.config.use_cache = False
+    model._kai_no_cache = count == 2 or settings['architecture'] == 'loop'
+    model._kai_full = True
+    model._kai_amp = dtype if device.type == 'cuda' else None
+    model.activation_checkpointing_enable(activation_checkpointing_kwargs={'use_reentrant': False})
+    if count == 2:
+        # Do not first move the whole model to a single device.
+        layers = model.model.layers
+        model.model.layers = torch.nn.ModuleList()
+        model.to('cuda:0')
+        for i, layer in enumerate(layers):
+            layer.to('cuda:0' if i < split else 'cuda:1')
+        model.model.layers = layers
+        torch.cuda.empty_cache()
+    else:
+        model.to(device)
+    if model.config.tie_word_embeddings:
+        model.tie_weights()
+        if model.lm_head.weight is not model.model.embed_tokens.weight:
+            raise RuntimeError('Input/output weight tying was lost')
+    params = list(model.parameters())
+    n = sum(p.numel() for p in params)
+    if not n or any(not p.requires_grad or p.dtype != torch.float32 for p in params):
+        raise RuntimeError('Every text parameter must be trainable and stored in FP32')
+    hardware.update(total_parameters=n, trainable_parameters=n, storage_dtype='float32',
+                    optimizer=OPTIMIZER, partitions=parts,
+                    physical_layers=len(model.model.layers),
+                    logical_layers=len(getattr(model.model, 'schedule', model.model.layers)),
+                    parameter_and_optimizer_bytes=sum(pair[0] for pair in memory))
+    return model
+
+
+def precision(model):
+    import torch
+    dtype = getattr(model, '_kai_amp', None)
+    return (torch.autocast('cuda', dtype=dtype, cache_enabled=False)
+            if dtype is not None else nullcontext())
+
+
+def optimizer(model, lr):
+    import torch
+    # Use FP32 parameters and factored second moments (no parameter-sized momentum).
+    return torch.optim.Adafactor(model.parameters(), lr=lr, eps=(1e-16, 1e-3), foreach=False)
+
+
+def signature(args):
+    return dict(optimizer=OPTIMIZER, storage_dtype='float32', architecture=args.architecture_config,
+                loop_init=args.loop_init, targets=['all_text_parameters'])
+
+
+def inspect(folder, stage, model, revision, tokenizer, snapshots):
+    """Validate a complete run before transferring weights; never inherit optimizer state."""
+    run = json.loads((folder / 'run.json').read_text(encoding='utf-8'))
+    sig = run['signature']
+    summary = json.loads((folder / 'summary.json').read_text(encoding='utf-8'))
+    if sig.get('method') != 'full' or summary.get('format') != FORMAT:
+        raise ValueError('Expected a completed full text-model run, not an adapter')
+    if stage != 'eval' and sig['stage'] not in lineage.PREVIOUS[stage]:
+        raise ValueError(f"Cannot initialize {stage} from {sig['stage']}")
+    if (sig['template_sha256'] != lineage.template_hash(tokenizer) or sig['snapshots'] != snapshots
+            or (not snapshots and (sig['model'], sig['revision']) != (model, revision))):
+        raise ValueError('Full run used a different model, revision or chat template')
+    arch = sig['architecture']
+    if (arch['architecture'] not in ('dense', 'loop') or
+            architecture_settings(arch['architecture'], arch['layers'], arch['repeats'], arch['experts']) != arch):
+        raise ValueError('Invalid full run architecture')
+    if (summary['step'] <= summary['start_step'] or
+            summary['checkpoint_sha256'] != prepare_sft.file_hash(folder / 'checkpoint.pt')):
+        raise ValueError('Previous full run is incomplete or its checkpoint changed')
+    return dict(stage=sig['stage'], architecture=arch, loop_init=sig['loop_init'],
+                checkpoint_sha256=summary['checkpoint_sha256'], step=summary['step'])
+
+
+def initialize(model, folder, parent):
+    """Read only trusted Kai files; memory-map the CPU copy rather than loading two models."""
+    import torch
+    state = torch.load(folder / 'checkpoint.pt', map_location='cpu', mmap=True, weights_only=True)
+    sig = json.loads((folder / 'run.json').read_text(encoding='utf-8'))['signature']
+    if (state['signature'] != sig or state['step'] != parent['step'] or
+            sig['architecture'] != parent['architecture'] or sig['loop_init'] != parent['loop_init'] or
+            sig['method'] != 'full' or sig['stage'] != parent['stage']):
+        raise ValueError('Checkpoint does not belong to the specified full run')
+    params = dict(model.named_parameters())
+    weights = state['full']
+    if params.keys() != weights.keys():
+        raise ValueError('Full model parameter names do not match')
+    with torch.no_grad():
+        for name, param in params.items():
+            value = weights[name]
+            if value.dtype != torch.float32 or value.shape != param.shape:
+                raise ValueError(f'Invalid full parameter: {name}')
+            param.copy_(value)
+    return model
+
+
+def result(out):
+    return dict(format=FORMAT, checkpoint_sha256=prepare_sft.file_hash(out / 'checkpoint.pt'))
+
+
+def resolve(args, tokenizer, snapshots):
+    """Inherit loop settings unless explicitly overridden; incompatible transfers fail."""
+    parent = None
+    if args.init_full:
+        parent = inspect(args.init_full, args.stage, args.model, args.revision, tokenizer, snapshots)
+        if args.architecture is not None and parent['architecture'] != args.architecture_config:
+            raise ValueError('Architecture mismatch with the previous full run')
+        if args.loop_init is not None and args.loop_init != parent['loop_init']:
+            raise ValueError('Loop initialization mismatch with the previous full run')
+        args.architecture_config = parent['architecture']
+        args.loop_init = parent['loop_init']
+    if args.architecture_config['architecture'] == 'loop':
+        args.loop_init = args.loop_init or 'damped'
+    elif args.loop_init:
+        raise ValueError('--loop-init requires --architecture loop')
+    return parent
+
+
+def check_gradients(model):
+    missing = [name for name, param in model.named_parameters() if param.grad is None]
+    if missing:
+        raise RuntimeError(f'Full training disconnected parameters: {missing}')
+
+
+def peaks(hardware):
+    import torch
+    return [torch.cuda.max_memory_allocated(i) for i in range(len(hardware['partitions']))]

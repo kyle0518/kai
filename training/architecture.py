@@ -62,11 +62,41 @@ class LoopBackbone(nn.Module):
             masks = {'full_attention': create_causal_mask(**args),
                      'linear_attention': create_recurrent_attention_mask(**args)}
         rotary = self.rotary_emb(x, position_ids)
+        # Copy masks and RoPE tensors once per device, not once per logical visit.
+        context = {x.device: (rotary, masks, text_pos)}
         for slot in self.schedule:
-            x = self.layers[slot](x, position_embeddings=rotary,
-                                  attention_mask=masks[self.config.layer_types[slot]],
-                                  position_ids=text_pos, cache=None, use_cache=False, **kwargs)
-        return BaseModelOutputWithPast(last_hidden_state=self.norm(x))
+            layer = self.layers[slot]
+            target = layer.input_layernorm.weight.device
+            if target not in context:
+                context[target] = (tuple(t.to(target) for t in rotary),
+                                   {k: v.to(target) if v is not None else None for k, v in masks.items()},
+                                   text_pos.to(target) if text_pos is not None else None)
+            pos, attention, ids = context[target]
+            x = layer(x.to(target), position_embeddings=pos,
+                      attention_mask=attention[self.config.layer_types[slot]],
+                      position_ids=ids, cache=None, use_cache=False, **kwargs)
+        return BaseModelOutputWithPast(last_hidden_state=self.norm(x.to(self.norm.weight.device)))
+
+
+@torch.no_grad()
+def damp_loop(base):
+    """Initialize each residual substep at 1/R. The scaled weights themselves train.
+
+    Applied only to a fresh full run, never to an inherited or resumed checkpoint.
+    Scaling the final projection (including bias) needs no extra inference operator.
+    """
+    settings = base._kai_architecture
+    if settings['architecture'] != 'loop' or getattr(base, '_kai_damped', False):
+        raise ValueError('Damping needs a fresh shared Loop block')
+    for index in settings['layers']:
+        layer = base.model.layers[index]
+        output = (layer.linear_attn.out_proj if layer.block_type == 'linear_attention'
+                  else layer.self_attn.o_proj)
+        for linear in (output, layer.mlp.down_proj):
+            linear.weight.div_(settings['repeats'])
+            if linear.bias is not None:
+                linear.bias.div_(settings['repeats'])
+    base._kai_damped = True
 
 
 class SparseFFN(nn.Module):

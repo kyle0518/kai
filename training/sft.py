@@ -1,4 +1,4 @@
-"""Single-device, answer-only Qwen3.5 (rs)LoRA SFT. See docs/kaggle-sft.md."""
+"""Qwen3.5 CPT, answer-only SFT and QAT for full text weights or (rs)LoRA."""
 import argparse
 from dataclasses import dataclass
 from contextlib import ExitStack
@@ -10,7 +10,7 @@ from pathlib import Path
 import random
 from time import perf_counter
 
-from . import lineage, prepare_sft, qwen
+from . import full, lineage, prepare_sft, qwen
 from .architecture_config import ARCHITECTURE_FILE, ARCHITECTURES, architecture_settings
 
 # Qwen3.5 has both full-attention and Gated DeltaNet blocks.
@@ -99,7 +99,8 @@ def cross_entropy_sum(logits, labels):
 
 def loss_sum(model, batch, pad, device):
     inputs, labels = collate(batch, pad, device)
-    return cross_entropy_sum(model(**inputs).logits, labels)
+    with full.precision(model):
+        return cross_entropy_sum(model(**inputs).logits, labels)
 
 
 def moe_terms(model, batch, pad, device):
@@ -125,6 +126,7 @@ def configure_device(name):
     if name == 'cuda':
         if not torch.cuda.is_available():
             raise RuntimeError('CUDA unavailable: select a GPU runtime with CUDA-enabled PyTorch')
+        torch.cuda.set_device(0)
         torch.cuda.reset_peak_memory_stats()
         free, total = torch.cuda.mem_get_info()
         dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
@@ -146,6 +148,8 @@ def configure_device(name):
 
 def create_model(args, dtype, device, hardware):
     import torch
+    if args.method == 'full':
+        return full.create(args, dtype, device, hardware)
     from peft import LoraConfig, TaskType, get_peft_model
 
     base = qwen.load_model(args.model, args.revision, dtype=dtype)
@@ -236,6 +240,8 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, routi
             scaler.scale(loss).backward()
         if not torch.isfinite(total + total_balance).item():
             raise FloatingPointError('Non-finite train loss')
+        if getattr(model, '_kai_full', False):
+            full.check_gradients(model)
         scaler.unscale_(optimizer)
         norm = torch.nn.utils.clip_grad_norm_(
             [p for p in model.parameters() if p.requires_grad], 1.,
@@ -264,7 +270,12 @@ def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None):
         key: {k: v.cpu() if torch.is_tensor(v) else v for k, v in values.items()}
         for key, values in state['state'].items()}
     tmp = path.with_suffix('.tmp')
-    torch.save(dict(signature=signature, step=step, adapter=adapter_state(model),
+    if signature.get('method') == 'full':
+        # One model copy on disk, even with tied embeddings and repeated layers.
+        weights = {'full': {k: p.detach() for k, p in model.named_parameters()}}
+    else:
+        weights = {'adapter': adapter_state(model)}
+    torch.save(dict(signature=signature, step=step, **weights,
                     optimizer=state, scaler=scaler.state_dict(), extra=extra), tmp)
     tmp.replace(path)
 
@@ -272,15 +283,18 @@ def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None):
 def resume(path, signature, model, optimizer, scaler, *, extra=None):
     import torch
 
-    state = torch.load(path, map_location='cpu', weights_only=True)
+    state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
     if state['signature'] != signature:
         raise ValueError('Resume mismatch: model, data or training settings changed')
     params = {k: p for k, p in model.named_parameters() if p.requires_grad}
-    if params.keys() != state['adapter'].keys():
-        raise ValueError('Resume adapter parameters do not match')
+    weights = state['full' if signature.get('method') == 'full' else 'adapter']
+    if params.keys() != weights.keys():
+        raise ValueError('Resume parameters do not match')
     with torch.no_grad():
         for k, p in params.items():
-            p.copy_(state['adapter'][k])
+            if p.shape != weights[k].shape or p.dtype != weights[k].dtype:
+                raise ValueError(f'Resume parameter mismatch: {k}')
+            p.copy_(weights[k])
     optimizer.load_state_dict(state['optimizer'])
     scaler.load_state_dict(state['scaler'])
     if extra is not None:
@@ -298,16 +312,21 @@ def run(args):
 
 
 def train(args, stack):
+    whole = args.method == 'full'
     settings = args.architecture_config
+    if whole and (args.device == 'tpu' or settings['architecture'] == 'moe' or args.init_adapter):
+        raise ValueError('Use full on CUDA/CPU for dense or loop; pass --init-full instead of --init-adapter')
+    if not whole and (args.init_full or args.loop_init):
+        raise ValueError('--init-full and --loop-init require --method full')
     if settings['architecture'] != 'dense' and args.device == 'tpu':
         raise ValueError('Loop/MoE research prototypes require CUDA or CPU, not TPU')
-    if settings['architecture'] != 'dense' and (args.stage != 'sft' or args.init_adapter):
+    if not whole and settings['architecture'] != 'dense' and (args.stage != 'sft' or args.init_adapter):
         raise ValueError('Loop/MoE research prototypes must start from stock SFT')
     if args.stage == 'qat' and (not args.init_adapter or args.device == 'tpu'):
         raise ValueError('QAT needs an SFT or RL --init-adapter and CUDA/CPU')
     if args.stage == 'cpt':
         from . import cpt, prepare_stage
-        if args.init_adapter or args.device == 'tpu':
+        if args.init_adapter or args.init_full or args.device == 'tpu':
             raise ValueError('Start CPT from a fresh CPU or CUDA backbone')
         if args.train.name != 'train.jsonl' or args.validation != args.train.parent / 'validation.jsonl':
             raise ValueError('Supply the two files from a single CPT split')
@@ -320,8 +339,11 @@ def train(args, stack):
         device, dtype, hardware = configure_device(args.device)
     args.revision = qwen.revision_for(args.model, args.revision)
     tokenizer = qwen.load_tokenizer(args.model, args.revision)
-    local_files = lineage.snapshot(args.model) if args.init_adapter or not args.dry_run else {}
+    local_files = lineage.snapshot(args.model) if args.init_adapter or args.init_full or not args.dry_run else {}
     parent = None
+    if whole:
+        parent = full.resolve(args, tokenizer, local_files)
+        settings = args.architecture_config
     if args.init_adapter:
         parent = lineage.inspect(args.init_adapter, args.stage, args.model, args.revision,
                                  tokenizer, local_files)
@@ -349,13 +371,16 @@ def train(args, stack):
     import torch
     torch.manual_seed(args.seed)
     model = create_model(args, dtype, device, hardware)
-    if parent:
+    if parent and whole:
+        full.initialize(model, args.init_full, parent)
+    elif parent:
         lineage.initialize(model, args.init_adapter, parent)
     if args.stage == 'qat':
         from . import qat
         scheme = qat.enable(model)
-    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
-                                  lr=args.learning_rate, weight_decay=0., foreach=False)
+    optimizer = (full.optimizer(model, args.learning_rate) if whole else
+                 torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
+                                   lr=args.learning_rate, weight_decay=0., foreach=False))
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
     pad = tokenizer.pad_token_id
     group_size = args.batch_size * args.gradient_accumulation
@@ -369,15 +394,20 @@ def train(args, stack):
                      template_sha256=lineage.template_hash(tokenizer),
                      data=splits, seed=args.seed, batch_size=args.batch_size,
                      gradient_accumulation=args.gradient_accumulation, method=args.method,
-                     rank=args.rank, alpha=args.alpha,
-                     targets=sorted(model.peft_config['default'].target_modules), lr=args.learning_rate)
+                     lr=args.learning_rate)
+    if whole:
+        signature.update(full.signature(args))
+        signature['source_sha256']['full.py'] = prepare_sft.file_hash(Path(full.__file__))
+    else:
+        signature.update(rank=args.rank, alpha=args.alpha,
+                         targets=sorted(model.peft_config['default'].target_modules))
     if args.stage == 'qat':
         signature['quantization'] = scheme
         signature['source_sha256']['qat.py'] = prepare_sft.file_hash(Path(qat.__file__))
     if args.stage == 'cpt':
         signature['max_length'] = args.max_length
         signature['source_sha256']['cpt.py'] = prepare_sft.file_hash(Path(cpt.__file__))
-    if settings['architecture'] != 'dense':
+    if whole or settings['architecture'] != 'dense':
         from . import architecture, architecture_config
 
         signature['architecture'] = settings
@@ -422,6 +452,8 @@ def train(args, stack):
                     row['routing'] = dict(zip(settings['layers'], routing['route_counts'], strict=True))
                 if device.type == 'cuda':
                     row['peak_allocated_bytes'] = torch.cuda.max_memory_allocated()
+                    if whole:
+                        row['peak_allocated_per_gpu'] = full.peaks(hardware)
                 print(json.dumps(row, allow_nan=False), file=log, flush=True)
                 print(json.dumps(row), flush=True)
                 if step % args.save_every == 0 or step == stop:
@@ -430,14 +462,18 @@ def train(args, stack):
                     break
             if step == stop:
                 break
+    optimizer.zero_grad(set_to_none=True)
     after = validate(model, valid, args.batch_size, pad, device)
-    model.save_pretrained(out / 'adapter', state_dict=adapter_state(model),
-                          safe_serialization=True, save_embedding_layers=False)
-    tokenizer.save_pretrained(out / 'adapter')
-    if settings['architecture'] != 'dense':
-        write_json(out / 'adapter' / ARCHITECTURE_FILE, settings)
-    summary = dict(start_step=start, step=step, supervised_tokens_this_run=tokens,
-                   adapter_sha256=prepare_sft.file_hash(out / 'adapter/adapter_model.safetensors'),
+    if whole:
+        artifact = full.result(out)
+    else:
+        model.save_pretrained(out / 'adapter', state_dict=adapter_state(model),
+                              safe_serialization=True, save_embedding_layers=False)
+        tokenizer.save_pretrained(out / 'adapter')
+        if settings['architecture'] != 'dense':
+            write_json(out / 'adapter' / ARCHITECTURE_FILE, settings)
+        artifact = dict(adapter_sha256=prepare_sft.file_hash(out / 'adapter/adapter_model.safetensors'))
+    summary = dict(start_step=start, step=step, supervised_tokens_this_run=tokens, **artifact,
                    validation_loss_before=before, validation_loss_after=after)
     write_json(out / 'summary.json', summary)
     print(json.dumps(summary), flush=True)
@@ -447,6 +483,8 @@ def train(args, stack):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--stage', choices=('sft', 'cpt', 'qat'), default='sft')
+    p.add_argument('--init-full', type=Path, help='previous full run directory, with checkpoint.pt + run/summary')
+    p.add_argument('--loop-init', choices=('damped', 'repeat'), help='full loop: residual damping or plain repeats')
     p.add_argument('--init-adapter', type=Path, help='previous stage adapter, with run.json + summary.json beside it')
     p.add_argument('--validation-windows', type=int, default=128, help='bounded CPT validation sample')
     p.add_argument('--train', required=True, type=Path)
@@ -455,11 +493,11 @@ def main(argv=None):
     p.add_argument('--model', default=qwen.MODEL_ID)
     p.add_argument('--revision')
     p.add_argument('--device', choices=('cuda', 'tpu', 'cpu'), default='cuda')
-    p.add_argument('--architecture', choices=ARCHITECTURES, default='dense')
+    p.add_argument('--architecture', choices=ARCHITECTURES)
     p.add_argument('--architecture-layers', help='ascending, zero-indexed layer IDs, e.g. 8,9,10,11')
     p.add_argument('--loop-repeats', type=int, help='total passes over the loop block (default: 2)')
     p.add_argument('--moe-experts', type=int, help='experts per selected MoE layer (default: 2)')
-    p.add_argument('--method', choices=('rslora', 'lora'), default='rslora')
+    p.add_argument('--method', choices=('full', 'rslora', 'lora'), default='rslora')
     p.add_argument('--learning-rate', type=float)
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--resume', type=Path, help='trusted checkpoint.pt from a previous run')
@@ -470,7 +508,8 @@ def main(argv=None):
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
     if args.learning_rate is None:
-        args.learning_rate = {'cpt': 5e-5, 'sft': 1e-4, 'qat': 5e-6}[args.stage]
+        rates = full.LR if args.method == 'full' else {'cpt': 5e-5, 'sft': 1e-4, 'qat': 5e-6}
+        args.learning_rate = rates[args.stage]
     if args.max_length < 2:
         p.error('--max-length must be at least two')
     if not args.dry_run and not args.output:
@@ -480,7 +519,7 @@ def main(argv=None):
         p.error('Training sizes and learning rate must be positive and finite')
     try:
         args.architecture_config = architecture_settings(
-            args.architecture, args.architecture_layers, args.loop_repeats, args.moe_experts)
+            args.architecture or 'dense', args.architecture_layers, args.loop_repeats, args.moe_experts)
     except ValueError as e:
         p.error(str(e))
     return run(args)
