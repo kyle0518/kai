@@ -21,8 +21,8 @@ VPS 已備妥輸入檔。新環境可在專案根目錄使用 Python 3.12 以上
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -r training/requirements.txt
-.venv/bin/python -m unittest training.test_prepare
+.venv/bin/python3 -m pip install -r training/requirements.txt
+.venv/bin/python3 -m unittest training.test_prepare
 hf download bigscience-data/roots_zh-tw_wikipedia --repo-type dataset \
   --revision 04697f12b922c328bc5ffcd88523c48771cd6fe9 \
   --include 'data/*.parquet' --local-dir data/zh-tw/raw/roots-zh-tw-wikipedia
@@ -34,9 +34,9 @@ hf download Qwen/Qwen3.5-0.8B-Base tokenizer.json \
 ## 執行
 
 ```bash
-RAYON_NUM_THREADS=2 .venv/bin/python -m training.prepare
-.venv/bin/python -m training.prepare --check --sample 3
-.venv/bin/python -m training.package
+RAYON_NUM_THREADS=2 .venv/bin/python3 -m training.prepare
+.venv/bin/python3 -m training.prepare --check --sample 3
+.venv/bin/python3 -m training.package
 ```
 
 第一行核對輸入的 SHA-256，清理、去重、分組、分詞並驗證，全部通過後才建立 `data/zh-tw/prepared/wiki-zh-hant-v1/`。第二行重新驗證，預覽兩組各前三篇。單用 `--sample 3` 可快速預覽。第三行在同一層產生 ZIP 並檢查完整性。工具拒絕覆蓋舊版本。重建時用 `--output data/zh-tw/prepared/新版本名` 指定新目錄，檢查時帶相同參數，打包時將該目錄當作位置參數。

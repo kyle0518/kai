@@ -20,18 +20,18 @@ Loop Transformer 在第一段開啟，後面繼承，主線是文字全量更新
 data=data/sft-v2
 common=(--train "$data/train.jsonl" --validation "$data/validation.jsonl"
         --device cuda --max-steps 1 --max-length 512 --gradient-accumulation 1 --seed 42)
-python -m training.sft "${common[@]}" --output runs/arch-dense-smoke
-python -m training.sft "${common[@]}" --architecture loop \
+python3 -m training.sft "${common[@]}" --output runs/arch-dense-smoke
+python3 -m training.sft "${common[@]}" --architecture loop \
   --architecture-layers 8,9,10,11 --loop-repeats 2 --output runs/arch-loop-smoke
-python -m training.sft "${common[@]}" --method rslora --architecture moe \
+python3 -m training.sft "${common[@]}" --method rslora --architecture moe \
   --architecture-layers 11 --moe-experts 2 --output runs/arch-moe-smoke
 ```
 
 每組都應有有限 loss、有效監督 tokens 和可重載的 `checkpoint.pt`。保留整個訓練目錄；全量模型由 `run.json` 和 `summary.json` 追蹤架構及完整性，MoE 另讀 `adapter/kai_architecture.json`。續跑要保持相同架構、設定與程式版本。
 
 ```bash
-python -m evaluation.sft --device cuda --full-run runs/arch-loop-smoke --output runs/arch-loop-eval
-python -m evaluation.sft --device cuda --adapter runs/arch-moe-smoke/adapter --output runs/arch-moe-eval
+python3 -m evaluation.sft --device cuda --full-run runs/arch-loop-smoke --output runs/arch-loop-eval
+python3 -m evaluation.sft --device cuda --adapter runs/arch-moe-smoke/adapter --output runs/arch-moe-eval
 ```
 
 評估先跑原始 dense 底模，再載入候選權重。Dense 與 Loop 都比自己的 `full` 結果，不是只停用同一模型的 adapter。評測 Loop 時兩組都關閉生成快取，只比品質，部署速度要另測實際 GGUF。[Kaggle CLI 啟動方式](kaggle-cli.md#4-loop-和-moe)
@@ -63,4 +63,4 @@ python -m evaluation.sft --device cuda --adapter runs/arch-moe-smoke/adapter --o
 ### 交付與部署門檻
 
 - 先分開做 A0、Loop-only、MoE-only；兩者都可重現且守住 04 才做 Loop＋MoE，和最佳單項比較。每組保留原始 checkpoint 來源、執行順序／路由設定、測試、資料與成本表。
-- 全量 Loop：`python -m training.export_cpu --full-run runs/arch-loop-smoke --llama-dir runs/llama.cpp --output runs/cpu-loop`，見 [05 CPU 匯出](../README.md#cpu)。另開的 Loop／MoE adapter 不支援這條匯出路徑。既有[架構筆記](architecture.md)的效能數字屬於舊 0.8B 基線。
+- 全量 Loop：`python3 -m training.export_cpu --full-run runs/arch-loop-smoke --llama-dir runs/llama.cpp --output runs/cpu-loop`，見 [05 CPU 匯出](../README.md#cpu)。另開的 Loop／MoE adapter 不支援這條匯出路徑。既有[架構筆記](architecture.md)的效能數字屬於舊 0.8B 基線。

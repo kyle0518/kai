@@ -23,16 +23,16 @@
 以下從專案根目錄執行。前兩行預覽和抽查 v2，第三行驗證索引、來源、檔案雜湊和 token 總量。
 
 ```bash
-.venv/bin/python -m training.preview --v2 --count 3
-.venv/bin/python -m training.audit --v2 --count 3000
-.venv/bin/python -m training.refill --check
+.venv/bin/python3 -m training.preview --v2 --count 3
+.venv/bin/python3 -m training.audit --v2 --count 3000
+.venv/bin/python3 -m training.refill --check
 ```
 
 從既有 v1 重建需要保留 `web-staging-v1`、`web-ids-v1`、原始來源清單和 tokenizer。依次執行下列指令。資料夾已存在時會停止，避免覆蓋成品。
 
 ```bash
-.venv/bin/python -m training.rescreen
-.venv/bin/python -m training.refill --zip
+.venv/bin/python3 -m training.rescreen
+.venv/bin/python3 -m training.refill --zip
 ```
 
 排除理由依分片存放在 `data/zh-tw/prepared/web-screen-v2/`，也涵蓋未被選入 v1 的候選網頁。實際替換數字記錄於 v2 的 `manifest.json` 中的 `refill` 欄位。

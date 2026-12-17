@@ -102,14 +102,14 @@ python3 -m evaluation.runner --sets kai_chat --limit 2 --output runs/dialogue-01
 python3 -m evaluation.runner --sets kai_basic --output runs/basic-01
 
 # 首輪 250 題選擇題
-.venv/bin/python -m evaluation.runner --model 0.8-q8 --mode both \
+.venv/bin/python3 -m evaluation.runner --model 0.8-q8 --mode both \
   --sets mmlu ceval truthfulqa --output runs/choice-01
 
 # 84 題記憶更新
-.venv/bin/python -m evaluation.runner --sets kai_memory --mode both --output runs/memory-01
+.venv/bin/python3 -m evaluation.runner --sets kai_memory --mode both --output runs/memory-01
 
 # 用生成模式檢查 GSM8K
-.venv/bin/python -m evaluation.runner --sets gsm8k --mode generate --limit 3 --output runs/math-01
+.venv/bin/python3 -m evaluation.runner --sets gsm8k --mode generate --limit 3 --output runs/math-01
 ```
 
 每次用新的 `runs/` 子目錄。中斷後重跑原命令並附加 `--resume`。程式檢查模型檔名、模板、框架版本、測試清單雜湊、模式與題號，沿用已完整寫入的逐題檔。若替換同名權重，請開新目錄。改用 `--model 0.8-fast` 可測 Q4_0。預設按首輪順序執行，`--full` 改用整理好的整套切分，`--limit` 是各題庫上限。
@@ -131,9 +131,9 @@ python3 -m evaluation.runner --sets kai_basic --output runs/basic-01
 IFEval、Multi-IF、LongMemEval、XSTest 以及備用的 BBH、HumanEval 會先保留原始回答，等外部判分或人工複核。程式不呼叫教師 API，亦不執行生成的程式碼。若要複核，先匯出本機 `review.jsonl`，逐筆將 `correct` 從 `null` 改為 `true` 或 `false`，再重建報告。尚未判分的資料不進正確率分母。此檔含參考資料，勿用於模型輸入或訓練。
 
 ```bash
-.venv/bin/python -m evaluation.review runs/review-01
-.venv/bin/python -m evaluation.report runs/review-01
-.venv/bin/python -m unittest evaluation.test_focus evaluation.test_chat evaluation.test_runner evaluation.test_profiles evaluation.benchmarks.test_data
+.venv/bin/python3 -m evaluation.review runs/review-01
+.venv/bin/python3 -m evaluation.report runs/review-01
+.venv/bin/python3 -m unittest evaluation.test_focus evaluation.test_chat evaluation.test_runner evaluation.test_profiles evaluation.benchmarks.test_data
 ```
 
 ## v0.1 歷史紀錄（2026-12-13）

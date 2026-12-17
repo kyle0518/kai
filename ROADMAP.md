@@ -6,7 +6,7 @@
 
 | 階段 | 判斷依據 | 入口與交付 |
 |---|---|---|
-| 00 基準 | 先固定題庫、模板與解碼 | [配對評估](docs/stages/04-evaluation.md#可執行入口)：`python -m evaluation.sft --profile quick` 加 `--output`，不給 `--full-run`。 |
+| 00 基準 | 先固定題庫、模板與解碼 | [配對評估](docs/stages/04-evaluation.md#可執行入口)：`python3 -m evaluation.sft --profile quick` 加 `--output`，不給 `--full-run`。 |
 | 01 [CPT](README.md#cpt) | 同一 SFT 後是否仍有額外收益 | `training.prepare_stage cpt` → `training.cpt`；同一指令版的全量文字 checkpoint，不是舊 0.8B 的 `.u32`。[另測 Base 的方法](docs/stages/01-mid-training.md)。 |
 | 02 [SFT](README.md#sft) | 多輪修正、台灣語感、誤拒與誠實 | `training.prepare_sft` → `training.sft`；直接 SFT 與接續 CPT 兩個版本都要保留。 |
 | 03 [RLVR](README.md#rl) | 有唯一正解、未見題改善、一般對話無退步 | `training.prepare_stage rl` → `training.rl`（RLOO）。[外部 DPO、蒸餾研究對照](docs/stages/03-post-training.md)。 |

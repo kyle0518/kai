@@ -10,16 +10,16 @@
 
 ```bash
 # 00：只確認題目和次數時，不需權重或 GPU。
-python -m evaluation.sft --dry-run --profile quick
+python3 -m evaluation.sft --dry-run --profile quick
 # 正式基準：請先保存未微調的回答。
-python -m evaluation.sft --device cuda --profile quick --output runs/baseline-2b
+python3 -m evaluation.sft --device cuda --profile quick --output runs/baseline-2b
 
 # 04：先測原版，再載入全量權重與其對應架構。
-python -m evaluation.sft --device cuda --profile quick \
+python3 -m evaluation.sft --device cuda --profile quick \
   --full-run runs/sft-smoke --output runs/eval-smoke
 
 # 完成 runs/eval-smoke/review.jsonl 的盲評後重算，不重新載入模型。
-python -m evaluation.sft --report-only --output runs/eval-smoke
+python3 -m evaluation.sft --report-only --output runs/eval-smoke
 ```
 
 以上以本機 `runs/sft-smoke` 為例；[README 的 Kaggle smoke](../../README.md#start) 下載後請填 `runs/download/kai-sft-check/train`。正式評估把 `--full-run` 改成正式訓練的輸出。研讀 `report.md` 和 `summary.json` 前先確定 `config.json` 中的模型與 checkpoint 摘要正確。未評的人工欄位是「—」，不是零誤拒。兩份 Kai Chat review 檔與基準／候選版本詳見[盲評步驟](../sft-data-eval.md#4-盲評與重算)。
