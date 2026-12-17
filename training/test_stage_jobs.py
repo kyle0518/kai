@@ -54,7 +54,7 @@ class StageJobTests(unittest.TestCase):
         (self.root / 'input/datasets/owner/rl-data/manifest.json').write_text('{}')
         parent = self.root / 'input/kai-sft/kai-sft/train/adapter'
         parent.mkdir(parents=True)
-        cfg = job.normalize_settings(dict(stage='rl', mode='train',
+        cfg = job.normalize_settings(dict(stage='rl', mode='train', method='rslora',
                                          from_kernel='owner/kai-sft', from_dataset='owner/rl-data'), self.root)
         resolved = job.resolve_mounts(cfg, self.root)
         self.assertEqual(resolved['init_adapter'], str(parent))
@@ -66,9 +66,12 @@ class StageJobTests(unittest.TestCase):
     def test_invalid_stage_settings(self):
         for raw in (dict(stage='cpt', device='tpu'), dict(stage='rl'), dict(stage='qat'),
                     dict(stage='sft', group_size=2), dict(stage='cpt', from_kernel='user/kai-sft'),
-                    dict(stage='sft', architecture='loop', from_kernel='user/kai-cpt'),
+                    dict(stage='sft', method='rslora', architecture='loop', from_kernel='user/kai-cpt'),
                     dict(stage='rl', from_kernel='u/kai-sft', group_size=1),
                     dict(stage='rl', from_kernel='u/kai-sft', max_new_tokens=128, max_length=64),
-                    dict(stage='sft', from_dataset='user/../escape')):
+                    dict(stage='sft', from_dataset='user/../escape'),
+                    dict(stage='rl', init_adapter='/kaggle/input/sft/adapter'),
+                    dict(stage='sft', method='lora', init_full='/kaggle/input/cpt/train'),
+                    dict(stage='cpt', architecture='loop', loop_init='anything')):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 job.normalize_settings(raw)

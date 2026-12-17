@@ -37,6 +37,9 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(flags, self.read('kernel-metadata.json'))
         plan = self.read('kai-plan.json')
         self.assertEqual(plan['job']['max_steps'], 1)
+        self.assertEqual(plan['job']['method'], 'full')
+        self.assertIsNone(plan['job']['rank'])
+        self.assertIsNone(plan['job']['alpha'])
         self.assertEqual(plan['job']['output'], '/kaggle/working/kai-gpu-smoke')
         code = ''.join(self.read(cli.CODE_FILE)['cells'][1]['source'])
         compiled = compile(code, '<generated Kaggle Notebook>', 'exec')
@@ -62,7 +65,7 @@ class BuildTests(unittest.TestCase):
             self.build()
 
     def test_tpu_and_offline_settings(self):
-        flags = self.build('--device', 'tpu', '--offline', '--no-install',
+        flags = self.build('--device', 'tpu', '--method', 'rslora', '--offline', '--no-install',
                            '--model', '/kaggle/input/qwen/snapshot', '--dataset-source', 'testuser/qwen')
         self.assertEqual(flags['enable_internet'], 'false')
         self.assertEqual(flags['enable_tpu'], 'true')
@@ -79,6 +82,8 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(plan['job']['architecture'], 'loop')
         self.assertEqual(plan['job']['architecture_layers'], [8, 9, 10, 11])
         self.assertEqual(plan['job']['loop_repeats'], 2)
+        self.assertEqual(plan['job']['loop_init'], 'damped')
+        self.assertIn('training/full.py', plan['code_files'])
         self.assertIn('training/architecture.py', plan['code_files'])
         self.assertIn('training/architecture_config.py', plan['code_files'])
 
@@ -88,6 +93,7 @@ class BuildTests(unittest.TestCase):
                      ('--architecture', 'loop', '--architecture-layers', '8,11'),
                      ('--device', 'tpu', '--evaluate'),
                      ('--mode', 'train'),
+                     ('--rank', '4'), ('--loop-init', 'damped'), ('--architecture', 'moe'),
                      ('--model', '/kaggle/input/qwen'),
                      ('--offline', '--no-install'),
                      ('--offline', '--model', '/kaggle/input/qwen', '--dataset-source', 'testuser/qwen'),

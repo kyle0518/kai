@@ -25,7 +25,7 @@ class KaggleJobTests(unittest.TestCase):
 
     def test_check_only_skips_runtime(self):
         cfgpath = self.root / 'job.json'
-        cfgpath.write_text('{"device":"tpu"}', encoding='utf-8')
+        cfgpath.write_text('{"device":"tpu","method":"rslora"}', encoding='utf-8')
         with patch.object(job, 'run', side_effect=AssertionError), redirect_stdout(io.StringIO()) as out:
             cfg = job.main(['--settings', str(cfgpath), '--validate-only'])
         self.assertEqual(cfg, json.loads(out.getvalue()))
@@ -44,7 +44,7 @@ class KaggleJobTests(unittest.TestCase):
         self.assertEqual((cfg['max_steps'], cfg['max_length'], cfg['gradient_accumulation']), (None, 512, 16))
         bad = [
             ({'mode': 'train'}, 'prepared data'),
-            ({'device': 'tpu', 'evaluate': True}, 'separately'),
+            ({'device': 'tpu', 'method': 'rslora', 'evaluate': True}, 'separately'),
             ({'version': True}, 'version'),
             ({'evaluate': 'true'}, 'boolean'),
             ({'wheelhouse': data, 'install_dependencies': False}, 'requires'),
@@ -69,7 +69,7 @@ class KaggleJobTests(unittest.TestCase):
         self.assertEqual(self.config(**loop), loop)
         self.assertEqual(job.architecture_args(loop),
                          ['--architecture', 'loop', '--architecture-layers', '8,9', '--loop-repeats', 3])
-        moe = self.config(architecture='moe', architecture_layers=[11], moe_experts=2)
+        moe = self.config(method='rslora', architecture='moe', architecture_layers=[11], moe_experts=2)
         self.assertEqual(job.architecture_args(moe),
                          ['--architecture', 'moe', '--architecture-layers', '11', '--moe-experts', 2])
         with self.assertRaisesRegex(ValueError, 'require CUDA'):
@@ -84,7 +84,7 @@ class KaggleJobTests(unittest.TestCase):
         self.assertNotIn(job.TPU_TORCH, calls[-1])
         wheelhouse = str(self.root / 'input/wheels')
         with patch.object(job, 'execute') as called:
-            job.python_runtime(self.config(device='tpu', wheelhouse=wheelhouse), self.root / 'temp', {})
+            job.python_runtime(self.config(device='tpu', method='rslora', wheelhouse=wheelhouse), self.root / 'temp', {})
         calls = [cmd.args[0] for cmd in called.call_args_list]
         self.assertEqual(len(calls), 3)
         self.assertNotIn('--system-site-packages', calls[0])
@@ -124,7 +124,7 @@ class KaggleJobTests(unittest.TestCase):
                 self.check_worker_artifacts(snapshot, architecture)
 
     def check_worker_artifacts(self, snapshot, architecture):
-        cfg = self.config(model=str(snapshot), install_dependencies=False, evaluate=True,
+        cfg = self.config(method='rslora', model=str(snapshot), install_dependencies=False, evaluate=True,
                           max_length=512, architecture=architecture,
                           architecture_layers='0' if architecture != 'dense' else None,
                           output=str(self.root / 'working' / architecture))
