@@ -12,6 +12,8 @@ from . import prepare_sft as audit
 from .zh_tw import HAN, SIMPLIFIED
 
 SCHEMA = {'cpt': 'kai-cpt-v1', 'rl': 'kai-rlvr-v1'}
+# The trainer scores at most --validation-windows blocks, so holding out more is waste.
+DEFAULT_VALIDATION_TOKENS = 130000
 # Smoke data only. No web scrape, answer model, hidden instruction or external API.
 SEEDS = {
     'cpt': [
@@ -46,6 +48,11 @@ def clean(value):
     if audit.PRIVATE.search(value):
         raise ValueError('possible_private_data')
     return value
+
+
+def tokens(text):
+    """Token estimate matching clean_text, so budgets line up with the manifest."""
+    return round(len(HAN.findall(text)) / 1.5)
 
 
 def fields(stage, row):
@@ -84,7 +91,7 @@ def spool(stage, inputs, tmp, reserved):
     # Keep text on disk. Linked documents, aliases, duplicate prompts and declared
     # near-duplicate families cannot bridge the two splits.
     groups, seen, blocked = audit.Families(), {}, set()
-    counts, sources = Counter(), []
+    counts, sources, weight = Counter(), [], Counter()
     with tmp.open('w', encoding='utf-8') as dest:
         for index, path in enumerate(inputs or [None]):
             if path and path.suffix.lower() != '.jsonl':
@@ -120,12 +127,13 @@ def spool(stage, inputs, tmp, reserved):
                     counts['duplicate'] += 1
                     continue
                 seen[uid] = payload.get('answer')
+                weight[groups.root(uid)] += tokens(payload.get('text') or payload.get('prompt') or '')
                 record = dict(id=uid, source=index, row=line, **payload)
                 dest.write(json.dumps(record, ensure_ascii=False) + '\n')
     excluded = {groups.root(uid) for uid in blocked}
     kept = {uid: groups.root(uid) for uid in seen if groups.root(uid) not in excluded}
     counts.update(accepted=len(kept), held_out_family=len(seen) - len(kept))
-    return kept, dict(counts=dict(counts), sources=sources)
+    return kept, weight, dict(counts=dict(counts), sources=sources)
 
 
 def verify(folder, stage):
@@ -170,11 +178,45 @@ def previous_validation(folder):
             if line.strip()}
 
 
-def prepare(stage, output, inputs=None, license_name=None, fraction=.1, seed=42, keep=None):
+def hold_out(groups, weight, *, fraction=None, budget=None, keep=None):
+    """Whole families for validation, never more than the trainer will actually score."""
+    chosen = [g for g in groups if keep and g in keep]
+    if keep and not chosen:
+        raise ValueError('None of the previous validation families are in this data')
+    held = sum(weight.get(g, 0) for g in chosen)
+    size = None if fraction is None else max(1, min(len(groups) - 1, round(fraction * len(groups))))
+    # Never put more than half the corpus out of reach, however small the budget is.
+    limit = max(1, len(groups) // 2)
+    for group in groups:
+        if group in chosen:
+            continue
+        if size is not None and len(chosen) >= size:
+            break
+        # A book that would overshoot the budget is skipped, not truncated.
+        if size is None and len(chosen) >= limit:
+            break
+        if size is None and held + weight.get(group, 0) > budget:
+            continue
+        chosen.append(group)
+        held += weight.get(group, 0)
+    if not chosen:
+        # A single book bigger than the budget would be scored only in part, so take the
+        # smallest one that still fits; fall back to the smallest of all if none does.
+        pool = [g for g in groups if weight.get(g, 0) <= budget] or groups
+        chosen = [min(pool, key=lambda g: weight.get(g, 0))]
+    if len(chosen) >= len(groups):
+        chosen = chosen[:-1]
+    return chosen, sum(weight.get(g, 0) for g in chosen)
+
+
+def prepare(stage, output, inputs=None, license_name=None, fraction=None, seed=42, keep=None,
+            budget=None):
     if inputs and not (license_name or '').strip():
         raise ValueError('Record the source, version and license')
-    if not 0 < fraction < 1:
+    if fraction is not None and not 0 < fraction < 1:
         raise ValueError('Expected 0 < validation fraction < 1')
+    if fraction is None and budget is None:
+        budget = DEFAULT_VALIDATION_TOKENS
     if output.exists() or output.is_symlink():
         raise FileExistsError(f'Choose a new output: {output}')
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -182,25 +224,16 @@ def prepare(stage, output, inputs=None, license_name=None, fraction=.1, seed=42,
     with TemporaryDirectory(dir=output.parent) as td:
         tmp, folder = Path(td) / 'rows', Path(td) / 'ready'
         folder.mkdir()
-        kept, manifest = spool(stage, inputs, tmp, reserved)
+        kept, weight, manifest = spool(stage, inputs, tmp, reserved)
         groups = sorted(set(kept.values()), key=lambda g: audit.digest([seed, g]))
         if len(groups) < 2:
             raise ValueError('Need at least two usable independent families: ' + str(manifest['counts']))
-        size = max(1, min(len(groups) - 1, round(fraction * len(groups))))
         # A validation set that changes between builds makes runs incomparable, so the
-        # families held out last time stay held out; only the shortfall is sampled anew.
-        order = [g for g in groups if keep and g in keep]
-        if keep and not order:
-            raise ValueError('None of the previous validation families are in this data')
-        for group in groups:
-            if len(order) >= size:
-                break
-            if group not in order:
-                order.append(group)
-        if len(order) >= len(groups):
-            raise ValueError('Validation would take every family: lower --validation-fraction')
+        # families held out last time stay held out; only the shortfall is topped up.
+        order, held_tokens = hold_out(groups, weight, fraction=fraction, budget=budget, keep=keep)
         held = set(order)
         manifest.update(schema=SCHEMA[stage], seed=seed, validation_fraction=fraction,
+                        validation_budget=budget, validation_tokens=held_tokens,
                         kept_from_previous=len([g for g in order if keep and g in keep]),
                         license=license_name or 'Kai synthetic smoke examples',
                         held_out_sha256=reserved.sha256, review_required=False, files={},
@@ -236,7 +269,11 @@ def main(argv=None):
     mode.add_argument('--check', action='store_true')
     p.add_argument('--license', help='source, version and license or permission')
     p.add_argument('--seed', type=int, default=42)
-    p.add_argument('--validation-fraction', type=float, default=.1)
+    p.add_argument('--validation-fraction', type=float,
+                   help='hold out this share of families instead of a token budget')
+    p.add_argument('--validation-tokens', type=int, default=DEFAULT_VALIDATION_TOKENS,
+                   help='hold out whole families until about this many tokens; the trainer only '
+                        'scores the first --validation-windows of them (default 130000)')
     p.add_argument('--keep-validation', type=Path,
                    help='earlier split whose validation families must stay in validation')
     args = p.parse_args(argv)
@@ -244,9 +281,11 @@ def main(argv=None):
         p.error('--input requires --license')
     if not args.input and args.license:
         p.error('--license applies only to --input')
+    budget = None if args.validation_fraction else args.validation_tokens
     manifest = (verify(args.output, args.stage) if args.check else
                 prepare(args.stage, args.output, args.input, args.license, args.validation_fraction,
-                        args.seed, previous_validation(args.keep_validation) if args.keep_validation else None))
+                        args.seed, previous_validation(args.keep_validation) if args.keep_validation else None,
+                        budget))
     print(json.dumps({k: manifest[k] for k in ('schema', 'counts', 'files')}, ensure_ascii=False))
 
 
