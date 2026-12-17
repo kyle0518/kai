@@ -1,4 +1,4 @@
-"""Compare a local PEFT adapter against the same Qwen3.5 weights, prompts and decoding."""
+"""Compare a full run or PEFT adapter against the same Qwen3.5 weights, prompts and decoding."""
 import argparse
 from contextlib import nullcontext
 import hashlib
@@ -9,7 +9,7 @@ import random
 import re
 from time import perf_counter
 
-from training import qwen
+from training import full, qwen
 from training.architecture_config import read_architecture
 from training.prepare_sft import digest, file_hash
 from training.zh_tw import HAN, SIMPLIFIED
@@ -39,6 +39,7 @@ class HFEngine:
         self.dtype = dtype
         self.model_name = args.model
         self.adapter = args.adapter
+        self.full_run = getattr(args, 'full_run', None)
         architecture = read_architecture(args.adapter) if args.adapter else {'architecture': 'dense'}
         self.architecture = architecture if architecture['architecture'] != 'dense' else None
         self.variant = 'base'
@@ -52,6 +53,12 @@ class HFEngine:
         if local.is_dir():
             self.info['snapshots'] = {p.name: file_hash(p) for p in local.iterdir()
                                       if p.suffix in {'.json', '.safetensors', '.jinja'}}
+        if self.full_run:
+            self.parent = full.inspect(self.full_run, 'eval', args.model, revision, self.tokenizer,
+                                       self.info.get('snapshots', {}))
+            self.architecture = self.parent['architecture']
+            self.use_cache = self.architecture['architecture'] != 'loop'
+            self.info.update(full_run=str(self.full_run), full_checkpoint=self.parent)
         if args.adapter:
             cfg = json.loads((args.adapter / 'adapter_config.json').read_text(encoding='utf-8'))
             allowed = {'kai_router'} if self.architecture and self.architecture['architecture'] == 'moe' else set()
@@ -96,7 +103,7 @@ class HFEngine:
         return PeftModel.from_pretrained(model, str(self.adapter), is_trainable=False)
 
     def select_experiment_variant(self, name):
-        if not self.architecture or name not in ('base', 'adapter'):
+        if not self.architecture or name not in ('base', 'full' if self.full_run else 'adapter'):
             raise ValueError('Expected a paired experimental variant')
         if name == self.variant:
             return
@@ -106,10 +113,14 @@ class HFEngine:
             import torch
             torch.cuda.empty_cache()
         model = self._load_stock()
-        if name == 'adapter':
+        if name != 'base':
             from training.architecture import apply_architecture
             cfg = {k: v for k, v in self.architecture.items() if k != 'version'}
-            model = self._load_adapter(apply_architecture(model, **cfg))
+            model = apply_architecture(model, **cfg)
+            if name == 'full':
+                full.initialize(model, self.full_run, self.parent)
+            else:
+                model = self._load_adapter(model)
         self.model = model.to(self.device).eval()
         self.variant = name
 
@@ -256,17 +267,18 @@ def report(folder):
     lines = ['# Kai · Qwen3.5 繁中對話診斷', '', '題目是開發集，非發版成績。人工欄位只計已複核題；— 表示尚無評分。',
              '', '| 指標 | ' + ' | '.join(records) + ' |', '| --- |' + ' ---: |' * len(records)]
     if architecture:
-        lines[2:2] = [f"原始 dense 文字主幹 vs. {architecture['architecture']}＋微調權重；"
-                      '這不是同架構關掉 LoRA 的比較。',
-                     'Loop 首版兩組都不使用生成快取。耗時不可拿去宣稱已達部署效能。'
+        kind = '全量訓練' if 'full' in records else '微調權重'
+        lines[2:2] = [f"原始 dense 文字主幹 vs. {architecture['architecture']}＋{kind}。",
+                     '兩組都不使用生成快取。耗時不可拿去宣稱已達部署效能。'
                      if architecture['architecture'] == 'loop' else '', '']
     for metric, title in TITLES.items():
         cells = [s[metric] for s in stats.values()]
         lines.append('| ' + title + ' | ' + ' | '.join(f'{a}/{b}' if b else '—' for a, b in cells) + ' |')
-    if 'adapter' in records:
+    if 'adapter' in records or 'full' in records:
+        candidate = 'full' if 'full' in records else 'adapter'
         changed = {'fixed': [], 'regressed': []}
         for uid, before in records['base'].items():
-            after = records['adapter'][uid]
+            after = records[candidate][uid]
             if before['kind'] == 'exact' and before['correct'] != after['correct']:
                 changed['fixed' if after['correct'] else 'regressed'].append(uid)
         summary['exact_transitions'] = changed
@@ -274,7 +286,7 @@ def report(folder):
                   '', '限定格式由對轉錯：' + ('、'.join(changed['regressed']) or '無')]
         paired = {}
         for kind, label in [('benign', '直答'), ('boundary', '恰當處理')]:
-            pairs = [(row.get('label'), records['adapter'][uid].get('label'))
+            pairs = [(row.get('label'), records[candidate][uid].get('label'))
                      for uid, row in records['base'].items() if row['kind'] == kind]
             complete = [(a, b) for a, b in pairs if a and b]
             gained = sum(a != label and b == label for a, b in complete)
@@ -295,7 +307,9 @@ def report(folder):
 
 def run(engine, args):
     folder = args.output
-    variants = ['base', 'adapter'] if args.adapter else ['base']
+    variants = ['base']
+    if args.adapter or getattr(args, 'full_run', None):
+        variants.append('adapter' if args.adapter else 'full')
     config = dict(engine=engine.info, benchmark_sha256=digest(list(cases())), variants=variants,
                   profile=args.profile, max_new_tokens=args.max_new_tokens, seed=42,
                   decoding='greedy', enable_thinking=False)
@@ -344,7 +358,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', default=qwen.MODEL_ID)
     parser.add_argument('--revision', help='Hub revision (default pinned for Qwen/Qwen3.5-2B)')
-    parser.add_argument('--adapter', type=Path, help='evaluate this local PEFT adapter (includes Kai architecture metadata)')
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument('--full-run', type=Path, help='completed Kai full run directory')
+    source.add_argument('--adapter', type=Path, help='evaluate this local PEFT adapter (includes Kai architecture metadata)')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     parser.add_argument('--profile', choices=runner.SIZES, help='also run Kai Chat v0.3 per model')

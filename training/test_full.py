@@ -130,3 +130,17 @@ class FullTests(unittest.TestCase):
         self.assertIn('layers.0.mlp.down_proj', c['signature']['quantization']['projections'])
         self.assertFalse(torch.equal(b['full']['model.layers.0.mlp.down_proj.weight'],
                                      c['full']['model.layers.0.mlp.down_proj.weight']))
+
+    def test_paired_evaluation_full_weights(self):
+        from evaluation import sft as evaluate
+        for name, flags in (('dense', []), ('loop', self.loop)):
+            self.train('sft', name, *flags)
+            out = self.root / (name + '-evaluation')
+            result = evaluate.main(['--device', 'cpu', '--model', str(self.model),
+                                    '--full-run', str(self.root / name), '--max-new-tokens', '1',
+                                    '--output', str(out)])
+            self.assertEqual(set(result['metrics']), {'base', 'full'})
+            self.assertEqual(result['architecture']['architecture'], name)
+            self.assertEqual(result['generation_use_cache'], name == 'dense')
+            self.assertEqual(len(list((out / 'full/cases').glob('*.json'))), 24)
+            self.assertIn('reviewed_transitions', result)
