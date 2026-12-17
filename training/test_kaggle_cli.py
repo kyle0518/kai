@@ -129,6 +129,25 @@ class BuildTests(unittest.TestCase):
                     missing.add(f'{name} -> .{module}')
         self.assertFalse(missing, f'packaged code misses relative imports: {sorted(missing)}')
 
+    def test_unpack_returns_the_code_the_notebook_runs(self):
+        self.build()
+        out = self.root / 'code'
+        with redirect_stdout(io.StringIO()):
+            cli.main(['unpack', '--job', str(self.target), '--output', str(out)])
+        self.assertEqual(sorted(str(f.relative_to(out)) for f in out.rglob('*') if f.is_file()),
+                         sorted(cli.RUNTIME))
+        for name in cli.RUNTIME:
+            self.assertEqual((out / name).read_bytes(), (cli.ROOT / name).read_bytes())
+        header = ''.join(self.read(cli.CODE_FILE)['cells'][0]['source'])
+        self.assertIn('unpack --job', header)
+        self.assertIn('`testuser/kai-gpu-smoke`', header)
+        plan = self.read('kai-plan.json')
+        plan['code_sha256'] = '0' * 64
+        (self.target / 'kai-plan.json').write_text(json.dumps(plan), encoding='utf-8')
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cli.main(['unpack', '--job', str(self.target), '--output', str(self.root / 'again')])
+        self.assertFalse((self.root / 'again').exists())
+
     def test_stage_data_can_be_rerun_in_the_same_folder(self):
         raw = self.root / 'prepared-rerun'
         with redirect_stdout(io.StringIO()):

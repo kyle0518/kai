@@ -221,6 +221,7 @@ python3 -m training.kaggle_cli build --stage cpt --mode train --kernel "$U/kai-c
 kaggle kernels push -p runs/job-cpt --accelerator NvidiaTeslaT4
 ```
 
+- 想知道 Notebook 實際跑什麼：`python3 -m training.kaggle_cli unpack --job runs/job-cpt --output /tmp/job-cpt-code`，解出 29 個檔案，與 repo 一字不差
 - 本機跑：`python3 -m training.cpt --architecture loop --train data/cpt/train.jsonl --validation data/cpt/validation.jsonl --output runs/cpt`
 - Adafactor，相對步長上限 `3e-4`，驗證最多 128 個視窗
 - 先看同一批正文的驗證 loss，再比「CPT＋SFT」與「相同預算的直接 SFT」
