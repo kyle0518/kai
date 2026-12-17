@@ -20,8 +20,9 @@
 <a id="start"></a>
 ## 先跑一個全量 Loop 更新步
 
-用 Kaggle 的 [`NvidiaTeslaT4`（兩張 T4）](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels.md)。單程序分層：第 0 卡放詞嵌入、輸出頭和前 5 層，第 1 卡放其餘 19 層。權重與梯度為 FP32，搭配 Adafactor、混合精度和 activation checkpointing。依配置估算兩張卡在 optimizer 更新時各至少需要 **7.83／8.14 GiB**，還沒算啟動值、暫存和 CUDA 本身。[估算依據](docs/training-decisions.md#memory)。
+用 Kaggle 的 [`NvidiaTeslaT4`（兩張 T4）](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels.md)。單程序分層：第 0 卡放詞嵌入、輸出頭和前 5 層，第 1 卡放其餘 19 層。權重與梯度為 FP32，搭配 Adafactor、混合精度和 activation checkpointing。依配置估算兩張卡在 optimizer 更新時各至少需要 **7.83／8.14 GiB**，還沒算啟動值、暫存和 CUDA 本身。[估算依據](docs/training-decisions.md#memory)
 
+估算不是實測：內建 seed 只有短句，`collate` 依批次內最長句補齊，所以跑 seed 量不到真實長度。分兩次跑，第一次確認通路，第二次才量真實情況。
 
 用 GitHub Codespaces 開啟本 repo 時，[開發容器](.devcontainer/devcontainer.json) 會安裝輕量 CLI 並跑離線測試；在終端機執行 `source .venv/bin/activate`。本機則在自己的 Python 3.12 環境執行。兩者都從 repo 根目錄開始。先登入 [Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md)；`U` 填 Kaggle 帳號，不一定等於 GitHub 帳號。以下輸出目錄都要用新的。
 
@@ -29,21 +30,40 @@
 python -m pip install -r training/requirements-cli.txt  # Codespaces 已安裝可略過
 kaggle auth login  # 已登入可略過
 U=YOUR_KAGGLE_USERNAME  # 換成你的 Kaggle 帳號（小寫）
+```
+
+**A. 通路檢查：種子資料、1 步、約三分鐘配額。** 確認雙卡分層、全量參數與 Loop 展開。
+
+```bash
 python -m training.kaggle_cli build --kernel "$U/kai-sft-check" \
   --method full --architecture loop --loop-init damped --output runs/smoke
 kaggle kernels push -p runs/smoke --accelerator NvidiaTeslaT4
 kaggle kernels status "$U/kai-sft-check"
-```
-
-`build` 只在本機打包，**`push` 才上傳並啟動**。只想存草稿，在 push 加 `--no-run`。內建 64 筆示範只驗通路，不代表可交付的模型。成功後：
-
-```bash
 kaggle kernels output "$U/kai-sft-check" -p runs/download
 cat runs/download/kai-sft-check/train/summary.json
 cat runs/download/kai-sft-check/train/run.json
 ```
 
-檢查 `summary.json` 的 `step=1`、監督 token 大於 0、loss 有限。`run.json` 要看到 `method=full`、`trainable_parameters=total_parameters`、`physical_layers=24`、`logical_layers=28` 和兩個 `partitions`。`metrics.jsonl` 的 `peak_allocated_per_gpu` 才是各卡 PyTorch 實測峰值。
+`build` 只在本機打包，**`push` 才上傳並啟動**；只想存草稿就加 `--no-run`。要看到 `step=1`、監督 token 大於 0、loss 有限；`run.json` 要有 `method=full`、`trainable_parameters=total_parameters`、`physical_layers=24`、`logical_layers=28` 和兩個 `partitions`。內建 64 筆示範只驗通路，不代表可交付的模型。
+
+**B. 真實情況：你自己的資料、2 步、真實長度。** 只有這一步會用你實際的序列長度與累積量記憶體，並真的寫出一次 checkpoint。需要先上傳自己的資料集（見「正式資料怎麼上傳？」）。
+
+```bash
+python -m training.kaggle_cli build --kernel "$U/kai-sft-real" --mode train \
+  --method full --architecture loop --loop-init damped \
+  --from-dataset "$U/kai-books" --max-length 1024 --gradient-accumulation 16 \
+  --max-steps 2 --save-every 1 --output runs/real
+kaggle kernels push -p runs/real --accelerator NvidiaTeslaT4 -t 3600
+kaggle kernels output "$U/kai-sft-real" -p runs/download
+ls -lh runs/download/kai-sft-real/train/checkpoint.pt
+```
+
+`metrics.jsonl` 每行有 `peak_allocated_per_gpu` 與 `supervised_tokens_per_second`，用這四個數字決定後續排程：
+
+1. 兩張卡的峰值都明顯低於 16 GiB。這是實測，不是估算；逼近上限就先降 `--max-length` 或 `--gradient-accumulation`。
+2. `checkpoint.pt` 約 7 GiB 且下載成功，代表 `/kaggle/working` 容得下原子替換需要的兩份。
+3. `supervised_tokens_per_second` 乘可用秒數再打八折，就是單次執行能跑的 token 上限。
+4. 下載回來的 checkpoint 能當 `--resume` 的輸入，中斷後才接得回去。
 
 每段的 `train/checkpoint.pt` 含全量 FP32 參數、optimizer 和續跑狀態，約 **7 GiB**。原子替換時暫時需要兩份空間。保留同層 `run.json`、`summary.json`，只讀自己信任的產物。GPU 不夠會報錯，不會偷偷切換 LoRA。
 
