@@ -1,4 +1,4 @@
-"""Adapter QAT for a llama.cpp Q4_0 CPU target. Only active in the explicit qat stage."""
+"""Full-model or adapter QAT for a llama.cpp Q4_0 CPU target. Only active in the explicit qat stage."""
 from types import MethodType
 
 import torch
@@ -88,3 +88,30 @@ def enable(model):
     model._kai_qat = True
     return dict(scheme='q4_0-f16-grid-ste-v1', block_size=BLOCK, adapted=active,
                 frozen=len(frozen), non_aligned=ignored, simulation='decoder-linear-weights-only')
+
+
+def full_forward(layer, x):
+    """Round the current trainable weight, never overwrite the FP32 master."""
+    return F.linear(x, StraightThrough.apply(layer.weight), layer.bias)
+
+
+def enable_full(model):
+    """One hook per physical decoder projection, including shared Loop weights."""
+    if not getattr(model, '_kai_full', False) or getattr(model, '_kai_qat', False):
+        raise ValueError('Expected a fresh full-training model')
+    active, ignored = [], []
+    for name, layer in model.model.named_modules():
+        if not isinstance(layer, torch.nn.Linear):
+            continue
+        if layer.in_features % BLOCK:
+            ignored.append(name)
+            continue
+        if not layer.weight.requires_grad or layer.weight.dtype != torch.float32:
+            raise ValueError(f'Expected a trainable FP32 weight for {name}')
+        layer.forward = MethodType(full_forward, layer)
+        active.append(name)
+    if not active:
+        raise ValueError('No Q4_0-compatible decoder projections')
+    model._kai_qat = True
+    return dict(scheme='full-q4_0-f16-grid-ste-v1', block_size=BLOCK, projections=active,
+                frozen=0, non_aligned=ignored, simulation='decoder-linear-weights-only')

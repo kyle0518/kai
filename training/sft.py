@@ -322,8 +322,8 @@ def train(args, stack):
         raise ValueError('Loop/MoE research prototypes require CUDA or CPU, not TPU')
     if not whole and settings['architecture'] != 'dense' and (args.stage != 'sft' or args.init_adapter):
         raise ValueError('Loop/MoE research prototypes must start from stock SFT')
-    if args.stage == 'qat' and (not args.init_adapter or args.device == 'tpu'):
-        raise ValueError('QAT needs an SFT or RL --init-adapter and CUDA/CPU')
+    if args.stage == 'qat' and (not (args.init_full or args.init_adapter) or args.device == 'tpu'):
+        raise ValueError('QAT needs an SFT or RL --init-full or --init-adapter and CUDA/CPU')
     if args.stage == 'cpt':
         from . import cpt, prepare_stage
         if args.init_adapter or args.init_full or args.device == 'tpu':
@@ -377,7 +377,7 @@ def train(args, stack):
         lineage.initialize(model, args.init_adapter, parent)
     if args.stage == 'qat':
         from . import qat
-        scheme = qat.enable(model)
+        scheme = qat.enable_full(model) if whole else qat.enable(model)
     optimizer = (full.optimizer(model, args.learning_rate) if whole else
                  torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
                                    lr=args.learning_rate, weight_decay=0., foreach=False))
