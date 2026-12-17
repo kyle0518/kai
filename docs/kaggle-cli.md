@@ -117,9 +117,9 @@ kaggle kernels push -p runs/kaggle/moe-smoke --accelerator NvidiaTeslaT4
 | `--stage` | Dataset schema | 上一段 `--from-kernel` | Adafactor 相對步長上限 |
 |---|---|---|---:|
 | `cpt` | `kai-cpt-v1` | 無 | 3e-4 |
-| `sft` | `kai-chat-sft-v1` | 可選 CPT，延續其架構 | 2e-4 |
+| `sft` | `kai-sft-dialogues` | 可選 CPT，延續其架構 | 2e-4 |
 | `rl` | `kai-rlvr-v1` | 必須是 SFT | 2e-5 |
-| `qat` | `kai-chat-sft-v1` | SFT 或 RL | 5e-5 |
+| `qat` | `kai-sft-dialogues` | SFT 或 RL | 5e-5 |
 
 - **Dataset 打包**：`stage-data --stage cpt` 和 `--stage rl` 使用各自的驗證器；`--stage qat` 讀 SFT 對話格式。掛載路徑支援 `/kaggle/input/SLUG`、`/kaggle/input/datasets/OWNER/SLUG`。用 `--from-dataset` 自動搜尋時，manifest 必須在資料集根目錄。
 - **跨階段**：`--from-kernel OWNER/SLUG` 掛載前一個 Notebook，支援 `/kaggle/input/SLUG` 和 `/kaggle/input/notebooks/OWNER/SLUG`，在其中尋找含 `checkpoint.pt` 的 `SLUG/train` 或 `train`。找不到、找到兩份、有自訂 `--working-output`，請改用下方的顯式路徑。要保留同層 `run.json` 和 `summary.json`，不能只帶 checkpoint 檔。
@@ -130,8 +130,8 @@ kaggle kernels push -p runs/kaggle/moe-smoke --accelerator NvidiaTeslaT4
 ```bash
 # 當預設掛載路徑不合時用這組。路徑換成你 Notebook 看見的實際目錄。
 python3 -m training.kaggle_cli build --kernel "$owner/kai-rl-explicit" \
-  --stage rl --mode train --dataset-source "$owner/kai-tasks" \
-  --data /kaggle/input/kai-tasks --kernel-source "$owner/kai-sft" \
+  --stage rl --mode train --dataset-source "$owner/kai-rl-tasks" \
+  --data /kaggle/input/kai-rl-tasks --kernel-source "$owner/kai-sft" \
   --init-full /kaggle/input/kai-sft/kai-sft/train \
   --max-steps 5 --output runs/kaggle/rl-explicit
 ```
