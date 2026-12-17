@@ -63,6 +63,9 @@ class BuildTests(unittest.TestCase):
             exec(compiled, {})
         self.assertEqual(len(calls), 1)
         self.assertNotIn(env['KAGGLE_KEY'], (self.target / cli.CODE_FILE).read_text(encoding='utf-8'))
+        # Rebuilding the same folder is allowed; a foreign file is not.
+        self.build()
+        (self.target / 'notes.txt').write_text('mine', encoding='utf-8')
         with self.assertRaises(SystemExit):
             self.build()
 
