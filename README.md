@@ -20,10 +20,11 @@
 <a id="start"></a>
 ## 先跑一個 GPU 更新步
 
-在 repo 根目錄執行。先登入 [Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md)；`U` 填 Kaggle 帳號，不一定等於 GitHub 帳號。以下輸出目錄都要用新的。
+用 GitHub Codespaces 開啟本 repo 時，[開發容器](.devcontainer/devcontainer.json) 會安裝輕量 CLI 並跑離線測試；在終端機執行 `source .venv/bin/activate`。本機則在自己的 Python 3.12 環境執行。兩者都從 repo 根目錄開始。先登入 [Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md)；`U` 填 Kaggle 帳號，不一定等於 GitHub 帳號。以下輸出目錄都要用新的。
 
 ```bash
-python -m pip install kaggle==2.2.5 six==1.17.0
+python -m pip install -r training/requirements-cli.txt  # Codespaces 已安裝可略過
+kaggle auth login  # 已登入可略過
 U=YOUR_KAGGLE_USERNAME  # 換成你的 Kaggle 帳號（小寫）
 python -m training.kaggle_cli build --kernel "$U/kai-sft-check" --output runs/smoke
 kaggle kernels push -p runs/smoke --accelerator NvidiaTeslaT4
