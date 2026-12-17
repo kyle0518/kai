@@ -6,7 +6,8 @@ from pathlib import Path
 from .architecture_config import ARCHITECTURE_FILE
 from .prepare_sft import file_hash
 
-PREVIOUS = {'sft': ('cpt',), 'rl': ('sft',), 'qat': ('sft', 'rl'), 'export': ('sft', 'rl', 'qat')}
+PREVIOUS = {'sft': ('cpt',), 'rl': ('sft',), 'edit': ('sft', 'rl'),
+            'qat': ('sft', 'rl', 'edit'), 'export': ('sft', 'rl', 'edit', 'qat')}
 
 
 def snapshot(model):
@@ -47,6 +48,8 @@ def inspect(adapter, stage, model, revision, tokenizer, snapshots):
         raise ValueError('Adapter configuration does not match its run')
     digest = file_hash(adapter / 'adapter_model.safetensors')
     summary = json.loads((adapter.parent / 'summary.json').read_text(encoding='utf-8'))
+    if origin == 'edit' and summary.get('accepted') is not True:
+        raise ValueError('Previous edit did not pass its retention controls')
     if summary.get('adapter_sha256', digest) != digest or summary['step'] <= summary['start_step']:
         raise ValueError('Previous stage is incomplete or its adapter changed')
     return dict(stage=origin, adapter_sha256=digest, config_sha256=file_hash(adapter / 'adapter_config.json'),

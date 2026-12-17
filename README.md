@@ -9,7 +9,7 @@
 | 要改善什麼 | 準備什麼 | 通過才往下走 |
 |---|---|---|
 | [01 繁中語感](#cpt) | 文章、段落 | 同一份 SFT 後，優於直接 SFT |
-| [02 對話](#sft) | 多輪問答 | 自然、聽懂更正，沒有多亂猜 |
+| [02 對話](#sft) | 多輪問答 | 自然、聽懂更正，沒有增加臆測 |
 | [03 答題正確率](#rl) | 可精確驗證的問答 | 新題答對率提升，不只訓練分數上升 |
 | [04 低位元品質](#qat) | 代表實際用法的對話 | 同格式下勝過直接量化 |
 | [05 CPU 推論](#cpu) | 選定的 adapter，不用新資料 | GGUF 實測品質、速度和記憶體合格 |
@@ -23,7 +23,7 @@
 在 repo 根目錄執行。先登入 [Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md)；`U` 填 Kaggle 帳號，不一定等於 GitHub 帳號。以下輸出目錄都要用新的。
 
 ```bash
-python -m pip install kaggle==2.2.5
+python -m pip install kaggle==2.2.5 six==1.17.0
 U=YOUR_KAGGLE_USERNAME  # 換成你的 Kaggle 帳號（小寫）
 python -m training.kaggle_cli build --kernel "$U/kai-sft-check" --output runs/smoke
 kaggle kernels push -p runs/smoke --accelerator NvidiaTeslaT4
@@ -228,7 +228,31 @@ kaggle kernels push -p runs/job-loop --accelerator NvidiaTeslaT4
 <a id="edit"></a>
 ## 研究選配 · 權重編輯
 
-**目的**：修正可重現的局部錯誤，而不是讓不相關的答案一起變。先留一份原始 adapter，再以同義改寫驗證修正，另用無關題監測副作用。頻繁變動的事實優先更新資料來源，不頻繁改權重。
+**目的**：只修正一類正常問題的誤拒或穩定的事實錯誤，避免改動無關能力。像每日庫存這種常變的事實，交給查詢工具，不用改權重。
+
+<details>
+<summary>準備修正集、保留集，做單層編輯與消融驗證</summary>
+
+先留下能重現錯誤的 dense SFT 或 RL adapter。兩份 JSONL 都沿用 02 的對話格式。**修正集**放已核對的正常回答及不同說法；**保留集**放模型原本答對、與修正目標無關的題目，各至少兩個獨立家族，每份最多 128 筆。另留完全沒用來選層或調參的題目做人評。
+
+```json
+{"family_id":"library-a","messages":[{"role":"user","content":"海角社區閱覽室星期一有開嗎？"},{"role":"assistant","content":"海角社區閱覽室週一休館。"}]}
+```
+
+```bash
+for d in fixes retain; do
+  python -m training.prepare_sft --input "private/$d.jsonl" --license "$RIGHTS"     --confirm-rights --reviewed --validation-fraction 0.25 --output "data/$d"
+done
+python -m training.edit --init-adapter runs/sft/adapter --layer 15   --data data/fixes --retain data/retain --steps 8 --max-relative-change 0.05   --output runs/edit-15
+```
+
+1. `--layer 15` 是零起算的候選，不是宣稱最佳。只更新該層輸出投影的 LoRA B，固定其他權重。從保留集訓練部分估計需保護的低維方向，將每次改動投影到其正交補空間，預設改動量不超過原 B 矩陣範數的 5%。
+2. 讀 `summary.json`：修正集驗證 NLL 要降低，保留集增加不能超過 0.01。再暫時撤下本次增量，`validation_ablated` 必須重現編輯前的結果。任何一項失敗都不輸出 adapter；通過才可把 `runs/edit-15/adapter` 交給 QAT 或匯出器。
+3. 用 `python -m evaluation.sft --device cuda --profile quick --adapter runs/edit-15/adapter --output runs/review-edit` 重跑，另比父版與編輯版的逐題輸出。NLL 是初篩，不代表已答對或完全無副作用。若有退步，直接換回未修改的父版。
+
+**與 abliteration 的差異**：這裡消融的是這一次局部編輯的增量，檢查效應可否逆轉；不是全模型移除拒答方向。正常題誤拒、資訊不足時亂猜及不當回覆要分開計分，不能用總拒答率代替品質。
+
+</details>
 
 ---
 
