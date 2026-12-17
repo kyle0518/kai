@@ -42,7 +42,7 @@ class EditTests(unittest.TestCase):
                 ('keep', ['幫我打招呼。', '你好嗎？', '嗨！', '早安！'], '你好！')]:
             path = root / f'{name}.jsonl'
             path.write_text(''.join(json.dumps(dict(instruction=q, output=target)) + '\n' for q in prompts))
-            prepare_sft.main(['--input', str(path), '--confirm-rights', '--license', 'test', '--reviewed',
+            prepare_sft.main(['--input', str(path), '--license', 'test', '--reviewed',
                               '--output', str(root / name)])
         common = ['--model', str(model), '--device', 'cpu']
         sft.main([*common, '--method', 'rslora', '--train', str(root / 'keep/train.jsonl'), '--validation',

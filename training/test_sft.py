@@ -73,7 +73,7 @@ class SFTTests(unittest.TestCase):
         source.write_text(json.dumps(dialogs), encoding='utf-8')
         with redirect_stdout(io.StringIO()):
             prepare_sft.main(['--input', str(source), '--license', 'test fixture',
-                              '--confirm-rights', '--reviewed', '--output', str(cls.data)])
+                              '--reviewed', '--output', str(cls.data)])
         cls.argv = ['--model', str(cls.snapshot), '--train', str(cls.data / 'train.jsonl'),
                     '--validation', str(cls.data / 'validation.jsonl'), '--device', 'cpu',
                     '--batch-size', '2', '--gradient-accumulation', '2', '--method', 'rslora', '--rank', '4']

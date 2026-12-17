@@ -43,7 +43,7 @@ python -m evaluation.sft --dry-run --profile quick
 ```bash
 python -m training.prepare_sft \
   --input data/authorized.jsonl --license "自有對話 v1，已取得訓練授權" \
-  --confirm-rights --sample-size 2000 --output data/review-v1
+  --sample-size 2000 --output data/review-v1
 ```
 
 預設只寫 `candidates.jsonl` 和 manifest。保留原檔，另複製成 `data/approved-v1.jsonl`，逐筆確認來源、口語自然度、事實、隱私及回答是否合適；移除不合格列，補上同源改寫的分組。若要更改對話可保留原候選 ID，管線會重新計算 ID，並用 `origin` 指回原候選的 ID、來源和列號。保存這一輪的審核 manifest 以對回來源。
@@ -51,7 +51,7 @@ python -m training.prepare_sft \
 ```bash
 python -m training.prepare_sft \
   --input data/approved-v1.jsonl --license "自有對話 v1，已取得訓練授權" \
-  --confirm-rights --reviewed --max-length 1024 --output data/sft-v2
+  --reviewed --max-length 1024 --output data/sft-v2
 python -m training.prepare_sft --check --output data/sft-v2
 ```
 
@@ -66,7 +66,7 @@ hf download lianghsun/tw-instruct-500k sample_500k.jsonl --repo-type dataset \
   --revision 6ccf638af64dc78fb840c970f2ea9509948f1378 --local-dir data/tw-instruct
 python -m training.prepare_sft \
   --tw-instruct data/tw-instruct/sample_500k.jsonl --sample-size 2000 \
-  --confirm-rights --accept-cc-by-nc-sa-4.0 --output data/review-tw
+  --accept-cc-by-nc-sa-4.0 --output data/review-tw
 ```
 
 會讀完整個約 1.16 GB 的 JSONL、驗證 [固定 SHA-256](../training/prepare_sft.py)，但只對抽到的列做篩選。審核時不要把教師生成內容當成已查證事實。`--tw-instruct` 一律只產候選，不直接開訓。審完另存新檔，再照自有資料步驟用 `--input`，`--license` 改填原作者、資料集、revision、實際適用條款及所做變更。自行保留原始來源與審核紀錄。

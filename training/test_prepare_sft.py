@@ -87,7 +87,7 @@ class PrepareTests(unittest.TestCase):
             stream.write('malformed\n')
         with self.assertRaises(SystemExit):
             self.cli('blocked', '--input', str(path))
-        rights = ['--license', 'test fixture', '--confirm-rights']
+        rights = ['--license', 'test fixture']
         folder = self.cli('review', '--input', str(path), *rights)
         self.assertTrue(prep.verify(folder)['review_required'])
         self.assertEqual(prep.verify(folder)['counts']['invalid_json'], 1)
@@ -99,7 +99,7 @@ class PrepareTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.cli('tw1', '--tw-instruct', str(path))
         with self.assertRaisesRegex(ValueError, 'Unexpected tw-instruct'):
-            self.cli('tw2', '--tw-instruct', str(path), '--sample-size', '2', '--confirm-rights',
+            self.cli('tw2', '--tw-instruct', str(path), '--sample-size', '2',
                      '--accept-cc-by-nc-sa-4.0')
 
     def test_seeded_sample_and_over_budget_filter(self):

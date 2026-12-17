@@ -118,7 +118,7 @@ kaggle kernels push -p runs/job-cpt --accelerator NvidiaTeslaT4
 
 ```bash
 python -m training.prepare_sft --input private/dialogues.jsonl \
-  --license "$RIGHTS" --confirm-rights --reviewed --output data/sft
+  --license "$RIGHTS" --reviewed --output data/sft
 stage_data sft kai-chat
 # 接 CPT 會繼承 Loop；直接做 Loop SFT 就把 --from-kernel "$U/kai-cpt" 換成 --architecture loop。
 python -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft" \
@@ -275,7 +275,7 @@ kaggle kernels push -p runs/job-dense --accelerator NvidiaTeslaT4
 ```bash
 for d in fixes retain; do
   python -m training.prepare_sft --input "private/$d.jsonl" --license "$RIGHTS" \
-    --confirm-rights --reviewed --validation-fraction 0.25 --output "data/$d"
+    --reviewed --validation-fraction 0.25 --output "data/$d"
 done
 python -m training.edit --init-adapter runs/sft/adapter --layer 15 \
   --data data/fixes --retain data/retain --steps 8 --max-relative-change 0.05 \
