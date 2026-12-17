@@ -12,7 +12,7 @@ from .prepare_sft import CONTROL, PRIVATE, file_hash
 from .zh_tw import HAN, SIMPLIFIED
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_RULES = ROOT / 'training/rules/presets/ebook.txt'
+DEFAULT_RULES = ROOT / 'training/rules/non_prose.txt'
 
 # Structural rules: they hold for any source, so they stay in code.
 PERCENT = re.compile(r'^\d+(?:\.\d+)?\s*%$')
@@ -187,8 +187,8 @@ def main(argv=None):
     p.add_argument('--output', type=Path, help='new JSONL file to write')
     p.add_argument('--manifest', type=Path, help='optional path for the JSON manifest')
     p.add_argument('--rules', type=Path, action='append',
-                   help='your rule file; replaces the bundled preset. One regex per line, '
-                        'prefix search: for substring match')
+                   help='rule file to use instead of training/rules/non_prose.txt; repeatable. '
+                        'One regex per line, prefix search: for substring match')
     p.add_argument('--min-han-ratio', type=float, default=0.3,
                    help='drop a paragraph when fewer than this share of its characters are Han')
     p.add_argument('--dedup-min', type=int, default=45,

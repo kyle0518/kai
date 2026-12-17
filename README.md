@@ -109,7 +109,7 @@ ls -lh runs/download/kai-sft-real/train/checkpoint.pt
 
 它移除頁碼、章節標記、目錄、封面、版權與出版資訊、網址、跨頁重複段落、簡體段；保留 `「對。」` 這種短對話。每個 `.txt` 成為一篇文件，也是一個 `family_id`。
 
-規則是你要維護的檔案，一行一條，`#` 開頭是註解：
+規則是 `training/rules/non_prose.txt`，一行一條，`#` 開頭是註解：
 
 ```
 封面                      整行等於「封面」才丟
@@ -117,9 +117,9 @@ search: 第\s*\d+\s*頁      整行任何位置出現就丟
 short: search: 下一頁      同上，但只判 80 字以內的短行
 ```
 
-專案只先給一份起點：`training/rules/presets/ebook.txt`，涵蓋電子書匯出的閱讀器介面、頁碼、版權頁。不帶 `--rules` 時用它。
+要丟什麼就加什麼。現有內容是電子書匯出的閱讀器介面、頁碼、版權頁。
 
-要自己的規則，抄一份到 `training/rules/`（例如 `training/rules/zh-hant.txt`），改內容，再帶 `--rules training/rules/zh-hant.txt`。**給了 `--rules` 就只讀你給的檔案，起點不會一起載入**；要兩份同時生效就重複給 `--rules`，或把內容併進同一份。換一種來源（網頁、字幕、逐字稿、OCR）時起點通常不適用，直接寫自己的。規則檔的 SHA-256 會寫進 manifest。
+換一份規則：`--rules 你的.txt`，可重複；給了就只讀指定的檔案，不併入 `non_prose.txt`。規則檔的 SHA-256 會寫進 manifest。
 
 ```bash
 IN=data/zh-tw/raw
@@ -133,7 +133,7 @@ python3 -m training.clean_text --input "$IN" --output "$OUT" \
 python3 -m training.clean_text --output "$OUT" --check
 ```
 
-`--check` 不記得建檔用了哪份規則，要帶同樣的 `--rules`；不然它拿起點那份重判，會把你自己決定保留的段落報成殘留。沒帶 `--rules` 建檔就沒這問題。兩個子目錄不要放同名的 `.txt`，否則直接報錯。
+`--check` 不記得建檔用了哪份規則，帶了 `--rules` 就要再帶一次；不然會拿 `non_prose.txt` 重判，把你自己決定保留的段落報成殘留。兩個子目錄不要放同名的 `.txt`，否則直接報錯。
 
 `files` 與 `documents` 必須相等；不相等代表有檔案被整篇丟掉，`dropped` 會列出原因。`--output` 不接受已存在的檔名，換一批資料就換一個新檔名。這一步不記錄授權。
 
