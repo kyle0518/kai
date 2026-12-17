@@ -1,6 +1,6 @@
 # Kai：Qwen3.5-2B 對話微調
 
-[階段計畫與參數](stages/02-sft.md) · [資料及評估](sft-data-eval.md) · [訓練入口](../training/sft.py)
+[階段計畫與參數](stages/02-sft.md) · [資料及評估](sft-data-eval.md) · [訓練入口](../training/train.py)
 
 已登入 Kaggle CLI、想直接推私人 Notebook？請走 [自動打包與提交](kaggle-cli.md)。這一頁是手動在 Notebook 操作的對照指引。
 

@@ -5,9 +5,11 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from . import kaggle_cli as cli
 from . import prepare_sft
@@ -109,6 +111,20 @@ class BuildTests(unittest.TestCase):
                                 'payload = bytes([42])')
         with patch('subprocess.run', side_effect=AssertionError), self.assertRaisesRegex(ValueError, 'checksum'):
             exec(compile(source, '<tampered Notebook>', 'exec'), {})
+
+    def test_packaged_code_covers_every_relative_import(self):
+        archive = cli.package_code()
+        names = set(ZipFile(io.BytesIO(archive)).namelist())
+        self.assertIn('training/train.py', names)
+        pattern = re.compile(r'^\s*from\s+\.(\w+)\s+import', re.M)
+        missing = set()
+        for name in sorted(n for n in names if n.endswith('.py')):
+            source = ZipFile(io.BytesIO(archive)).read(name).decode('utf-8')
+            for module in pattern.findall(source):
+                here = Path(name).parent
+                if not {(here / f'{module}.py'), (here / module / '__init__.py')} & {Path(n) for n in names}:
+                    missing.add(f'{name} -> .{module}')
+        self.assertFalse(missing, f'packaged code misses relative imports: {sorted(missing)}')
 
     def test_stage_data_can_be_rerun_in_the_same_folder(self):
         raw = self.root / 'prepared-rerun'

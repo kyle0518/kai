@@ -25,7 +25,7 @@ RUNTIME = (
     'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/rl.py', 'training/qat.py',
     'training/kaggle_job.py', 'training/architecture.py', 'training/architecture_config.py',
     'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
-    'training/requirements-sft.txt', 'training/sft.py', 'training/sft_seed.json', 'training/zh_tw.py',
+    'training/requirements-sft.txt', 'training/train.py', 'training/sft_seed.json', 'training/zh_tw.py',
     'evaluation/engine.py', 'evaluation/grading.py', 'evaluation/profiles.py',
     'evaluation/report.py', 'evaluation/runner.py', 'evaluation/sft.py', 'evaluation/smoke.py',
     'evaluation/benchmarks/__init__.py', 'evaluation/benchmarks/chat.py',
