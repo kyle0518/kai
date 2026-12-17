@@ -36,7 +36,7 @@ class RuleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r'bad\.txt:3'):
             clean_text.load_rules([path])
 
-    def test_bundled_rules_cover_non_prose_lines(self):
+    def test_preset_covers_ebook_non_prose_lines(self):
         rules = clean_text.load_rules([clean_text.DEFAULT_RULES])
         for junk in ('閱讀方向', '輕觸顯示/ 隱藏工具列', '封面', '章節 1', '返回 NaN%', '譯者簡介',
                      '出版者：木馬文化', '本書由日本講談社正式授權，版權所有，未經同意不得翻印。'):
@@ -107,7 +107,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(row['doc_id'], row['family_id'])
         self.assertNotIn('閱讀方向', row['text'])
         self.assertIn('「對。」', row['text'])
-        self.assertEqual(report['rules'][0]['file'], 'non_prose.txt')
+        self.assertEqual(report['rules'][0]['file'], 'ebook.txt')
         self.assertEqual(len(report['rules'][0]['sha256']), 64)
 
     def test_page_overlap_duplicates_are_dropped_once(self):
@@ -135,7 +135,7 @@ class BuildTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Duplicate document names'):
             self.build()
 
-    def test_own_rules_replace_the_defaults_when_asked(self):
+    def test_only_the_given_rules_apply(self):
         own = self.root / 'own.txt'
         own.write_text('閱讀方向\n', encoding='utf-8')
         self.doc('己.txt', ['閱讀方向', '封面', '第一段正常的正文內容，說明後續的行程。',
@@ -146,6 +146,17 @@ class BuildTests(unittest.TestCase):
         self.assertIn('封面', row['text'], 'bundled rules must not apply when only own rules are loaded')
         self.assertNotIn('閱讀方向', row['text'])
         self.assertEqual(report['rules'][0]['file'], 'own.txt')
+
+    def test_cli_rules_replace_the_preset(self):
+        own = self.root / 'cli-own.txt'
+        own.write_text('閱讀方向\n', encoding='utf-8')
+        self.doc('辛.txt', ['閱讀方向', '封面', '第一段正常的正文內容，說明後續的行程。',
+                           '第二段正常的正文內容，補上結尾與注意事項。'])
+        clean_text.main(['--input', str(self.raw), '--output', str(self.root / 'cli.jsonl'),
+                         '--rules', str(own)])
+        row = json.loads((self.root / 'cli.jsonl').read_text(encoding='utf-8'))
+        self.assertIn('封面', row['text'], 'the preset must not be loaded once --rules is given')
+        self.assertNotIn('閱讀方向', row['text'])
 
     def test_verify_rejects_a_paragraph_that_was_never_cleaned(self):
         self.doc('庚.txt', ['一段正文。', '第二段正文。', '第三段正文。'])
