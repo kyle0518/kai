@@ -294,7 +294,7 @@ def train_job(python, cfg, data, out, env):
             raise ValueError('Architecture mismatch with the parent full run')
         if cfg['loop_init'] is not None and cfg['loop_init'] != previous['loop_init']:
             raise ValueError('Loop initialization mismatch with the parent full run')
-    module = 'training.rl' if rl else 'training.sft'
+    module = 'training.rl' if rl else 'training.train'
     if rl:
         args = ['--data', data, '--group-size', cfg['group_size'], '--max-new-tokens', cfg['max_new_tokens']]
     else:

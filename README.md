@@ -266,7 +266,7 @@ python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-s
 kaggle kernels push -p runs/job-sft --accelerator NvidiaTeslaT4
 ```
 
-- 本機跑：`python3 -m training.sft --train data/sft/train.jsonl --validation data/sft/validation.jsonl --init-full runs/cpt --output runs/sft`
+- 本機跑：`python3 -m training.train --train data/sft/train.jsonl --validation data/sft/validation.jsonl --init-full runs/cpt --output runs/sft`
 - Adafactor，相對步長上限 `2e-4`，先用 batch 1
 - 比較時用不同 Notebook 名稱與輸出目錄
 - `--evaluate` 跑固定診斷，不含額外 Kai Chat quick 題；詳見 [資料與評測規格](docs/sft-data-eval.md)
@@ -335,7 +335,7 @@ python3 -m training.kaggle_cli build --stage qat --mode train --kernel "$U/kai-q
 kaggle kernels push -p runs/job-qat --accelerator NvidiaTeslaT4
 ```
 
-跳過 RL 就改接 `"$U/kai-sft"`。本機入口 `python3 -m training.sft --stage qat --train data/sft/train.jsonl --validation data/sft/validation.jsonl --init-full runs/rl --output runs/qat`。
+跳過 RL 就改接 `"$U/kai-sft"`。本機入口 `python3 -m training.train --stage qat --train data/sft/train.jsonl --validation data/sft/validation.jsonl --init-full runs/rl --output runs/qat`。
 
 全量模式每次前向把符合條件的 decoder 線性層按 32 個權重一組模擬 Q4_0，反向用 STE 傳回梯度，更新所有文字參數。詞嵌入、輸出頭及不對齊的矩陣仍參與訓練，但不模擬 Q4_0。不能用訓練 loss 代替 GGUF 測試。對照組必須從相同父權重、相同量化配方匯出。
 

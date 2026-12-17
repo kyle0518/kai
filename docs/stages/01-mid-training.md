@@ -14,7 +14,7 @@
 | 已有 1B v2 | 把成品解壓到 `data/zh-tw/prepared/kai-zh-hant-1b-v2/`，跑 `python3 -m training.refill --check` 和 `python3 -m training.preview --v2 --count 3` | `manifest.json`、`train.u32`、`validation.u32` 和兩份 Parquet 索引 |
 | 重建 1B v2 | 依 [v1 重建](../corpus-1b.md#重建)和 [v2 清理步驟](../corpus-1b-v2.md#操作)逐步執行，不把 1B 重建排成 SFT 的必要條件 | 固定來源、原版分詞器、暫存與磁碟空間 |
 
-**只想先把 2B 聊天跑起來：** 跳到 [02 SFT](02-sft.md)，不要把 `.u32` 餵給 `training.sft`。
+**只想先把 2B 聊天跑起來：** 跳到 [02 SFT](02-sft.md)，不要把 `.u32` 餵給 `training.train`。
 
 ## 選配：外接 2B-Base 續訓後交接到 SFT
 
@@ -27,7 +27,7 @@
 以已準備 [02 的對話資料](02-sft.md) 和剛匯出的本機副本實跑交接預檢：
 
 ```bash
-python3 -m training.sft --model /path/to/2b-midtrain-chat-snapshot \
+python3 -m training.train --model /path/to/2b-midtrain-chat-snapshot \
   --train data/sft-v1/train.jsonl --validation data/sft-v1/validation.jsonl \
   --max-length 512 --dry-run
 ```
@@ -62,7 +62,7 @@ python3 -m training.audit --v2 --count 3000
 
 ## 3. 先小後大的訓練計畫
 
-以下是建議的**起始實驗**，不是官方最佳參數，也不是 `training.sft` 的正文模式。這組 Base 研究請用外部 causal-LM 入口，對正文有效位置做 next-token loss；不套對話遮罩。兩篇文章間加 EOS 仍不會隔離注意力；首輪使用單文件切片與 padding mask，確認跨文件遮罩有測試後才啟用 packing。
+以下是建議的**起始實驗**，不是官方最佳參數，也不是 `training.train` 的正文模式。這組 Base 研究請用外部 causal-LM 入口，對正文有效位置做 next-token loss；不套對話遮罩。兩篇文章間加 EOS 仍不會隔離注意力；首輪使用單文件切片與 padding mask，確認跨文件遮罩有測試後才啟用 packing。
 
 - **資源試跑**：單裝置先測 context 512、micro-batch 1、累積 8 次；量測熱身後至少 30 個更新，記錄有效 tokens/s、峰值記憶體、編譯時間、儲存和還原耗時。先試可回退的低秩文本 adapter，不在未知記憶體上預承諾全參數訓練。若合併 adapter，再次核對同精度合併前後 logits，留一份未合併版本。
 - **先算上限**：可用 token ≈ 穩態有效 tokens/s ×（可用秒數 − 載入、編譯、驗證與存檔秒數）× 0.8；下調到完整更新步數。先測 0.25M 或預算上限較小者；有改善才考慮 1M → 4M。這些是診斷層級，不假設能在單次 Kaggle 執行完整語料。

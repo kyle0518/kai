@@ -288,7 +288,7 @@ def prepare(args):
     length_check = None
     if args.max_length:
         from . import qwen
-        from .sft import encode
+        from .train import encode
 
         tok = qwen.load_tokenizer(args.tokenizer)
         def length_check(turns):
