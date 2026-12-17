@@ -81,7 +81,7 @@ class QATTests(unittest.TestCase):
         tiny_model(snapshot)
         data = root / 'sft'
         prepare_sft.main(['--output', str(data)])
-        common = ['--model', str(snapshot), '--device', 'cpu', '--train', str(data / 'train.jsonl'),
+        common = ['--method', 'rslora', '--model', str(snapshot), '--device', 'cpu', '--train', str(data / 'train.jsonl'),
                   '--validation', str(data / 'validation.jsonl'), '--gradient-accumulation', '1',
                   '--max-steps', '1']
         with self.assertRaisesRegex(ValueError, 'init-adapter'):

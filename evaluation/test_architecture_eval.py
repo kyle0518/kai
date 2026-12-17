@@ -35,7 +35,7 @@ class ArchitectureEvaluationTests(unittest.TestCase):
             for kind, config in [('loop', ('--loop-repeats', '2')), ('moe', ('--moe-experts', '2'))]:
                 with self.subTest(architecture=kind):
                     trained, results = root / kind, root / ('eval-' + kind)
-                    sft.main(['--model', str(snapshot), '--device', 'cpu', '--rank', '4',
+                    sft.main(['--model', str(snapshot), '--device', 'cpu', '--method', 'rslora', '--rank', '4',
                               '--train', str(data / 'train.jsonl'),
                               '--validation', str(data / 'validation.jsonl'),
                               '--architecture', kind, '--architecture-layers', '0', *config,

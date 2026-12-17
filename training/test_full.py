@@ -30,7 +30,7 @@ class FullTests(unittest.TestCase):
 
     def train(self, stage, name, *args):
         data = self.root / ('cpt' if stage == 'cpt' else 'sft')
-        return sft.main(['--method', 'full', '--model', str(self.model), '--device', 'cpu',
+        return sft.main(['--model', str(self.model), '--device', 'cpu',
                          '--stage', stage, '--train', str(data / 'train.jsonl'),
                          '--validation', str(data / 'validation.jsonl'), '--max-steps', '1',
                          '--batch-size', '1', '--gradient-accumulation', '1',

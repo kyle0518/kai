@@ -45,7 +45,7 @@ class EditTests(unittest.TestCase):
             prepare_sft.main(['--input', str(path), '--confirm-rights', '--license', 'test', '--reviewed',
                               '--output', str(root / name)])
         common = ['--model', str(model), '--device', 'cpu']
-        sft.main([*common, '--train', str(root / 'keep/train.jsonl'), '--validation',
+        sft.main([*common, '--method', 'rslora', '--train', str(root / 'keep/train.jsonl'), '--validation',
                   str(root / 'keep/validation.jsonl'), '--max-steps', '1', '--output', str(base)])
         source = base / 'adapter/adapter_model.safetensors'
         digest = prepare_sft.file_hash(source)

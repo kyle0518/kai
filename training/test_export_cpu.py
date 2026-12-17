@@ -59,7 +59,7 @@ class ExportTests(unittest.TestCase):
             tiny_model(Path(model))
         data, run = self.root / 'data', self.root / 'run'
         prepare_sft.main(['--output', str(data)])
-        sft.main(['--model', model, '--device', 'cpu', '--train', str(data / 'train.jsonl'),
+        sft.main(['--method', 'rslora', '--model', model, '--device', 'cpu', '--train', str(data / 'train.jsonl'),
                   '--validation', str(data / 'validation.jsonl'), '--gradient-accumulation', '1',
                   '--max-steps', '1', '--output', str(run)])
         hf = self.root / 'merged'

@@ -40,7 +40,7 @@ class TransferTests(unittest.TestCase):
         prepare_stage.prepare('cpt', self.root / 'cpt')
         prepare_sft.main(['--output', str(self.root / 'sft')])
         self.common = ['--model', str(self.snapshot), '--device', 'cpu', '--batch-size', '1',
-                       '--gradient-accumulation', '1', '--rank', '4', '--max-steps', '1']
+                       '--gradient-accumulation', '1', '--method', 'rslora', '--rank', '4', '--max-steps', '1']
 
     def run_stage(self, stage, name, *args):
         folder = self.root / ('cpt' if stage == 'cpt' else 'sft')

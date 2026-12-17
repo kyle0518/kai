@@ -76,7 +76,7 @@ class SFTTests(unittest.TestCase):
                               '--confirm-rights', '--reviewed', '--output', str(cls.data)])
         cls.argv = ['--model', str(cls.snapshot), '--train', str(cls.data / 'train.jsonl'),
                     '--validation', str(cls.data / 'validation.jsonl'), '--device', 'cpu',
-                    '--batch-size', '2', '--gradient-accumulation', '2', '--rank', '4']
+                    '--batch-size', '2', '--gradient-accumulation', '2', '--method', 'rslora', '--rank', '4']
 
     def test_projection_matches_full_shifted_loss_and_excludes_history(self):
         import torch
