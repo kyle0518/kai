@@ -109,7 +109,7 @@ ls -lh runs/download/kai-sft-real/train/checkpoint.pt
 
 它移除頁碼、章節標記、目錄、封面、版權與出版資訊、網址、跨頁重複段落、簡體段；保留 `「對。」` 這種短對話。每個 `.txt` 成為一篇文件，也是一個 `family_id`。
 
-規則寫在 `training/rules/ebook.txt`，一行一條，`#` 開頭是註解：
+規則寫在 `training/rules/non_prose.txt`，一行一條，`#` 開頭是註解：
 
 ```
 封面                      整行等於「封面」才丟
@@ -117,7 +117,7 @@ search: 第\s*\d+\s*頁      整行任何位置出現就丟
 short: search: 下一頁      同上，但只判 80 字以內的短行
 ```
 
-內建那份是電子書樣板。網頁、字幕、逐字稿、OCR 的樣板不同，要另寫一份：`--rules` 追加，`--no-default-rules` 只用自己那份。規則檔的 SHA-256 會寫進 manifest。
+內建那份只管電子書匯出的三類非正文：閱讀器介面、頁碼、版權頁。網頁、字幕、逐字稿、OCR 的樣板不同，要另寫一份：`--rules` 追加，`--no-default-rules` 只用自己那份。規則檔的 SHA-256 會寫進 manifest。
 
 ```bash
 IN=data/zh-tw/raw
