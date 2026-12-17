@@ -97,7 +97,7 @@ ls -lh runs/download/kai-sft-real/train/checkpoint.pt
 
 `doc_id` 必填。同篇節錄用同一 ID；不同版本或近似內容用同一 `family_id`。短於 12 個漢字、可疑個資、控制符、明顯簡體及重複文章會被過濾。從原始正文重新分詞，不沿用舊版 `.u32`。每篇獨立，以 `<|endoftext|>` 分界，切窗時重疊一個上下文 token，不重複計算標籤。
 
-**TXT 進 CPT 前先過 `clean_text`。** 它不假設來源，處理的是「匯出或抓取順手帶進來的樣板」：頁碼與章節標記、目錄與封面、版權與出版資訊、網址、跨頁重複段落、簡體段。它保留 `「對。」` 這類短對話，並把每個 `.txt` 綁成一個 `family_id`，切分時整個檔案歸同一邊。
+**TXT 進 CPT 前先過 `clean_text`。** 它按規則檔移除樣板：頁碼與章節標記、目錄與封面、版權與出版資訊、網址、跨頁重複段落、簡體段；保留 `「對。」` 這類短對話。每個 `.txt` 綁成一個 `family_id`，切分時整個檔案歸同一邊。
 
 樣板規則放在 `training/rules/export-boilerplate.txt`，一行一條正則，`#` 開頭是註解：
 
@@ -105,7 +105,7 @@ ls -lh runs/download/kai-sft-real/train/checkpoint.pt
 - `search:` → 整行任何位置出現就丟
 - `short:` → 只比對 80 字以內的短行，可與 `search:` 疊加
 
-內建那份是電子書匯出檔的樣板。換成網頁、字幕、逐字稿或 OCR 就自己寫一份，用 `--rules 你的檔案` 追加，或 `--no-default-rules` 只用自己的。規則檔的 SHA-256 會寫進 manifest，事後查得到當時用了哪一版。
+內建那份只涵蓋電子書匯出檔的樣板。來源是網頁、字幕、逐字稿或 OCR 時，這些規則大多不會命中，要自己寫一份，用 `--rules 你的檔案` 追加，或 `--no-default-rules` 只用自己的。規則檔的 SHA-256 會寫進 manifest，事後查得到當時用了哪一版。
 
 ```bash
 find data/zh-tw/raw -name '*.txt' | wc -l   # 檔名就是 doc_id，子目錄不可有同名檔
