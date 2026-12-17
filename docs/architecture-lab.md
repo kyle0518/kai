@@ -20,10 +20,10 @@ Loop Transformer 在第一段開啟，後面繼承，主線是文字全量更新
 data=data/sft-v2
 common=(--train "$data/train.jsonl" --validation "$data/validation.jsonl"
         --device cuda --max-steps 1 --max-length 512 --gradient-accumulation 1 --seed 42)
-python3 -m training.sft "${common[@]}" --output runs/arch-dense-smoke
-python3 -m training.sft "${common[@]}" --architecture loop \
+python3 -m training.train "${common[@]}" --output runs/arch-dense-smoke
+python3 -m training.train "${common[@]}" --architecture loop \
   --architecture-layers 8,9,10,11 --loop-repeats 2 --output runs/arch-loop-smoke
-python3 -m training.sft "${common[@]}" --method rslora --architecture moe \
+python3 -m training.train "${common[@]}" --method rslora --architecture moe \
   --architecture-layers 11 --moe-experts 2 --output runs/arch-moe-smoke
 ```
 

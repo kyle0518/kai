@@ -150,7 +150,7 @@ class KaggleJobTests(unittest.TestCase):
         self.assertGreater(record['training']['supervised_tokens_this_run'], 0)
         self.assertEqual([c[2] for c in commands],
                          ['training.prepare_sft', 'training.prepare_sft',
-                          'training.sft', 'training.sft', 'evaluation.sft'])
+                          'training.train', 'training.train', 'evaluation.sft'])
         out = Path(cfg['output'])
         self.assertEqual({p.name for p in out.iterdir()}, {'train', 'eval', 'job.json'})
         adapter = out / 'train/adapter'

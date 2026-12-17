@@ -39,8 +39,8 @@ python3 -m training.prepare_sft --output /kaggle/working/sft-v1 --check
 set -e
 python3 -m pip install -r training/requirements-sft.txt
 python -c 'import torch; assert torch.cuda.is_available(); print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(), torch.cuda.mem_get_info())'
-python3 -m training.sft --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl --dry-run --max-length 256
-python3 -m training.sft \
+python3 -m training.train --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl --dry-run --max-length 256
+python3 -m training.train \
   --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl \
   --output /kaggle/working/kai-gpu-smoke --device cuda \
   --max-steps 1 --max-length 256 --gradient-accumulation 1
@@ -57,8 +57,8 @@ py=/tmp/kai-tpu-env/bin/python
 "$py" -m pip install torch==2.12.0 --index-url https://download.pytorch.org/whl/cpu
 "$py" -m pip install torch_tpu==0.3.0 libtpu==0.0.54 -r training/requirements-sft.txt
 "$py" -c 'import torch, torch_tpu; print(torch.__version__, torch.tpu.get_device_properties()); print(torch.ones(1, device="tpu", dtype=torch.bfloat16).cpu())'
-"$py" -m training.sft --help
-"$py" -m training.sft \
+"$py" -m training.train --help
+"$py" -m training.train \
   --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl \
   --output /kaggle/working/kai-tpu-smoke --method rslora --device tpu \
   --max-steps 1 --max-length 256 --gradient-accumulation 1
@@ -72,7 +72,7 @@ py=/tmp/kai-tpu-env/bin/python
 
 ```bash
 set -e
-python3 -m training.sft \
+python3 -m training.train \
   --train /kaggle/working/sft-v1/train.jsonl \
   --validation /kaggle/working/sft-v1/validation.jsonl \
   --device cuda --max-length 256 --gradient-accumulation 1 --max-steps 2 \
@@ -91,9 +91,9 @@ set -e
 data=/kaggle/working/sft-v2
 run=/kaggle/working/kai-sft-v2
 python3 -m training.prepare_sft --check --output "$data"
-python3 -m training.sft --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
+python3 -m training.train --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
   --max-length 512 --dry-run
-python3 -m training.sft --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
+python3 -m training.train --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
   --device cuda --output "$run" --max-length 512 --epochs 1 \
   --method full --learning-rate 2e-4 \
   --batch-size 1 --gradient-accumulation 16 --save-every 50

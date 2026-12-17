@@ -3,7 +3,7 @@ from array import array
 import json
 from tempfile import TemporaryFile
 
-from .sft import Example
+from .train import Example
 
 
 def windows(tokens, limit):
@@ -58,6 +58,6 @@ class Corpus:
 
 
 if __name__ == '__main__':
-    from .sft import main
+    from .train import main
     import sys
     main([*sys.argv[1:], '--stage', 'cpt'])

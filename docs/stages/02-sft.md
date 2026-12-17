@@ -8,9 +8,9 @@
 
 | 要做什麼 | 入口 | 成功時會得到什麼 |
 |---|---|---|
-| 檢查 CLI 與資料 | `python3 -m training.sft --help`；準備資料後加 `--dry-run` | 只載入 tokenizer，不下載底模權重；列出兩個 split 的樣本數、監督 token 數、最長序列。 |
+| 檢查 CLI 與資料 | `python3 -m training.train --help`；準備資料後加 `--dry-run` | 只載入 tokenizer，不下載底模權重；列出兩個 split 的樣本數、監督 token 數、最長序列。 |
 | 第一次在 Kaggle 更新 | [GPU smoke](../kaggle-sft.md#gpu-smoke)；TPU 僅 [rsLoRA 實驗](../kaggle-sft.md#tpu-smoke) | 一次 optimizer 更新、有限 loss、可重載的全量 `checkpoint.pt`；不是品質驗收。 |
-| 同設定恢復訓練 | `python3 -m training.sft … --resume 上次的checkpoint.pt` | 恢復全量權重、Adafactor、scaler 與資料進度，沿用原設定並寫到新目錄。 |
+| 同設定恢復訓練 | `python3 -m training.train … --resume 上次的checkpoint.pt` | 恢復全量權重、Adafactor、scaler 與資料進度，沿用原設定並寫到新目錄。 |
 | 正式 2B 對話 SFT | [完整 SFT 指令](../kaggle-sft.md#full-sft) | 用已審核的資料跑一整個 epoch，輸出可供 04 階段比較的全量 run。 |
 
 `--train` 與 `--validation` 必須指向同一批 `train.jsonl` 和 `validation.jsonl`；同層需有 `manifest.json`。先 import 套件與檢查硬體，再使用 GPU/TPU 配額，不要直接從正式訓練開始。
@@ -36,17 +36,17 @@
 ```bash
 python3 -m training.prepare_sft --output data/sft-v1
 args=(--train data/sft-v1/train.jsonl --validation data/sft-v1/validation.jsonl)
-python3 -m training.sft "${args[@]}" --dry-run         # 只需 tokenizer
+python3 -m training.train "${args[@]}" --dry-run         # 只需 tokenizer
 python3 -m unittest training.test_full training.test_sft                 # 隨機小模型，離線
 
 # GPU：用同一份資料做中斷恢復測試。max-steps 是絕對步數上限。
-python3 -m training.sft "${args[@]}" --device cuda --output runs/pilot-1 \
+python3 -m training.train "${args[@]}" --device cuda --output runs/pilot-1 \
   --max-length 256 --gradient-accumulation 1 --max-steps 1
-python3 -m training.sft "${args[@]}" --device cuda --output runs/pilot-2 \
+python3 -m training.train "${args[@]}" --device cuda --output runs/pilot-2 \
   --max-length 256 --gradient-accumulation 1 --max-steps 2 --resume runs/pilot-1/checkpoint.pt
 
 # 完整一個 epoch：正式實驗應換成新審核過且已分組切分的資料。
-python3 -m training.sft "${args[@]}" --device cuda --output runs/sft-01 \
+python3 -m training.train "${args[@]}" --device cuda --output runs/sft-01 \
   --method full --learning-rate 2e-4 --epochs 1 \
   --max-length 512 --batch-size 1 --gradient-accumulation 16 --save-every 50
 python3 -m evaluation.sft --full-run runs/sft-01 --output runs/eval-01
