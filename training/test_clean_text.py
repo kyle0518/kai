@@ -158,6 +158,29 @@ class BuildTests(unittest.TestCase):
         self.assertIn('封面', row['text'], 'the preset must not be loaded once --rules is given')
         self.assertNotIn('閱讀方向', row['text'])
 
+    def test_check_replays_the_rules_recorded_in_the_manifest(self):
+        own = self.root / 'replay-rules.txt'
+        own.write_text('閱讀方向\n', encoding='utf-8')
+        self.doc('壬.txt', ['閱讀方向', '封面', '第一段正常的正文內容，說明後續的行程。',
+                           '第二段正常的正文內容，補上結尾與注意事項。'])
+        out, manifest = self.root / 'replay.jsonl', self.root / 'replay.manifest.json'
+        clean_text.main(['--input', str(self.raw), '--output', str(out),
+                         '--rules', str(own), '--manifest', str(manifest)])
+        result = clean_text.main(['--check', '--output', str(out), '--manifest', str(manifest)])
+        self.assertEqual(result['documents'], 1)
+
+    def test_a_rule_file_edited_after_the_build_is_refused(self):
+        own = self.root / 'stale-rules.txt'
+        own.write_text('閱讀方向\n', encoding='utf-8')
+        self.doc('癸.txt', ['閱讀方向', '第一段正常的正文內容，說明後續的行程。',
+                           '第二段正常的正文內容，補上結尾與注意事項。'])
+        manifest = self.root / 'stale.manifest.json'
+        clean_text.main(['--input', str(self.raw), '--output', str(self.root / 'stale.jsonl'),
+                         '--rules', str(own), '--manifest', str(manifest)])
+        own.write_text('閱讀方向\n封面\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'changed since that build'):
+            clean_text.recorded_rules(manifest)
+
     def test_verify_rejects_a_paragraph_that_was_never_cleaned(self):
         self.doc('庚.txt', ['一段正文。', '第二段正文。', '第三段正文。'])
         self.build()
