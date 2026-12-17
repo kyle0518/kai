@@ -161,7 +161,16 @@ def verify(folder, stage):
     return manifest
 
 
-def prepare(stage, output, inputs=None, license_name=None, fraction=.1, seed=42):
+def previous_validation(folder):
+    """Family ids that an earlier split kept out of training."""
+    path = Path(folder) / 'validation.jsonl'
+    if not path.is_file():
+        raise FileNotFoundError(f'No validation.jsonl under {folder}')
+    return {json.loads(line)['family_id'] for line in path.read_text(encoding='utf-8').splitlines()
+            if line.strip()}
+
+
+def prepare(stage, output, inputs=None, license_name=None, fraction=.1, seed=42, keep=None):
     if inputs and not (license_name or '').strip():
         raise ValueError('Record the source, version and license')
     if not 0 < fraction < 1:
@@ -177,8 +186,22 @@ def prepare(stage, output, inputs=None, license_name=None, fraction=.1, seed=42)
         groups = sorted(set(kept.values()), key=lambda g: audit.digest([seed, g]))
         if len(groups) < 2:
             raise ValueError('Need at least two usable independent families: ' + str(manifest['counts']))
-        held = set(groups[:max(1, min(len(groups) - 1, round(fraction * len(groups))))])
+        size = max(1, min(len(groups) - 1, round(fraction * len(groups))))
+        # A validation set that changes between builds makes runs incomparable, so the
+        # families held out last time stay held out; only the shortfall is sampled anew.
+        order = [g for g in groups if keep and g in keep]
+        if keep and not order:
+            raise ValueError('None of the previous validation families are in this data')
+        for group in groups:
+            if len(order) >= size:
+                break
+            if group not in order:
+                order.append(group)
+        if len(order) >= len(groups):
+            raise ValueError('Validation would take every family: lower --validation-fraction')
+        held = set(order)
         manifest.update(schema=SCHEMA[stage], seed=seed, validation_fraction=fraction,
+                        kept_from_previous=len([g for g in order if keep and g in keep]),
                         license=license_name or 'Kai synthetic smoke examples',
                         held_out_sha256=reserved.sha256, review_required=False, files={},
                         pipeline_sha256=audit.file_hash(Path(__file__)))
@@ -214,13 +237,16 @@ def main(argv=None):
     p.add_argument('--license', help='source, version and license or permission')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--validation-fraction', type=float, default=.1)
+    p.add_argument('--keep-validation', type=Path,
+                   help='earlier split whose validation families must stay in validation')
     args = p.parse_args(argv)
     if args.input and not (args.license or '').strip():
         p.error('--input requires --license')
     if not args.input and args.license:
         p.error('--license applies only to --input')
     manifest = (verify(args.output, args.stage) if args.check else
-                prepare(args.stage, args.output, args.input, args.license, args.validation_fraction, args.seed))
+                prepare(args.stage, args.output, args.input, args.license, args.validation_fraction,
+                        args.seed, previous_validation(args.keep_validation) if args.keep_validation else None))
     print(json.dumps({k: manifest[k] for k in ('schema', 'counts', 'files')}, ensure_ascii=False))
 
 

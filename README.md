@@ -141,8 +141,10 @@ python3 -m training.clean_text --output "$OUT" --manifest "$MANIFEST" --check
 
 ```bash
 OUT=data/zh-tw/prepared/zh-hant.jsonl     # 上面的輸出
-RIGHTS='換成實際來源、版本、授權與用途'
-LICENSE='換成 Kaggle 認可的授權名稱'
+# 你這批書的授權現況；換成自己的說法（公版書、政府開放資料、自製文稿都不同）
+RIGHTS='私人持有之繁中電子書；僅供本專案訓練，不公開、不再散布'
+# Kaggle 的授權欄位：非公開授權填 other；資料本身是公眾授權才填 CC0-1.0、CC-BY-4.0、MIT 等
+LICENSE=other
 
 python3 -m training.prepare_stage cpt \
   --input "$OUT" --license "$RIGHTS" --output data/cpt
@@ -153,7 +155,7 @@ kaggle datasets create -p runs/upload-cpt -t
 kaggle datasets status "$U/kai-text"
 ```
 
-`prepare_stage` 產出 `train.jsonl`、`validation.jsonl`、`manifest.json`；`--license` 寫進 manifest，沒帶會直接報錯；`--output` 不接受已存在的目錄，驗證集按 family 抽約 10%，至少要兩個獨立 family。驗證集不必大：訓練只讀前 128 個視窗（約 13 萬 token），抽超過就是白白少掉訓練資料。以 115 本書、8M token 為例，`--validation-fraction 0.03` 抽到 3 本（約 19 萬 token）剛好；書變多時比例要下修，目標是「至少 2 本、約 13 萬 token 以上」。`stage-data` 只挑那三個檔再加一份 `dataset-metadata.json`，原始 `.txt`、金鑰與權重都不會被帶上去。`datasets create` 預設私人，**不要加 `-u`**，那是公開；`-t` 是 `--keep-tabular`。`status` 要等到 `ready`，中途會出現 `processing`。換資料只能開新版本，舊版永久保留：
+`prepare_stage` 產出 `train.jsonl`、`validation.jsonl`、`manifest.json`；`--license` 寫進 manifest，沒帶會直接報錯；`--output` 不接受已存在的目錄，驗證集按 family 抽約 10%，至少要兩個獨立 family。之後再加資料要帶 `--keep-validation data/cpt` 沿用舊的驗證書：不帶的話即使 `seed` 相同，也可能有幾本從驗證被推回訓練（小語料實測 30 個 seed 有 13 個會變），前後兩次的 loss 就不能比。驗證集不必大：訓練只讀前 128 個視窗（約 13 萬 token），抽超過就是白白少掉訓練資料。以 115 本書、8M token 為例，`--validation-fraction 0.03` 抽到 3 本（約 19 萬 token）剛好；書變多時比例要下修，目標是「至少 2 本、約 13 萬 token 以上」。`stage-data` 只挑那三個檔再加一份 `dataset-metadata.json`，原始 `.txt`、金鑰與權重都不會被帶上去。`datasets create` 預設私人，**不要加 `-u`**，那是公開；`-t` 是 `--keep-tabular`。`status` 要等到 `ready`，中途會出現 `processing`。換資料只能開新版本，舊版永久保留：
 
 ```bash
 kaggle datasets version -p runs/upload-cpt2 -m "說明這次改了什麼"
