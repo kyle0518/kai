@@ -6,16 +6,16 @@
 
 | 階段 | 判斷依據 | 入口與交付 |
 |---|---|---|
-| 00 基準 | 先固定題庫、模板與解碼 | [配對評估](docs/stages/04-evaluation.md#可執行入口)：`python -m evaluation.sft --profile quick` 加 `--output`，不給 adapter。 |
-| 01 [CPT](README.md#cpt) | 同一 SFT 後是否仍有額外收益 | `training.prepare_stage cpt` → `training.cpt`；同一指令版的正文 adapter，不是舊 0.8B 的 `.u32`。[另測 Base 的方法](docs/stages/01-mid-training.md)。 |
+| 00 基準 | 先固定題庫、模板與解碼 | [配對評估](docs/stages/04-evaluation.md#可執行入口)：`python -m evaluation.sft --profile quick` 加 `--output`，不給 `--full-run`。 |
+| 01 [CPT](README.md#cpt) | 同一 SFT 後是否仍有額外收益 | `training.prepare_stage cpt` → `training.cpt`；同一指令版的全量文字 checkpoint，不是舊 0.8B 的 `.u32`。[另測 Base 的方法](docs/stages/01-mid-training.md)。 |
 | 02 [SFT](README.md#sft) | 多輪修正、台灣語感、誤拒與誠實 | `training.prepare_sft` → `training.sft`；直接 SFT 與接續 CPT 兩個版本都要保留。 |
 | 03 [RLVR](README.md#rl) | 有唯一正解、未見題改善、一般對話無退步 | `training.prepare_stage rl` → `training.rl`（RLOO）。[外部 DPO、蒸餾研究對照](docs/stages/03-post-training.md)。 |
-| 04 [QAT](README.md#qat) | 相同父權重及 Q4_0 配方下，能否修復 PTQ 的退步 | `training.sft --stage qat`，只交付 adapter。 |
+| 04 [QAT](README.md#qat) | 相同父權重及 Q4_0 配方下，能否修復 PTQ 的退步 | `training.sft --stage qat --init-full …`，儲存全量浮點權重。 |
 | 05 [CPU 量化與部署](README.md#cpu) | 真實 GGUF 答案、峰值記憶體與延遲 | `training.export_cpu` → `evaluation.cpu_formats`。保留 Q8_0 和可回退的父權重。 |
-| [Loop／MoE](README.md#loop) | 同一算力下是否比直接增加 dense 訓練划算 | `training.sft --architecture loop`／`moe`；只做獨立實驗，尚無原生 GGUF 路徑。 |
+| [Loop／MoE](README.md#loop) | 同一算力下是否比直接增加 dense 訓練划算 | `--architecture loop` 可接全量四段，匯出時展開。MoE 僅支援獨立的 `--method rslora` 實驗。 |
 | [局部編輯](README.md#edit) | 修正目標錯誤、無關題維持、移除增量能回復 | `training.edit` 只調整一層 LoRA B，驗證不通過時不輸出新權重。 |
 
-先用 **SFT → 直接量化** 建立成本與品質對照。正式加入 CPT、RL 或 QAT 時，每次只引入一項變動；保留所有 run 的版本、資料 SHA、optimizer 及驗收結果。SFT 的 TPU 支援仍屬實驗；其他主要訓練階段以 Kaggle GPU 為目標。下方保留 0.8B 舊工程筆記，切勿把舊效能數字或參數量套用到 2B。
+先用 **SFT → 直接量化** 建立成本與品質對照。正式加入 CPT、RL 或 QAT 時，每次只引入一項變動；保留所有 run 的版本、資料 SHA、optimizer 及驗收結果。四段皆以 Kaggle 雙 T4 全量訓練為主。TPU 只供另開 rsLoRA SFT 試驗。下方保留 0.8B 舊工程筆記，切勿把舊效能數字或參數量套用到 2B。
 
 ## 歷史路線：0.8B 與 ARM
 

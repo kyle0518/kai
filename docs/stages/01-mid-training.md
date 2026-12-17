@@ -2,7 +2,7 @@
 
 [總表](../../ROADMAP.md) · [下一階段：SFT](02-sft.md) · [既有正文 v2](../corpus-1b-v2.md)
 
-**2B 指令版 CPT 已有內建入口**：先用 `python -m training.prepare_stage cpt` 審核原始正文，再用 `python -m training.cpt` 或 Kaggle `--stage cpt` 做 rsLoRA 更新；SFT 用 `--init-adapter` 接續。完整命令、欄位與驗收見 [01 CPT](../../README.md#cpt)。不需要重建 1B token，也不會讀取以下歷史 `.u32` 成品。**另測 Base 或全參數續訓**才需要外部 trainer。
+**2B 指令版 CPT 已有內建入口**：先用 `python -m training.prepare_stage cpt` 審核原始正文，再用 `python -m training.cpt` 或 Kaggle `--stage cpt` 做全量更新；需要 Loop 時第一段加 `--architecture loop`，SFT 用 `--init-full runs/cpt` 接續。完整命令、欄位與驗收見 [01 CPT](../../README.md#cpt)。不需要重建 1B token，也不會讀取以下歷史 `.u32` 成品。下面另列 Base 模型的獨立研究流程，不是這條指令版全量主線。
 
 ## 入口與目前狀態
 

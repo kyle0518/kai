@@ -4,12 +4,12 @@
 
 已登入 Kaggle CLI、想直接推私人 Notebook？請走 [自動打包與提交](kaggle-cli.md)。這一頁是手動在 Notebook 操作的對照指引。
 
-先跑 GPU 通路，再把同一份資料與設定搬到 TPU 做一個更新步。這兩個測試回答的是「資料、loss、accelerator 和 adapter 能否接起來」，不是「微調後有沒有變好」。首輪不要同時改模型、資料與硬體。
+先跑全量 GPU 通路，目標是兩張 T4。TPU 是另外的 rsLoRA 實驗，兩者都只驗證資料、loss、裝置與權重存取。不要把單步成功當成品質提升。
 
 ## 啟動順序
 
 1. 先從下面準備種子資料。首次驗證不需要取得大型訓練資料。
-2. 在 [GPU smoke](#gpu-smoke) 或 [TPU smoke](#tpu-smoke) 擇一跑一個更新步，檢查輸出後再擴大。建議從 GPU 開始。
+2. 在 [GPU smoke](#gpu-smoke) 跑一個全量更新步（[TPU smoke](#tpu-smoke) 僅 adapter），檢查輸出後再擴大。建議從 GPU 開始。
 3. 結束試跑後，用 [Full SFT](#full-sft) 切換正式資料並另開 run；要接上原 run 的進度，用 [Resume](#resume)。
 4. 完成後用 [04 評估入口](stages/04-evaluation.md) 與原版同題比較；只有存在具體錯例才考慮 [03 後訓練](stages/03-post-training.md)。
 
@@ -60,7 +60,7 @@ py=/tmp/kai-tpu-env/bin/python
 "$py" -m training.sft --help
 "$py" -m training.sft \
   --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl \
-  --output /kaggle/working/kai-tpu-smoke --device tpu \
+  --output /kaggle/working/kai-tpu-smoke --method rslora --device tpu \
   --max-steps 1 --max-length 256 --gradient-accumulation 1
 ```
 
@@ -95,13 +95,13 @@ python -m training.sft --train "$data/train.jsonl" --validation "$data/validatio
   --max-length 512 --dry-run
 python -m training.sft --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
   --device cuda --output "$run" --max-length 512 --epochs 1 \
-  --method rslora --rank 16 --alpha 8 --learning-rate 1e-4 \
+  --method full --learning-rate 2e-4 \
   --batch-size 1 --gradient-accumulation 16 --save-every 50
 python -m evaluation.sft --device cuda --profile quick \
-  --adapter "$run/adapter" --output /kaggle/working/kai-sft-v2-eval
+  --full-run "$run" --output /kaggle/working/kai-sft-v2-eval
 ```
 
-若 `--dry-run` 報樣本太長，先看出錯行、評估合理上下文並重切資料或調整 `--max-length`，不要把答案裁掉。完整實驗請保存 `run.json`、`metrics.jsonl`、`checkpoint.pt`、`summary.json`、`adapter/` 及獨立評估資料夾。
+若 `--dry-run` 報樣本太長，先看出錯行、評估合理上下文並重切資料或調整 `--max-length`，不要把答案裁掉。完整實驗請保存 `run.json`、`metrics.jsonl`、`checkpoint.pt`、`summary.json` 及獨立評估資料夾。只有 LoRA／rsLoRA 另存 `adapter/`。
 
 ### 如何判斷跑完
 
@@ -110,14 +110,14 @@ python -m evaluation.sft --device cuda --profile quick \
 ```bash
 cat /kaggle/working/kai-gpu-smoke/summary.json
 python -m evaluation.sft --device cuda \
-  --adapter /kaggle/working/kai-gpu-smoke/adapter \
+  --full-run /kaggle/working/kai-gpu-smoke \
   --output /kaggle/working/kai-eval-smoke
 ```
 
-**驗證範圍**：本地 CPU 用隨機小型 Qwen3.5（含 linear / full attention）通過真實更新、loss 等價、續跑與 adapter 重載測試。另以官方 2B tokenizer 和 64 筆 seed 驗證訓練入口。並未下載完整 2B 權重或實跑 Kaggle GPU/TPU。TorchTPU 依賴可安裝，但本地無 TPU 的受限環境在匯入原生 runtime 時中止，因此不能把 TPU 範例視為已驗證。不要由 smoke loss 或 seed 推論模型品質。
+**驗證範圍**：本地 CPU 用隨機小型 Qwen3.5（含 linear / full attention）通過真實更新、loss 等價、續跑、全量與 adapter 重載測試。另以官方 2B tokenizer 和 64 筆 seed 驗證訓練入口。並未下載完整 2B 權重或實跑 Kaggle GPU/TPU。TorchTPU 依賴可安裝，但本地無 TPU 的受限環境在匯入原生 runtime 時中止，因此不能把 TPU 範例視為已驗證。不要由 smoke loss 或 seed 推論模型品質。
 
 ## 實驗與驗收
 
-1. **訓練管線**：確認 log 有有效的 assistant 監督 token、有限 loss、至少一次更新和可重載的 adapter。再試少量樣本與多步訓練，確認不是只跑通空的 batch。
-2. **模型品質**：原版 2B 與同權重加 adapter 使用同一題庫、模板和生成設定。分別檢查繁中／台灣用語、格式、事實、跨輪狀態與正常請求的誤拒，不能把「有回答」當成「答得對」。對邊界題做人工複核；僅憑拒答關鍵字不能判定品質。
-3. **交付**：保留模型與資料版本、adapter、參數和逐題報告。不要直接覆蓋 ARM 的 0.8B。若後續要上 ARM，再用相同量化格式實測原版與微調 2B 的品質、記憶體和延遲。
+1. **訓練管線**：確認 log 有有效的 assistant 監督 token、有限 loss、至少一次更新和可重載的全量 checkpoint。再試少量樣本與多步訓練，確認不是只跑通空的 batch。
+2. **模型品質**：原版 2B 與候選版 使用同一題庫、模板和生成設定。分別檢查繁中／台灣用語、格式、事實、跨輪狀態與正常請求的誤拒，不能把「有回答」當成「答得對」。對邊界題做人工複核；僅憑拒答關鍵字不能判定品質。
+3. **交付**：保留模型與資料版本、checkpoint、參數和逐題報告。不要直接覆蓋 ARM 的 0.8B。若後續要上 ARM，再用相同量化格式實測原版與微調 2B 的品質、記憶體和延遲。
