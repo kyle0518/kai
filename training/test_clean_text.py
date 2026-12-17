@@ -44,6 +44,48 @@ class RuleTests(unittest.TestCase):
                 self.assertEqual(clean_text.clean_line(junk, rules=rules), ('', 'template_rule'))
 
 
+class ShippedRulesTests(unittest.TestCase):
+    """The shipped rule file must drop furniture and leave prose alone."""
+
+    FURNITURE = [
+        '閱讀方向', '輕觸顯示/ 隱藏工具列', '封面', '封底', '目錄', '版權', '下一頁', '結束',
+        '章節 1', '全文 45%', '全文 0%．本章第 1 頁 / 1 頁', '返回 NaN%', '返回第 0-1 頁',
+        '第 12 頁', '第 1-2 頁 / 97 頁', '第 3 章 邊界條件', '第一章　薩琳娜', '第一章／房間',
+        '第一章、龍捲風來了',
+        '版權所有，翻印必究', '本書由日本講談社正式授權，版權所有，未經同意不得翻印。',
+        'Copyright © 2023 Harukimurakami', 'ISBN：9786267483497(EPUB)',
+        '出版者：木馬文化', '出版日期：2021 年 3 月', '發行人：某某', '定價：350 元',
+        '初版一刷', '總編輯：某某', '作者：金浩然', '譯者：陳品芳',
+        '劃撥帳號　19598343', '電話：（02）2218-1417　傳真：（02）8667-1065',
+    ]
+
+    PROSE = [
+        '「對。」',
+        '他翻到第 12 頁，卻發現那一頁被人撕掉了，只剩下參差不齊的紙邊黏在書脊上。',
+        '第 3 章提到的那個假設，在他後來的論文裡被推翻了，他卻一直沒有把話說清楚。',
+        '他翻到下一頁，繼續讀下去，窗外已經完全黑了。',
+        '定價這種事，他向來覺得是書店老闆說了算，從來不和人爭。',
+        '作者沒有多說什麼，只是把稿子推回桌子中央，然後起身去倒水。',
+        '編輯部的燈還亮著，最後一個離開的人把門帶上，走廊只剩下腳步聲。',
+        '那本書的封面上有一只鳥，顏色像是被雨洗過，翅膀的地方有點褪色。',
+        '全文檢索的功能在這個版本被拿掉了，他只好一頁一頁往回翻。',
+        '她把版權頁撕下來夾進筆記本，說這樣就不會忘記這本書是從哪裡來的。',
+    ]
+
+    def setUp(self):
+        self.rules = clean_text.load_rules([clean_text.DEFAULT_RULES])
+
+    def test_furniture_is_dropped(self):
+        for line in self.FURNITURE:
+            with self.subTest(line=line):
+                self.assertEqual(clean_text.clean_line(line, rules=self.rules), ('', 'template_rule'))
+
+    def test_prose_survives_the_rules(self):
+        for line in self.PROSE:
+            with self.subTest(line=line):
+                text, reason = clean_text.clean_line(line, rules=self.rules)
+                self.assertTrue(text, f'rules dropped prose: {line} ({reason})')
+
 class CleanLineTests(unittest.TestCase):
     def setUp(self):
         self.rules = clean_text.load_rules([clean_text.DEFAULT_RULES])
