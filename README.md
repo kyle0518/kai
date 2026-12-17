@@ -185,7 +185,7 @@ kaggle datasets status "$U/kai-text"
 - `--license` 必填；`--output` 不能是已存在的目錄。
 - 驗證集按整本書抽，至少要兩個獨立 family。
 - 之後加資料帶 `--keep-validation data/cpt`。不帶的話即使 `seed` 相同，驗證書也可能被推回訓練（實測 30 個 seed 有 13 個會變），前後兩次的 loss 就不能比。
-- 驗證集不必大：訓練只讀前 128 個視窗（約 13 萬 token）。115 本書、8M token 用 `--validation-fraction 0.03`，抽 3 本、約 19 萬 token。
+- 驗證集用 `--validation-tokens`（預設 13 萬）指定，程式挑整本書直到湊滿，塞不下的那本會跳過而不是硬塞 —— 不會留下既沒訓練、也沒被評到的書。訓練端只讀前 128 個視窗，兩邊剛好對齊；要按比例抽才用 `--validation-fraction`。
 
 換資料只能開新版本，舊版永久保留：
 

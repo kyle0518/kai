@@ -81,6 +81,17 @@ class PrepareStageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'previous validation families'):
             stage.prepare('cpt', self.root / 'v1', [self.source], 'internal', .5, keep={'nope'})
 
+    def test_budget_holds_out_whole_books_up_to_the_trainer_limit(self):
+        seeds = [row['text'] for row in stage.SEEDS['cpt']]
+        self.write([dict(doc_id=f'doc{i}', text=t) for i, t in enumerate(seeds)])
+        loose = stage.prepare('cpt', self.root / 'loose', [self.source], 'internal', budget=120)
+        held = stage.previous_validation(self.root / 'loose')
+        self.assertLessEqual(loose['validation_tokens'], 120)
+        self.assertLessEqual(len(held), len(seeds) // 2)
+        tight = stage.prepare('cpt', self.root / 'tight', [self.source], 'internal', budget=1)
+        self.assertEqual(len(stage.previous_validation(self.root / 'tight')), 1)
+        self.assertGreater(tight['validation_tokens'], 1, 'at least one whole book is held out')
+
     def test_held_out_family(self):
         secret = next(iter(stage.audit.reserved_turns()))
         rows = stage.SEEDS['rl']
