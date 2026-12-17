@@ -19,9 +19,11 @@ TPU_TORCH = 'torch==2.12.0+cpu'
 TPU_DEPS = ['torch_tpu==0.3.0', 'libtpu==0.0.54']
 POSITIVE = {'batch_size': 1, 'epochs': 1, 'rank': 16, 'alpha': 8, 'save_every': 50}
 OPTIONAL_POSITIVE = ('max_steps', 'max_length', 'gradient_accumulation')
-PATHS = ('data', 'model', 'resume', 'wheelhouse')
+PATHS = ('data', 'model', 'resume', 'wheelhouse', 'init_adapter')
+STAGE_LR = {'cpt': 5e-5, 'sft': 1e-4, 'rl': 1e-6, 'qat': 5e-6}
 DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None, method='rslora',
-                learning_rate=1e-4, seed=42, evaluate=False, install_dependencies=True,
+                learning_rate=None, stage='sft', group_size=None, max_new_tokens=None,
+                from_kernel=None, from_dataset=None, seed=42, evaluate=False, install_dependencies=True,
                 architecture='dense', architecture_layers=None, loop_repeats=None, moe_experts=None,
                 **POSITIVE, **dict.fromkeys((*PATHS, *OPTIONAL_POSITIVE)))
 
@@ -41,7 +43,40 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         raise ValueError('Expected settings version 1')
     if cfg['device'] not in ('cuda', 'tpu') or cfg['mode'] not in ('smoke', 'train'):
         raise ValueError('Set device to cuda or tpu, and mode to smoke or train')
+    stage = cfg['stage']
+    if not isinstance(stage, str) or stage not in STAGE_LR:
+        raise ValueError('Expected cpt, sft, rl or qat')
+    if cfg['learning_rate'] is None:
+        cfg['learning_rate'] = STAGE_LR[stage]
+    for source, path in [('from_dataset', 'data'), ('from_kernel', 'init_adapter')]:
+        if cfg[source] is not None:
+            import re
+            if not isinstance(cfg[source], str) or not re.fullmatch(
+                    r'[a-z0-9][a-z0-9_-]{0,49}/[a-z0-9]+(?:-[a-z0-9]+)*', cfg[source]):
+                raise ValueError(f'Expected owner/slug for {source}')
+            if cfg[path] is not None:
+                raise ValueError(f'Use {source} OR an explicit {path} path')
+    parent = cfg['init_adapter'] or cfg['from_kernel']
+    if stage != 'sft' and cfg['device'] != 'cuda':
+        raise ValueError('CPT, RL and QAT jobs require CUDA')
+    if stage in ('rl', 'qat') and not parent:
+        raise ValueError('RL and QAT require --from-kernel or --init-adapter')
+    if stage == 'cpt' and parent:
+        raise ValueError('CPT starts from a stock model')
+    if stage == 'rl':
+        for key, default in [('group_size', 4), ('max_new_tokens', 32)]:
+            if cfg[key] is None:
+                cfg[key] = default
+            if type(cfg[key]) is not int or cfg[key] < 2:
+                raise ValueError(f'RL {key} must be at least 2')
+        if cfg['batch_size'] != 1 or cfg['gradient_accumulation'] not in (None, 1):
+            raise ValueError('RL uses a serial group of samples per update')
+        cfg['gradient_accumulation'] = 1
+    elif cfg['group_size'] is not None or cfg['max_new_tokens'] is not None:
+        raise ValueError('Use group_size and max_new_tokens only for RL')
     arch = job_architecture(cfg)
+    if arch['architecture'] != 'dense' and (stage != 'sft' or parent):
+        raise ValueError('Loop/MoE require a stock SFT start')
     if arch['architecture'] != 'dense' and cfg['device'] == 'tpu':
         raise ValueError('Experimental Loop and MoE jobs require CUDA, not TPU')
     cfg.update(architecture_layers=arch['layers'] if arch['architecture'] != 'dense' else None,
@@ -69,7 +104,7 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         raise ValueError('learning_rate must be positive and finite')
     working, inputs = root / 'working', root / 'input'
     mode = cfg['mode']
-    if mode == 'train' and not cfg['data']:
+    if mode == 'train' and not (cfg['data'] or cfg['from_dataset']):
         raise ValueError('mode=train requires a prepared data directory, not the built-in smoke seed')
     if cfg['output'] is None:
         cfg['output'] = str(working / ('kai-' + cfg['device'] + '-' + mode))
@@ -90,6 +125,34 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         cfg['gradient_accumulation'] = 1 if mode == 'smoke' else 16
     if cfg['max_steps'] is None and mode == 'smoke':
         cfg['max_steps'] = 1
+    if cfg['max_length'] < 2 or (stage == 'rl' and cfg['max_new_tokens'] >= cfg['max_length']):
+        raise ValueError('Invalid context or RL generation budget')
+    if cfg['max_steps'] is None and stage == 'rl':
+        cfg['max_steps'] = 100
+    return cfg
+
+
+def resolve_mounts(cfg, root):
+    """Support both flattened and namespaced Kaggle input mount layouts."""
+    cfg = cfg.copy()
+    for key, kind, field in [('from_dataset', 'datasets', 'data'),
+                             ('from_kernel', 'notebooks', 'init_adapter')]:
+        if cfg[key] is None:
+            continue
+        owner, slug = cfg[key].split('/')
+        candidates = set()
+        for mount in (root / 'input' / slug, root / 'input' / kind / owner / slug):
+            if field == 'data':
+                paths = [mount] if (mount / 'manifest.json').is_file() else []
+            else:
+                paths = [mount / 'train/adapter', mount / slug / 'train/adapter']
+            for path in paths:
+                if path.is_dir() and child_of(path.resolve(), (root / 'input').resolve()):
+                    candidates.add(path.resolve())
+        if len(candidates) != 1:
+            raise ValueError(f'Expected one mount for {cfg[key]}; use an explicit --{field.replace("_", "-")} path')
+        cfg[field] = str(candidates.pop())
+        cfg[key] = None
     return cfg
 
 
@@ -193,17 +256,24 @@ from peft import PeftModel
 
 
 def train_job(python, cfg, data, out, env):
-    args = ['--train', data / 'train.jsonl', '--validation', data / 'validation.jsonl',
-            '--max-length', cfg['max_length']]
-    if cfg['model']:
-        args.extend(('--model', cfg['model']))
-    args.extend(architecture_args(cfg))
-    execute([python, '-m', 'training.sft', *args, '--dry-run'], env)
-    for key in ('device', 'max_steps', 'epochs', 'gradient_accumulation', 'batch_size',
-                'method', 'rank', 'alpha', 'learning_rate', 'save_every', 'seed', 'resume'):
+    rl = cfg['stage'] == 'rl'
+    module = 'training.rl' if rl else 'training.sft'
+    if rl:
+        args = ['--data', data, '--group-size', cfg['group_size'], '--max-new-tokens', cfg['max_new_tokens']]
+    else:
+        args = ['--train', data / 'train.jsonl', '--validation', data / 'validation.jsonl',
+                '--stage', cfg['stage'], *architecture_args(cfg)]
+        for key in ('gradient_accumulation', 'batch_size', 'method', 'rank', 'alpha'):
+            args.extend(('--' + key.replace('_', '-'), cfg[key]))
+    args.extend(('--max-length', cfg['max_length']))
+    for key in ('model', 'init_adapter'):
+        if cfg[key]:
+            args.extend(('--' + key.replace('_', '-'), cfg[key]))
+    execute([python, '-m', module, *args, '--dry-run'], env)
+    for key in ('device', 'max_steps', 'epochs', 'learning_rate', 'save_every', 'seed', 'resume'):
         if cfg[key] is not None:
             args.extend(('--' + key.replace('_', '-'), cfg[key]))
-    execute([python, '-m', 'training.sft', *args, '--output', out / 'train'], env)
+    execute([python, '-m', module, *args, '--output', out / 'train'], env)
     required = ('run.json', 'summary.json', 'metrics.jsonl', 'checkpoint.pt',
                 'adapter/adapter_config.json', 'adapter/adapter_model.safetensors',
                 'adapter/chat_template.jinja', 'adapter/tokenizer.json')
@@ -213,15 +283,19 @@ def train_job(python, cfg, data, out, env):
     if arch['architecture'] != 'dense' and read_architecture(out / 'train/adapter') != arch:
         raise RuntimeError('Adapter is missing its matching, validated architecture description')
     summary = read_settings(out / 'train/summary.json')
-    if not (summary['step'] > summary['start_step']
-            and summary['supervised_tokens_this_run'] > 0
-            and all(math.isfinite(summary[k])
-                    for k in ('validation_loss_before', 'validation_loss_after'))):
+    if rl:
+        verified = summary['policy_tokens_this_run'] > 0 and all(
+            0 <= summary[k]['exact'] <= 1 for k in ('validation_before', 'validation_after'))
+    else:
+        verified = summary['supervised_tokens_this_run'] > 0 and all(
+            math.isfinite(summary[k]) for k in ('validation_loss_before', 'validation_loss_after'))
+    if not (summary['step'] > summary['start_step'] and verified):
         raise RuntimeError('Training completed without a verifiable update')
     return summary
 
 
 def run(cfg, kaggle_root=KAGGLE_ROOT):
+    cfg = resolve_mounts(cfg, kaggle_root)
     check_paths(cfg, kaggle_root)
     out = Path(cfg['output'])
     out.mkdir(parents=True)
@@ -248,9 +322,11 @@ def run(cfg, kaggle_root=KAGGLE_ROOT):
             # Do not include the snapshot/cache, environment or seed in notebook outputs.
             env.setdefault('HF_HOME', str(temp / 'hf'))
             data = Path(cfg['data']) if cfg['data'] else temp / 'seed-data'
+            custom = cfg['stage'] in ('cpt', 'rl')
+            prep = ['training.prepare_stage', cfg['stage']] if custom else ['training.prepare_sft']
             if cfg['data'] is None:
-                execute([sys.executable, '-m', 'training.prepare_sft', '--output', data], env)
-            execute([sys.executable, '-m', 'training.prepare_sft', '--check', '--output', data], env)
+                execute([sys.executable, '-m', *prep, *(['--smoke'] if custom else []), '--output', data], env)
+            execute([sys.executable, '-m', *prep, '--check', '--output', data], env)
             if not all((data / f).is_file() for f in ('train.jsonl', 'validation.jsonl')):
                 raise ValueError('Use reviewed train/validation splits, not unreviewed candidates')
             mark('environment')
