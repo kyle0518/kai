@@ -14,7 +14,7 @@
 | [04 低位元品質](#qat) | 代表實際用法的對話 | 同格式下勝過直接量化 |
 | [05 CPU 推論](#cpu) | 選定的 adapter，不用新資料 | GGUF 實測品質、速度和記憶體合格 |
 
-> **驗證範圍**：小型隨機 Qwen3.5 已在 CPU 跑過資料、訓練、合併、GGUF 解碼與測速。RL 更新用受控樣本驗證，隨機模型自然取樣沒有得分差時會停止。尚未在 Kaggle 跑完整 2B，沒有實測品質或吞吐承諾。
+> **驗證範圍**：已在 CPU 離線重播四段 Kaggle Notebook，小型 Qwen3.5 用合成資料實際取樣與更新；另測過合併、GGUF 解碼與測速。尚未在 Kaggle 跑完整 2B，沒有實測品質或吞吐承諾。
 
 <a id="快速通路一個-gpu-更新步"></a>
 <a id="start"></a>
@@ -203,7 +203,10 @@ runs/llama.cpp/build/bin/llama-cli -m "runs/cpu-$JOB/kai-q4_0.gguf" \
 **用相同 CPU 實測兩個檔案**（Linux，僅監聽本機）。下例每種格式測 3 次固定長度，再跑 14 個代號更正／拒猜案例。`--memory` 是對話記憶題；程序峰值 RAM 另記在 `peak_kib`。
 
 ```bash
-python -m evaluation.cpu_formats --bin runs/llama.cpp/build/bin --threads 4   --fixed 128 32 3 --memory   "Q4=runs/cpu-$JOB/kai-q4_0.gguf" "Q8=runs/cpu-$JOB/kai-q8_0.gguf"   > "runs/cpu-$JOB/comparison.jsonl"
+python -m evaluation.cpu_formats --bin runs/llama.cpp/build/bin --threads 4 \
+  --fixed 128 32 3 --memory \
+  "Q4=runs/cpu-$JOB/kai-q4_0.gguf" "Q8=runs/cpu-$JOB/kai-q8_0.gguf" \
+  > "runs/cpu-$JOB/comparison.jsonl"
 ```
 
 檢查 `empty`、`exact`、`first`（首個可見文字秒數）及 `timing.predicted_per_second`；空回答算錯，不能從分母中刪除。固定長度測試只用於效能，不列入答對率。
@@ -250,9 +253,12 @@ kaggle kernels push -p runs/job-loop --accelerator NvidiaTeslaT4
 
 ```bash
 for d in fixes retain; do
-  python -m training.prepare_sft --input "private/$d.jsonl" --license "$RIGHTS"     --confirm-rights --reviewed --validation-fraction 0.25 --output "data/$d"
+  python -m training.prepare_sft --input "private/$d.jsonl" --license "$RIGHTS" \
+    --confirm-rights --reviewed --validation-fraction 0.25 --output "data/$d"
 done
-python -m training.edit --init-adapter runs/sft/adapter --layer 15   --data data/fixes --retain data/retain --steps 8 --max-relative-change 0.05   --output runs/edit-15
+python -m training.edit --init-adapter runs/sft/adapter --layer 15 \
+  --data data/fixes --retain data/retain --steps 8 --max-relative-change 0.05 \
+  --output runs/edit-15
 ```
 
 1. `--layer 15` 是零起算的候選，不是宣稱最佳。只更新該層輸出投影的 LoRA B，固定其他權重。從保留集訓練部分估計需保護的低維方向，將每次改動投影到其正交補空間，預設改動量不超過原 B 矩陣範數的 5%。
