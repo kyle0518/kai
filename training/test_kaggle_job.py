@@ -72,8 +72,9 @@ class KaggleJobTests(unittest.TestCase):
         moe = self.config(method='rslora', architecture='moe', architecture_layers=[11], moe_experts=2)
         self.assertEqual(job.architecture_args(moe),
                          ['--architecture', 'moe', '--architecture-layers', '11', '--moe-experts', 2])
+        self.assertEqual(self.config(device='tpu', architecture='loop')['loop_init'], 'damped')
         with self.assertRaisesRegex(ValueError, 'require CUDA'):
-            self.config(device='tpu', architecture='loop')
+            self.config(device='tpu', method='rslora', architecture='loop')
 
     def test_runtime_keeps_cuda_and_finds_offline_tpu_wheels(self):
         with patch.object(job, 'execute') as called:

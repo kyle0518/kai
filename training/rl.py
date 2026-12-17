@@ -9,7 +9,7 @@ from pathlib import Path
 import random
 from time import perf_counter
 
-from . import full, lineage, prepare_sft, prepare_stage, qwen, sft
+from . import full, lineage, prepare_sft, prepare_stage, qwen, train as sft
 from .architecture_config import architecture_settings
 
 
@@ -51,6 +51,8 @@ def rollout(model, tokenizer, prompt, device, budget, *, sample):
     import torch
     from transformers import GenerationConfig
 
+    if hasattr(model, '_kai_host_weights'):
+        return bucketed_rollout(model, tokenizer, prompt, device, budget, sample=sample)
     # A fresh config avoids inherited top_k, top_p, repetition penalties or forced-EOS
     # processors: the training log probability must match the sampling policy.
     config = GenerationConfig(
@@ -64,6 +66,28 @@ def rollout(model, tokenizer, prompt, device, budget, *, sample):
         output = model.generate(input_ids=x, attention_mask=torch.ones_like(x),
                                 generation_config=config)
     return output[0, len(prompt):].tolist()
+
+
+def bucketed_rollout(model, tokenizer, prompt, device, budget, *, sample):
+    """Uncached right-padded TPU decode; sample the true softmax on the host."""
+    import torch
+
+    model.eval()
+    tokens = list(prompt)
+    stops = {tokenizer.eos_token_id, tokenizer.pad_token_id}
+    with torch.no_grad(), full.precision(model):
+        for _ in range(budget):
+            pad = (-len(tokens)) % 64
+            ids = torch.tensor([tokens + [tokenizer.pad_token_id] * pad], dtype=torch.long, device=device)
+            mask = torch.tensor([[1] * len(tokens) + [0] * pad], dtype=torch.long, device=device)
+            last = torch.tensor([len(tokens) - 1], dtype=torch.long, device=device)
+            scores = model(input_ids=ids, attention_mask=mask, logits_to_keep=last,
+                           use_cache=False).logits.reshape(-1).float().cpu()
+            token = int(torch.multinomial(scores.softmax(-1), 1).item() if sample else scores.argmax().item())
+            tokens.append(token)
+            if token in stops:
+                break
+    return tokens[len(prompt):]
 
 
 def evaluate(model, tok, data, device, budget):
@@ -84,7 +108,7 @@ def policy_step(model, optimizer, scaler, prompt, samples, rewards, pad, device)
         raise ValueError('A zero-advantage group is not an optimizer step')
     model.train()  # Qwen attention and adapter dropout are zero.
     for _ in range(12):
-        optimizer.zero_grad(set_to_none=True)
+        full.zero_grad(model, optimizer)
         objective = 0.
         for tokens, weight in zip(samples, weights, strict=True):
             # CE is -sum(log p); positive advantage increases log probability.
@@ -99,7 +123,7 @@ def policy_step(model, optimizer, scaler, prompt, samples, rewards, pad, device)
             full.check_gradients(model)
         scaler.unscale_(optimizer)
         norm = torch.nn.utils.clip_grad_norm_(
-            [p for p in model.parameters() if p.requires_grad], 1.,
+            full.gradient_parameters(model), 1.,
             foreach=False, error_if_nonfinite=not scaler.is_enabled())
         old = scaler.get_scale()
         scaler.step(optimizer)
@@ -107,6 +131,7 @@ def policy_step(model, optimizer, scaler, prompt, samples, rewards, pad, device)
         if scaler.get_scale() >= old:
             if norm.item() == 0:
                 raise FloatingPointError('Zero policy gradient; refusing a fake update')
+            full.refreshed(model)
             return objective.item(), norm.item()
     raise FloatingPointError('Persistent FP16 overflow')
 
@@ -118,6 +143,8 @@ def run(args):
     tok = qwen.load_tokenizer(args.model, args.revision)
     snaps = lineage.snapshot(args.model)
     whole = args.init_full is not None
+    if args.device == 'tpu' and not whole:
+        raise ValueError('TPU RL requires a full SFT parent')
     if whole:
         parent = full.inspect(args.init_full, 'rl', args.model, args.revision, tok, snaps)
         args.method = 'full'
@@ -167,6 +194,9 @@ def run(args):
         signature.update(full.signature(args))
         signature['source_sha256'].update({Path(f).name: prepare_sft.file_hash(Path(f))
                                             for f in (full.__file__, architecture.__file__, architecture_config.__file__)})
+        if args.device == 'tpu':
+            from . import tpu_full
+            signature['source_sha256']['tpu_full.py'] = prepare_sft.file_hash(Path(tpu_full.__file__))
     else:
         signature.update(rank=args.rank, alpha=args.alpha, targets=parent['targets'])
     cursor = {}
@@ -212,12 +242,14 @@ def run(args):
                     step += 1
                     tokens += current['sampled_tokens']
                     current.update(policy_loss=loss, grad_norm=norm)
-                    optimizer.zero_grad(set_to_none=True)
+                    full.zero_grad(model, optimizer)
                     if step % args.save_every == 0 or step == args.max_steps:
                         sft.checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer,
                                        scaler, extra={'attempts': attempts})
                         saved_attempt = attempts
                 current.update(step=step, seconds=perf_counter() - began)
+                if device.type == 'tpu':
+                    current['peak_allocated_tpu_bytes'] = torch.accelerator.max_memory_allocated()
                 if device.type == 'cuda':
                     current['peak_allocated_bytes'] = torch.cuda.max_memory_allocated()
                     if whole:
@@ -261,7 +293,7 @@ def main(argv=None):
     p.add_argument('--output', type=Path)
     p.add_argument('--model', default=qwen.MODEL_ID)
     p.add_argument('--revision')
-    p.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
+    p.add_argument('--device', choices=('cuda', 'tpu', 'cpu'), default='cuda')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--resume', type=Path)
     p.add_argument('--dry-run', action='store_true')

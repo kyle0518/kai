@@ -51,8 +51,8 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     if cfg['method'] not in ('full', 'rslora', 'lora'):
         raise ValueError('method must be full, rslora or lora')
     whole = cfg['method'] == 'full'
-    if whole and (cfg['device'] == 'tpu' or cfg['architecture'] == 'moe'):
-        raise ValueError('Full training jobs require CUDA and dense/loop; TPU or MoE needs explicit --method rslora')
+    if whole and cfg['architecture'] == 'moe':
+        raise ValueError('Full training supports dense/loop; MoE requires --method rslora on CUDA')
     if (whole and cfg['init_adapter']) or (not whole and cfg['init_full']):
         raise ValueError('Do not mix full checkpoints with adapters')
     for key, default in [('rank', 16), ('alpha', 8)]:
@@ -75,8 +75,8 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
             if cfg[path] is not None:
                 raise ValueError(f'Use {source} OR an explicit {path} path')
     parent = cfg[source_key] or cfg['from_kernel']
-    if stage != 'sft' and cfg['device'] != 'cuda':
-        raise ValueError('CPT, RL and QAT jobs require CUDA')
+    if not whole and stage != 'sft' and cfg['device'] == 'tpu':
+        raise ValueError('TPU adapter jobs support dense SFT only; use --method full for other stages')
     if stage in ('rl', 'qat') and not parent:
         raise ValueError('RL and QAT require --from-kernel or a previous stage directory')
     if stage == 'cpt' and parent:
@@ -102,7 +102,7 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         cfg['loop_init'] = 'damped'
     if not whole and arch['architecture'] != 'dense' and (stage != 'sft' or parent):
         raise ValueError('Loop/MoE require a stock SFT start')
-    if arch['architecture'] != 'dense' and cfg['device'] == 'tpu':
+    if not whole and arch['architecture'] != 'dense' and cfg['device'] == 'tpu':
         raise ValueError('Experimental Loop and MoE jobs require CUDA, not TPU')
     cfg.update(architecture_layers=arch['layers'] if arch['architecture'] != 'dense' else None,
                loop_repeats=arch['repeats'] if arch['architecture'] == 'loop' else None,
@@ -111,7 +111,7 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         if type(cfg[key]) is not bool:
             raise ValueError(f'{key} must be a boolean')
     if cfg['evaluate'] and cfg['device'] == 'tpu':
-        raise ValueError('Run paired evaluation separately on CUDA/CPU for a TPU adapter')
+        raise ValueError('Run paired evaluation separately on CUDA/CPU for TPU outputs')
     if cfg['wheelhouse'] is not None and not cfg['install_dependencies']:
         raise ValueError('wheelhouse requires install_dependencies=true')
     for key in (*POSITIVE, *OPTIONAL_POSITIVE):
@@ -276,7 +276,12 @@ else:
     import torch_tpu
     print(f'Torch {torch.__version__} / torch_tpu {version("torch-tpu")} / libtpu {version("libtpu")}')
     print(torch.tpu.get_device_properties())
-    print(torch.ones(1, device='tpu', dtype=torch.bfloat16).cpu())
+    if not torch.accelerator.is_available() or torch.accelerator.current_accelerator().type != 'tpu':
+        raise RuntimeError('No native TPU visible. Select a TPU accelerator; no CPU fallback.')
+    x = torch.ones((32, 32), device='tpu', dtype=torch.bfloat16, requires_grad=True)
+    (x @ x).float().mean().backward()
+    grad = x.grad.detach().float().cpu()
+    assert torch.isfinite(grad).all() and grad.abs().sum() > 0, 'TPU backward failed'
 from transformers import Qwen3_5ForCausalLM
 from peft import PeftModel
 """
