@@ -2,13 +2,13 @@
 
 [路線圖](../../ROADMAP.md) · [02 SFT](02-sft.md) · [04 評估](04-evaluation.md)
 
-**已整合：SFT 對照及精確答案 RLVR（RLOO）。** 先用可重載的 2B SFT adapter 作為起點。每次開實驗都保留「相同算力繼續 SFT」這條對照。模型已達標就停，不為了跑完演算法清單再消耗 Kaggle 配額。
+**已整合：SFT 對照及精確答案 RLVR（RLOO）。** 先用可重載的 2B 全量 SFT checkpoint 作為起點。每次開實驗都保留「相同算力繼續 SFT」這條對照。模型已達標就停，不為了跑完演算法清單再消耗 Kaggle 配額。
 
 ## Start post-training
 
-主線請參考 [03 RL](../../README.md#rl)：用 `training.prepare_stage rl` 清洗 `prompt/answer`，再用 `training.rl --init-adapter runs/sft/adapter` 做串行同策略取樣，Kaggle 可指定 `--stage rl --from-kernel OWNER/kai-sft`。**這條路不需合併底模**，交付的仍是一份累積 adapter。`training.sft --stage qat` 也可跳過 RL，直接接 SFT。
+主線請參考 [03 RL](../../README.md#rl)：用 `training.prepare_stage rl` 清洗 `prompt/answer`，再用 `training.rl --init-full runs/sft` 做串行同策略取樣，Kaggle 可指定 `--stage rl --from-kernel OWNER/kai-sft`。**這條路不需合併底模**，自動繼承 dense 或 Loop，交付的仍是一份全量 checkpoint。`training.sft --stage qat` 也可跳過 RL，直接接 SFT。
 
-下方是另外的研究對照：A0/A1、B0、C1 可用 SFT 比較，SDFT、DPO、GRPO 和 SDPO 需另接外部 trainer。不要用 `--resume` 讓新資料延續舊 optimizer。若選擇這些外部方法，可先將 02 產物匯出成共同起點，保留原有 `run.json`、`summary.json`、`checkpoint.pt` 和 `adapter/`。
+下方是另外的 **adapter 研究對照**（02 需先選 `--method rslora`）：A0/A1、B0、C1 可用 SFT 比較，SDFT、DPO、GRPO 和 SDPO 需另接外部 trainer。不要用 `--resume` 讓新資料延續舊 optimizer。若選擇這些外部方法，可先將 02 產物匯出成共同起點，保留原有 `run.json`、`summary.json`、`checkpoint.pt` 和 `adapter/`。
 
 ### 先固定 02 的權重
 
@@ -63,7 +63,7 @@ run=/kaggle/working/kai-stage03-a1-smoke
 python -m training.prepare_sft --input /kaggle/working/a1-reviewed.jsonl \
   --license '自有或可供微調使用的資料；換成實際授權紀錄' \
   --confirm-rights --reviewed --output "$data"
-python -m training.sft --model "$model" --train "$data/train.jsonl" \
+python -m training.sft --method rslora --model "$model" --train "$data/train.jsonl" \
   --validation "$data/validation.jsonl" --output "$run" --device cuda \
   --max-steps 1 --gradient-accumulation 1
 python -m evaluation.sft --model "$model" --adapter "$run/adapter" \

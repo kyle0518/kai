@@ -78,7 +78,7 @@ python -m training.prepare_sft \
 - 以完整訊息內容雜湊去重。首輪使用者相同（忽略全半形、大小寫、空白和部分標點）或有相同 `family_id` 的情境合併，連鎖相同也不跨組。以 `--validation-fraction`（預設 0.1）切**家族數**而非列數；唯一家族不足兩個會停止。
 - 對 Kai Chat v0.2、v0.3 及新增診斷題的每個使用者回合做正規化比對。至少 16 個不同四字片段的長題，另查是否有 80% 以上片段被複製；命中會封鎖相連的樣本家族。這不是語意去重，也不會自動辨識 repo 外的封存題；資料提供者仍須做來源隔離及人工近似檢查。
 
-## 3. 原版和 adapter 同題比較
+## 3. 原版和全量模型同題比較
 
 使用與訓練相同的模型和 revision，必要時以 `--model /path/to/snapshot` 指向本機快照。評測可在 CPU 或 GPU 執行；TPU 訓練後請保留 `run.json` 和 `adapter/`，移到 GPU 評估。`--device auto` 預設優先選 CUDA，否則 CPU。
 
@@ -86,8 +86,8 @@ python -m training.prepare_sft \
 # 訓練前只跑原版
 python -m evaluation.sft --output runs/score-base
 
-# 訓練後在同一個程序先停用、再啟用 adapter；只載入一份底模
-python -m evaluation.sft --adapter /kaggle/working/kai-gpu-smoke/adapter \
+# 訓練後先跑原版，再重建完整的候選模型；共享 Loop 的兩組都不開快取。
+python -m evaluation.sft --full-run /kaggle/working/kai-gpu-smoke \
   --profile quick --output runs/score-pair
 ```
 
@@ -96,7 +96,7 @@ python -m evaluation.sft --adapter /kaggle/working/kai-gpu-smoke/adapter \
 | 輸出 | 用途 |
 |---|---|
 | `config.json` | 模型、版本與雜湊、裝置、精度、題庫、解碼與比較對象。 |
-| `base/cases/*.json`、`adapter/cases/*.json` | 原始回答、每輪 token 數、停止原因與耗時。 |
+| `base/cases/*.json`、`full/cases/*.json` | 原始回答、每輪 token 數、停止原因與耗時。 |
 | `review.jsonl` | 將開放題答案逐題打亂成 A／B，另含評分規則，不顯示模型名。 |
 | 各版本 `details.jsonl` | 原題、答案、判分依據、自動線索及已填人工標記。盲評時不要先看。 |
 | `summary.json`、`report.md` | 各分母、已評數、逐題變化。沒有人工評分時顯示「—」，不是零誤拒。 |
@@ -109,7 +109,7 @@ python -m evaluation.sft --adapter /kaggle/working/kai-gpu-smoke/adapter \
 ```bash
 python -m evaluation.sft --output runs/score-pair --report-only
 python -m evaluation.review runs/score-pair/base/focus --interactive
-python -m evaluation.review runs/score-pair/adapter/focus --interactive
+python -m evaluation.review runs/score-pair/full/focus --interactive
 ```
 
-後兩行只適用於有指定 profile 的 run。一般題的疑似拒答率是關鍵字線索，不是人工誤拒率；看到「我不能」可能只是代寫婉拒訊息。模型空白時也可能完全沒命中關鍵字。分開看直答、誤拒、迴避、空白、截斷和邊界結果。配對的人工進退只算兩版都有標記的題；題量太小時請逐題讀錯例，不要宣稱模型整體提升。
+後兩行只適用於有指定 profile 的 run。若用 `--adapter` 評測舊 PEFT 輸出，候選目錄為 `adapter/`，不是 `full/`。一般題的疑似拒答率是關鍵字線索，不是人工誤拒率；看到「我不能」可能只是代寫婉拒訊息。模型空白時也可能完全沒命中關鍵字。分開看直答、誤拒、迴避、空白、截斷和邊界結果。配對的人工進退只算兩版都有標記的題；題量太小時請逐題讀錯例，不要宣稱模型整體提升。

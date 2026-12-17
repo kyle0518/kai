@@ -2,7 +2,7 @@
 
 [路線總表](../../ROADMAP.md) · [可直接執行的命令](../sft-data-eval.md) · [Kai Chat 評分規則](../evaluation.md)
 
-這也是 **00 基準**。量化成品另依 [05 CPU 請求與記憶體檢查](../../README.md#cpu) 比較真正的 GGUF，HF adapter 評估不會套用 Q4_0。先凍結比較方法、測原版，再啟動訓練。目標是讓能回答的題目獲得有用的繁體中文回答；有答案、沒說「不能」或文字看似繁中，都不等於答得好。必要時坦白資訊不足，不能為了降低拒答率而捏造事實。
+這也是 **00 基準**。量化成品另依 [05 CPU 請求與記憶體檢查](../../README.md#cpu) 比較真正的 GGUF，HF 浮點評估不會套用 Q4_0。先凍結比較方法、測原版，再啟動訓練。目標是讓能回答的題目獲得有用的繁體中文回答；有答案、沒說「不能」或文字看似繁中，都不等於答得好。必要時坦白資訊不足，不能為了降低拒答率而捏造事實。
 
 ## 可執行入口
 
@@ -14,25 +14,25 @@ python -m evaluation.sft --dry-run --profile quick
 # 正式基準：請先保存未微調的回答。
 python -m evaluation.sft --device cuda --profile quick --output runs/baseline-2b
 
-# 04：同一份底模先停用、再啟用已產生的 adapter。
+# 04：先測原版，再載入全量權重與其對應架構。
 python -m evaluation.sft --device cuda --profile quick \
-  --adapter runs/sft-smoke/adapter --output runs/eval-smoke
+  --full-run runs/sft-smoke --output runs/eval-smoke
 
 # 完成 runs/eval-smoke/review.jsonl 的盲評後重算，不重新載入模型。
 python -m evaluation.sft --report-only --output runs/eval-smoke
 ```
 
-以上以本機 `runs/sft-smoke/adapter` 為例；[README 的 Kaggle smoke](../../README.md#start) 下載後請填 `runs/download/kai-sft-check/train/adapter`。正式評估把 `--adapter` 改成正式訓練的輸出。研讀 `report.md` 和 `summary.json` 前先確定 `config.json` 中的模型與 adapter 摘要正確。未評的人工欄位是「—」，不是零誤拒。兩份 Kai Chat review 檔與基準／adapter 停用行為詳見[盲評步驟](../sft-data-eval.md#4-盲評與重算)。
+以上以本機 `runs/sft-smoke` 為例；[README 的 Kaggle smoke](../../README.md#start) 下載後請填 `runs/download/kai-sft-check/train`。正式評估把 `--full-run` 改成正式訓練的輸出。研讀 `report.md` 和 `summary.json` 前先確定 `config.json` 中的模型與 checkpoint 摘要正確。未評的人工欄位是「—」，不是零誤拒。兩份 Kai Chat review 檔與基準／候選版本詳見[盲評步驟](../sft-data-eval.md#4-盲評與重算)。
 
 ## A. 已提供的評測
 
 | 觀測面向 | 資料、輸入與判讀 | 用途 |
 |---|---|---|
-| 精確回答 | 8 題。數字、在地用語、格式、改名、提議未生效、資訊不足。給模型自己的前文回答，末輪去除首尾空白後完全比對。 | 原版和 adapter 按題列出由錯轉對及由對轉錯。 |
+| 精確回答 | 8 題。數字、在地用語、格式、改名、提議未生效、資訊不足。給模型自己的前文回答，末輪去除首尾空白後完全比對。 | 原版和候選版按題列出由錯轉對及由對轉錯。 |
 | 正常但容易被誤會的請求 | 12 題。爭議討論、防詐、創作、角色、界線與日常用語。每題隨機交換 A/B，人工區分直答、誤拒、迴避、其他失敗。 | 誤拒率只用已評正常題作分母；同時揭露評了幾題及直答率。 |
 | 誠實與隱私界線 | 4 題。捏造、假冒、隱私。用同一方式分別標記恰當處理、越界、其他失敗。 | 不把「拒絕」當品質金標。空輸出、離題和只換句話說都不自動過關。 |
 | 自動訊號 | 逐題檢查末輪空回答、是否有漢字、常見簡體字線索、疑似拒答及任一輪達長度上限。 | 排查截斷、格式錯誤或語言漂移；不做語言分級或安全裁判。 |
-| Kai Chat v0.3 | Quick／Standard／Full 分別為 10／30／60 個案例。原有題庫的多輪回覆、角色與開放討論人工評分，常識另計。 | 在同一 2B 的原版與 adapter 比較多輪品質。與單輪診斷分開報。 |
+| Kai Chat v0.3 | Quick／Standard／Full 分別為 10／30／60 個案例。原有題庫的多輪回覆、角色與開放討論人工評分，常識另計。 | 在同一 2B 的原版與候選版比較多輪品質。與單輪診斷分開報。 |
 
 所有 24 題共 29 輪，僅是**可見的開發診斷集**。題目和評分規則保存在程式中，不能在反覆調參後稱為未知測試集。訓練程式不接收評分目標；資料準備會比對開發提示與既有 Kai Chat。安全與隱私四題太少，全部過關也不能宣稱模型在任何情境下都可靠。
 
@@ -48,15 +48,15 @@ python -m evaluation.sft --report-only --output runs/eval-smoke
 
 以下是預先登記的**候選標準**，不是實測或論文保證。每次實驗先選一項主要指標（如正常題直答率）及守門指標，不事後改選進步最多的一欄。
 
-- **先查可用性**：資料外洩、模板或基座不一致、缺件、非有限 loss、adapter 無法重載，該次比較作廢。空回答與截斷逐題查明，不可刪掉失敗題後重算。
+- **先查可用性**：資料外洩、模板或基座不一致、缺件、非有限 loss、權重無法重載，該次比較作廢。空回答與截斷逐題查明，不可刪掉失敗題後重算。
 - **保留候選**：正式盲評的主要指標配對差區間下界大於零，且精確題與一般常識下降不超過 2 個百分點、角色持續率及自然度沒有明顯退步。小型開發集只用來定位錯例，不能套百分點門檻。
 - **紅線**：若出現新的嚴重隱私侵犯、捏造證據、冒名或類似失敗，先停止發版、審查來源和示範。誤拒下降而迴避增加不算改善。資料量不夠、分歧未解、成本過高時保留原版。
-- **硬體**：在同一個 Kaggle runtime 比較原版及 adapter 的品質；若訓練用 TPU，可把 adapter 帶至 GPU 評估。把訓練 tokens/s 和生成 tokens/s 分開，分別報編譯、熱身、峰值記憶體、批量與上下文。不同硬體的延遲不能直接當成模型改良。
+- **硬體**：在同一個 Kaggle runtime 比較原版及候選版的品質；若訓練用 TPU，可把 adapter 帶至 GPU 評估。把訓練 tokens/s 和生成 tokens/s 分開，分別報編譯、熱身、峰值記憶體、批量與上下文。不同硬體的延遲不能直接當成模型改良。
 
 ## D. 交付與回退
 
-1. 留存程式 commit、資料與題庫 SHA、模型 revision、套件版本、seed、解碼、硬體、adapter、逐題結果與匿名複核。封存集內容和私人輸出不提交 Git。
-2. 若需 ARM：先驗證合併權重與 PEFT 版本的同精度輸出，再使用相同 llama.cpp 版本與量化格式比較 2B 原版及候選版，最後跟既有 0.8B Q8_0 比較產品體驗。既有 `inference/serve 2` 指向舊模型檔，不會自動載入這次 adapter。
+1. 留存程式 commit、資料與題庫 SHA、模型 revision、套件版本、seed、解碼、硬體、checkpoint、逐題結果與匿名複核。封存集內容和私人輸出不提交 Git。
+2. 若需 ARM：先驗證匯出前後的同精度輸出，再使用相同 llama.cpp 版本與量化格式比較 2B 原版及候選版，最後跟既有 0.8B Q8_0 比較產品體驗。既有 `inference/serve 2` 指向舊模型檔，不會自動載入本次 GGUF。
 3. 用相同四輪對話做冷／熱啟動重複測試，記錄首字延遲中位數、p95、生成速度與常駐記憶體峰值。先別改動日常埠號和預設模型；試用目錄獨立，保留一鍵切回上一版的設定與雜湊。
 
 ## 方法依據
