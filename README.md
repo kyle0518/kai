@@ -113,11 +113,11 @@ ls -lh runs/download/kai-sft-real/train/checkpoint.pt
 
 ```
 封面                      整行等於「封面」才丟
-search: 第\s*\d+\s*頁      整行任何位置出現就丟
+search: ISBN              整行任何位置出現就丟
 short: search: 下一頁      同上，但只判 80 字以內的短行
 ```
 
-要加規則就改這個檔案。
+要加規則就改這個檔案。版權頁那幾條用 `^` 限定行首，正文提到「作者」「定價」不會被整段誤殺。
 
 換一份規則：`--rules 你的.txt`，可重複；給了就只讀指定的檔案，不併入 `non_prose.txt`。規則檔的 SHA-256 會寫進 manifest。
 
