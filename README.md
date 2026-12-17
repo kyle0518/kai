@@ -188,11 +188,11 @@ kaggle datasets status "$U/kai-cpt-corpus"
 - 之後加資料帶 `--keep-validation data/cpt`。不帶的話即使 `seed` 相同，驗證書也可能被推回訓練（實測 30 個 seed 有 13 個會變），前後兩次的 loss 就不能比。
 - 驗證集用 `--validation-tokens`（預設 10 萬）指定，程式挑整本書直到湊滿，塞不下的那本會跳過而不是硬塞 —— 不會留下既沒訓練、也沒被評到的書。訓練端最多讀 128 個視窗（約 13 萬 token），保留量略低於這個上限，整本粒度造成的誤差也不會撞到截斷；要按比例抽才用 `--validation-fraction`。
 
-換資料只能開新版本，舊版永久保留：
+`stage-data` 可以重跑同一個 `runs/upload-*`，它只會覆蓋自己寫的那四個檔；裡面若有別的檔案就直接拒絕。所以換資料的流程是重跑 `stage-data`，再開新版本（舊版永久保留）：
 
 ```bash
-# 換一批資料時開新版本；舊版永久保留
-kaggle datasets version -p runs/upload-cpt2 -m "說明這次改了什麼"
+# 重跑 step-data 會覆蓋同一個資料夾，接著用同一個資料夾開新版本
+kaggle datasets version -p runs/upload-cpt -m "說明這次改了什麼"
 ```
 
 **Kaggle 名稱的規則**：資料集用 `<專案>-<階段>-<內容>`（`kai-cpt-corpus`、`kai-sft-dialogues`、`kai-rl-tasks`），Notebook 只用階段名（`kai-cpt`、`kai-sft`、`kai-rl`、`kai-qat`）。名稱建立後不能改，要換只能建新的資料集。
