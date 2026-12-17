@@ -57,6 +57,30 @@ class PrepareStageTests(unittest.TestCase):
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             stage.main(['rl', '--input', str(self.source), '--output', str(self.output)])
 
+    def test_validation_families_survive_new_data(self):
+        seeds = [row['text'] for row in stage.SEEDS['cpt']]
+        self.write([dict(doc_id=f'doc{i}', text=t) for i, t in enumerate(seeds[:4])])
+        first = self.root / 'v1'
+        stage.prepare('cpt', first, [self.source], 'internal', .5)
+        kept = stage.previous_validation(first)
+        self.assertEqual(len(kept), 2)
+
+        more = self.root / 'more.jsonl'
+        more.write_text(''.join(json.dumps(dict(doc_id=f'doc{i}', text=t)) + '\n'
+                                for i, t in enumerate(seeds[4:], 4)), encoding='utf-8')
+        second = self.root / 'v2'
+        meta = stage.prepare('cpt', second, [self.source, more], 'internal', .5, keep=kept)
+        after = stage.previous_validation(second)
+        self.assertTrue(kept <= after, 'a family left validation when data was added')
+        self.assertEqual(len(after), 3)
+        self.assertEqual(meta['kept_from_previous'], 2)
+
+    def test_unknown_kept_families_are_refused(self):
+        self.write([dict(doc_id=f'doc{i}', text=t) for i, t in enumerate(
+            [row['text'] for row in stage.SEEDS['cpt']][:4])])
+        with self.assertRaisesRegex(ValueError, 'previous validation families'):
+            stage.prepare('cpt', self.root / 'v1', [self.source], 'internal', .5, keep={'nope'})
+
     def test_held_out_family(self):
         secret = next(iter(stage.audit.reserved_turns()))
         rows = stage.SEEDS['rl']
