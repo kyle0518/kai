@@ -3,20 +3,16 @@
 set -euo pipefail
 
 runtime="${LLM_RUNTIME:-$HOME/local-llm}"
-size="${1:-0.8-q8}"
+size="${1:-2}"
 quant=Q4_K_M
 case "$size" in
-    0.8-q8) size=0.8; quant=Q8_0 ;;
-    0.8-fast) size=0.8; quant=Q4_0 ;;
-    0.8|2|4) ;;
-    *) echo "Usage: $0 [0.8-q8|0.8-fast|0.8|2|4] [port]" >&2; exit 2 ;;
+    2|4) ;;
+    *) echo "Usage: $0 [2|4] [port] (default: 2)" >&2; exit 2 ;;
 esac
 model="$runtime/models/Qwen3.5-${size}B-${quant}.gguf"
 if [[ ! -s "$model" ]]; then
     echo "Missing model: $model" >&2
-    if [[ "$quant" == Q8_0 ]]; then
-        echo "Run $(dirname "$0")/prepare-q8 or select 0.8-fast for Q4_0." >&2
-    fi
+    echo "Place the baseline GGUF at this path, or use evaluation.runner --gguf for a Kai export." >&2
     exit 1
 fi
 exec "$runtime/bin/llama-server" -m "$model" --alias "qwen3.5-${size}b" \

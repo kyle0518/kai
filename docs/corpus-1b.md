@@ -1,6 +1,6 @@
-# Kai 繁中語料 1B
+# Qwen3.5-2B 的繁中訓練語料（十億正文 tokens）
 
-本版目標為至少 1,000,000,000 個可供訓練的正文 token。逐篇分詞、保留最後一篇完整內容，另加 EOS。驗證集獨立存放。這是備料目標，實際訓練步數留到 Kaggle 測到吞吐量後再決定。
+本頁只描述供 Qwen3.5-2B 使用的文字資料。資料目錄名稱中的 `1b` 指至少 1,000,000,000 個正文 tokens，不表示模型參數量，也不會載入其他尺寸的權重。逐篇分詞、保留最後一篇完整內容，另加 EOS。驗證集獨立存放。這是備料目標，實際訓練步數留到 Kaggle 測到吞吐量後再決定。
 
 ## 實際組成
 
@@ -32,7 +32,7 @@
 `data/zh-tw/prepared/kai-zh-hant-1b-v1.zip` 是供本機離線移轉的版本。解壓後有五個檔案。
 
 - `manifest.json` 記錄版本、來源、SHA-256、分詞器、各來源 token 數與程式雜湊。
-- `train.u32` 與 `validation.u32` 是小端序 uint32，使用 Qwen3.5-0.8B-Base 分詞器。每篇加一個 EOS 248044，無 padding。兩個集合各自以固定種子打亂整篇文章。
+- `train.u32` 與 `validation.u32` 是小端序 uint32，分詞器 SHA-256 與固定的 Qwen3.5-2B-Base `tokenizer.json` 相同。續用時以 manifest 的雜湊為準，不覆寫既有產物的來源紀錄。每篇加一個 EOS 248044，無 padding。兩個集合各自以固定種子打亂整篇文章。
 - `train.parquet` 和 `validation.parquet` 是文章索引。用 `offset` 和 `tokens` 從同名 token 檔讀取一篇，長度含 EOS。網頁的 `source` 表示上游語料庫，`shard` 為 agentlans raw 檔名中的編號，`row` 從 0 起算。百科的 `source` 固定為 wiki，分片、列號均從 0 起算。
 
 ```python

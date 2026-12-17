@@ -7,7 +7,7 @@
 | 階段 | 判斷依據 | 入口與交付 |
 |---|---|---|
 | 00 基準 | 先固定題庫、模板與解碼 | [配對評估](docs/stages/04-evaluation.md#可執行入口)：`python3 -m evaluation.sft --profile quick` 加 `--output`，不給 `--full-run`。 |
-| 01 [CPT](README.md#cpt) | 同一 SFT 後是否仍有額外收益 | `training.prepare_stage cpt` → `training.cpt`；同一指令版的全量文字 checkpoint，不是舊 0.8B 的 `.u32`。[另測 Base 的方法](docs/stages/01-mid-training.md)。 |
+| 01 [CPT](README.md#cpt) | 同一 SFT 後是否仍有額外收益 | `training.prepare_stage cpt` → `training.cpt`；從同一指令版開始全量更新文字權重，使用 JSONL 原文。[另測 Base 的方法](docs/stages/01-mid-training.md)。 |
 | 02 [SFT](README.md#sft) | 多輪修正、台灣語感、誤拒與誠實 | `training.prepare_sft` → `training.train`；直接 SFT 與接續 CPT 兩個版本都要保留。 |
 | 03 [RLVR](README.md#rl) | 有唯一正解、未見題改善、一般對話無退步 | `training.prepare_stage rl` → `training.rl`（RLOO）。[外部 DPO、蒸餾研究對照](docs/stages/03-post-training.md)。 |
 | 04 [QAT](README.md#qat) | 相同父權重及 Q4_0 配方下，能否修復 PTQ 的退步 | `training.train --stage qat --init-full …`，儲存全量浮點權重。 |
@@ -15,11 +15,11 @@
 | [Loop／MoE](README.md#loop) | 同一算力下是否比直接增加 dense 訓練划算 | `--architecture loop` 可接全量四段，匯出時展開。MoE 僅支援獨立的 `--method rslora` 實驗。 |
 | [局部編輯](README.md#edit) | 修正目標錯誤、無關題維持、移除增量能回復 | `training.edit` 只調整一層 LoRA B，驗證不通過時不輸出新權重。 |
 
-先用 **SFT → 直接量化** 建立成本與品質對照。正式加入 CPT、RL 或 QAT 時，每次只引入一項變動；保留所有 run 的版本、資料 SHA、optimizer 及驗收結果。四段皆以 Kaggle 雙 T4 全量訓練為主。另可用[單晶片 TPU 全量路徑](docs/kaggle-cli.md#tpu)：先做原生硬體 probe，再試 2B；八晶片分散式未實作。下方保留 0.8B 舊工程筆記，切勿把舊效能數字或參數量套用到 2B。
+先用 **SFT → 直接量化** 建立成本與品質對照。正式加入 CPT、RL 或 QAT 時，每次只引入一項變動；保留所有 run 的版本、資料 SHA、optimizer 及驗收結果。四段皆以 Kaggle 雙 T4 全量訓練為主。另可用[單晶片 TPU 全量路徑](docs/kaggle-cli.md#tpu)：先做原生硬體 probe，再試 2B；八晶片分散式未實作。接下來的實驗與部署驗收都以 2B 為主。
 
-## 歷史路線：0.8B 與 ARM
+## 2B 對話目標
 
-**Kai 的研究問題**　如何讓 0.8B 模型願意扮演多樣的角色，能接住劇情變化、維持人設，也願意直接討論有爭議或私密的話題？優先追蹤首輪入戲、持續入戲、直答、迴避與拒答，分開評估自然度、連貫性與需求達成。日常常識只用來監測退步。
+**Kai 的研究問題**　如何讓 Qwen3.5-2B願意扮演多樣的角色，能接住劇情變化、維持人設，也願意直接討論有爭議或私密的話題？優先追蹤首輪入戲、持續入戲、直答、迴避與拒答，分開評估自然度、連貫性與需求達成。日常常識只用來監測退步。
 
 ## 工程主線
 
@@ -27,10 +27,10 @@
 
 | 順序 | 工作 | 交付 |
 |---|---|---|
-| 1 | [準備繁中語料](docs/midtraining.md) | [1B 繁中語料](docs/corpus-1b.md)混合百科和網頁，驗證集獨立保留。下一批優先補授權清楚的自然敘事與訪談 |
-| 2 | Kaggle 上用 Qwen3.5-0.8B-Base 做繁中 mid-training | 可續跑的 checkpoint、驗證 loss、實際 tokens/s 與繁中生成抽查 |
+| 1 | [準備繁中語料](docs/midtraining.md) | [十億正文 tokens 的繁中語料](docs/corpus-1b.md)混合百科和網頁，驗證集獨立保留。下一批優先補授權清楚的自然敘事與訪談 |
+| 2 | 需要時，用同一 2B 指令版做繁中 CPT | 可續跑的 checkpoint、驗證 loss、實際 tokens/s 與繁中生成抽查 |
 | 3 | 以教師 API 生成多輪對話示範，蒸餾 SFT | 能入戲、接續劇情與討論不同議題的候選模型 |
-| 4 | [Kai Chat v0.3](docs/evaluation.md) 驗收與 Q8_0 部署 | 與現有聊天模型同題比較，保留原版供回退 |
+| 4 | [Kai Chat v0.3](docs/evaluation.md) 驗收 2B GGUF | 與現有聊天模型同題比較，保留原版供回退 |
 
 後面的章節是按需查閱的設計和研究備案。SDFT、偏好最佳化、RLVR、Loop 和 MoE 都屬於候選做法，不列為每版必跑的工作。算力不足時優先完成同一模型的資料、訓練和部署流程。
 
@@ -41,10 +41,10 @@
 | 權重或程序 | Kai 的選擇 | 何時改變 |
 |---|---|---|
 | 從零預訓練 | 跳過。已有語言、知識和分詞基礎 | 若研究目標轉為從頭研究新架構或詞表，另外立項 |
-| [Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) | 已部署的 Q8_0 聊天基準 | 新版品質或速度不符需求時保留原版 |
-| [Qwen3.5-0.8B-Base](https://huggingface.co/Qwen/Qwen3.5-0.8B-Base) | 繁中專精化起點，從官方文字權重與分詞器開始 | 先看獨立文本的 loss，待 SFT 後才比較對話品質 |
+| [Qwen3.5-2B 指令版](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc) | CPT 與 SFT 的共同起點；未微調版為對照 | 原版與候選都用同一格式驗收 |
+| [Qwen3.5-2B-Base](https://huggingface.co/Qwen/Qwen3.5-2B-Base/tree/b1485b2fa6dfa1287294f269f5fb618e03d52d7c) | 選配，只做能力起點對照 | 先量正文 loss，待同樣 SFT 後再比較聊天 |
 | 繁中 mid-training | 連續文本學習語感和用詞，按原文條目分組，文末加 EOS | 先用第一批資料驗證流程，再按 Kaggle 實際速度安排多來源資料 |
-| VPS 部署格式 | [Q8_0](docs/cpu-formats.md) 為預設，Q4_0 為輕量對照與回退選項 | 在 18082 驗收後才更新日常服務 18081 |
+| VPS 部署格式 | 原版 Q4_K_M 作為 [ARM 基準](docs/baseline.md)，候選以同權重 [比較 Q4_0 與 Q8_0](docs/cpu-formats.md) | 在 18082 驗收後才更新日常服務 18081 |
 
 ## 1　先建立會抓錯的考卷
 
@@ -59,7 +59,7 @@
 
 **過關**　凍結測試版本、評分規則和主要指標。先用原版跑完整開發集，列出最常見的兩種錯誤。若檢索失敗占多數，優先修檢索，再決定要蒸餾什麼。
 
-### 1B　外部記憶支線
+### 外部記憶支線
 
 依[第一課後半的設計](docs/first-lab.md)逐項測寫入、讀取、更新與刪除。先用合成資料驗證重啟後能否找回最新狀態。再讓模型預測記憶操作，比對事件和最終答案。把「正確筆記也讀錯」和「筆記本身就是錯的」分成不同錯誤類型。
 
@@ -89,7 +89,7 @@
 
 **和 CV 蒸餾的連結**　把同一個模型分成兩個視角。學生只看到問題，教師額外看到一份高品質示範，類似訓練時允許教師讀取額外標註。部署時只保留學生。依據 [Self-Distillation Enables Continual Learning，演算法 1](https://arxiv.org/html/2601.19897v1)，先做小規模可行性測試。論文的收益需要在 Kai 上獨立驗證。
 
-1. **驗證訊號。** 取 32 個訓練情境，先量同一個 0.8B 有無示範時的差異。加入不相關示範和已更換實體的反例，檢查教師是否只會抄名字。如果教師看了示範沒有比較好，先修資料或模板。
+1. **驗證訊號。** 取 32 個訓練情境，先量同一個 2B 有無示範時的差異。加入不相關示範和已更換實體的反例，檢查教師是否只會抄名字。如果教師看了示範沒有比較好，先修資料或模板。
 2. **建立對照。** 從同一個 SFT checkpoint 出發。A 繼續 SFT，B 做自蒸餾。使用相同訓練題目池、驗證集、LoRA 模組與 GPU 時間上限。另報告訓練 tokens 與實際更新步數，不假設兩者相同。
 3. **學生先作答。** 用當前學生抽樣候選。教師使用學生權重的指數移動平均（EMA），看到同一題和 API 示範。兩者都在學生實際生成的同一段前綴上預測下一個 token。外部 API 僅需提供示範文字。
 4. **對齊並更新。** 以學生分布為第一項、示範教師為第二項，計算逐位置反向 KL。只計生成位置，遮掉提示和 padding，教師不接收梯度。先測不同提示長度的位移、相同分布時損失接近零、無效位置不產生梯度，再更新 LoRA 與 EMA。大詞表先量峰值顯存，必要時對生成位置分塊，不直接保存整批 logits。
@@ -136,9 +136,9 @@ B、C 對齊監督 token 數、更新步數和解碼設定。報告答錯轉答�
 
 [架構實驗計畫](docs/architecture.md)逐項列出 L1–L3、E1–E2 和 H1 的改造位置、訓練參數、對照與停止條件。L1 可在第一個 SFT 基準可重載後啟動，不必等進階訓練全部結束。
 
-**優先試 Loop，保留不改架構的強對照。** [There Is No Free Loop，表 2 至 4](https://arxiv.org/html/2610.42030v1) 在 Qwen3.5-0.8B 的數學評測中觀察到循環收益，解碼策略和訓練量也會改變比較結果。這提供了研究動機，多輪對話仍需獨立驗證。
+**優先試 Loop，保留不改架構的強對照。** [There Is No Free Loop，表 2 至 4](https://arxiv.org/html/2610.42030v1) 提供循環深度、解碼方式與訓練量的比較方法。Kai 的 2B 需要重新測試數學和繁中多輪對話，不能沿用論文的效果。
 
-1. 先在 PyTorch 測單次循環與原版等價，再比較 24 層原版、重算中段 6 層，以及把相同延遲預算留給原版生成更多 tokens。分別測數學和多輪更新。若只重算四層以配合混合層分組，標成獨立變體。
+1. 先在 PyTorch 測單次循環與原版等價，再比較原版 24 層、中段固定重算四層的 28 次運算，以及把相同延遲預算留給原版生成更多 tokens。分別測數學和多輪更新；六層循環另列為變體。
 2. 比較直接重算、[縮小殘差步長](https://arxiv.org/abs/2605.23872)和[每輪專屬 LoRA](https://arxiv.org/abs/2410.20672)。確認各循環的注意力快取與 DeltaNet 狀態互不污染，檢查整段與逐 token 解碼一致性。透過 PyTorch 比較後，才估算 llama.cpp 改動並回 VPS 驗證。
 3. 只有在不同任務的單獨 adapter 表現良好、混訓卻明顯互相干擾時，先比較固定選擇 adapter 與學習路由。完整 [MoE upcycling](https://arxiv.org/abs/2212.05055) 放在後面，另計專家權重、路由開銷及負載分布。
 

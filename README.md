@@ -543,4 +543,4 @@ python3 -m training.edit --init-adapter runs/sft/adapter --layer 15 \
 
 ---
 
-[訓練決策與論文](docs/training-decisions.md) · [Kaggle 進階設定](docs/kaggle-cli.md) · [評測與發版](docs/stages/04-evaluation.md) · [舊版 0.8B ARM 與 Kai Chat](docs/legacy-arm.md)
+[訓練決策與論文](docs/training-decisions.md) · [Kaggle 進階設定](docs/kaggle-cli.md) · [評測與發版](docs/stages/04-evaluation.md) · [2B ARM 基準與本機啟動](docs/baseline.md)

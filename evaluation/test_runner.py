@@ -14,7 +14,7 @@ from .engine import LocalEngine, OverBudget, candidate_scores
 from .grading import candidates, grade_output, number
 from .report import report, summarize
 from .review import review_queue
-from .runner import evaluate, execute, isolated, parse_args, rows
+from .runner import MODELS, evaluate, execute, isolated, parse_args, rows
 
 
 def distribution(items):
@@ -163,6 +163,12 @@ class EngineTests(unittest.TestCase):
 
 
 class GGUFFixtureTests(unittest.TestCase):
+    def test_named_model_defaults_to_2b(self):
+        params = parse_args(['--dry-run'])
+        self.assertEqual(params.model, '2')
+        self.assertEqual(MODELS[params.model], '2B-Q4_K_M')
+        self.assertEqual(set(MODELS), {'2', '4'})
+
     def test_custom_cli_source_and_invalid_combinations(self):
         args = parse_args(['--gguf', 'model.gguf', '--profile', 'quick', '--dry-run'])
         self.assertEqual(args.gguf, Path('model.gguf'))
@@ -195,7 +201,7 @@ class GGUFFixtureTests(unittest.TestCase):
                             {'data': [{'id': args[args.index('--alias') + 1]}]})
 
                 engine.request.side_effect = request
-                with isolated('0.8-q8', 18953, root / 'server.log',
+                with isolated('2', 18953, root / 'server.log',
                               gguf=gguf, llama_bin=llama, threads=4) as loaded:
                     self.assertEqual(loaded.info['weights_sha256'], hashlib.sha256(data).hexdigest())
                     self.assertEqual(loaded.info['template_sha256'], 'template')

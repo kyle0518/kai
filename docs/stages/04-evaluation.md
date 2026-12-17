@@ -56,7 +56,7 @@ python3 -m evaluation.sft --report-only --output runs/eval-smoke
 ## D. 交付與回退
 
 1. 留存程式 commit、資料與題庫 SHA、模型 revision、套件版本、seed、解碼、硬體、checkpoint、逐題結果與匿名複核。封存集內容和私人輸出不提交 Git。
-2. 若需 ARM：先驗證匯出前後的同精度輸出，再使用相同 llama.cpp 版本與量化格式比較 2B 原版及候選版，最後跟既有 0.8B Q8_0 比較產品體驗。既有 `inference/serve 2` 指向舊模型檔，不會自動載入本次 GGUF。
+2. 若需 ARM：先驗證匯出前後的同精度輸出，再使用相同 llama.cpp 版本與量化格式比較 2B 原版及候選版。`inference/serve 2` 啟動原版 2B 對照；以 `evaluation.runner --gguf` 直接驗收本次匯出的檔案。
 3. 用相同四輪對話做冷／熱啟動重複測試，記錄首字延遲中位數、p95、生成速度與常駐記憶體峰值。先別改動日常埠號和預設模型；試用目錄獨立，保留一鍵切回上一版的設定與雜湊。
 
 ## 方法依據

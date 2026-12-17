@@ -1,6 +1,6 @@
-# ARM CPU 推論基準
+# 2B ARM CPU 推論基準
 
-同一台 VPS 的後續實驗見 [Qwen3.5-0.8B 九種權重格式比較](cpu-formats.md)，包含多輪聊天、固定輸出長度與接近 8K 視窗時的測量。
+本頁是原版 Qwen3.5-2B 的實測，不是 Kai 微調或 Loop 成品。用[效能比較流程](cpu-formats.md)在相同主機驗收成品。
 
 2026-12-12 的單機紀錄。CPU 為兩核心 Neoverse-N1，RAM 11 GiB。使用 llama.cpp b13171、兩個執行緒、單一對話槽、8192 tokens 視窗，關閉思考模式，溫度為 0。
 
@@ -8,12 +8,16 @@
 
 | Qwen3.5 | 量化 | 首輪首字等待 | 後三輪首字等待中位數 | 四輪生成速度 | 程序峰值 RSS |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 0.8B | Q4_0 | 10.98 s | 1.64 s | 18.86 tokens/s | 1.37 GiB |
-| 0.8B | Q4_K_M | 15.84 s | 2.51 s | 16.19 tokens/s | 1.43 GiB |
 | 2B | Q4_K_M | 36.09 s | 4.46 s | 8.53 tokens/s | 2.85 GiB |
 | 4B | Q4_K_M | 91.29 s | 14.33 s | 3.85 tokens/s | 6.07 GiB |
 
-生成速度以首 token 後的生成總量除以對應耗時。0.8B Q4_0 在另一項測試中讀入 8064 tokens 花了 102.56 秒，接著以 11.01 tokens/s 產生 64 tokens。長輸入使用規律的合成文字，只測吞吐量和標記找回。
+生成速度以首 token 後的生成總量除以對應耗時。近 8K 的預填和生成速度需用 2B 成品另測，不能用這組短對話成績代替。
+
+## 本機跑原版 2B
+
+先準備 `~/local-llm/bin/llama-server` 和 `~/local-llm/models/Qwen3.5-2B-Q4_K_M.gguf`。其他目錄用 `LLM_RUNTIME` 指定。執行 `./inference/serve` 預設只監聽 `127.0.0.1:18082`，不會更換日常服務的模型。另一個終端可執行 `python3 evaluation/smoke.py` 做單題連線測試。
+
+驗收自己的 Kai 成品用 `evaluation.runner --gguf` 直接指定檔案，見 [05：CPU 匯出](../README.md#cpu)。
 
 ## 後續要驗證的行為
 

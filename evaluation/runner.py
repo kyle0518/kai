@@ -18,8 +18,7 @@ from .report import report
 
 REPO = ROOT.parents[1]
 READY = ROOT / 'v01'
-MODELS = {'0.8-q8': '0.8B-Q8_0', '0.8-fast': '0.8B-Q4_0', '0.8': '0.8B-Q4_K_M',
-          '2': '2B-Q4_K_M', '4': '4B-Q4_K_M'}
+MODELS = {'2': '2B-Q4_K_M', '4': '4B-Q4_K_M'}
 
 
 @contextmanager
@@ -175,7 +174,7 @@ def run_cases(engine, args, folder):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
-    source.add_argument('--model', choices=MODELS, default='0.8-q8')
+    source.add_argument('--model', choices=MODELS, default='2')
     source.add_argument('--gguf', type=Path, help='evaluate your own local GGUF on CPU')
     parser.add_argument('--llama-bin', type=Path, help='path to llama-server (only with --gguf)')
     parser.add_argument('--threads', type=int, help='CPU threads for --gguf (default: 2)')
