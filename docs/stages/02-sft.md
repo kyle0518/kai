@@ -2,7 +2,7 @@
 
 [路線圖](../../ROADMAP.md) · [01 語料與 mid-training](01-mid-training.md) · [03 後訓練實驗](03-post-training.md) · [04 評估](04-evaluation.md)
 
-**可執行**：預設在雙 T4 上全量更新文字權重。這條路徑不要求先訓練 1B tokens 的正文，也不用先買教師 API。要回答的是「同一個 2B，哪一種資料或更新方式能改善台灣繁中對話？」不能拿 0.8B 與 2B 的原始能力差距當作 SFT 成果。
+**可執行**：預設在雙 T4 上全量更新文字權重。這條路徑不要求先用十億正文 tokens 做 CPT，也不用先買教師 API。要回答的是「同一個 2B，哪一種資料或更新方式能改善台灣繁中對話？」以相同 2B 初始權重與題目比較，不把底模差異當成 SFT 成果。
 
 ## 2.0　選擇訓練入口
 
@@ -17,7 +17,7 @@
 
 ## 2.1　模型和資料契約
 
-- 起點是 [Qwen/Qwen3.5-2B 官方 post-trained 快照](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc)，不是 Base、GGUF 或把 0.8B adapter 套到 2B。使用 [Qwen3_5ForCausalLM](https://huggingface.co/docs/transformers/model_doc/qwen3_5) 僅載入語言主幹。若已完成 [01](01-mid-training.md)，在下列 SFT 指令加 `--init-full runs/cpt` 並保留同一模型、revision 和 tokenizer，不用 `--resume` 接不同目標的 optimizer。
+- 起點是 [Qwen/Qwen3.5-2B 官方 post-trained 快照](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc)，不是 Base 或 GGUF。使用 [Qwen3_5ForCausalLM](https://huggingface.co/docs/transformers/model_doc/qwen3_5) 僅載入語言主幹。若已完成 [01](01-mid-training.md)，在下列 SFT 指令加 `--init-full runs/cpt` 並保留同一模型、revision 和 tokenizer，不用 `--resume` 接不同目標的 optimizer。
 - [資料管線](../sft-data-eval.md) 產出同一資料夾內的 `train.jsonl`、`validation.jsonl`、`manifest.json`。先驗證檔案摘要、情境家族分組與保留題。未審核的 `candidates.jsonl` 不可直接用。超過最大長度會報出行號，不截掉答案，也不把兩段不同對話直接串起來。
 - 文字模板關閉 thinking。歷史包含 system、使用者、過去 assistant 回應與最後一輪使用者；只有**末輪示範回答與 `<|im_end|>`** 計入損失。歷史回覆即使被使用者更正，也不會變成正確標籤。若要每一輪都學，先將可信回覆各自建立成前綴樣本，同家族放在同一 split。不能從驗證資料衍生新訓練樣本。
 - 首輪資料目標：先審核約 1,000 筆訓練對話，建議以多輪修正、一般指令、角色扮演、可回答的爭議討論和缺資訊時的追問分層。對常被誤拒的正常問題，示範直答且附必要限制；缺依據時示範承認不知道。人審項目包括台灣用語、語法、正確性和是否真的做到要求。內附 seed 只用來測管線。

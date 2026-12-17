@@ -1,6 +1,6 @@
 # Kai 繁體中文 mid-training 語料
 
-這一階段要讓 Qwen3.5-0.8B-Base 多接觸自然、連貫的繁體中文。文章可以寫天文、旅行、歷史或日常生活。題材不影響入選資格。第一版只處理中文維基百科，適合練習書面敘述與解說。下一批優先補有授權的生活敘事、訪談和對話體，增加語氣和句型的變化。多輪角色扮演示範留到 SFT，偏好資料與評測題也分開存放。
+這一階段要讓 Qwen3.5-2B 多接觸自然、連貫的繁體中文。文章可以寫天文、旅行、歷史或日常生活。題材不影響入選資格。第一版只處理中文維基百科，適合練習書面敘述與解說。下一批優先補有授權的生活敘事、訪談和對話體，增加語氣和句型的變化。多輪角色扮演示範留到 SFT，偏好資料與評測題也分開存放。
 
 ## wiki-zh-hant-v1 實測
 
@@ -15,7 +15,7 @@
 
 ## 資料來源與環境
 
-使用 [BigScience ROOTS 中文維基百科](https://huggingface.co/datasets/bigscience-data/roots_zh-tw_wikipedia) 兩個 Parquet 分片和 [Qwen3.5-0.8B-Base](https://huggingface.co/Qwen/Qwen3.5-0.8B-Base) 的 tokenizer.json。資料卡列出 CC BY-SA 3.0 和 [BigScience Ethical Charter](https://hf.co/spaces/bigscience/ethical-charter)。保留原始署名與來源，分享前確認適用條件。工具只在本機處理，沒有上傳步驟。
+使用 [BigScience ROOTS 中文維基百科](https://huggingface.co/datasets/bigscience-data/roots_zh-tw_wikipedia) 兩個 Parquet 分片和 [Qwen3.5-2B-Base 的固定 tokenizer.json](https://huggingface.co/Qwen/Qwen3.5-2B-Base/blob/b1485b2fa6dfa1287294f269f5fb618e03d52d7c/tokenizer.json)。分詞檔 SHA-256 與現有正文語料一致，保留原本的 token ID 與 EOS。資料卡列出 CC BY-SA 3.0 和 [BigScience Ethical Charter](https://hf.co/spaces/bigscience/ethical-charter)。保留原始署名與來源，分享前確認適用條件。工具只在本機處理，沒有上傳步驟。
 
 VPS 已備妥輸入檔。新環境可在專案根目錄使用 Python 3.12 以上版本和 Hugging Face CLI，依資料頁面完成存取設定。已在 Python 3.14 測試。
 
@@ -26,8 +26,8 @@ python3 -m venv .venv
 hf download bigscience-data/roots_zh-tw_wikipedia --repo-type dataset \
   --revision 04697f12b922c328bc5ffcd88523c48771cd6fe9 \
   --include 'data/*.parquet' --local-dir data/zh-tw/raw/roots-zh-tw-wikipedia
-hf download Qwen/Qwen3.5-0.8B-Base tokenizer.json \
-  --revision dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68 \
+hf download Qwen/Qwen3.5-2B-Base tokenizer.json \
+  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
   --local-dir data/zh-tw/metadata/qwen-base
 ```
 

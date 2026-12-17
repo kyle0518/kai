@@ -2,11 +2,11 @@
 
 日常評測已改用 [Kai Chat v0.3](evaluation.md)。下列為保留的公開題庫與診斷題，僅在需要細查特定能力時使用。以 `--suite legacy --profile full` 選取原先的 667 題。
 
-本機資料快照建立於 2026-12-13。原先的首輪清單含 84 題代號更新與其餘 583 題公開樣本。完整的本機資料共 30,435 筆，包含 9 套公開評測、Kai 開發題和 2 套備用題庫。每筆 Multi-IF 包含兩或三輪，首輪樣本合計需生成 730 次回答。[雙模式評估與首輪結果](evaluation.md)另列已完成的題庫與尚待複核的工作。
+本機資料快照建立於 2026-12-13。原先的首輪清單含 84 題代號更新與其餘 583 題公開樣本。完整的本機資料共 30,435 筆，包含 9 套公開評測、Kai 開發題和 2 套備用題庫。每筆 Multi-IF 包含兩或三輪，首輪樣本合計需生成 730 次回答。[雙模式評估](evaluation.md)說明如何用 2B 重跑選擇題與逐題複核。
 
 ## 本機驗證
 
-在 Kai 根目錄使用已裝好依賴的 Python。以下兩個命令只讀本機資料，不呼叫模型或教師 API。
+在 Kai 根目錄使用已裝好依賴的 Python。分詞檔改由固定的 2B 快照取得，但檔案 SHA-256 不變。如果已備妥 v0.1 而 `--check` 提示來源鎖定檔改變，先以 `.venv/bin/python3 -m evaluation.benchmarks.prepare --offline` 用本機原始檔重建整理版和 manifest；不會下載模型或重新抓取已驗證的來源。以下兩個驗證命令只讀本機資料。
 
 ```bash
 .venv/bin/python3 -m evaluation.benchmarks.prepare --check
@@ -44,7 +44,7 @@ GPQA 尚未納入。它不在 v0.1 首輪名單，[官方資料庫](https://hugg
 - `<題庫>/grades.jsonl` 以同一個 `id` 保存 `target`、`group` 及評分方式 `method`。不要把這些欄位送入模型。原始資料的 ID、選項順序和參考資料可透過上游快照追查。
 - `manifest.json` 記錄資料切分、分組數量、抽樣題號、超出預算的題號及檔案 SHA-256。VPS 建立的 pilot.jsonl SHA-256 為 `f801218ee082f2f09044a9ab2ab1dac00ee979b7549bf7009f97d3f85aa4aa12`。
 
-**長度限制**　用 [Qwen3.5-0.8B 分詞器](https://huggingface.co/Qwen/Qwen3.5-0.8B)估算提示詞，加上模板預留量與一次輸出上限。LongMemEval Oracle 僅提供證據所在的對話，依日期排序並移除證據標記。500 題中有 86 題估計超出 8192 tokens，完整保留、抽樣跳過，未截斷。Oracle 衡量讀取已找出的證據，不能代表端到端的跨對話檢索。真正推論前仍要依服務的聊天模板和已生成回覆重算每一輪長度。
+**長度限制**　用 [Qwen3.5-2B 的固定 tokenizer](https://huggingface.co/Qwen/Qwen3.5-2B/blob/15852e8c16360a2fea060d615a32b45270f8a8fc/tokenizer.json)估算提示詞，加上模板預留量與一次輸出上限。LongMemEval Oracle 僅提供證據所在的對話，依日期排序並移除證據標記。500 題中有 86 題估計超出 8192 tokens，完整保留、抽樣跳過，未截斷。Oracle 衡量讀取已找出的證據，不能代表端到端的跨對話檢索。真正推論前仍要依服務的聊天模板和已生成回覆重算每一輪長度。
 
 **RULER 範圍**　使用 NVIDIA 上游生成器 `db43f92` 的 `niah_single_1`、`niah_multikey_2`、`vt`、`fwe`，涵蓋單筆檢索、干擾鍵檢索、變數追蹤與詞頻彙整。總長度預算為 1024、2048、4096、8192，已含生成空間及 48 tokens 模板預留。按 42 加長度設亂數種子，用本機分詞及 JSONL 寫出介面。只比較同配置的子集成績。
 
@@ -57,7 +57,7 @@ GPQA 尚未納入。它不在 v0.1 首輪名單，[官方資料庫](https://hugg
 ```
 
 ```bash
-.venv/bin/python3 -m evaluation.benchmarks.memory --output runs/memory-q8-01.jsonl
+.venv/bin/python3 -m evaluation.benchmarks.memory --output runs/memory-2b-01.jsonl
 ```
 
 服務預設在本機 18082。每題關閉提示快取、溫度 0，最多輸出 12 tokens。輸出路徑必須是 `runs/` 內的新檔。評分為去除首尾空白後完全一致，另列 36 對都答對的數目、12 題無資訊時明確猜代號的次數和格式錯誤數。始終回答最早代號、缺少代號時回 UNKNOWN 的規則可得 60/84，這是測試程式的對照值，不是模型分數。
