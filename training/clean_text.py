@@ -1,4 +1,4 @@
-"""Clean raw book TXT into CPT documents: strip reader chrome and page noise, keep the prose."""
+"""Clean raw TXT corpora into CPT documents: drop template noise, keep the prose."""
 from __future__ import annotations
 
 import argparse
@@ -11,45 +11,64 @@ import unicodedata
 from .prepare_sft import CONTROL, PRIVATE, file_hash
 from .zh_tw import HAN, SIMPLIFIED
 
-# Ebook reader chrome seen in this source. Matched against the whole line, so prose
-# that merely mentions 目錄 or 封面 is untouched.
-UI = re.compile(r'^(?:閱讀方向|輕觸顯示\s*/\s*隱藏工具列|封面|封底|書封|目錄|目次|版權|'
-                r'結束|章節\s*\d+|全文\s*\d+\s*%?|取消|確定|上一頁|下一頁|'
-                r'返回(?:\s*(?:NaN|\d+(?:\.\d+)?)\s*%?)?)$')
-PAGE = re.compile(r'(?:本章)?第\s*[\d\-]+\s*頁(?:\s*/\s*\d+\s*頁)?')
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_RULES = ROOT / 'training/rules/export-boilerplate.txt'
+
+# Structural rules: they hold for any source, so they stay in code.
 PERCENT = re.compile(r'^\d+(?:\.\d+)?\s*%$')
 NUMERIC = re.compile(r'^[\d\s.,:\-–—/]+$')
 FOOTNOTE = re.compile(r'\[\d{1,3}\]')
 LINK = re.compile(r'https?://|www\.|\S+@\S+\.\S+')
-# Front and back matter: credits, ISBN, rights notices. Short only, because a novel may
-# legitimately mention a publisher or quote a license inside a paragraph.
-RIGHTS = re.compile(r'©|Ⓒ|copyright|all rights reserved|版權所有|著作權所有|有著作權|'
-                    r'侵害必究|侵權必究|翻印必究|ISBN|ＩＳＢＮ|出版品預行編目', re.I)
-CREDITS = re.compile(r'^(?:出版者|發行者|發行所|出版社|出版|定價|售價|特價|印刷|排版|裝訂|初版|再版|'
-                     r'總編輯|責任編輯|主編|譯者簡介|作者簡介|讀者服務|客服|劃撥|郵政帳號|'
-                     r'國家圖書館)(?:[：: ].*)?$')
 SHORT = 80
 
 
-def clean_line(raw, min_ratio=0.3):
+def load_rules(paths):
+    """Read rule files: one regex per line, `#` comments, `search:` for substring matching."""
+    patterns = []
+    for path in paths:
+        path = Path(path)
+        for number, raw in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+            line = raw.strip()
+            if not line or line.startswith('#'):
+                continue
+            mode, short = 'full', False
+            while True:
+                if line.startswith('search:'):
+                    mode, line = 'search', line[len('search:'):].strip()
+                elif line.startswith('short:'):
+                    short, line = True, line[len('short:'):].strip()
+                else:
+                    break
+            if not line:
+                raise ValueError(f'{path.name}:{number}: empty pattern')
+            try:
+                patterns.append((path.name, number, mode, short, re.compile(line), line))
+            except re.error as exc:
+                raise ValueError(f'{path.name}:{number}: invalid regex {line!r}: {exc}') from exc
+    return tuple(patterns)
+
+
+def clean_line(raw, min_ratio=0.3, rules=()):
     """Normalise one paragraph, or say why it is dropped."""
     line = unicodedata.normalize('NFC', raw).replace('\u3000', ' ').strip()
     line = re.sub(r'[ \t]+', ' ', line)
     line = FOOTNOTE.sub('', line).strip()
     if not line:
         return '', 'blank'
-    if UI.fullmatch(line) or PERCENT.fullmatch(line) or NUMERIC.fullmatch(line) :
-        return '', 'reader_ui'
-    if PAGE.fullmatch(line) or PAGE.search(line):
-        return '', 'page_marker'
+    for _, _, mode, short, pattern, _ in rules:
+        # A notice or a credit line inside a long paragraph is prose, not front matter.
+        if short and len(line) >= SHORT:
+            continue
+        if (pattern.fullmatch(line) if mode == 'full' else pattern.search(line)):
+            return '', 'template_rule'
+    if PERCENT.fullmatch(line) or NUMERIC.fullmatch(line):
+        return '', 'numeric'
     if LINK.search(line):
         return '', 'url_or_contact'
     if CONTROL.search(line):
         return '', 'control_token'
     if PRIVATE.search(line):
         return '', 'possible_private_data'
-    if len(line) < SHORT and (RIGHTS.search(line) or CREDITS.match(line)):
-        return '', 'rights_or_publisher'
     han = len(HAN.findall(line))
     # A short quoted reply like 「對。」 is prose; a bare …… or 結束 is not. Long lines still
     # have to clear the ratio, so a mostly-Latin paragraph cannot ride on one quote mark.
@@ -67,12 +86,12 @@ def fingerprint(line):
     return re.sub(r'[\W_]+', '', unicodedata.normalize('NFKC', line).casefold())
 
 
-def document(path, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3):
+def document(path, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3, rules=(), hits=None):
     """Read one file into a single document, reporting every paragraph it dropped."""
     counters, seen, kept = Counter(), set(), []
     text = path.read_text(encoding='utf-8', errors='replace')
     for raw in text.splitlines():
-        line, reason = clean_line(raw, min_ratio)
+        line, reason = clean_line(raw, min_ratio, rules)
         if line:
             key = fingerprint(line)
             if len(line) >= dedup_min and key in seen:
@@ -80,6 +99,10 @@ def document(path, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3):
             else:
                 seen.add(key)
                 kept.append(line)
+                if hits is not None:
+                    hits['kept'] = hits.get('kept', 0) + 1
+        elif reason == 'template_rule' and hits is not None:
+            hits['template_rule'] = hits.get('template_rule', 0) + 1
         counters[reason] += 1
     if len(kept) < min_paragraphs:
         return '', counters, 'too_few_paragraphs'
@@ -90,7 +113,8 @@ def estimate_tokens(text):
     return round(len(HAN.findall(text)) / 1.5)
 
 
-def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3):
+def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
+          rules=(), rule_files=()):
     input_dir, output = Path(input_dir), Path(output)
     if not input_dir.is_dir():
         raise FileNotFoundError(f'No such input directory: {input_dir}')
@@ -101,36 +125,38 @@ def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3):
         raise ValueError(f'No .txt files under {input_dir}')
     clash = sorted({p.stem for p in sources if sum(q.stem == p.stem for q in sources) > 1})
     if clash:
-        raise ValueError(f'Duplicate book names, rename one: {clash}')
+        raise ValueError(f'Duplicate document names, rename one: {clash}')
     output.parent.mkdir(parents=True, exist_ok=True)
-    totals, rows, dropped = Counter(), Counter(), []
+    totals, rows, dropped, hits = Counter(), Counter(), [], Counter()
     with output.open('x', encoding='utf-8') as dest:
         for path in sources:
             text, counters, verdict = document(path, min_ratio=min_ratio, dedup_min=dedup_min,
-                                               min_paragraphs=min_paragraphs)
+                                               min_paragraphs=min_paragraphs, rules=rules, hits=hits)
             totals.update(counters)
             totals[verdict] += 1
             if verdict != 'accepted':
                 dropped.append(dict(file=path.name, reason=verdict, **dict(counters)))
                 continue
-            # One book is one family, so the validation split cannot share a source with train.
+            # One source file is one family, so the validation split cannot share it with train.
             row = dict(doc_id=path.stem, family_id=path.stem,
                        source=str(path.relative_to(input_dir)),
                        paragraphs=text.count('\n') + 1, chars=len(text),
                        tokens=estimate_tokens(text), text=text)
             dest.write(json.dumps(row, ensure_ascii=False) + '\n')
             rows[verdict] += 1
+    lines = output.read_text(encoding='utf-8').splitlines()
     report = dict(input=str(input_dir), output=str(output), files=len(sources),
                   documents=rows['accepted'], dropped=dropped,
                   reasons={k: v for k, v in sorted(totals.items())},
-                  chars=sum(json.loads(line)['chars'] for line in output.read_text(encoding='utf-8').splitlines()),
-                  tokens=sum(json.loads(line)['tokens'] for line in output.read_text(encoding='utf-8').splitlines()),
+                  rules=[dict(file=Path(f).name, sha256=file_hash(Path(f))) for f in rule_files],
+                  chars=sum(json.loads(line)['chars'] for line in lines),
+                  tokens=sum(json.loads(line)['tokens'] for line in lines),
                   output_sha256=file_hash(output))
     return report
 
 
-def verify(path, *, min_ratio=0.3):
-    """Re-check a produced file: no reader chrome may survive and no document may be empty."""
+def verify(path, *, min_ratio=0.3, rules=()):
+    """Re-check a produced file: no template noise may survive and no document may be empty."""
     path, seen, paragraphs = Path(path), set(), 0
     for line in path.read_text(encoding='utf-8').splitlines():
         row = json.loads(line)
@@ -140,7 +166,7 @@ def verify(path, *, min_ratio=0.3):
             raise ValueError(f'Duplicate or unbound document: {row["doc_id"]}')
         seen.add(row['doc_id'])
         for raw in row['text'].splitlines():
-            cleaned, reason = clean_line(raw, min_ratio)
+            cleaned, reason = clean_line(raw, min_ratio, rules)
             if cleaned != raw:
                 raise ValueError(f'Dirty paragraph survived in {row["doc_id"]}: {reason}')
             paragraphs += 1
@@ -149,30 +175,42 @@ def verify(path, *, min_ratio=0.3):
     return dict(documents=len(seen), paragraphs=paragraphs)
 
 
+def rule_paths(args):
+    paths = [] if args.no_default_rules else [DEFAULT_RULES]
+    return [*paths, *(args.rules or [])]
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--input', type=Path, default=Path('data/zh-tw/raw'),
-                   help='folder of raw .txt books')
+                   help='folder searched recursively for .txt documents')
     p.add_argument('--output', type=Path, help='new JSONL file to write')
     p.add_argument('--manifest', type=Path, help='optional path for the JSON manifest')
+    p.add_argument('--rules', type=Path, action='append',
+                   help='rule file to add; one regex per line, prefix search: for substring match')
+    p.add_argument('--no-default-rules', action='store_true',
+                   help='ignore the bundled export-boilerplate rules')
     p.add_argument('--min-han-ratio', type=float, default=0.3,
                    help='drop a paragraph when fewer than this share of its characters are Han')
     p.add_argument('--dedup-min', type=int, default=45,
-                   help='drop exact repeats of paragraphs at least this long (page overlap)')
+                   help='drop exact repeats of paragraphs at least this long')
     p.add_argument('--min-paragraphs', type=int, default=3)
     p.add_argument('--check', action='store_true', help='verify an existing output instead of building')
     args = p.parse_args(argv)
     try:
+        files = rule_paths(args)
+        rules = load_rules(files) if files else ()
         if args.check:
             if not args.output:
                 p.error('--check needs --output')
-            result = verify(args.output, min_ratio=args.min_han_ratio)
+            result = verify(args.output, min_ratio=args.min_han_ratio, rules=rules)
             print(json.dumps(result, ensure_ascii=False))
             return result
         if not args.output:
             p.error('--output is required')
         report = build(args.input, args.output, min_ratio=args.min_han_ratio,
-                       dedup_min=args.dedup_min, min_paragraphs=args.min_paragraphs)
+                       dedup_min=args.dedup_min, min_paragraphs=args.min_paragraphs,
+                       rules=rules, rule_files=files)
     except (ValueError, FileNotFoundError) as exc:
         p.error(str(exc))
     if args.manifest:
