@@ -109,7 +109,7 @@ ls -lh runs/download/kai-sft-real/train/checkpoint.pt
 
 它移除頁碼、章節標記、目錄、封面、版權與出版資訊、網址、跨頁重複段落、簡體段；保留 `「對。」` 這種短對話。每個 `.txt` 成為一篇文件，也是一個 `family_id`。
 
-規則是 `training/rules/non_prose.txt`，一行一條，`#` 開頭是註解：
+規則是 [training/rules/non_prose.txt](training/rules/non_prose.txt)，一行一條，`#` 開頭是註解：
 
 ```
 封面                      整行等於「封面」才丟
