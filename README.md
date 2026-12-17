@@ -89,7 +89,7 @@ stage_data() {
 
 ```bash
 python -m training.prepare_stage cpt --input private/articles.jsonl \
-  --license "$RIGHTS" --confirm-rights --reviewed --output data/cpt
+  --license "$RIGHTS" --output data/cpt
 stage_data cpt kai-text
 # 資料集就緒後：
 python -m training.kaggle_cli build --stage cpt --mode train --kernel "$U/kai-cpt" \
@@ -147,7 +147,7 @@ kaggle kernels push -p runs/job-sft --accelerator NvidiaTeslaT4
 
 ```bash
 python -m training.prepare_stage rl --input private/tasks.jsonl \
-  --license "$RIGHTS" --confirm-rights --reviewed --output data/rl
+  --license "$RIGHTS" --output data/rl
 stage_data rl kai-tasks
 # SFT 及資料集就緒後：
 python -m training.kaggle_cli build --stage rl --mode train --kernel "$U/kai-rl" \

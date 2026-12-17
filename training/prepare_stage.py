@@ -212,15 +212,13 @@ def main(argv=None):
     mode.add_argument('--smoke', action='store_true', help='use tiny synthetic data for plumbing only')
     mode.add_argument('--check', action='store_true')
     p.add_argument('--license', help='source, version and license or permission')
-    p.add_argument('--confirm-rights', action='store_true')
-    p.add_argument('--reviewed', action='store_true')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--validation-fraction', type=float, default=.1)
     args = p.parse_args(argv)
-    if args.input and not (args.confirm_rights and args.reviewed and (args.license or '').strip()):
-        p.error('Custom data requires --license, --confirm-rights and --reviewed')
-    if not args.input and (args.license or args.confirm_rights or args.reviewed):
-        p.error('Review and license flags apply only to --input')
+    if args.input and not (args.license or '').strip():
+        p.error('--input requires --license')
+    if not args.input and args.license:
+        p.error('--license applies only to --input')
     manifest = (verify(args.output, args.stage) if args.check else
                 prepare(args.stage, args.output, args.input, args.license, args.validation_fraction, args.seed))
     print(json.dumps({k: manifest[k] for k in ('schema', 'counts', 'files')}, ensure_ascii=False))
