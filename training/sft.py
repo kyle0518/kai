@@ -497,16 +497,21 @@ def main(argv=None):
     p.add_argument('--architecture-layers', help='ascending, zero-indexed layer IDs, e.g. 8,9,10,11')
     p.add_argument('--loop-repeats', type=int, help='total passes over the loop block (default: 2)')
     p.add_argument('--moe-experts', type=int, help='experts per selected MoE layer (default: 2)')
-    p.add_argument('--method', choices=('full', 'rslora', 'lora'), default='rslora')
+    p.add_argument('--method', choices=('full', 'rslora', 'lora'), default='full')
     p.add_argument('--learning-rate', type=float)
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--resume', type=Path, help='trusted checkpoint.pt from a previous run')
     p.add_argument('--dry-run', action='store_true', help='verify splits/template/token lengths only')
-    for name, default in [('rank', 16), ('alpha', 8), ('epochs', 1), ('max-steps', None),
+    for name, default in [('rank', None), ('alpha', None), ('epochs', 1), ('max-steps', None),
                           ('max-length', 512), ('batch-size', 1), ('gradient-accumulation', 16),
                           ('save-every', 50)]:
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
+    if args.method == 'full' and (args.rank is not None or args.alpha is not None):
+        p.error('Full training does not use --rank or --alpha. For adapters choose --method rslora or lora.')
+    if args.method != 'full':
+        args.rank = args.rank if args.rank is not None else 16
+        args.alpha = args.alpha if args.alpha is not None else 8
     if args.learning_rate is None:
         rates = full.LR if args.method == 'full' else {'cpt': 5e-5, 'sft': 1e-4, 'qat': 5e-6}
         args.learning_rate = rates[args.stage]

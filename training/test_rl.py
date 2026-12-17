@@ -60,7 +60,7 @@ class RLTests(unittest.TestCase):
         prepare_stage.prepare('rl', tasks, [source], 'test')
         prepare_sft.main(['--output', str(train)])
         common = ['--model', str(self.snapshot), '--device', 'cpu']
-        parent = sft.main([*common, '--train', str(train / 'train.jsonl'), '--validation',
+        parent = sft.main([*common, '--method', 'rslora', '--train', str(train / 'train.jsonl'), '--validation',
                            str(train / 'validation.jsonl'), '--gradient-accumulation', '1',
                            '--max-steps', '1', '--output', str(self.root / 'parent')])
         argv = [*common, '--data', str(tasks), '--init-adapter', str(self.root / 'parent/adapter'),

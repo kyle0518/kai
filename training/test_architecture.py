@@ -66,7 +66,7 @@ class ArchitectureTests(unittest.TestCase):
                               '--confirm-rights', '--reviewed', '--output', str(cls.data)])
         cls.sft_argv = ['--model', str(cls.snapshot), '--train', str(cls.data / 'train.jsonl'),
                         '--validation', str(cls.data / 'validation.jsonl'), '--device', 'cpu',
-                        '--batch-size', '2', '--gradient-accumulation', '1', '--rank', '4',
+                        '--batch-size', '2', '--gradient-accumulation', '1', '--method', 'rslora', '--rank', '4',
                         '--max-steps', '1']
 
     def base(self):
