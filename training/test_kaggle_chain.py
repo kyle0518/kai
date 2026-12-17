@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from .test_kaggle_cli import execute_notebook
 from . import kaggle_cli as cli, kaggle_job as job
 from .test_sft import tiny_model
 
@@ -80,7 +81,6 @@ class StageChainTests(unittest.TestCase):
                 argv.extend(['--from-kernel', 'owner/' + previous])
             cli.main(argv)
             contents = json.loads((folder / cli.CODE_FILE).read_text(encoding='utf-8'))
-            code = ''.join(contents['cells'][1]['source'])
 
             def run_extracted(command, cwd, env, check):
                 cfg = job.read_settings(Path(command[-1]))
@@ -101,7 +101,7 @@ class StageChainTests(unittest.TestCase):
                 self.assertEqual(record['status'], 'complete')
 
             with patch('subprocess.run', side_effect=run_extracted):
-                exec(compile(code, 'generated.ipynb', 'exec'), {})
+                execute_notebook(contents)
             result = root / 'working' / slug
             signature = job.read_settings(result / 'train/run.json')['signature']
             self.assertEqual(signature['stage'], stage)

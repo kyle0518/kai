@@ -3,9 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ast
-import base64
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -13,7 +11,6 @@ import re
 import shlex
 import shutil
 from tempfile import TemporaryDirectory
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from . import prepare_sft, prepare_stage
 
@@ -26,7 +23,7 @@ RUNTIME = (
     'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/rl.py', 'training/qat.py',
     'training/kaggle_job.py', 'training/architecture.py', 'training/architecture_config.py',
     'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
-    'training/requirements-sft.txt', 'training/train.py', 'training/sft_seed.json', 'training/zh_tw.py',
+    'training/requirements-sft.txt', 'training/sft.py', 'training/train.py', 'training/sft_seed.json', 'training/zh_tw.py',
     'evaluation/engine.py', 'evaluation/grading.py', 'evaluation/profiles.py',
     'evaluation/report.py', 'evaluation/runner.py', 'evaluation/sft.py', 'evaluation/smoke.py',
     'evaluation/benchmarks/__init__.py', 'evaluation/benchmarks/chat.py',
@@ -40,43 +37,40 @@ BUILD_FILES = (CODE_FILE, 'kernel-metadata.json', 'kai-plan.json')
 OWNER = re.compile(r'[a-z0-9][a-z0-9_-]{0,49}')
 SLUG = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*')
 
-BOOTSTRAP = """
-import base64
+FORMAT = 'kai-utf8-cells-v1'
+MAGIC = '%%writefile {KAI_REPO}/'
+
+SETUP = """
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from zipfile import ZipFile
 
-payload = base64.b64decode(ENCODED_ARCHIVE, validate=True)
-if hashlib.sha256(payload).hexdigest() != ARCHIVE_SHA256:
-    raise ValueError('Kai notebook code checksum mismatch')
-# The expected names come from the builder's fixed allowlist, not from user inputs.
-with TemporaryDirectory(prefix='kai-kaggle-') as temp:
-    root = Path(temp)
-    repo = root / 'repo'
-    repo.mkdir()
-    with ZipFile(io.BytesIO(payload)) as archive:
-        if tuple(archive.namelist()) != SOURCE_FILES:
-            raise ValueError('Unexpected file in embedded Kai code')
-        for name in SOURCE_FILES:
-            out = repo / name
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(archive.read(name))
-    settings = root / 'settings.json'
-    settings.write_text(json.dumps(JOB, ensure_ascii=False) + '\\n', encoding='utf-8')
+KAI_TEMP = TemporaryDirectory(prefix='kai-kaggle-')
+KAI_REPO = Path(KAI_TEMP.name) / 'repo'
+for name in KAI_HASHES:
+    (KAI_REPO / name).parent.mkdir(parents=True, exist_ok=True)
+""".strip()
+
+LAUNCH = """
+try:
+    for name, expected in KAI_HASHES.items():
+        path = KAI_REPO / name
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError(f'Kai source missing or checksum mismatch: {name}. Rebuild the notebook.')
+    settings = Path(KAI_TEMP.name) / 'settings.json'
+    settings.write_text(json.dumps(JOB, ensure_ascii=False), encoding='utf-8')
     env = dict(os.environ, PYTHONUNBUFFERED='1')
     if not ALLOW_INTERNET:
         env.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
-    module = [sys.executable, '-u', '-m', 'training.kaggle_job', '--settings', str(settings)]
-    print('Kai bundle SHA-256:', ARCHIVE_SHA256, flush=True)
-    subprocess.run(module, cwd=repo, env=env, check=True)
+    subprocess.run([sys.executable, '-u', '-m', 'training.kaggle_job', '--settings', str(settings)],
+                   cwd=KAI_REPO, env=env, check=True)
+finally:
+    KAI_TEMP.cleanup()
 """.strip()
-
 
 def slug(value, minimum=3):
     if not (minimum <= len(value) <= 50 and SLUG.fullmatch(value)):
@@ -114,18 +108,26 @@ def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
 
 
-def package_code(root=ROOT):
-    stream = io.BytesIO()
-    with ZipFile(stream, 'w', compression=ZIP_DEFLATED) as archive:
-        for name in RUNTIME:
-            file = root / name
-            if not file.is_file() or file.is_symlink() or not file.resolve().is_relative_to(root.resolve()):
-                raise ValueError(f'Expected a regular repo file: {name}')
-            # A fixed ZIP timestamp keeps the bytes stable across rebuilds and machines.
-            info = ZipInfo(name)
-            info.compress_type = ZIP_DEFLATED
-            archive.writestr(info, file.read_bytes())
-    return stream.getvalue()
+def sources(root=ROOT):
+    """Return only allowlisted, newline-terminated UTF-8 text, without transforming its bytes."""
+    files = {}
+    for name in RUNTIME:
+        path = root / name
+        if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+            raise ValueError(f'Expected a regular repo file: {name}')
+        body = path.read_bytes().decode('utf-8')
+        if not body.endswith('\n') or '\r' in body or '\x00' in body:
+            raise ValueError(f'{name}: expected LF-terminated UTF-8 text for a notebook source cell')
+        files[name] = body
+    return files
+
+
+def file_hashes(files):
+    return {name: hashlib.sha256(body.encode('utf-8')).hexdigest() for name, body in files.items()}
+
+
+def manifest_digest(hashes):
+    return hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
 def summary(job, checksum, config=None):
@@ -144,8 +146,8 @@ def summary(job, checksum, config=None):
         f"- run: {run}",
         f"- code: {len(RUNTIME)} files, sha256 `{checksum[:16]}…`",
         '',
-        '下一格是執行器：把內嵌的 ZIP 解到暫存目錄，再跑 `training.kaggle_job`。',
-        '要看那份 code 解出來長什麼樣，在讀得到這個資料夾的機器上執行：',
+        '每份執行檔都是一格可讀的 UTF-8 原文（`%%writefile`）；最後一格逐檔核對 SHA-256 才開始訓練。',
+        '不必下載 GitHub 或上傳另一份程式 Dataset。要在本機逐檔比對，執行：',
         '',
         '```bash',
         'python3 -m training.kaggle_cli unpack --job runs/job-cpt --output /tmp/job-cpt-code',
@@ -153,24 +155,24 @@ def summary(job, checksum, config=None):
     ]
 
 
-def notebook(job, internet, archive, config=None):
-    checksum = hashlib.sha256(archive).hexdigest()
-    lines = ['# Kai private training job. Generated by training.kaggle_cli.',
-             f'JOB = {job!r}', f'ALLOW_INTERNET = {internet!r}',
-             f'ARCHIVE_SHA256 = {checksum!r}', f'SOURCE_FILES = {RUNTIME!r}',
-             'ENCODED_ARCHIVE = (']
-    packed = base64.b64encode(archive).decode('ascii')
-    lines.extend('    ' + repr(packed[i:i+112]) for i in range(0, len(packed), 112))
-    lines.extend([')', '', BOOTSTRAP])
-    source = '\n'.join(lines) + '\n'
+def notebook(job, internet, files, config=None):
+    hashes = file_hashes(files)
+
+    def code(ident, source):
+        return dict(cell_type='code', id=ident, metadata={}, source=source.splitlines(keepends=True),
+                    execution_count=None, outputs=[])
+
+    header = dict(cell_type='markdown', id='kai-plan', metadata={},
+                  source=[line + '\n' for line in summary(job, manifest_digest(hashes), config)])
+    settings = (f'JOB = {job!r}\nALLOW_INTERNET = {internet!r}\n'
+                f'KAI_HASHES = {hashes!r}\n\n{SETUP}\n')
+    cells = [header, code('kai-setup', settings)]
+    for i, (name, body) in enumerate(files.items()):
+        cells.append(code(f'kai-file-{i:02}', f'{MAGIC}{name}\n{body}'))
+    cells.append(code('kai-run', LAUNCH + '\n'))
     return dict(nbformat=4, nbformat_minor=5,
                 metadata={'kernelspec': {'name': 'python3', 'language': 'python', 'display_name': 'Python 3'},
-                          'language_info': {'name': 'python'}},
-                cells=[
-                    dict(cell_type='markdown', id='kai-plan', metadata={}, source=[
-                        *[line + '\n' for line in summary(job, checksum, config)]]),
-                    dict(cell_type='code', id='kai-run', metadata={}, source=source.splitlines(keepends=True),
-                         execution_count=None, outputs=[]) ])
+                          'language_info': {'name': 'python'}}, cells=cells)
 
 
 def build(args):
@@ -211,7 +213,8 @@ def build(args):
                     loop_repeats=args.loop_repeats, loop_init=args.loop_init, moe_experts=args.moe_experts)
     # Normalize once locally to catch bad options without registering a Kaggle job.
     job = normalize_settings(settings)
-    archive = package_code()
+    files = sources()
+    hashes = file_hashes(files)
     config = dict(id=args.kernel, title=name.replace('-', ' '), code_file=CODE_FILE, language='python',
                   kernel_type='notebook', is_private='true', enable_gpu=('true' if args.device == 'cuda' else 'false'),
                   enable_tpu=('true' if args.device == 'tpu' else 'false'),
@@ -221,9 +224,9 @@ def build(args):
 
     def populate(folder):
         write_json(folder / 'kernel-metadata.json', config)
-        write_json(folder / CODE_FILE, notebook(job, not args.offline, archive, config))
+        write_json(folder / CODE_FILE, notebook(job, not args.offline, files, config))
         write_json(folder / 'kai-plan.json', {
-            'code_sha256': hashlib.sha256(archive).hexdigest(),
+            'source_format': FORMAT, 'code_sha256': manifest_digest(hashes), 'file_sha256': hashes,
             'code_files': list(RUNTIME), 'job': job, 'accelerator': accelerator,
         })
 
@@ -256,25 +259,49 @@ def unpack(args):
         raise ValueError(f'{job} is not a folder this tool built; expected kai-plan.json and {CODE_FILE}')
     plan = json.loads(plan_file.read_text(encoding='utf-8'))
     cells = json.loads(notebook_file.read_text(encoding='utf-8'))['cells']
-    source = ''.join(''.join(cell['source']) for cell in cells if cell['cell_type'] == 'code')
-    values = literals(source)
-    payload = base64.b64decode(values['ENCODED_ARCHIVE'], validate=True)
-    if hashlib.sha256(payload).hexdigest() != plan['code_sha256']:
-        raise ValueError('Notebook code does not match kai-plan.json; rebuild the job')
-    if tuple(values['SOURCE_FILES']) != tuple(plan['code_files']):
-        raise ValueError('Notebook file list does not match kai-plan.json; rebuild the job')
+    names = plan['code_files']
+    if len(names) != len(set(names)) or any(name not in RUNTIME for name in names):
+        raise ValueError('Unrecognized or duplicate notebook source path')
+    if plan.get('source_format') == FORMAT:
+        if len(cells) != len(names) + 3:
+            raise ValueError('Unexpected number of notebook cells')
+        declared = literals(''.join(cells[1]['source'])).get('KAI_HASHES', {})
+        files = {}
+        for name, cell in zip(names, cells[2:-1], strict=True):
+            line, _, body = ''.join(cell['source']).partition('\n')
+            if cell['cell_type'] != 'code' or line != MAGIC + name:
+                raise ValueError(f'Expected a source cell for {name}')
+            files[name] = body
+        hashes = file_hashes(files)
+        if (list(hashes) != names or hashes != declared or hashes != plan.get('file_sha256')
+                or manifest_digest(hashes) != plan['code_sha256']):
+            raise ValueError('Notebook code checksum mismatch; rebuild the job')
+        files = {name: body.encode('utf-8') for name, body in files.items()}
+    elif 'source_format' not in plan:
+        # Read already-built ZIP notebooks only. New notebooks never use this format.
+        import base64
+        import io
+        from zipfile import ZipFile
+
+        values = literals(''.join(cells[1]['source']))
+        payload = base64.b64decode(values['ENCODED_ARCHIVE'], validate=True)
+        if hashlib.sha256(payload).hexdigest() != plan['code_sha256'] or list(values['SOURCE_FILES']) != names:
+            raise ValueError('Legacy notebook checksum or allowlist mismatch')
+        with ZipFile(io.BytesIO(payload)) as archive:
+            if archive.namelist() != names or sum(x.file_size for x in archive.infolist()) > 8_000_000:
+                raise ValueError('Unexpected legacy archive contents')
+            files = {name: archive.read(name) for name in names}
+    else:
+        raise ValueError('Unknown notebook source format')
     out = Path(args.output)
     if out.exists() and (out.is_symlink() or not out.is_dir() or any(out.iterdir())):
         raise FileExistsError(f'{out} already exists; choose a new folder')
 
     def populate(folder):
-        with ZipFile(io.BytesIO(payload)) as archive:
-            if tuple(archive.namelist()) != tuple(plan['code_files']):
-                raise ValueError('Embedded archive does not match the planned file list')
-            for name in plan['code_files']:
-                target = folder / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(archive.read(name))
+        for name, body in files.items():
+            target = folder / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(body)
 
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as temp:
