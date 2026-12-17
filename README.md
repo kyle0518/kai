@@ -34,18 +34,19 @@
 - Codespaces：[開發容器](.devcontainer/devcontainer.json) 會裝輕量 CLI 並跑離線測試，終端機先 `source .venv/bin/activate`
 - 本機：自己的 Python 3.12 環境
 
-先登入 [Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md)。`U` 是 Kaggle 帳號，不一定等於 GitHub 帳號；輸出目錄一律用新的。
+先登入 [Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md)。帳號不用寫進指令：上面會從 `~/.kaggle/credentials.json` 取出來存到 `~/.kai.env`，每個區塊開頭 `source` 它。Kaggle 帳號不一定等於 GitHub 帳號；輸出目錄一律用新的。
 
 ```bash
 python3 -m pip install -r training/requirements-cli.txt  # Codespaces 已安裝可略過
 kaggle auth login  # 已登入可略過
-U=kylefri   # 你的 Kaggle 帳號（小寫），不一定等於 GitHub 帳號
+# 只做一次：把 Kaggle 帳號從憑證抓出來存到 ~/.kai.env，後面的區塊都靠它
+echo "U=$(python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/.kaggle/credentials.json")))["username"])')" > ~/.kai.env
 ```
 
 **A. 通路檢查：種子資料、1 步、約三分鐘配額。** 確認雙卡分層、全量參數與 Loop 展開。
 
 ```bash
-U=kylefri   # 你的 Kaggle 帳號（小寫），資料集與 Notebook 的擁有者
+source ~/.kai.env   # U：你的 Kaggle 帳號
 python3 -m training.kaggle_cli build --kernel "$U/kai-sft-check" \
   --method full --architecture loop --loop-init damped --output runs/smoke
 kaggle kernels push -p runs/smoke --accelerator NvidiaTeslaT4
@@ -63,7 +64,7 @@ cat runs/download/kai-sft-check/train/run.json
 **B. 真實情況：你自己的資料、2 步、真實長度。** 只有這一步會用你實際的序列長度與累積量記憶體，並真的寫出一次 checkpoint。需要先上傳自己的資料集，做法見 [01 CPT](#cpt)。
 
 ```bash
-U=kylefri   # 你的 Kaggle 帳號（小寫），資料集與 Notebook 的擁有者
+source ~/.kai.env   # U：你的 Kaggle 帳號
 python3 -m training.kaggle_cli build --kernel "$U/kai-sft-real" --mode train \
   --method full --architecture loop --loop-init damped \
   --from-dataset "$U/kai-books" --max-length 1024 --gradient-accumulation 16 \
@@ -162,7 +163,7 @@ python3 -m training.clean_text --output "$OUT" --manifest "$MANIFEST" --check
 **切分、打包、上傳：前兩步在本機，上傳才連網。**
 
 ```bash
-U=kylefri   # 你的 Kaggle 帳號（小寫），資料集與 Notebook 的擁有者
+source ~/.kai.env   # U：你的 Kaggle 帳號
 OUT=data/zh-tw/prepared/zh-hant.jsonl     # 上面的輸出
 # 你這批書的授權現況；換成自己的說法（公版書、政府開放資料、自製文稿都不同）
 RIGHTS='私人持有之繁中電子書；僅供本專案訓練，不公開、不再散布'
@@ -199,7 +200,7 @@ kaggle datasets version -p runs/upload-cpt2 -m "說明這次改了什麼"
 **資料集就緒後送訓。**
 
 ```bash
-U=kylefri   # 你的 Kaggle 帳號（小寫），資料集與 Notebook 的擁有者
+source ~/.kai.env   # U：你的 Kaggle 帳號
 # 產生 notebook 與 kernel-metadata.json；--from-dataset 讓它掛載上面的資料集
 python3 -m training.kaggle_cli build --stage cpt --mode train --kernel "$U/kai-cpt" \
   --from-dataset "$U/kai-text" --architecture loop --loop-init damped \
@@ -230,7 +231,7 @@ kaggle kernels push -p runs/job-cpt --accelerator NvidiaTeslaT4
 先去除個資、控制符、重複與保留題；同題改寫共用 `family_id`。沒加 `--reviewed` 只會產生候選池，不能訓練。可在已裝訓練套件時加 `--max-length 512` 預篩；超長對話預設報錯，不截斷答案。
 
 ```bash
-U=kylefri   # 你的 Kaggle 帳號（小寫），資料集與 Notebook 的擁有者
+source ~/.kai.env   # U：你的 Kaggle 帳號
 # 清洗示範資料；少了 --reviewed 只會產生候選池，不能訓練
 python3 -m training.prepare_sft --input private/dialogues.jsonl \
   --license "$RIGHTS" --reviewed --output data/sft
@@ -270,7 +271,7 @@ kaggle kernels push -p runs/job-sft --accelerator NvidiaTeslaT4
 `answer` 必須是字串，挑唯一正解、長度能含 EOS 的樣本。相同提示不同答案會報錯。每題預設串行取樣 4 次，正常結束且去頭尾空白後完全相等才給 1 分。用其餘樣本的均分當基線，僅對新生成 token 做一次策略更新，不額外載入 critic。全對或全錯都跳過；整輪沒有得分差會寫 `no_signal`，不假裝產生新權重。
 
 ```bash
-U=kylefri   # 你的 Kaggle 帳號（小寫），資料集與 Notebook 的擁有者
+source ~/.kai.env   # U：你的 Kaggle 帳號
 # 驗證題目格式、去重、寫成 train/validation
 python3 -m training.prepare_stage rl --input private/tasks.jsonl \
   --license "$RIGHTS" --output data/rl
@@ -303,7 +304,7 @@ kaggle kernels push -p runs/job-rl --accelerator NvidiaTeslaT4
 <summary>以 Q4_0 為目標微調，再與直接量化公平比較</summary>
 
 ```bash
-U=kylefri   # 你的 Kaggle 帳號（小寫），資料集與 Notebook 的擁有者
+source ~/.kai.env   # U：你的 Kaggle 帳號
 # 產生 QAT 作業：資料同上，起始權重是 RL（或 SFT）的完整成品
 python3 -m training.kaggle_cli build --stage qat --mode train --kernel "$U/kai-qat" \
   --from-dataset "$U/kai-chat" --from-kernel "$U/kai-rl" \
@@ -329,7 +330,7 @@ kaggle kernels push -p runs/job-qat --accelerator NvidiaTeslaT4
 Linux CPU 開發機需 Git、CMake、C++ 工具鏈與足夠的模型快取、權重展開及轉換暫存空間。所有操作在 repo 根目錄執行。範例選 `kai-qat`；要測直接量化，改為 `kai-sft` 或 `kai-rl`。保留下載的整個 `train/`，不只複製權重檔。
 
 ```bash
-U=kylefri   # 你的 Kaggle 帳號（小寫），資料集與 Notebook 的擁有者
+source ~/.kai.env   # U：你的 Kaggle 帳號
 JOB=kai-qat                                              # 要匯出的 Notebook
 kaggle kernels output "$U/$JOB" -p "runs/download-$JOB"   # 抓回完整輸出，不只權重檔
 RUN="runs/download-$JOB/$JOB/train"                      # 訓練輸出目錄，權重與 summary 在此
@@ -388,7 +389,7 @@ python3 -m evaluation.cpu_formats --bin runs/llama.cpp/build/bin --threads 4 \
 用 02 的同一份對話資料，分別執行兩個私人作業。`build` 不會提交，確認參數與配額後才分別 `push`。
 
 ```bash
-U=kylefri   # 你的 Kaggle 帳號（小寫），資料集與 Notebook 的擁有者
+source ~/.kai.env   # U：你的 Kaggle 帳號
 for arch in dense loop; do
   python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft-$arch" \
     --from-dataset "$U/kai-chat" --method full --architecture "$arch" \
