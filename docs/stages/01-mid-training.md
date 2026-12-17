@@ -2,11 +2,11 @@
 
 [總表](../../ROADMAP.md) · [下一階段：SFT](02-sft.md) · [既有正文 v2](../corpus-1b-v2.md)
 
-**狀態：有 0.8B 時期的正文處理、稽核與索引工具；沒有把 2B 全文續訓宣稱為已實作。** 對話主線先用 [Qwen3.5-2B 指令版](https://huggingface.co/Qwen/Qwen3.5-2B) 微調。只有錯例顯示詞彙、閱讀或語體是瓶頸，才走這條較貴的支線。它不能直接修復「懂題意卻答非所問」或讓模型記得跨次對話。
+**2B 指令版 CPT 已有內建入口**：先用 `python -m training.prepare_stage cpt` 審核原始正文，再用 `python -m training.cpt` 或 Kaggle `--stage cpt` 做 rsLoRA 更新；SFT 用 `--init-adapter` 接續。完整命令、欄位與驗收見 [01 CPT](../../README.md#cpt)。不需要重建 1B token，也不會讀取以下歷史 `.u32` 成品。**另測 Base 或全參數續訓**才需要外部 trainer。
 
 ## 入口與目前狀態
 
-先選下面其中一條備料路徑。命令從 repo 根目錄執行；正文依賴可透過 `python -m pip install -r training/requirements.txt` 安裝。這一步**只備料，不更新權重**。
+若要重現舊版 0.8B 語料實驗，選下面其中一條備料路徑。命令從 repo 根目錄執行；正文依賴可透過 `python -m pip install -r training/requirements.txt` 安裝。這一步**只備料，不更新權重**。
 
 | 現況 | 要執行的入口 | 需要的檔案 |
 |---|---|---|
@@ -16,9 +16,9 @@
 
 **只想先把 2B 聊天跑起來：** 跳到 [02 SFT](02-sft.md)，不要把 `.u32` 餵給 `training.sft`。
 
-## 外接 2B 續訓後交接到 SFT
+## 選配：外接 2B-Base 續訓後交接到 SFT
 
-本階段沒有 repo 內建的 2B 正文訓練命令。要跑研究組 B1/B2，請在 GPU 環境以 [Transformers Causal LM／Trainer](https://huggingface.co/docs/transformers/en/tasks/language_modeling) 為入口，另外準備正文訓練腳本和分組資料：
+以下是另一組以純 Base 為起點的實驗，不能與 README 的指令版混用。要跑研究組 B1/B2，請在 GPU 環境以 [Transformers Causal LM／Trainer](https://huggingface.co/docs/transformers/en/tasks/language_modeling) 為入口，另外準備正文訓練腳本和分組資料：
 
 1. 使用 [Qwen3.5-2B-Base 固定快照](https://huggingface.co/Qwen/Qwen3.5-2B-Base/tree/b1485b2fa6dfa1287294f269f5fb618e03d52d7c)。正文 loader 可沿用本 repo 的 `training.qwen.load_model(model, revision, dtype=...)` 取文字權重；分詞用 `AutoTokenizer.from_pretrained(model, revision=..., trust_remote_code=False)`，不是 SFT 的 `load_tokenizer`。Base 的[原始 tokenizer 設定](https://huggingface.co/Qwen/Qwen3.5-2B-Base/blob/b1485b2fa6dfa1287294f269f5fb618e03d52d7c/tokenizer_config.json)以 `<|endoftext|>` 結束正文，SFT 以 `<|im_end|>` 結束助理回合，兩者不能混用。
 2. 用已審核、分割的正文重新分詞，先以單篇切片準備 `input_ids`、`attention_mask` 和 `labels`。在 padding 位置用 `-100`，不要把真實文件末尾的 EOS 一起遮掉；若 PAD 和 EOS 共用 ID，要按 attention mask 判斷。Trainer 的首次驗證設定 `max_steps=1`，核對 next-token loss 有限、存檔重載可復現，再開始下方 0.25M token 小實驗。不要把對話 SFT 的末輪遮罩套到正文。
@@ -62,7 +62,7 @@ python -m training.audit --v2 --count 3000
 
 ## 3. 先小後大的訓練計畫
 
-以下是建議的**起始實驗**，不是官方最佳參數，也不是 `training.sft` 的正文模式。需要另建 causal-LM 續訓入口，對正文有效位置做 next-token loss；不套對話遮罩。兩篇文章間加 EOS 仍不會隔離注意力；首輪使用單文件切片與 padding mask，確認跨文件遮罩有測試後才啟用 packing。
+以下是建議的**起始實驗**，不是官方最佳參數，也不是 `training.sft` 的正文模式。這組 Base 研究請用外部 causal-LM 入口，對正文有效位置做 next-token loss；不套對話遮罩。兩篇文章間加 EOS 仍不會隔離注意力；首輪使用單文件切片與 padding mask，確認跨文件遮罩有測試後才啟用 packing。
 
 - **資源試跑**：單裝置先測 context 512、micro-batch 1、累積 8 次；量測熱身後至少 30 個更新，記錄有效 tokens/s、峰值記憶體、編譯時間、儲存和還原耗時。先試可回退的低秩文本 adapter，不在未知記憶體上預承諾全參數訓練。若合併 adapter，再次核對同精度合併前後 logits，留一份未合併版本。
 - **先算上限**：可用 token ≈ 穩態有效 tokens/s ×（可用秒數 − 載入、編譯、驗證與存檔秒數）× 0.8；下調到完整更新步數。先測 0.25M 或預算上限較小者；有改善才考慮 1M → 4M。這些是診斷層級，不假設能在單次 Kaggle 執行完整語料。

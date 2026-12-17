@@ -2,6 +2,8 @@
 
 這條路不用在 Notebook 登入 GitHub。`training.kaggle_cli` 在本機把 Kai 程式、固定依賴清單和內建測試資料封進一個 Notebook，只收指定檔案，不收 `.git`、憑證、任意資料夾或現有權重。**產生檔案不會連線、上傳或啟動工作。** 真正啟動是你執行 `kaggle kernels push`。
 
+[四段資料與權重交接](#stages) · [CPU 匯出](../README.md#cpu)
+
 ## 開始之前
 
 - 本機已登入 [官方 Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md)。在 repo 根目錄先跑 `kaggle --version`、`kaggle kernels push --help`、`kaggle kernels list --mine`。Help 若沒有 `--accelerator` 或 `--no-run`，先更新 CLI。不要把 token 寫進 Notebook、指令稿或設定檔。
@@ -87,7 +89,7 @@ kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
 
 ## 4. Loop 和 MoE
 
-Dense 仍是預設。架構功能是 [05 的研究原型](../README.md#05-架構變更研究選配)，只在 CUDA 路徑提交，不與 TPU 混用。先跑單步，再決定是否用正式資料。
+Dense 仍是預設。架構功能是 [獨立研究原型](../README.md#loop)，只在 CUDA 路徑提交，不與 TPU 混用。先跑單步，再決定是否用正式資料。
 
 ```bash
 owner=YOUR_KAGGLE_USERNAME
@@ -106,4 +108,34 @@ kaggle kernels push -p runs/kaggle/moe-smoke --accelerator NvidiaTeslaT4
 
 打包前檢查 GPU 配額和 `kai-plan.json`；想先只登記，不運算，用 `--no-run`。跑完需保留 `train/adapter/kai_architecture.json`、adapter 權重和 `train/run.json`。`--evaluate` 可在 CUDA 接配對評估，但 Loop 全程無生成快取較慢，建議先下載 adapter 再跑一輪短評估。MoE 不需要 router 人工標籤；訓練資料留兩種以上任務和獨立驗證家族。
 
-CLI 語法見[官方 kernels 指令](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels.md)與 [Notebook metadata 格式](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels_metadata.md)。本次未替你上傳、執行 Kaggle 或使用配額。
+<a id="stages"></a>
+
+## 5. 分開提交四個 Notebook，共用一份累積 adapter
+
+從 [README 的資料格式與命令](../README.md#start) 開始。`build` 預設是 `--stage sft --mode smoke`；正式資料改用 `--mode train --from-dataset owner/slug`。請先在本機確認各階段的 `kai-plan.json`，每次工作完成後檢查 `job.json` 與 `train/summary.json`，再送下一步。不要一次執行所有 push，也不要把正在運算中的 Notebook 當已完成的輸入。
+
+| `--stage` | Dataset schema | 上一段 `--from-kernel` | 預設學習率 |
+|---|---|---|---:|
+| `cpt` | `kai-cpt-v1` | 無 | 5e-5 |
+| `sft` | `kai-chat-sft-v1` | 可選 CPT；Loop／MoE 只能從底模開始 | 1e-4 |
+| `rl` | `kai-rlvr-v1` | 必須是 SFT | 1e-6 |
+| `qat` | `kai-chat-sft-v1` | SFT、RL，或通過驗證的局部編輯 | 5e-6 |
+
+- **Dataset 打包**：`stage-data --stage cpt` 和 `--stage rl` 使用各自的驗證器；`--stage qat` 讀 SFT 對話格式。掛載路徑支援 `/kaggle/input/SLUG`、`/kaggle/input/datasets/OWNER/SLUG`。用 `--from-dataset` 自動搜尋時，manifest 必須在資料集根目錄。
+- **跨階段**：`--from-kernel OWNER/SLUG` 掛載前一個 Notebook，支援 `/kaggle/input/SLUG` 和 `/kaggle/input/notebooks/OWNER/SLUG`，在其中尋找 `SLUG/train/adapter` 或 `train/adapter`。找不到、找到兩份、有自訂 `--working-output`，請改用下方的顯式路徑。要保留該 adapter 旁的 `run.json` 和 `summary.json`，不能只帶 safetensors 檔。
+- **同階段續跑**：仍要提供原始輸入及前一階段的起始 adapter，再加 `--kernel-source OWNER/PARTIAL --resume /kaggle/input/.../checkpoint.pt`。checkpoint 比對來源檔案雜湊和資料版本。RL 額外記錄已嘗試題組數；若上一輪已跑完，需增加 `--epochs` 或 `--max-steps` 絕對上限。只使用自己信任的 checkpoint。
+- **驗收**：RL 看 `validation_before/after.exact`、`policy_tokens_this_run` 和跳過組數；沒有混合得分組，會停止並留 `no_signal` 摘要。其他三段看 `validation_loss_before/after` 與監督 token。`--evaluate` 是未量化 adapter 的短診斷，不等於正式 GGUF 的評測。
+- **裝置**：CPT、RL、QAT 的 Kaggle 路徑只支援 CUDA。RL 一次一題、串行取樣，從父 adapter 推斷 rank、alpha 和縮放方法。SFT 和 QAT 延續先前自訂的 rank 等設定時，請再傳相同的旗標。CPU 匯出及局部編輯在本機執行。
+
+```bash
+# 當預設掛載路徑不合時用這組。路徑換成你 Notebook 看見的實際目錄。
+python -m training.kaggle_cli build --kernel "$owner/kai-rl-explicit" \
+  --stage rl --mode train --dataset-source "$owner/kai-tasks" \
+  --data /kaggle/input/kai-tasks --kernel-source "$owner/kai-sft" \
+  --init-adapter /kaggle/input/kai-sft/kai-sft/train/adapter \
+  --max-steps 5 --output runs/kaggle/rl-explicit
+```
+
+**可重現性**：`--from-kernel` 指向同一 slug 上可用的輸出；若你把已驗收的 Notebook 改成新版本，之前的資料可能跟著改變。正式比較用新 slug，另存 `kai-plan.json` 與父 adapter SHA。不要把 Notebook 網路權限和資料上傳授權混為一談。
+
+CLI 語法見[官方 kernels 指令](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels.md)與 [Notebook metadata 格式](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels_metadata.md)。
