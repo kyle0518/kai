@@ -137,7 +137,7 @@ python3 -m training.clean_text --output "$OUT" --manifest "$MANIFEST" --check
 
 `files` 與 `documents` 必須相等；不相等代表有檔案被整篇丟掉，`dropped` 會列出原因。`--output` 不接受已存在的檔名，換一批資料就換一個新檔名。這一步不記錄授權。
 
-**切分、打包、上傳：前三步在本機，只有最後一步連網。**
+**切分、打包、上傳：前兩步在本機，上傳才連網。**
 
 ```bash
 OUT=data/zh-tw/prepared/zh-hant.jsonl     # 上面的輸出
