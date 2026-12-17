@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from .test_kaggle_cli import execute_notebook
 from . import kaggle_cli as cli, kaggle_job as job, prepare_stage
 
 
@@ -40,14 +41,14 @@ class StageJobTests(unittest.TestCase):
             self.assertEqual(plan['job']['stage'], stage)
             self.assertEqual(plan['job']['learning_rate'], job.STAGE_LR[stage])
             self.assertEqual(job.normalize_settings(plan['job']), plan['job'])
-            code = ''.join(json.loads((out / cli.CODE_FILE).read_text())['cells'][1]['source'])
+            nb = json.loads((out / cli.CODE_FILE).read_text())
 
             def fake_launch(command, cwd, env, check):
                 self.assertEqual(job.read_settings(Path(command[-1])), plan['job'])
                 for module in ('cpt', 'rl', 'qat', 'lineage', 'prepare_stage'):
                     self.assertTrue((cwd / f'training/{module}.py').is_file())
             with patch('subprocess.run', side_effect=fake_launch):
-                exec(compile(code, 'Kaggle Notebook', 'exec'), {})
+                execute_notebook(nb)
 
     def test_resolve_mounts_and_ambiguity(self):
         (self.root / 'input/datasets/owner/rl-data').mkdir(parents=True)

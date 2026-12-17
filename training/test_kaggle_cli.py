@@ -1,18 +1,30 @@
 """Offline coverage for the private Kaggle Notebook and Dataset launch artifacts."""
 from contextlib import redirect_stderr, redirect_stdout
-import hashlib
 import io
 import json
 import os
 from pathlib import Path
-import re
 import tempfile
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile
+import ast
 
 from . import kaggle_cli as cli
 from . import prepare_sft
+
+
+def execute_notebook(nb):
+    """Only replace IPython's native writefile magic in dependency-free unit tests."""
+    namespace = {}
+    for cell in nb['cells']:
+        if cell['cell_type'] != 'code':
+            continue
+        source = ''.join(cell['source'])
+        if source.startswith(cli.MAGIC):
+            line, _, body = source.partition('\n')
+            (namespace['KAI_REPO'] / line[len(cli.MAGIC):]).write_bytes(body.encode())
+        else:
+            exec(compile(source, cell['id'], 'exec'), namespace)
 
 
 class BuildTests(unittest.TestCase):
@@ -43,8 +55,10 @@ class BuildTests(unittest.TestCase):
         self.assertIsNone(plan['job']['rank'])
         self.assertIsNone(plan['job']['alpha'])
         self.assertEqual(plan['job']['output'], '/kaggle/working/kai-gpu-smoke')
-        code = ''.join(self.read(cli.CODE_FILE)['cells'][1]['source'])
-        compiled = compile(code, '<generated Kaggle Notebook>', 'exec')
+        nb = self.read(cli.CODE_FILE)
+        self.assertEqual(plan['source_format'], cli.FORMAT)
+        self.assertNotIn('b64decode', (self.target / cli.CODE_FILE).read_text())
+        self.assertEqual(len(nb['cells']), len(cli.RUNTIME) + 3)
         calls = []
 
         def launch(argv, cwd, env, check):
@@ -55,12 +69,12 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(json.loads(Path(argv[-1]).read_text(encoding='utf-8')), plan['job'])
             self.assertEqual(sorted(str(f.relative_to(cwd)) for f in cwd.rglob('*') if f.is_file()),
                              sorted(cli.RUNTIME))
-            self.assertEqual(hashlib.sha256(cli.package_code(cwd)).hexdigest(), plan['code_sha256'])
+            self.assertEqual(cli.manifest_digest(cli.file_hashes(cli.sources(cwd))), plan['code_sha256'])
 
         env = {'KAGGLE_KEY': 'never-copy,this-key'}
         with (patch.dict(os.environ, env), patch('subprocess.run', side_effect=launch),
               redirect_stdout(io.StringIO())):
-            exec(compiled, {})
+            execute_notebook(nb)
         self.assertEqual(len(calls), 1)
         self.assertNotIn(env['KAGGLE_KEY'], (self.target / cli.CODE_FILE).read_text(encoding='utf-8'))
         # Rebuilding the same folder is allowed; a foreign file is not.
@@ -107,27 +121,35 @@ class BuildTests(unittest.TestCase):
                 self.build(*args)
             self.assertFalse(self.target.exists())
 
-    def test_corrupt_embedded_archive_stops_before_execution(self):
-        nb = cli.notebook({}, False, cli.package_code())
-        source = ''.join(nb['cells'][1]['source'])
-        source = source.replace("payload = base64.b64decode(ENCODED_ARCHIVE, validate=True)",
-                                'payload = bytes([42])')
+    def test_corrupt_source_stops_before_execution(self):
+        nb = cli.notebook({}, False, cli.sources())
+        nb['cells'][2]['source'].append('# changed\n')
         with patch('subprocess.run', side_effect=AssertionError), self.assertRaisesRegex(ValueError, 'checksum'):
-            exec(compile(source, '<tampered Notebook>', 'exec'), {})
+            execute_notebook(nb)
 
-    def test_packaged_code_covers_every_relative_import(self):
-        archive = cli.package_code()
-        names = set(ZipFile(io.BytesIO(archive)).namelist())
-        self.assertIn('training/train.py', names)
-        pattern = re.compile(r'^\s*from\s+\.(\w+)\s+import', re.M)
-        missing = set()
-        for name in sorted(n for n in names if n.endswith('.py')):
-            source = ZipFile(io.BytesIO(archive)).read(name).decode('utf-8')
-            for module in pattern.findall(source):
-                here = Path(name).parent
-                if not {(here / f'{module}.py'), (here / module / '__init__.py')} & {Path(n) for n in names}:
-                    missing.add(f'{name} -> .{module}')
-        self.assertFalse(missing, f'packaged code misses relative imports: {sorted(missing)}')
+    def test_published_relative_imports_have_packaged_modules(self):
+        files = cli.sources()
+        paths = set(map(Path, files))
+        for name, source in files.items():
+            if not name.endswith('.py'):
+                continue
+            for node in ast.walk(ast.parse(source)):
+                if not isinstance(node, ast.ImportFrom) or not node.level:
+                    continue
+                here = Path(name).parents[node.level - 1]
+                modules = [node.module] if node.module else [alias.name for alias in node.names]
+                for mod in modules:
+                    rel = here.joinpath(*mod.split('.'))
+                    self.assertTrue({rel.with_suffix('.py'), rel / '__init__.py'} & paths, (name, mod))
+
+    def test_reject_changed_notebook_path(self):
+        self.build()
+        nb = self.read(cli.CODE_FILE)
+        nb['cells'][2]['source'][0] = cli.MAGIC + '../outside.py\n'
+        (self.target / cli.CODE_FILE).write_text(json.dumps(nb))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cli.main(['unpack', '--job', str(self.target), '--output', str(self.root / 'code')])
+        self.assertFalse((self.root / 'outside.py').exists())
 
     def test_unpack_returns_the_code_the_notebook_runs(self):
         self.build()
