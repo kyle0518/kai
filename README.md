@@ -67,7 +67,7 @@ cat runs/download/kai-sft-check/train/run.json
 source ~/.kai.env   # U：你的 Kaggle 帳號
 python3 -m training.kaggle_cli build --kernel "$U/kai-sft-real" --mode train \
   --method full --architecture loop --loop-init damped \
-  --from-dataset "$U/kai-books" --max-length 1024 --gradient-accumulation 16 \
+  --from-dataset "$U/kai-cpt-corpus" --max-length 1024 --gradient-accumulation 16 \
   --max-steps 2 --save-every 1 --output runs/real
 kaggle kernels push -p runs/real --accelerator NvidiaTeslaT4 -t 3600
 kaggle kernels output "$U/kai-sft-real" -p runs/download
@@ -175,12 +175,12 @@ python3 -m training.prepare_stage cpt \
   --input "$OUT" --license "$RIGHTS" --output data/cpt
 # 打包：在副本上再驗一次 manifest，寫好 dataset-metadata.json，不上傳
 python3 -m training.kaggle_cli stage-data --stage cpt --prepared data/cpt \
-  --dataset "$U/kai-text" --license "$LICENSE" \
+  --dataset "$U/kai-cpt-corpus" --license "$LICENSE" \
   --license-description "$RIGHTS" --output runs/upload-cpt
 # 上傳：建立私有資料集；-t 保留 tabular 格式，不要加 -u（那是公開）
 kaggle datasets create -p runs/upload-cpt -t
-# 等到 ready，Notebook 才掛得到 /kaggle/input/kai-text
-kaggle datasets status "$U/kai-text"
+# 等到 ready，Notebook 才掛得到 /kaggle/input/kai-cpt-corpus
+kaggle datasets status "$U/kai-cpt-corpus"
 ```
 
 - `--license` 必填；`--output` 不能是已存在的目錄。被硬殺（`kill -9`、斷電）會在輸出目錄旁留下 `.kai-split-*` 暫存目錄，直接刪掉即可。
@@ -195,6 +195,8 @@ kaggle datasets status "$U/kai-text"
 kaggle datasets version -p runs/upload-cpt2 -m "說明這次改了什麼"
 ```
 
+**Kaggle 名稱的規則**：資料集用 `<專案>-<階段>-<內容>`（`kai-cpt-corpus`、`kai-sft-dialogues`、`kai-rl-tasks`），Notebook 只用階段名（`kai-cpt`、`kai-sft`、`kai-rl`、`kai-qat`）。名稱建立後不能改，要換只能建新的資料集。
+
 授權名稱不被接受時，錯誤訊息會列出可用值。人工複查不可省：正規表示式與保留題過濾擋不掉語意改寫、翻譯腔或個人資料。
 
 **資料集就緒後送訓。**
@@ -203,7 +205,7 @@ kaggle datasets version -p runs/upload-cpt2 -m "說明這次改了什麼"
 source ~/.kai.env   # U：你的 Kaggle 帳號
 # 產生 notebook 與 kernel-metadata.json；--from-dataset 讓它掛載上面的資料集
 python3 -m training.kaggle_cli build --stage cpt --mode train --kernel "$U/kai-cpt" \
-  --from-dataset "$U/kai-text" --architecture loop --loop-init damped \
+  --from-dataset "$U/kai-cpt-corpus" --architecture loop --loop-init damped \
   --max-steps 100 --output runs/job-cpt
 # 推到 Kaggle 執行；權重與資料都在雲端，本機只留設定
 kaggle kernels push -p runs/job-cpt --accelerator NvidiaTeslaT4
@@ -237,13 +239,13 @@ python3 -m training.prepare_sft --input private/dialogues.jsonl \
   --license "$RIGHTS" --reviewed --output data/sft
 # 打包成資料集目錄（一樣只帶三個檔）
 python3 -m training.kaggle_cli stage-data --stage sft --prepared data/sft \
-  --dataset "$U/kai-chat" --license "$LICENSE" \
+  --dataset "$U/kai-sft-dialogues" --license "$LICENSE" \
   --license-description "$RIGHTS" --output runs/upload-sft
 # 上傳：私有資料集
 kaggle datasets create -p runs/upload-sft -t
 # 接 CPT 會繼承 Loop；直接做 Loop SFT 就把 --from-kernel "$U/kai-cpt" 換成 --architecture loop。
 python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft" \
-  --from-dataset "$U/kai-chat" --from-kernel "$U/kai-cpt" \
+  --from-dataset "$U/kai-sft-dialogues" --from-kernel "$U/kai-cpt" \
   --max-steps 100 --evaluate --output runs/job-sft
 # 執行；輸出留在 Notebook，之後用 kernels output 抓回來
 kaggle kernels push -p runs/job-sft --accelerator NvidiaTeslaT4
@@ -277,13 +279,13 @@ python3 -m training.prepare_stage rl --input private/tasks.jsonl \
   --license "$RIGHTS" --output data/rl
 # 打包成資料集目錄
 python3 -m training.kaggle_cli stage-data --stage rl --prepared data/rl \
-  --dataset "$U/kai-tasks" --license "$LICENSE" \
+  --dataset "$U/kai-rl-tasks" --license "$LICENSE" \
   --license-description "$RIGHTS" --output runs/upload-rl
 # 上傳：私有資料集
 kaggle datasets create -p runs/upload-rl -t
 # SFT 及資料集就緒後：
 python3 -m training.kaggle_cli build --stage rl --mode train --kernel "$U/kai-rl" \
-  --from-dataset "$U/kai-tasks" --from-kernel "$U/kai-sft" \
+  --from-dataset "$U/kai-rl-tasks" --from-kernel "$U/kai-sft" \
   --group-size 4 --max-new-tokens 32 --max-steps 20 --output runs/job-rl
 # 執行；輸出留在 Notebook，用 kernels output 抓回
 kaggle kernels push -p runs/job-rl --accelerator NvidiaTeslaT4
@@ -307,7 +309,7 @@ kaggle kernels push -p runs/job-rl --accelerator NvidiaTeslaT4
 source ~/.kai.env   # U：你的 Kaggle 帳號
 # 產生 QAT 作業：資料同上，起始權重是 RL（或 SFT）的完整成品
 python3 -m training.kaggle_cli build --stage qat --mode train --kernel "$U/kai-qat" \
-  --from-dataset "$U/kai-chat" --from-kernel "$U/kai-rl" \
+  --from-dataset "$U/kai-sft-dialogues" --from-kernel "$U/kai-rl" \
   --max-steps 20 --learning-rate 5e-5 --output runs/job-qat
 # 執行；這裡只做量化感知微調，產物是全量浮點權重，不是 GGUF
 kaggle kernels push -p runs/job-qat --accelerator NvidiaTeslaT4
@@ -392,7 +394,7 @@ python3 -m evaluation.cpu_formats --bin runs/llama.cpp/build/bin --threads 4 \
 source ~/.kai.env   # U：你的 Kaggle 帳號
 for arch in dense loop; do
   python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft-$arch" \
-    --from-dataset "$U/kai-chat" --method full --architecture "$arch" \
+    --from-dataset "$U/kai-sft-dialogues" --method full --architecture "$arch" \
     --max-steps 100 --evaluate --output "runs/job-$arch"
 done
 kaggle kernels push -p runs/job-loop --accelerator NvidiaTeslaT4
