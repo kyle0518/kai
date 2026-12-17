@@ -1,8 +1,8 @@
-# 04 · 評估、回歸與交付
+# 跨階段評估、回歸與交付
 
 [路線總表](../../ROADMAP.md) · [可直接執行的命令](../sft-data-eval.md) · [Kai Chat 評分規則](../evaluation.md)
 
-這也是 **00 基準**。先凍結比較方法、測原版，再啟動訓練。目標是讓能回答的題目獲得有用的繁體中文回答；有答案、沒說「不能」或文字看似繁中，都不等於答得好。必要時坦白資訊不足，不能為了降低拒答率而捏造事實。
+這也是 **00 基準**。量化成品另依 [05 CPU 請求與記憶體檢查](../../README.md#cpu) 比較真正的 GGUF，HF adapter 評估不會套用 Q4_0。先凍結比較方法、測原版，再啟動訓練。目標是讓能回答的題目獲得有用的繁體中文回答；有答案、沒說「不能」或文字看似繁中，都不等於答得好。必要時坦白資訊不足，不能為了降低拒答率而捏造事實。
 
 ## 可執行入口
 
@@ -22,7 +22,7 @@ python -m evaluation.sft --device cuda --profile quick \
 python -m evaluation.sft --report-only --output runs/eval-smoke
 ```
 
-以 [README 的 02 smoke](../../README.md#快速通路一個-gpu-更新步) 輸出為例；正式評估把 `--adapter` 改成正式訓練的輸出。研讀 `report.md` 和 `summary.json` 前先確定 `config.json` 中的模型與 adapter 摘要正確。未評的人工欄位是「—」，不是零誤拒。兩份 Kai Chat review 檔與基準／adapter 停用行為詳見[盲評步驟](../sft-data-eval.md#4-盲評與重算)。
+以上以本機 `runs/sft-smoke/adapter` 為例；[README 的 Kaggle smoke](../../README.md#start) 下載後請填 `runs/download/kai-sft-check/train/adapter`。正式評估把 `--adapter` 改成正式訓練的輸出。研讀 `report.md` 和 `summary.json` 前先確定 `config.json` 中的模型與 adapter 摘要正確。未評的人工欄位是「—」，不是零誤拒。兩份 Kai Chat review 檔與基準／adapter 停用行為詳見[盲評步驟](../sft-data-eval.md#4-盲評與重算)。
 
 ## A. 已提供的評測
 

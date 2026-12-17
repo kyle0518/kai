@@ -1,21 +1,21 @@
 # Kai 訓練與開發路線圖
 
-[第一課](docs/first-lab.md) · [Loop、動態深度與 MoE 詳細實驗](docs/architecture.md) · [VPS 速度基準](docs/baseline.md)
+[五階段操作入口](README.md) · [技術選擇與論文](docs/training-decisions.md) · [Kaggle CLI](docs/kaggle-cli.md) · [評測規格](docs/sft-data-eval.md)
 
-## Qwen3.5-2B：繁中對話實驗路線
+## Qwen3.5-2B：先做最短對照，再加有證據的改進
 
-**主實驗先做 00 → 02 → 04。** 以同一版 2B 指令模型為對照，先驗證少量、可追溯的繁中示範是否改善口語和對話狀態。只有觀察到明確瓶頸才加 01 或 03。既有 0.8B 的 ARM 部署留作獨立的產品對照，不拿不同尺寸模型之間的落差當微調效果。
-
-| 階段與文件 | 何時啟動 | 入口與交付 |
+| 階段 | 判斷依據 | 入口與交付 |
 |---|---|---|
-| 00 [固定基準與題庫](docs/stages/04-evaluation.md#可執行入口) | 訓練前 | `python -m evaluation.sft`，不給 adapter。保存原版逐題回答及版本、模板、解碼設定。 |
-| 01 [語言適應 / Mid-training](docs/stages/01-mid-training.md#入口與目前狀態) | 指令微調後仍持續混用字體、語域不合，或另測 Base 起點 | `training.prepare`／`training.refill --check` 備料、稽核。**2B 正文續訓需外接 Trainer**；同樣 SFT 後仍比直接微調好才保留。 |
-| 02 [多輪示範 / SFT](docs/stages/02-sft.md) | 預設首輪 | `training.prepare_sft` → `training.sft`。交付 PEFT adapter、可續跑 checkpoint 和監督 token／loss。先走 [GPU 單步驗證](docs/kaggle-sft.md#gpu-smoke)，再視需要試 [TPU](docs/kaggle-sft.md#tpu-smoke)。 |
-| 03 [偏好、蒸餾與 RL](docs/stages/03-post-training.md#start-post-training) | SFT 有重複錯誤，且能定義可信回饋 | 以同一 SFT checkpoint 建對照。可走本 repo 的 SFT 對照入口；**蒸餾／DPO／RLVR 需外接**，按該頁方法及資料契約。 |
-| 04 [盲評、回歸與部署](docs/stages/04-evaluation.md#可執行入口) | 每個候選版本 | `evaluation.sft --adapter ...`、複核後 `--report-only`。通過後再驗證等量化版本、延遲、記憶體與回退。 |
-| 05 [架構變更](README.md#05-架構變更研究選配) | 02 的 2B 基準可重載，且有可歸因的推理或任務干擾錯誤 | `training.sft --architecture loop`／`moe`，以及 Kaggle CLI 對應旗標。固定 Loop 不做生成快取，先用一層 Top-1 MoE 測可行性；同一底模與資料跑 dense 對照。 |
+| 00 基準 | 先固定題庫、模板與解碼 | [配對評估](docs/stages/04-evaluation.md#可執行入口)：`python -m evaluation.sft --profile quick` 加 `--output`，不給 adapter。 |
+| 01 [CPT](README.md#cpt) | 同一 SFT 後是否仍有額外收益 | `training.prepare_stage cpt` → `training.cpt`；同一指令版的正文 adapter，不是舊 0.8B 的 `.u32`。[另測 Base 的方法](docs/stages/01-mid-training.md)。 |
+| 02 [SFT](README.md#sft) | 多輪修正、台灣語感、誤拒與誠實 | `training.prepare_sft` → `training.sft`；直接 SFT 與接續 CPT 兩個版本都要保留。 |
+| 03 [RLVR](README.md#rl) | 有唯一正解、未見題改善、一般對話無退步 | `training.prepare_stage rl` → `training.rl`（RLOO）。[外部 DPO、蒸餾研究對照](docs/stages/03-post-training.md)。 |
+| 04 [QAT](README.md#qat) | 相同父權重及 Q4_0 配方下，能否修復 PTQ 的退步 | `training.sft --stage qat`，只交付 adapter。 |
+| 05 [CPU 量化與部署](README.md#cpu) | 真實 GGUF 答案、峰值記憶體與延遲 | `training.export_cpu` → `evaluation.cpu_formats`。保留 Q8_0 和可回退的父權重。 |
+| [Loop／MoE](README.md#loop) | 同一算力下是否比直接增加 dense 訓練划算 | `training.sft --architecture loop`／`moe`；只做獨立實驗，尚無原生 GGUF 路徑。 |
+| [局部編輯](README.md#edit) | 修正目標錯誤、無關題維持、移除增量能回復 | `training.edit` 只調整一層 LoRA B，驗證不通過時不輸出新權重。 |
 
-[README 快速通路](README.md#快速通路一個-gpu-更新步) · [資料與評測指令](docs/sft-data-eval.md) · [Kaggle CLI 提交](docs/kaggle-cli.md) · [Kaggle GPU／TPU 環境與續跑](docs/kaggle-sft.md)。下方保留 0.8B 工程路線和研究筆記；其中的參數、預估量與實績不代表新版 2B 的結果。
+先用 **SFT → 直接量化** 建立成本與品質對照。正式加入 CPT、RL 或 QAT 時，每次只引入一項變動；保留所有 run 的版本、資料 SHA、optimizer 及驗收結果。SFT 的 TPU 支援仍屬實驗；其他主要訓練階段以 Kaggle GPU 為目標。下方保留 0.8B 舊工程筆記，切勿把舊效能數字或參數量套用到 2B。
 
 ## 歷史路線：0.8B 與 ARM
 
