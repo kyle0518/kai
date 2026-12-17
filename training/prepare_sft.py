@@ -330,7 +330,6 @@ def main(argv=None):
     mode.add_argument('--check', action='store_true', help='verify an existing output')
     p.add_argument('--output', type=Path, default=DEFAULT_OUTPUT)
     p.add_argument('--license', help='source and license/permission record for --input')
-    p.add_argument('--confirm-rights', action='store_true', help='you may process these files for this use')
     p.add_argument('--accept-cc-by-nc-sa-4.0', dest='accept_tw', action='store_true')
     p.add_argument('--reviewed', action='store_true', help='--input rows were reviewed for safety and quality')
     p.add_argument('--sample-size', type=int, help='sample this many raw rows per file before filtering')
@@ -345,10 +344,10 @@ def main(argv=None):
         p.error('--sample-size must be positive')
     if args.max_length is not None and args.max_length < 2:
         p.error('--max-length must be at least two')
-    if args.input and (not args.confirm_rights or not (args.license or '').strip()):
-        p.error('--input requires --license and --confirm-rights')
-    if args.tw_instruct and not (args.accept_tw and args.confirm_rights and args.sample_size):
-        p.error('--tw-instruct requires --sample-size, --confirm-rights and --accept-cc-by-nc-sa-4.0')
+    if args.input and not (args.license or '').strip():
+        p.error('--input requires --license')
+    if args.tw_instruct and not (args.accept_tw and args.sample_size):
+        p.error('--tw-instruct requires --sample-size and --accept-cc-by-nc-sa-4.0')
     if (args.reviewed or args.license) and not args.input:
         p.error('--reviewed and --license apply only to --input')
     manifest = verify(args.output) if args.check else prepare(args)

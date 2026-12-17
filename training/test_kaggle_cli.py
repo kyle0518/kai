@@ -125,7 +125,7 @@ class BuildTests(unittest.TestCase):
         self.assertFalse(prepare_sft.verify(self.target)['review_required'])
         candidate = self.root / 'candidate'
         with redirect_stdout(io.StringIO()):
-            prepare_sft.main(['--input', str(prepare_sft.SEED), '--confirm-rights', '--license', 'fixture',
+            prepare_sft.main(['--input', str(prepare_sft.SEED), '--license', 'fixture',
                               '--output', str(candidate)])
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cli.main(opts + ['--prepared', str(candidate), '--output', str(self.root / 'discard')])

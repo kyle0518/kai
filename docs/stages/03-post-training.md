@@ -62,7 +62,7 @@ model=/kaggle/working/kai-stage03-start
 run=/kaggle/working/kai-stage03-a1-smoke
 python -m training.prepare_sft --input /kaggle/working/a1-reviewed.jsonl \
   --license '自有或可供微調使用的資料；換成實際授權紀錄' \
-  --confirm-rights --reviewed --output "$data"
+  --reviewed --output "$data"
 python -m training.sft --method rslora --model "$model" --train "$data/train.jsonl" \
   --validation "$data/validation.jsonl" --output "$run" --device cuda \
   --max-steps 1 --gradient-accumulation 1

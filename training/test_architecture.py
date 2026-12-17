@@ -63,7 +63,7 @@ class ArchitectureTests(unittest.TestCase):
             ('今天？', '今天！'), ('晚安！', '晚安。'), ('我想問你', '你好。')]]), encoding='utf-8')
         with redirect_stdout(io.StringIO()):
             prepare_sft.main(['--input', str(source), '--license', 'test fixture',
-                              '--confirm-rights', '--reviewed', '--output', str(cls.data)])
+                              '--reviewed', '--output', str(cls.data)])
         cls.sft_argv = ['--model', str(cls.snapshot), '--train', str(cls.data / 'train.jsonl'),
                         '--validation', str(cls.data / 'validation.jsonl'), '--device', 'cpu',
                         '--batch-size', '2', '--gradient-accumulation', '1', '--method', 'rslora', '--rank', '4',
