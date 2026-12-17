@@ -12,7 +12,7 @@ from .prepare_sft import CONTROL, PRIVATE, file_hash
 from .zh_tw import HAN, SIMPLIFIED
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_RULES = ROOT / 'training/rules/ebook-boilerplate.txt'
+DEFAULT_RULES = ROOT / 'training/rules/ebook.txt'
 
 # Structural rules: they hold for any source, so they stay in code.
 PERCENT = re.compile(r'^\d+(?:\.\d+)?\s*%$')
@@ -189,7 +189,7 @@ def main(argv=None):
     p.add_argument('--rules', type=Path, action='append',
                    help='rule file to add; one regex per line, prefix search: for substring match')
     p.add_argument('--no-default-rules', action='store_true',
-                   help='ignore the bundled ebook-boilerplate rules')
+                   help='ignore the bundled default rules')
     p.add_argument('--min-han-ratio', type=float, default=0.3,
                    help='drop a paragraph when fewer than this share of its characters are Han')
     p.add_argument('--dedup-min', type=int, default=45,
