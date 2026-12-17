@@ -83,6 +83,7 @@ kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
 ### 產物與排錯
 
 - `kernel-metadata.json` 與 `kai-training.ipynb` 是提交檔。`kai-plan.json` 為本機審核用；單改它不會改 Notebook。調參後重新 build 到新目錄。
+- Notebook 第一格是摘要（kernel、掛載的資料集、device、步數、內嵌 code 的 sha256），第二格才是執行器。要看那份 code：`python3 -m training.kaggle_cli unpack --job runs/job-cpt --output /tmp/job-cpt-code`；它會比對 `kai-plan.json` 的 sha256，對不上就拒收。解出的 29 個檔案與建置當時的 repo 相同。
 - Notebook 的 `job.json` 記錄選項及檢查結果；`train/` 是訓練產物，CUDA 加 `--evaluate` 才有 `eval/`。用 `kernels logs` 看執行，`kernels output` 取結果。
 - 找不到資料先查 Dataset 狀態、掛載及帳號權限。序列太長先做[分詞預檢](sft-data-eval.md#2-準備正式教材)。缺裝置、網路或套件時先修第一個錯誤，不直接開長跑。
 
