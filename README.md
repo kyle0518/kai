@@ -153,7 +153,7 @@ kaggle datasets create -p runs/upload-cpt -t
 kaggle datasets status "$U/kai-text"
 ```
 
-`prepare_stage` 產出 `train.jsonl`、`validation.jsonl`、`manifest.json`；`--license` 寫進 manifest，沒帶會直接報錯；`--output` 不接受已存在的目錄，驗證集按 family 抽約 10%，至少要兩個獨立 family。`stage-data` 只挑那三個檔再加一份 `dataset-metadata.json`，原始 `.txt`、金鑰與權重都不會被帶上去。`datasets create` 預設私人，**不要加 `-u`**，那是公開；`-t` 是 `--keep-tabular`。`status` 要等到 `ready`，中途會出現 `processing`。換資料只能開新版本，舊版永久保留：
+`prepare_stage` 產出 `train.jsonl`、`validation.jsonl`、`manifest.json`；`--license` 寫進 manifest，沒帶會直接報錯；`--output` 不接受已存在的目錄，驗證集按 family 抽約 10%，至少要兩個獨立 family。驗證集不必大：訓練只讀前 128 個視窗（約 13 萬 token），抽到超過就是白白少掉訓練資料，8M token 的語料用 `--validation-fraction 0.02` 就夠。`stage-data` 只挑那三個檔再加一份 `dataset-metadata.json`，原始 `.txt`、金鑰與權重都不會被帶上去。`datasets create` 預設私人，**不要加 `-u`**，那是公開；`-t` 是 `--keep-tabular`。`status` 要等到 `ready`，中途會出現 `processing`。換資料只能開新版本，舊版永久保留：
 
 ```bash
 kaggle datasets version -p runs/upload-cpt2 -m "說明這次改了什麼"
