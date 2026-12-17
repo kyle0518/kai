@@ -52,9 +52,26 @@ cat runs/download/kai-sft-check/train/run.json
 
 每個章節先清洗本機檔案，再建 Kaggle 私人 Dataset。先設定來源與授權，只有逐筆檢查過、確實獲准使用及上傳的資料才加確認旗標。格式是 UTF-8 JSONL，一行一筆；欄位範例不是完整資料集，分割至少需要兩個獨立家族。
 
+**書籍 TXT 先過 `clean_books`。** 輸入是 `data/zh-tw/raw/` 底下任意子目錄的 `.txt`，一本書一個檔；輸出是一行一本書的 JSONL，欄位為 `doc_id`、`family_id`、`source`、`paragraphs`、`chars`、`tokens`、`text`。
+
+```bash
+python -m training.clean_books \
+  --output data/zh-tw/prepared/books-zh-hant-v1.jsonl \
+  --manifest data/zh-tw/prepared/books-zh-hant-v1.manifest.json
+python -m training.clean_books --output data/zh-tw/prepared/books-zh-hant-v1.jsonl --check
+```
+
+它移除電子書閱讀器介面（`閱讀方向`、`返回 0%`、`本章第 N 頁`）、版權頁與 ISBN、出版者資訊、簡體字段落、網址，以及跨頁重複的長段落，並保留 `「對。」` 這類短對話。長度門檻套在長行，短引號對話不受漢字比例限制。每本書是一個 `family_id`，切分時整本歸邊，驗證集不會與訓練集共用來源。`--check` 重讀輸出，確認沒有殘留字樣。這一步不記錄授權，`--license` 是下一步 `prepare_stage` 才寫進 manifest。
+
+接著設定來源與授權，把 JSONL 切成 train/validation，再只上傳那三個檔：
+
 ```bash
 RIGHTS='換成實際來源、版本、授權與用途'
 LICENSE='換成 Kaggle 接受的實際授權名稱'
+
+python -m training.prepare_stage cpt \
+  --input data/zh-tw/prepared/books-zh-hant-v1.jsonl \
+  --license "$RIGHTS" --output data/cpt
 
 # 範例：CPT 用 cpt / kai-text；SFT 用 sft / kai-chat；RL 用 rl / kai-tasks。
 stage_data() {
