@@ -124,16 +124,16 @@ short: search: 下一頁      同上，但只判 80 字以內的短行
 ```bash
 IN=data/zh-tw/raw
 OUT=data/zh-tw/prepared/zh-hant.jsonl     # 這批資料的名字，自己取
+MANIFEST=data/zh-tw/prepared/zh-hant.manifest.json
 
 # 逐段清洗，寫成 JSONL；manifest 記下規則檔雜湊與丟棄原因
-python3 -m training.clean_text --input "$IN" --output "$OUT" \
-  --manifest data/zh-tw/prepared/zh-hant.manifest.json
+python3 -m training.clean_text --input "$IN" --output "$OUT" --manifest "$MANIFEST"
 
-# 驗證：重讀輸出，確認沒有殘留樣板
-python3 -m training.clean_text --output "$OUT" --check
+# 驗證：照 manifest 記下的規則重讀輸出，確認沒有殘留樣板
+python3 -m training.clean_text --output "$OUT" --manifest "$MANIFEST" --check
 ```
 
-`--check` 不記得建檔用了哪份規則，帶了 `--rules` 就要再帶一次；不然會拿 `non_prose.txt` 重判，把你自己決定保留的段落報成殘留。兩個子目錄不要放同名的 `.txt`，否則直接報錯。
+`--check` 帶上建檔那份 manifest，就照當時的規則重判，不必重打 `--rules`；規則檔在那之後被改過會直接報錯，不會拿新規則去判舊輸出。沒有 manifest 時才自己帶 `--rules`。兩個子目錄不要放同名的 `.txt`，否則直接報錯。
 
 `files` 與 `documents` 必須相等；不相等代表有檔案被整篇丟掉，`dropped` 會列出原因。`--output` 不接受已存在的檔名，換一批資料就換一個新檔名。這一步不記錄授權。
 

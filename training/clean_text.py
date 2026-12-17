@@ -148,11 +148,28 @@ def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
     report = dict(input=str(input_dir), output=str(output), files=len(sources),
                   documents=rows['accepted'], dropped=dropped,
                   reasons={k: v for k, v in sorted(totals.items())},
-                  rules=[dict(file=Path(f).name, sha256=file_hash(Path(f))) for f in rule_files],
+                  rules=[dict(file=Path(f).name, path=str(Path(f).resolve()), sha256=file_hash(Path(f)))
+                         for f in rule_files],
                   chars=sum(json.loads(line)['chars'] for line in lines),
                   tokens=sum(json.loads(line)['tokens'] for line in lines),
                   output_sha256=file_hash(output))
     return report
+
+
+def recorded_rules(manifest):
+    """The rule files a build used, refusing one that changed or vanished since."""
+    rows = json.loads(Path(manifest).read_text(encoding='utf-8'))['rules']
+    paths = []
+    for row in rows:
+        if 'path' not in row:
+            raise ValueError(f'{manifest}: no rule file paths recorded, rebuild or pass --rules')
+        path = Path(row['path'])
+        if not path.is_file():
+            raise ValueError(f'{manifest}: rule file is gone: {path}')
+        if file_hash(path) != row['sha256']:
+            raise ValueError(f'{manifest}: rule file changed since that build: {path}')
+        paths.append(path)
+    return paths
 
 
 def verify(path, *, min_ratio=0.3, rules=()):
@@ -176,7 +193,7 @@ def verify(path, *, min_ratio=0.3, rules=()):
 
 
 def rule_paths(args):
-    """The user's rule files if given, otherwise the bundled starting point."""
+    """The given rule files, otherwise the project's own."""
     return [*(args.rules or [DEFAULT_RULES])]
 
 
@@ -185,7 +202,8 @@ def main(argv=None):
     p.add_argument('--input', type=Path, default=Path('data/zh-tw/raw'),
                    help='folder searched recursively for .txt documents')
     p.add_argument('--output', type=Path, help='new JSONL file to write')
-    p.add_argument('--manifest', type=Path, help='optional path for the JSON manifest')
+    p.add_argument('--manifest', type=Path,
+                   help='manifest to write after a build, or to read back with --check')
     p.add_argument('--rules', type=Path, action='append',
                    help='rule file to use instead of training/rules/non_prose.txt; repeatable. '
                         'One regex per line, prefix search: for substring match')
@@ -197,7 +215,11 @@ def main(argv=None):
     p.add_argument('--check', action='store_true', help='verify an existing output instead of building')
     args = p.parse_args(argv)
     try:
-        files = rule_paths(args)
+        # --check can replay the rules a build recorded, so the flag is not retyped.
+        if args.check and args.manifest and not args.rules:
+            files = recorded_rules(args.manifest)
+        else:
+            files = rule_paths(args)
         rules = load_rules(files) if files else ()
         if args.check:
             if not args.output:
