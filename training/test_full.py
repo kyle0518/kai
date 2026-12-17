@@ -113,7 +113,7 @@ class FullTests(unittest.TestCase):
         prepare_stage.prepare('rl', self.root / 'rl')
         self.train('sft', 'teacher', *self.loop)
         args = ['--device', 'cpu', '--model', str(self.model), '--init-full', str(self.root / 'teacher'),
-                '--data', str(self.root / 'rl'), '--max-new-tokens', '6', '--group-size', '12',
+                '--data', str(self.root / 'rl'), '--max-new-tokens', '6', '--group-size', '64',
                 '--max-steps', '1']
         result = rl.main([*args, '--output', str(self.root / 'student')])
         self.assertGreater(result['policy_tokens_this_run'], 0)
