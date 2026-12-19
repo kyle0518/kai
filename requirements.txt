@@ -1,0 +1,3 @@
+# Primary training environment; uv selects the PyTorch wheel for the current device.
+torch==2.12.0
+-r training/requirements-sft.txt
