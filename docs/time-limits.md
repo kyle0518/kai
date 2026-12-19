@@ -11,7 +11,7 @@ hf auth login
 export KAI_HF_REPO=YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO
 ```
 
-Successful CPT, SFT, RL and QAT runs then upload the final local `checkpoint.pt` once. Backups go to `kai-checkpoints/<stage>/<backup ID>/<stage>-checkpoint.pt`, for example `kai-checkpoints/cpt/<backup ID>/cpt-checkpoint.pt`. Local filenames are unchanged. A run can use `--hf-repo OWNER/PRIVATE_MODEL_REPO` instead, or `--no-hf-upload` to skip the shell's repo for one run. Authentication alone does not enable uploads. Kai checks that the destination is an existing private model repo before training, and again before upload. It sends only the checkpoint, not the dataset or entire run directory. Periodic checkpoints remain local.
+Successful CPT, SFT, RL and QAT runs then upload the final local `checkpoint.pt` once. Backups go to `kai-checkpoints/<stage>/latest/<stage>-checkpoint.pt`. The latest file for that stage is replaced; the commit in each receipt keeps older versions retrievable. Local filenames are unchanged. A run can use `--hf-repo OWNER/PRIVATE_MODEL_REPO` instead, or `--no-hf-upload` to skip the shell's repo for one run. Authentication alone does not enable uploads. Kai checks that the destination is an existing private model repo before training, and again before upload. It sends only the checkpoint, not the dataset or entire run directory. Periodic checkpoints remain local.
 
 ## Limit a training session
 
@@ -38,4 +38,14 @@ If upload or verification fails, the command reports the error and leaves the lo
 
 Retry reads the stage from `run.json` beside the checkpoint. If you moved the checkpoint without that file, add `--stage cpt`, `--stage sft`, `--stage rl` or `--stage qat` to match its original run. Existing backups stay at their recorded paths.
 
-For a new session, use the same Kai code revision, data and optimizer settings, a new output directory and `--resume /path/to/checkpoint.pt`. The checkpoint selects the original base model and revision; you do not need to pass either again. Download from the Hub using the repo, path and revision in the verified receipt: `hf download OWNER/REPO kai-checkpoints/cpt/ID/cpt-checkpoint.pt --revision COMMIT --local-dir restored`. Add a new `--time-limit` only if needed; it always starts from the new invocation. Checkpoints include model and optimizer state. Keep the repo private and use trusted files only.
+For a new session, authenticate, check out the same Kai Git revision and provide the same prepared data and compatible device settings:
+
+```bash
+hf auth login
+./kai train cpt --resume YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO \
+  --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
+```
+
+Use a new output directory. Kai pins the repo's current commit, downloads the checkpoint for the requested stage, and restores the recorded base model, architecture, optimizer and step. By default the next backup updates the same repo. The step limit is cumulative. If the original run has a parent, pass the same `--init-full` or `--init-adapter`. Choose a compatible device and DDP setup and repeat any custom settings not recorded in the checkpoint. Add a new `--time-limit` if needed, or `--no-hf-upload` to skip publishing.
+
+To restore an older version, use the receipt's repo, path and commit: `hf download OWNER/REPO CHECKPOINT_PATH --revision COMMIT --local-dir restored`, then pass its local path to `--resume`. Legacy backup paths still work; if their ordering cannot be determined, specify the file from its receipt. Keep the backup repo private and use only trusted checkpoints. Kai does not upload training data or Git source.

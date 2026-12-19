@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from . import cli, timebox, train
+from . import cli, hub_resume, timebox, train
 
 
 class Hub:
@@ -31,7 +31,7 @@ class Hub:
 
 class BudgetTests(unittest.TestCase):
     def assert_stage_path(self, path, stage):
-        self.assertRegex(path, rf'^kai-checkpoints/{stage}/[0-9a-f]{{32}}/{stage}-checkpoint\.pt$')
+        self.assertRegex(path, rf'^kai-checkpoints/{stage}/latest/{stage}-checkpoint\.pt$')
 
     def test_durations_and_refuse_public_or_unconfigured_upload(self):
         self.assertEqual([timebox.seconds(x) for x in ('2h','30m','00:03:15','2.5s')],[7200,1800,195,2.5])
@@ -84,7 +84,7 @@ class BudgetTests(unittest.TestCase):
             self.assert_stage_path(receipt['remote_path'], 'qat')
             self.assertFalse((root / 'pause.json').exists())
 
-    def test_completion_names_each_stage_without_overwriting(self):
+    def test_completion_advances_stage_latest_without_touching_other_stages(self):
         with TemporaryDirectory() as td, ExitStack() as stack:
             root = Path(td)
             hub = Hub()
@@ -101,7 +101,8 @@ class BudgetTests(unittest.TestCase):
                 self.assertEqual((run/'checkpoint.pt').read_bytes(), b'local checkpoint')
             paths = [call['path_in_repo'] for call in hub.calls]
             self.assertEqual(len(paths),5)
-            self.assertEqual(len(set(paths)),5)
+            self.assertEqual(len(set(paths)),4)
+            self.assertEqual(paths[0], paths[4])
 
     def test_retry_infers_stage_refuses_conflicts_and_requires_stage_when_detached(self):
         with TemporaryDirectory() as td, ExitStack() as stack:
@@ -122,6 +123,53 @@ class BudgetTests(unittest.TestCase):
             cli.main(command)
             self.assertEqual(len(hub.calls), 1)
             self.assert_stage_path(hub.calls[0]['path_in_repo'], 'qat')
+
+    def test_repo_cli_uses_same_dest_over_environment_and_preserves_local_resume(self):
+        with TemporaryDirectory() as td:
+            path = Path(td) / 'checkpoint.pt'
+            path.write_bytes(b'checkpoint')
+            flags = ['--resume=org/checkpoints', '--data', 'split', '--output', 'new']
+            with (patch.dict(os.environ, KAI_HF_REPO='org/unrelated'),
+                  patch.object(hub_resume, 'fetch_latest', return_value=path) as fetch,
+                  patch.object(hub_resume, '_defaults', return_value=['--architecture', 'loopres'])):
+                args = hub_resume.prepare_cli('cpt', flags)
+                self.assertEqual(args, ['--resume='+str(path), '--data', 'split', '--output', 'new',
+                                        '--architecture', 'loopres', '--hf-repo', 'org/checkpoints'])
+                fetch.assert_called_once_with('org/checkpoints', 'cpt')
+                with self.assertRaisesRegex(ValueError, 'same repo'):
+                    hub_resume.prepare_cli('cpt', [*flags, '--hf-repo', 'org/other'])
+                self.assertFalse('--hf-repo' in hub_resume.prepare_cli('cpt', [*flags, '--no-hf-upload']))
+                local = ['--resume', str(path)]
+                self.assertEqual(hub_resume.prepare_cli('cpt', local), local)
+
+    def test_repo_fetch_is_pinned_and_legacy_uses_commit_date_not_uuid(self):
+        from datetime import datetime, timezone
+        with TemporaryDirectory() as td:
+            local = Path(td) / 'checkpoint.pt'
+            local.write_bytes(b'checkpoint')
+            revision = 'a' * 40
+            api = unittest.mock.Mock()
+            latest = timebox.remote_path('sft')
+            api.get_paths_info.return_value = [SimpleNamespace(path=latest, size=10)]
+            with (patch.object(timebox, 'private_api', return_value=(api, SimpleNamespace(sha=revision))),
+                  patch('huggingface_hub.hf_hub_download', return_value=str(local)) as download,
+                  redirect_stdout(io.StringIO())):
+                self.assertEqual(hub_resume.fetch_latest('org/private', 'sft'), local)
+                download.assert_called_once_with(repo_id='org/private', filename=latest, revision=revision,
+                                                 repo_type='model', token=True)
+                api.list_repo_tree.assert_not_called()
+                api.get_paths_info.return_value = []
+                newest = SimpleNamespace(path='kai-checkpoints/sft/'+('1'*32)+'/sft-checkpoint.pt', size=10,
+                                         last_commit=SimpleNamespace(date=datetime(2026, 1, 2, tzinfo=timezone.utc)))
+                oldest = SimpleNamespace(path='kai-checkpoints/sft/'+('f'*32)+'/sft-checkpoint.pt', size=10,
+                                         last_commit=SimpleNamespace(date=datetime(2026, 1, 1, tzinfo=timezone.utc)))
+                api.list_repo_tree.return_value = [oldest, newest]
+                hub_resume.fetch_latest('org/private', 'sft')
+                self.assertEqual(download.call_args.kwargs['filename'], newest.path)
+                self.assertEqual(download.call_args.kwargs['revision'], revision)
+                oldest.last_commit.date = newest.last_commit.date
+                with self.assertRaisesRegex(ValueError, 'Cannot safely choose'):
+                    hub_resume.fetch_latest('org/private', 'sft')
 
     def test_dry_run_rejects_explicit_upload_options(self):
         with patch.dict(os.environ, KAI_HF_REPO='org/default'), redirect_stderr(io.StringIO()):
@@ -209,7 +257,22 @@ class BudgetTests(unittest.TestCase):
             cli.main([*base,'--output',str(resumed),'--resume',str(stopped/'checkpoint.pt')])
             cli.main([*base,'--output',str(clean)])
             self.assertEqual(len(hub.calls),1)
-            a,b=[torch.load(p/'checkpoint.pt',weights_only=True,map_location='cpu') for p in [resumed,clean]]
+            remote_resume=root/'remote-resume'
+            # No --model, --gradient-accumulation or --hf-repo on this invocation.
+            # The saved state supplies the first two, and the repo supplies the last.
+            with patch.object(hub_resume, 'fetch_latest', return_value=stopped/'checkpoint.pt') as fetch:
+                cli.main(['train','sft','--device','cpu','--data',str(root/'split'),
+                          '--output',str(remote_resume),'--resume','test/private','--max-steps','2'])
+            fetch.assert_called_once_with('test/private','sft')
+            self.assertEqual(len(hub.calls),2)
+            self.assertEqual(hub.calls[-1]['repo_id'],'test/private')
+            self.assertEqual([x['path_in_repo'] for x in hub.calls], [timebox.remote_path('sft')]*2)
+            a,b,c=[torch.load(p/'checkpoint.pt',weights_only=True,map_location='cpu')
+                   for p in [resumed,clean,remote_resume]]
+            self.assertEqual(c['step'], 2)
+            self.assertEqual(c['signature'], b['signature'])
+            for k in b['full']:
+                torch.testing.assert_close(c['full'][k], b['full'][k], rtol=0, atol=0)
             self.assertEqual((a['step'],b['step']),(2,2))
             for k in a['full']:
                 torch.testing.assert_close(a['full'][k],b['full'][k],rtol=0,atol=0)

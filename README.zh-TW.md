@@ -73,7 +73,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B \
 | --- | --- | --- |
 | `--model MODEL` | 無；新訓練必填 | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。從 checkpoint 或上一階段接續時不必填。 |
 | `--revision REF` | Qwen3.5-2B 範例使用固定 commit | 其他 Hub 模型須指定 commit、標籤或分支，Kai 會記錄實際的 commit；本機權重不用填。 |
-| `--resume CHECKPOINT` | 不設定 | `--resume runs/cpt/checkpoint.pt` 用已記錄的模型版本接續**同一階段**和優化器狀態。沿用原設定，換新的 `--output`。 |
+| `--resume CHECKPOINT_OR_REPO` | 不設定 | `--resume runs/cpt/checkpoint.pt` 或 `--resume OWNER/PRIVATE_MODEL_REPO` 用已記錄的模型版本接續**同一階段**和優化器狀態。沿用原設定，換新的 `--output`。 |
 | `--init-full RUN_DIR` | 不設定 | `./kai train sft … --init-full runs/cpt` 用 CPT 權重和原底模版本開始**新階段**，優化器重新初始化。 |
 | `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |
 | `--max-steps` | 不設定，沒有步數上限 | `--max-steps 2000` 最多累計更新 2,000 次；輪數先跑完就先停。 |
@@ -97,23 +97,16 @@ CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再
 
 訓練進度看 `runs/cpt/metrics.jsonl`，訓練前後的驗證 loss 看 `runs/cpt/summary.json`。
 
-#### 從 Hugging Face 拉回 checkpoint
+#### 從自己的 Hugging Face repo 續訓
 
-備份成功後，checkpoint 在私人模型 repo 的 `kai-checkpoints/<階段>/<備份 ID>/<階段>-checkpoint.pt`。用 `runs/cpt/backup.json`（正常結束）、`runs/cpt/pause.json`（限時暫停）或終端收據中的 `remote.repo`、`remote.path`、`remote.revision` 換掉範例值。尚未登入時先執行 `hf auth login`。
-
-Hugging Face 檔案網址：`https://huggingface.co/OWNER/PRIVATE_MODEL_REPO/blob/HUB_COMMIT_SHA/kai-checkpoints/cpt/BACKUP_ID/cpt-checkpoint.pt`
+第一次用 `--model` 指定原始 Qwen，另用 `--hf-repo OWNER/PRIVATE_MODEL_REPO` 指定備份位置。換機後先 `hf auth login`，回到相同的 Kai Git 版本，用同一份資料直接續訓：
 
 ```bash
-REPO=OWNER/PRIVATE_MODEL_REPO
-CKPT=kai-checkpoints/cpt/BACKUP_ID/cpt-checkpoint.pt
-REV=HUB_COMMIT_SHA
-
-hf download "$REPO" "$CKPT" --revision "$REV" --local-dir runs/restored
-CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed \
-  --resume "runs/restored/$CKPT"
+./kai train cpt --resume OWNER/PRIVATE_MODEL_REPO \
+  --data data/cpt --output runs/cpt-resumed --epochs 2 --max-steps 200
 ```
 
-底模及版本由 checkpoint 自動帶入；手動填了不同值會被拒絕。續跑請用原本的 Kai 版本、資料切分與訓練設定，輸出換成新目錄。若新一輪也有時限，重新加上 `--time-limit`，並用 `KAI_HF_REPO` 或 `--hf-repo` 指定目的地。 [限時備份與故障重試](docs/time-limits.zh-TW.md)
+不用另下 `hf download`，也不用重填底模。Kai 會讀取該私人 repo 的 CPT 最新 checkpoint，沿用其中記錄的架構、優化器和步數；正常結束或限時暫停時，更新同一 repo 的 `kai-checkpoints/cpt/latest/cpt-checkpoint.pt`。舊版仍可用備份收據的 commit 取回。**只上傳 checkpoint；資料自行備份、程式由 Git 管理。** 步數是累計上限。若原本接上一階段，仍要傳相同的 `--init-full` 或 `--init-adapter`。[詳細用法與舊版回復](docs/time-limits.zh-TW.md#重試或續跑)
 
 <a id="loop"></a>
 ## Loop Transformer：LoopRes

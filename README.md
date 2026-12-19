@@ -73,7 +73,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B \
 | --- | --- | --- |
 | `--model MODEL` | None; required for a fresh run | Pick a compatible Qwen3.5 Hub model or a local snapshot directory. Omit when continuing from a Kai checkpoint or a parent run. |
 | `--revision REF` | Qwen3.5-2B example uses a pinned commit | For another Hub model, pass a commit, tag or branch. Kai records the exact commit. Omit for a local snapshot. |
-| `--resume CHECKPOINT` | Unset | `--resume runs/cpt/checkpoint.pt` resumes the **same stage and optimizer state** with the recorded model version. Use the original settings and a new `--output` directory. |
+| `--resume CHECKPOINT_OR_REPO` | Unset | `--resume runs/cpt/checkpoint.pt` or `--resume OWNER/PRIVATE_MODEL_REPO` resumes the **same stage and optimizer state** with the recorded model version. Use the original settings and a new `--output` directory. |
 | `--init-full RUN_DIR` | Unset | `./kai train sft … --init-full runs/cpt` starts a **new stage** with the prior weights and recorded base revision, but a fresh optimizer. |
 | `--epochs` | `1` full pass | `--epochs 2` runs two passes. |
 | `--max-steps` | Unset (no step cap) | `--max-steps 2000` stops at 2,000 total optimizer updates or the epoch limit, whichever comes first. |
@@ -97,23 +97,16 @@ With full CPT windows, the default batch and accumulation give about 32K supervi
 
 Read `runs/cpt/metrics.jsonl` for progress and `runs/cpt/summary.json` for validation loss before and after training.
 
-#### Restore a checkpoint from Hugging Face
+#### Resume from your Hugging Face repo
 
-A successful backup lands at `kai-checkpoints/<stage>/<backup ID>/<stage>-checkpoint.pt` in your private model repo. Use `remote.repo`, `remote.path` and `remote.revision` from `runs/cpt/backup.json` (finished run), `runs/cpt/pause.json` (timed pause), or the terminal receipt. Run `hf auth login` if you are not already authenticated.
-
-Hub file URL: `https://huggingface.co/OWNER/PRIVATE_MODEL_REPO/blob/HUB_COMMIT_SHA/kai-checkpoints/cpt/BACKUP_ID/cpt-checkpoint.pt`
+On the first run, pass `--model` for the original Qwen weights and `--hf-repo OWNER/PRIVATE_MODEL_REPO` for backups. On another machine, check out the same Kai Git revision, supply the same data and run `hf auth login`:
 
 ```bash
-REPO=OWNER/PRIVATE_MODEL_REPO
-CKPT=kai-checkpoints/cpt/BACKUP_ID/cpt-checkpoint.pt
-REV=HUB_COMMIT_SHA
-
-hf download "$REPO" "$CKPT" --revision "$REV" --local-dir runs/restored
-CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed \
-  --resume "runs/restored/$CKPT"
+./kai train cpt --resume OWNER/PRIVATE_MODEL_REPO \
+  --data data/cpt --output runs/cpt-resumed --epochs 2 --max-steps 200
 ```
 
-Kai reads the base model and revision from the checkpoint; a conflicting override is rejected. Resume with the same Kai revision, data split and training settings, using a new output directory. If the new session has a time limit, add `--time-limit` again and set the destination with `KAI_HF_REPO` or `--hf-repo`. See [backup and retry details](docs/time-limits.md).
+Kai downloads the latest checkpoint for this stage, restores the saved architecture, optimizer and step, and updates `kai-checkpoints/cpt/latest/cpt-checkpoint.pt` in the same private repo on completion or a timed pause. Old versions remain accessible by the commit from the backup receipt. Only checkpoints are uploaded; manage data and code separately. An optimizer-step limit is cumulative. Reuse the same `--init-full` or `--init-adapter` if the run had a parent. [Details and rollback](docs/time-limits.md#retry-or-resume)
 
 <a id="loop"></a>
 ## Loop Transformer: LoopRes

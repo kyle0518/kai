@@ -1,0 +1,158 @@
+"""Resolve a private Hub backup before the public Kai CLI starts training."""
+from pathlib import Path
+import re
+
+from . import timebox
+
+
+ABSOLUTE_REVISION = re.compile(r'[0-9a-fA-F]{40}')
+
+
+def _source_file(repo, stage, api, revision):
+    """Prefer the stable latest file. Migrate old backups without guessing UUID order."""
+    latest = timebox.remote_path(stage)
+    current = api.get_paths_info(repo, [latest], revision=revision, repo_type='model')
+    if len(current) == 1 and current[0].path == latest:
+        return current[0]
+
+    from huggingface_hub.errors import EntryNotFoundError
+
+    old_path = re.compile(rf'kai-checkpoints/{stage}/[0-9a-f]{{32}}/{stage}-checkpoint\.pt')
+    try:
+        older = [entry for entry in api.list_repo_tree(
+            repo, path_in_repo=f'kai-checkpoints/{stage}', recursive=True, expand=True,
+            revision=revision, repo_type='model') if old_path.fullmatch(entry.path)]
+    except EntryNotFoundError:
+        older = []
+    if len(older) == 1:
+        return older[0]
+    if older:
+        dated = [(getattr(getattr(entry, 'last_commit', None), 'date', None), entry) for entry in older]
+        if all(date is not None for date, _ in dated):
+            newest = max(date for date, _ in dated)
+            top = [entry for date, entry in dated if date == newest]
+            if len(top) == 1:
+                return top[0]
+        raise ValueError(f'Cannot safely choose between historical {stage} checkpoints in {repo}; '
+                         'download the exact file with its backup receipt and pass its local path.')
+    raise ValueError(f'No {stage} checkpoint found in {repo}; choose the original training stage or a local checkpoint.')
+
+
+def fetch_latest(repo, stage):
+    """Pin the repository before resolving and downloading a file, even if latest moves."""
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import HfHubHTTPError
+
+    try:
+        api, info = timebox.private_api(repo, with_info=True)
+        revision = info.sha
+        if not isinstance(revision, str) or not ABSOLUTE_REVISION.fullmatch(revision):
+            raise ValueError(f'Cannot pin the latest commit in private Hub repo {repo}')
+        item = _source_file(repo, stage, api, revision)
+        path = Path(hf_hub_download(repo_id=repo, filename=item.path, revision=revision,
+                                    repo_type='model', token=True))
+        if not path.is_file() or path.stat().st_size != item.size:
+            raise OSError('Downloaded checkpoint did not match the recorded Hub file size')
+    except HfHubHTTPError as exc:
+        status = getattr(getattr(exc, 'response', None), 'status_code', None)
+        raise ValueError(f'Could not restore from {repo}'
+                         + (f' (HTTP {status})' if status is not None else '')
+                         + '; check hf auth login, repo access and the backup path.') from None
+    print(f'Resume checkpoint: {repo}@{revision}:{item.path}', flush=True)
+    return path
+
+
+def _option(argv, name):
+    values = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == name and i+1 < len(argv) and not argv[i+1].startswith('--'):
+            values.append((i+1, argv[i+1], False))
+            i += 1
+        elif arg.startswith(name+'='):
+            values.append((i, arg.split('=', 1)[1], True))
+        i += 1
+    if len(values) > 1:
+        raise ValueError(f'Pass {name} only once')
+    return values[0] if values else None
+
+
+def _has(argv, name):
+    return any(arg == name or arg.startswith(name+'=') for arg in argv)
+
+
+def _defaults(path, stage, argv):
+    """Rebuild safe training flags from the checkpoint; user flags still take precedence."""
+    import torch
+    from .full import OPTIMIZER_IDS
+
+    state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
+    sig = state.get('signature') if isinstance(state, dict) else None
+    if not isinstance(sig, dict) or sig.get('stage') != stage:
+        raise ValueError(f'Downloaded checkpoint is not a Kai {stage} checkpoint')
+    extra = []
+
+    def set_if_omitted(flag, value):
+        if value is not None and not _has(argv, flag):
+            extra.extend((flag, str(value)))
+
+    for key, flag in [('seed', '--seed'), ('lr', '--learning-rate'),
+                      ('max_length', '--max-length'), ('attention_backend', '--attention-backend')]:
+        set_if_omitted(flag, sig.get(key))
+    if stage == 'rl':
+        for key in ('group_size', 'max_new_tokens', 'validation_prompts'):
+            set_if_omitted('--'+key.replace('_', '-'), sig.get(key))
+    else:
+        for key in ('method', 'batch_size', 'gradient_accumulation', 'rank', 'alpha'):
+            set_if_omitted('--'+key.replace('_', '-'), sig.get(key))
+        if sig.get('optimizer') in OPTIMIZER_IDS.values():
+            set_if_omitted('--optimizer', {v:k for k,v in OPTIMIZER_IDS.items()}[sig['optimizer']])
+        arch = sig.get('architecture') or {}
+        set_if_omitted('--architecture', arch.get('architecture'))
+        if arch.get('layers'):
+            set_if_omitted('--architecture-layers', ','.join(map(str, arch['layers'])))
+        if arch.get('architecture') == 'moe':
+            set_if_omitted('--moe-experts', arch.get('experts'))
+        if sig.get('mtp'):
+            if not (_has(argv, '--mtp') or _has(argv, '--no-mtp')):
+                extra.append('--mtp')
+            set_if_omitted('--mtp-weight', sig['mtp'].get('weight'))
+        if stage == 'cpt':
+            # Preserving the observed number of validation windows reproduces the
+            # original signature even when the original cap was reached exactly.
+            valid = sig.get('data', {}).get('validation', {})
+            set_if_omitted('--validation-windows', valid.get('used_windows'))
+    if sig.get('parent') and not (_has(argv, '--init-full') or _has(argv, '--init-adapter')):
+        raise ValueError('This checkpoint inherited a previous stage. Supply the same '
+                         '--init-full or --init-adapter parent as the original training.')
+    return extra
+
+
+def prepare_cli(stage, argv):
+    """Leave local resumes alone; route a repo resume back to that same private repo."""
+    if '--help' in argv or '-h' in argv or not any(a.startswith('--resume') for a in argv):
+        return argv
+    opt = _option(argv, '--resume')
+    if opt is None:
+        return argv
+    index, repo, attached = opt
+    if repo.endswith('.pt') or not timebox.REPO.fullmatch(repo) or Path(repo).exists():
+        return argv
+    for required in ('--data', '--output'):
+        if not _option(argv, required):
+            raise ValueError(f'Resume from a private Hub repo requires {required}')
+    if '--dry-run' in argv:
+        raise ValueError('Hub repo resume downloads the full checkpoint; it cannot be combined with --dry-run')
+    output_repo = _option(argv, '--hf-repo')
+    if output_repo and '--no-hf-upload' in argv:
+        raise ValueError('--hf-repo and --no-hf-upload are mutually exclusive')
+    if output_repo and output_repo[1] != repo:
+        raise ValueError('Hub resume backs up to the same repo; omit --hf-repo or name that same repo')
+    path = fetch_latest(repo, stage)
+    flags = list(argv)
+    flags[index] = '--resume='+str(path) if attached else str(path)
+    flags.extend(_defaults(path, stage, flags))
+    if not output_repo and '--no-hf-upload' not in argv:
+        flags.extend(('--hf-repo', repo))
+    return flags
