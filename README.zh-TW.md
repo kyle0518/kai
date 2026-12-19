@@ -69,6 +69,24 @@ CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再
 
 訓練進度看 `runs/cpt/metrics.jsonl`，訓練前後的驗證 loss 看 `runs/cpt/summary.json`。
 
+#### 從 Hugging Face 拉回 checkpoint
+
+限時備份成功後，checkpoint 會在私人模型 repo 的 `kai-checkpoints/<備份 ID>/checkpoint.pt`。用 `runs/cpt/pause.json`（或終端印出的備份收據）中 `remote.repo`、`remote.path`、`remote.revision` 的值，換掉下面的範例。尚未登入時先執行 `hf auth login`。
+
+Hugging Face 檔案網址：`https://huggingface.co/OWNER/PRIVATE_MODEL_REPO/blob/HUB_COMMIT_SHA/kai-checkpoints/BACKUP_ID/checkpoint.pt`
+
+```bash
+REPO=OWNER/PRIVATE_MODEL_REPO
+CKPT=kai-checkpoints/BACKUP_ID/checkpoint.pt
+REV=HUB_COMMIT_SHA
+
+hf download "$REPO" "$CKPT" --revision "$REV" --local-dir runs/restored
+CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed \
+  --resume "runs/restored/$CKPT"
+```
+
+續跑請用原本的 Kai 版本、底模、資料切分和訓練設定，輸出換成新目錄。若新一輪也需要限時備份，重新加上 `--time-limit` 和 `--hf-repo`。 [限時備份與故障重試](docs/time-limits.md)
+
 ## 操作指南
 
 需要手動選 CUDA 版本，或想保留既有的 PyTorch 環境？見[安裝指南](docs/environment.md)。
