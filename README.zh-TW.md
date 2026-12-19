@@ -28,16 +28,13 @@ CUDA_VISIBLE_DEVICES=0 ./kai smoke --output runs/first-step
 
 ## 用自己的資料訓練
 
-如果手上有幾本書或一批文章，把 UTF-8 的 TXT 放在 `private/books/`，一個檔案一篇或一本，不必合併。請準備至少兩個獨立來源，讓訓練集和驗證集能分開。
+把 UTF-8 的書籍或文章 `.txt` 檔放到 `data/zh-tw/raw/`，一本或一篇一個檔案。在專案根目錄執行：
 
 ```bash
-./kai clean --input private/books --output data/books.jsonl
-./kai prepare cpt --input data/books.jsonl --output data/cpt \
-  --license '請換成實際的來源、版本與訓練許可'
-./kai train cpt --data data/cpt --output runs/books --max-steps 10
+./kai clean --output data/books.jsonl
 ```
 
-這是最多 10 步的繁中正文續訓，不代表已讀完整批語料。如果你要教的是**如何回答**而非正文語感，從 [SFT 對話範例](docs/training-stages.zh-TW.md#sft) 開始：只有最後一個助理回答計入 loss，不會把使用者的話或歷史回覆當成答案來學。
+切分清理後的資料，或準備對話 JSONL，請見[資料指南](docs/data-formats.md)。
 
 ## 操作指南
 

@@ -28,16 +28,13 @@ CUDA_VISIBLE_DEVICES=0 ./kai smoke --output runs/first-step
 
 ## Train on your data
 
-For a first experiment, put your own UTF-8 books or articles in `private/books/`, one document per file. Keep at least two independent sources so Kai can hold one out for validation.
+Put your UTF-8 `.txt` books or articles in `data/zh-tw/raw/`, one file per book or article. From the repository root, run:
 
 ```bash
-./kai clean --input private/books --output data/books.jsonl
-./kai prepare cpt --input data/books.jsonl --output data/cpt \
-  --license 'replace with your source, version and training permission'
-./kai train cpt --data data/cpt --output runs/books --max-steps 10
+./kai clean --output data/books.jsonl
 ```
 
-This is a short continued-pretraining run, not an entire corpus pass. Working with conversations instead? Start with [the SFT example](docs/training-stages.zh-TW.md#sft): Kai supervises only the final assistant response, not the user's words or previous replies.
+See [the data guide](docs/data-formats.md) for splitting the cleaned data or preparing JSONL conversations.
 
 ## Guides
 
