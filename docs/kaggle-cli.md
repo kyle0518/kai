@@ -135,7 +135,7 @@ kaggle kernels push -p runs/kaggle/moe-smoke --accelerator NvidiaTeslaT4
 
 ## 5. 分開提交四個 Notebook，逐段交接全量 checkpoint
 
-從 [README 的資料格式與命令](../README.md#start) 開始。`build` 預設是 `--stage sft --mode smoke`；正式資料改用 `--mode train --from-dataset owner/slug`。請先在本機確認各階段的 `kai-plan.json`，每次工作完成後檢查 `job.json` 與 `train/summary.json`，再送下一步。不要一次執行所有 push，也不要把正在運算中的 Notebook 當已完成的輸入。
+從 [Kaggle 專用的資料格式與命令](kaggle-manual.zh-TW.md#start) 開始。`build` 預設是 `--stage sft --mode smoke`；正式資料改用 `--mode train --from-dataset owner/slug`。請先在本機確認各階段的 `kai-plan.json`，每次工作完成後檢查 `job.json` 與 `train/summary.json`，再送下一步。不要一次執行所有 push，也不要把正在運算中的 Notebook 當已完成的輸入。
 
 | `--stage` | Dataset schema | 上一段 `--from-kernel` | Adafactor 相對步長上限 |
 |---|---|---|---:|
