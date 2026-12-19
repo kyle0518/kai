@@ -6,7 +6,7 @@
 
 [快速上手](#快速上手) · [Loop Transformer](#loop) · [詳細指南](#詳細指南)
 
-Kai 採用 **[LoopRes](#loop)** 作為主要的 Loop Transformer 架構，沿用 **[Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹**。你可以用自己的文章讓模型熟悉特定文體，也可以用審閱過的對話教它怎麼回答。訓練後，先跟原始模型在同一組題目上比較。Dense 基線仍可匯出給 [llama.cpp](https://github.com/ggml-org/llama.cpp)，在 CPU 上執行量化模型。這個專案提供工具，不附 Kai 成品權重或語料。
+Kai 採用 **[LoopRes](#loop)** 作為主要的 Loop Transformer 架構，沿用 **[Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹**。你可以用自己的文章讓模型熟悉特定文體，也可以用審閱過的對話教它怎麼回答。訓練後，先跟原始模型在同一組題目上比較。量化部署保留到訓練完成後處理。這個專案提供工具，不附 Kai 成品權重或語料。
 
 ![Kai 流程：準備 TXT 或 JSONL，訓練 Qwen3.5-2B，準備在 CPU 上量化部署](docs/assets/kai-workflow.svg)
 
@@ -45,15 +45,6 @@ export KAI_WANDB_PROJECT=kai-training  # PROJECT
 
 把 `kai-training` 換成你的私人專案名稱。
 
-**接回原本的 W&B 曲線。** 如果上一輪 CPT 已開 W&B，換機後在新環境安裝上面的套件、登入有權限的 W&B 帳號，然後用同一份資料續跑：
-
-```bash
-./kai train cpt --resume OWNER/PRIVATE_MODEL_REPO \
-  --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
-```
-
-也可把 repo 換成 `runs/cpt-01/checkpoint.pt` 從本機續跑。Kai 會從 checkpoint 接回原本的 W&B 專案與 run ID，不必重填；假如 checkpoint 在第 100 步，訓練會從第 101 步繼續，已上傳的曲線點不會重寫。每次換新的 `--output`。
-
 ### 2. 準備資料
 
 建立 `data/zh-tw/raw/`，放入至少兩份不同來源的 UTF-8 書籍或文章，一本或一篇一個 `.txt` 檔。在專案根目錄執行：
@@ -69,21 +60,22 @@ export KAI_WANDB_PROJECT=kai-training  # PROJECT
   --license '換成你的資料來源、版本和訓練許可'
 ```
 
-### 3. 啟動訓練
+### 3. 啟動訓練：LoopRes
 
-快速上手使用 Dense 基線。要訓練 Kai 的 [Loop Transformer](#loop)，請加上 `--architecture loopres`。下面用單卡做全量正文續訓（CPT），把訓練集完整跑一輪，不設步數上限。請在可長期保存的磁碟上指定一個新的輸出目錄。
+用固定版本的 Qwen3.5-2B-Base 啟動 Kai 的全量正文續訓（CPT）。下面用單卡跑一輪；若上面已設好 `KAI_HF_REPO`，完訓後會自動備份 checkpoint。
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B \
-  --data data/cpt --output runs/cpt --epochs 1
+CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B-Base \
+  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
+  --architecture loopres --data data/cpt --output runs/cpt-01 --epochs 1
 ```
 
 | 常用參數 | 預設值 | 怎麼改 |
 | --- | --- | --- |
 | `--model MODEL` | 無；新訓練必填 | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。從 checkpoint 或上一階段接續時不必填。 |
-| `--revision REF` | Qwen3.5-2B 範例使用固定 commit | 其他 Hub 模型須指定 commit、標籤或分支，Kai 會記錄實際的 commit；本機權重不用填。 |
-| `--resume CHECKPOINT_OR_REPO` | 不設定 | `--resume runs/cpt/checkpoint.pt` 或 `--resume OWNER/PRIVATE_MODEL_REPO` 用已記錄的模型版本接續**同一階段**和優化器狀態。沿用原設定，換新的 `--output`。 |
-| `--init-full RUN_DIR` | 不設定 | `./kai train sft … --init-full runs/cpt` 用 CPT 權重和原底模版本開始**新階段**，優化器重新初始化。 |
+| `--revision REF` | 上方例子固定 Base commit | 其他 Hub 模型須指定 commit、標籤或分支，Kai 會記錄實際的 commit；本機權重不用填。 |
+| `--resume CHECKPOINT_OR_REPO` | 不設定 | `--resume runs/cpt-01/checkpoint.pt` 或 `--resume OWNER/PRIVATE_MODEL_REPO` 用已記錄的模型版本接續**同一階段**和優化器狀態。沿用原設定，換新的 `--output`。 |
+| `--init-full RUN_DIR` | 不設定 | `./kai train sft … --init-full runs/cpt-01` 用 CPT 權重和原底模版本開始**新階段**，優化器重新初始化。 |
 | `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |
 | `--max-steps` | 不設定，沒有步數上限 | `--max-steps 2000` 最多累計更新 2,000 次；輪數先跑完就先停。 |
 | `--max-length` | `2048` tokens | `--max-length 1024` 可縮短視窗。[SFT／QAT](docs/training-stages.zh-TW.md#sft) 的上限包含對話歷史和最後回答。 |
@@ -104,7 +96,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B \
 
 CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再乘卡數。實際 token 數看 `metrics.jsonl`。
 
-訓練進度看 `runs/cpt/metrics.jsonl`，訓練前後的驗證 loss 看 `runs/cpt/summary.json`。
+訓練進度看 `runs/cpt-01/metrics.jsonl`，訓練前後的驗證 loss 看 `runs/cpt-01/summary.json`。
 
 #### 從自己的 Hugging Face repo 續訓
 
@@ -112,10 +104,12 @@ CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再
 
 ```bash
 ./kai train cpt --resume OWNER/PRIVATE_MODEL_REPO \
-  --data data/cpt --output runs/cpt-resumed --epochs 2 --max-steps 200
+  --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
 ```
 
-不用另下 `hf download`，也不用重填底模。Kai 會讀取該私人 repo 的 CPT 最新 checkpoint，沿用其中記錄的架構、優化器和步數；正常結束或限時暫停時，更新同一 repo 的 `kai-checkpoints/cpt/latest/cpt-checkpoint.pt`。舊版仍可用備份收據的 commit 取回。**只上傳 checkpoint；資料自行備份、程式由 Git 管理。** 步數是累計上限。若原本接上一階段，仍要傳相同的 `--init-full` 或 `--init-adapter`。[詳細用法與舊版回復](docs/time-limits.zh-TW.md#重試或續跑)
+不用另下 `hf download`，也不用重填底模。Kai 會讀取該私人 repo 的 CPT 最新 checkpoint，沿用其中記錄的架構、優化器和步數；正常結束或限時暫停時，更新同一 repo 的 `kai-checkpoints/cpt/latest/cpt-checkpoint.pt`。舊版仍可用備份收據的 commit 取回。**只上傳 checkpoint；資料自行備份、程式由 Git 管理。** 步數是累計上限。若原本接上一階段，仍要傳相同的 `--init-full` 或 `--init-adapter`。若 checkpoint 在第 100 步，這條指令是接著跑到累計第 200 步，不是再加 200 步。[舊版 checkpoint 回復](docs/time-limits.zh-TW.md#重試或續跑)
+
+**一起接回 W&B 曲線。** 如果上一輪有開 W&B，上面同一條 `--resume` 指令也會接回原來的專案和 run ID，已上傳的點不會重寫。換機先裝好 W&B 套件並登入有權限的帳號，不用再填 run ID。若從本機接續，把 `OWNER/PRIVATE_MODEL_REPO` 換成 `runs/cpt-01/checkpoint.pt`。
 
 #### CPT 完成後接 SFT
 
@@ -126,22 +120,12 @@ CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再
   --output runs/sft-01 --epochs 1
 ```
 
-SFT 會沿用 CPT 的權重和架構，但重新建立優化器；有開 W&B 時也會另開一條曲線。換機時要保留 CPT 目錄裡的 `checkpoint.pt`、`run.json`、`summary.json`，因為 HF 自動備份只傳 checkpoint。
+SFT 會沿用 CPT 的權重和架構，但重新建立優化器；有開 W&B 時也會另開一條曲線。若 CPT 一次跑完，`--init-full` 就指向 `runs/cpt-01`。換機時保留完成目錄中的 `checkpoint.pt`、`run.json`、`summary.json`，因為 HF 自動備份只傳 checkpoint。
 
 <a id="loop"></a>
 ## Loop Transformer：LoopRes
 
-要使用 [LoopRes 論文的 2B 架構](https://arxiv.org/html/2611.31094#A1)，指定 `--architecture loopres`。前後各 6 層各跑一次，第 6–17 層共用權重跑三次。中段分兩個區塊，用帶有輪次資訊的殘差注意力讀取上一輪的表示。每個 token 做 48 次層運算。
-
-```bash
-./kai train sft --model Qwen/Qwen3.5-2B-Base \
-  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
-  --data data/sft --output runs/sft-loopres --architecture loopres
-```
-
-先準備切分好的對話資料。若要先做正文 CPT，在 CPT 指定 `--architecture loopres`，SFT 再用 `--init-full` 繼承。同階段續跑應沿用相同的程式版本與 LoopRes 設定。指令從指定的 Qwen 底模新開訓練，不會自動載入第三方的 LoopRes 權重。
-
-這條路徑支援 CPU／CUDA 全量 CPT、SFT 和未量化評估。LoopRes 尚未接原生 RL、量化匯出、TPU、MTP 或雙卡分層。這是 PyTorch 的架構移植，不代表重現了論文的訓練配方或成績。
+LoopRes 是 Kai 的主要架構。目前支援全量 CPT、SFT 和未量化評估；CPU／CUDA 可用，暫不支援原生 RL、量化匯出、TPU、MTP 或雙卡分層。技術細節見[架構指南：LoopRes 跨輪殘差](docs/architecture-lab.zh-TW.md#loopres-design)。
 
 <a id="操作指南"></a>
 ## 詳細指南
@@ -154,7 +138,7 @@ SFT 會沿用 CPT 的權重和架構，但重新建立優化器；有開 W&B 時
 | 單卡與多卡 | [怎麼選單卡、雙卡分層或 DDP](docs/multi-gpu.zh-TW.md) |
 | CUDA 訓練加速 | [SDPA 與選用的 FLA 核心](docs/attention.zh-TW.md) |
 | 優化器與學習率 | [各階段預設、Adafactor、AdamW、Muon](docs/optimizers.zh-TW.md#learning-rate) |
-| Loop Transformer | [共享層與接續訓練](docs/architecture-lab.zh-TW.md) |
+| 模型架構 | [LoopRes 的層與殘差連線](docs/architecture-lab.zh-TW.md#loopres-design) · [Dense 基線](docs/architecture-lab.zh-TW.md#dense) |
 | 多 token 預測 | [MTP 開關、權重與續跑](docs/mtp.zh-TW.md) |
 | 備份與續跑 | [Hugging Face 私人備份、限時、重試與下載](docs/time-limits.zh-TW.md) |
 | 訓練監控 | [Weights & Biases 設定與續接](docs/wandb.zh-TW.md) |

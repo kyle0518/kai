@@ -6,7 +6,7 @@
 
 [Quick start](#quick-start) · [Loop Transformer](#loop) · [Detailed guides](#detailed-guides)
 
-Kai’s primary model architecture is [LoopRes](#loop), a Loop Transformer built on the **text backbone of [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)**. Use your own books to adapt the model to a writing style, or reviewed conversations to teach it how to answer. Compare the result against the unchanged base model. The dense baseline can be exported to [llama.cpp](https://github.com/ggml-org/llama.cpp) for quantized CPU deployment. This repository contains the tooling, not a pretrained Kai checkpoint or corpus.
+Kai’s primary model architecture is [LoopRes](#loop), a Loop Transformer built on the **text backbone of [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)**. Use your own books to adapt the model to a writing style, or reviewed conversations to teach it how to answer. Compare the result against the unchanged base model. Quantized deployment comes after the training work. This repository contains the tooling, not a pretrained Kai checkpoint or corpus.
 
 ![Kai workflow: prepare TXT or JSONL, train Qwen3.5-2B, then prepare it for quantized CPU deployment](docs/assets/kai-workflow.svg)
 
@@ -45,15 +45,6 @@ export KAI_WANDB_PROJECT=kai-training  # PROJECT
 
 Replace `kai-training` with your private project name.
 
-**Continue the same W&B chart.** If your previous CPT run used W&B, install the package and sign in to the authorized account on the new machine, then resume with the same prepared split:
-
-```bash
-./kai train cpt --resume OWNER/PRIVATE_MODEL_REPO \
-  --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
-```
-
-To resume locally, replace the repo with `runs/cpt-01/checkpoint.pt`. Kai reads the original W&B project and run ID from the checkpoint. If the previous checkpoint is at step 100, training picks up at step 101 without rewriting points already logged. Use a new `--output` directory.
-
 ### 2. Prepare your data
 
 Create `data/zh-tw/raw/` and put at least two independent UTF-8 books or articles there, one `.txt` file each. From the repository root, run:
@@ -69,21 +60,22 @@ Split the cleaned corpus. Replace the `--license` example with your data’s act
   --license 'replace with your source, version and training permission'
 ```
 
-### 3. Train on your data
+### 3. Start training with LoopRes
 
-This quick start uses the dense baseline. For Kai’s [Loop Transformer](#loop), add `--architecture loopres`. The single-GPU command below runs full-parameter continued pretraining (CPT) for one pass over the training split, with no step cap. Use a new output directory on persistent storage.
+Start Kai’s full-weight continued pretraining (CPT) from the pinned Qwen3.5-2B-Base. This runs one epoch on a single GPU. If you set `KAI_HF_REPO` above, Kai will back up the checkpoint when training finishes.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B \
-  --data data/cpt --output runs/cpt --epochs 1
+CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B-Base \
+  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
+  --architecture loopres --data data/cpt --output runs/cpt-01 --epochs 1
 ```
 
 | Option | Default | How to change it |
 | --- | --- | --- |
 | `--model MODEL` | None; required for a fresh run | Pick a compatible Qwen3.5 Hub model or a local snapshot directory. Omit when continuing from a Kai checkpoint or a parent run. |
-| `--revision REF` | Qwen3.5-2B example uses a pinned commit | For another Hub model, pass a commit, tag or branch. Kai records the exact commit. Omit for a local snapshot. |
-| `--resume CHECKPOINT_OR_REPO` | Unset | `--resume runs/cpt/checkpoint.pt` or `--resume OWNER/PRIVATE_MODEL_REPO` resumes the **same stage and optimizer state** with the recorded model version. Use the original settings and a new `--output` directory. |
-| `--init-full RUN_DIR` | Unset | `./kai train sft … --init-full runs/cpt` starts a **new stage** with the prior weights and recorded base revision, but a fresh optimizer. |
+| `--revision REF` | The example above pins the Base commit | For another Hub model, pass a commit, tag or branch. Kai records the exact commit. Omit for a local snapshot. |
+| `--resume CHECKPOINT_OR_REPO` | Unset | `--resume runs/cpt-01/checkpoint.pt` or `--resume OWNER/PRIVATE_MODEL_REPO` resumes the **same stage and optimizer state** with the recorded model version. Use the original settings and a new `--output` directory. |
+| `--init-full RUN_DIR` | Unset | `./kai train sft … --init-full runs/cpt-01` starts a **new stage** with the prior weights and recorded base revision, but a fresh optimizer. |
 | `--epochs` | `1` full pass | `--epochs 2` runs two passes. |
 | `--max-steps` | Unset (no step cap) | `--max-steps 2000` stops at 2,000 total optimizer updates or the epoch limit, whichever comes first. |
 | `--max-length` | `2048` tokens | `--max-length 1024` uses shorter windows. For [SFT/QAT](docs/training-stages.md#sft), the limit includes the dialogue history and final answer. |
@@ -104,7 +96,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B \
 
 With full CPT windows, the default batch and accumulation give about 32K supervised tokens per update on one GPU. With DDP, multiply by the number of GPUs. Actual counts appear in `metrics.jsonl`.
 
-Read `runs/cpt/metrics.jsonl` for progress and `runs/cpt/summary.json` for validation loss before and after training.
+Read `runs/cpt-01/metrics.jsonl` for progress and `runs/cpt-01/summary.json` for validation loss before and after training.
 
 #### Resume from your Hugging Face repo
 
@@ -112,10 +104,12 @@ On the first run, pass `--model` for the original Qwen weights and `--hf-repo OW
 
 ```bash
 ./kai train cpt --resume OWNER/PRIVATE_MODEL_REPO \
-  --data data/cpt --output runs/cpt-resumed --epochs 2 --max-steps 200
+  --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
 ```
 
-Kai downloads the latest checkpoint for this stage, restores the saved architecture, optimizer and step, and updates `kai-checkpoints/cpt/latest/cpt-checkpoint.pt` in the same private repo on completion or a timed pause. Old versions remain accessible by the commit from the backup receipt. Only checkpoints are uploaded; manage data and code separately. An optimizer-step limit is cumulative. Reuse the same `--init-full` or `--init-adapter` if the run had a parent. [Details and rollback](docs/time-limits.md#retry-or-resume)
+Kai downloads the latest checkpoint for this stage, restores the saved architecture, optimizer and step, and updates `kai-checkpoints/cpt/latest/cpt-checkpoint.pt` in the same private repo on completion or a timed pause. Old versions remain accessible by the commit from the backup receipt. Only checkpoints are uploaded; manage data and code separately. An optimizer-step limit is cumulative. Reuse the same `--init-full` or `--init-adapter` if the run had a parent. If the checkpoint stopped at step 100, this example continues to step 200, not for 200 additional steps. [Restore older checkpoints](docs/time-limits.md#retry-or-resume)
+
+**Continue the same W&B chart.** If the previous run used W&B, the same `--resume` command reuses its project and run ID without rewriting points already logged. On another machine, install W&B and sign in to an authorized account. To resume locally, replace `OWNER/PRIVATE_MODEL_REPO` with `runs/cpt-01/checkpoint.pt`.
 
 #### Start SFT after finishing CPT
 
@@ -126,22 +120,12 @@ If CPT is complete and you want to start SFT rather than resume CPT, prepare `da
   --output runs/sft-01 --epochs 1
 ```
 
-SFT inherits the CPT weights and architecture but starts with a new optimizer and, if enabled, a new W&B run. When switching machines, keep the CPT directory’s `checkpoint.pt`, `run.json` and `summary.json`; automatic Hub backup only uploads the checkpoint.
+SFT inherits the CPT weights and architecture but starts with a new optimizer and, if enabled, a new W&B run. If CPT finished in the first session, point `--init-full` to `runs/cpt-01`. When switching machines, keep the completed directory’s `checkpoint.pt`, `run.json` and `summary.json`; automatic Hub backup only uploads the checkpoint.
 
 <a id="loop"></a>
 ## Loop Transformer: LoopRes
 
-Use `--architecture loopres` to train the 2B [LoopRes architecture](https://arxiv.org/html/2611.31094#A1): the first six layers run once, layers 6–17 run three times with shared weights, and the final six run once. The middle two blocks use attention residuals with learned loop-aware keys and a one-previous-round window. Each token executes 48 layer passes.
-
-```bash
-./kai train sft --model Qwen/Qwen3.5-2B-Base \
-  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
-  --data data/sft --output runs/sft-loopres --architecture loopres
-```
-
-Use a prepared dialogue split. If you start with CPT instead, pass `--architecture loopres` to CPT, then use `--init-full` in SFT to inherit the architecture. Exact resumes need the matching checkout and LoopRes settings. The command starts from the selected Qwen weights and does not load a third-party LoopRes checkpoint automatically.
-
-This path supports full-weight CPT/SFT and unquantized evaluation on CPU/CUDA. RL, quantized export, TPU, MTP, and two-device layer splitting are not supported for LoopRes. Kai reproduces the architecture in PyTorch, not the paper's tuned kernels, datasets, or scores.
+LoopRes is Kai’s main architecture. It supports full-weight CPT, SFT and unquantized evaluation on CPU/CUDA, but not RL, quantized export, TPU, MTP or two-device layer splitting. For the layer schedule and residual connections, see the [LoopRes architecture guide](docs/architecture-lab.md#loopres-design).
 
 <a id="guides"></a>
 ## Detailed guides
@@ -154,7 +138,7 @@ This path supports full-weight CPT/SFT and unquantized evaluation on CPU/CUDA. R
 | GPU selection | [Single card, model splitting and DDP](docs/multi-gpu.md) |
 | CUDA acceleration | [SDPA and optional FLA kernels](docs/attention.md) |
 | Optimizer and learning rate | [Defaults by stage, Adafactor, AdamW and Muon](docs/optimizers.md) |
-| Loop Transformer | [Shared layers and stage transfer](docs/architecture-lab.md) |
+| Model architecture | [LoopRes layer schedule and residual connections](docs/architecture-lab.md#loopres-design) · [Dense baseline](docs/architecture-lab.md#dense) |
 | Optional auxiliary training | [MTP flags, weight and checkpoint compatibility](docs/mtp.md) |
 | Checkpoints | [Private Hub backup, time limits, retry and restore](docs/time-limits.md) |
 | Training monitoring | [Weights & Biases setup and resuming a run](docs/wandb.md) |
