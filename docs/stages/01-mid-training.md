@@ -2,7 +2,7 @@
 
 [總表](../../ROADMAP.md) · [下一階段：SFT](02-sft.md) · [既有正文 v2](../corpus-1b-v2.md)
 
-**2B 指令版 CPT 已有內建入口**：先用 `python3 -m training.prepare_stage cpt` 審核原始正文，再用 `python3 -m training.cpt` 或 Kaggle `--stage cpt` 做全量更新；需要 Loop 時第一段加 `--architecture loop`，SFT 用 `--init-full runs/cpt` 接續。完整命令、欄位與驗收見 [01 CPT](../training-stages.zh-TW.md#cpt)。不需要重建十億正文 tokens 的資料，也不會讀取以下歷史 `.u32` 成品。下面另列 Base 模型的獨立研究流程，不是這條指令版全量主線。
+**2B 指令版 CPT 已有內建入口**：先用 `python3 -m training.prepare_stage cpt` 審核原始正文，再用 `python3 -m training.cpt` 或 Kaggle `--stage cpt` 做全量更新；研究 LoopRes 時第一段加 `--architecture loopres`，SFT 用 `--init-full runs/cpt` 接續。完整命令、欄位與驗收見 [01 CPT](../training-stages.zh-TW.md#cpt)。不需要重建十億正文 tokens 的資料，也不會讀取以下歷史 `.u32` 成品。下面另列 Base 模型的獨立研究流程，不是這條指令版全量主線。
 
 ## 入口與目前狀態
 
@@ -18,7 +18,7 @@
 
 ## 選配：外接 2B-Base 續訓後交接到 SFT
 
-以下是另一組以純 Base 為起點的實驗，不能與 README 的指令版混用。要跑研究組 B1/B2，請在 GPU 環境以 [Transformers Causal LM／Trainer](https://huggingface.co/docs/transformers/en/tasks/language_modeling) 為入口，另外準備正文訓練腳本和分組資料：
+以下是外接正文續訓的舊流程，和 Kai 內建的 [LoopRes 訓練](../../README.zh-TW.md#loop) 分開。內建流程可讀取文中這個固定 revision 的 Base；會使用原模板的回合 EOS，而 CPT 仍用正文 EOS 切分。若要跑外接研究組 B1/B2，請在 GPU 環境以 [Transformers Causal LM／Trainer](https://huggingface.co/docs/transformers/en/tasks/language_modeling) 為入口，另外準備正文訓練腳本和分組資料：
 
 1. 使用 [Qwen3.5-2B-Base 固定快照](https://huggingface.co/Qwen/Qwen3.5-2B-Base/tree/b1485b2fa6dfa1287294f269f5fb618e03d52d7c)。正文 loader 可沿用本 repo 的 `training.qwen.load_model(model, revision, dtype=...)` 取文字權重；分詞用 `AutoTokenizer.from_pretrained(model, revision=..., trust_remote_code=False)`，不是 SFT 的 `load_tokenizer`。Base 的[原始 tokenizer 設定](https://huggingface.co/Qwen/Qwen3.5-2B-Base/blob/b1485b2fa6dfa1287294f269f5fb618e03d52d7c/tokenizer_config.json)以 `<|endoftext|>` 結束正文，SFT 以 `<|im_end|>` 結束助理回合，兩者不能混用。
 2. 用已審核、分割的正文重新分詞，先以單篇切片準備 `input_ids`、`attention_mask` 和 `labels`。在 padding 位置用 `-100`，不要把真實文件末尾的 EOS 一起遮掉；若 PAD 和 EOS 共用 ID，要按 attention mask 判斷。Trainer 的首次驗證設定 `max_steps=1`，核對 next-token loss 有限、存檔重載可復現，再開始下方 0.25M token 小實驗。不要把對話 SFT 的末輪遮罩套到正文。

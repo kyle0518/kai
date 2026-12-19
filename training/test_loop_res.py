@@ -48,6 +48,28 @@ class LoopResTests(unittest.TestCase):
             prepare_stage.prepare('cpt', cls.root / 'cpt')
             prepare_sft.main(['--output', str(cls.root / 'sft')])
 
+    def test_pinned_base_tokenizer_keeps_document_token_but_uses_chat_eos(self):
+        from transformers import AutoTokenizer
+        from . import qwen
+
+        class Fixture:
+            chat_template = '{{ messages }}'
+            eos_token = '<|endoftext|>'
+            pad_token_id = 248044
+
+            def convert_tokens_to_ids(self, token):
+                return {'<|endoftext|>': 248044, '<|im_end|>': 248046}[token]
+
+        tok = Fixture()
+        with patch.object(AutoTokenizer, 'from_pretrained', return_value=tok):
+            self.assertIs(qwen.load_tokenizer(qwen.BASE_ID, qwen.BASE_REVISION), tok)
+            self.assertEqual(tok.eos_token, '<|im_end|>')
+            self.assertEqual(tok.pad_token_id, 248044)
+            self.assertEqual(tok.convert_tokens_to_ids('<|endoftext|>'), 248044)
+            tok.eos_token = '<|endoftext|>'
+            with self.assertRaisesRegex(ValueError, 'chat tokenizer'):
+                qwen.load_tokenizer(qwen.BASE_ID, '0' * 40)
+
     def test_depth_read_matches_explicit_reference(self):
         import torch
 

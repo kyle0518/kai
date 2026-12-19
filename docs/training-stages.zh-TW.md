@@ -87,7 +87,7 @@ D="$PWD/work"
 QAT 與父權重應用**同一量化配方**匯出並比較。詳見[建置 llama.cpp、安裝轉換器及執行 CPU 驗收](./kaggle-manual.zh-TW.md#cpu)；這些 CPU 工具不是 GPU 訓練的必要條件。
 
 <a id="loop"></a>
-**Loop 實驗**：在第一階段加 `--architecture loop`，後續 `--init-full` 自動繼承。預設共享第 8–11 層並重複兩次，24 層權重做 28 次層運算。應與 dense 用相同資料量、以及相同部署成本分別比較。[架構細節](./architecture-lab.md)
+**LoopRes 實驗**：第一階段加 `--architecture loopres`，後續 SFT 用 `--init-full` 繼承。中段第 6–17 層共用權重跑三次；先做未量化訓練與評估，暫不支援量化匯出。原本的 `--architecture loop` 保留為四層基線。[LoopRes 訓練指令](../README.zh-TW.md#loop)
 
 <a id="edit"></a>
 **延伸閱讀**：[局部權重編輯（adapter）](./kaggle-manual.zh-TW.md#edit) · [訓練路線圖](../ROADMAP.md) · [可選 Kaggle／TPU 工作流程](./kaggle-manual.zh-TW.md)。使用自製或已取得許可的語料，不要提交私人文本、模型權重或憑證。第三方模型和工具保有各自授權；此專案未附整體授權條款。

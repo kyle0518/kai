@@ -116,24 +116,19 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed
 底模及版本由 checkpoint 自動帶入；手動填了不同值會被拒絕。續跑請用原本的 Kai 版本、資料切分與訓練設定，輸出換成新目錄。若新一輪也有時限，重新加上 `--time-limit`，並用 `KAI_HF_REPO` 或 `--hf-repo` 指定目的地。 [限時備份與故障重試](docs/time-limits.md)
 
 <a id="loop"></a>
-## Loop Transformer（實驗功能）
+## LoopRes 訓練（實驗功能）
 
-Kai 可以讓 Qwen3.5-2B 文字主幹的中段重跑一次。預設重複第 **8–11 層**（層號從 0 起算）：三個 Gated DeltaNet 層加一個完整注意力層。第二輪接收第一輪的隱藏表示，兩輪共用同一份權重。模型仍只有 24 個解碼器層，但每個 token 會經過 28 次層運算。這是加深運算，不是增加可訓練層。
-
-![Loop Transformer：先跑第 0–7 層，共用第 8–11 層重跑一次，再接第 12–23 層。訓練共用權重，現行部署匯出則將重跑的層展開。](docs/assets/kai-loop.zh-TW.svg)
-
-要用 Loop，在**第一個訓練階段**加 `--architecture loop`。以下先做 CPT，再用已準備好的對話資料做 SFT：
+要使用 [LoopRes 論文的 2B 架構](https://arxiv.org/html/2611.31094#A1)，指定 `--architecture loopres`。前後各 6 層各跑一次，第 6–17 層共用權重跑三次。中段分兩個區塊，用帶有輪次資訊的殘差注意力讀取上一輪的表示。每個 token 做 48 次層運算。
 
 ```bash
-./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt \
-  --output runs/cpt-loop --architecture loop
-./kai train sft --data data/sft --init-full runs/cpt-loop \
-  --output runs/sft-loop
+./kai train sft --model Qwen/Qwen3.5-2B-Base \
+  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
+  --data data/sft --output runs/sft-loopres --architecture loopres
 ```
 
-`--init-full` 會繼承上一階段的架構。如果跳過 CPT，可直接用 `--model Qwen/Qwen3.5-2B --architecture loop` 啟動新的 SFT。不能用 `--init-full` 把已完成的 Dense CPT 切換成 Loop。
+先準備切分好的對話資料。若要先做正文 CPT，在 CPT 指定 `--architecture loopres`，SFT 再用 `--init-full` 繼承。同階段續跑應沿用相同的程式版本與 LoopRes 設定。指令從指定的 Qwen 底模新開訓練，不會自動載入第三方的 LoopRes 權重。
 
-預設值是 `--architecture-layers 8,9,10,11 --loop-repeats 2 --loop-init damped`。`damped` 只在初始化時縮小重複區塊的注意力與前饋層輸出投影。現行量化部署使用 GGUF，匯出時會複製重跑的四層，讓每次執行各自保存 KV 快取或 DeltaNet 狀態。這不是壓縮功能，流程目前只做過小模型測試。量化部署在訓練完成後另行處理。見[架構實驗手冊](docs/architecture-lab.md)。
+這條路徑支援 CPU／CUDA 全量 CPT、SFT 和未量化評估，暫不支援量化匯出、TPU、MTP 和雙卡分層。原本的 `--architecture loop` 仍是[中段四層重跑一次的舊基線](docs/architecture-lab.md)，不是 LoopRes 的別名。這是 PyTorch 的架構移植，不代表重現了論文的訓練配方或成績。
 
 <a id="操作指南"></a>
 ## 詳細指南
