@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from fnmatch import fnmatch
 import json
+import os
 from pathlib import Path
 import re
 import unicodedata
@@ -13,6 +15,10 @@ from .zh_tw import HAN, SIMPLIFIED
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_RULES = ROOT / 'training/rules/non_prose.txt'
+EXCLUDED_SOURCE_DIRS = frozenset({
+    '.git', '.hg', '.svn', '.venv', 'venv', '.conda', '.tox', '.nox', 'node_modules',
+    '__pycache__', '.cache', '.pytest_cache', '.mypy_cache', '.ruff_cache',
+})
 
 # Structural rules: they hold for any source, so they stay in code.
 PERCENT = re.compile(r'^\d+(?:\.\d+)?\s*%$')
@@ -113,6 +119,17 @@ def estimate_tokens(text):
     return round(len(HAN.findall(text)) / 1.5)
 
 
+def txt_sources(input_dir):
+    """Find corpus files without descending into environment, VCS or cache directories."""
+    for folder, dirs, files in os.walk(input_dir, topdown=True, followlinks=False):
+        dirs[:] = [name for name in dirs if name.casefold() not in EXCLUDED_SOURCE_DIRS]
+        for name in files:
+            if fnmatch(name, '*.txt'):
+                path = Path(folder) / name
+                if path.is_file():
+                    yield path
+
+
 def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
           rules=(), rule_files=()):
     input_dir, output = Path(input_dir), Path(output)
@@ -120,12 +137,21 @@ def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
         raise FileNotFoundError(f'No such input directory: {input_dir}')
     if output.exists() or output.is_symlink():
         raise FileExistsError(f'Choose a new output file: {output}')
-    sources = sorted(p for p in input_dir.rglob('*.txt') if p.is_file())
+    sources = sorted(txt_sources(input_dir))
     if not sources:
-        raise ValueError(f'No .txt files under {input_dir}')
-    clash = sorted({p.stem for p in sources if sum(q.stem == p.stem for q in sources) > 1})
-    if clash:
-        raise ValueError(f'Duplicate document names, rename one: {clash}')
+        raise ValueError(f'No .txt files under {input_dir.absolute()} '
+                         '(environment and cache directories are skipped)')
+    by_stem = {}
+    for path in sources:
+        by_stem.setdefault(path.stem, []).append(path)
+    duplicates = [(stem, paths) for stem, paths in sorted(by_stem.items()) if len(paths) > 1]
+    if duplicates:
+        lines = ['Duplicate document names (TXT filenames must be unique across subfolders):']
+        for stem, paths in duplicates:
+            lines.append(f'  {stem!r}:')
+            lines.extend(f'    {path.absolute()}' for path in paths)
+        lines.append('Rename the conflicting files or move unwanted copies outside --input.')
+        raise ValueError('\n'.join(lines))
     output.parent.mkdir(parents=True, exist_ok=True)
     totals, rows, dropped, hits = Counter(), Counter(), [], Counter()
     with output.open('x', encoding='utf-8') as dest:
@@ -200,7 +226,8 @@ def rule_paths(args):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--input', type=Path, metavar='TXT_DIR',
-                   help='required when cleaning: your folder of .txt files, searched recursively')
+                   help='required when cleaning: recursively search your .txt folder, '
+                        'skipping environment and cache directories such as .venv and .git')
     p.add_argument('--output', type=Path, help='new JSONL file to write')
     p.add_argument('--manifest', type=Path,
                    help='manifest to write after a build, or to read back with --check')

@@ -110,6 +110,31 @@ class EntryTests(unittest.TestCase):
         self.assertEqual([row['doc_id'] for row in rows], ['選定來源'])
         self.command('clean', '--check', '--output', str(output))
 
+    def test_clean_prunes_environment_folders_and_reports_absolute_conflicts(self):
+        picked = self.work / '語料庫'
+        text = '第一段正文。\n第二段正文。\n第三段正文。'
+        for name in ('第一卷/正文.txt', '第二卷/另一篇.txt', '.venv/lib/正文.txt',
+                     '.git/info/正文.txt', '第二卷/.venv/正文.txt', '第二卷/.git/info/另一篇.txt'):
+            path = picked / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding='utf-8')
+        self.command('clean', '--input', picked.name, '--output', 'corpus.jsonl')
+        rows = [json.loads(line) for line in (self.work / 'corpus.jsonl').read_text(
+            encoding='utf-8').splitlines()]
+        self.assertEqual({Path(row['source']) for row in rows},
+                         {Path('第一卷/正文.txt'), Path('第二卷/另一篇.txt')})
+
+        (picked / '第二卷/正文.txt').write_text(text, encoding='utf-8')
+        result = self.command('clean', '--input', picked.name, '--output', 'clash.jsonl',
+                              success=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('Duplicate document names', result.stderr)
+        self.assertIn(str(picked / '第一卷/正文.txt'), result.stderr)
+        self.assertIn(str(picked / '第二卷/正文.txt'), result.stderr)
+        self.assertNotIn(str(picked / '.venv/lib/正文.txt'), result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertFalse((self.work / 'clash.jsonl').exists())
+
     def test_setup_constraints_and_cpu_refusal(self):
         calls = []
         def spy(argv, check):
