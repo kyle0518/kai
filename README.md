@@ -51,6 +51,8 @@ CUDA_VISIBLE_DEVICES=0,1 ./kai train sft --nproc 2 --data /mnt/kai/data/sft \
   --output /mnt/kai/runs/sft-ddp --batch-size 1 --gradient-accumulation 4 --max-steps 100
 ```
 
+To check two data-parallel GPUs before preparing real data: `CUDA_VISIBLE_DEVICES=0,1 ./kai smoke --nproc 2 --output /mnt/kai/runs/smoke-ddp`.
+
 Global batch size is `N × batch-size × gradient-accumulation` (8 examples above, except the tail). DDP does **not** pool GPU memory. Exact resume needs the same world size and settings. Inspect `hardware.backend`, `signature.world_size`, and per-rank token counts in `metrics.jsonl`. To use your own launcher: `torchrun --standalone --nproc-per-node=2 ./kai train sft --ddp …`. Do not combine the two launchers. DDP supports CPT/SFT/QAT on a single node, not RL or experimental MoE. RL may still use two-way full-model layer splitting. Ordinary non-DDP adapters use GPU 0.
 
 - **Size the job first:** Kai does not silently fall back to CPU or adapters. Use a short **representative** run before a long job: peak memory and speed depend on sequence length. Full checkpoints are about 7 GiB for the 2B text model; allow space for two copies during atomic replacement, plus the model cache.
