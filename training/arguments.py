@@ -8,6 +8,7 @@ def add_runtime(parser):
     from .timebox import add_options
     add_options(parser)
     add_model_split(parser)
+    add_attention_options(parser)
     parser.add_argument('--output', type=Path, help='new run directory on persistent storage')
     parser.add_argument('--model', default=qwen.MODEL_ID, help='Hub model ID or local snapshot directory')
     parser.add_argument('--revision', help='Hub revision (not used with a local snapshot)')
@@ -30,6 +31,23 @@ def check_model_split(parser, args, *, full, ddp=False):
         parser.error('--split-model cannot be combined with --ddp or --nproc')
     if not full or args.device != 'cuda':
         parser.error('--split-model requires CUDA full-parameter training')
+
+
+def add_attention_options(parser):
+    parser.add_argument('--attention-backend', choices=('auto', 'sdpa', 'eager'), default='auto',
+                        help='full attention backend (auto: SDPA on CUDA, eager elsewhere)')
+    parser.add_argument('--require-gdn-kernels', action='store_true',
+                        help='require local FLA and causal-conv1d to pass a CUDA backward check')
+
+
+def resolve_attention_backend(device, requested='auto'):
+    return ('sdpa' if device == 'cuda' else 'eager') if requested == 'auto' else requested
+
+
+def check_attention_options(parser, args):
+    args.attention_backend = resolve_attention_backend(args.device, args.attention_backend)
+    if args.require_gdn_kernels and args.device != 'cuda':
+        parser.error('--require-gdn-kernels requires CUDA')
 
 
 def add_split(parser, *, directory_only):

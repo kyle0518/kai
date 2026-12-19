@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use native PyTorch SDPA by default on CUDA and provide an opt-in backward check for local Gated DeltaNet kernels (FLA and causal-conv1d).
+
 - Raised the GPU Linux / CPU sequence default to 2,048 tokens for CPT windows and for SFT/QAT dialogues. Kept the default batch accumulation and uncapped one-epoch run. RL and hosted notebook defaults are unchanged.
 
 - Added optional Muon and AdamW for full CPT, SFT and QAT on CPU/CUDA, keeping Adafactor as the default. Muon uses AdamW for parameters outside hidden Linear weights.

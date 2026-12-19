@@ -21,11 +21,12 @@ COMMANDS = {
 
 def smoke(argv):
     from . import prepare_sft, train, qwen
-    from .arguments import add_model_split, check_model_split
+    from .arguments import add_attention_options, add_model_split, check_attention_options, check_model_split
     from .timebox import add_options
     p = argparse.ArgumentParser(prog='kai smoke', description=COMMANDS['smoke'])
     add_options(p)
     add_model_split(p)
+    add_attention_options(p)
     p.add_argument('--output', type=Path, required=True, help='new directory on persistent storage')
     p.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B; or a local snapshot')
     p.add_argument('--revision')
@@ -36,6 +37,7 @@ def smoke(argv):
     p.add_argument('--mtp-weight', type=float, default=0.3)
     args = p.parse_args(argv)
     check_model_split(p, args, full=True, ddp=args.nproc is not None)
+    check_attention_options(p, args)
     if args.nproc is not None and args.nproc < 2:
         p.error('--nproc must be at least two; omit it for a single process')
     if args.output.exists() or args.output.is_symlink():
@@ -46,6 +48,8 @@ def smoke(argv):
         return train.main(['--data', str(data), '--output', str(args.output),
                            '--model', args.model, '--device', args.device, '--max-steps', '1',
                            '--gradient-accumulation', '1', '--save-every', '1',
+                           '--attention-backend', args.attention_backend,
+                           *(['--require-gdn-kernels'] if args.require_gdn_kernels else []),
                            *[part for key in ('time_limit', 'upload_buffer', 'hf_repo') if getattr(args, key) is not None
                              for part in ('--'+key.replace('_','-'), str(getattr(args, key)))],
                            *(['--mtp', '--mtp-weight', str(args.mtp_weight)] if args.mtp else []),

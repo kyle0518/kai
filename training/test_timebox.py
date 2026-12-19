@@ -233,7 +233,7 @@ class BudgetTests(unittest.TestCase):
             cli.main(['train','sft','--device','cpu','--model',str(model),'--data',str(root/'dialogs'),
                       '--architecture','loop','--architecture-layers','0,1','--output',str(root/'teacher'),
                       '--gradient-accumulation','1','--max-steps','1'])
-            common = ['train','rl','--device','cpu','--model',str(model),'--data',str(root/'tasks'),
+            common = ['train','rl','--device','cpu','--attention-backend','sdpa','--model',str(model),'--data',str(root/'tasks'),
                       '--init-full',str(root/'teacher'),'--hf-repo','org/private','--max-new-tokens','6',
                       '--group-size','64','--max-steps','1']
             hub = Hub()
@@ -243,6 +243,7 @@ class BudgetTests(unittest.TestCase):
             receipt = json.loads((root/'rl/backup.json').read_text())
             self.assertEqual((receipt['status'],receipt['step'],receipt['stage']),('completed_uploaded',1,'rl'))
             self.assert_stage_path(receipt['remote']['path'], 'rl')
+            self.assertEqual(json.loads((root/'rl/run.json').read_text())['signature']['attention_backend'], 'sdpa')
             self.assertGreater(json.loads((root/'rl/summary.json').read_text())['policy_tokens_this_run'],0)
             with patch.object(rl,'rollout',return_value=[]), self.assertRaisesRegex(RuntimeError,'No mixed-reward'):
                 cli.main([*common,'--output',str(root/'no-signal')])
