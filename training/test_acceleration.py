@@ -2,7 +2,6 @@
 import argparse
 from functools import wraps
 import importlib.util
-import inspect
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -88,14 +87,25 @@ class AutoAcceleration(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec('torch') and importlib.util.find_spec('transformers'),
                          'requires pinned Transformers and PyTorch')
     def test_pinned_hf_exposes_all_reference_operators(self):
+        import torch
         from transformers.models.qwen3_5 import modeling_qwen3_5
 
         original = {name: getattr(modeling_qwen3_5, name) for name in acceleration._FUNCTIONS}
-        self.assertTrue(all(inspect.unwrap(fn) is not fn for fn in original.values()))
-        acceleration.route_gdn(modeling_qwen3_5, [{'device': 'cuda:0', 'backend': 'torch'}])
+        for name, fn in original.items():
+            with self.subTest(name=name):
+                self.assertTrue(callable(acceleration.reference_gdn(fn)), repr(fn))
+
+        x = torch.arange(16, dtype=torch.float32).reshape(1, 2, 8).requires_grad_()
+        w = torch.ones(2, 4, requires_grad=True)
+        expected = original['causal_conv1d_fn'](x, w, activation='silu')
+        expected_grads = torch.autograd.grad(expected.sum(), (x, w))
+        # Exercise the real pinned reference on this CPU-only runner.
+        acceleration.route_gdn(modeling_qwen3_5, [{'device': 'cpu', 'backend': 'torch'}])
         try:
-            self.assertTrue(all(getattr(getattr(modeling_qwen3_5, name), '_kai_upstream_gdn') is fn
-                                for name, fn in original.items()))
+            actual = modeling_qwen3_5.causal_conv1d_fn(x, w, activation='silu')
+            torch.testing.assert_close(actual, expected)
+            for result, ref in zip(torch.autograd.grad(actual.sum(), (x, w)), expected_grads, strict=True):
+                torch.testing.assert_close(result, ref)
         finally:
             acceleration.route_gdn(modeling_qwen3_5, [])
         self.assertTrue(all(getattr(modeling_qwen3_5, name) is fn for name, fn in original.items()))
