@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add optional Weights & Biases monitoring that appends optimizer-step metrics to the same run when continuing from a checkpoint.
+
 - Require an explicit base model for fresh training. Pin Hub models to a commit and inherit the recorded model and revision on resume or stage transfer.
 - Use native PyTorch SDPA by default on CUDA and provide an opt-in backward check for local Gated DeltaNet kernels (FLA and causal-conv1d).
 

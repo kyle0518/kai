@@ -10,7 +10,7 @@ from pathlib import Path
 import random
 from time import perf_counter
 
-from . import full, lineage, prepare_sft, qwen
+from . import full, lineage, prepare_sft, qwen, wandb_monitor
 from .architecture_config import ARCHITECTURE_FILE, ARCHITECTURES, architecture_settings
 
 # Qwen3.5 has both full-attention and Gated DeltaNet blocks.
@@ -294,7 +294,7 @@ def adapter_state(model):
     return {k: p.detach().cpu() for k, p in model.named_parameters() if p.requires_grad}
 
 
-def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None):
+def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None, wandb=None):
     import torch
 
     state = optimizer.state_dict()
@@ -308,11 +308,12 @@ def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None):
     else:
         weights = {'adapter': adapter_state(model)}
     torch.save(dict(signature=signature, step=step, **weights,
-                    optimizer=state, scaler=scaler.state_dict(), extra=extra), tmp)
+                    optimizer=state, scaler=scaler.state_dict(), extra=extra,
+                    **({'wandb': wandb} if wandb is not None else {})), tmp)
     tmp.replace(path)
 
 
-def resume(path, signature, model, optimizer, scaler, *, extra=None):
+def resume(path, signature, model, optimizer, scaler, *, extra=None, tracking=None):
     import torch
 
     state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
@@ -332,6 +333,8 @@ def resume(path, signature, model, optimizer, scaler, *, extra=None):
     scaler.load_state_dict(state['scaler'])
     if extra is not None:
         extra.update(state.get('extra') or {})
+    if tracking is not None and 'wandb' in state:
+        tracking['wandb'] = state['wandb']
     return state['step']
 
 
@@ -487,13 +490,16 @@ def train(args, stack):
     if group:
         signature.update(distribution='ddp', world_size=world)
         signature['source_sha256']['distributed.py'] = prepare_sft.file_hash(Path(distributed.__file__))
-    start = resume(args.resume, signature, model, optimizer, scaler) if args.resume else 0
+    tracking = {} if lead else None
+    start = resume(args.resume, signature, model, optimizer, scaler, tracking=tracking) if args.resume else 0
     wrapper = group.wrap(model, device) if group else None
     if start >= stop:
         raise ValueError('Nothing to resume: increase --epochs or --max-steps (absolute step cap)')
     out = args.output
+    monitor = wandb_monitor.Monitor()
     if lead:
         out.mkdir(parents=True)
+        monitor = wandb_monitor.start(args, out, args.stage, tracking.get('wandb'), stack)
     info = dict(signature=signature, hardware=hardware, start_step=start, stop_step=stop,
                 epochs=args.epochs, max_length=args.max_length, manifest=manifest,
                 versions={name: version(name) for name in ('torch', 'transformers', 'peft', 'accelerate')})
@@ -501,6 +507,8 @@ def train(args, stack):
         info['budget'] = budget.info()
     if backup_repo:
         info['hf_backup_repo'] = backup_repo
+    if monitor.identity is not None:
+        info['wandb'] = monitor.identity
     if lead:
         write_json(out / 'run.json', info)
         print(json.dumps(hardware), flush=True)
@@ -512,7 +520,8 @@ def train(args, stack):
         if not budget or not budget.requested(group, device, estimate=estimate):
             return False
         if lead:
-            budget.pause(out, start, step, lambda path: checkpoint(path, signature, step, model, optimizer, scaler),
+            budget.pause(out, start, step, lambda path: checkpoint(path, signature, step, model, optimizer, scaler,
+                                                                  wandb=monitor.identity),
                          already_saved=saved == step)
         return True
 
@@ -523,6 +532,7 @@ def train(args, stack):
         return
     if lead:
         print(json.dumps(dict(step=start, validation_loss=before)), flush=True)
+        monitor.mark(validation_loss_before=before)
     with ((out / 'metrics.jsonl').open('x', encoding='utf-8') if lead else open(os.devnull, 'w')) as log:
         for epoch in range(start // steps_per_epoch, args.epochs):
             rows = list(range(len(train)))
@@ -572,8 +582,10 @@ def train(args, stack):
                 print(json.dumps(row, allow_nan=False), file=log, flush=True)
                 if lead:
                     print(json.dumps(row), flush=True)
+                    monitor.log(row)
                 if lead and (step % args.save_every == 0 or step == stop):
-                    checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer, scaler)
+                    checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer, scaler,
+                               wandb=monitor.identity)
                     saved = step
                 if pause_if_due():
                     return
@@ -597,6 +609,7 @@ def train(args, stack):
     summary = dict(start_step=start, step=step, supervised_tokens_this_run=tokens, **artifact,
                    validation_loss_before=before, validation_loss_after=after)
     write_json(out / 'summary.json', summary)
+    monitor.mark(validation_loss_after=after)
     if backup_repo:
         from .timebox import complete
         complete(out, backup_repo, step)

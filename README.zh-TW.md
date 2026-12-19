@@ -34,6 +34,17 @@ export KAI_HF_REPO=OWNER/PRIVATE_MODEL_REPO
 
 之後 CPT、SFT、RL、QAT 正常完成時會自動備份各自的 checkpoint，並在 Hugging Face 按階段分開。只登入、不指定 repo 不會上傳；單次不想上傳就加 `--no-hf-upload`。
 
+**選用：用 Weights & Biases 看訓練曲線。** 先在 W&B 建立私人專案：
+
+```bash
+uv pip install -r training/requirements-wandb.txt
+wandb login
+export KAI_WANDB_PROJECT=kai-training  # PROJECT
+# export KAI_WANDB_ENTITY=YOUR_TEAM
+```
+
+把範例換成你的專案名稱。只登入不會啟用監控。[W&B 監控與續接](docs/wandb.md)。
+
 ### 2. 準備資料
 
 建立 `data/zh-tw/raw/`，放入至少兩份不同來源的 UTF-8 書籍或文章，一本或一篇一個 `.txt` 檔。在專案根目錄執行：
@@ -78,6 +89,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B \
 | `--split-model` | 關閉，預設用一張卡 | 單卡放不下完整模型時，加 `--split-model` 把一份模型分到前兩張可見 GPU。 |
 | `--nproc` | 不設定，不啟用 DDP | 每張卡都放得下完整模型、想提高吞吐時，加 `--nproc 2`。不能和 `--split-model` 一起用。見[多卡指南](docs/multi-gpu.md)。 |
 | `--hf-repo` | 用 `KAI_HF_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
+| `--wandb-project PROJECT` | 新訓練用 `KAI_WANDB_PROJECT`；未設定則不監控 | `--wandb-project kai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
 | `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `KAI_HF_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](docs/time-limits.md)。 |
 | `--upload-buffer` | 有設限時時，取 `15m` 和總時間 `20%` 中較短者 | `--upload-buffer 20m` 會預留最後 20 分鐘存檔與上傳。 |
 
