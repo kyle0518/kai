@@ -1,0 +1,75 @@
+"""Train and evaluate Kai in a regular GPU container, without a notebook or cloud account."""
+import argparse
+from importlib import import_module
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+
+STAGES = ('cpt', 'sft', 'rl', 'qat')
+COMMANDS = {
+    'setup': 'install pinned training dependencies without replacing the image’s PyTorch',
+    'doctor': 'check imports, CUDA visibility, memory and a small backward pass',
+    'clean': 'turn a directory of Traditional Chinese TXT files into CPT JSONL',
+    'prepare': 'prepare or verify a split: prepare {cpt,sft,rl,qat} [options]',
+    'smoke': 'run one full dense SFT update using synthetic examples',
+    'train': 'train a stage: train {cpt,sft,rl,qat} --data DIR --output NEW_DIR [options]',
+    'eval': 'compare a completed run against the base model',
+    'export': 'export a completed run to GGUF and test CPU decoding',
+}
+
+
+def smoke(argv):
+    from . import prepare_sft, train, qwen
+    p = argparse.ArgumentParser(prog='kai smoke', description=COMMANDS['smoke'])
+    p.add_argument('--output', type=Path, required=True, help='new directory on persistent storage')
+    p.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B; or a local snapshot')
+    p.add_argument('--revision')
+    p.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
+    args = p.parse_args(argv)
+    if args.output.exists() or args.output.is_symlink():
+        p.error('choose a new output directory')
+    with TemporaryDirectory(prefix='kai-smoke-') as scratch:
+        data = Path(scratch) / 'seed'
+        prepare_sft.main(['--output', str(data)])
+        return train.main(['--data', str(data), '--output', str(args.output),
+                           '--model', args.model, '--device', args.device, '--max-steps', '1',
+                           '--gradient-accumulation', '1', '--save-every', '1',
+                           *(['--revision', args.revision] if args.revision else [])],
+                          stage='sft', prog='kai smoke')
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    parser = argparse.ArgumentParser(prog='kai', description=__doc__,
+        epilog='Pass --help to a command or stage, e.g. kai train cpt --help.')
+    commands = parser.add_subparsers(dest='command', required=True)
+    for name, desc in COMMANDS.items():
+        commands.add_parser(name, help=desc, add_help=False)
+    if not args:
+        parser.print_help()
+        return
+    command = parser.parse_args(args[:1]).command
+    tail = args[1:]
+    if command in ('setup', 'doctor'):
+        from . import container_runtime
+        return getattr(container_runtime, command)(tail)
+    if command == 'smoke':
+        return smoke(tail)
+    if command in ('prepare', 'train'):
+        stage_parser = argparse.ArgumentParser(prog=f'kai {command}', description=COMMANDS[command])
+        stage_parser.add_argument('stage', choices=STAGES)
+        stage = stage_parser.parse_args(tail[:1]).stage
+        flags = tail[1:]
+        if command == 'prepare':
+            if stage in ('cpt', 'rl'):
+                return import_module('training.prepare_stage').main([stage, *flags])
+            return import_module('training.prepare_sft').main(flags)
+        if stage == 'rl':
+            return import_module('training.rl').main(flags, prog='kai train rl')
+        return import_module('training.train').main(flags, stage=stage, prog=f'kai train {stage}')
+    target = {'clean': 'training.clean_text', 'eval': 'evaluation.sft', 'export': 'training.export_cpu'}
+    return import_module(target[command]).main(tail)
+
+
+if __name__ == '__main__':
+    main()

@@ -284,19 +284,15 @@ def run(args):
     return result
 
 
-def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, *, prog=None):
+    from .arguments import add_runtime
+
+    p = argparse.ArgumentParser(prog=prog, description=__doc__, allow_abbrev=False)
     p.add_argument('--data', type=Path, required=True)
     parent = p.add_mutually_exclusive_group(required=True)
     parent.add_argument('--init-full', type=Path, help='full SFT run directory; inherits the loop settings')
     parent.add_argument('--init-adapter', type=Path, help='legacy dense SFT adapter')
-    p.add_argument('--output', type=Path)
-    p.add_argument('--model', default=qwen.MODEL_ID)
-    p.add_argument('--revision')
-    p.add_argument('--device', choices=('cuda', 'tpu', 'cpu'), default='cuda')
-    p.add_argument('--seed', type=int, default=42)
-    p.add_argument('--resume', type=Path)
-    p.add_argument('--dry-run', action='store_true')
+    add_runtime(p)
     p.add_argument('--learning-rate', type=float)
     for name, default in [('max-steps', 100), ('epochs', 1), ('max-length', 512),
                           ('max-new-tokens', 32), ('group-size', 4), ('save-every', 10),

@@ -1,0 +1,32 @@
+"""Shared arguments for local and hosted trainers. No accelerator imports at CLI startup."""
+from pathlib import Path
+
+from . import qwen
+
+
+def add_runtime(parser):
+    parser.add_argument('--output', type=Path, help='new run directory on persistent storage')
+    parser.add_argument('--model', default=qwen.MODEL_ID, help='Hub model ID or local snapshot directory')
+    parser.add_argument('--revision', help='Hub revision (not used with a local snapshot)')
+    parser.add_argument('--device', choices=('cuda', 'cpu', 'tpu'), default='cuda',
+                        help='default: cuda; no automatic CPU fallback')
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--resume', type=Path, help='trusted checkpoint.pt from this stage; choose a NEW output')
+    parser.add_argument('--dry-run', action='store_true', help='verify data/tokenization without loading weights')
+
+
+def add_split(parser, *, directory_only):
+    parser.add_argument('--data', type=Path, required=directory_only,
+                        help='prepared directory with train.jsonl, validation.jsonl, manifest.json')
+    if not directory_only:
+        parser.add_argument('--train', type=Path, help='legacy: explicit train.jsonl with --validation')
+        parser.add_argument('--validation', type=Path, help='legacy: validation.jsonl with --train')
+
+
+def resolve_split(parser, args):
+    if args.data is not None:
+        if getattr(args, 'train', None) is not None or getattr(args, 'validation', None) is not None:
+            parser.error('use --data OR the --train / --validation pair, not both')
+        args.train, args.validation = args.data / 'train.jsonl', args.data / 'validation.jsonl'
+    elif args.train is None or args.validation is None:
+        parser.error('supply --data or both --train and --validation')
