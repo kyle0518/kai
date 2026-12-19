@@ -1,4 +1,4 @@
-# Use ./kai setup in a Python environment with CUDA-enabled PyTorch already installed.
+# Shared training dependencies for root requirements.txt and the optional existing-PyTorch setup.
 transformers==5.27.1
 tokenizers==0.23.3
 peft==0.22.0

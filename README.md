@@ -12,12 +12,14 @@ The default starting point is the **text backbone of [Qwen3.5-2B](https://huggin
 
 ## Quick start
 
-On Linux, activate a **Python 3.12** environment with **CUDA-enabled PyTorch** and a visible NVIDIA GPU.
+On Linux, start with a visible NVIDIA GPU (`nvidia-smi`) and [uv](https://docs.astral.sh/uv/getting-started/installation/). uv creates the Python 3.12 environment and installs PyTorch for the detected backend.
 
 ```bash
 git clone https://github.com/kyle0518/kai.git
 cd kai
-./kai setup
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install --torch-backend=auto -r requirements.txt
 ./kai doctor
 CUDA_VISIBLE_DEVICES=0 ./kai smoke --output runs/first-step
 ```
@@ -38,6 +40,8 @@ For a first experiment, put your own UTF-8 books or articles in `private/books/`
 This is a short continued-pretraining run, not an entire corpus pass. Working with conversations instead? Start with [the SFT example](docs/training-stages.zh-TW.md#sft): Kai supervises only the final assistant response, not the user's words or previous replies.
 
 ## Guides
+
+For a custom CUDA build or an existing PyTorch environment, see [environment setup](docs/environment.md).
 
 | I want to… | Start here |
 | --- | --- |

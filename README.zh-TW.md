@@ -12,12 +12,14 @@
 
 ## 快速上手
 
-在有 NVIDIA GPU 的 Linux 上，啟用已安裝 **CUDA 版 PyTorch** 的 **Python 3.12** 環境。
+先確認 Linux 上的 `nvidia-smi` 看得到 GPU，並安裝 [uv](https://docs.astral.sh/uv/getting-started/installation/)。下面會從零建立 Python 3.12 環境，不用先裝 PyTorch。
 
 ```bash
 git clone https://github.com/kyle0518/kai.git
 cd kai
-./kai setup
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install --torch-backend=auto -r requirements.txt
 ./kai doctor
 CUDA_VISIBLE_DEVICES=0 ./kai smoke --output runs/first-step
 ```
@@ -38,6 +40,8 @@ CUDA_VISIBLE_DEVICES=0 ./kai smoke --output runs/first-step
 這是最多 10 步的繁中正文續訓，不代表已讀完整批語料。如果你要教的是**如何回答**而非正文語感，從 [SFT 對話範例](docs/training-stages.zh-TW.md#sft) 開始：只有最後一個助理回答計入 loss，不會把使用者的話或歷史回覆當成答案來學。
 
 ## 操作指南
+
+需要手動選 CUDA 版本，或想保留既有的 PyTorch 環境？見[安裝指南](docs/environment.md)。
 
 | 我想做什麼 | 從這裡開始 |
 | --- | --- |
