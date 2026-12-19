@@ -23,7 +23,7 @@ RIGHTS='改成你的資料來源、版本與訓練許可'
 <a id="sft"></a>
 ## 02 · SFT：用示範教模型怎麼回答
 
-**資料**：每行一段審閱過的對話；只計算最後一個助理回答的 loss。
+**資料**：每行一段審閱過的對話。預設上限 2,048 tokens 包含對話歷史、聊天格式和最後一個助理回答。程式只對最後的回答計算 loss；超限會報錯，不會自動截掉前文。
 ```json
 {"family_id":"meeting","messages":[{"role":"user","content":"會議改到四點了，請幫我重述。"},{"role":"assistant","content":"會議改到下午四點。"}]}
 ```
@@ -33,7 +33,7 @@ D="$PWD/work"
 ./kai prepare sft --input "$D/private/dialogues.jsonl" --reviewed \
   --license '改成實際來源、版本、許可' --output "$D/data/sft"
 ./kai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft" \
-  --max-length 512 --gradient-accumulation 4 --max-steps 100
+  --max-length 2048 --epochs 1
 ```
 
 **建議先做直接 SFT 對照**：省略 `--init-full` 並選另一個新的輸出目錄。同樣資料與預算下，若接 CPT 沒有改善，就保留較簡單的方案。
@@ -42,8 +42,7 @@ D="$PWD/work"
 
 ```bash
 ./kai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft-resumed" \
-  --resume "$D/runs/sft/checkpoint.pt" --max-length 512 --gradient-accumulation 4 \
-  --max-steps 200 --epochs 2
+  --resume "$D/runs/sft/checkpoint.pt" --max-length 2048 --epochs 2
 ```
 
 保留 `run.json`、`summary.json`、`metrics.jsonl` 和 `checkpoint.pt`。舊版程式製作的 checkpoint 可能因原始碼簽章不同而無法精確續跑，請用當時的 checkout 完成該階段。全量 2B checkpoint 約 7 GiB；原子替換需要容得下兩份，再另外預留模型快取空間。
@@ -63,10 +62,11 @@ D="$PWD/work"
 <a id="qat"></a>
 ## 04 · QAT：補回 4-bit 量化損失
 
-沿用已審核的 SFT 對話切分。下例接 SFT；要接 RL 就換成它的完整 run 目錄：
+沿用已審核的 SFT 對話切分與相同的 2,048-token 上限。下例接 SFT；要接 RL 就換成它的完整 run 目錄：
 
 ```bash
-./kai train qat --data "$D/data/sft" --init-full "$D/runs/sft" --output "$D/runs/qat" --max-steps 20
+./kai train qat --data "$D/data/sft" --init-full "$D/runs/sft" --output "$D/runs/qat" \
+  --max-length 2048 --epochs 1
 ```
 
 <a id="cpu"></a>

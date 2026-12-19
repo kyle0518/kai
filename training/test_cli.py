@@ -192,5 +192,47 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(split['supervised_tokens'], count)
 
 
+    @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers', 'peft')), 'requires training stack')
+    def test_sft_and_qat_default_preserves_long_dialogue_history(self):
+        from . import qwen
+        from .test_sft import tiny_model
+
+        tiny_model(self.work / 'tiny')
+        scenarios = [
+            ('旅行', '我打算先搭火車再轉公車，沿途希望有時間吃午餐。', '轉車', '留半小時轉車。'),
+            ('植栽', '陽臺有一小塊空地，我想選適合臺灣夏天的盆栽。', '澆水', '在早晨檢查盆土再澆水。'),
+        ]
+        rows = [dict(family_id=topic, messages=[
+            dict(role='user', content=background * 9),
+            dict(role='assistant', content='我會把這些條件納入規劃。'),
+            dict(role='user', content=f'關於{question}，請只回覆一條建議。'),
+            dict(role='assistant', content=answer),
+        ]) for topic, background, question, answer in scenarios]
+        data = self.work / 'dialogue.jsonl'
+        data.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows), encoding='utf-8')
+        self.command('prepare', 'sft', '--input', 'dialogue.jsonl', '--reviewed',
+                     '--license', 'synthetic test fixtures', '--output', 'data/sft')
+
+        opts = ['--data', 'data/sft', '--model', 'tiny', '--device', 'cpu']
+        legacy = self.command('train', 'sft', *opts, '--max-length', '512', '--dry-run', success=False)
+        self.assertIn('increase --max-length', legacy.stderr)
+        self.command('train', 'sft', *opts, '--output', 'runs/sft')
+        self.command('train', 'qat', *opts, '--init-full', 'runs/sft', '--output', 'runs/qat')
+
+        tok = qwen.load_tokenizer(str(self.work / 'tiny'))
+        rows = (self.work / 'data/sft/train.jsonl').read_text().splitlines()
+        targets = [train.encode(tok, json.loads(row)['messages']) for row in rows]
+        expected = sum(len(example.target) for example in targets)
+        longest = max(example.length for example in targets)
+        self.assertGreater(longest, 512)
+        self.assertLessEqual(longest, 2048)
+        for stage in ('sft', 'qat'):
+            run = json.loads((self.work / f'runs/{stage}/run.json').read_text())
+            summary = json.loads((self.work / f'runs/{stage}/summary.json').read_text())
+            self.assertEqual(run['max_length'], 2048)
+            self.assertEqual(run['signature']['data']['train']['max_tokens'], longest)
+            self.assertEqual(summary['supervised_tokens_this_run'], expected)
+
+
 if __name__ == '__main__':
     unittest.main()

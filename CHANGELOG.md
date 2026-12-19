@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Raised the GPU Linux / CPU CPT default to 2,048 tokens per window; kept the default batch accumulation and uncapped one-epoch run. SFT, QAT, RL and hosted TPU defaults are unchanged.
+- Raised the GPU Linux / CPU sequence default to 2,048 tokens for CPT windows and for SFT/QAT dialogues. Kept the default batch accumulation and uncapped one-epoch run. RL and hosted notebook defaults are unchanged.
 
 - Added optional Muon and AdamW for full CPT, SFT and QAT on CPU/CUDA, keeping Adafactor as the default. Muon uses AdamW for parameters outside hidden Linear weights.
 
