@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Run Kai from a checkout without installing the project or changing directories."""
+from time import monotonic
+
+started = monotonic()
 from training.cli import main
 
 if __name__ == '__main__':
-    main()
+    main(started=started)

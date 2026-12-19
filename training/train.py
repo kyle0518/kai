@@ -201,13 +201,16 @@ def token_count(examples):
     return sum(len(e.target) for e in examples)
 
 
-def validate(model, examples, batch_size, pad, device):
+def validate(model, examples, batch_size, pad, device, budget=None):
     import torch
 
     model.eval()
     with torch.no_grad():
-        total = sum(loss_sum(model, group, pad, device).item()
-                    for group in batches(examples, batch_size))
+        total = 0.
+        for rows in batches(examples, batch_size):
+            if budget and budget.due():
+                return None  # Caller checkpoints instead of publishing a partial validation loss.
+            total += loss_sum(model, rows, pad, device).item()
     if not math.isfinite(total):
         raise FloatingPointError('Non-finite validation loss')
     return total / token_count(examples)
@@ -351,6 +354,10 @@ def train(args, stack):
             raise ValueError('DDP does not support experimental MoE; use one process for --dry-run')
         group = distributed.Group.open(args.device, stack)
     lead = group is None or group.rank == 0
+    budget = getattr(args, 'budget', None)
+    if lead and budget:
+        from .timebox import private_api
+        private_api(budget.repo)
     if not args.dry_run:
         if args.output.exists() or args.output.is_symlink():
             raise FileExistsError('Use a new output directory; never overwrite previous runs')
@@ -459,15 +466,30 @@ def train(args, stack):
     info = dict(signature=signature, hardware=hardware, start_step=start, stop_step=stop,
                 epochs=args.epochs, max_length=args.max_length, manifest=manifest,
                 versions={name: version(name) for name in ('torch', 'transformers', 'peft', 'accelerate')})
+    if budget:
+        info['budget'] = budget.info()
     if lead:
         write_json(out / 'run.json', info)
         print(json.dumps(hardware), flush=True)
     # Validation uses the unwrapped model (no collectives); nonleaders may enter the
     # next training step early and wait for rank 0 at the first synchronization.
-    before = validate(model, valid, args.batch_size, pad, device) if lead else None
+    step, tokens, longest_update, saved = start, 0, 0., None
+
+    def pause_if_due(estimate=0.):
+        if not budget or not budget.requested(group, device, estimate=estimate):
+            return False
+        if lead:
+            budget.pause(out, start, step, lambda path: checkpoint(path, signature, step, model, optimizer, scaler),
+                         already_saved=saved == step)
+        return True
+
+    if pause_if_due():
+        return
+    before = validate(model, valid, args.batch_size, pad, device, budget=budget) if lead else None
+    if pause_if_due():
+        return
     if lead:
         print(json.dumps(dict(step=start, validation_loss=before)), flush=True)
-    step, tokens = start, 0
     with ((out / 'metrics.jsonl').open('x', encoding='utf-8') if lead else open(os.devnull, 'w')) as log:
         for epoch in range(start // steps_per_epoch, args.epochs):
             rows = list(range(len(train)))
@@ -475,6 +497,8 @@ def train(args, stack):
             for index, indices in enumerate(batches(rows, group_size)):
                 if epoch * steps_per_epoch + index < start:
                     continue
+                if pause_if_due(longest_update):
+                    return
                 t0 = perf_counter()
                 parallel = None
                 if group:
@@ -494,6 +518,7 @@ def train(args, stack):
                 loss, norm = update(model, optimizer, scaler, examples, args.batch_size, pad, device,
                                     routing=routing, parallel=parallel)
                 seconds = perf_counter() - t0
+                longest_update = max(longest_update, seconds)
                 step += 1
                 tokens += n
                 row = dict(step=step, epoch=epoch + 1, loss=loss, grad_norm=norm,
@@ -516,14 +541,17 @@ def train(args, stack):
                     print(json.dumps(row), flush=True)
                 if lead and (step % args.save_every == 0 or step == stop):
                     checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer, scaler)
+                    saved = step
+                if pause_if_due():
+                    return
                 if step == stop:
                     break
             if step == stop:
                 break
     full.zero_grad(model, optimizer)
-    if not lead:
+    after = validate(model, valid, args.batch_size, pad, device, budget=budget) if lead else None
+    if pause_if_due() or not lead:
         return
-    after = validate(model, valid, args.batch_size, pad, device)
     if whole:
         artifact = full.result(out)
     else:
@@ -542,6 +570,8 @@ def train(args, stack):
 
 def main(argv=None, *, stage=None, prog=None):
     from .arguments import add_runtime, add_split, resolve_split
+    from .timebox import configure, origin
+    started = origin(perf_counter())
 
     p = argparse.ArgumentParser(prog=prog, description=__doc__, allow_abbrev=False)
     if stage is None:
@@ -569,6 +599,7 @@ def main(argv=None, *, stage=None, prog=None):
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
     resolve_split(p, args)
+    args.budget = configure(p, args, started)
     if getattr(args, 'nproc', None) is not None:
         if args.ddp or args.dry_run or args.nproc < 2:
             p.error('--nproc requires N >= 2 and cannot be combined with --ddp or --dry-run')

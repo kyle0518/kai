@@ -5,6 +5,8 @@ from . import qwen
 
 
 def add_runtime(parser):
+    from .timebox import add_options
+    add_options(parser)
     parser.add_argument('--output', type=Path, help='new run directory on persistent storage')
     parser.add_argument('--model', default=qwen.MODEL_ID, help='Hub model ID or local snapshot directory')
     parser.add_argument('--revision', help='Hub revision (not used with a local snapshot)')
