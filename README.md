@@ -33,13 +33,16 @@ Create `data/zh-tw/raw/` and put at least two independent UTF-8 books or article
 ./kai clean --output data/corpus.jsonl
 ```
 
-### 3. Train on your data
-
-Split the cleaned corpus, then start continued pretraining. Replace the example license text with your data’s actual source, version, and training permission.
+Split the cleaned corpus. Replace the `--license` example with your data’s actual source, version, and training permission.
 
 ```bash
 ./kai prepare cpt --input data/corpus.jsonl --output data/cpt \
   --license 'replace with your source, version and training permission'
+```
+
+### 3. Train on your data
+
+```bash
 CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --max-steps 10
 ```
 
