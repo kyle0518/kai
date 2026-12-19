@@ -489,33 +489,32 @@ def train(args, stack):
     return summary
 
 
-def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--stage', choices=('sft', 'cpt', 'qat'), default='sft')
+def main(argv=None, *, stage=None, prog=None):
+    from .arguments import add_runtime, add_split, resolve_split
+
+    p = argparse.ArgumentParser(prog=prog, description=__doc__, allow_abbrev=False)
+    if stage is None:
+        p.add_argument('--stage', choices=('sft', 'cpt', 'qat'), default='sft')
+    else:
+        p.set_defaults(stage=stage)
     p.add_argument('--init-full', type=Path, help='previous full run directory, with checkpoint.pt + run/summary')
     p.add_argument('--loop-init', choices=('damped', 'repeat'), help='full loop: residual damping or plain repeats')
     p.add_argument('--init-adapter', type=Path, help='previous stage adapter, with run.json + summary.json beside it')
     p.add_argument('--validation-windows', type=int, default=128, help='bounded CPT validation sample')
-    p.add_argument('--train', required=True, type=Path)
-    p.add_argument('--validation', required=True, type=Path)
-    p.add_argument('--output', type=Path, help='new run directory')
-    p.add_argument('--model', default=qwen.MODEL_ID)
-    p.add_argument('--revision')
-    p.add_argument('--device', choices=('cuda', 'tpu', 'cpu'), default='cuda')
+    add_split(p, directory_only=stage is not None)
+    add_runtime(p)
     p.add_argument('--architecture', choices=ARCHITECTURES)
     p.add_argument('--architecture-layers', help='ascending, zero-indexed layer IDs, e.g. 8,9,10,11')
     p.add_argument('--loop-repeats', type=int, help='total passes over the loop block (default: 2)')
     p.add_argument('--moe-experts', type=int, help='experts per selected MoE layer (default: 2)')
     p.add_argument('--method', choices=('full', 'rslora', 'lora'), default='full')
     p.add_argument('--learning-rate', type=float)
-    p.add_argument('--seed', type=int, default=42)
-    p.add_argument('--resume', type=Path, help='trusted checkpoint.pt from a previous run')
-    p.add_argument('--dry-run', action='store_true', help='verify splits/template/token lengths only')
     for name, default in [('rank', None), ('alpha', None), ('epochs', 1), ('max-steps', None),
                           ('max-length', 512), ('batch-size', 1), ('gradient-accumulation', 16),
                           ('save-every', 50)]:
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
+    resolve_split(p, args)
     if args.method == 'full' and (args.rank is not None or args.alpha is not None):
         p.error('Full training does not use --rank or --alpha. For adapters choose --method rslora or lora.')
     if args.method != 'full':
