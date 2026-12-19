@@ -62,7 +62,7 @@
 
 ## 5. 如何重現工程驗證
 
-安裝 README 的 CPU 套件後，從 repo 根目錄執行。前兩個命令完全離線，第三個另需已建好的 Linux x86-64 llama.cpp（見 [CPU 部署](../README.md#cpu)）。測試資料都是合成的，不會用 Kaggle 帳號、配額或發布模型。
+安裝 README 的 CPU 套件後，從 repo 根目錄執行。前兩個命令完全離線，第三個另需已建好的 Linux x86-64 llama.cpp（見 [CPU 部署](training-stages.zh-TW.md#cpu)）。測試資料都是合成的，不會用 Kaggle 帳號、配額或發布模型。
 
 ```bash
 python3 -m unittest training.test_prepare_stage training.test_prepare_sft training.test_rl training.test_full

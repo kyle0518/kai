@@ -1,6 +1,6 @@
 # 2B GGUF 的 CPU 格式比較
 
-[原版 2B 的 ARM 實測](baseline.md) · [Kai 成品的匯出與驗收](../README.md#cpu)
+[原版 2B 的 ARM 實測](baseline.md) · [Kai 成品的匯出與驗收](training-stages.zh-TW.md#cpu)
 
 比較相同 2B checkpoint 的 Q4_0 與 Q8_0：使用同一次匯出、同一版 llama.cpp 和同一台 CPU。不要拿不同來源或不同訓練版本的檔案作純量化比較。現在的歷史數字只支援[原版 2B Q4_K_M 基準](baseline.md)，不能當成以下兩個 Kai 格式的成績。
 

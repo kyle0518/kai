@@ -4,7 +4,7 @@
 
 ## 快速使用
 
-在 Kai 根目錄執行。測試程式會啟動自己的 llama.cpp 服務，只監聽本機 18953，正常結束或遇到錯誤時會關閉子程序。不需事先啟動服務。權重和執行檔預設放在 `~/local-llm`，可以用 `LLM_RUNTIME` 指定其他位置。預設讀取原版 `Qwen3.5-2B-Q4_K_M.gguf`；測試 Kai 成品請用 `--gguf` 指定檔案，參考 [05：CPU 匯出](../README.md#cpu)。
+在 Kai 根目錄執行。測試程式會啟動自己的 llama.cpp 服務，只監聽本機 18953，正常結束或遇到錯誤時會關閉子程序。不需事先啟動服務。權重和執行檔預設放在 `~/local-llm`，可以用 `LLM_RUNTIME` 指定其他位置。預設讀取原版 `Qwen3.5-2B-Q4_K_M.gguf`；測試 Kai 成品請用 `--gguf` 指定檔案，參考 [05：CPU 匯出](training-stages.zh-TW.md#cpu)。
 
 ### 選擇評測規模
 

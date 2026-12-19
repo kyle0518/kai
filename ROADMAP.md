@@ -2,20 +2,26 @@
 
 [五階段操作入口](README.md) · [技術選擇與論文](docs/training-decisions.md) · [Kaggle CLI](docs/kaggle-cli.md) · [評測規格](docs/sft-data-eval.md)
 
+## 尚待驗證
+
+- 在實體 NVIDIA GPU 上量測完整 2B 訓練的顯存、吞吐與 checkpoint 耗時。
+- 在實際多卡硬體上驗證 NCCL、跨卡效率和長時間續跑。
+- 用保留題與實際 GGUF 驗收繁中對話品質及 CPU 成本。
+
 ## Qwen3.5-2B：先做最短對照，再加有證據的改進
 
 | 階段 | 判斷依據 | 入口與交付 |
 |---|---|---|
 | 00 基準 | 先固定題庫、模板與解碼 | [配對評估](docs/stages/04-evaluation.md#可執行入口)：`python3 -m evaluation.sft --profile quick` 加 `--output`，不給 `--full-run`。 |
-| 01 [CPT](README.zh-TW.md#cpt) | 同一 SFT 後是否仍有額外收益 | `training.prepare_stage cpt` → `training.cpt`；從同一指令版開始全量更新文字權重，使用 JSONL 原文。[另測 Base 的方法](docs/stages/01-mid-training.md)。 |
-| 02 [SFT](README.zh-TW.md#sft) | 多輪修正、台灣語感、誤拒與誠實 | `training.prepare_sft` → `training.train`；直接 SFT 與接續 CPT 兩個版本都要保留。 |
-| 03 [RLVR](README.zh-TW.md#rl) | 有唯一正解、未見題改善、一般對話無退步 | `training.prepare_stage rl` → `training.rl`（RLOO）。[外部 DPO、蒸餾研究對照](docs/stages/03-post-training.md)。 |
-| 04 [QAT](README.zh-TW.md#qat) | 相同父權重及 Q4_0 配方下，能否修復 PTQ 的退步 | `training.train --stage qat --init-full …`，儲存全量浮點權重。 |
-| 05 [CPU 量化與部署](README.zh-TW.md#cpu) | 真實 GGUF 答案、峰值記憶體與延遲 | `training.export_cpu` → `evaluation.cpu_formats`。保留 Q8_0 和可回退的父權重。 |
-| [Loop／MoE](README.zh-TW.md#loop) | 同一算力下是否比直接增加 dense 訓練划算 | `--architecture loop` 可接全量四段，匯出時展開。MoE 僅支援獨立的 `--method rslora` 實驗。 |
-| [局部編輯](README.zh-TW.md#edit) | 修正目標錯誤、無關題維持、移除增量能回復 | `training.edit` 只調整一層 LoRA B，驗證不通過時不輸出新權重。 |
+| 01 [CPT](docs/training-stages.zh-TW.md#cpt) | 同一 SFT 後是否仍有額外收益 | `training.prepare_stage cpt` → `training.cpt`；從同一指令版開始全量更新文字權重，使用 JSONL 原文。[另測 Base 的方法](docs/stages/01-mid-training.md)。 |
+| 02 [SFT](docs/training-stages.zh-TW.md#sft) | 多輪修正、台灣語感、誤拒與誠實 | `training.prepare_sft` → `training.train`；直接 SFT 與接續 CPT 兩個版本都要保留。 |
+| 03 [RLVR](docs/training-stages.zh-TW.md#rl) | 有唯一正解、未見題改善、一般對話無退步 | `training.prepare_stage rl` → `training.rl`（RLOO）。[外部 DPO、蒸餾研究對照](docs/stages/03-post-training.md)。 |
+| 04 [QAT](docs/training-stages.zh-TW.md#qat) | 相同父權重及 Q4_0 配方下，能否修復 PTQ 的退步 | `training.train --stage qat --init-full …`，儲存全量浮點權重。 |
+| 05 [CPU 量化與部署](docs/training-stages.zh-TW.md#cpu) | 真實 GGUF 答案、峰值記憶體與延遲 | `training.export_cpu` → `evaluation.cpu_formats`。保留 Q8_0 和可回退的父權重。 |
+| [Loop／MoE](docs/training-stages.zh-TW.md#loop) | 同一算力下是否比直接增加 dense 訓練划算 | `--architecture loop` 可接全量四段，匯出時展開。MoE 僅支援獨立的 `--method rslora` 實驗。 |
+| [局部編輯](docs/training-stages.zh-TW.md#edit) | 修正目標錯誤、無關題維持、移除增量能回復 | `training.edit` 只調整一層 LoRA B，驗證不通過時不輸出新權重。 |
 
-先用 **SFT → 直接量化** 建立成本與品質對照。正式加入 CPT、RL 或 QAT 時，每次只引入一項變動；保留所有 run 的版本、資料 SHA、optimizer 及驗收結果。四段都以一般 CUDA PyTorch 容器的 `./kai train` 為主，不需要 Kaggle。另可用[單晶片 TPU 全量路徑](docs/kaggle-cli.md#tpu)：先做原生硬體 probe，再試 2B；八晶片分散式未實作。接下來的實驗與部署驗收都以 2B 為主。
+先用 **SFT → 直接量化** 建立成本與品質對照。正式加入 CPT、RL 或 QAT 時，每次只引入一項變動；保留所有 run 的版本、資料 SHA、optimizer 及驗收結果。四段都以一般 GPU Linux 與 CUDA PyTorch的 `./kai train` 為主，不需要 Kaggle。另可用[單晶片 TPU 全量路徑](docs/kaggle-cli.md#tpu)：先做原生硬體 probe，再試 2B；八晶片分散式未實作。接下來的實驗與部署驗收都以 2B 為主。
 
 ## 2B 對話目標
 

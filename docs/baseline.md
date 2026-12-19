@@ -17,7 +17,7 @@
 
 先準備 `~/local-llm/bin/llama-server` 和 `~/local-llm/models/Qwen3.5-2B-Q4_K_M.gguf`。其他目錄用 `LLM_RUNTIME` 指定。執行 `./inference/serve` 預設只監聽 `127.0.0.1:18082`，不會更換日常服務的模型。另一個終端可執行 `python3 evaluation/smoke.py` 做單題連線測試。
 
-驗收自己的 Kai 成品用 `evaluation.runner --gguf` 直接指定檔案，見 [05：CPU 匯出](../README.md#cpu)。
+驗收自己的 Kai 成品用 `evaluation.runner --gguf` 直接指定檔案，見 [05：CPU 匯出](training-stages.zh-TW.md#cpu)。
 
 ## 後續要驗證的行為
 

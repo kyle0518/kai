@@ -2,7 +2,7 @@
 
 這條路不用在 Notebook 登入 GitHub。`training.kaggle_cli` 在本機把 Kai 程式、固定依賴清單和內建測試資料封進一個 Notebook，只收指定檔案，不收 `.git`、憑證、任意資料夾或現有權重。**產生檔案不會連線、上傳或啟動工作。** 真正啟動是你執行 `kaggle kernels push`。
 
-[四段資料與權重交接](#stages) · [CPU 匯出](../README.md#cpu)
+[四段資料與權重交接](#stages) · [CPU 匯出](training-stages.zh-TW.md#cpu)
 
 ## 開始之前
 
@@ -112,7 +112,7 @@ kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
 
 ## 4. Loop 和 MoE
 
-第一段省略架構旗標時為 dense。要用[全量 Loop](../README.md#loop)，在第一段（CPT 或直接 SFT）選 `--architecture loop`；後面的作業靠 `--from-kernel` 繼承，不需要手填架構。`--loop-init damped` 是全量 Loop 預設，對照組選 `repeat`。MoE 是另一條 adapter 實驗，只能從原底模做 SFT。
+第一段省略架構旗標時為 dense。要用[全量 Loop](training-stages.zh-TW.md#loop)，在第一段（CPT 或直接 SFT）選 `--architecture loop`；後面的作業靠 `--from-kernel` 繼承，不需要手填架構。`--loop-init damped` 是全量 Loop 預設，對照組選 `repeat`。MoE 是另一條 adapter 實驗，只能從原底模做 SFT。
 
 ```bash
 owner=YOUR_KAGGLE_USERNAME
