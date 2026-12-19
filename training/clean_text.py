@@ -199,8 +199,8 @@ def rule_paths(args):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--input', type=Path, default=Path('data/zh-tw/raw'),
-                   help='folder searched recursively for .txt documents')
+    p.add_argument('--input', type=Path, metavar='TXT_DIR',
+                   help='required when cleaning: your folder of .txt files, searched recursively')
     p.add_argument('--output', type=Path, help='new JSONL file to write')
     p.add_argument('--manifest', type=Path,
                    help='manifest to write after a build, or to read back with --check')
@@ -214,6 +214,8 @@ def main(argv=None):
     p.add_argument('--min-paragraphs', type=int, default=3)
     p.add_argument('--check', action='store_true', help='verify an existing output instead of building')
     args = p.parse_args(argv)
+    if not args.check and args.input is None:
+        p.error('--input is required when cleaning; specify the folder containing your .txt files')
     try:
         # --check can replay the rules a build recorded, so the flag is not retyped.
         if args.check and args.manifest and not args.rules:

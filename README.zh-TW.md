@@ -51,10 +51,10 @@ export WANDB_PROJECT=kai-training  # PROJECT
 
 ### 2. 準備資料
 
-建立 `data/zh-tw/raw/`，放入至少兩份不同來源的 UTF-8 書籍或文章，一本或一篇一個 `.txt` 檔。在專案根目錄執行：
+把至少兩份不同來源的 UTF-8 書籍或文章放進你選的資料夾，一本或一篇一個 `.txt` 檔。把下方 `--input` 換成該資料夾的實際路徑；Kai 不會自動選擇資料夾。
 
 ```bash
-./kai clean --output data/corpus.jsonl
+./kai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl
 ```
 
 切分清理後的語料。請將 `--license` 的範例文字換成實際的資料來源、版本與訓練許可。

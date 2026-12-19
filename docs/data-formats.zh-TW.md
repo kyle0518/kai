@@ -12,10 +12,10 @@
 
 ### CPT：多本 TXT 書籍
 
-每本書或每篇文章用一個檔案，放到 `data/zh-tw/raw/`。檔名不能重複，至少準備兩個獨立家族，不要把多本書合成一個檔案。
+每本書或每篇文章用一個檔案，放進你選的資料夾，再用 `--input` 指定實際路徑。檔名不能重複，至少準備兩個獨立家族，不要把多本書合成一個檔案。
 
 ```bash
-./kai clean --input data/zh-tw/raw --output data/books.jsonl --manifest data/books-clean.json
+./kai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
 ./kai prepare cpt --input data/books.jsonl --license 'source/version/training permission' --output data/cpt
 ```
 

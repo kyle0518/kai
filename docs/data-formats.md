@@ -12,10 +12,10 @@ All inputs below are your own local files. No dataset upload is required. Each s
 
 ### CPT: several TXT books
 
-Put one book or article per file in `data/zh-tw/raw/`, with unique filenames. Use at least two independent families; do not concatenate books into one file.
+Put one book or article per file in a folder of your choice, with unique filenames. Pass the actual folder path as `--input`. Use at least two independent families; do not concatenate books into one file.
 
 ```bash
-./kai clean --input data/zh-tw/raw --output data/books.jsonl --manifest data/books-clean.json
+./kai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
 ./kai prepare cpt --input data/books.jsonl --license 'source/version/training permission' --output data/cpt
 ```
 

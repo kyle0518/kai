@@ -164,7 +164,7 @@ short: search: 下一頁      同上，但只判 80 字以內的短行
 換一份規則：`--rules 你的.txt`，可重複；給了就只讀指定的檔案，不併入 `non_prose.txt`。規則檔的 SHA-256 會寫進 manifest。
 
 ```bash
-IN=data/zh-tw/raw
+IN="/path/to/your/txt-folder"          # 改成你的 TXT 資料夾路徑
 OUT=data/zh-tw/prepared/zh-hant.jsonl     # 這批資料的名字，自己取
 MANIFEST=data/zh-tw/prepared/zh-hant.manifest.json
 
