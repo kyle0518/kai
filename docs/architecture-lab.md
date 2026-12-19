@@ -1,20 +1,19 @@
-# 2B 架構研究手冊
+# 2B architecture guide
 
-[返回主線](training-stages.zh-TW.md#loop)
+[Home](../README.md) · **English** · [繁體中文](architecture-lab.zh-TW.md) · [LoopRes training](training-stages.md#loop)
 
-### 目標與完成條件
+### Goals and acceptance criteria
 
-LoopRes 在第一段以 `--architecture loopres` 開啟，SFT 用 `--init-full` 繼承。它走全量 CPT/SFT 與未量化評估；小型 CPU 模型已驗證交接、重載與生成，正式 Qwen3.5-2B 品質仍待驗證。MoE 是另一路 Top-1 rsLoRA SFT 實驗。
+LoopRes is Kai’s Loop Transformer architecture. Select it in the first stage with `--architecture loopres` and inherit it in SFT using `--init-full`. This path supports full-weight CPT/SFT and unquantized evaluation. Handoff, reloading and generation have been checked using a small CPU model; quality of the full Qwen3.5-2B run remains unverified. MoE is a separate Top-1 rsLoRA SFT experiment.
 
-| 先看到的現象 | 下一步 | 不值得做的情況 |
+| Observation | Next step | When to stop |
 |---|---|---|
-| 前文已提供正確線索，模型仍在跨輪更正或多條件題出錯 | 固定配置 **LoopRes** | 補給模型正確上下文就答對：先修檢索或資料。 |
-| 同一底模分別學兩類任務有進步，混成一批訓練時卻互相拖累 | 先試請求層級的 **LoRA 專家**，確定分工有價值才做 FFN MoE | 用已知任務類別選專家也不如單一混訓 LoRA：不加 router。 |
+| The right evidence is already in the history, but the model fails at cross-turn corrections or multi-condition tasks. | Compare the fixed **LoopRes** architecture. | If supplying correct context fixes the failure, improve retrieval or data first. |
+| The same base improves on each task family separately, but one mixed run hurts both. | Test request-level **LoRA experts** before adding FFN MoE. | If even oracle task labels fail to beat one mixed LoRA, do not add a router. |
 
+### Run one update per configuration
 
-### 個別做一個更新步
-
-先完成 02 的資料準備，使 `data/sft-v2/` 有 `train.jsonl`、`validation.jsonl` 和 `manifest.json`。以下是個別的 CUDA 單步範例，不要求並行訓練多組。
+First prepare the Stage 02 data so `data/sft-v2/` contains `train.jsonl`, `validation.jsonl` and `manifest.json`. These are independent CUDA runs; there is no need to train them in parallel.
 
 ```bash
 data=data/sft-v2
@@ -30,37 +29,37 @@ python3 -m training.train "${common[@]}" --method rslora --architecture moe \
   --architecture-layers 11 --moe-experts 2 --output runs/arch-moe-smoke
 ```
 
-每組都應有有限 loss、有效監督 tokens 和可重載的 `checkpoint.pt`。保留整個訓練目錄；全量模型由 `run.json` 和 `summary.json` 追蹤架構及完整性，MoE 另讀 `adapter/kai_architecture.json`。續跑要保持相同架構、設定與程式版本。
+Each run should report finite loss, supervised tokens and a reloadable `checkpoint.pt`. Keep the entire run directory. Full models track architecture and integrity in `run.json` and `summary.json`. MoE additionally reads `adapter/kai_architecture.json`. Resume with the same architecture, settings and code revision.
 
 ```bash
 python3 -m evaluation.sft --device cuda --full-run runs/arch-loopres-smoke --output runs/arch-loopres-eval
 python3 -m evaluation.sft --device cuda --adapter runs/arch-moe-smoke/adapter --output runs/arch-moe-eval
 ```
 
-LoopRes 的配對評估會讀回全量權重，與原始底模使用同一份評估集，兩組都關閉生成快取。這不是部署速度測試。見 [Kaggle CLI](kaggle-cli.md#4-loopres-和-moe)。
+Paired LoopRes evaluation reloads the full checkpoint and uses the same examples as the base model. Generation caches are disabled for both. This is not a deployment-speed test. See the [Kaggle quick reference](kaggle-quick-reference.md#loop).
 
-### 共同起點、資料與對照
+### Shared starting point, data and controls
 
-1. 鎖定模型 revision、tokenizer、模板、manifest 和評估版本。若先做 CPT，第一段就選定 LoopRes；不能跨架構續接。
-2. 訓練做兩個分組：**可驗證的狀態更新／多條件題**與**自然對話／一般指令**。前者保留 `family_id`、`messages`、事件順序和可獨立重算的真值，設計只有一步與需要多步的對例；後者保留經人工審核的繁中示範。目前 MoE 原型直接使用已審核的 SFT 資料，不要求 `task_type`。若後續實作有監督的 router，另存該欄位做標籤，不拼進使用者提示。兩組都保留普通對話回放，防止只會專項；與 00／04 題、變體和封存答案隔離。
-3. 先在 **PyTorch（CPU 小型配置）** 做等價、梯度和存檔測試，再用 Kaggle 與正式 2B 做 **GPU 單步**。一次只改一項。分別做「相同訓練資料和有效監督 tokens」及「相同訓練 GPU 時間」比較；推論另在相同實測延遲或運算預算下比較，不把更多算力誤作架構進步。用同一評分規則逐題看回歸。
+1. Pin the model revision, tokenizer, chat template, manifest and evaluation version. If starting with CPT, select LoopRes there; you cannot cross architectures when transferring weights.
+2. Keep two training groups: **verifiable state updates and multi-condition tasks**, and **natural dialogue and general requests**. For the first group, retain `family_id`, `messages`, event order and ground truth that can be recomputed. Include matched one-step and multi-step cases. For the second group, use human-reviewed Traditional Chinese demonstrations. The current MoE prototype uses reviewed SFT data and does not require `task_type`. If supervised routing is added later, retain the task label separately rather than including it in the user prompt. Keep ordinary dialogue replay in both groups, and isolate Stage 00/04 items, their variants and held-out answers.
+3. Test equivalence, gradients and saving on a **small PyTorch CPU setup**, then run a **single GPU update** on the full 2B model. Change one thing at a time. Compare at equal data and supervised tokens, and separately at equal training GPU time. Compare inference at equal measured latency or compute. Evaluate regressions item by item rather than crediting extra compute as an architecture gain.
 
-### 05A LoopRes：跨輪殘差注意力
+### 05A LoopRes: cross-round attention residuals
 
-1. 第 0–5 層與 18–23 層各執行一次；第 6–17 層共用權重跑三次。A（6–11）與 B（12–17）是殘差來源區塊，不改原始注意力層型。共 24 個實體層、48 次層運算。
-2. 讀取來源包含前段輸出、上一輪 A/B、本輪已完成區塊與目前區塊部分和。最後讀出加權混合前段、第 2 與第 3 輪，再進尾段。參見 [LoopRes 論文 §2.4](https://arxiv.org/html/2611.31094v3#S2.SS4)。
-3. 現行訓練與生成用 `use_cache=False`；CPU／CUDA 全量 CPT/SFT 支援，暫不支援 TPU、雙卡分層、MTP、RL 或量化匯出。品質應用未見繁中、多條件推理與多輪更正實測。
+1. Layers 0–5 and 18–23 run once. Layers 6–17 reuse weights across three passes. A (6–11) and B (12–17) define the residual source blocks without changing the original attention-layer types. There are 24 physical layers and 48 layer passes.
+2. Residual sources include the prefix, blocks A/B from the prior pass, completed blocks from the current pass and the current block’s partial sum. The final readout combines the prefix and passes 2 and 3 with learned weights before the final layers. See [LoopRes §2.4](https://arxiv.org/html/2611.31094v3#S2.SS4).
+3. Current training and generation use `use_cache=False`. CPU/CUDA full CPT/SFT are supported. TPU, two-device layer splitting, MTP, RL and quantized export are not. Measure quality on unseen Traditional Chinese, multi-condition reasoning and cross-turn corrections.
 
-### 05B MoE：先驗證任務分工，再替換部分 FFN
+### 05B MoE: validate task specialization before replacing FFNs
 
-**要證明。** 多個專家在相同資料與合理成本下能保住兩類任務的品質，不能只看模型總參數變多。
+**What to establish:** multiple experts need to preserve quality on both task families at a reasonable cost. A higher parameter count alone is not evidence.
 
-1. **E1：後續補上低成本的 LoRA 專家對照。** 在同一 2B 文字模型比較混訓 rank 16，對照兩個任務各 rank 8（總可訓練參數近似相同）及每次啟用量對齊的混訓 rank 8。先由已知任務標籤選一個 adapter 當診斷上限，再改成讀提示的請求層級 router；部署時沒有題型標籤。測單類、混合與未見題型，記錄錯選成本和 fallback 混訓模型的效果。標籤上限沒贏就暫停。
-2. **E2：已可跑小規模 dense → sparse。** 先只換一層 FFN（如第 11 層）；等價測試與單步通過，再擴到 8–11。每層把原 SwiGLU FFN 完整複製成兩份 expert，只新增 Top-1 router，attention / DeltaNet 不變。以「expert 權重完全複製、被選 expert 的輸出係數為 1」核對 logits 和原版一致。依 2B 的 `d=2048`、`ffn=6144` 及三組投影，一層多約 `37.75M` FFN 參數；四層多 `150.99M`（僅 BF16 權重約 `288 MiB`，未計 router、梯度、optimizer 與其他暫存）。**每 token 只算一個 expert，不代表只需載入一份權重。** 兩個 expert 都選 Top-2 會兩個都算，不是這條稀疏試驗。
-3. **讓 router 有可學訊號。** 完全相同的 expert 不會自然分工。現有實作會訓練 `kai_router`，並在各 expert 的 `gate_proj`、`up_proj`、`down_proj` 加 LoRA（兩專家、四層、rank 16 約增加 `3.15M` 可訓練 expert 參數，router 另計）。以 straight-through 的選中機率提供梯度，前向選中權重仍為 1；加 `0.01` 倍有效 token 的負載均衡損失。不要把 hard argmax 本身視為可微。第一版不丟 token、日誌記各 expert 負載；任務標籤暖身、固定容量和 overflow 屬後續。參考 [Sparse Upcycling](https://arxiv.org/abs/2212.05055)。
-4. **驗收。** 納入每個 expert 的負載比例、路由熵、分組正確率、峰值顯存與有效 tokens/s。只落在單一 expert、兩組加總沒贏 E1、或 dispatch 讓延遲超標，就不擴到四個 expert。GPU 通過後才處理 TPU 上的動態分流與 shape／編譯限制，不把現有 TPU SFT 相容性當作 MoE 已支援。
+1. **E1: add the low-cost LoRA expert control.** Compare mixed rank 16, two task-specific rank-8 adapters (approximately the same total trainable parameter count), and mixed rank 8 (matching active parameters). First use known task labels to choose an adapter as an oracle diagnostic. Then try a request-level router that only sees the prompt; deployment does not include task labels. Evaluate single-family, mixed and unseen types, and measure routing mistakes and fallback to the mixed model. Stop if the oracle does not win.
+2. **E2: test small dense-to-sparse upcycling.** Start with one replaced FFN, such as layer 11. Expand to layers 8–11 only after equivalence and single-update checks pass. Copy each original SwiGLU FFN into two experts and add a Top-1 router; attention and DeltaNet stay unchanged. Verify logits with exact expert copies and selected-expert output scale 1. For `d=2048`, `ffn=6144` and three projections, one layer adds roughly 37.75M FFN parameters and four add 150.99M (approximately 288 MiB in BF16 for those weights alone, excluding router, gradients, optimizer state or buffers). Computing one expert per token does not mean loading just one expert. Top-2 over two experts computes both and is not this sparse test.
+3. **Give the router a training signal.** Identical experts do not specialize on their own. The implementation trains `kai_router` and applies LoRA to each expert’s `gate_proj`, `up_proj` and `down_proj`. Two experts over four layers at rank 16 add roughly 3.15M trainable expert parameters, excluding the router. A straight-through selected probability supplies gradients while the forward weight remains 1. The load-balancing term has weight 0.01 on valid tokens. Hard argmax itself is not differentiable. The first version drops no tokens and logs expert loads. Task-label warmup, fixed capacity and overflow handling are future work. See [Sparse Upcycling](https://arxiv.org/abs/2212.05055).
+4. **Acceptance checks.** Record expert load fractions, router entropy, per-group accuracy, peak GPU memory and effective tokens/s. Do not expand to four experts if routing collapses to one, the combined result fails to beat E1, or dispatch exceeds the latency budget. Consider dynamic routing and shape/compilation constraints on TPU only after GPU checks pass; existing TPU SFT support does not imply MoE support.
 
-### 交付與部署門檻
+### Delivery and deployment criteria
 
-- 先分開做 A0、Loop-only、MoE-only；兩者都可重現且守住 04 才做 Loop＋MoE，和最佳單項比較。每組保留原始 checkpoint 來源、執行順序／路由設定、測試、資料與成本表。
-- LoopRes 暫不支援 RL 或量化匯出。先驗收未量化權重的品質與存載，後續再處理量化部署。
+- Start with separate A0, Loop-only and MoE-only runs. Try Loop+MoE only if both changes are reproducible and hold up under Stage 04 evaluation, and compare the combination with the stronger individual result. Keep the original checkpoint provenance, execution order or router settings, tests, data and measured costs.
+- LoopRes does not currently support RL or quantized export. Verify the quality, saving and loading of unquantized weights before tackling quantized deployment.

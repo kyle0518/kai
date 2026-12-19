@@ -1,6 +1,6 @@
 # 03　從 SFT 錯例選擇蒸餾、偏好學習或 RL
 
-[路線圖](../../ROADMAP.md) · [02 SFT](02-sft.md) · [04 評估](04-evaluation.md)
+[路線圖](../../ROADMAP.md) · [02 SFT](02-sft.md) · [04 評估](04-evaluation.zh-TW.md)
 
 **已整合：SFT 對照及精確答案 RLVR（RLOO）。** 先用可重載的 2B 全量 SFT checkpoint 作為起點。每次開實驗都保留「相同算力繼續 SFT」這條對照。模型已達標就停，不為了跑完演算法清單再消耗 Kaggle 配額。
 
@@ -12,7 +12,7 @@
 
 ### 先固定 02 的權重
 
-此合併範例只接受 **dense LoRA**。Loop／MoE 需要架構描述和相應模型重建，不能先合併成原版 dense，不然會失去架構變更。研究模型走 [獨立重載和評估](../training-stages.zh-TW.md#loop)。從 repo 根目錄、已裝 [SFT 套件](../kaggle-sft.md#gpu-smoke) 的環境執行。下面範例在 CPU 合併選定 run，讀取其 `run.json` 中的底模與 revision，不透過 `adapter_config.json` 猜模型；FP32 2B 底模權重本身約 7 GiB，需留足額外 RAM 和磁碟空間。離線 weight snapshot 必須仍在原路徑，或在同一環境以等同快照重建。檢查固定提示的下一 token logits 通過才寫新目錄；正式比較仍需做 [04](04-evaluation.md)。
+此合併範例只接受 **dense LoRA**。Loop／MoE 需要架構描述和相應模型重建，不能先合併成原版 dense，不然會失去架構變更。研究模型走 [獨立重載和評估](../training-stages.zh-TW.md#loop)。從 repo 根目錄、已裝 [SFT 套件](../kaggle-sft.md#gpu-smoke) 的環境執行。下面範例在 CPU 合併選定 run，讀取其 `run.json` 中的底模與 revision，不透過 `adapter_config.json` 猜模型；FP32 2B 底模權重本身約 7 GiB，需留足額外 RAM 和磁碟空間。離線 weight snapshot 必須仍在原路徑，或在同一環境以等同快照重建。檢查固定提示的下一 token logits 通過才寫新目錄；正式比較仍需做 [04](04-evaluation.zh-TW.md)。
 
 ```bash
 set -e
@@ -109,7 +109,7 @@ python3 -m evaluation.sft --model "$model" --adapter "$run/adapter" \
 
 - 以同一 prompt 生成兩個以上候選，打亂呈現順序，獨立標記正確性、用語、是否處理要求、是否捏造。兩者皆錯、歧見未解或只有長短差異者不進訓練。保留 `prompt/chosen/rejected/family_id/reason`，按家族隔離。對正常可答的敏感議題，偏好具體且可核對的回答；回答較長、較武斷或沒有拒答字眼都不構成勝出理由。
 - 對照 B0 僅以 chosen 續跑 SFT，B1 [DPO](https://arxiv.org/abs/2305.18290)。兩者使用同一份 SFT 起點和資料，DPO 參考模型固定為該起點。可先快取凍結參考模型對兩個回答的 log-prob，讓 GPU 不必同時放兩份 2B。快取鍵包含權重、模板、截斷設定、完整對話與回答；任一變動即重算。
-- 先驗證 chosen/rejected 對調後偏好差值變號，相同回答不應產生偏好梯度。再看[同題盲評](04-evaluation.md)和長度分層勝率。只改善訓練對的 margin 而未提高獨立題品質時，檢查標註偏差，不繼續放大偏好權重。參見 [TRL DPO](https://huggingface.co/docs/trl/dpo_trainer)。
+- 先驗證 chosen/rejected 對調後偏好差值變號，相同回答不應產生偏好梯度。再看[同題盲評](04-evaluation.zh-TW.md)和長度分層勝率。只改善訓練對的 margin 而未提高獨立題品質時，檢查標註偏差，不繼續放大偏好權重。參見 [TRL DPO](https://huggingface.co/docs/trl/dpo_trainer)。
 
 ## 3.3　C：可驗證獎勵與 RLVR
 
@@ -126,4 +126,4 @@ TRL 的 `loss_type="dr_grpo"` 和 `scale_rewards=False` 是兩個不同選項，
 
 ## 3.4　哪些結果可以進入候選
 
-每個分支輸出獨立 run，保留起始模型與 adapter 摘要、資料/判定器版本、訓練設定、seed、實際預算、逐題輸出與失敗分類。用 [04](04-evaluation.md) 對照原版、SFT 基線與同預算續訓組。以**未看過的家族**之任務正確率與人工偏好作決定，監控繁中用語、一般聊天、跨輪更新、合理追問及正常請求誤拒。若 reward 升高而真實正確率、可讀性或誠實度下降，回退 SFT。只有選定最後候選後才解封正式測試；不依其分數反覆選參。
+每個分支輸出獨立 run，保留起始模型與 adapter 摘要、資料/判定器版本、訓練設定、seed、實際預算、逐題輸出與失敗分類。用 [04](04-evaluation.zh-TW.md) 對照原版、SFT 基線與同預算續訓組。以**未看過的家族**之任務正確率與人工偏好作決定，監控繁中用語、一般聊天、跨輪更新、合理追問及正常請求誤拒。若 reward 升高而真實正確率、可讀性或誠實度下降，回退 SFT。只有選定最後候選後才解封正式測試；不依其分數反覆選參。

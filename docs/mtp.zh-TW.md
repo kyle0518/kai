@@ -1,6 +1,6 @@
 # 多 token 預測（MTP）
 
-[繁中首頁](../README.zh-TW.md) · [訓練指南](training-stages.zh-TW.md) · [English](mtp.md)
+[首頁](../README.zh-TW.md) · [English](mtp.md) · **繁體中文** · [訓練指南](training-stages.zh-TW.md)
 
 一般正文／對話訓練會預測下一個 token。開啟 MTP 時，Kai 仍照常訓練文字主幹，多訓練 Qwen3.5 的一個輔助分支，讓它也學著預測**下下個 token**。這是額外的訓練目標，不是改成只做 MTP。
 

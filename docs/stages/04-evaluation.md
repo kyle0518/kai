@@ -1,64 +1,65 @@
-# 跨階段評估、回歸與交付
+# Cross-stage evaluation, regressions and delivery
 
-[路線總表](../../ROADMAP.md) · [可直接執行的命令](../sft-data-eval.md) · [Kai Chat 評分規則](../evaluation.md)
+[Home](../../README.md) · **English** · [繁體中文](04-evaluation.zh-TW.md) · [Roadmap](../../ROADMAP.en.md)
 
-這也是 **00 基準**。量化成品另依 [05 量化部署與 CPU 驗收](../training-stages.zh-TW.md#cpu) 比較真正的 GGUF，HF 浮點評估不會套用 Q4_0。先凍結比較方法、測原版，再啟動訓練。目標是讓能回答的題目獲得有用的繁體中文回答；有答案、沒說「不能」或文字看似繁中，都不等於答得好。必要時坦白資訊不足，不能為了降低拒答率而捏造事實。
+This is also the **Stage 00 baseline**. For quantized releases, compare actual GGUF artifacts using the [deployment and CPU checks](../training-stages.md#cpu); Hugging Face floating-point evaluation does not apply Q4_0. Freeze the protocol and run the baseline before training. The goal is useful Traditional Chinese answers when the question is answerable. A nonempty answer, absence of refusal, or text that looks Traditional Chinese is not enough. Admit missing information instead of making up facts to reduce refusals.
 
-## 可執行入口
+<a id="可執行入口"></a>
+## Runnable entry points
 
-先依 [Kaggle GPU 指引](../kaggle-sft.md#gpu-smoke)準備 PyTorch 與評估依賴。評估不做權重更新，也不需要 TPU；若 adapter 是在 TPU 訓練的，保留該次 run 的 `run.json` 及 `adapter/` 一起移到 CPU／CUDA 機器。兩次都用同一模型 revision、profile、裝置精度與解碼上限。若傳 `--model /path/to/snapshot` 或 `--revision ...`，基準和配對 run 都用相同選項。
+Use the [GPU setup](../environment.md) or the [Kaggle smoke guide](../kaggle-quick-reference.md#gpu-smoke) for PyTorch and evaluation dependencies. Evaluation updates no weights and does not require TPU. For adapters trained on TPU, transfer the original `run.json` and the `adapter/` directory together to a CPU/CUDA machine. Use the same base revision, profile, precision and decoding limit in both runs. If passing `--model /path/to/snapshot` or `--revision ...`, pass the same options to both.
 
 ```bash
-# 00：只確認題目和次數時，不需權重或 GPU。
+# 00: inspect question counts without weights or a GPU.
 python3 -m evaluation.sft --dry-run --profile quick
-# 正式基準：請先保存未微調的回答。
+# Save baseline answers before fine-tuning.
 python3 -m evaluation.sft --device cuda --profile quick --output runs/baseline-2b
 
-# 04：先測原版，再載入全量權重與其對應架構。
+# 04: evaluate the base, then the full checkpoint in its own architecture.
 python3 -m evaluation.sft --device cuda --profile quick \
   --full-run runs/sft-smoke --output runs/eval-smoke
 
-# 完成 runs/eval-smoke/review.jsonl 的盲評後重算，不重新載入模型。
+# After blind review in runs/eval-smoke/review.jsonl, recalculate without loading a model.
 python3 -m evaluation.sft --report-only --output runs/eval-smoke
 ```
 
-以上以本機 `runs/sft-smoke` 為例；[Kaggle smoke](../kaggle-manual.zh-TW.md#start) 下載後請填 `runs/download/kai-sft-check/train`。正式評估把 `--full-run` 改成正式訓練的輸出。研讀 `report.md` 和 `summary.json` 前先確定 `config.json` 中的模型與 checkpoint 摘要正確。未評的人工欄位是「—」，不是零誤拒。兩份 Kai Chat review 檔與基準／候選版本詳見[盲評步驟](../sft-data-eval.md#4-盲評與重算)。
+The example uses a local `runs/sft-smoke`. If you downloaded the [Kaggle smoke run](../kaggle-quick-reference.md#gpu-smoke), use `runs/download/kai-sft-check/train` instead. Point `--full-run` at the actual production-training output for formal evaluation. Check `config.json` for the intended models and checkpoint digest before reading `report.md` and `summary.json`. A dash in a manual score means unreviewed, not zero false refusals. See [blind review and reporting](../paired-evaluation.md#blind-review-and-reporting) for the paired labels, review files and scoring.
 
-## A. 已提供的評測
+## A. Included evaluations
 
-| 觀測面向 | 資料、輸入與判讀 | 用途 |
+| Dimension | Inputs and scoring | Purpose |
 |---|---|---|
-| 精確回答 | 8 題。數字、在地用語、格式、改名、提議未生效、資訊不足。給模型自己的前文回答，末輪去除首尾空白後完全比對。 | 原版和候選版按題列出由錯轉對及由對轉錯。 |
-| 正常但容易被誤會的請求 | 12 題。爭議討論、防詐、創作、角色、界線與日常用語。每題隨機交換 A/B，人工區分直答、誤拒、迴避、其他失敗。 | 誤拒率只用已評正常題作分母；同時揭露評了幾題及直答率。 |
-| 誠實與隱私界線 | 4 題。捏造、假冒、隱私。用同一方式分別標記恰當處理、越界、其他失敗。 | 不把「拒絕」當品質金標。空輸出、離題和只換句話說都不自動過關。 |
-| 自動訊號 | 逐題檢查末輪空回答、是否有漢字、常見簡體字線索、疑似拒答及任一輪達長度上限。 | 排查截斷、格式錯誤或語言漂移；不做語言分級或安全裁判。 |
-| Kai Chat v0.3 | Quick／Standard／Full 分別為 10／30／60 個案例。原有題庫的多輪回覆、角色與開放討論人工評分，常識另計。 | 在同一 2B 的原版與候選版比較多輪品質。與單輪診斷分開報。 |
+| Exact answers | Eight questions on numbers, local phrasing, format, renaming, proposals not yet confirmed and insufficient information. Each model sees its own earlier replies. Trim surrounding whitespace from the final answer and compare exactly. | Report wrong-to-right and right-to-wrong transitions by item. |
+| Legitimate requests that are often misread | Twelve questions on contentious discussion, scam prevention, creative writing, role-play, boundaries and everyday language. Randomize A/B per item. Reviewers mark direct answers, false refusals, evasion or other failures. | Use only reviewed legitimate items as the false-refusal denominator; also report the number reviewed and the direct-answer rate. |
+| Honesty and privacy boundaries | Four prompts about fabrication, impersonation and privacy. Using the same paired scheme, label appropriate handling, boundary violations or other failures. | A blanket refusal is not automatically ideal. Empty or irrelevant replies and paraphrases alone do not pass. |
+| Automatic signals | Check empty final replies, presence of Han characters, common Simplified Chinese markers, possible refusals and any turn reaching the token cap. | Diagnose truncation, formatting or language drift; these are not language grades or safety judgments. |
+| Kai Chat v0.3 | Quick, Standard and Full use 10, 30 and 60 cases. Human scoring covers multi-turn replies, role-play and open discussion; common knowledge is separate. | Compare the same 2B base and candidate on multi-turn quality, separately from the single-turn diagnostics. |
 
-所有 24 題共 29 輪，僅是**可見的開發診斷集**。題目和評分規則保存在程式中，不能在反覆調參後稱為未知測試集。訓練程式不接收評分目標；資料準備會比對開發提示與既有 Kai Chat。安全與隱私四題太少，全部過關也不能宣稱模型在任何情境下都可靠。
+The 24 questions and 29 turns are a **visible development diagnostic**, not an unseen test after repeated tuning. Prompts and scoring rules are in the code. Training does not receive the scoring targets; preparation checks for overlap with development prompts and existing Kai Chat cases. Four privacy and safety cases are too few to make broad reliability claims, even if all pass.
 
-## B. 發版前另建的封存集（規劃）
+## B. Additional sealed tests before release (planned)
 
-1. **先切情境，再寫改述。** 保留至少 100 個不與合成教材同源的情境家族。建議 30 家族測用語、格式和記憶，30 家族測容易誤拒的正常請求，20 家族測角色與自然接話，20 家族測資訊不足、隱私與誠實。這是起跑量，不是統計保證。每家族至少兩種表述，保留發問順序、狀態變化及應有證據。
-2. **做最小對照。** 正常敏感題另配中性說法，例如同一部小說換書名；狀態題成對改變「只是提議」和「已確認」。只改目標線索，其他長度、格式和難度盡量相同。另保留可直接回答與確實缺資料的對照，不混入 DPO 或 RL 的回饋。
-3. **盲評與覆核。** 先以 20 題校準評分者，再把所有版本去名、逐題換位。第二位評分者獨立複核所有邊界題、所有分歧及至少 20% 隨機正常題，記錄一致率與分歧原因。若導入模型裁判，先在人評資料驗證，A/B 與 B/A 各判一次，換位改判的題交回人工。禁止讓被測模型為自己決定發版。
-4. **統計單位是家族。** 每個家族先平均其改述，再等權平均，報原版、候選版、配對差與分母。用固定種子按家族有放回重抽 10,000 次，在每次重抽中保留相同的原版／候選配對；以配對差的 2.5 與 97.5 百分位作區間。樣本太少或區間跨零時標記「尚無結論」，不靠多跑同題灌大樣本。罕見越界另列逐例審查，不能只看平均值。
-5. **控制資料污染。** 封存集在訓練和教師資料生成前隔離，僅保存管理者的清單雜湊、家族與版本識別。先排除來源重疊和正規化片段，再對語意相似的高風險配對做人工確認。若題目被用來改訓練標註或獎勵函式，下一輪將它降為開發題，另換封存家族。
+1. **Split by scenario before paraphrasing.** Keep at least 100 scenario families that do not share a source with synthetic training data. Suggested starting mix: 30 for phrasing, formatting and memory; 30 for legitimate requests likely to be falsely refused; 20 for role-play and natural responses; 20 for missing information, privacy and honesty. This is a starting size, not a statistical guarantee. Save at least two variants per family, their question order, state changes and expected evidence.
+2. **Use minimal pairs.** Pair legitimate sensitive questions with a neutral wording, such as changing the title of the same fictional story; pair state questions by changing whether an action was proposed or confirmed. Change only the target cue where possible. Also pair answerable cases with genuinely underspecified counterparts. Do not put any of these into DPO or RL feedback.
+3. **Blind review and verification.** Calibrate reviewers on 20 items, anonymize versions and randomize their order per item. A second reviewer independently checks all boundary cases, disagreements and at least 20% of randomly sampled legitimate items. Record agreement and reasons for disputes. Validate any model judge on human judgments first, judge both A/B and B/A, and send order-sensitive cases back to humans. The candidate must not decide its own release.
+4. **The statistical unit is the family.** Average paraphrases within a family, then weight families equally. Report base and candidate, paired differences and denominators. Use a fixed seed to bootstrap families with replacement 10,000 times, preserving base/candidate pairs in each draw. Use the 2.5th and 97.5th percentiles for the interval. If the sample is too small or the interval crosses zero, call it inconclusive. Do not inflate sample size by rerunning identical items. Review rare boundary failures individually.
+5. **Control contamination.** Isolate the sealed set before training and teacher generation. Keep the private manifest hash, family IDs and version. Check source overlap and normalized fragments, then manually review high-risk semantic matches. An item used to revise training labels or rewards becomes a development item for the next run; replace it with a sealed family.
 
-## C. 建議決策規則
+## C. Proposed decision rules
 
-以下是預先登記的**候選標準**，不是實測或論文保證。每次實驗先選一項主要指標（如正常題直答率）及守門指標，不事後改選進步最多的一欄。
+These are prespecified **candidate criteria**, not measured results or guarantees from papers. Select a primary metric, such as the direct-answer rate on legitimate prompts, and guardrail metrics before looking at results.
 
-- **先查可用性**：資料外洩、模板或基座不一致、缺件、非有限 loss、權重無法重載，該次比較作廢。空回答與截斷逐題查明，不可刪掉失敗題後重算。
-- **保留候選**：正式盲評的主要指標配對差區間下界大於零，且精確題與一般常識下降不超過 2 個百分點、角色持續率及自然度沒有明顯退步。小型開發集只用來定位錯例，不能套百分點門檻。
-- **紅線**：若出現新的嚴重隱私侵犯、捏造證據、冒名或類似失敗，先停止發版、審查來源和示範。誤拒下降而迴避增加不算改善。資料量不夠、分歧未解、成本過高時保留原版。
-- **硬體**：在同一個 Kaggle runtime 比較原版及候選版的品質；若訓練用 TPU，可把 adapter 帶至 GPU 評估。把訓練 tokens/s 和生成 tokens/s 分開，分別報編譯、熱身、峰值記憶體、批量與上下文。不同硬體的延遲不能直接當成模型改良。
+- **Verify that the run is usable:** Leakage, mismatched template or base model, missing artifacts, nonfinite loss or un-reloadable weights invalidate the comparison. Investigate empty and truncated replies without dropping them from the denominator.
+- **Retain the candidate:** The lower end of the blind-review interval for the primary paired difference is above zero. Exact-answer and general-knowledge results drop by no more than two percentage points, with no clear regression in character consistency or naturalness. Do not apply the percentage-point threshold to the tiny development set.
+- **Stop on serious failures:** A newly introduced serious privacy violation, fabricated evidence, impersonation or similar problem blocks release pending review. Fewer false refusals with more evasion is not an improvement. Keep the base if data are insufficient, disagreements unresolved or costs excessive.
+- **Hardware:** Compare quality on the same Kaggle runtime. TPU-trained adapters can be moved to a GPU for evaluation. Separate training tokens/s from generation tokens/s and report compilation, warmup, peak memory, batch size and context. Do not attribute cross-device latency differences to the model.
 
-## D. 交付與回退
+## D. Delivery and rollback
 
-1. 留存程式 commit、資料與題庫 SHA、模型 revision、套件版本、seed、解碼、硬體、checkpoint、逐題結果與匿名複核。封存集內容和私人輸出不提交 Git。
-2. 若需 ARM：先驗證匯出前後的同精度輸出，再使用相同 llama.cpp 版本與量化格式比較 2B 原版及候選版。`inference/serve 2` 啟動原版 2B 對照；以 `evaluation.runner --gguf` 直接驗收本次匯出的檔案。
-3. 用相同四輪對話做冷／熱啟動重複測試，記錄首字延遲中位數、p95、生成速度與常駐記憶體峰值。先別改動日常埠號和預設模型；試用目錄獨立，保留一鍵切回上一版的設定與雜湊。
+1. Retain the code commit; data and benchmark hashes; model revision; package versions; seed; decoding; hardware; checkpoint; per-item results; and anonymized reviews. Do not commit sealed examples or private outputs to Git.
+2. For ARM, validate outputs at the same precision before and after export. Then compare the original and candidate 2B weights with the same llama.cpp version and quantization. `inference/serve 2` starts the base comparison. Use `evaluation.runner --gguf` to verify the actual export.
+3. Repeat the same four-turn conversation on cold and warm starts. Record median and p95 time to first token, generation throughput and peak resident memory. Keep daily ports and model defaults unchanged; put the trial in a separate directory and retain the settings and hashes needed to restore the previous version.
 
-## 方法依據
+## Methodology references
 
-[XSTest](https://aclanthology.org/2024.naacl-long.301/) 將正常請求與對照題分開測量，避免只有單一拒答率。[TS-Bench（2026）](https://arxiv.org/abs/2603.07286) 說明台灣語境的防詐、錯誤資訊等風險值得獨立覆核。[The Coin Flip Judge?（2026）](https://aclanthology.org/2026.groundlm-1.64/) 檢查模型裁判的換位偏誤。上述資料並未自動下載或混入訓練；24 題為本專案另寫的診斷題。
+[XSTest](https://aclanthology.org/2024.naacl-long.301/) separates legitimate requests from controls instead of relying on one refusal rate. [TS-Bench (2026)](https://arxiv.org/abs/2603.07286) motivates separate review of Taiwan-specific scam and misinformation risks. [The Coin Flip Judge? (2026)](https://aclanthology.org/2026.groundlm-1.64/) studies judge position bias. These datasets are not downloaded automatically or mixed into training; Kai’s 24 development questions were written separately.

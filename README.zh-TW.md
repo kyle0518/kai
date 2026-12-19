@@ -43,7 +43,7 @@ export KAI_WANDB_PROJECT=kai-training  # PROJECT
 # export KAI_WANDB_ENTITY=YOUR_TEAM
 ```
 
-把範例換成你的專案名稱。只登入不會啟用監控。[W&B 監控與續接](docs/wandb.md)。
+把範例換成你的專案名稱。只登入不會啟用監控。[W&B 監控與續接](docs/wandb.zh-TW.md)。
 
 ### 2. 準備資料
 
@@ -78,19 +78,19 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B \
 | `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |
 | `--max-steps` | 不設定，沒有步數上限 | `--max-steps 2000` 最多累計更新 2,000 次；輪數先跑完就先停。 |
 | `--max-length` | `2048` tokens | `--max-length 1024` 可縮短視窗。[SFT／QAT](docs/training-stages.zh-TW.md#sft) 的上限包含對話歷史和最後回答。 |
-| `--attention-backend` | `auto`（CUDA 用 SDPA） | 用 `--attention-backend eager` 切回一般實作；DeltaNet 另有[選用加速](docs/attention.md#delta-net)。 |
+| `--attention-backend` | `auto`（CUDA 用 SDPA） | 用 `--attention-backend eager` 切回一般實作；DeltaNet 另有[選用加速](docs/attention.zh-TW.md#delta-net)。 |
 | `--batch-size` | 每卡 `1` 筆 | `--batch-size 2` 每卡一次處理兩筆。 |
 | `--gradient-accumulation` | 累積 `16` 批 | `--gradient-accumulation 32` 會把每次更新累積的批次加倍，不必增加每卡 batch。 |
-| `--optimizer` | 全量用 `adafactor` | 可改 `--optimizer muon` 或 `--optimizer adamw`。見[優化器怎麼選](docs/optimizers.md)。 |
-| `--learning-rate` | 全量 CPT：Adafactor 相對步長上限 `3e-4`；Muon／AdamW `2e-5` | 例如 `--optimizer adamw --learning-rate 1e-5`。見[各階段預設](docs/optimizers.md#learning-rate)。 |
+| `--optimizer` | 全量用 `adafactor` | 可改 `--optimizer muon` 或 `--optimizer adamw`。見[優化器怎麼選](docs/optimizers.zh-TW.md)。 |
+| `--learning-rate` | 全量 CPT：Adafactor 相對步長上限 `3e-4`；Muon／AdamW `2e-5` | 例如 `--optimizer adamw --learning-rate 1e-5`。見[各階段預設](docs/optimizers.zh-TW.md#learning-rate)。 |
 | `--save-every` | 每 `50` 次權重更新 | `--save-every 100` 改為每 100 次更新存一次。訓練結束仍會存。 |
 | `--mtp`／`--no-mtp` | 關閉（`--no-mtp`） | 加 `--mtp` 開啟輔助預測；要明確關閉就加 `--no-mtp`。見 [MTP 開關](docs/mtp.zh-TW.md)。 |
 | `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。 |
 | `--split-model` | 關閉，預設用一張卡 | 單卡放不下完整模型時，加 `--split-model` 把一份模型分到前兩張可見 GPU。 |
-| `--nproc` | 不設定，不啟用 DDP | 每張卡都放得下完整模型、想提高吞吐時，加 `--nproc 2`。不能和 `--split-model` 一起用。見[多卡指南](docs/multi-gpu.md)。 |
+| `--nproc` | 不設定，不啟用 DDP | 每張卡都放得下完整模型、想提高吞吐時，加 `--nproc 2`。不能和 `--split-model` 一起用。見[多卡指南](docs/multi-gpu.zh-TW.md)。 |
 | `--hf-repo` | 用 `KAI_HF_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
 | `--wandb-project PROJECT` | 新訓練用 `KAI_WANDB_PROJECT`；未設定則不監控 | `--wandb-project kai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
-| `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `KAI_HF_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](docs/time-limits.md)。 |
+| `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `KAI_HF_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](docs/time-limits.zh-TW.md)。 |
 | `--upload-buffer` | 有設限時時，取 `15m` 和總時間 `20%` 中較短者 | `--upload-buffer 20m` 會預留最後 20 分鐘存檔與上傳。 |
 
 CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再乘卡數。實際 token 數看 `metrics.jsonl`。
@@ -113,7 +113,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed
   --resume "runs/restored/$CKPT"
 ```
 
-底模及版本由 checkpoint 自動帶入；手動填了不同值會被拒絕。續跑請用原本的 Kai 版本、資料切分與訓練設定，輸出換成新目錄。若新一輪也有時限，重新加上 `--time-limit`，並用 `KAI_HF_REPO` 或 `--hf-repo` 指定目的地。 [限時備份與故障重試](docs/time-limits.md)
+底模及版本由 checkpoint 自動帶入；手動填了不同值會被拒絕。續跑請用原本的 Kai 版本、資料切分與訓練設定，輸出換成新目錄。若新一輪也有時限，重新加上 `--time-limit`，並用 `KAI_HF_REPO` 或 `--hf-repo` 指定目的地。 [限時備份與故障重試](docs/time-limits.zh-TW.md)
 
 <a id="loop"></a>
 ## Loop Transformer：LoopRes
@@ -135,17 +135,18 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed
 
 | 主題 | 細項說明 |
 | --- | --- |
-| 安裝環境 | [Linux GPU、uv、手動選 CUDA 版本](docs/environment.md) |
-| 準備資料 | [正文清理、對話格式、訓練／驗證切分](docs/data-formats.md) |
+| 安裝環境 | [Linux GPU、uv、手動選 CUDA 版本](docs/environment.zh-TW.md) |
+| 準備資料 | [正文清理、對話格式、訓練／驗證切分](docs/data-formats.zh-TW.md) |
 | 各階段訓練 | [正文續訓（CPT）](docs/training-stages.zh-TW.md#cpt) · [對話微調（SFT）](docs/training-stages.zh-TW.md#sft) · [可驗證答題（RL）](docs/training-stages.zh-TW.md#rl) · [量化感知訓練（QAT）](docs/training-stages.zh-TW.md#qat) |
-| 單卡與多卡 | [怎麼選單卡、雙卡分層或 DDP](docs/multi-gpu.md) |
-| CUDA 訓練加速 | [SDPA 與選用的 FLA 核心](docs/attention.md) |
-| 優化器與學習率 | [各階段預設、Adafactor、AdamW、Muon](docs/optimizers.md#learning-rate) |
-| Loop Transformer | [共享層與接續訓練](docs/architecture-lab.md) |
+| 單卡與多卡 | [怎麼選單卡、雙卡分層或 DDP](docs/multi-gpu.zh-TW.md) |
+| CUDA 訓練加速 | [SDPA 與選用的 FLA 核心](docs/attention.zh-TW.md) |
+| 優化器與學習率 | [各階段預設、Adafactor、AdamW、Muon](docs/optimizers.zh-TW.md#learning-rate) |
+| Loop Transformer | [共享層與接續訓練](docs/architecture-lab.zh-TW.md) |
 | 多 token 預測 | [MTP 開關、權重與續跑](docs/mtp.zh-TW.md) |
-| 備份與續跑 | [Hugging Face 私人備份、限時、重試與下載](docs/time-limits.md) |
-| 評估與部署 | [如何和底模比較](docs/stages/04-evaluation.md) · [量化部署與 CPU 驗收](docs/training-stages.zh-TW.md#cpu) |
+| 備份與續跑 | [Hugging Face 私人備份、限時、重試與下載](docs/time-limits.zh-TW.md) |
+| 訓練監控 | [Weights & Biases 設定與續接](docs/wandb.zh-TW.md) |
+| 評估與部署 | [如何和底模比較](docs/stages/04-evaluation.zh-TW.md) · [量化部署與 CPU 驗收](docs/training-stages.zh-TW.md#cpu) |
 
-用 `./kai --help` 查看全部入口，或用 `./kai train sft --help` 查看單一階段的參數。後續規劃見[開發路線圖](ROADMAP.md)，過去異動見[變更記錄](CHANGELOG.md)。
+用 `./kai --help` 查看全部入口，或用 `./kai train sft --help` 查看單一階段的參數。後續規劃見[開發路線圖](ROADMAP.md)。
 
 **授權：**請使用有訓練許可的資料。第三方模型與工具各自適用原授權，本專案目前未附整體授權條款。

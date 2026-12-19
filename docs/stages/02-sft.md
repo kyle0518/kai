@@ -1,6 +1,6 @@
 # 02　Qwen3.5-2B 繁中對話 SFT
 
-[路線圖](../../ROADMAP.md) · [01 語料與 mid-training](01-mid-training.md) · [03 後訓練實驗](03-post-training.md) · [04 評估](04-evaluation.md)
+[路線圖](../../ROADMAP.md) · [01 語料與 mid-training](01-mid-training.md) · [03 後訓練實驗](03-post-training.md) · [04 評估](04-evaluation.zh-TW.md)
 
 **可執行**：預設在單卡全量更新文字權重。需要把模型分到兩張卡時，明確加 `--split-model`；各卡都放得下時，可用 DDP 提高吞吐。這條路徑不要求先用十億正文 tokens 做 CPT，也不用先買教師 API。要回答的是「同一個 2B，哪一種資料或更新方式能改善台灣繁中對話？」以相同 2B 初始權重與題目比較，不把底模差異當成 SFT 成果。
 
@@ -72,7 +72,7 @@ python3 -m evaluation.sft --full-run runs/sft-01 --output runs/eval-01
 |---|---|---|
 | S0 管線 | 同一 seed，先 1 步、再續到 2 步；對照一次跑 2 步 | 梯度有限且有非零更新，重載後指標可重現。若不符先修 mask、資料或存檔。 |
 | S1 小樣本 | 約 32 筆刻意過擬合，保留獨立驗證集 | 近似固定輸入下訓練 CE 能下降。若不降，查 token 位移和梯度；這組不發版。 |
-| S2 正式基線 | 原版對照 1 epoch 全量 SFT；同題、同解碼 | 以 [04](04-evaluation.md) 分類驗收。CE 下降但多輪退步，就先改資料；訓練及驗證同時欠擬合才調整步數。 |
+| S2 正式基線 | 原版對照 1 epoch 全量 SFT；同題、同解碼 | 以 [04](04-evaluation.zh-TW.md) 分類驗收。CE 下降但多輪退步，就先改資料；訓練及驗證同時欠擬合才調整步數。 |
 | S3 挑戰組 | 補錯例、改 Loop 初始化、換 mid-training 起點，每次只選一項 | 先做同監督 token 預算比較，再做同 GPU 時間比較；至少重測不同 seed。無穩定增益就保留較省算力的版本。 |
 
 以上是預先規劃的實驗，不是已取得的 2B 品質分數。只有當明確錯誤仍然存在，才按 [03](03-post-training.md) 選一個後訓練分支。

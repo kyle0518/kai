@@ -1,5 +1,7 @@
 # Kai · Kaggle 工作流程（選用）
 
+[English quick reference](kaggle-quick-reference.md)
+
 [English](../README.md) · [一般 GPU 容器主線](../README.zh-TW.md)
 
 Kai 是一套可重現的研究訓練流程，目標是改善小型語言模型的台灣繁體中文對話能力，並讓成品能在 CPU 上執行。涵蓋資料清洗與切分、Kaggle 訓練、逐階段評估，以及量化部署。這個倉庫提供程式與操作指南，不是預訓練權重或可直接部署的聊天服務。
@@ -533,4 +535,4 @@ python3 -m training.edit --init-adapter runs/sft/adapter --layer 15 \
 
 ---
 
-[訓練決策與論文](./training-decisions.md) · [Kaggle 進階設定](./kaggle-cli.md) · [評測與發版](./stages/04-evaluation.md) · [2B ARM 基準與本機啟動](./baseline.md)
+[訓練決策與論文](./training-decisions.md) · [Kaggle 進階設定](./kaggle-cli.md) · [評測與發版](./stages/04-evaluation.zh-TW.md) · [2B ARM 基準與本機啟動](./baseline.md)

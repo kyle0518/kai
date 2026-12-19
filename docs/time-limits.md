@@ -1,5 +1,7 @@
 # Automatic checkpoint backups and timed runs
 
+[Home](../README.md) · **English** · [繁體中文](time-limits.zh-TW.md)
+
 ## Set up Hugging Face (optional)
 
 Create a **private** model repo first. Sign in with a token that has write access to it, then set the destination in your training shell:

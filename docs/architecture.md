@@ -2,7 +2,7 @@
 
 [回到訓練路線圖](../ROADMAP.md) · [ARM 效能基準](baseline.md)
 
-LoopRes 已接到 Qwen3.5-2B 全量 CPT、SFT、未量化評估與 CUDA Kaggle 打包；另有獨立的 Top-1 MoE adapter 研究。見 [2B 架構研究手冊](architecture-lab.md)。這不等於已完成正式 2B 訓練或 ARM 部署。
+LoopRes 已接到 Qwen3.5-2B 全量 CPT、SFT、未量化評估與 CUDA Kaggle 打包；另有獨立的 Top-1 MoE adapter 研究。見 [2B 架構研究手冊](architecture-lab.zh-TW.md)。這不等於已完成正式 2B 訓練或 ARM 部署。
 
 **先判斷缺的是計算深度、模型容量，還是正確資訊。** 如果人工筆記能解題，但自動筆記找錯人，先修記憶系統。如果模型反覆混淆多個條件，研究 Loop。如果不同任務各自微調都能學好、混訓反而退步，再研究 MoE。
 

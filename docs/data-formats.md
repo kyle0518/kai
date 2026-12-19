@@ -1,4 +1,6 @@
-# Data formats · 資料格式
+# Data formats
+
+[Home](../README.md) · **English** · [繁體中文](data-formats.zh-TW.md)
 
 All inputs below are your own local files. No dataset upload is required. Each split is a new directory with `train.jsonl`, `validation.jsonl` and `manifest.json`. Keep independent sources on opposite sides; documents or prompts from the same family belong together. Record the actual source/version/training permission in place of the examples.
 
@@ -39,4 +41,4 @@ For local SFT and QAT, the default 2,048-token limit covers the entire formatted
 ./kai prepare rl --input private/tasks.jsonl --license 'source/version/training permission' --output data/rl
 ```
 
-[Stage commands and acceptance criteria](training-stages.zh-TW.md)
+[Stage commands and acceptance criteria](training-stages.md)

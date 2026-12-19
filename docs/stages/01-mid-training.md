@@ -72,7 +72,7 @@ python3 -m training.audit --v2 --count 3000
 
 ## 4. 停止與交付
 
-每次保存 `inputs.json`、`mixture.json`、分來源 `metrics.jsonl`、checkpoint、訓練時間與同一組 SFT 後的配對評估。非有限 loss、資料交集或還原不一致直接停。連兩次驗證一般語料 loss 相對 B0 起點惡化超過 5%，先暫停檢查混合與 LR，而非盲目加量。最終依 [04 的配對門檻](04-evaluation.md) 決定是否保留。若 B1/B2 沒贏 A1，就回到直接 SFT；省下的資源補具體錯例。
+每次保存 `inputs.json`、`mixture.json`、分來源 `metrics.jsonl`、checkpoint、訓練時間與同一組 SFT 後的配對評估。非有限 loss、資料交集或還原不一致直接停。連兩次驗證一般語料 loss 相對 B0 起點惡化超過 5%，先暫停檢查混合與 LR，而非盲目加量。最終依 [04 的配對門檻](04-evaluation.zh-TW.md) 決定是否保留。若 B1/B2 沒贏 A1，就回到直接 SFT；省下的資源補具體錯例。
 
 ## 研究依據與邊界
 
