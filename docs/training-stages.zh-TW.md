@@ -74,7 +74,9 @@ D="$PWD/work"
 ```
 
 <a id="cpu"></a>
-## 05 · 評估與 CPU 匯出
+## 05 · 評估與量化部署
+
+先完成訓練，再決定量化配方與部署格式。下例是目前的 GGUF／llama.cpp 路徑，不是啟動訓練的必要條件。
 
 ```bash
 ./kai eval --device cuda --full-run "$D/runs/sft" --output "$D/runs/eval-sft"

@@ -2,7 +2,7 @@
 
 [English](../README.md) · [一般 GPU 容器主線](../README.zh-TW.md)
 
-Kai 是一套可重現的研究訓練流程，目標是改善小型語言模型的台灣繁體中文對話能力，並讓成品能在 CPU 上執行。涵蓋資料清洗與切分、Kaggle 訓練、逐階段評估，以及 GGUF 匯出。這個倉庫提供程式與操作指南，不是預訓練權重或可直接部署的聊天服務。
+Kai 是一套可重現的研究訓練流程，目標是改善小型語言模型的台灣繁體中文對話能力，並讓成品能在 CPU 上執行。涵蓋資料清洗與切分、Kaggle 訓練、逐階段評估，以及量化部署。這個倉庫提供程式與操作指南，不是預訓練權重或可直接部署的聊天服務。
 
 - **先看結果與限制**：下方「已驗證」區分離線通路與尚未完成的完整 2B 實測。
 - **先跑通流程**：從 [雙 T4 單步檢查](#start) 開始；若只想看成品部署，跳到 [CPU 推論](#cpu)。
@@ -10,7 +10,7 @@ Kai 是一套可重現的研究訓練流程，目標是改善小型語言模型�
 
 **預設全量訓練 [Qwen3.5-2B 指令版](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc) 的文字模型。** 1,881,825,088 個參數全部更新，包括共用的詞嵌入／輸出頭、18 層 Gated DeltaNet、6 層完整注意力、MLP 與正規化。不是 LoRA，也不訓練視覺分支或 MTP。
 
-**本頁主線：** [Kaggle 雙 T4 單步](#start) → [繁中 CPT](#cpt) → [SFT](#sft) → [RL](#rl) → [QAT](#qat) → [CPU GGUF](#cpu)
+**本頁主線：** [Kaggle 雙 T4 單步](#start) → [繁中 CPT](#cpt) → [SFT](#sft) → [RL](#rl) → [QAT](#qat) → [量化部署](#cpu)
 
 [Loop Transformer](#loop) 在第一段加 `--architecture loop`，後面自動繼承。共享第 8–11 層、跑兩輪，**24 層權重做 28 次層運算**；匯出時展開成 28 層，讓 llama.cpp 可用獨立快取。要做 dense 對照，首段不加架構參數即可。
 
@@ -20,7 +20,7 @@ Kai 是一套可重現的研究訓練流程，目標是改善小型語言模型�
 | [02 對話](#sft) | 多輪問答 | 自然、聽懂更正，沒有增加臆測 |
 | [03 答題正確率](#rl) | 可精確驗證的問答 | 新題答對率提升，不只訓練分數上升 |
 | [04 低位元品質](#qat) | 代表實際用法的對話 | 同格式下勝過直接量化 |
-| [05 CPU 推論](#cpu) | 選定的完整訓練目錄，不用新資料 | GGUF 實測品質、速度和記憶體合格 |
+| [05 量化部署](#cpu) | 選定的完整訓練目錄，不用新資料 | GGUF 實測品質、速度和記憶體合格 |
 
 > **已驗證**：小型混合注意力 Qwen3.5 在 CPU 離線重播四段全量 Loop Notebook，含真實取樣與更新；另驗證續跑、展開前後 logits、快取解碼、Q4_0 GGUF 載入、生成與測速。**尚未實跑 Kaggle 雙 T4 或完整 2B 權重**，不代表品質、顯存或吞吐已達標。
 
@@ -403,7 +403,7 @@ kaggle kernels push -p runs/job-qat --accelerator NvidiaTeslaT4
 </details>
 
 <a id="cpu"></a>
-## 05 · 匯出並在 CPU 上對話
+## 05 · 量化部署與 CPU 對話
 
 **目的**：讀回通過驗收的全量 checkpoint，必要時展開 Loop，得到可單獨執行的 `kai-q4_0.gguf`。預設保留較高精度的 Q8_0 詞嵌入／輸出頭。
 
@@ -435,7 +435,7 @@ python3 -m pip install -r training/requirements-sft.txt sentencepiece protobuf r
 bash inference/build-cpu runs/llama.cpp
 ```
 
-**3. 匯出 GGUF。** 展開 Loop 層、轉檔、測速，並輸出 Q8_0 對照。
+**3. 匯出量化模型。** 展開 Loop 層、轉檔、測速，並輸出 Q8_0 對照。
 
 ```bash
 python3 -m training.export_cpu --full-run "$RUN" --llama-dir runs/llama.cpp \

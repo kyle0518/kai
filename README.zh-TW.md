@@ -8,7 +8,7 @@
 
 以下以 **[Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹**為例。你可以用自己的文章讓模型熟悉特定文體，也可以用審閱過的對話教它怎麼回答。訓練後，先跟原始模型在同一組題目上比較，再匯出給 [llama.cpp](https://github.com/ggml-org/llama.cpp) 在 CPU 上執行。這個專案提供工具，不附 Kai 成品權重或語料。
 
-![Kai 流程：準備 TXT 或 JSONL，訓練 Qwen3.5-2B，匯出供 CPU 推論的 GGUF](docs/assets/kai-workflow.svg)
+![Kai 流程：準備 TXT 或 JSONL，訓練 Qwen3.5-2B，準備在 CPU 上量化部署](docs/assets/kai-workflow.svg)
 
 ## 快速上手
 
@@ -120,7 +120,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed
 
 Kai 可以讓 Qwen3.5-2B 文字主幹的中段重跑一次。預設重複第 **8–11 層**（層號從 0 起算）：三個 Gated DeltaNet 層加一個完整注意力層。第二輪接收第一輪的隱藏表示，兩輪共用同一份權重。模型仍只有 24 個解碼器層，但每個 token 會經過 28 次層運算。這是加深運算，不是增加可訓練層。
 
-![Loop Transformer：先跑第 0–7 層，共用第 8–11 層重跑一次，再接第 12–23 層。訓練共用權重，匯出 GGUF 則將重跑的層展開。](docs/assets/kai-loop.zh-TW.svg)
+![Loop Transformer：先跑第 0–7 層，共用第 8–11 層重跑一次，再接第 12–23 層。訓練共用權重，現行部署匯出則將重跑的層展開。](docs/assets/kai-loop.zh-TW.svg)
 
 要用 Loop，在**第一個訓練階段**加 `--architecture loop`。以下先做 CPT，再用已準備好的對話資料做 SFT：
 
@@ -133,7 +133,7 @@ Kai 可以讓 Qwen3.5-2B 文字主幹的中段重跑一次。預設重複第 **8
 
 `--init-full` 會繼承上一階段的架構。如果跳過 CPT，可直接用 `--model Qwen/Qwen3.5-2B --architecture loop` 啟動新的 SFT。不能用 `--init-full` 把已完成的 Dense CPT 切換成 Loop。
 
-預設值是 `--architecture-layers 8,9,10,11 --loop-repeats 2 --loop-init damped`。`damped` 只在初始化時縮小重複區塊的注意力與前饋層輸出投影。匯出 GGUF 時會複製重跑的四層，讓每次執行各自保存 KV 快取或 DeltaNet 狀態，**不是壓縮功能**。流程已有小模型測試，正式 2B 的品質及速度仍待驗證。見[架構實驗手冊](docs/architecture-lab.md)。
+預設值是 `--architecture-layers 8,9,10,11 --loop-repeats 2 --loop-init damped`。`damped` 只在初始化時縮小重複區塊的注意力與前饋層輸出投影。現行量化部署使用 GGUF，匯出時會複製重跑的四層，讓每次執行各自保存 KV 快取或 DeltaNet 狀態。這不是壓縮功能，流程目前只做過小模型測試。量化部署在訓練完成後另行處理。見[架構實驗手冊](docs/architecture-lab.md)。
 
 <a id="操作指南"></a>
 ## 詳細指南
@@ -146,10 +146,10 @@ Kai 可以讓 Qwen3.5-2B 文字主幹的中段重跑一次。預設重複第 **8
 | 單卡與多卡 | [怎麼選單卡、雙卡分層或 DDP](docs/multi-gpu.md) |
 | CUDA 訓練加速 | [SDPA 與選用的 FLA 核心](docs/attention.md) |
 | 優化器與學習率 | [各階段預設、Adafactor、AdamW、Muon](docs/optimizers.md#learning-rate) |
-| Loop Transformer | [共享層、接續訓練與 GGUF 匯出](docs/architecture-lab.md) |
+| Loop Transformer | [共享層與接續訓練](docs/architecture-lab.md) |
 | 多 token 預測 | [MTP 開關、權重與續跑](docs/mtp.zh-TW.md) |
 | 備份與續跑 | [Hugging Face 私人備份、限時、重試與下載](docs/time-limits.md) |
-| 評估與部署 | [如何和底模比較](docs/stages/04-evaluation.md) · [GGUF 匯出與 CPU 驗收](docs/training-stages.zh-TW.md#cpu) |
+| 評估與部署 | [如何和底模比較](docs/stages/04-evaluation.md) · [量化部署與 CPU 驗收](docs/training-stages.zh-TW.md#cpu) |
 
 用 `./kai --help` 查看全部入口，或用 `./kai train sft --help` 查看單一階段的參數。後續規劃見[開發路線圖](ROADMAP.md)，過去異動見[變更記錄](CHANGELOG.md)。
 

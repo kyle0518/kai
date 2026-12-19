@@ -8,7 +8,7 @@
 
 The examples use the **text backbone of [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)**. Use your own books to adapt the model to a writing style, or reviewed conversations to teach it how to answer. Compare the result against the unchanged base model before exporting it to [llama.cpp](https://github.com/ggml-org/llama.cpp). This repository contains the tooling, not a pretrained Kai checkpoint or corpus.
 
-![Kai workflow: prepare TXT or JSONL, train Qwen3.5-2B, then export GGUF for CPU inference](docs/assets/kai-workflow.svg)
+![Kai workflow: prepare TXT or JSONL, train Qwen3.5-2B, then prepare it for quantized CPU deployment](docs/assets/kai-workflow.svg)
 
 ## Quick start
 
@@ -120,7 +120,7 @@ Kai reads the base model and revision from the checkpoint; a conflicting overrid
 
 Kai can run the same middle block twice in Qwen3.5-2B’s text backbone. By default, it repeats zero-based layers **8–11** (three Gated DeltaNet layers, then one full-attention layer). The second pass takes the first pass’s hidden states; both passes use the same weights. The model keeps its 24 decoder layers but executes 28 layer passes per token. This adds computational depth, not new trainable layers.
 
-![Loop Transformer: layers 0–7 once, shared layers 8–11 twice, then layers 12–23 once. Training shares weights; GGUF materializes the repeated layers.](docs/assets/kai-loop.svg)
+![Loop Transformer: layers 0–7 once, shared layers 8–11 twice, then layers 12–23 once. Training shares weights; the current deployment exporter materializes the repeated layers.](docs/assets/kai-loop.svg)
 
 Select `--architecture loop` on the **first** training stage. The example starts with CPT and then runs SFT on an already prepared dialogue split:
 
@@ -133,7 +133,7 @@ Select `--architecture loop` on the **first** training stage. The example starts
 
 `--init-full` inherits the architecture. If you skip CPT, start a fresh SFT run with `--model Qwen/Qwen3.5-2B --architecture loop` instead. A dense CPT run cannot switch to Loop via `--init-full`.
 
-The defaults are `--architecture-layers 8,9,10,11 --loop-repeats 2 --loop-init damped`. Damping scales the repeated block’s attention and feed-forward output projections at initialization only. GGUF export makes extra copies of those four layers so each execution has its own KV cache or DeltaNet state. This is not a compression feature. The pipeline is tested on small models; quality and speed on the full 2B model are not yet established. See the [architecture guide](docs/architecture-lab.md).
+The defaults are `--architecture-layers 8,9,10,11 --loop-repeats 2 --loop-init damped`. Damping scales the repeated block’s attention and feed-forward output projections at initialization only. The current quantized deployment path uses GGUF. Its exporter makes extra copies of those four layers so each execution has its own KV cache or DeltaNet state. This does not compress the model, and the pipeline has only been tested on small models. Deployment is a separate step after training. See the [architecture guide](docs/architecture-lab.md).
 
 <a id="guides"></a>
 ## Detailed guides
@@ -146,10 +146,10 @@ The defaults are `--architecture-layers 8,9,10,11 --loop-repeats 2 --loop-init d
 | GPU selection | [Single card, model splitting and DDP](docs/multi-gpu.md) |
 | CUDA acceleration | [SDPA and optional FLA kernels](docs/attention.md) |
 | Optimizer and learning rate | [Defaults by stage, Adafactor, AdamW and Muon](docs/optimizers.md) |
-| Loop Transformer | [Shared layers, stage transfer and GGUF export](docs/architecture-lab.md) |
+| Loop Transformer | [Shared layers and stage transfer](docs/architecture-lab.md) |
 | Optional auxiliary training | [MTP flags, weight and checkpoint compatibility](docs/mtp.md) |
 | Checkpoints | [Private Hub backup, time limits, retry and restore](docs/time-limits.md) |
-| Evaluation and deployment | [Evaluation protocol](docs/stages/04-evaluation.md) · [GGUF export and CPU acceptance](docs/training-stages.zh-TW.md#cpu) (Traditional Chinese) |
+| Evaluation and deployment | [Evaluation protocol](docs/stages/04-evaluation.md) · [Quantized deployment and CPU validation](docs/training-stages.zh-TW.md#cpu) (Traditional Chinese) |
 
 For a command's exact options, run `./kai --help` or `./kai train sft --help`. See the [roadmap](ROADMAP.md) for planned work and the [changelog](CHANGELOG.md) for past changes.
 

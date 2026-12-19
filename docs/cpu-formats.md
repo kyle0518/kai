@@ -1,4 +1,4 @@
-# 2B GGUF 的 CPU 格式比較
+# 2B 量化部署：CPU 格式比較
 
 [原版 2B 的 ARM 實測](baseline.md) · [Kai 成品的匯出與驗收](training-stages.zh-TW.md#cpu)
 
