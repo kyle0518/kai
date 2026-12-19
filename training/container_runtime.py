@@ -70,4 +70,6 @@ def doctor(argv):
         from torch.optim import Adafactor
     except (ImportError, OSError, RuntimeError) as error:
         p.exit(1, f'Training import failed: {error}. Check PyTorch compatibility and run ./kai setup.\n')
-    print('Ready for a one-step smoke run. No model or data was downloaded.')
+    if not hasattr(torch.optim, 'Muon'):
+        print('Optional Muon unavailable in this PyTorch build; Adafactor and AdamW are available.')
+    print('GPU environment checks passed. No model or data was downloaded.')

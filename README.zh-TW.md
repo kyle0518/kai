@@ -53,7 +53,8 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epoch
 | `--epochs`／`--max-steps` | 預設完整跑一輪。要多跑幾輪就調高 `--epochs`；有意提早停才設步數上限。 |
 | `--max-length` | 預設 512 tokens。要學更長的上下文且顯存足夠時調高；若中間運算爆顯存則先調低。 |
 | `--batch-size`／`--gradient-accumulation` | 預設每卡 `1`、累積 `16` 次。先從每卡 `1` 開始，再用累積次數調整每次更新的批次；DDP 要再乘卡數。 |
-| `--learning-rate` | 全量 CPT 預設 `3e-4`。第一次先沿用，改動時用驗證集 loss 比較。 |
+| `--optimizer` | 全量預設 `adafactor`。顯存足夠可選 `muon` 或 `adamw`，見[優化器怎麼選](docs/optimizers.md)。 |
+| `--learning-rate` | 全量 CPT 用 Adafactor 預設 `3e-4`；Muon 或 AdamW 預設 `2e-5`。改動後用同一個驗證集比較。 |
 | `--save-every`／`--resume` | 預設每 50 次更新和結束時寫入 `checkpoint.pt`。續跑時傳入該檔，並用新的 `--output` 目錄。 |
 | `--mtp`／`--no-mtp` | 預設關閉。`--mtp` 會一起訓練輔助預測頭；續跑需維持同樣設定。見 [MTP 說明](docs/mtp.md)。 |
 | `--nproc` | 每卡都放得下完整模型和優化器時才用 DDP。要兩張卡合起來才放得下，請用[雙卡分層](docs/multi-gpu.md)。 |
