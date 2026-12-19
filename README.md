@@ -54,7 +54,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epoch
 | `--max-length` | CPT, SFT and QAT default to **2,048 tokens**. CPT splits longer documents into windows. For [conversation training](docs/training-stages.zh-TW.md#sft), this limit includes the history and the final answer. |
 | `--batch-size` / `--gradient-accumulation` | Defaults: `1` window per GPU and `16` accumulated batches, about 32K supervised tokens per update on one GPU when windows are full. Under DDP, multiply by the number of GPUs. See `metrics.jsonl` for actual token counts. |
 | `--optimizer` | Full training defaults to `adafactor`. Try `muon` or `adamw` if memory allows; see [optimizer settings](docs/optimizers.md). |
-| `--learning-rate` | Full CPT starts at `3e-4` with Adafactor and `2e-5` with Muon or AdamW. Compare changes on the same validation split. |
+| `--learning-rate` | Full CPT defaults to `3e-4` as the Adafactor relative cap, or `2e-5` with Muon/AdamW. See [defaults by stage](docs/optimizers.md#learning-rate). |
 | `--save-every` / `--resume` | Overwrite the rolling `checkpoint.pt` every 50 updates and at the end. To resume, pass the checkpoint and choose a new `--output` directory. |
 | `--mtp` / `--no-mtp` | Off by default. Use `--mtp` to train the auxiliary prediction head; keep the same setting when resuming. See [MTP settings](docs/mtp.md). |
 | `--nproc` | Use single-node DDP only if the full model and optimizer fit on each GPU. If they fit only across two GPUs, see [two-GPU layer splitting](docs/multi-gpu.md). |
