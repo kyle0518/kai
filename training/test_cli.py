@@ -90,6 +90,26 @@ class EntryTests(unittest.TestCase):
         self.assertGreater(manifest['files']['train']['rows'], 0)
         self.command('prepare', 'cpt', '--smoke', '--output', 'my split', success=False)
 
+    def test_clean_requires_an_explicit_txt_folder(self):
+        ignored = self.work / 'data/zh-tw/raw'
+        ignored.mkdir(parents=True)
+        picked = self.work / '我的 語料'
+        picked.mkdir()
+        text = ('清晨的海風穿過窗邊，旅人慢慢走進市場。\n'
+                '遠處的漁船靠岸，碼頭上的人忙著整理貨物。\n'
+                '店家把新鮮水果排進木箱，等第一批客人來。')
+        (ignored / '不該讀.txt').write_text(text, encoding='utf-8')
+        (picked / '選定來源.txt').write_text(text, encoding='utf-8')
+        output = self.work / 'chosen.jsonl'
+        failed = self.command('clean', '--output', str(output), success=False)
+        self.assertIn('--input is required', failed.stderr)
+        self.assertFalse(output.exists())
+
+        self.command('clean', '--input', str(picked), '--output', str(output))
+        rows = [json.loads(line) for line in output.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual([row['doc_id'] for row in rows], ['選定來源'])
+        self.command('clean', '--check', '--output', str(output))
+
     def test_setup_constraints_and_cpu_refusal(self):
         calls = []
         def spy(argv, check):
@@ -148,7 +168,7 @@ class EntryTests(unittest.TestCase):
         ]
         for name, content in sources:
             (raw / f'{name}.txt').write_text(content, encoding='utf-8')
-        self.command('clean', '--output', 'data/corpus.jsonl')
+        self.command('clean', '--input', str(raw), '--output', 'data/corpus.jsonl')
         self.command('prepare', 'cpt', '--input', 'data/corpus.jsonl',
                      '--output', 'data/cpt', '--license', 'synthetic test fixtures')
         base = ['train', 'cpt', '--data', 'data/cpt', '--device', 'cpu', '--model', 'tiny',
@@ -205,7 +225,7 @@ class EntryTests(unittest.TestCase):
         for title, paragraphs in stories:
             (raw / f'{title}.txt').write_text('\n'.join(line * 20 for line in paragraphs),
                                              encoding='utf-8')
-        self.command('clean', '--output', 'data/corpus.jsonl')
+        self.command('clean', '--input', str(raw), '--output', 'data/corpus.jsonl')
         self.command('prepare', 'cpt', '--input', 'data/corpus.jsonl',
                      '--output', 'data/cpt', '--license', 'synthetic test fixtures')
         tok = qwen.load_tokenizer(str(self.work / 'tiny'))

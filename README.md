@@ -51,10 +51,10 @@ Replace `kai-training` with your private project name.
 
 ### 2. Prepare your data
 
-Create `data/zh-tw/raw/` and put at least two independent UTF-8 books or articles there, one `.txt` file each. From the repository root, run:
+Put at least two independent UTF-8 books or articles in a folder of your choice, one `.txt` file each. Replace `--input` below with that folder’s actual path. Kai does not choose an input folder automatically.
 
 ```bash
-./kai clean --output data/corpus.jsonl
+./kai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl
 ```
 
 Split the cleaned corpus. Replace the `--license` example with your data’s actual source, version, and training permission.

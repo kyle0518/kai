@@ -9,7 +9,7 @@ STAGES = ('cpt', 'sft', 'rl', 'qat')
 COMMANDS = {
     'setup': 'install pinned training dependencies without replacing the installed PyTorch',
     'doctor': 'check imports, CUDA visibility, memory and a small backward pass',
-    'clean': 'turn a directory of Traditional Chinese TXT files into CPT JSONL',
+    'clean': 'clean your TXT folder: clean --input TXT_DIR --output JSONL',
     'prepare': 'prepare or verify a split: prepare {cpt,sft,rl,qat} [options]',
     'smoke': 'run one full dense SFT update using synthetic examples',
     'train': 'train a stage: train {cpt,sft,rl,qat} --data DIR --output NEW_DIR [options]',

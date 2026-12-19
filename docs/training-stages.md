@@ -9,12 +9,12 @@ The first run needs `--model`. Hub weights are pinned to an exact commit. For lo
 <a id="cpt"></a>
 ## 01 · Continued pretraining (CPT): Taiwan Traditional Chinese text
 
-**Data:** Use one UTF-8 TXT file per book or article, at least two independent source families, and unique filenames. Put files you have permission to train on in `data/zh-tw/raw/`. Record the real source, version and training permission:
+**Data:** Use one UTF-8 TXT file per book or article, at least two independent source families, and unique filenames. Keep files you have permission to train on in a folder of your choice and pass its actual path as `--input`. Record the real source, version and training permission:
 
 ```bash
 D="$PWD/work"
 RIGHTS='replace with actual source, version and training permission'
-./kai clean --input data/zh-tw/raw --output data/books.jsonl --manifest data/books-clean.json
+./kai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
 ./kai prepare cpt --input data/books.jsonl --license "$RIGHTS" --output data/cpt
 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output "$D/runs/cpt" \
   --epochs 1
