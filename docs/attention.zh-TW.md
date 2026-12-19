@@ -19,7 +19,8 @@ Kai 的 Qwen3.5-2B 包含 **6 層完整注意力**和 **18 層 Gated DeltaNet**�
 這條路徑加速的是**線性注意力與因果卷積**，不是上面的 SDPA。`./kai doctor` 和 CUDA 訓練預設都會檢查本機可用核心；能通過 CUDA 前向及反向才自動啟用，否則會印出原因並使用 PyTorch 參考路徑。不會自動下載或安裝套件。要讓本機可用，可在支援的 CUDA 環境中保留 Kai 的 PyTorch 版本，再安裝相容核心。使用與 PyTorch、CUDA 和 Python 相符的 causal-conv1d wheel；若上游未提供，從原始碼編譯需要相符的 CUDA toolkit（含 `nvcc`）。
 
 ```bash
-uv pip install --torch-backend=auto -r requirements.txt 'flash-linear-attention[cuda]==0.6.2'
+torch_backend=$(python -c 'import torch; print("cu" + torch.version.cuda.replace(".", ""))')
+uv pip install --torch-backend="$torch_backend" -r requirements.txt 'flash-linear-attention[cuda]==0.6.2'
 uv pip install setuptools wheel packaging ninja
 uv pip install --no-build-isolation 'causal-conv1d==1.7.0'
 ./kai doctor --require-gdn-kernels

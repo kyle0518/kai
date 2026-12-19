@@ -19,7 +19,8 @@ With the default `--attention-backend auto`, CUDA training uses SDPA without a s
 This path accelerates **linear attention and causal convolution**, not SDPA. By default, `./kai doctor` and CUDA training probe the locally available kernels. If the CUDA forward and backward checks pass, Kai enables them automatically; otherwise it prints why and falls back to the PyTorch reference path. Kai does not install or download kernels automatically. In a supported CUDA environment, keep the pinned PyTorch version and install compatible local packages. Match the causal-conv1d wheel to PyTorch, CUDA and Python. Building from source requires a matching CUDA toolkit, including `nvcc`.
 
 ```bash
-uv pip install --torch-backend=auto -r requirements.txt 'flash-linear-attention[cuda]==0.6.2'
+torch_backend=$(python -c 'import torch; print("cu" + torch.version.cuda.replace(".", ""))')
+uv pip install --torch-backend="$torch_backend" -r requirements.txt 'flash-linear-attention[cuda]==0.6.2'
 uv pip install setuptools wheel packaging ninja
 uv pip install --no-build-isolation 'causal-conv1d==1.7.0'
 ./kai doctor --require-gdn-kernels

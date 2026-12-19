@@ -135,6 +135,20 @@ class EntryTests(unittest.TestCase):
         self.assertNotIn('Traceback', result.stderr)
         self.assertFalse((self.work / 'clash.jsonl').exists())
 
+    def test_setup_and_doctor_explain_the_old_system_python(self):
+        for operation in (runtime.setup, runtime.doctor):
+            err = io.StringIO()
+            with (self.subTest(operation=operation.__name__), redirect_stderr(err),
+                  patch.object(runtime.sys, 'version_info', (3, 10, 12)),
+                  patch.object(runtime.sys, 'executable', '/usr/bin/python3'),
+                  patch.object(runtime, 'version') as package_probe):
+                with self.assertRaises(SystemExit) as caught:
+                    operation([])
+                self.assertEqual(caught.exception.code, 1)
+                self.assertIn('Python 3.10.12 (/usr/bin/python3)', err.getvalue())
+                self.assertIn('bash training/setup-uv.sh', err.getvalue())
+                package_probe.assert_not_called()
+
     def test_setup_constraints_and_cpu_refusal(self):
         calls = []
         def spy(argv, check):

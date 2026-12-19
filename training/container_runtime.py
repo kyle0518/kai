@@ -8,12 +8,21 @@ import sys
 from tempfile import TemporaryDirectory
 
 REQ = Path(__file__).with_name('requirements-sft.txt')
+UV_SETUP_HINT = 'From the Kai checkout, run bash training/setup-uv.sh, then source .venv/bin/activate.'
+
+
+def check_python(parser):
+    if sys.version_info[:2] < (3, 11):
+        found = '.'.join(str(n) for n in sys.version_info[:3])
+        parser.exit(1, f'Python {found} ({sys.executable}) is too old: the pinned training '
+                       f'dependencies need Python 3.11 or newer. {UV_SETUP_HINT}\n')
 
 
 def setup(argv):
     p = argparse.ArgumentParser(prog='kai setup', description=__doc__)
     p.add_argument('--wheelhouse', type=Path, help='optional local wheels; disables the package index')
     args = p.parse_args(argv)
+    check_python(p)
     try:
         installed = version('torch')
         import torch
@@ -26,8 +35,12 @@ def setup(argv):
         constraint = Path(tmp) / 'torch.txt'
         constraint.write_text(f'torch==={installed}\n', encoding='utf-8')
         source = ['--no-index', '--find-links', str(args.wheelhouse)] if args.wheelhouse else []
-        subprocess.run([sys.executable, '-m', 'pip', 'install', *source, '-c', str(constraint),
-                        '-r', str(REQ)], check=True)
+        try:
+            subprocess.run([sys.executable, '-m', 'pip', 'install', *source, '-c', str(constraint),
+                            '-r', str(REQ)], check=True)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            p.exit(1, f'Could not install the training packages with {sys.executable}: {exc}. '
+                      f'{UV_SETUP_HINT}\n')
     print(f'Installed training dependencies; kept torch {installed}. Next: ./kai doctor')
 
 
@@ -38,13 +51,14 @@ def doctor(argv):
     p = argparse.ArgumentParser(prog='kai doctor', description='Check the actual training Python and visible GPUs.')
     add_gdn_options(p)
     args = p.parse_args(argv)
+    check_python(p)
     if args.require_gdn_kernels and args.gdn_kernels == 'off':
         p.error('--require-gdn-kernels cannot be combined with --gdn-kernels off')
     print(f'Python: {sys.version.split()[0]} ({sys.executable})', flush=True)
     try:
         import torch
     except (ImportError, OSError) as error:
-        p.exit(1, f'Cannot import PyTorch: {error}. Install CUDA-enabled PyTorch in the active environment.\n')
+        p.exit(1, f'Cannot import PyTorch: {error}. {UV_SETUP_HINT}\n')
     print(f'PyTorch: {torch.__version__}; CUDA build: {torch.version.cuda}', flush=True)
     if int(os.environ.get('WORLD_SIZE', '1')) != 1:
         p.exit(1, 'Run doctor once before launching DDP workers.\n')
@@ -82,13 +96,13 @@ def doctor(argv):
         except PackageNotFoundError:
             found = 'missing'
         if found != expected:
-            p.exit(1, f'{name}: expected {expected}, got {found}. Run ./kai setup in this environment.\n')
+            p.exit(1, f'{name}: expected {expected}, got {found}. {UV_SETUP_HINT}\n')
     try:
         from transformers import Qwen3_5ForCausalLM
         from peft import PeftModel
         from torch.optim import Adafactor
     except (ImportError, OSError, RuntimeError) as error:
-        p.exit(1, f'Training import failed: {error}. Check PyTorch compatibility and run ./kai setup.\n')
+        p.exit(1, f'Training import failed: {error}. {UV_SETUP_HINT}\n')
     if not hasattr(torch.optim, 'Muon'):
         print('Optional Muon unavailable in this PyTorch build; Adafactor and AdamW are available.')
     print('GPU environment checks passed. Training will recheck and select local kernels automatically. '

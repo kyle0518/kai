@@ -1,0 +1,89 @@
+"""Cover the README setup plumbing without downloading a wheel or requiring a GPU."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+import venv
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@unittest.skipUnless(sys.platform == 'linux', 'Linux setup')
+class UVSetupTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix='kai uv ')))
+        (self.root / 'training').mkdir()
+        shutil.copy(ROOT / 'training/setup-uv.sh', self.root / 'training')
+        shutil.copy(ROOT / 'requirements.txt', self.root)
+        self.bin = self.root / 'bin'
+        self.bin.mkdir()
+        self.trace = self.root / 'uv.log'
+        self.fake('uv', """printf '%s\\n' "$*" >> "$TRACE"
+if [ "$1" = venv ]; then "$TEST_PYTHON" -m venv --without-pip "$4"; fi
+""")
+        self.fake('nvidia-smi', """[ "${CUDA_RESULT:-}" != fail ] || exit 9
+printf '| NVIDIA-SMI 570.00  Driver Version: 570.00   CUDA Version: %s |\\n' "$CUDA_RESULT"
+""")
+        self.env = {**os.environ, 'PATH': str(self.bin) + os.pathsep + os.environ['PATH'],
+                    'TEST_PYTHON': sys.executable, 'TRACE': str(self.trace)}
+
+    def fake(self, name, body):
+        path = self.bin / name
+        path.write_text('#!/bin/sh\n' + body, encoding='utf-8')
+        path.chmod(0o755)
+
+    def run_setup(self, driver, *args):
+        return subprocess.run(['bash', str(self.root / 'training/setup-uv.sh'), *args],
+                              cwd=self.bin, env={**self.env, 'CUDA_RESULT': driver},
+                              text=True, capture_output=True)
+
+    @unittest.skipUnless(sys.version_info[:2] == (3, 12), 'installer targets Python 3.12')
+    def test_picks_published_wheel_and_installs_into_the_checkout(self):
+        for driver, backend, args in [('12.8', 'cu126', ()), ('12.9', 'cu126', ()),
+                                      ('13.2', 'cu130', ()), ('fail', 'cpu', ('--cpu',))]:
+            with self.subTest(driver=driver):
+                result = self.run_setup(driver, *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('source .venv/bin/activate', result.stdout)
+                last = self.trace.read_text().splitlines()[-1]
+                self.assertIn(f'--python .venv/bin/python --torch-backend={backend}', last)
+                self.assertTrue(last.endswith('+' + backend))
+        self.assertEqual(self.trace.read_text().count('venv --python 3.12 .venv'), 1)
+        activated = subprocess.check_output(
+            ['bash', '-c', 'source .venv/bin/activate && python -c "import sys; print(sys.prefix)"'],
+            cwd=self.root, env=self.env, text=True).strip()
+        self.assertEqual(Path(activated), self.root / '.venv')
+
+    def test_gpu_failures_and_broken_venv_do_not_install_anything(self):
+        for driver, msg in [('12.5', 'CUDA 12.6 or newer'), ('N/A', 'did not report a CUDA version'),
+                            ('fail', 'Cannot see an NVIDIA GPU')]:
+            with self.subTest(driver=driver):
+                result = self.run_setup(driver)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(msg, result.stderr)
+        old = self.root / '.venv'
+        old.mkdir()
+        (old / 'keep-me').touch()
+        result = self.run_setup('12.8')
+        self.assertIn('not a working Python 3.12 environment', result.stderr)
+        self.assertTrue((old / 'keep-me').exists())
+        self.assertFalse(self.trace.exists())
+
+    def test_public_launcher_prefers_checkout_venv_in_a_new_shell(self):
+        shutil.copy(ROOT / 'kai', self.root)
+        (self.root / 'training/cli.py').write_text(
+            'import sys\ndef main(**kwargs): print(sys.prefix)\n', encoding='utf-8')
+        venv.EnvBuilder(with_pip=False).create(self.root / '.venv')
+        env = {key: val for key, val in self.env.items() if key not in ('CONDA_PREFIX', 'VIRTUAL_ENV')}
+        executable = sys._base_executable
+        output = subprocess.check_output([executable, str(self.root / 'kai')], cwd=self.bin,
+                                         env=env, text=True)
+        self.assertEqual(Path(output.strip()), self.root / '.venv')
+        venv.EnvBuilder(with_pip=False).create(self.root / 'external')
+        output = subprocess.check_output(
+            [str(self.root / 'external/bin/python'), str(self.root / 'kai')], cwd=self.bin, env=env,
+            text=True)
+        self.assertEqual(Path(output.strip()), self.root / 'external')
