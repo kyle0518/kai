@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Raised the GPU Linux / CPU CPT default to 2,048 tokens per window; kept the default batch accumulation and uncapped one-epoch run. SFT, QAT, RL and hosted TPU defaults are unchanged.
+
 - Added optional Muon and AdamW for full CPT, SFT and QAT on CPU/CUDA, keeping Adafactor as the default. Muon uses AdamW for parameters outside hidden Linear weights.
 
 - Added optional training of the original Qwen3.5 predictor with `--mtp` / `--no-mtp` and a configurable auxiliary loss weight.
