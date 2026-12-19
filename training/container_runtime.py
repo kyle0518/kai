@@ -41,13 +41,13 @@ def doctor(argv):
         p.exit(1, f'Cannot import PyTorch: {error}. Start with a CUDA PyTorch image.\n')
     print(f'PyTorch: {torch.__version__}; CUDA build: {torch.version.cuda}', flush=True)
     if int(os.environ.get('WORLD_SIZE', '1')) != 1:
-        p.exit(1, 'Use one process; do not launch this trainer with torchrun.\n')
+        p.exit(1, 'Run doctor once before launching DDP workers.\n')
     if not torch.cuda.is_available():
         p.exit(1, 'CUDA unavailable. Check the NVIDIA driver, GPU container runtime and device allocation.\n')
     count = torch.cuda.device_count()
     if count > 2:
-        print('Full training uses the first two visible GPUs; use CUDA_VISIBLE_DEVICES to select one or two.')
-    for i in range(min(count, 2)):
+        print('Default full training splits across two GPUs; use train ... --nproc N for N data-parallel GPUs.')
+    for i in range(count):
         free, total = torch.cuda.mem_get_info(i)
         x = torch.ones((16, 16), device=f'cuda:{i}', requires_grad=True)
         (x @ x).mean().backward()

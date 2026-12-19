@@ -63,7 +63,7 @@ def create(args, dtype, device, hardware):
     model = qwen.load_model(args.model, args.revision, dtype=torch.float32)
     model.requires_grad_(True)
     settings = args.architecture_config
-    count = min(torch.cuda.device_count(), 2) if device.type == 'cuda' else 1
+    count = min(torch.cuda.device_count(), 2) if device.type == 'cuda' and device.index is None else 1
     split, memory = plan(model, count, settings)
     parts = []
     for i, (static, temporary) in enumerate(memory):
@@ -71,12 +71,13 @@ def create(args, dtype, device, hardware):
                     end_layer=split if not i else len(model.model.layers),
                     parameters_gradients_state_bytes=static, largest_update_bytes=temporary)
         if device.type == 'cuda':
-            torch.cuda.reset_peak_memory_stats(i)
-            free, total = torch.cuda.mem_get_info(i)
-            part.update(device=f'cuda:{i}', free_bytes=free, total_bytes=total)
+            gpu = device.index if device.index is not None else i
+            torch.cuda.reset_peak_memory_stats(gpu)
+            free, total = torch.cuda.mem_get_info(gpu)
+            part.update(device=f'cuda:{gpu}', free_bytes=free, total_bytes=total)
             if static + temporary >= free:
-                raise RuntimeError(f'cuda:{i} cannot hold the FP32 full-training state and largest '
-                                   'Adafactor update. Use two T4s or a larger GPU; no LoRA fallback.')
+                raise RuntimeError(f'cuda:{gpu} cannot hold the FP32 full-training state and largest '
+                                   'Adafactor update. Use a larger GPU or two-way layer splitting without DDP; no LoRA fallback.')
         parts.append(part)
     if settings['architecture'] == 'loop':
         apply_architecture(model, 'loop', settings['layers'], settings['repeats'])
