@@ -14,6 +14,7 @@ import shutil
 from tempfile import TemporaryDirectory
 
 from . import prepare_sft, prepare_stage
+from .architecture_config import ARCHITECTURES
 
 ROOT = Path(__file__).resolve().parents[1]
 CODE_FILE = 'kai-training.ipynb'
@@ -22,7 +23,7 @@ ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTesla
 # Do not package .git, auth files, fixtures, notebooks, arbitrary input data, or user outputs.
 RUNTIME = (
     'training/timebox.py', 'training/arguments.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/mtp.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/rl.py', 'training/qat.py',
-    'training/kaggle_job.py', 'training/architecture.py', 'training/architecture_config.py',
+    'training/kaggle_job.py', 'training/architecture.py', 'training/architecture_config.py', 'training/loop_res.py',
     'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
     'training/requirements-sft.txt', 'training/sft.py', 'training/train.py', 'training/sft_seed.json', 'training/zh_tw.py',
     'evaluation/engine.py', 'evaluation/grading.py', 'evaluation/profiles.py',
@@ -385,7 +386,7 @@ def main(argv=None):
     nb.add_argument('--no-install', action='store_true', help='trust preinstalled runtime dependencies')
     nb.add_argument('--wheelhouse', help='mounted folder of compatible dependencies for offline install')
     nb.add_argument('--evaluate', action='store_true', help='include paired Qwen evaluation on CUDA only')
-    nb.add_argument('--architecture', choices=('dense', 'loop', 'moe'),
+    nb.add_argument('--architecture', choices=ARCHITECTURES,
                     help='fresh full jobs default to dense, later stages inherit their parent architecture')
     nb.add_argument('--architecture-layers', help='comma-separated zero-based text layer indices')
     nb.add_argument('--loop-repeats', type=int, help='number of visits to the shared Loop block')

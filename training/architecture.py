@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .architecture_config import architecture_settings
+from .architecture_config import RECURRENT, architecture_settings
 
 ROUTER = 'kai_router'
 BALANCE_WEIGHT = 0.01
@@ -62,6 +62,10 @@ class LoopBackbone(nn.Module):
             masks = {'full_attention': create_causal_mask(**args),
                      'linear_attention': create_recurrent_attention_mask(**args)}
         rotary = self.rotary_emb(x, position_ids)
+        x = self._run(x, rotary, masks, text_pos, kwargs)
+        return BaseModelOutputWithPast(last_hidden_state=self.norm(x.to(self.norm.weight.device)))
+
+    def _run(self, x, rotary, masks, text_pos, kwargs):
         # Copy masks and RoPE tensors once per device, not once per logical visit.
         context = {x.device: (rotary, masks, text_pos)}
         for slot in self.schedule:
@@ -75,7 +79,7 @@ class LoopBackbone(nn.Module):
             x = layer(x.to(target), position_embeddings=pos,
                       attention_mask=attention[self.config.layer_types[slot]],
                       position_ids=ids, cache=None, use_cache=False, **kwargs)
-        return BaseModelOutputWithPast(last_hidden_state=self.norm(x.to(self.norm.weight.device)))
+        return x
 
 
 @torch.no_grad()
@@ -144,8 +148,12 @@ def apply_architecture(base, architecture='dense', layers=None, repeats=None, ex
     layers = settings['layers']
     if layers[-1] >= len(decoder.layers):
         raise ValueError(f'architecture layer {layers[-1]} outside {len(decoder.layers)} decoder layers')
-    if architecture == 'loop':
-        base.model = LoopBackbone(decoder, loop_schedule(len(decoder.layers), layers, settings['repeats']))
+    if architecture in RECURRENT:
+        if architecture == 'loopres':
+            from .loop_res import LoopResBackbone
+            base.model = LoopResBackbone(decoder, layers, settings['repeats'])
+        else:
+            base.model = LoopBackbone(decoder, loop_schedule(len(decoder.layers), layers, settings['repeats']))
         base.config.use_cache = False
         if base.generation_config is not None:
             base.generation_config.use_cache = False
