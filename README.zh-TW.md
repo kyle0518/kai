@@ -51,7 +51,7 @@ export WANDB_PROJECT=kai-training  # PROJECT
 
 ### 2. 準備資料
 
-把至少兩份不同來源的 UTF-8 書籍或文章放進你選的資料夾，一本或一篇一個 `.txt` 檔。把下方 `--input` 換成該資料夾的實際路徑；Kai 不會自動選擇資料夾。
+把至少兩份不同來源的 UTF-8 書籍或文章放進你選的資料夾，一本或一篇一個 `.txt` 檔。把下方 `--input` 換成該資料夾的實際路徑；Kai 不會自動選擇資料夾。掃描會進入子資料夾，但會跳過 `.venv`、`.git` 等環境與快取目錄。若 TXT 檔名重複，會列出所有衝突檔的完整路徑。
 
 ```bash
 ./kai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl

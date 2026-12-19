@@ -14,6 +14,8 @@
 
 每本書或每篇文章用一個檔案，放進你選的資料夾，再用 `--input` 指定實際路徑。檔名不能重複，至少準備兩個獨立家族，不要把多本書合成一個檔案。
 
+Kai 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、`venv`、`.conda`、`.tox`、`.nox`、`node_modules`、`__pycache__`、`.cache`、`.pytest_cache`、`.mypy_cache`、`.ruff_cache` 這些目錄。檔名去掉副檔名後會成為 `doc_id` 和 `family_id`，所以即使檔案位於不同子資料夾，檔名也不能重複。若有衝突，Kai 會先列出完整路徑，不會寫出結果。
+
 ```bash
 ./kai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
 ./kai prepare cpt --input data/books.jsonl --license 'source/version/training permission' --output data/cpt

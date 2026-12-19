@@ -174,8 +174,29 @@ class BuildTests(unittest.TestCase):
             self.build()
         (self.root / 'out.jsonl').unlink()
         self.doc('戊.txt', ['重複檔名。', '第二段。', '第三段。'], folder=self.raw / 'nested')
-        with self.assertRaisesRegex(ValueError, 'Duplicate document names'):
+        self.doc('戊.txt', ['再一份正文。', '第二段。', '第三段。'], folder=self.raw / 'nested/deeper')
+        self.doc('己.txt', ['一段正文。', '第二段。', '第三段。'])
+        self.doc('己.txt', ['再一份正文。', '第二段。', '第三段。'], folder=self.raw / 'nested')
+        with self.assertRaisesRegex(ValueError, 'Duplicate document names') as caught:
             self.build()
+        for name in ('戊.txt', 'nested/戊.txt', 'nested/deeper/戊.txt', '己.txt', 'nested/己.txt'):
+            self.assertIn(str(self.raw / name), str(caught.exception))
+        self.assertFalse((self.root / 'out.jsonl').exists())
+
+    def test_only_environment_directory_names_are_excluded_at_every_depth(self):
+        paragraphs = ['一段正文。', '第二段正文。', '第三段正文。']
+        for name in ('.venv', '.git', 'venv', '.conda', '.tox', '.nox', '.hg', '.svn',
+                     'node_modules', '__pycache__', '.cache', '.pytest_cache',
+                     '.mypy_cache', '.ruff_cache'):
+            self.doc('讀者.txt', paragraphs, folder=self.raw / '卷一' / name / 'deeper')
+        self.doc('讀者.txt', paragraphs, folder=self.raw / '卷一' / 'venv-notes')
+        self.doc('第二篇.txt', paragraphs, folder=self.raw / '.正文')
+        report = self.build()
+        rows = [json.loads(line) for line in (self.root / 'out.jsonl').read_text(
+            encoding='utf-8').splitlines()]
+        self.assertEqual(report['files'], 2)
+        self.assertEqual({Path(row['source']) for row in rows},
+                         {Path('卷一/venv-notes/讀者.txt'), Path('.正文/第二篇.txt')})
 
     def test_only_the_given_rules_apply(self):
         own = self.root / 'own.txt'

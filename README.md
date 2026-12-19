@@ -51,7 +51,7 @@ Replace `kai-training` with your private project name.
 
 ### 2. Prepare your data
 
-Put at least two independent UTF-8 books or articles in a folder of your choice, one `.txt` file each. Replace `--input` below with that folder’s actual path. Kai does not choose an input folder automatically.
+Put at least two independent UTF-8 books or articles in a folder of your choice, one `.txt` file each. Replace `--input` below with that folder’s actual path. Kai does not choose an input folder automatically. It searches subfolders but skips environment and cache directories such as `.venv` and `.git`. If TXT filenames clash, Kai lists their full paths.
 
 ```bash
 ./kai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl
