@@ -1,6 +1,6 @@
 # 訓練階段與驗收
 
-[首頁](../README.zh-TW.md) · [資料格式](data-formats.md) · [多卡選擇](multi-gpu.md) · [限時訓練與私人 HF 備份](time-limits.md) · [多 token 預測開關](mtp.md)
+[首頁](../README.zh-TW.md) · [資料格式](data-formats.md) · [多卡選擇](multi-gpu.md) · [限時訓練與私人 HF 備份](time-limits.md) · [多 token 預測（MTP）](mtp.zh-TW.md)
 
 以下指令從 checkout 執行。將資料與訓練結果放在可長期保存的磁碟。
 

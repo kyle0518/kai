@@ -1,5 +1,7 @@
 # Multi-token prediction (MTP)
 
+[English homepage](../README.md) · [繁體中文](mtp.zh-TW.md)
+
 The default remains text-only next-token training. Enable the pretrained auxiliary predictor explicitly on a full-parameter CPT, SFT, or QAT run:
 
 ```bash
@@ -8,7 +10,7 @@ The default remains text-only next-token training. Enable the pretrained auxilia
 ./kai smoke --mtp --output runs/mtp-smoke
 ```
 
-Use `--no-mtp` to disable (also the default). A new stage can choose differently; exact checkpoint resume requires the same MTP configuration. With MTP enabled the checkpoint contains the trained branch. A new enabled stage whose parent omitted MTP initializes the branch from the **official pretrained weights**, not random parameters. When disabled, only the main text weights are loaded and trained.
+`--mtp` and `--no-mtp` are the two settings of the same switch. Omitting both leaves it off. `--no-mtp` makes that choice explicit in a script or experiment configuration. A new stage can choose differently; exact checkpoint resume requires the same setting and, when enabled, the same `--mtp-weight`. With MTP enabled the checkpoint contains the trained branch. A new enabled stage whose parent omitted MTP initializes the branch from the **official pretrained weights**, not random parameters. When disabled, only the main text weights are loaded and trained.
 
 The pinned 2B checkpoint has 15 BF16 `mtp.*` tensors (60,828,160 parameters, excluding the shared embeddings and output head). Their names and shapes were checked against the published safetensors header. The implementation loads these official auxiliary weights, shares the original token embedding and LM head, and uses the one additional full-attention layer. For the token at t, MTP combines the trunk hidden state at t and the teacher-forced embedding at t+1 to predict t+2. It uses causal attention at shifted positions. CPT and answer-only SFT use the existing target mask; the first supervised target is excluded from the auxiliary loss, and neither prompt/history nor padding contributes. The joint training objective is
 
