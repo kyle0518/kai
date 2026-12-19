@@ -1,4 +1,4 @@
-# Install the appropriate PyTorch build first (see docs/kaggle-sft.md).
+# Use ./kai setup inside an image with CUDA-enabled PyTorch already installed.
 transformers==5.27.1
 tokenizers==0.23.3
 peft==0.22.0
