@@ -56,7 +56,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epoch
 | `--optimizer` | 全量預設 `adafactor`。顯存足夠可選 `muon` 或 `adamw`，見[優化器怎麼選](docs/optimizers.md)。 |
 | `--learning-rate` | 全量 CPT 的 Adafactor 相對步長上限是 `3e-4`，Muon／AdamW 則用 `2e-5`。見[各階段預設](docs/optimizers.md#learning-rate)。 |
 | `--save-every`／`--resume` | 預設每 50 次更新和結束時寫入 `checkpoint.pt`。續跑時傳入該檔，並用新的 `--output` 目錄。 |
-| `--mtp`／`--no-mtp` | 預設關閉。`--mtp` 會一起訓練輔助預測頭；續跑需維持同樣設定。見 [MTP 說明](docs/mtp.md)。 |
+| `--mtp`／`--no-mtp` | 兩者是同一個開關：`--mtp` 開啟輔助預測，`--no-mtp` 明確關閉（也是預設）。見 [MTP 開關與權重](docs/mtp.zh-TW.md)。 |
 | `--nproc` | 每卡都放得下完整模型和優化器時才用 DDP。要兩張卡合起來才放得下，請用[雙卡分層](docs/multi-gpu.md)。 |
 
 訓練進度看 `runs/cpt/metrics.jsonl`，訓練前後的驗證 loss 看 `runs/cpt/summary.json`。GPU 有使用時限時，可參考[限時訓練與 checkpoint 備份](docs/time-limits.md)。
