@@ -52,6 +52,7 @@ class InheritedModel(unittest.TestCase):
         self.model = self.root/'tiny'
         self.enterContext(patch.dict(os.environ, HF_HUB_OFFLINE='1'))
         os.environ.pop('KAI_HF_REPO',None)
+        os.environ.pop('HF_CHECKPOINT_REPO',None)
         self.addCleanup(torch.set_num_threads, torch.get_num_threads())
         torch.set_num_threads(1)
         tiny_model(self.model)

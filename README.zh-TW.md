@@ -33,7 +33,7 @@ uv pip install --torch-backend=auto -r requirements.txt
 
 ```bash
 hf auth login
-export KAI_HF_REPO=OWNER/PRIVATE_MODEL_REPO
+export HF_CHECKPOINT_REPO=OWNER/PRIVATE_MODEL_REPO
 ```
 
 之後 CPT、SFT、RL、QAT 正常完成時會備份各自的 checkpoint。Hugging Face 按階段保留最新檔，單次略過備份可加 `--no-hf-upload`。
@@ -43,8 +43,8 @@ export KAI_HF_REPO=OWNER/PRIVATE_MODEL_REPO
 ```bash
 uv pip install -r training/requirements-wandb.txt
 wandb login
-export KAI_WANDB_PROJECT=kai-training  # PROJECT
-# export KAI_WANDB_ENTITY=YOUR_TEAM
+export WANDB_PROJECT=kai-training  # PROJECT
+# export WANDB_ENTITY=YOUR_TEAM
 ```
 
 把 `kai-training` 換成你的私人專案名稱。
@@ -66,7 +66,7 @@ export KAI_WANDB_PROJECT=kai-training  # PROJECT
 
 ### 3. 啟動訓練：LoopRes
 
-用固定版本的 Qwen3.5-2B-Base 啟動 Kai 的全量正文續訓（CPT）。下面用單卡跑一輪；若上面已設好 `KAI_HF_REPO`，完訓後會自動備份 checkpoint。
+用固定版本的 Qwen3.5-2B-Base 啟動 Kai 的全量正文續訓（CPT）。下面用單卡跑一輪；若上面已設好 `HF_CHECKPOINT_REPO`，完訓後會自動備份 checkpoint。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B-Base \
@@ -93,9 +93,9 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B-Base \
 | `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。 |
 | `--split-model` | 關閉，預設用一張卡 | 單卡放不下完整模型時，加 `--split-model` 把一份模型分到前兩張可見 GPU。 |
 | `--nproc` | 不設定，不啟用 DDP | 每張卡都放得下完整模型、想提高吞吐時，加 `--nproc 2`。不能和 `--split-model` 一起用。見[多卡指南](docs/multi-gpu.zh-TW.md)。 |
-| `--hf-repo` | 用 `KAI_HF_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
-| `--wandb-project PROJECT` | 新訓練用 `KAI_WANDB_PROJECT`；未設定則不監控 | `--wandb-project kai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
-| `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `KAI_HF_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](docs/time-limits.zh-TW.md)。 |
+| `--hf-repo` | 用 `HF_CHECKPOINT_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
+| `--wandb-project PROJECT` | 新訓練用 `WANDB_PROJECT`；未設定則不監控 | `--wandb-project kai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
+| `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `HF_CHECKPOINT_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](docs/time-limits.zh-TW.md)。 |
 | `--upload-buffer` | 有設限時時，取 `15m` 和總時間 `20%` 中較短者 | `--upload-buffer 20m` 會預留最後 20 分鐘存檔與上傳。 |
 
 CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再乘卡數。實際 token 數看 `metrics.jsonl`。

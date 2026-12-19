@@ -33,7 +33,7 @@ uv pip install --torch-backend=auto -r requirements.txt
 
 ```bash
 hf auth login
-export KAI_HF_REPO=OWNER/PRIVATE_MODEL_REPO
+export HF_CHECKPOINT_REPO=OWNER/PRIVATE_MODEL_REPO
 ```
 
 Completed CPT, SFT, RL and QAT runs back up their checkpoints to separate Hub folders by stage. Add `--no-hf-upload` to skip one run.
@@ -43,8 +43,8 @@ Completed CPT, SFT, RL and QAT runs back up their checkpoints to separate Hub fo
 ```bash
 uv pip install -r training/requirements-wandb.txt
 wandb login
-export KAI_WANDB_PROJECT=kai-training  # PROJECT
-# export KAI_WANDB_ENTITY=YOUR_TEAM
+export WANDB_PROJECT=kai-training  # PROJECT
+# export WANDB_ENTITY=YOUR_TEAM
 ```
 
 Replace `kai-training` with your private project name.
@@ -66,7 +66,7 @@ Split the cleaned corpus. Replace the `--license` example with your data’s act
 
 ### 3. Start training with LoopRes
 
-Start Kai’s full-weight continued pretraining (CPT) from the pinned Qwen3.5-2B-Base. This runs one epoch on a single GPU. If you set `KAI_HF_REPO` above, Kai will back up the checkpoint when training finishes.
+Start Kai’s full-weight continued pretraining (CPT) from the pinned Qwen3.5-2B-Base. This runs one epoch on a single GPU. If you set `HF_CHECKPOINT_REPO` above, Kai will back up the checkpoint when training finishes.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B-Base \
@@ -93,9 +93,9 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B-Base \
 | `--mtp-weight` | `0.3` when MTP is on | `--mtp --mtp-weight 0.1` reduces the auxiliary loss weight. |
 | `--split-model` | Off; training uses one GPU | Add `--split-model` to spread one full model over the first two visible GPUs when it does not fit on one. |
 | `--nproc` | Unset (no DDP) | Add `--nproc 2` to use one complete replica per GPU for higher throughput. Do not combine with `--split-model`. See [multi-GPU options](docs/multi-gpu.md). |
-| `--hf-repo` | `KAI_HF_REPO` if set; otherwise no uploads | `--hf-repo OWNER/PRIVATE_MODEL_REPO` enables the final backup and overrides the shell setting. |
-| `--wandb-project PROJECT` | `KAI_WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project kai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
-| `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `KAI_HF_REPO` or `--hf-repo`. See [timed runs](docs/time-limits.md). |
+| `--hf-repo` | `HF_CHECKPOINT_REPO` if set; otherwise no uploads | `--hf-repo OWNER/PRIVATE_MODEL_REPO` enables the final backup and overrides the shell setting. |
+| `--wandb-project PROJECT` | `WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project kai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
+| `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `HF_CHECKPOINT_REPO` or `--hf-repo`. See [timed runs](docs/time-limits.md). |
 | `--upload-buffer` | With a timer, the smaller of 15 minutes and 20% of the time limit | `--upload-buffer 20m` reserves 20 minutes for saving and uploading. |
 
 With full CPT windows, the default batch and accumulation give about 32K supervised tokens per update on one GPU. With DDP, multiply by the number of GPUs. Actual counts appear in `metrics.jsonl`.

@@ -13,7 +13,7 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from . import cli
+from . import cli, wandb_monitor
 
 
 class FakeRun:
@@ -89,6 +89,27 @@ class FakeWandb(ModuleType):
         self.run.finish(**kwargs)
 
 
+class WandbEnvironmentTests(unittest.TestCase):
+    def test_standard_names_and_legacy_precedence(self):
+        args = SimpleNamespace()
+        with patch.dict(os.environ, {'KAI_WANDB_PROJECT': 'old', 'KAI_WANDB_ENTITY': 'old-team'}, clear=True):
+            self.assertEqual(wandb_monitor._target(args, None)[:2], ('old', 'old-team'))
+            with patch.dict(os.environ, WANDB_PROJECT='new', WANDB_ENTITY='new-team'):
+                self.assertEqual(wandb_monitor._target(args, None)[:2], ('new', 'new-team'))
+                explicit = SimpleNamespace(wandb_project='direct', wandb_entity='direct-team')
+                self.assertEqual(wandb_monitor._target(explicit, None)[:2], ('direct', 'direct-team'))
+                saved = {'project': 'saved', 'entity': 'saved-team', 'id': 'existing'}
+                self.assertEqual(wandb_monitor._target(args, saved), ('saved', 'saved-team', 'existing'))
+            with patch.dict(os.environ, WANDB_PROJECT=''):
+                self.assertEqual(wandb_monitor._target(args, None), (None, None, None))
+
+    def test_team_alone_does_not_enable_monitoring(self):
+        with patch.dict(os.environ, {'WANDB_ENTITY': 'team'}, clear=True):
+            self.assertEqual(wandb_monitor._target(SimpleNamespace(), None), (None, None, None))
+            with self.assertRaisesRegex(ValueError, 'requires a W&B project'):
+                wandb_monitor._target(SimpleNamespace(wandb_entity='team'), None)
+
+
 @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers','peft')), 'requires training dependencies')
 class WandbTrainingTests(unittest.TestCase):
     def setUp(self):
@@ -98,7 +119,7 @@ class WandbTrainingTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.snapshot = self.root/'tiny'
         self.enterContext(patch.dict(os.environ, HF_HUB_OFFLINE='1'))
-        for name in ('KAI_HF_REPO','KAI_WANDB_PROJECT','KAI_WANDB_ENTITY','WANDB_PROJECT',
+        for name in ('HF_CHECKPOINT_REPO','KAI_HF_REPO','KAI_WANDB_PROJECT','KAI_WANDB_ENTITY','WANDB_PROJECT',
                      'WANDB_ENTITY','WANDB_RUN_ID','WANDB_RESUME','WANDB_MODE','WANDB_API_KEY'):
             os.environ.pop(name,None)
         self.addCleanup(torch.set_num_threads,torch.get_num_threads())
@@ -190,7 +211,7 @@ class WandbTrainingTests(unittest.TestCase):
 
     def test_project_can_be_enabled_from_environment(self):
         fake = FakeWandb()
-        with patch.dict(sys.modules,wandb=fake), patch.dict(os.environ,KAI_WANDB_PROJECT='via-env'):
+        with patch.dict(sys.modules,wandb=fake), patch.dict(os.environ,WANDB_PROJECT='via-env'):
             self.train('env',1)
         self.assertEqual(len(fake.calls),1)
         self.assertEqual(fake.calls[0]['project'],'via-env')

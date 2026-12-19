@@ -41,6 +41,7 @@ class BudgetTests(unittest.TestCase):
                 timebox.seconds(bad)
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()), patch.dict(os.environ):
             os.environ.pop('KAI_HF_REPO', None)
+            os.environ.pop('HF_CHECKPOINT_REPO', None)
             cli.main(['train','cpt','--time-limit','1h','--data','does-not-exist','--output','nothing'])
         with TemporaryDirectory() as td:
             f = Path(td)/'checkpoint.pt'; f.write_bytes(b'example')
@@ -48,6 +49,25 @@ class BudgetTests(unittest.TestCase):
                 api.return_value.repo_info.return_value.private = False
                 timebox.upload(f, 'example/private', 'test/checkpoint.pt')
             api.return_value.upload_file.assert_not_called()
+
+    def test_checkpoint_environment_name_and_precedence(self):
+        from argparse import ArgumentParser
+
+        p = ArgumentParser()
+        timebox.add_options(p)
+        p.add_argument('--dry-run', action='store_true')
+
+        def settings(*flags):
+            return timebox.configure(p, p.parse_args(flags), 0)[0]
+
+        with patch.dict(os.environ, {'KAI_HF_REPO': 'org/old'}, clear=True):
+            self.assertEqual(settings(), 'org/old')
+            with patch.dict(os.environ, HF_CHECKPOINT_REPO='org/new'):
+                self.assertEqual(settings(), 'org/new')
+                self.assertEqual(settings('--hf-repo', 'org/direct'), 'org/direct')
+                self.assertIsNone(settings('--no-hf-upload'))
+            with patch.dict(os.environ, HF_CHECKPOINT_REPO=''):
+                self.assertIsNone(settings())
 
     def test_failed_upload_keeps_local_checkpoint_and_receipt(self):
         with TemporaryDirectory() as td:
@@ -129,7 +149,7 @@ class BudgetTests(unittest.TestCase):
             path = Path(td) / 'checkpoint.pt'
             path.write_bytes(b'checkpoint')
             flags = ['--resume=org/checkpoints', '--data', 'split', '--output', 'new']
-            with (patch.dict(os.environ, KAI_HF_REPO='org/unrelated'),
+            with (patch.dict(os.environ, HF_CHECKPOINT_REPO='org/unrelated'),
                   patch.object(hub_resume, 'fetch_latest', return_value=path) as fetch,
                   patch.object(hub_resume, '_defaults', return_value=['--architecture', 'loopres'])):
                 args = hub_resume.prepare_cli('cpt', flags)
@@ -172,7 +192,7 @@ class BudgetTests(unittest.TestCase):
                     hub_resume.fetch_latest('org/private', 'sft')
 
     def test_dry_run_rejects_explicit_upload_options(self):
-        with patch.dict(os.environ, KAI_HF_REPO='org/default'), redirect_stderr(io.StringIO()):
+        with patch.dict(os.environ, HF_CHECKPOINT_REPO='org/default'), redirect_stderr(io.StringIO()):
             for flags in (['--hf-repo', 'org/private'], ['--time-limit', '100s'],
                           ['--upload-buffer', '10s']):
                 with self.subTest(flags=flags), self.assertRaises(SystemExit), patch.object(
@@ -190,6 +210,7 @@ class BudgetTests(unittest.TestCase):
             console = stack.enter_context(redirect_stdout(io.StringIO()))
             stack.enter_context(patch.dict(os.environ, HF_HUB_OFFLINE='1'))
             os.environ.pop('KAI_HF_REPO', None)
+            os.environ.pop('HF_CHECKPOINT_REPO', None)
             cli.main(['prepare','sft','--output',str(root/'split')])
             base = ['train', 'sft', '--device', 'cpu', '--model', str(root/'tiny'),
                     '--data', str(root/'split'), '--gradient-accumulation', '1', '--max-steps', '1']
@@ -198,7 +219,7 @@ class BudgetTests(unittest.TestCase):
             cli.main([*base, '--output', str(root/'local')])
             self.assertFalse((root/'local/backup.json').exists())
             api.assert_not_called()
-            with patch.dict(os.environ, KAI_HF_REPO='org/env'):
+            with patch.dict(os.environ, HF_CHECKPOINT_REPO='org/env'):
                 cli.main([*base, '--dry-run'])
                 cli.main([*base, '--no-hf-upload', '--output', str(root/'disabled')])
                 cli.main(['smoke', '--device', 'cpu', '--model', str(root/'tiny'),
@@ -234,6 +255,7 @@ class BudgetTests(unittest.TestCase):
             st.enter_context(redirect_stdout(io.StringIO()))
             st.enter_context(patch.dict(os.environ))
             os.environ.pop('KAI_HF_REPO', None)
+            os.environ.pop('HF_CHECKPOINT_REPO', None)
             cli.main(['prepare','sft','--output',str(root/'split')])
             base=['train','sft','--device','cpu','--model',str(root/'tiny'),'--data',str(root/'split'),
                   '--gradient-accumulation','1','--max-steps','2']
@@ -291,6 +313,7 @@ class BudgetTests(unittest.TestCase):
             stack.enter_context(redirect_stdout(io.StringIO()))
             stack.enter_context(patch.dict(os.environ, HF_HUB_OFFLINE='1'))
             os.environ.pop('KAI_HF_REPO', None)
+            os.environ.pop('HF_CHECKPOINT_REPO', None)
             cli.main(['prepare','sft','--output',str(root/'dialogs')])
             cli.main(['prepare','rl','--smoke','--output',str(root/'tasks')])
             cli.main(['train','sft','--device','cpu','--model',str(model),'--data',str(root/'dialogs'),

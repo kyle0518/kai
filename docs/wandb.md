@@ -11,8 +11,8 @@ Create a private W&B project, activate the Kai environment, then sign in:
 ```bash
 uv pip install -r training/requirements-wandb.txt
 wandb login
-export KAI_WANDB_PROJECT=YOUR_PRIVATE_PROJECT
-# Optional for team projects: export KAI_WANDB_ENTITY=YOUR_TEAM
+export WANDB_PROJECT=YOUR_PRIVATE_PROJECT
+# Optional for team projects: export WANDB_ENTITY=YOUR_TEAM
 ```
 
 You can instead pass `--wandb-project YOUR_PRIVATE_PROJECT` and `--wandb-entity YOUR_TEAM` for one run. With no project configured, a new run writes only the local `metrics.jsonl`. Monitoring sends loss, gradient magnitude, throughput and validation summaries to W&B. DDP logs only from the main process. Kai does not send the corpus or checkpoint to W&B; model backups go separately to Hugging Face.
