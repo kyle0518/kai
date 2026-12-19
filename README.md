@@ -1,12 +1,12 @@
 # Kai
 
-**Train a language model for Taiwanese Traditional Chinese on an NVIDIA GPU. Run the result on a CPU.**
+**Kai is a toolkit for adapting language models to Traditional Chinese as it is used in Taiwan.**
 
 [![Training tests](https://github.com/kyle0518/kai/actions/workflows/training.yml/badge.svg?branch=main)](https://github.com/kyle0518/kai/actions/workflows/training.yml)　**English** · [繁體中文](README.zh-TW.md)
 
 [Quick start](#quick-start) · [Train on your data](#train-on-your-data) · [Guides](#guides)
 
-Kai is a training toolkit for the **text backbone of [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)**. Use your own books to adapt the model to a writing style, or reviewed conversations to teach it how to answer. Compare the result against the unchanged base model before exporting it to [llama.cpp](https://github.com/ggml-org/llama.cpp). This repository contains the tooling, not a pretrained Kai checkpoint or corpus.
+The default starting point is the **text backbone of [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)**. Use your own books to adapt the model to a writing style, or reviewed conversations to teach it how to answer. Compare the result against the unchanged base model before exporting it to [llama.cpp](https://github.com/ggml-org/llama.cpp). This repository contains the tooling, not a pretrained Kai checkpoint or corpus.
 
 ![Kai workflow: prepare TXT or JSONL, train Qwen3.5-2B, then export GGUF for CPU inference](docs/assets/kai-workflow.svg)
 

@@ -7,4 +7,4 @@ if [[ ! -x .venv/bin/python ]]; then
 fi
 .venv/bin/python -m unittest training.test_cli training.test_prepare_stage training.test_prepare_sft
 printf '%s\n' 'Ready: source .venv/bin/activate && ./kai --help' \
-  'For training, open a CUDA PyTorch container and run ./kai setup.'
+  'For training, use GPU Linux with CUDA-enabled PyTorch and run ./kai setup.'

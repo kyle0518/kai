@@ -1,12 +1,12 @@
 # Kai
 
-**用 NVIDIA GPU 訓練台灣繁體中文小模型，再把成品放到 CPU 上執行。**
+**Kai 是一套繁體中文語言模型訓練工具，專注於台灣用語與對話。**
 
 [![訓練測試](https://github.com/kyle0518/kai/actions/workflows/training.yml/badge.svg?branch=main)](https://github.com/kyle0518/kai/actions/workflows/training.yml)　[English](README.md) · **繁體中文**
 
 [快速上手](#快速上手) · [用自己的資料訓練](#用自己的資料訓練) · [操作指南](#操作指南)
 
-Kai 是以 **[Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 文字主幹**為基礎的訓練工具。你可以用自己的文章讓模型熟悉特定文體，也可以用審閱過的對話教它怎麼回答。訓練後，先跟原始模型在同一組題目上比較，再匯出給 [llama.cpp](https://github.com/ggml-org/llama.cpp) 在 CPU 上執行。這個專案提供工具，不附 Kai 成品權重或語料。
+預設從 **[Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹**開始訓練。你可以用自己的文章讓模型熟悉特定文體，也可以用審閱過的對話教它怎麼回答。訓練後，先跟原始模型在同一組題目上比較，再匯出給 [llama.cpp](https://github.com/ggml-org/llama.cpp) 在 CPU 上執行。這個專案提供工具，不附 Kai 成品權重或語料。
 
 ![Kai 流程：準備 TXT 或 JSONL，訓練 Qwen3.5-2B，匯出供 CPU 推論的 GGUF](docs/assets/kai-workflow.svg)
 
