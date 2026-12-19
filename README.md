@@ -30,7 +30,7 @@ uv pip install --torch-backend=auto -r requirements.txt
 Create `data/zh-tw/raw/` and put at least two independent UTF-8 books or articles there, one `.txt` file each. From the repository root, run:
 
 ```bash
-./kai clean --output data/books.jsonl
+./kai clean --output data/corpus.jsonl
 ```
 
 ### 3. Train on your data
@@ -38,9 +38,9 @@ Create `data/zh-tw/raw/` and put at least two independent UTF-8 books or article
 Split the cleaned corpus, then start continued pretraining. Replace the example license text with your data’s actual source, version, and training permission.
 
 ```bash
-./kai prepare cpt --input data/books.jsonl --output data/cpt \
+./kai prepare cpt --input data/corpus.jsonl --output data/cpt \
   --license 'replace with your source, version and training permission'
-CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/books --max-steps 10
+CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --max-steps 10
 ```
 
 If the model does not fit one GPU, see the [multi-GPU guide](docs/multi-gpu.md). To test the pipeline without your own data, run `./kai smoke --output runs/first-step` instead.
