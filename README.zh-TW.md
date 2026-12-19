@@ -30,7 +30,7 @@ uv pip install --torch-backend=auto -r requirements.txt
 建立 `data/zh-tw/raw/`，放入至少兩份不同來源的 UTF-8 書籍或文章，一本或一篇一個 `.txt` 檔。在專案根目錄執行：
 
 ```bash
-./kai clean --output data/books.jsonl
+./kai clean --output data/corpus.jsonl
 ```
 
 ### 3. 啟動訓練
@@ -38,9 +38,9 @@ uv pip install --torch-backend=auto -r requirements.txt
 先切分清理後的語料，再做正文續訓。請把 `--license` 的範例文字換成實際的資料來源、版本與訓練許可。
 
 ```bash
-./kai prepare cpt --input data/books.jsonl --output data/cpt \
+./kai prepare cpt --input data/corpus.jsonl --output data/cpt \
   --license '換成你的資料來源、版本和訓練許可'
-CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/books --max-steps 10
+CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --max-steps 10
 ```
 
 單卡放不下模型時，請見[多卡指南](docs/multi-gpu.md)。若只是想用示範資料確認流程，可改跑 `./kai smoke --output runs/first-step`。
