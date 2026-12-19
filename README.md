@@ -14,9 +14,13 @@ Kai’s primary model architecture is [LoopRes](#loop), a Loop Transformer built
 
 ### 1. Set up the environment
 
-On Linux, start with a visible NVIDIA GPU (`nvidia-smi`) and [uv](https://docs.astral.sh/uv/getting-started/installation/). uv creates the Python 3.12 environment and installs PyTorch for the detected backend.
+On Linux, check that `nvidia-smi` sees your GPU. The commands below install [uv](https://docs.astral.sh/uv/getting-started/installation/), create a Python 3.12 environment, and install PyTorch for the detected backend.
 
 ```bash
+# Skip the next two lines if uv is already installed.
+curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+
 git clone https://github.com/kyle0518/kai.git
 cd kai
 uv venv --python 3.12
