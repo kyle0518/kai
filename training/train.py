@@ -118,19 +118,19 @@ def batches(examples, n):
         yield examples[i:i + n]
 
 
-def configure_device(name):
+def configure_device(name, *, local_rank=None):
     import torch
 
-    if int(os.environ.get('WORLD_SIZE', '1')) != 1:
-        raise ValueError('Launch one process per run; this trainer is not distributed')
+    if int(os.environ.get('WORLD_SIZE', '1')) != 1 and local_rank is None:
+        raise ValueError('Under torchrun use --ddp for CPT/SFT/QAT; otherwise launch one process')
     if name == 'cuda':
         if not torch.cuda.is_available():
             raise RuntimeError('CUDA unavailable: select a GPU runtime with CUDA-enabled PyTorch')
-        torch.cuda.set_device(0)
+        torch.cuda.set_device(0 if local_rank is None else local_rank)
         torch.cuda.reset_peak_memory_stats()
         free, total = torch.cuda.mem_get_info()
         dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
-        return torch.device('cuda'), dtype, dict(name=torch.cuda.get_device_name(),
+        return torch.device('cuda', local_rank), dtype, dict(name=torch.cuda.get_device_name(),
                                                  free_bytes=free, total_bytes=total)
     if name == 'tpu':
         try:
@@ -213,31 +213,38 @@ def validate(model, examples, batch_size, pad, device):
     return total / token_count(examples)
 
 
-def update(model, optimizer, scaler, examples, batch_size, pad, device, *, routing=None):
+def update(model, optimizer, scaler, examples, batch_size, pad, device, *, routing=None, parallel=None):
     import torch
 
     if routing is not None:
         from .architecture import BALANCE_WEIGHT
 
     model.train()
-    count = token_count(examples)
+    if parallel:
+        group, wrapper, global_tokens, fallback = parallel
+    else:
+        count = token_count(examples)
     # Normalize by *all* supervised tokens in the optimizer step, including a short last batch.
     for _ in range(12):
         full.zero_grad(model, optimizer)
         total, total_balance, total_routes = 0., 0., None
-        for group in batches(examples, batch_size):
-            if routing is None:
-                ce = loss_sum(model, group, pad, device) / count
-                loss = ce
-            else:
-                ce, balance, assigned = moe_terms(model, group, pad, device)
-                ce = ce / count
-                balance = balance * (token_count(group) / count)
-                loss = ce + BALANCE_WEIGHT * balance
-                total_balance = total_balance + balance.detach()
-                total_routes = assigned if total_routes is None else total_routes + assigned
-            total = total + ce.detach()
-            scaler.scale(loss).backward()
+        if parallel:
+            from .distributed import backward
+            total = backward(wrapper, examples, fallback, group, global_tokens, scaler, pad, device)
+        else:
+            for group in batches(examples, batch_size):
+                if routing is None:
+                    ce = loss_sum(model, group, pad, device) / count
+                    loss = ce
+                else:
+                    ce, balance, assigned = moe_terms(model, group, pad, device)
+                    ce = ce / count
+                    balance = balance * (token_count(group) / count)
+                    loss = ce + BALANCE_WEIGHT * balance
+                    total_balance = total_balance + balance.detach()
+                    total_routes = assigned if total_routes is None else total_routes + assigned
+                total = total + ce.detach()
+                scaler.scale(loss).backward()
         if not torch.isfinite(total + total_balance).item():
             raise FloatingPointError('Non-finite train loss')
         if getattr(model, '_kai_full', False):
@@ -337,10 +344,17 @@ def train(args, stack):
         manifest = prepare_stage.verify(args.train.parent, 'cpt')
     else:
         manifest = verify_inputs(args.train, args.validation)
+    group = None
+    if getattr(args, 'ddp', False):
+        from . import distributed
+        if settings['architecture'] == 'moe' or args.dry_run:
+            raise ValueError('DDP does not support experimental MoE; use one process for --dry-run')
+        group = distributed.Group.open(args.device, stack)
+    lead = group is None or group.rank == 0
     if not args.dry_run:
-        if args.output.exists():
+        if args.output.exists() or args.output.is_symlink():
             raise FileExistsError('Use a new output directory; never overwrite previous runs')
-        device, dtype, hardware = configure_device(args.device)
+        device, dtype, hardware = configure_device(args.device, local_rank=group.local if group else None)
     args.revision = qwen.revision_for(args.model, args.revision)
     tokenizer = qwen.load_tokenizer(args.model, args.revision)
     local_files = lineage.snapshot(args.model) if args.init_adapter or args.init_full or not args.dry_run else {}
@@ -368,7 +382,8 @@ def train(args, stack):
         splits = {name: dict(**manifest['files'][name], supervised_tokens=token_count(rows),
                              max_tokens=max(e.length for e in rows))
                   for name, rows in [('train', train), ('validation', valid)]}
-    print(json.dumps(splits), flush=True)
+    if lead:
+        print(json.dumps(splits), flush=True)
     if args.dry_run:
         return splits
 
@@ -387,7 +402,15 @@ def train(args, stack):
                                    lr=args.learning_rate, weight_decay=0., foreach=False))
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
     pad = tokenizer.pad_token_id
-    group_size = args.batch_size * args.gradient_accumulation
+    world = group.size if group else 1
+    if group:
+        # Mixed architectures must use one dtype/scaler on every rank.
+        if device.type == 'cuda':
+            capabilities = group.numbers(torch.cuda.get_device_capability(device)[0], device)
+            if min(capabilities) < 8 and max(capabilities) >= 8:
+                raise ValueError('DDP requires visible GPUs with a common mixed-precision policy')
+        hardware.update(distribution='ddp', backend=group.backend, world_size=world)
+    group_size = world * args.batch_size * args.gradient_accumulation
     steps_per_epoch = math.ceil(len(train) / group_size)
     stop = min(args.epochs * steps_per_epoch, args.max_steps or math.inf)
     # Local Kaggle snapshots can be replaced without changing their path. Bind resumes to
@@ -423,55 +446,83 @@ def train(args, stack):
              for f in (architecture.__file__, architecture_config.__file__)})
         if settings['architecture'] == 'moe':
             signature['router_balance_weight'] = architecture.BALANCE_WEIGHT
+    if group:
+        signature.update(distribution='ddp', world_size=world)
+        signature['source_sha256']['distributed.py'] = prepare_sft.file_hash(Path(distributed.__file__))
     start = resume(args.resume, signature, model, optimizer, scaler) if args.resume else 0
+    wrapper = group.wrap(model, device) if group else None
     if start >= stop:
         raise ValueError('Nothing to resume: increase --epochs or --max-steps (absolute step cap)')
     out = args.output
-    out.mkdir(parents=True)
+    if lead:
+        out.mkdir(parents=True)
     info = dict(signature=signature, hardware=hardware, start_step=start, stop_step=stop,
                 epochs=args.epochs, max_length=args.max_length, manifest=manifest,
                 versions={name: version(name) for name in ('torch', 'transformers', 'peft', 'accelerate')})
-    write_json(out / 'run.json', info)
-    print(json.dumps(hardware), flush=True)
-    before = validate(model, valid, args.batch_size, pad, device)
-    print(json.dumps(dict(step=start, validation_loss=before)), flush=True)
+    if lead:
+        write_json(out / 'run.json', info)
+        print(json.dumps(hardware), flush=True)
+    # Validation uses the unwrapped model (no collectives); nonleaders may enter the
+    # next training step early and wait for rank 0 at the first synchronization.
+    before = validate(model, valid, args.batch_size, pad, device) if lead else None
+    if lead:
+        print(json.dumps(dict(step=start, validation_loss=before)), flush=True)
     step, tokens = start, 0
-    with (out / 'metrics.jsonl').open('x', encoding='utf-8') as log:
+    with ((out / 'metrics.jsonl').open('x', encoding='utf-8') if lead else open(os.devnull, 'w')) as log:
         for epoch in range(start // steps_per_epoch, args.epochs):
             rows = list(range(len(train)))
             random.Random(args.seed + epoch).shuffle(rows)
             for index, indices in enumerate(batches(rows, group_size)):
                 if epoch * steps_per_epoch + index < start:
                     continue
-                examples = [train[i] for i in indices]
                 t0 = perf_counter()
+                parallel = None
+                if group:
+                    # Shard before reading rows. With an uneven tail every rank still runs the same
+                    # number of backwards, but only real examples enter the token denominator.
+                    micro = args.batch_size
+                    offset = group.rank * micro
+                    examples = [[train[i] for i in batch[offset:offset+micro]]
+                                for batch in batches(indices, world * micro)]
+                    rank_tokens = group.numbers(sum(token_count(batch) for batch in examples), device)
+                    n = sum(rank_tokens)
+                    parallel = (group, wrapper, n, train[indices[0]])
+                else:
+                    examples = [train[i] for i in indices]
+                    n = token_count(examples)
                 routing = {} if settings['architecture'] == 'moe' else None
                 loss, norm = update(model, optimizer, scaler, examples, args.batch_size, pad, device,
-                                    routing=routing)
+                                    routing=routing, parallel=parallel)
                 seconds = perf_counter() - t0
                 step += 1
-                n = token_count(examples)
                 tokens += n
                 row = dict(step=step, epoch=epoch + 1, loss=loss, grad_norm=norm,
                            supervised_tokens=n, seconds=seconds, supervised_tokens_per_second=n / seconds)
                 if routing is not None:
                     row['router_balance_loss'] = routing['router_balance_loss']
                     row['routing'] = dict(zip(settings['layers'], routing['route_counts'], strict=True))
+                if group:
+                    row['supervised_tokens_per_rank'] = rank_tokens
                 if device.type == 'tpu':
                     row['peak_allocated_tpu_bytes'] = torch.accelerator.max_memory_allocated()
                 if device.type == 'cuda':
                     row['peak_allocated_bytes'] = torch.cuda.max_memory_allocated()
-                    if whole:
+                    if group:
+                        row['peak_allocated_per_gpu'] = group.numbers(row['peak_allocated_bytes'], device)
+                    elif whole:
                         row['peak_allocated_per_gpu'] = full.peaks(hardware)
                 print(json.dumps(row, allow_nan=False), file=log, flush=True)
-                print(json.dumps(row), flush=True)
-                if step % args.save_every == 0 or step == stop:
+                if lead:
+                    print(json.dumps(row), flush=True)
+                if lead and (step % args.save_every == 0 or step == stop):
                     checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer, scaler)
                 if step == stop:
                     break
             if step == stop:
                 break
     full.zero_grad(model, optimizer)
+    if not lead:
+        return
     after = validate(model, valid, args.batch_size, pad, device)
     if whole:
         artifact = full.result(out)
@@ -503,6 +554,9 @@ def main(argv=None, *, stage=None, prog=None):
     p.add_argument('--validation-windows', type=int, default=128, help='bounded CPT validation sample')
     add_split(p, directory_only=stage is not None)
     add_runtime(p)
+    p.add_argument('--ddp', action='store_true', help='one replica per rank; use under torchrun or use --nproc N')
+    if stage is not None:
+        p.add_argument('--nproc', type=int, metavar='N', help='launch N single-node DDP workers (one per visible GPU)')
     p.add_argument('--architecture', choices=ARCHITECTURES)
     p.add_argument('--architecture-layers', help='ascending, zero-indexed layer IDs, e.g. 8,9,10,11')
     p.add_argument('--loop-repeats', type=int, help='total passes over the loop block (default: 2)')
@@ -515,6 +569,21 @@ def main(argv=None, *, stage=None, prog=None):
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
     resolve_split(p, args)
+    if getattr(args, 'nproc', None) is not None:
+        if args.ddp or args.dry_run or args.nproc < 2:
+            p.error('--nproc requires N >= 2 and cannot be combined with --ddp or --dry-run')
+        from .distributed import launch
+        import sys
+        flags = list(sys.argv[1:] if argv is None else argv)
+        # Strip the launcher-only option. The ordinary parser has already validated the values.
+        normalized = []
+        it = iter(flags)
+        for flag in it:
+            if flag == '--nproc':
+                next(it)
+            elif not flag.startswith('--nproc='):
+                normalized.append(flag)
+        return launch(stage, normalized, args.nproc, args.device)
     if args.method == 'full' and (args.rank is not None or args.alpha is not None):
         p.error('Full training does not use --rank or --alpha. For adapters choose --method rslora or lora.')
     if args.method != 'full':

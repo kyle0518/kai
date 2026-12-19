@@ -35,7 +35,23 @@ docker run --rm -it --gpus '"device=0"' --shm-size=4g \
 
 **怎麼判斷有跑對？** `smoke` 預設下載固定版本的 2B 模型，以短示範對話做一步全量 SFT。`summary.json` 應有 `step=1`、監督 token 大於零、有限的驗證 loss；`run.json` 的可訓練與總參數數應相等。這不是正式資料，也不代表長序列能放進顯存。已有模型與 tokenizer 可傳 `--model /mnt/kai/models/qwen`；離線執行再設 `HF_HUB_OFFLINE=1`。離線安裝需備齊相依 wheels，使用 `./kai setup --wheelhouse /mnt/kai/wheels`。
 
-**我該用哪張卡？** 指定 `CUDA_VISIBLE_DEVICES=0` 使用單卡；全量訓練看見兩張以上時，預設把層切在前兩張，不會把整個模型各複製一份。LoRA 只用第一張。不要加 `torchrun`，沒有 DDP 或八卡訓練，也不會因為顯存不足偷偷降成 LoRA。先用實際長度做兩步，再看 `metrics.jsonl` 的峰值和 tokens/s；完整 2B CUDA 性能與容量尚未實測。
+### 單卡、雙卡分層，還是真正多卡並行？
+
+| 你的情況 | 選哪種模式 |
+|---|---|
+| 一張卡就放得下 | `CUDA_VISIBLE_DEVICES=0 ./kai train sft …` |
+| 單卡放不下，兩張合起來才夠 | `CUDA_VISIBLE_DEVICES=0,1 ./kai train sft …`：預設全量訓練把模型按層切在兩張卡上，**不是 DDP** |
+| 每張卡都放得下，希望增加吞吐 | `./kai train sft --nproc N …`：單機 PyTorch DDP/NCCL，N 個 rank 各自吃不同資料，再同步梯度。**不合併顯存** |
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 ./kai train sft --nproc 2 --data /mnt/kai/data/sft \
+  --output /mnt/kai/runs/sft-ddp --batch-size 1 --gradient-accumulation 4 --max-steps 100
+```
+
+- **實際 batch** 是卡數 × 每卡 batch × 累積步數，上例是 8 筆，最後一批可不足 8 筆。要和單卡做同 batch 對照，可把單卡的梯度累積改成 8。
+- **看是否真有用到多卡**：`run.json` 記錄 `hardware.backend=nccl` 與 `signature.world_size`；`metrics.jsonl` 記錄各 rank 的監督 token 數、各卡峰值顯存。只有 rank 0 寫 checkpoint。續跑時保留相同卡數和訓練設定。
+- **適用階段**：CPT、SFT、QAT；RL 仍能使用原本的全量雙卡分層，但不支援 DDP，實驗性 MoE 也不支援 DDP。不用自行啟動 torchrun；已有 launcher 才使用 `torchrun --standalone --nproc-per-node=2 ./kai train sft --ddp …`，不要再加 `--nproc`。
+- 先用真實長度跑兩步查看峰值顯存與 tokens/s。完整 2B CUDA 性能、實體多卡 NCCL 尚未實測，不會因顯存不足自動改用 LoRA。
 
 <a id="cpt"></a>
 ## 01 · CPT：讓模型熟悉台灣繁中正文

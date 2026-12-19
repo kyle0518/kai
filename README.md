@@ -8,7 +8,7 @@ Kai is a research toolkit for preparing licensed datasets, full-parameter traini
 
 ## Project status
 
-- **Implemented:** full-parameter training of the Qwen3.5-2B text backbone (no vision branch or MTP), with dense and experimental shared-layer Loop Transformer configurations. The standard workflow runs in a regular CUDA-enabled PyTorch container. Full training uses one visible NVIDIA GPU or splits the decoder across the first two in one process. This is not DDP. LoRA uses only the first GPU.
+- **Implemented:** full-parameter training of the Qwen3.5-2B text backbone (no vision branch or MTP), with dense and experimental shared-layer Loop Transformer configurations. The standard workflow runs in a regular CUDA-enabled PyTorch container. Choose one GPU, two-way layer splitting to fit weights, or single-node data parallelism with one full replica per GPU (CPT/SFT/QAT).
 - **Verified offline:** a tiny mixed-attention Qwen3.5 ran CPT, SFT, RL, and QAT using the Loop workflow on CPU. The tests covered checkpoint resume, parity after expanding shared layers, cached decoding, and Q4_0 GGUF loading, generation, and benchmarking.
 - **Not yet verified:** full-size 2B training on physical CUDA GPUs in this workflow. The memory estimates, quality improvements, and throughput are not measured 2B results.
 
@@ -37,7 +37,23 @@ After reviewing your conversations, prepare a split and train directly from the 
   --max-length 512 --gradient-accumulation 4 --max-steps 100
 ```
 
-- **Select GPUs before starting:** `CUDA_VISIBLE_DEVICES=0 ./kai train …` chooses one GPU; `CUDA_VISIBLE_DEVICES=0,1` selects two for full training. Do not launch with `torchrun`. Kai does not silently fall back to CPU or adapters. Use a short **representative** run before a long job: peak memory and speed depend on sequence length. Full checkpoints are about 7 GiB for the 2B text model; allow space for two copies during atomic replacement, plus the model cache.
+### Select the multi-GPU strategy
+
+| Need | How to launch | What each GPU holds |
+| --- | --- | --- |
+| One GPU | `CUDA_VISIBLE_DEVICES=0 ./kai train sft …` | Entire model |
+| Model does not fit a single GPU | `CUDA_VISIBLE_DEVICES=0,1 ./kai train sft …` (default full method) | Different decoder layers; one process, two GPUs, not data parallel |
+| More throughput when the model **fits each GPU** | `CUDA_VISIBLE_DEVICES=0,1,2,3 ./kai train sft --nproc 4 …` | Each rank trains a replica on a distinct microbatch; gradients synchronized with PyTorch DDP/NCCL |
+
+```bash
+# Two visible GPUs, two workers, one global checkpoint.
+CUDA_VISIBLE_DEVICES=0,1 ./kai train sft --nproc 2 --data /mnt/kai/data/sft \
+  --output /mnt/kai/runs/sft-ddp --batch-size 1 --gradient-accumulation 4 --max-steps 100
+```
+
+Global batch size is `N × batch-size × gradient-accumulation` (8 examples above, except the tail). DDP does **not** pool GPU memory. Exact resume needs the same world size and settings. Inspect `hardware.backend`, `signature.world_size`, and per-rank token counts in `metrics.jsonl`. To use your own launcher: `torchrun --standalone --nproc-per-node=2 ./kai train sft --ddp …`. Do not combine the two launchers. DDP supports CPT/SFT/QAT on a single node, not RL or experimental MoE. RL may still use two-way full-model layer splitting. Ordinary non-DDP adapters use GPU 0.
+
+- **Size the job first:** Kai does not silently fall back to CPU or adapters. Use a short **representative** run before a long job: peak memory and speed depend on sequence length. Full checkpoints are about 7 GiB for the 2B text model; allow space for two copies during atomic replacement, plus the model cache.
 - **Continue the same stage:** repeat the same command with a **new** `--output`, add `--resume /mnt/kai/runs/sft/checkpoint.pt`, and raise the absolute step cap/epochs if needed. Preserve the original data, training settings, model and code revision; old-revision checkpoints may not resume after source changes.
 - **Start a different stage:** use a completed run directory with `--init-full /mnt/kai/runs/sft` rather than `--resume`. The next stage inherits weights/architecture, not optimizer state.
 - **Ready for books?** See the [TXT → CPT → SFT walkthrough](README.zh-TW.md#cpt), [container launch example and acceptance checks](README.zh-TW.md#start), or run `./kai --help`. [Kaggle/TPU](docs/kaggle-cli.md) remains an optional integration; it is not used by this entry point.

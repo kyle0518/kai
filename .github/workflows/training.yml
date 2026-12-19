@@ -1,0 +1,32 @@
+name: Training entry points
+on:
+  push:
+    branches: [main]
+    paths: ['kai', 'training/**', 'evaluation/**', '.github/workflows/training.yml']
+  pull_request:
+    paths: ['kai', 'training/**', 'evaluation/**', '.github/workflows/training.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline-training:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HF_HUB_OFFLINE: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      GLOO_SOCKET_IFNAME: lo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU-only test dependencies
+        run: |
+          python -m pip install torch==2.12.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r training/requirements-sft.txt
+      - name: Test through the public entry point
+        run: |
+          ./kai --help
+          python -m unittest -v training.test_cli training.test_distributed training.test_full training.test_kaggle_cli
