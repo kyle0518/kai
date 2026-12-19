@@ -8,27 +8,39 @@ Kai is a research toolkit for preparing licensed datasets, full-parameter traini
 
 ## Project status
 
-- **Implemented:** full-parameter training of the Qwen3.5-2B text backbone (no vision branch or MTP), with dense and experimental shared-layer Loop Transformer configurations. The standard workflow targets two Kaggle T4 GPUs; the optional TPU path currently uses a single TPU device, not eight-way training.
+- **Implemented:** full-parameter training of the Qwen3.5-2B text backbone (no vision branch or MTP), with dense and experimental shared-layer Loop Transformer configurations. The standard workflow runs in a regular CUDA-enabled PyTorch container. Full training uses one visible NVIDIA GPU or splits the decoder across the first two in one process. This is not DDP. LoRA uses only the first GPU.
 - **Verified offline:** a tiny mixed-attention Qwen3.5 ran CPT, SFT, RL, and QAT using the Loop workflow on CPU. The tests covered checkpoint resume, parity after expanding shared layers, cached decoding, and Q4_0 GGUF loading, generation, and benchmarking.
-- **Not yet verified:** full-size 2B training on Kaggle's dual T4s. The memory estimates, quality improvements, and throughput are not measured 2B results.
+- **Not yet verified:** full-size 2B training on physical CUDA GPUs in this workflow. The memory estimates, quality improvements, and throughput are not measured 2B results.
 
-## Quick start: one training step
+## GPU container quick start
 
-Requires Python 3.12, a Kaggle account, and access to Kaggle GPU acceleration. Run these commands from the checkout. The built-in examples only test the training path; they are not a production dataset.
+Start in a Linux container with **Python 3.12, pip, CUDA-enabled PyTorch** and a GPU assigned by your provider or Docker. Mount a writable persistent volume (examples use `/mnt/kai`). Kaggle, notebooks and TPU libraries are not required.
 
 ```bash
-python3 -m pip install -r training/requirements-cli.txt
-kaggle auth login
-U='your-kaggle-username'
-python3 -m training.kaggle_cli build --kernel "$U/kai-sft-check" \
-  --method full --architecture loop --loop-init damped --output runs/smoke
-kaggle kernels push -p runs/smoke --accelerator NvidiaTeslaT4
-kaggle kernels status "$U/kai-sft-check"
-# After the job completes:
-kaggle kernels output "$U/kai-sft-check" -p runs/download
+# Inside the container, from this checkout:
+export HF_HOME=/mnt/kai/hf
+./kai setup                            # install pinned dependencies, keeping the image’s torch
+./kai doctor                           # verify CUDA, imports and a backward pass
+./kai smoke --output /mnt/kai/runs/smoke
 ```
 
-`build` only packages the notebook locally; `push` submits it and consumes accelerator quota when it runs. In the downloaded `train/summary.json`, check that step 1 completed with finite loss and nonzero supervised tokens. In `train/run.json`, check for `method=full`, matching trainable and total parameter counts, and two GPU partitions. Before scheduling a long run, repeat the test with representative sequence lengths and verify checkpoint space. See the [Kaggle CLI guide](docs/kaggle-cli.md) for real-data runs, TPU probes, and checkpoint resume.
+The smoke command runs **one actual full-parameter SFT update** on synthetic examples, downloading the pinned Qwen3.5-2B snapshot on first use. A green result is step 1 in `summary.json`, positive supervised tokens and finite loss; it is not a quality or throughput benchmark. To use an existing snapshot, add `--model /path/to/snapshot` (with weights and tokenizer); for disconnected runs export `HF_HUB_OFFLINE=1`. Setup can use a complete offline wheelhouse with `./kai setup --wheelhouse /path/to/wheels`.
+
+### Train on your own data
+
+After reviewing your conversations, prepare a split and train directly from the mounted volume. No dataset packaging, uploads, tokens for a compute service or job submission:
+
+```bash
+./kai prepare sft --input /mnt/kai/private/dialogues.jsonl --reviewed \
+  --license 'replace with the actual source, version and training permission' --output /mnt/kai/data/sft
+./kai train sft --data /mnt/kai/data/sft --output /mnt/kai/runs/sft \
+  --max-length 512 --gradient-accumulation 4 --max-steps 100
+```
+
+- **Select GPUs before starting:** `CUDA_VISIBLE_DEVICES=0 ./kai train …` chooses one GPU; `CUDA_VISIBLE_DEVICES=0,1` selects two for full training. Do not launch with `torchrun`. Kai does not silently fall back to CPU or adapters. Use a short **representative** run before a long job: peak memory and speed depend on sequence length. Full checkpoints are about 7 GiB for the 2B text model; allow space for two copies during atomic replacement, plus the model cache.
+- **Continue the same stage:** repeat the same command with a **new** `--output`, add `--resume /mnt/kai/runs/sft/checkpoint.pt`, and raise the absolute step cap/epochs if needed. Preserve the original data, training settings, model and code revision; old-revision checkpoints may not resume after source changes.
+- **Start a different stage:** use a completed run directory with `--init-full /mnt/kai/runs/sft` rather than `--resume`. The next stage inherits weights/architecture, not optimizer state.
+- **Ready for books?** See the [TXT → CPT → SFT walkthrough](README.zh-TW.md#cpt), [container launch example and acceptance checks](README.zh-TW.md#start), or run `./kai --help`. [Kaggle/TPU](docs/kaggle-cli.md) remains an optional integration; it is not used by this entry point.
 
 ## Training roadmap
 
