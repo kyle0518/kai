@@ -6,7 +6,7 @@
 
 [快速上手](#快速上手) · [Loop Transformer](#loop) · [詳細指南](#詳細指南)
 
-以下以 **[Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹**為例。你可以用自己的文章讓模型熟悉特定文體，也可以用審閱過的對話教它怎麼回答。訓練後，先跟原始模型在同一組題目上比較，再匯出給 [llama.cpp](https://github.com/ggml-org/llama.cpp) 在 CPU 上執行。這個專案提供工具，不附 Kai 成品權重或語料。
+Kai 採用 **[LoopRes](#loop)** 作為主要的 Loop Transformer 架構，沿用 **[Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹**。你可以用自己的文章讓模型熟悉特定文體，也可以用審閱過的對話教它怎麼回答。訓練後，先跟原始模型在同一組題目上比較。Dense 基線仍可匯出給 [llama.cpp](https://github.com/ggml-org/llama.cpp)，在 CPU 上執行量化模型。這個專案提供工具，不附 Kai 成品權重或語料。
 
 ![Kai 流程：準備 TXT 或 JSONL，訓練 Qwen3.5-2B，準備在 CPU 上量化部署](docs/assets/kai-workflow.svg)
 
@@ -62,7 +62,7 @@ export KAI_WANDB_PROJECT=kai-training  # PROJECT
 
 ### 3. 啟動訓練
 
-拿切分好的語料做全量正文續訓（CPT）。下面用單卡把訓練集完整跑一輪，不設步數上限。請在可長期保存的磁碟上指定一個新的輸出目錄。
+快速上手使用 Dense 基線。要訓練 Kai 的 [Loop Transformer](#loop)，請加上 `--architecture loopres`。下面用單卡做全量正文續訓（CPT），把訓練集完整跑一輪，不設步數上限。請在可長期保存的磁碟上指定一個新的輸出目錄。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B \
@@ -116,7 +116,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed
 底模及版本由 checkpoint 自動帶入；手動填了不同值會被拒絕。續跑請用原本的 Kai 版本、資料切分與訓練設定，輸出換成新目錄。若新一輪也有時限，重新加上 `--time-limit`，並用 `KAI_HF_REPO` 或 `--hf-repo` 指定目的地。 [限時備份與故障重試](docs/time-limits.md)
 
 <a id="loop"></a>
-## LoopRes 訓練（實驗功能）
+## Loop Transformer：LoopRes
 
 要使用 [LoopRes 論文的 2B 架構](https://arxiv.org/html/2611.31094#A1)，指定 `--architecture loopres`。前後各 6 層各跑一次，第 6–17 層共用權重跑三次。中段分兩個區塊，用帶有輪次資訊的殘差注意力讀取上一輪的表示。每個 token 做 48 次層運算。
 
