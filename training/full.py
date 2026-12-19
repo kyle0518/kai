@@ -61,6 +61,9 @@ def create(args, dtype, device, hardware):
     if args.architecture_config['architecture'] == 'moe':
         raise ValueError('Full training supports dense/loop, not MoE')
     model = qwen.load_model(args.model, args.revision, dtype=torch.float32)
+    if getattr(args, 'mtp', False):
+        from . import mtp
+        mtp.enable(model, args.model, args.revision, args.mtp_weight)
     model.requires_grad_(True)
     settings = args.architecture_config
     count = min(torch.cuda.device_count(), 2) if device.type == 'cuda' and device.index is None else 1
@@ -163,6 +166,8 @@ def optimizer(model, lr):
 def signature(args):
     return dict(optimizer=OPTIMIZER, storage_dtype='float32', architecture=args.architecture_config,
                 **({'placement': 'bf16-replica-fp32-host-v1'} if args.device == 'tpu' else {}),
+                **({'mtp': {'scheme': 'qwen35-next-two-v1', 'weight': args.mtp_weight}}
+                   if getattr(args, 'mtp', False) else {}),
                 loop_init=args.loop_init, targets=['all_text_parameters'])
 
 
@@ -186,6 +191,7 @@ def inspect(folder, stage, model, revision, tokenizer, snapshots):
             summary['checkpoint_sha256'] != prepare_sft.file_hash(folder / 'checkpoint.pt')):
         raise ValueError('Previous full run is incomplete or its checkpoint changed')
     return dict(stage=sig['stage'], architecture=arch, loop_init=sig['loop_init'],
+                **({'mtp': sig['mtp']} if 'mtp' in sig else {}),
                 checkpoint_sha256=summary['checkpoint_sha256'], step=summary['step'])
 
 
@@ -200,10 +206,22 @@ def initialize(model, folder, parent):
         raise ValueError('Checkpoint does not belong to the specified full run')
     params = weights(model)
     saved = state['full']
-    if params.keys() != saved.keys():
+    # A stage can explicitly switch MTP on/off. The text trunk must always match.
+    # Stock inference/export ignores auxiliary parameters; when enabling after a
+    # non-MTP stage use the official pretrained auxiliary weights already loaded.
+    if ({k for k in params if not k.startswith('mtp.')} !=
+            {k for k in saved if not k.startswith('mtp.')}):
         raise ValueError('Full model parameter names do not match')
+    if bool(sig.get('mtp')) != any(k.startswith('mtp.') for k in saved):
+        raise ValueError('MTP checkpoint metadata and tensors disagree')
+    if any(k.startswith('mtp.') for k in params) and any(k.startswith('mtp.') for k in saved):
+        if params.keys() != saved.keys():
+            raise ValueError('MTP parameter names do not match')
+
     with torch.no_grad():
         for name, param in params.items():
+            if name not in saved and name.startswith('mtp.'):
+                continue
             value = saved[name]
             if value.dtype != torch.float32 or value.shape != param.shape:
                 raise ValueError(f'Invalid full parameter: {name}')

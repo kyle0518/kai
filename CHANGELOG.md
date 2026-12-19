@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added optional training of the original Qwen3.5 predictor with `--mtp` / `--no-mtp` and a configurable auxiliary loss weight.
+
 - Added opt-in wall-clock limits with a save/upload reserve and private Hugging Face backup of the independent resume checkpoint.
 
 - Added the `./kai` command for setup, GPU diagnostics, data preparation, training, evaluation and CPU export on Linux.

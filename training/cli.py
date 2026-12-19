@@ -29,6 +29,9 @@ def smoke(argv):
     p.add_argument('--revision')
     p.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
     p.add_argument('--nproc', type=int, metavar='N', help='smoke-test N data-parallel ranks on the same synthetic split')
+    p.add_argument('--mtp', action=argparse.BooleanOptionalAction, default=False,
+                   help='exercise the optional official MTP auxiliary loss')
+    p.add_argument('--mtp-weight', type=float, default=0.3)
     args = p.parse_args(argv)
     if args.nproc is not None and args.nproc < 2:
         p.error('--nproc must be at least two; omit it for a single process')
@@ -42,6 +45,7 @@ def smoke(argv):
                            '--gradient-accumulation', '1', '--save-every', '1',
                            *[part for key in ('time_limit', 'upload_buffer', 'hf_repo') if getattr(args, key) is not None
                              for part in ('--'+key.replace('_','-'), str(getattr(args, key)))],
+                           *(['--mtp', '--mtp-weight', str(args.mtp_weight)] if args.mtp else []),
                            *(['--nproc', str(args.nproc)] if args.nproc is not None else []),
                            *(['--revision', args.revision] if args.revision else [])],
                           stage='sft', prog='kai smoke')

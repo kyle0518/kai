@@ -100,7 +100,16 @@ def cross_entropy_sum(logits, labels):
 def loss_sum(model, batch, pad, device):
     inputs, labels = collate(batch, pad, device)
     with full.precision(model):
-        return cross_entropy_sum(model(**inputs).logits, labels)
+        base = getattr(model, 'module', model)
+        weight = getattr(base, '_kai_mtp_weight', None)
+        if weight is None or not base.training:
+            return cross_entropy_sum(model(**inputs).logits, labels)
+        from .mtp import positions_and_labels
+        positions, targets = positions_and_labels(inputs, labels)
+        logits, auxiliary = model(**inputs, mtp_positions=positions)
+        # Weight the auxiliary sum by the same global NTP count as the primary
+        # objective; exact data-parallel accumulation needs only one denominator.
+        return cross_entropy_sum(logits, labels) + weight * cross_entropy_sum(auxiliary, targets)
 
 
 def moe_terms(model, batch, pad, device):
@@ -325,6 +334,8 @@ def run(args):
 
 def train(args, stack):
     whole = args.method == 'full'
+    if getattr(args, 'mtp', False) and (not whole or args.device == 'tpu'):
+        raise ValueError('MTP is supported for full-parameter CPT/SFT/QAT on CPU/CUDA only')
     settings = args.architecture_config
     if whole and (settings['architecture'] == 'moe' or args.init_adapter):
         raise ValueError('Use full for dense or loop; pass --init-full instead of --init-adapter')
@@ -431,6 +442,9 @@ def train(args, stack):
                      lr=args.learning_rate)
     if whole:
         signature.update(full.signature(args))
+        if getattr(args, 'mtp', False):
+            from . import mtp
+            signature['source_sha256']['mtp.py'] = prepare_sft.file_hash(Path(mtp.__file__))
         signature['source_sha256']['full.py'] = prepare_sft.file_hash(Path(full.__file__))
         if args.device == 'tpu':
             from . import tpu_full
@@ -592,6 +606,9 @@ def main(argv=None, *, stage=None, prog=None):
     p.add_argument('--loop-repeats', type=int, help='total passes over the loop block (default: 2)')
     p.add_argument('--moe-experts', type=int, help='experts per selected MoE layer (default: 2)')
     p.add_argument('--method', choices=('full', 'rslora', 'lora'), default='full')
+    p.add_argument('--mtp', action=argparse.BooleanOptionalAction, default=False,
+                   help='jointly train the pretrained Qwen3.5 next-two-token predictor (default: off)')
+    p.add_argument('--mtp-weight', type=float, default=0.3, help='auxiliary loss coefficient (default: 0.3)')
     p.add_argument('--learning-rate', type=float)
     for name, default in [('rank', None), ('alpha', None), ('epochs', 1), ('max-steps', None),
                           ('max-length', 512), ('batch-size', 1), ('gradient-accumulation', 16),
@@ -600,6 +617,10 @@ def main(argv=None, *, stage=None, prog=None):
     args = p.parse_args(argv)
     resolve_split(p, args)
     args.budget = configure(p, args, started)
+    if not math.isfinite(args.mtp_weight) or args.mtp_weight <= 0:
+        p.error('--mtp-weight must be finite and positive')
+    if args.mtp and (args.method != 'full' or args.device == 'tpu'):
+        p.error('--mtp requires --method full and CPU/CUDA')
     if getattr(args, 'nproc', None) is not None:
         if args.ddp or args.dry_run or args.nproc < 2:
             p.error('--nproc requires N >= 2 and cannot be combined with --ddp or --dry-run')
