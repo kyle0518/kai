@@ -19,7 +19,7 @@
 
 **全量更新。** 預設 `--method full`。FP32 主權重、FP32 梯度與 [PyTorch Adafactor](https://docs.pytorch.org/docs/2.9/generated/torch.optim.Adafactor.html) 的分解二階統計，不存 Adam 的兩份全尺寸 moments。`foreach=False` 限制 optimizer 暫存。`--learning-rate` 是相對步長上限，不能與 AdamW 的絕對步長直接比較。CPT／SFT／RL／QAT 起始值分別為 `3e-4 / 2e-4 / 2e-5 / 5e-5`，不是品質最優保證。
 
-單程序分層並行，不是資料並行；隱藏狀態跨卡保留梯度，末層結果回到第 0 卡共用詞嵌入和輸出權重。超過兩卡時只用頭兩張，可用 `CUDA_VISIBLE_DEVICES` 選卡。兩張卡並非同時處理兩批資料，不承諾加速。T4 使用 FP16 autocast 與動態 loss scaling；Ampere 以上使用 BF16。模型置於訓練模式時開 activation checkpointing。不論 dense 或 Loop，缺少任一實體參數的梯度就中止。SFT 只算末輪回答的詞表 logits；累積時依總監督 token 數正規化。
+預設只用一張卡。明確加 `--split-model` 才啟用單程序分層，而不是資料並行；隱藏狀態跨卡保留梯度，末層結果回到第 0 卡共用詞嵌入和輸出權重。分層使用前兩張可見 GPU，可用 `CUDA_VISIBLE_DEVICES` 選卡。兩張卡並非同時處理兩批資料，不承諾加速。T4 使用 FP16 autocast 與動態 loss scaling；Ampere 以上使用 BF16。模型置於訓練模式時開 activation checkpointing。不論 dense 或 Loop，缺少任一實體參數的梯度就中止。SFT 只算末輪回答的詞表 logits；累積時依總監督 token 數正規化。
 
 <a id="memory"></a>
 ### 2B 配置預檢（不是顯存實測）

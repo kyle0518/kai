@@ -43,6 +43,45 @@ class EntryTests(unittest.TestCase):
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             train.main(['--data', 'one', '--train', 'two/train.jsonl', '--dry-run'])
 
+    def test_layer_splitting_is_explicit_for_all_training_stages(self):
+        from . import rl
+
+        for stage in cli.STAGES:
+            with self.subTest(stage=stage):
+                self.assertIn('--split-model', self.command('train', stage, '--help').stdout)
+                stage_opts = ['--init-full', 'parent'] if stage in ('qat', 'rl') else []
+                command = ['train', stage, '--data', 'unused', '--output', 'new-run', *stage_opts]
+                runner = rl if stage == 'rl' else train
+                with patch.object(runner, 'run', side_effect=lambda args: args):
+                    self.assertFalse(cli.main(command).split_model)
+                    self.assertTrue(cli.main([*command, '--split-model']).split_model)
+
+    def test_layer_split_rejects_incompatible_device_and_parallel_modes_up_front(self):
+        for stage in cli.STAGES:
+            base = ['train', stage, '--data', 'unused', '--output', 'new-run', '--split-model']
+            if stage in ('qat','rl'):
+                base.extend(['--init-full','parent'])
+            candidates = [('--device','cpu'), ('--device','tpu')]
+            if stage != 'rl':
+                candidates.extend([('--nproc','2'), ('--ddp',)])
+            for extra in candidates:
+                with self.subTest(stage=stage, extra=extra):
+                    result = self.command(*base, *extra, success=False)
+                    self.assertIn('--split-model', result.stderr)
+                    self.assertNotIn('Traceback', result.stderr)
+        for stage in ('cpt', 'sft', 'qat', 'rl'):
+            args = ['train', stage, '--data', 'unused', '--output', 'new-run', '--split-model']
+            if stage == 'rl':
+                args.extend(['--init-adapter', 'adapter'])
+            else:
+                args.extend(['--method', 'rslora'])
+                if stage == 'qat':
+                    args.extend(['--init-adapter', 'adapter'])
+            with self.subTest(adapter_stage=stage):
+                result = self.command(*args, success=False)
+                self.assertIn('--split-model', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+
     def test_prepare_only_uses_caller_paths_and_never_overwrites(self):
         self.command('prepare', 'cpt', '--smoke', '--output', 'my split')
         self.command('prepare', 'cpt', '--check', '--output', 'my split')

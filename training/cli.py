@@ -21,9 +21,11 @@ COMMANDS = {
 
 def smoke(argv):
     from . import prepare_sft, train, qwen
+    from .arguments import add_model_split, check_model_split
     from .timebox import add_options
     p = argparse.ArgumentParser(prog='kai smoke', description=COMMANDS['smoke'])
     add_options(p)
+    add_model_split(p)
     p.add_argument('--output', type=Path, required=True, help='new directory on persistent storage')
     p.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B; or a local snapshot')
     p.add_argument('--revision')
@@ -33,6 +35,7 @@ def smoke(argv):
                    help='exercise the optional official MTP auxiliary loss')
     p.add_argument('--mtp-weight', type=float, default=0.3)
     args = p.parse_args(argv)
+    check_model_split(p, args, full=True, ddp=args.nproc is not None)
     if args.nproc is not None and args.nproc < 2:
         p.error('--nproc must be at least two; omit it for a single process')
     if args.output.exists() or args.output.is_symlink():
@@ -47,6 +50,7 @@ def smoke(argv):
                              for part in ('--'+key.replace('_','-'), str(getattr(args, key)))],
                            *(['--mtp', '--mtp-weight', str(args.mtp_weight)] if args.mtp else []),
                            *(['--no-hf-upload'] if args.no_hf_upload or args.hf_repo is None else []),
+                           *(['--split-model'] if args.split_model else []),
                            *(['--nproc', str(args.nproc)] if args.nproc is not None else []),
                            *(['--revision', args.revision] if args.revision else [])],
                           stage='sft', prog='kai smoke')

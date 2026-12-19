@@ -61,6 +61,21 @@ class FullTests(unittest.TestCase):
         self.train('sft', 'two', '--max-steps', '2')
         torch.testing.assert_close(self.load('resumed')['full'], self.load('two')['full'], rtol=0, atol=0)
 
+    def test_gpu_placement_count_does_not_split_by_device_visibility(self):
+        import torch
+
+        with patch.object(torch.cuda, 'device_count', return_value=4) as visible:
+            self.assertEqual(full.placement_count(torch.device('cuda')), 1)
+            self.assertEqual(full.placement_count(torch.device('cuda', 1)), 1)
+            visible.assert_not_called()
+            self.assertEqual(full.placement_count(torch.device('cuda'), split_model=True), 2)
+        with patch.object(torch.cuda, 'device_count', return_value=1):
+            with self.assertRaisesRegex(ValueError, 'two visible CUDA GPUs'):
+                full.placement_count(torch.device('cuda'), split_model=True)
+        for device in (torch.device('cpu'), torch.device('cuda', 1)):
+            with self.assertRaisesRegex(ValueError, 'single CUDA process'):
+                full.placement_count(device, split_model=True)
+
     def test_damping_and_two_device_plan(self):
         import torch
         from .architecture import apply_architecture, damp_loop

@@ -28,7 +28,7 @@ Kai 是一套可重現的研究訓練流程，目標是改善小型語言模型�
 <a id="start"></a>
 ## 先跑一個全量 Loop 更新步
 
-用 Kaggle 的 [`NvidiaTeslaT4`（兩張 T4）](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels.md)，單程序分層：
+用 Kaggle 的 [`NvidiaTeslaT4`（兩張 T4）](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels.md)，用 `--split-model` 明確選擇單程序分層：
 
 - 第 0 卡：詞嵌入、輸出頭、前 5 層
 - 第 1 卡：其餘 19 層
@@ -55,7 +55,7 @@ echo "U=$(python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/
 
 ```bash
 source ~/.kai.env   # U：你的 Kaggle 帳號
-python3 -m training.kaggle_cli build --kernel "$U/kai-sft-check" \
+python3 -m training.kaggle_cli build --kernel "$U/kai-sft-check" --split-model \
   --method full --architecture loop --loop-init damped --output runs/smoke
 kaggle kernels push -p runs/smoke --accelerator NvidiaTeslaT4
 kaggle kernels status "$U/kai-sft-check"
@@ -73,7 +73,7 @@ cat runs/download/kai-sft-check/train/run.json
 
 ```bash
 source ~/.kai.env   # U：你的 Kaggle 帳號
-python3 -m training.kaggle_cli build --kernel "$U/kai-sft-real" --mode train --stage sft \
+python3 -m training.kaggle_cli build --kernel "$U/kai-sft-real" --mode train --stage sft --split-model \
   --method full --architecture loop --loop-init damped \
   --from-dataset "$U/kai-sft-dialogues" --max-length 1024 --gradient-accumulation 16 \
   --max-steps 2 --save-every 1 --output runs/real
@@ -232,7 +232,7 @@ kaggle datasets version -p runs/upload-cpt -m "說明這次改了什麼"
 ```bash
 source ~/.kai.env   # U：你的 Kaggle 帳號
 # 產生 notebook 與 kernel-metadata.json；--from-dataset 讓它掛載上面的資料集
-python3 -m training.kaggle_cli build --stage cpt --mode train --kernel "$U/kai-cpt" \
+python3 -m training.kaggle_cli build --stage cpt --mode train --kernel "$U/kai-cpt" --split-model \
   --from-dataset "$U/kai-cpt-corpus" --architecture loop --loop-init damped \
   --max-steps 100 --output runs/job-cpt
 # 推到 Kaggle 執行；權重與資料都在雲端，本機只留設定
@@ -294,7 +294,7 @@ kaggle datasets status "$U/kai-sft-dialogues"
 **資料集就緒後送訓。** 接 CPT 時會繼承其架構；直接做 Loop SFT 則把 `--from-kernel "$U/kai-cpt"` 換成 `--architecture loop`；dense 對照不指定 Loop。不同實驗用不同 Notebook 名稱與輸出目錄。
 
 ```bash
-python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft" \
+python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft" --split-model \
   --from-dataset "$U/kai-sft-dialogues" --from-kernel "$U/kai-cpt" \
   --max-steps 100 --evaluate --output runs/job-sft
 kaggle kernels push -p runs/job-sft --accelerator NvidiaTeslaT4
@@ -352,7 +352,7 @@ kaggle datasets status "$U/kai-rl-tasks"
 **資料集就緒後送訓。** 接上驗收通過的 SFT 權重。
 
 ```bash
-python3 -m training.kaggle_cli build --stage rl --mode train --kernel "$U/kai-rl" \
+python3 -m training.kaggle_cli build --stage rl --mode train --kernel "$U/kai-rl" --split-model \
   --from-dataset "$U/kai-rl-tasks" --from-kernel "$U/kai-sft" \
   --group-size 4 --max-new-tokens 32 --max-steps 20 --output runs/job-rl
 kaggle kernels push -p runs/job-rl --accelerator NvidiaTeslaT4
@@ -388,7 +388,7 @@ kaggle kernels push -p runs/job-rl --accelerator NvidiaTeslaT4
 
 ```bash
 source ~/.kai.env
-python3 -m training.kaggle_cli build --stage qat --mode train --kernel "$U/kai-qat" \
+python3 -m training.kaggle_cli build --stage qat --mode train --kernel "$U/kai-qat" --split-model \
   --from-dataset "$U/kai-sft-dialogues" --from-kernel "$U/kai-rl" \
   --max-steps 20 --learning-rate 5e-5 --output runs/job-qat
 kaggle kernels push -p runs/job-qat --accelerator NvidiaTeslaT4
@@ -503,7 +503,7 @@ python3 -m evaluation.runner --gguf "runs/cpu-$JOB/kai-q4_0.gguf" \
 ```bash
 source ~/.kai.env   # U：你的 Kaggle 帳號
 for arch in dense loop; do
-  python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft-$arch" \
+  python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft-$arch" --split-model \
     --from-dataset "$U/kai-sft-dialogues" --method full --architecture "$arch" \
     --max-steps 100 --evaluate --output "runs/job-$arch"
 done

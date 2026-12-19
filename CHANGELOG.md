@@ -11,5 +11,5 @@
 - Added opt-in automatic checkpoint backups to a private Hugging Face model repo at normal completion, plus wall-clock limits with a save/upload reserve. Remote checkpoint paths are separated by training stage.
 
 - Added the `./kai` command for setup, GPU diagnostics, data preparation, training, evaluation and CPU export on Linux.
-- Added single-node data parallelism for CPT, SFT and QAT, plus a two-rank smoke test. Two-GPU full-model layer splitting remains available for memory-constrained runs.
+- Default CUDA training now uses a single GPU. Choose `--split-model` explicitly for two-GPU full-model layer splitting or `--nproc N` for single-node data parallelism.
 - Moved stage recipes, data schemas and multi-GPU guidance out of the English and Traditional Chinese homepages. The [optional Kaggle guide](docs/kaggle-manual.zh-TW.md) remains available.

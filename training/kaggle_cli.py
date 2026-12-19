@@ -213,7 +213,7 @@ def build(args):
                     max_steps=args.max_steps, max_length=args.max_length, epochs=args.epochs,
                     gradient_accumulation=args.gradient_accumulation, batch_size=args.batch_size,
                     method=args.method, rank=args.rank, alpha=args.alpha, learning_rate=args.learning_rate,
-                    save_every=args.save_every, seed=args.seed, evaluate=args.evaluate,
+                    save_every=args.save_every, seed=args.seed, evaluate=args.evaluate, split_model=args.split_model,
                     install_dependencies=not args.no_install, wheelhouse=args.wheelhouse,
                     architecture=args.architecture, architecture_layers=args.architecture_layers,
                     loop_repeats=args.loop_repeats, loop_init=args.loop_init, moe_experts=args.moe_experts)
@@ -364,6 +364,7 @@ def main(argv=None):
     nb.add_argument('--output', required=True, type=Path, help='new local upload directory')
     nb.add_argument('--working-output', help='new output directory below /kaggle/working')
     nb.add_argument('--device', choices=ACCELERATORS, default='cuda')
+    nb.add_argument('--split-model', action='store_true', help='explicitly split full training across two CUDA GPUs')
     nb.add_argument('--accelerator', help='Kaggle machine shape matching --device')
     nb.add_argument('--stage', choices=('cpt', 'sft', 'rl', 'qat'), default='sft')
     nb.add_argument('--init-full', help='mounted previous full run (train directory)')

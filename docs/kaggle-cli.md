@@ -15,7 +15,7 @@
 ```bash
 owner=YOUR_KAGGLE_USERNAME
 python3 -m training.kaggle_cli build \
-  --kernel "$owner/kai-gpu-smoke" --device cuda \
+  --kernel "$owner/kai-gpu-smoke" --device cuda --split-model \
   --output runs/kaggle/gpu-smoke
 ```
 
@@ -31,7 +31,7 @@ kaggle kernels logs "$owner/kai-gpu-smoke"
 kaggle kernels output "$owner/kai-gpu-smoke" -p runs/kaggle/gpu-smoke-output
 ```
 
-下載後確認 `kai-gpu-smoke/train/summary.json` 的 `step=1`、有限驗證 loss 和 `format=kai-full-text-v1`，並保留 `train/checkpoint.pt`。在 `train/run.json` 檢查 `signature.method=full`、訓練參數量等於總參數量，`hardware.partitions` 應列出兩張卡；`train/metrics.jsonl` 會逐卡記錄 PyTorch 峰值。Kaggle 的 `NvidiaTeslaT4` 提供兩卡，全量模式在單程序分層，沒有用 DDP 複製兩個模型。單張 T4 放不下本設定，不會退回 adapter。有 L4 配額可同時把 build 和 push 的 `--accelerator` 改成 `NvidiaL4`，不要只在提交時換成不同類型的硬體。
+下載後確認 `kai-gpu-smoke/train/summary.json` 的 `step=1`、有限驗證 loss 和 `format=kai-full-text-v1`，並保留 `train/checkpoint.pt`。在 `train/run.json` 檢查 `signature.method=full`、訓練參數量等於總參數量，`hardware.partitions` 應列出兩張卡；`train/metrics.jsonl` 會逐卡記錄 PyTorch 峰值。Kaggle 的 `NvidiaTeslaT4` 提供兩卡；上面明確加 `--split-model`，才會用單程序分層，不會用 DDP 複製模型。單張 T4 放不下本設定，不會退回 adapter。有單卡 L4 配額可把 build 和 push 的 `--accelerator` 都改成 `NvidiaL4`，並在 build 拿掉 `--split-model`，不要只在提交時換成不同類型的硬體。
 
 <a id="tpu"></a>
 ## 2. TPU：先驗證硬體，再做 Qwen3.5-2B 全量訓練
@@ -89,7 +89,7 @@ kaggle datasets status "$owner/kai-sft-v2"
 owner=YOUR_KAGGLE_USERNAME
 input="/kaggle/input/datasets/$owner/kai-sft-v2"  # 換成畫面上實際路徑
 python3 -m training.kaggle_cli build \
-  --kernel "$owner/kai-gpu-train-v2" --device cuda --mode train \
+  --kernel "$owner/kai-gpu-train-v2" --device cuda --mode train --split-model \
   --dataset-source "$owner/kai-sft-v2" --data "$input" \
   --epochs 1 --max-length 512 --gradient-accumulation 16 \
   --output runs/kaggle/gpu-train-v2
@@ -117,7 +117,7 @@ kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
 ```bash
 owner=YOUR_KAGGLE_USERNAME
 python3 -m training.kaggle_cli build \
-  --kernel "$owner/kai-loop-smoke" --device cuda \
+  --kernel "$owner/kai-loop-smoke" --device cuda --split-model \
   --architecture loop --architecture-layers 8,9,10,11 --loop-repeats 2 \
   --output runs/kaggle/loop-smoke
 kaggle kernels push -p runs/kaggle/loop-smoke --accelerator NvidiaTeslaT4

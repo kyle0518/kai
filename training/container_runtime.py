@@ -45,8 +45,9 @@ def doctor(argv):
     if not torch.cuda.is_available():
         p.exit(1, 'CUDA unavailable. Check the NVIDIA driver, PyTorch CUDA build and device visibility.\n')
     count = torch.cuda.device_count()
-    if count > 2:
-        print('Default full training splits across two GPUs; use train ... --nproc N for N data-parallel GPUs.')
+    if count > 1:
+        print('Default training uses one GPU. Choose --split-model for two-way layer splitting '
+              'or --nproc N for data-parallel training.')
     for i in range(count):
         free, total = torch.cuda.mem_get_info(i)
         x = torch.ones((16, 16), device=f'cuda:{i}', requires_grad=True)

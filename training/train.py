@@ -594,7 +594,7 @@ def train(args, stack):
 
 
 def main(argv=None, *, stage=None, prog=None):
-    from .arguments import add_runtime, add_split, resolve_split
+    from .arguments import add_runtime, add_split, check_model_split, resolve_split
     from .timebox import configure, origin
     started = origin(perf_counter())
 
@@ -631,6 +631,8 @@ def main(argv=None, *, stage=None, prog=None):
                           ('save-every', 50)]:
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
+    check_model_split(p, args, full=args.method == 'full',
+                      ddp=args.ddp or getattr(args, 'nproc', None) is not None)
     if args.max_length is None:
         args.max_length = TPU_MAX_LENGTH if args.device == 'tpu' else LOCAL_MAX_LENGTH
     resolve_split(p, args)

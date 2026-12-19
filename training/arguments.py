@@ -7,6 +7,7 @@ from . import qwen
 def add_runtime(parser):
     from .timebox import add_options
     add_options(parser)
+    add_model_split(parser)
     parser.add_argument('--output', type=Path, help='new run directory on persistent storage')
     parser.add_argument('--model', default=qwen.MODEL_ID, help='Hub model ID or local snapshot directory')
     parser.add_argument('--revision', help='Hub revision (not used with a local snapshot)')
@@ -15,6 +16,20 @@ def add_runtime(parser):
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--resume', type=Path, help='trusted checkpoint.pt from this stage; choose a NEW output')
     parser.add_argument('--dry-run', action='store_true', help='verify data/tokenization without loading weights')
+
+
+def add_model_split(parser):
+    parser.add_argument('--split-model', action='store_true',
+                        help='split full training across the first two visible CUDA GPUs (not DDP)')
+
+
+def check_model_split(parser, args, *, full, ddp=False):
+    if not args.split_model:
+        return
+    if ddp:
+        parser.error('--split-model cannot be combined with --ddp or --nproc')
+    if not full or args.device != 'cuda':
+        parser.error('--split-model requires CUDA full-parameter training')
 
 
 def add_split(parser, *, directory_only):

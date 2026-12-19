@@ -4,7 +4,7 @@
 
 [![訓練測試](https://github.com/kyle0518/kai/actions/workflows/training.yml/badge.svg?branch=main)](https://github.com/kyle0518/kai/actions/workflows/training.yml)　[English](README.md) · **繁體中文**
 
-[快速上手](#快速上手) · [操作指南](#操作指南)
+[快速上手](#快速上手) · [詳細指南](#詳細指南)
 
 預設從 **[Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹**開始訓練。你可以用自己的文章讓模型熟悉特定文體，也可以用審閱過的對話教它怎麼回答。訓練後，先跟原始模型在同一組題目上比較，再匯出給 [llama.cpp](https://github.com/ggml-org/llama.cpp) 在 CPU 上執行。這個專案提供工具，不附 Kai 成品權重或語料。
 
@@ -70,7 +70,8 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epoch
 | `--resume` | 不設定，啟動新的一次訓練 | 用 `--resume runs/cpt/checkpoint.pt` 續跑，並把 `--output` 換成新目錄。 |
 | `--mtp`／`--no-mtp` | 關閉（`--no-mtp`） | 加 `--mtp` 開啟輔助預測；要明確關閉就加 `--no-mtp`。見 [MTP 開關](docs/mtp.zh-TW.md)。 |
 | `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。 |
-| `--nproc` | 不設定，不啟用 DDP | 兩卡皆放得下完整模型與優化器時，可加 `--nproc 2`。需要兩卡合在一起才放得下，改用[雙卡分層](docs/multi-gpu.md)。 |
+| `--split-model` | 關閉，預設用一張卡 | 單卡放不下完整模型時，加 `--split-model` 把一份模型分到前兩張可見 GPU。 |
+| `--nproc` | 不設定，不啟用 DDP | 每張卡都放得下完整模型、想提高吞吐時，加 `--nproc 2`。不能和 `--split-model` 一起用。見[多卡指南](docs/multi-gpu.md)。 |
 | `--hf-repo` | 用 `KAI_HF_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
 | `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `KAI_HF_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](docs/time-limits.md)。 |
 | `--upload-buffer` | 有設限時時，取 `15m` 和總時間 `20%` 中較短者 | `--upload-buffer 20m` 會預留最後 20 分鐘存檔與上傳。 |
@@ -97,17 +98,19 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed
 
 續跑請用原本的 Kai 版本、底模、資料切分和訓練設定，輸出換成新目錄。若新一輪也有時限，重新加上 `--time-limit`，並用 `KAI_HF_REPO` 或 `--hf-repo` 指定目的地。 [限時備份與故障重試](docs/time-limits.md)
 
-## 操作指南
+<a id="操作指南"></a>
+## 詳細指南
 
-需要手動選 CUDA 版本，或想保留既有的 PyTorch 環境？見[安裝指南](docs/environment.md)。
-
-| 我想做什麼 | 從這裡開始 |
+| 主題 | 細項說明 |
 | --- | --- |
-| 準備書籍、對話或有唯一正解的題目 | [資料格式與切分](docs/data-formats.md) |
-| 選訓練階段、續跑，或驗收 CPU 上的成品 | [各階段訓練與 GGUF 匯出](docs/training-stages.zh-TW.md) |
-| 單卡放不下模型，或想用多卡提高吞吐 | [雙卡分層與 DDP 的選擇](docs/multi-gpu.md) |
-| 在 GPU 使用時限前備份可續跑的權重 | [限時訓練與私人備份](docs/time-limits.md) |
-| 在同一批題目上比較原始模型和訓練結果 | [評估方法](docs/stages/04-evaluation.md) |
+| 安裝環境 | [Linux GPU、uv、手動選 CUDA 版本](docs/environment.md) |
+| 準備資料 | [正文清理、對話格式、訓練／驗證切分](docs/data-formats.md) |
+| 各階段訓練 | [正文續訓（CPT）](docs/training-stages.zh-TW.md#cpt) · [對話微調（SFT）](docs/training-stages.zh-TW.md#sft) · [可驗證答題（RL）](docs/training-stages.zh-TW.md#rl) · [量化感知訓練（QAT）](docs/training-stages.zh-TW.md#qat) |
+| 單卡與多卡 | [怎麼選單卡、雙卡分層或 DDP](docs/multi-gpu.md) |
+| 優化器與學習率 | [各階段預設、Adafactor、AdamW、Muon](docs/optimizers.md#learning-rate) |
+| 多 token 預測 | [MTP 開關、權重與續跑](docs/mtp.zh-TW.md) |
+| 備份與續跑 | [Hugging Face 私人備份、限時、重試與下載](docs/time-limits.md) |
+| 評估與部署 | [如何和底模比較](docs/stages/04-evaluation.md) · [GGUF 匯出與 CPU 驗收](docs/training-stages.zh-TW.md#cpu) |
 
 用 `./kai --help` 查看全部入口，或用 `./kai train sft --help` 查看單一階段的參數。後續規劃見[開發路線圖](ROADMAP.md)，過去異動見[變更記錄](CHANGELOG.md)。
 

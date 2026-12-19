@@ -73,19 +73,31 @@ def plan(model, devices, settings, optimizer_kind='adafactor'):
     return split, layout(split)
 
 
+def placement_count(device, split_model=False):
+    """Select one device unless a two-GPU layer split was explicitly requested."""
+    if not split_model:
+        return 1
+    if device.type != 'cuda' or device.index is not None:
+        raise ValueError('--split-model requires a single CUDA process, not a DDP rank')
+    import torch
+    if torch.cuda.device_count() < 2:
+        raise ValueError('--split-model requires at least two visible CUDA GPUs')
+    return 2
+
+
 def create(args, dtype, device, hardware):
     import torch
     from .architecture import LoopBackbone, apply_architecture, damp_loop
 
     if args.architecture_config['architecture'] == 'moe':
         raise ValueError('Full training supports dense/loop, not MoE')
+    count = placement_count(device, getattr(args, 'split_model', False))
     model = qwen.load_model(args.model, args.revision, dtype=torch.float32)
     if getattr(args, 'mtp', False):
         from . import mtp
         mtp.enable(model, args.model, args.revision, args.mtp_weight)
     model.requires_grad_(True)
     settings = args.architecture_config
-    count = min(torch.cuda.device_count(), 2) if device.type == 'cuda' and device.index is None else 1
     optimizer_kind = getattr(args, 'optimizer', None) or 'adafactor'
     split, memory = plan(model, count, settings, optimizer_kind)
     parts = []
@@ -104,7 +116,8 @@ def create(args, dtype, device, hardware):
             part.update(device=f'cuda:{gpu}', free_bytes=free, total_bytes=total)
             if static + temporary >= free:
                 raise RuntimeError(f'cuda:{gpu} cannot hold the FP32 full-training state and largest '
-                                   f'{optimizer_kind} update. Use a larger GPU or two-way layer splitting without DDP; no LoRA fallback.')
+                                   f'{optimizer_kind} update. Use a larger GPU or explicitly choose '
+                                   '--split-model without DDP; no LoRA fallback.')
         parts.append(part)
     if settings['architecture'] == 'loop':
         apply_architecture(model, 'loop', settings['layers'], settings['repeats'])
@@ -201,6 +214,7 @@ def signature(args):
     kind = getattr(args, 'optimizer', None) or 'adafactor'
     return dict(optimizer=OPTIMIZER_IDS[kind], storage_dtype='float32', architecture=args.architecture_config,
                 **({'placement': 'bf16-replica-fp32-host-v1'} if args.device == 'tpu' else {}),
+                **({'placement': 'cuda-two-gpu-layer-split-v1'} if getattr(args, 'split_model', False) else {}),
                 **({'mtp': {'scheme': 'qwen35-next-two-v1', 'weight': args.mtp_weight}}
                    if getattr(args, 'mtp', False) else {}),
                 loop_init=args.loop_init, targets=['all_text_parameters'])

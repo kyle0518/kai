@@ -2,7 +2,7 @@
 
 [路線圖](../../ROADMAP.md) · [01 語料與 mid-training](01-mid-training.md) · [03 後訓練實驗](03-post-training.md) · [04 評估](04-evaluation.md)
 
-**可執行**：預設在雙 T4 上全量更新文字權重。這條路徑不要求先用十億正文 tokens 做 CPT，也不用先買教師 API。要回答的是「同一個 2B，哪一種資料或更新方式能改善台灣繁中對話？」以相同 2B 初始權重與題目比較，不把底模差異當成 SFT 成果。
+**可執行**：預設在單卡全量更新文字權重。需要把模型分到兩張卡時，明確加 `--split-model`；各卡都放得下時，可用 DDP 提高吞吐。這條路徑不要求先用十億正文 tokens 做 CPT，也不用先買教師 API。要回答的是「同一個 2B，哪一種資料或更新方式能改善台灣繁中對話？」以相同 2B 初始權重與題目比較，不把底模差異當成 SFT 成果。
 
 ## 2.0　選擇訓練入口
 
@@ -27,7 +27,7 @@
 1. **全量混合架構**。依[官方設定](https://huggingface.co/Qwen/Qwen3.5-2B/blob/15852e8c16360a2fea060d615a32b45270f8a8fc/config.json)，24 層中有 6 層完整注意力和 18 層 Gated DeltaNet。預設更新所有文字權重，含 MLP、正規化、詞嵌入和共享輸出頭。`trainable_parameters` 和 `total_parameters` 都應是 1,881,825,088。
 2. **Loop 對照**。在第一段指定 `--architecture loop --loop-init damped`，或用 `--loop-init repeat` 測直接重複。接續 CPT 時由 `--init-full` 繼承。未改架構的全量 dense 是必要的對照。另開 `--method rslora` 才能使用 rank 和 alpha；不要把 adapter 和全量模型的成本混為一談。
 3. **節省詞表投影**。位置 `len(prompt)-1` 負責預測回答首 token，之後一路到結束符。以每筆位置索引傳入 `logits_to_keep`，只投影回答位置和對齊用的 padding，不展開整段提示的 248,320 維 logits；padding 標籤為 `-100`。跨 micro-batch 的交叉熵先相加、再除以同一更新步的總監督 token 數，避免短答被放大。用完整 logits 手動位移的 CE 做等價測試。
-4. **顯存控制**。單程序分層、activation checkpointing、禁用訓練快取，FP32 權重與梯度搭配 Adafactor。CUDA 在 Ampere 或更新架構用 BF16 autocast，較舊用 FP16 與動態 loss scaling；若 overflow 跳步，重試原批次。量測兩卡的 `peak_allocated_per_gpu`，不要把理論下限當峰值。詳見[雙卡配置](../training-decisions.md#memory)。
+4. **顯存控制**。選用雙卡分層、activation checkpointing、禁用訓練快取，FP32 權重與梯度搭配 Adafactor。CUDA 在 Ampere 或更新架構用 BF16 autocast，較舊用 FP16 與動態 loss scaling；若 overflow 跳步，重試原批次。量測兩卡的 `peak_allocated_per_gpu`，不要把理論下限當峰值。詳見[雙卡配置](../training-decisions.md#memory)。
 
 ## 2.3　從檢查到可續跑
 
