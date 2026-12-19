@@ -32,7 +32,7 @@ hf auth login
 export KAI_HF_REPO=OWNER/PRIVATE_MODEL_REPO
 ```
 
-之後 CPT、SFT、RL、QAT 正常完成時會自動備份 `checkpoint.pt`。只登入、不指定 repo 不會上傳；單次不想上傳就加 `--no-hf-upload`。
+之後 CPT、SFT、RL、QAT 正常完成時會自動備份各自的 checkpoint，並在 Hugging Face 按階段分開。只登入、不指定 repo 不會上傳；單次不想上傳就加 `--no-hf-upload`。
 
 ### 2. 準備資料
 
@@ -81,13 +81,13 @@ CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再
 
 #### 從 Hugging Face 拉回 checkpoint
 
-備份成功後，checkpoint 在私人模型 repo 的 `kai-checkpoints/<備份 ID>/checkpoint.pt`。用 `runs/cpt/backup.json`（正常結束）、`runs/cpt/pause.json`（限時暫停）或終端收據中的 `remote.repo`、`remote.path`、`remote.revision` 換掉範例值。尚未登入時先執行 `hf auth login`。
+備份成功後，checkpoint 在私人模型 repo 的 `kai-checkpoints/<階段>/<備份 ID>/<階段>-checkpoint.pt`。用 `runs/cpt/backup.json`（正常結束）、`runs/cpt/pause.json`（限時暫停）或終端收據中的 `remote.repo`、`remote.path`、`remote.revision` 換掉範例值。尚未登入時先執行 `hf auth login`。
 
-Hugging Face 檔案網址：`https://huggingface.co/OWNER/PRIVATE_MODEL_REPO/blob/HUB_COMMIT_SHA/kai-checkpoints/BACKUP_ID/checkpoint.pt`
+Hugging Face 檔案網址：`https://huggingface.co/OWNER/PRIVATE_MODEL_REPO/blob/HUB_COMMIT_SHA/kai-checkpoints/cpt/BACKUP_ID/cpt-checkpoint.pt`
 
 ```bash
 REPO=OWNER/PRIVATE_MODEL_REPO
-CKPT=kai-checkpoints/BACKUP_ID/checkpoint.pt
+CKPT=kai-checkpoints/cpt/BACKUP_ID/cpt-checkpoint.pt
 REV=HUB_COMMIT_SHA
 
 hf download "$REPO" "$CKPT" --revision "$REV" --local-dir runs/restored

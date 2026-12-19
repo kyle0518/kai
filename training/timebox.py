@@ -13,6 +13,7 @@ from uuid import uuid4
 
 ORIGIN = 'KAI_SCRIPT_START_MONOTONIC'
 REPO_ENV = 'KAI_HF_REPO'
+CHECKPOINT_STAGES = ('cpt', 'sft', 'rl', 'qat')
 REPO = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}')
 
 
@@ -87,16 +88,36 @@ def upload(checkpoint, repo, path_in_repo):
     return {'repo': repo, 'path': path_in_repo, 'revision': commit.oid, 'bytes': files[0].size}
 
 
-def remote_path():
-    return f'kai-checkpoints/{uuid4().hex}/checkpoint.pt'
+def remote_path(stage):
+    if stage not in CHECKPOINT_STAGES:
+        raise ValueError(f'Unknown checkpoint stage: {stage}')
+    return f'kai-checkpoints/{stage}/{uuid4().hex}/{stage}-checkpoint.pt'
 
 
-def _publish(out, repo, receipt_name, result, *, uploaded_status, elapsed=None):
+def _resolve_stage(out, explicit=None):
+    try:
+        original = json.loads((out / 'run.json').read_text(encoding='utf-8'))['signature']['stage']
+    except FileNotFoundError:
+        original = None
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise ValueError('cannot read the training stage from the adjacent run.json') from error
+    if original is not None and original not in CHECKPOINT_STAGES:
+        raise ValueError('adjacent run.json has an invalid training stage')
+    if original is not None and explicit is not None and original != explicit:
+        raise ValueError('--stage does not match the adjacent run.json')
+    stage = original or explicit
+    if stage is None:
+        raise ValueError('no adjacent run.json; specify --stage for this checkpoint')
+    return stage
+
+
+def _publish(out, repo, receipt_name, result, *, stage, uploaded_status, elapsed=None):
+    stage = _resolve_stage(out, stage)
     path = out / 'checkpoint.pt'
     if not path.is_file():
         raise RuntimeError('Cannot upload a missing checkpoint')
     receipt = out / receipt_name
-    result.update(status='saved_locally', checkpoint=path.name, remote_path=remote_path())
+    result.update(status='saved_locally', stage=stage, checkpoint=path.name, remote_path=remote_path(stage))
 
     def record(**fields):
         result.update(fields)
@@ -116,10 +137,10 @@ def _publish(out, repo, receipt_name, result, *, uploaded_status, elapsed=None):
     return result
 
 
-def complete(out, repo, step):
+def complete(out, repo, step, *, stage=None):
     """Back up a completed run without changing its local summary or resume state."""
     return _publish(out, repo, 'backup.json', dict(step=step, hf_repo=repo),
-                    uploaded_status='completed_uploaded')
+                    stage=stage, uploaded_status='completed_uploaded')
 
 
 @dataclass
@@ -149,21 +170,27 @@ class Budget:
         dist.broadcast(flag, src=0)
         return bool(flag.item())
 
-    def pause(self, out, start, step, save, *, already_saved=False):
+    def pause(self, out, start, step, save, *, stage=None, already_saved=False):
         if not already_saved:
             save(out / 'checkpoint.pt')
         return _publish(out, self.repo, 'pause.json', dict(start_step=start, step=step, **self.info()),
-                        uploaded_status='paused_uploaded', elapsed=self.elapsed)
+                        stage=stage, uploaded_status='paused_uploaded', elapsed=self.elapsed)
 
 
 def retry(argv):
     p = argparse.ArgumentParser(prog='kai upload-checkpoint', description='Retry one private Hub checkpoint backup.')
     p.add_argument('--checkpoint', type=Path, required=True)
     p.add_argument('--hf-repo', required=True)
+    p.add_argument('--stage', choices=CHECKPOINT_STAGES,
+                   help='checkpoint stage; required if run.json is not beside the checkpoint')
     args = p.parse_args(argv)
     if not REPO.fullmatch(args.hf_repo):
         p.error('expected OWNER/PRIVATE_MODEL_REPO')
-    remote = upload(args.checkpoint, args.hf_repo, remote_path())
+    try:
+        stage = _resolve_stage(args.checkpoint.parent, args.stage)
+    except ValueError as error:
+        p.error(str(error))
+    remote = {'stage': stage, **upload(args.checkpoint, args.hf_repo, remote_path(stage))}
     atomic_json(args.checkpoint.with_name('checkpoint-upload.json'), remote)
     print(json.dumps(remote), flush=True)
 
