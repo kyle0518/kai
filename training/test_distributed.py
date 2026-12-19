@@ -29,11 +29,12 @@ class DDPTests(unittest.TestCase):
             ('今天？', '今天！'), ('晚安！', '晚安，明天見。'), ('我想問你', '你好。')]]
         (root/'dialogs.json').write_text(json.dumps(rows), encoding='utf-8')
         command('prepare','sft','--input','dialogs.json','--reviewed','--output','split','--license','test')
-        base = ['train','sft','--model','tiny','--data','split','--device','cpu','--batch-size','1']
+        inherited = ['train','sft','--data','split','--device','cpu','--batch-size','1']
+        base = [*inherited, '--model','tiny']
         ddp = ['--nproc','2','--gradient-accumulation','2']
         command(*base, *ddp, '--max-steps','1','--output','one')
         command(*base, *ddp, '--max-steps','2','--output','both')
-        command(*base, *ddp, '--max-steps','2','--resume','one/checkpoint.pt','--output','resumed')
+        command(*inherited, *ddp, '--max-steps','2','--resume','one/checkpoint.pt','--output','resumed')
         command(*base, '--max-steps','2','--gradient-accumulation','4','--output','single')
         def log(name):
             return [json.loads(s) for s in (root/name/'metrics.jsonl').read_text().splitlines()]
@@ -63,7 +64,7 @@ class DDPTests(unittest.TestCase):
         command('train', 'cpt', '--data', 'books', '--model', 'tiny', '--device', 'cpu',
                 '--architecture', 'loop', '--architecture-layers', '0,1', '--nproc', '2',
                 '--gradient-accumulation', '1', '--max-steps', '1', '--output', 'cpt')
-        command('train', 'qat', '--data', 'split', '--model', 'tiny', '--device', 'cpu',
+        command('train', 'qat', '--data', 'split', '--device', 'cpu',
                 '--init-full', 'both', '--nproc', '2', '--gradient-accumulation', '1',
                 '--max-steps', '1', '--output', 'qat')
         for stage in ('cpt', 'qat'):

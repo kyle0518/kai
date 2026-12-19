@@ -8,7 +8,7 @@ Kai 的 Qwen3.5-2B 包含 **6 層完整注意力**和 **18 層 Gated DeltaNet**�
 
 ```bash
 ./kai doctor
-./kai train cpt --data data/cpt --output runs/cpt
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt
 ```
 
 <a id="delta-net"></a>
@@ -21,7 +21,7 @@ uv pip install --torch-backend=auto -r requirements.txt 'flash-linear-attention[
 uv pip install setuptools wheel packaging ninja
 uv pip install --no-build-isolation 'causal-conv1d==1.7.0'
 ./kai doctor --require-gdn-kernels
-./kai train cpt --data data/cpt --output runs/cpt-gdn --require-gdn-kernels
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-gdn --require-gdn-kernels
 ```
 
 在適用的裝置上，Transformers 會使用相容的本機套件，不需要從 Hub 下載可執行核心。`--require-gdn-kernels` 會在訓練前實際跑一段小型前向與反向檢查；如果套件缺失或核心不能運作，直接報錯。DDP 各 rank 檢查自己的 GPU；`--split-model` 檢查兩張卡。`run.json` 會記錄 CUDA 環境中的相關套件版本。完整注意力與 GDN 核心都要保持原設定和相同套件版本才適合精確續跑。

@@ -146,7 +146,7 @@ def run(args):
         private_api(backup_repo)
     data, out = args.data, args.output
     manifest = prepare_stage.verify(data, 'rl')
-    args.revision = qwen.revision_for(args.model, args.revision)
+    args.model, args.revision = lineage.training_model(args, 'rl')
     tok = qwen.load_tokenizer(args.model, args.revision)
     snaps = lineage.snapshot(args.model)
     whole = args.init_full is not None
@@ -321,7 +321,7 @@ def run(args):
 
 
 def main(argv=None, *, prog=None):
-    from .arguments import add_runtime, check_attention_options, check_model_split
+    from .arguments import add_runtime, check_attention_options, check_model_split, require_model_source
     from .timebox import configure, origin
     started = origin(perf_counter())
 
@@ -340,6 +340,7 @@ def main(argv=None, *, prog=None):
     check_model_split(p, args, full=args.init_full is not None)
     check_attention_options(p, args)
     args.backup_repo, args.budget = configure(p, args, started)
+    require_model_source(p, args)
     if args.learning_rate is None:
         args.learning_rate = full.LR['rl'] if args.init_full else 1e-6
     if not args.output and not args.dry_run:

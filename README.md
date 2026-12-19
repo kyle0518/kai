@@ -6,7 +6,7 @@
 
 [Quick start](#quick-start) · [Detailed guides](#detailed-guides)
 
-The default starting point is the **text backbone of [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)**. Use your own books to adapt the model to a writing style, or reviewed conversations to teach it how to answer. Compare the result against the unchanged base model before exporting it to [llama.cpp](https://github.com/ggml-org/llama.cpp). This repository contains the tooling, not a pretrained Kai checkpoint or corpus.
+The examples use the **text backbone of [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)**. Use your own books to adapt the model to a writing style, or reviewed conversations to teach it how to answer. Compare the result against the unchanged base model before exporting it to [llama.cpp](https://github.com/ggml-org/llama.cpp). This repository contains the tooling, not a pretrained Kai checkpoint or corpus.
 
 ![Kai workflow: prepare TXT or JSONL, train Qwen3.5-2B, then export GGUF for CPU inference](docs/assets/kai-workflow.svg)
 
@@ -54,13 +54,16 @@ Split the cleaned corpus. Replace the `--license` example with your data’s act
 Start full-parameter continued pretraining (CPT) on your prepared split. This single-GPU command runs one full pass over the training split, with no step cap. Use a new output directory on persistent storage.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epochs 1
+CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B \
+  --data data/cpt --output runs/cpt --epochs 1
 ```
 
 | Option | Default | How to change it |
 | --- | --- | --- |
-| `--resume CHECKPOINT` | Unset (new run) | `--resume runs/cpt/checkpoint.pt` resumes the **same stage and optimizer state**. Use the original settings and a new `--output` directory. |
-| `--init-full RUN_DIR` | Unset (start from the base model) | For example, `./kai train sft … --init-full runs/cpt` starts a **new stage** with prior model weights but a fresh optimizer. |
+| `--model MODEL` | None; required for a fresh run | Pick a compatible Qwen3.5 Hub model or a local snapshot directory. Omit when continuing from a Kai checkpoint or a parent run. |
+| `--revision REF` | Qwen3.5-2B example uses a pinned commit | For another Hub model, pass a commit, tag or branch. Kai records the exact commit. Omit for a local snapshot. |
+| `--resume CHECKPOINT` | Unset | `--resume runs/cpt/checkpoint.pt` resumes the **same stage and optimizer state** with the recorded model version. Use the original settings and a new `--output` directory. |
+| `--init-full RUN_DIR` | Unset | `./kai train sft … --init-full runs/cpt` starts a **new stage** with the prior weights and recorded base revision, but a fresh optimizer. |
 | `--epochs` | `1` full pass | `--epochs 2` runs two passes. |
 | `--max-steps` | Unset (no step cap) | `--max-steps 2000` stops at 2,000 total optimizer updates or the epoch limit, whichever comes first. |
 | `--max-length` | `2048` tokens | `--max-length 1024` uses shorter windows. For [SFT/QAT](docs/training-stages.zh-TW.md#sft), the limit includes the dialogue history and final answer. |
@@ -98,7 +101,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed
   --resume "runs/restored/$CKPT"
 ```
 
-Resume with the same Kai revision, base model, data split and training settings, using a new output directory. If the new session has a time limit, add `--time-limit` again and set the destination with `KAI_HF_REPO` or `--hf-repo`. See [backup and retry details](docs/time-limits.md).
+Kai reads the base model and revision from the checkpoint; a conflicting override is rejected. Resume with the same Kai revision, data split and training settings, using a new output directory. If the new session has a time limit, add `--time-limit` again and set the destination with `KAI_HF_REPO` or `--hf-repo`. See [backup and retry details](docs/time-limits.md).
 
 <a id="guides"></a>
 ## Detailed guides

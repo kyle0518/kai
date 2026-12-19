@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Require an explicit base model for fresh training. Pin Hub models to a commit and inherit the recorded model and revision on resume or stage transfer.
 - Use native PyTorch SDPA by default on CUDA and provide an opt-in backward check for local Gated DeltaNet kernels (FLA and causal-conv1d).
 
 - Raised the GPU Linux / CPU sequence default to 2,048 tokens for CPT windows and for SFT/QAT dialogues. Kept the default batch accumulation and uncapped one-epoch run. RL and hosted notebook defaults are unchanged.

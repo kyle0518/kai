@@ -6,7 +6,7 @@
 
 [快速上手](#快速上手) · [詳細指南](#詳細指南)
 
-預設從 **[Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹**開始訓練。你可以用自己的文章讓模型熟悉特定文體，也可以用審閱過的對話教它怎麼回答。訓練後，先跟原始模型在同一組題目上比較，再匯出給 [llama.cpp](https://github.com/ggml-org/llama.cpp) 在 CPU 上執行。這個專案提供工具，不附 Kai 成品權重或語料。
+以下以 **[Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹**為例。你可以用自己的文章讓模型熟悉特定文體，也可以用審閱過的對話教它怎麼回答。訓練後，先跟原始模型在同一組題目上比較，再匯出給 [llama.cpp](https://github.com/ggml-org/llama.cpp) 在 CPU 上執行。這個專案提供工具，不附 Kai 成品權重或語料。
 
 ![Kai 流程：準備 TXT 或 JSONL，訓練 Qwen3.5-2B，匯出供 CPU 推論的 GGUF](docs/assets/kai-workflow.svg)
 
@@ -54,13 +54,16 @@ export KAI_HF_REPO=OWNER/PRIVATE_MODEL_REPO
 拿切分好的語料做全量正文續訓（CPT）。下面用單卡把訓練集完整跑一輪，不設步數上限。請在可長期保存的磁碟上指定一個新的輸出目錄。
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epochs 1
+CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B \
+  --data data/cpt --output runs/cpt --epochs 1
 ```
 
 | 常用參數 | 預設值 | 怎麼改 |
 | --- | --- | --- |
-| `--resume CHECKPOINT` | 不設定，啟動新訓練 | `--resume runs/cpt/checkpoint.pt` 接續**同一階段**和原本的優化器狀態。沿用原設定，換新的 `--output`。 |
-| `--init-full RUN_DIR` | 不設定，從底模開始 | 例如 `./kai train sft … --init-full runs/cpt` 用 CPT 的權重開始**新階段**，不沿用優化器狀態。 |
+| `--model MODEL` | 無；新訓練必填 | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。從 checkpoint 或上一階段接續時不必填。 |
+| `--revision REF` | Qwen3.5-2B 範例使用固定 commit | 其他 Hub 模型須指定 commit、標籤或分支，Kai 會記錄實際的 commit；本機權重不用填。 |
+| `--resume CHECKPOINT` | 不設定 | `--resume runs/cpt/checkpoint.pt` 用已記錄的模型版本接續**同一階段**和優化器狀態。沿用原設定，換新的 `--output`。 |
+| `--init-full RUN_DIR` | 不設定 | `./kai train sft … --init-full runs/cpt` 用 CPT 權重和原底模版本開始**新階段**，優化器重新初始化。 |
 | `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |
 | `--max-steps` | 不設定，沒有步數上限 | `--max-steps 2000` 最多累計更新 2,000 次；輪數先跑完就先停。 |
 | `--max-length` | `2048` tokens | `--max-length 1024` 可縮短視窗。[SFT／QAT](docs/training-stages.zh-TW.md#sft) 的上限包含對話歷史和最後回答。 |
@@ -98,7 +101,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed
   --resume "runs/restored/$CKPT"
 ```
 
-續跑請用原本的 Kai 版本、底模、資料切分和訓練設定，輸出換成新目錄。若新一輪也有時限，重新加上 `--time-limit`，並用 `KAI_HF_REPO` 或 `--hf-repo` 指定目的地。 [限時備份與故障重試](docs/time-limits.md)
+底模及版本由 checkpoint 自動帶入；手動填了不同值會被拒絕。續跑請用原本的 Kai 版本、資料切分與訓練設定，輸出換成新目錄。若新一輪也有時限，重新加上 `--time-limit`，並用 `KAI_HF_REPO` 或 `--hf-repo` 指定目的地。 [限時備份與故障重試](docs/time-limits.md)
 
 <a id="操作指南"></a>
 ## 詳細指南

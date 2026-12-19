@@ -16,7 +16,7 @@ Successful CPT, SFT, RL and QAT runs then upload the final local `checkpoint.pt`
 For a GPU allocation that ends after four hours, reserve time for the final disk write and upload:
 
 ```bash
-./kai train cpt --data data/cpt --output runs/cpt-01 \
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-01 \
   --time-limit 4h --upload-buffer 20m
 ```
 
@@ -36,4 +36,4 @@ If upload or verification fails, the command reports the error and leaves the lo
 
 Retry reads the stage from `run.json` beside the checkpoint. If you moved the checkpoint without that file, add `--stage cpt`, `--stage sft`, `--stage rl` or `--stage qat` to match its original run. Existing backups stay at their recorded paths.
 
-For a new session, use the same code revision, model, data and optimizer settings, a new output directory and `--resume /path/to/checkpoint.pt`. Download from the Hub using the repo, path and revision in the verified receipt: `hf download OWNER/REPO kai-checkpoints/cpt/ID/cpt-checkpoint.pt --revision COMMIT --local-dir restored`. Add a new `--time-limit` only if needed; it always starts from the new invocation. Checkpoints include model and optimizer state. Keep the repo private and use trusted files only.
+For a new session, use the same Kai code revision, data and optimizer settings, a new output directory and `--resume /path/to/checkpoint.pt`. The checkpoint selects the original base model and revision; you do not need to pass either again. Download from the Hub using the repo, path and revision in the verified receipt: `hf download OWNER/REPO kai-checkpoints/cpt/ID/cpt-checkpoint.pt --revision COMMIT --local-dir restored`. Add a new `--time-limit` only if needed; it always starts from the new invocation. Checkpoints include model and optimizer state. Keep the repo private and use trusted files only.

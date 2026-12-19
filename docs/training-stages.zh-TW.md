@@ -4,6 +4,8 @@
 
 以下指令從 checkout 執行。將資料與訓練結果放在可長期保存的磁碟。
 
+首次訓練必須給 `--model`。Hub 權重會鎖在確切的 commit；本機權重則記錄原路徑及檔案雜湊。用 `--resume`、`--init-full` 或 `--init-adapter` 接續時會沿用紀錄，手動指定不同模型或版本會報錯。若舊紀錄只有可變動的分支名稱而沒有 commit，不能用它猜原版。
+
 <a id="cpt"></a>
 ## 01 · CPT：讓模型熟悉台灣繁中正文
 
@@ -14,7 +16,7 @@ D="$PWD/work"
 RIGHTS='改成你的資料來源、版本與訓練許可'
 ./kai clean --input data/zh-tw/raw --output data/books.jsonl --manifest data/books-clean.json
 ./kai prepare cpt --input data/books.jsonl --license "$RIGHTS" --output data/cpt
-./kai train cpt --data data/cpt --output "$D/runs/cpt" \
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output "$D/runs/cpt" \
   --epochs 1
 ```
 
@@ -38,7 +40,7 @@ D="$PWD/work"
 
 **學習率**：第一輪可直接用預設。全量 Adafactor 的相對步長上限是 `2e-4`；改用 AdamW 或 Muon 時自動是 `1e-5`。見[各階段預設與公開配方對照](optimizers.md#learning-rate)。
 
-**建議先做直接 SFT 對照**：省略 `--init-full` 並選另一個新的輸出目錄。同樣資料與預算下，若接 CPT 沒有改善，就保留較簡單的方案。
+**建議先做直接 SFT 對照**：省略 `--init-full`，改加 `--model Qwen/Qwen3.5-2B`，並選另一個新的輸出目錄。同樣資料與預算下，若接 CPT 沒有改善，就保留較簡單的方案。
 
 **同階段續跑不是換階段**：用同一版程式、相同底模、切分、架構、超參數和父模型，改用新輸出目錄；傳上一輪的 `checkpoint.pt`，不是整個目錄。步數是**絕對上限**。如果已用完 1 個 epoch，也要提高 `--epochs`。例如接續上面的 SFT：
 

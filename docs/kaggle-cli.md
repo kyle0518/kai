@@ -90,17 +90,18 @@ owner=YOUR_KAGGLE_USERNAME
 input="/kaggle/input/datasets/$owner/kai-sft-v2"  # 換成畫面上實際路徑
 python3 -m training.kaggle_cli build \
   --kernel "$owner/kai-gpu-train-v2" --device cuda --mode train --split-model \
+  --model Qwen/Qwen3.5-2B \
   --dataset-source "$owner/kai-sft-v2" --data "$input" \
   --epochs 1 --max-length 512 --gradient-accumulation 16 \
   --output runs/kaggle/gpu-train-v2
 kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
 ```
 
-預設取得固定快照的 [Qwen3.5-2B 指令版](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc)。完全離線時，另掛載權重及 tokenizer 快照，指定 `--offline --model /kaggle/input/.../snapshot`，再給 `--wheelhouse /kaggle/input/.../wheels` 安裝相容依賴，或加 `--no-install` 使用已裝齊的環境。每份掛載都用對應的 `--dataset-source` 或 `--kernel-source`。要在 CUDA 訓練後一併跑配對評估，build 時加 `--evaluate`。
+範例使用固定快照的 [Qwen3.5-2B 指令版](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc)。完全離線時，另掛載權重及 tokenizer 快照，指定 `--offline --model /kaggle/input/.../snapshot`，再給 `--wheelhouse /kaggle/input/.../wheels` 安裝相容依賴，或加 `--no-install` 使用已裝齊的環境。每份掛載都用對應的 `--dataset-source` 或 `--kernel-source`。要在 CUDA 訓練後一併跑配對評估，build 時加 `--evaluate`。
 
 ### 續跑
 
-新 build 用新 Notebook slug、相同底模與資料、seed、精度及訓練設定。用 `--kernel-source "$owner/原筆記本"` 掛載之前成功保存的輸出，再給 `--resume /kaggle/input/.../train/checkpoint.pt` 和更大的 `--max-steps` 或 `--epochs`。`--max-steps` 是**總步數**，例：第 50 步接到第 100 步，給 `--max-steps 100`。不能把 smoke checkpoint 用在正式資料，也不要假設跨 GPU／TPU 後精度仍相同。中途取消的版本不保證有可掛載輸出。
+新 build 用新 Notebook slug、相同資料、seed、精度及訓練設定；底模和版本沿用 checkpoint 紀錄。用 `--kernel-source "$owner/原筆記本"` 掛載之前成功保存的輸出，再給 `--resume /kaggle/input/.../train/checkpoint.pt` 和更大的 `--max-steps` 或 `--epochs`。`--max-steps` 是**總步數**，例：第 50 步接到第 100 步，給 `--max-steps 100`。不能把 smoke checkpoint 用在正式資料，也不要假設跨 GPU／TPU 後精度仍相同。中途取消的版本不保證有可掛載輸出。
 
 ### 產物與排錯
 
@@ -135,7 +136,7 @@ kaggle kernels push -p runs/kaggle/moe-smoke --accelerator NvidiaTeslaT4
 
 ## 5. 分開提交四個 Notebook，逐段交接全量 checkpoint
 
-從 [Kaggle 專用的資料格式與命令](kaggle-manual.zh-TW.md#start) 開始。`build` 預設是 `--stage sft --mode smoke`；正式資料改用 `--mode train --from-dataset owner/slug`。請先在本機確認各階段的 `kai-plan.json`，每次工作完成後檢查 `job.json` 與 `train/summary.json`，再送下一步。不要一次執行所有 push，也不要把正在運算中的 Notebook 當已完成的輸入。
+從 [Kaggle 專用的資料格式與命令](kaggle-manual.zh-TW.md#start) 開始。`build` 預設是 `--stage sft --mode smoke`；正式資料改用 `--mode train --from-dataset owner/slug`；新訓練另需 `--model`，接續前一階段或 checkpoint 則沿用紀錄。請先在本機確認各階段的 `kai-plan.json`，每次工作完成後檢查 `job.json` 與 `train/summary.json`，再送下一步。不要一次執行所有 push，也不要把正在運算中的 Notebook 當已完成的輸入。
 
 | `--stage` | Dataset schema | 上一段 `--from-kernel` | Adafactor 相對步長上限 |
 |---|---|---|---:|

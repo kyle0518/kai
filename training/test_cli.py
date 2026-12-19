@@ -49,7 +49,8 @@ class EntryTests(unittest.TestCase):
         for stage in cli.STAGES:
             with self.subTest(stage=stage):
                 self.assertIn('--split-model', self.command('train', stage, '--help').stdout)
-                stage_opts = ['--init-full', 'parent'] if stage in ('qat', 'rl') else []
+                stage_opts = (['--init-full', 'parent'] if stage in ('qat', 'rl')
+                              else ['--model', 'Qwen/Qwen3.5-2B'])
                 command = ['train', stage, '--data', 'unused', '--output', 'new-run', *stage_opts]
                 runner = rl if stage == 'rl' else train
                 with patch.object(runner, 'run', side_effect=lambda args: args):

@@ -74,6 +74,7 @@ cat runs/download/kai-sft-check/train/run.json
 ```bash
 source ~/.kai.env   # U：你的 Kaggle 帳號
 python3 -m training.kaggle_cli build --kernel "$U/kai-sft-real" --mode train --stage sft --split-model \
+  --model Qwen/Qwen3.5-2B \
   --method full --architecture loop --loop-init damped \
   --from-dataset "$U/kai-sft-dialogues" --max-length 1024 --gradient-accumulation 16 \
   --max-steps 2 --save-every 1 --output runs/real
@@ -233,6 +234,7 @@ kaggle datasets version -p runs/upload-cpt -m "說明這次改了什麼"
 source ~/.kai.env   # U：你的 Kaggle 帳號
 # 產生 notebook 與 kernel-metadata.json；--from-dataset 讓它掛載上面的資料集
 python3 -m training.kaggle_cli build --stage cpt --mode train --kernel "$U/kai-cpt" --split-model \
+  --model Qwen/Qwen3.5-2B \
   --from-dataset "$U/kai-cpt-corpus" --architecture loop --loop-init damped \
   --max-steps 100 --output runs/job-cpt
 # 推到 Kaggle 執行；權重與資料都在雲端，本機只留設定
@@ -240,7 +242,7 @@ kaggle kernels push -p runs/job-cpt --accelerator NvidiaTeslaT4
 ```
 
 - 想知道 Notebook 實際跑什麼：`python3 -m training.kaggle_cli unpack --job runs/job-cpt --output /tmp/job-cpt-code`，解出該作業實際嵌入的程式，可逐檔比對
-- 本機跑：`python3 -m training.cpt --architecture loop --train data/cpt/train.jsonl --validation data/cpt/validation.jsonl --output runs/cpt`
+- 本機跑：`python3 -m training.cpt --model Qwen/Qwen3.5-2B --architecture loop --train data/cpt/train.jsonl --validation data/cpt/validation.jsonl --output runs/cpt`
 - Adafactor，相對步長上限 `3e-4`，預設驗證最多 128 個視窗。範例 100 步不是完整跑完語料；實際訓練量看 `summary.json` 的 `supervised_tokens_this_run`。
 - 先看同一批正文的驗證 loss，再比「CPT＋SFT」與「相同預算的直接 SFT」
 - 只改善正文 loss 不算對話進步
@@ -504,6 +506,7 @@ python3 -m evaluation.runner --gguf "runs/cpu-$JOB/kai-q4_0.gguf" \
 source ~/.kai.env   # U：你的 Kaggle 帳號
 for arch in dense loop; do
   python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft-$arch" --split-model \
+    --model Qwen/Qwen3.5-2B \
     --from-dataset "$U/kai-sft-dialogues" --method full --architecture "$arch" \
     --max-steps 100 --evaluate --output "runs/job-$arch"
 done

@@ -386,7 +386,7 @@ def train(args, stack):
         if args.output.exists() or args.output.is_symlink():
             raise FileExistsError('Use a new output directory; never overwrite previous runs')
         device, dtype, hardware = configure_device(args.device, local_rank=group.local if group else None)
-    args.revision = qwen.revision_for(args.model, args.revision)
+    args.model, args.revision = lineage.training_model(args, args.stage)
     tokenizer = qwen.load_tokenizer(args.model, args.revision)
     local_files = lineage.snapshot(args.model) if args.init_adapter or args.init_full or not args.dry_run else {}
     parent = None
@@ -605,7 +605,8 @@ def train(args, stack):
 
 
 def main(argv=None, *, stage=None, prog=None):
-    from .arguments import add_runtime, add_split, check_attention_options, check_model_split, resolve_split
+    from .arguments import (add_runtime, add_split, check_attention_options, check_model_split,
+                            require_model_source, resolve_split)
     from .timebox import configure, origin
     started = origin(perf_counter())
 
@@ -649,6 +650,7 @@ def main(argv=None, *, stage=None, prog=None):
         args.max_length = TPU_MAX_LENGTH if args.device == 'tpu' else LOCAL_MAX_LENGTH
     resolve_split(p, args)
     args.backup_repo, args.budget = configure(p, args, started)
+    require_model_source(p, args)
     if not math.isfinite(args.mtp_weight) or args.mtp_weight <= 0:
         p.error('--mtp-weight must be finite and positive')
     if args.mtp and (args.method != 'full' or args.device == 'tpu'):
@@ -672,10 +674,15 @@ def main(argv=None, *, stage=None, prog=None):
         normalized = []
         it = iter(flags)
         for flag in it:
-            if flag == '--nproc':
+            if flag in ('--nproc', '--model', '--revision'):
                 next(it)
-            elif not flag.startswith('--nproc='):
+            elif not flag.startswith(('--nproc=', '--model=', '--revision=')):
                 normalized.append(flag)
+        # Pin symbolic Hub refs once before starting ranks, so they cannot resolve different commits.
+        model, revision = lineage.training_model(args, args.stage)
+        normalized.extend(('--model', model))
+        if revision is not None:
+            normalized.extend(('--revision', revision))
         return launch(stage, normalized, args.nproc, args.device)
     if args.method == 'full' and (args.rank is not None or args.alpha is not None):
         p.error('Full training does not use --rank or --alpha. For adapters choose --method rslora or lora.')

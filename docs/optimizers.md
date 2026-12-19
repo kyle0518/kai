@@ -7,7 +7,7 @@
 | `adamw` | AdamW for all parameters; two full-size moment buffers. | Use as an unfactored baseline. CPT starts at `2e-5`. |
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-muon \
+CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-muon \
   --optimizer muon --epochs 1
 ```
 

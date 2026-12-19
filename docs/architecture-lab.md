@@ -18,7 +18,7 @@ Loop Transformer 在第一段開啟，後面繼承，主線是文字全量更新
 
 ```bash
 data=data/sft-v2
-common=(--train "$data/train.jsonl" --validation "$data/validation.jsonl"
+common=(--model Qwen/Qwen3.5-2B --train "$data/train.jsonl" --validation "$data/validation.jsonl"
         --device cuda --max-steps 1 --max-length 512 --gradient-accumulation 1 --seed 42)
 python3 -m training.train "${common[@]}" --output runs/arch-dense-smoke
 python3 -m training.train "${common[@]}" --architecture loop \

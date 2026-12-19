@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -24,7 +25,7 @@ PATHS = ('data', 'model', 'resume', 'wheelhouse', 'init_adapter', 'init_full')
 STAGE_LR = full.LR
 ADAPTER_LR = {'cpt': 5e-5, 'sft': 1e-4, 'rl': 1e-6, 'qat': 5e-6}
 DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None, method='full', rank=None, alpha=None,
-                learning_rate=None, stage='sft', group_size=None, max_new_tokens=None,
+                learning_rate=None, stage='sft', group_size=None, max_new_tokens=None, revision=None,
                 from_kernel=None, from_dataset=None, seed=42, evaluate=False, install_dependencies=True, split_model=False,
                 architecture=None, architecture_layers=None, loop_repeats=None, loop_init=None, moe_experts=None,
                 **POSITIVE, **dict.fromkeys((*PATHS, *OPTIONAL_POSITIVE)))
@@ -72,7 +73,6 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     source_key = 'init_full' if whole else 'init_adapter'
     for source, path in [('from_dataset', 'data'), ('from_kernel', source_key)]:
         if cfg[source] is not None:
-            import re
             if not isinstance(cfg[source], str) or not re.fullmatch(
                     r'[a-z0-9][a-z0-9_-]{0,49}/[a-z0-9]+(?:-[a-z0-9]+)*', cfg[source]):
                 raise ValueError(f'Expected owner/slug for {source}')
@@ -148,6 +148,12 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     mode = cfg['mode']
     if mode == 'train' and not (cfg['data'] or cfg['from_dataset']):
         raise ValueError('mode=train requires a prepared data directory, not the built-in smoke seed')
+    if mode == 'train' and not (cfg['model'] or cfg['resume'] or parent):
+        raise ValueError('Fresh training requires --model HUB_ID_OR_MOUNTED_SNAPSHOT')
+    if cfg['revision'] is not None and (not isinstance(cfg['revision'], str) or not cfg['revision'].strip()):
+        raise ValueError('Expected a non-empty Hub --revision')
+    if cfg['model'] and isinstance(cfg['model'], str) and cfg['model'].startswith('/') and cfg['revision']:
+        raise ValueError('Do not set --revision with a mounted local model snapshot')
     if cfg['output'] is None:
         cfg['output'] = str(working / ('kai-' + cfg['device'] + '-' + mode))
     for key in (*PATHS, 'output'):
@@ -158,6 +164,10 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         if not isinstance(value, str) or not value or any(c in value for c in '\r\n\x00'):
             raise ValueError(f'{key} must be an absolute mounted path')
         path = Path(value)
+        if key == 'model' and not path.is_absolute():
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*', value):
+                raise ValueError('Expected a Hub model ID (OWNER/MODEL) or a mounted snapshot')
+            continue
         if '..' in path.parts or not any(child_of(path, prefix) for prefix in allowed):
             raise ValueError(f'{key} must be inside {" or ".join(map(str, allowed))}')
         cfg[key] = str(path)
@@ -237,7 +247,7 @@ def check_paths(cfg, kaggle_root):
     if out.exists() or out.is_symlink():
         raise FileExistsError(f'Use a new output directory: {out}')
     for key in PATHS:
-        if cfg[key] is None:
+        if cfg[key] is None or key == 'model' and not Path(cfg[key]).is_absolute():
             continue
         p = Path(cfg[key])
         if not (p.is_file() if key == 'resume' else p.is_dir()):
@@ -328,13 +338,15 @@ def train_job(python, cfg, data, out, env):
             if cfg[key] is not None:
                 args.extend(('--' + key.replace('_', '-'), cfg[key]))
     args.extend(('--max-length', cfg['max_length']))
-    for key in ('model', 'init_adapter', 'init_full'):
+    for key in ('model', 'revision', 'resume', 'init_adapter', 'init_full'):
         if cfg[key]:
             args.extend(('--' + key.replace('_', '-'), cfg[key]))
+    if cfg['mode'] == 'smoke' and not (cfg['model'] or cfg['resume'] or cfg['init_full'] or cfg['init_adapter']):
+        args.extend(('--model', MODEL_ID))
     execute([python, '-m', module, *args, '--dry-run'], env)
     if cfg['split_model']:
         args.append('--split-model')
-    for key in ('device', 'max_steps', 'epochs', 'learning_rate', 'save_every', 'seed', 'resume'):
+    for key in ('device', 'max_steps', 'epochs', 'learning_rate', 'save_every', 'seed'):
         if cfg[key] is not None:
             args.extend(('--' + key.replace('_', '-'), cfg[key]))
     execute([python, '-m', module, *args, '--output', out / 'train'], env)
@@ -372,8 +384,10 @@ def run(cfg, kaggle_root=KAGGLE_ROOT):
     check_paths(cfg, kaggle_root)
     out = Path(cfg['output'])
     out.mkdir(parents=True)
-    record = dict(settings=cfg, model=cfg['model'] or MODEL_ID,
-                  revision=None if cfg['model'] else MODEL_REVISION)
+    smoke_default = cfg['mode'] == 'smoke' and not (cfg['model'] or cfg['resume']
+                                                        or cfg['init_full'] or cfg['init_adapter'])
+    record = dict(settings=cfg, model=MODEL_ID if smoke_default else cfg['model'],
+                  revision=MODEL_REVISION if smoke_default else cfg['revision'])
 
     if cfg['mode'] == 'probe':
         record.update(model='synthetic-qwen3.5-2-layer', revision=None)
@@ -389,7 +403,7 @@ def run(cfg, kaggle_root=KAGGLE_ROOT):
     mark('prepare')
     env = os.environ.copy()
     env.setdefault('TOKENIZERS_PARALLELISM', 'false')
-    if cfg['model']:
+    if cfg['model'] and Path(cfg['model']).is_absolute():
         env['HF_HUB_OFFLINE'] = '1'
     scratch = kaggle_root / 'temp'
     try:
@@ -426,9 +440,13 @@ def run(cfg, kaggle_root=KAGGLE_ROOT):
             preflight(python, cfg, env)
             mark('train')
             summary = train_job(python, cfg, data, out, env)
+            identity = read_settings(out / 'train/run.json')['signature']
+            record.update(model=identity['model'], revision=identity['revision'])
             if cfg['evaluate']:
                 mark('evaluate', training=summary)
-                model = ['--model', cfg['model']] if cfg['model'] else []
+                model = ['--model', identity['model']]
+                if identity['revision']:
+                    model += ['--revision', identity['revision']]
                 target = (['--full-run', out / 'train'] if cfg['method'] == 'full'
                           else ['--adapter', out / 'train/adapter'])
                 execute([python, '-m', 'evaluation.sft', *model, '--device', 'cuda',
