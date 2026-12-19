@@ -146,5 +146,51 @@ class EntryTests(unittest.TestCase):
         torch.testing.assert_close(reference['state'], resumed['state'], atol=0, rtol=0)
 
 
+    @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers', 'peft')), 'requires training stack')
+    def test_cpt_default_uses_long_windows_and_trains_one_full_pass(self):
+        from . import qwen
+        from .test_sft import tiny_model
+
+        tiny_model(self.work / 'tiny')
+        raw = self.work / 'data/zh-tw/raw'
+        raw.mkdir(parents=True)
+        stories = [
+            ('山居', ['山裡的霧跟著溪水緩緩升起，遮住屋外幾棵筆直的松樹。',
+                      '銀白色的鳥停在窗邊，年輕的旅人安靜地望著遠方。',
+                      '午後雨勢逐漸轉小，他沿著路徑尋找過夜的地方。']),
+            ('海港', ['碼頭的燈光映照在海面，漁船靠岸時激起一圈圈浪花。',
+                      '店家忙著把魚貨搬到攤位，帶著鮮味的海風吹過街道。',
+                      '黃昏將至，石堤旁的孩童把手中的紙船放入水裡。']),
+        ]
+        for title, paragraphs in stories:
+            (raw / f'{title}.txt').write_text('\n'.join(line * 20 for line in paragraphs),
+                                             encoding='utf-8')
+        self.command('clean', '--output', 'data/corpus.jsonl')
+        self.command('prepare', 'cpt', '--input', 'data/corpus.jsonl',
+                     '--output', 'data/cpt', '--license', 'synthetic test fixtures')
+        tok = qwen.load_tokenizer(str(self.work / 'tiny'))
+        rows = (self.work / 'data/cpt/train.jsonl').read_text().splitlines()
+        count = sum(len(tok.encode(json.loads(row)['text'], add_special_tokens=False)) + 1
+                    for row in rows)
+        self.assertGreater(count, 2048)
+
+        base = ['train', 'cpt', '--data', 'data/cpt', '--model', 'tiny', '--device', 'cpu']
+        result = self.command(*base, '--output', 'runs/cpt')
+        info = json.loads((self.work / 'runs/cpt/run.json').read_text())
+        summary = json.loads(result.stdout.splitlines()[-1])
+        signature = info['signature']
+        self.assertEqual((info['epochs'], signature['max_length']), (1, 2048))
+        self.assertEqual((signature['batch_size'], signature['gradient_accumulation']), (1, 16))
+        self.assertEqual(signature['data']['train']['max_tokens'], 2048)
+        self.assertGreater(signature['data']['train']['used_windows'], 1)
+        self.assertEqual(summary['supervised_tokens_this_run'], count)
+        self.assertTrue((self.work / 'runs/cpt/checkpoint.pt').is_file())
+
+        custom = self.command(*base, '--max-length', '1024', '--dry-run')
+        split = json.loads(custom.stdout.splitlines()[-1])['train']
+        self.assertEqual(split['max_tokens'], 1024)
+        self.assertEqual(split['supervised_tokens'], count)
+
+
 if __name__ == '__main__':
     unittest.main()

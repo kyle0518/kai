@@ -51,8 +51,8 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epoch
 | 常用參數 | 怎麼設定 |
 | --- | --- |
 | `--epochs`／`--max-steps` | 預設完整跑一輪。要多跑幾輪就調高 `--epochs`；有意提早停才設步數上限。 |
-| `--max-length` | 預設 512 tokens。要學更長的上下文且顯存足夠時調高；若中間運算爆顯存則先調低。 |
-| `--batch-size`／`--gradient-accumulation` | 預設每卡 `1`、累積 `16` 次。先從每卡 `1` 開始，再用累積次數調整每次更新的批次；DDP 要再乘卡數。 |
+| `--max-length` | CPT 預設每段 **2,048 tokens**。長文會接著切成多段，不會只讀前 2,048 tokens；想縮短視窗可改 `1024`。 |
+| `--batch-size`／`--gradient-accumulation` | 預設每卡 `1` 段、累積 `16` 次，單卡在段長填滿時每次更新約 32K 個訓練 tokens；DDP 再乘卡數。實際值看 `metrics.jsonl`。 |
 | `--optimizer` | 全量預設 `adafactor`。顯存足夠可選 `muon` 或 `adamw`，見[優化器怎麼選](docs/optimizers.md)。 |
 | `--learning-rate` | 全量 CPT 用 Adafactor 預設 `3e-4`；Muon 或 AdamW 預設 `2e-5`。改動後用同一個驗證集比較。 |
 | `--save-every`／`--resume` | 預設每 50 次更新和結束時寫入 `checkpoint.pt`。續跑時傳入該檔，並用新的 `--output` 目錄。 |
