@@ -7,15 +7,15 @@
 <a id="cpt"></a>
 ## 01 · CPT：讓模型熟悉台灣繁中正文
 
-**資料**：每個 UTF-8 TXT 放一本書或一篇文章，不用合併；不同來源至少兩組。每個檔名需唯一。把你有訓練許可的檔案放在 `"$PWD/work"/private/books/`，填入實際來源／版本／授權：
+**資料**：每個 UTF-8 TXT 放一本書或一篇文章，不用合併；不同來源至少兩組。每個檔名需唯一。把你有訓練許可的檔案放在 `data/zh-tw/raw/`，填入實際來源／版本／授權：
 
 ```bash
 D="$PWD/work"
 RIGHTS='改成你的資料來源、版本與訓練許可'
-./kai clean --input "$D/private/books" --output "$D/data/books.jsonl" --manifest "$D/data/books-clean.json"
-./kai prepare cpt --input "$D/data/books.jsonl" --license "$RIGHTS" --output "$D/data/cpt"
-./kai train cpt --data "$D/data/cpt" --dry-run
-./kai train cpt --data "$D/data/cpt" --output "$D/runs/cpt" \
+./kai clean --input data/zh-tw/raw --output data/books.jsonl --manifest data/books-clean.json
+./kai prepare cpt --input data/books.jsonl --license "$RIGHTS" --output data/cpt
+./kai train cpt --data data/cpt --dry-run
+./kai train cpt --data data/cpt --output "$D/runs/cpt" \
   --max-length 512 --batch-size 1 --gradient-accumulation 4 --max-steps 100
 ```
 
