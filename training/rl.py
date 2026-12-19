@@ -140,9 +140,10 @@ def policy_step(model, optimizer, scaler, prompt, samples, rewards, pad, device)
 
 def run(args):
     budget = getattr(args, 'budget', None)
-    if budget:
+    backup_repo = getattr(args, 'backup_repo', None)
+    if backup_repo:
         from .timebox import private_api
-        private_api(budget.repo)
+        private_api(backup_repo)
     data, out = args.data, args.output
     manifest = prepare_stage.verify(data, 'rl')
     args.revision = qwen.revision_for(args.model, args.revision)
@@ -214,7 +215,8 @@ def run(args):
     out.mkdir(parents=True)
     sft.write_json(out / 'run.json', dict(
         signature=signature, hardware=hardware, start_step=start, epochs=args.epochs,
-        max_steps=args.max_steps, manifest=manifest, **({'budget': budget.info()} if budget else {}), versions={
+        max_steps=args.max_steps, manifest=manifest, **({'budget': budget.info()} if budget else {}),
+        **({'hf_backup_repo': backup_repo} if backup_repo else {}), versions={
             name: version(name) for name in ('torch', 'transformers', 'peft', 'accelerate')}))
     attempts, skipped, tokens, longest_attempt = offset, 0, 0, 0.
     saved_attempt = None
@@ -309,6 +311,9 @@ def run(args):
     result = dict(start_step=start, step=step, attempts=attempts, skipped_this_run=skipped,
                   policy_tokens_this_run=tokens, validation_before=before, validation_after=after, **artifact)
     sft.write_json(out / 'summary.json', result)
+    if backup_repo:
+        from .timebox import complete
+        complete(out, backup_repo, step)
     print(json.dumps(result), flush=True)
     return result
 
@@ -330,7 +335,7 @@ def main(argv=None, *, prog=None):
                           ('validation-prompts', 32)]:
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
-    args.budget = configure(p, args, started)
+    args.backup_repo, args.budget = configure(p, args, started)
     if args.learning_rate is None:
         args.learning_rate = full.LR['rl'] if args.init_full else 1e-6
     if not args.output and not args.dry_run:
