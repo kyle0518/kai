@@ -15,8 +15,8 @@ from .architecture_config import ARCHITECTURE_FILE, ARCHITECTURES, architecture_
 
 # Qwen3.5 has both full-attention and Gated DeltaNet blocks.
 TARGETS = ['q_proj', 'k_proj', 'v_proj', 'o_proj', 'in_proj_qkv', 'out_proj']
-CPT_MAX_LENGTH = 2048
-SHORT_MAX_LENGTH = 512
+LOCAL_MAX_LENGTH = 2048
+TPU_MAX_LENGTH = 512
 
 
 @dataclass
@@ -618,16 +618,15 @@ def main(argv=None, *, stage=None, prog=None):
                    help='default: Adafactor for full training, AdamW for adapters; Muon requires full CPU/CUDA')
     p.add_argument('--learning-rate', type=float)
     p.add_argument('--max-length', type=int,
-                   help=f'tokens per window (default: {CPT_MAX_LENGTH} for CPU/CUDA CPT; '
-                        f'{SHORT_MAX_LENGTH} for SFT, QAT and TPU)')
+                   help=f'tokens per CPT window or conversation (default: {LOCAL_MAX_LENGTH} '
+                        f'on CPU/CUDA; {TPU_MAX_LENGTH} on TPU)')
     for name, default in [('rank', None), ('alpha', None), ('epochs', 1), ('max-steps', None),
                           ('batch-size', 1), ('gradient-accumulation', 16),
                           ('save-every', 50)]:
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
     if args.max_length is None:
-        args.max_length = (CPT_MAX_LENGTH if args.stage == 'cpt' and args.device != 'tpu'
-                           else SHORT_MAX_LENGTH)
+        args.max_length = TPU_MAX_LENGTH if args.device == 'tpu' else LOCAL_MAX_LENGTH
     resolve_split(p, args)
     args.budget = configure(p, args, started)
     if not math.isfinite(args.mtp_weight) or args.mtp_weight <= 0:
