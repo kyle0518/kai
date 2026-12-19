@@ -137,7 +137,7 @@ class LoopResTests(unittest.TestCase):
             cli.main(['train', 'cpt', '--model', str(self.model), '--architecture', 'loopres',
                       '--data', str(self.root / 'cpt'), '--output', str(cpt), '--validation-windows', '1', *common])
             cli.main(['train', 'sft', '--init-full', str(cpt), '--data', str(self.root / 'sft'),
-                      '--output', str(sft), *common])
+                      '--output', str(sft), *common, '--max-length', '1024'])
         before = torch.load(cpt / 'checkpoint.pt', map_location='cpu', weights_only=True)
         after = torch.load(sft / 'checkpoint.pt', map_location='cpu', weights_only=True)
         self.assertEqual(after['signature']['architecture'], architecture_settings('loopres'))
