@@ -55,6 +55,24 @@ class DDPTests(unittest.TestCase):
         info=json.loads((root/'both/run.json').read_text())
         self.assertEqual((info['hardware']['backend'],info['signature']['world_size']),('gloo',2))
 
+        command('smoke', '--model', 'tiny', '--device', 'cpu', '--nproc', '2', '--output', 'smoke-ddp')
+        self.assertTrue(all(n > 0 for n in log('smoke-ddp')[0]['supervised_tokens_per_rank']))
+
+        # Exercise both additional DDP stages via their public entry points.
+        command('prepare', 'cpt', '--smoke', '--output', 'books')
+        command('train', 'cpt', '--data', 'books', '--model', 'tiny', '--device', 'cpu',
+                '--architecture', 'loop', '--architecture-layers', '0,1', '--nproc', '2',
+                '--gradient-accumulation', '1', '--max-steps', '1', '--output', 'cpt')
+        command('train', 'qat', '--data', 'split', '--model', 'tiny', '--device', 'cpu',
+                '--init-full', 'both', '--nproc', '2', '--gradient-accumulation', '1',
+                '--max-steps', '1', '--output', 'qat')
+        for stage in ('cpt', 'qat'):
+            checkpoint = torch.load(root/stage/'checkpoint.pt', weights_only=True, map_location='cpu')
+            self.assertEqual(checkpoint['signature']['stage'], stage)
+            self.assertEqual(checkpoint['signature']['world_size'], 2)
+            self.assertTrue(all(n > 0 for n in log(stage)[0]['supervised_tokens_per_rank']))
+        self.assertIn('quantization', checkpoint['signature'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -25,7 +25,10 @@ def smoke(argv):
     p.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B; or a local snapshot')
     p.add_argument('--revision')
     p.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
+    p.add_argument('--nproc', type=int, metavar='N', help='smoke-test N data-parallel ranks on the same synthetic split')
     args = p.parse_args(argv)
+    if args.nproc is not None and args.nproc < 2:
+        p.error('--nproc must be at least two; omit it for a single process')
     if args.output.exists() or args.output.is_symlink():
         p.error('choose a new output directory')
     with TemporaryDirectory(prefix='kai-smoke-') as scratch:
@@ -34,6 +37,7 @@ def smoke(argv):
         return train.main(['--data', str(data), '--output', str(args.output),
                            '--model', args.model, '--device', args.device, '--max-steps', '1',
                            '--gradient-accumulation', '1', '--save-every', '1',
+                           *(['--nproc', str(args.nproc)] if args.nproc is not None else []),
                            *(['--revision', args.revision] if args.revision else [])],
                           stage='sft', prog='kai smoke')
 
