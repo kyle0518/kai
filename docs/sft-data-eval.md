@@ -1,6 +1,8 @@
 # 2B 對話資料與配對評估
 
-[GPU Linux 快速上手](../README.zh-TW.md#快速上手) · [階段總表](../ROADMAP.md) · [Kaggle 訓練](kaggle-sft.md) · [評估與發版標準](stages/04-evaluation.md)
+[English](paired-evaluation.md)
+
+[GPU Linux 快速上手](../README.zh-TW.md#快速上手) · [階段總表](../ROADMAP.md) · [Kaggle 訓練](kaggle-sft.md) · [評估與發版標準](stages/04-evaluation.zh-TW.md)
 
 從 repo 根目錄執行。資料清理、核對、題庫預覽、人工評分重算及下列單元測試只需 Python 3.10+。實際分詞與模型生成另需 [訓練環境](kaggle-sft.md)。
 

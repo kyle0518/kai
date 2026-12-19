@@ -1,6 +1,6 @@
 # Kai 訓練與開發路線圖
 
-[五階段操作入口](README.md) · [技術選擇與論文](docs/training-decisions.md) · [Kaggle CLI](docs/kaggle-cli.md) · [評測規格](docs/sft-data-eval.md)
+[五階段操作入口](README.zh-TW.md) · [English](ROADMAP.en.md) · **繁體中文** · [技術選擇與論文](docs/training-decisions.md) · [Kaggle CLI](docs/kaggle-cli.md) · [評測規格](docs/sft-data-eval.md)
 
 ## 尚待驗證
 
@@ -12,7 +12,7 @@
 
 | 階段 | 判斷依據 | 入口與交付 |
 |---|---|---|
-| 00 基準 | 先固定題庫、模板與解碼 | [配對評估](docs/stages/04-evaluation.md#可執行入口)：`python3 -m evaluation.sft --profile quick` 加 `--output`，不給 `--full-run`。 |
+| 00 基準 | 先固定題庫、模板與解碼 | [配對評估](docs/stages/04-evaluation.zh-TW.md#可執行入口)：`python3 -m evaluation.sft --profile quick` 加 `--output`，不給 `--full-run`。 |
 | 01 [CPT](docs/training-stages.zh-TW.md#cpt) | 同一 SFT 後是否仍有額外收益 | `training.prepare_stage cpt` → `training.cpt`；從同一指令版開始全量更新文字權重，使用 JSONL 原文。[另測 Base 的方法](docs/stages/01-mid-training.md)。 |
 | 02 [SFT](docs/training-stages.zh-TW.md#sft) | 多輪修正、台灣語感、誤拒與誠實 | `training.prepare_sft` → `training.train`；直接 SFT 與接續 CPT 兩個版本都要保留。 |
 | 03 [RLVR](docs/training-stages.zh-TW.md#rl) | 有唯一正解、未見題改善、一般對話無退步 | `training.prepare_stage rl` → `training.rl`（RLOO）。[外部 DPO、蒸餾研究對照](docs/stages/03-post-training.md)。 |
@@ -38,7 +38,7 @@
 | 3 | 以教師 API 生成多輪對話示範，蒸餾 SFT | 能入戲、接續劇情與討論不同議題的候選模型 |
 | 4 | [Kai Chat v0.3](docs/evaluation.md) 驗收 2B 量化成品 | 與現有聊天模型同題比較，保留原版供回退 |
 
-後面的章節是按需查閱的設計和研究備案。SDFT、偏好最佳化、RLVR、Loop 和 MoE 都屬於候選做法，不列為每版必跑的工作。算力不足時優先完成同一模型的資料、訓練和部署流程。
+後面的章節是按需查閱的設計和研究備案。SDFT、偏好最佳化、RLVR 與架構對照都是按需進行的研究，不列為每版必跑的工作。LoopRes 是 Kai 採用的 Loop Transformer 架構，仍保留 Dense 基線作對照。算力不足時優先完成同一模型的資料、訓練和部署流程。
 
 ## 先選對起點
 

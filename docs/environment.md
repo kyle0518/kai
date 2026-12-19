@@ -1,5 +1,7 @@
 # GPU Linux environment
 
+[Home](../README.md) · **English** · [繁體中文](environment.zh-TW.md)
+
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and make sure the host NVIDIA driver exposes your GPU (`nvidia-smi`). A preinstalled Python, PyTorch, or Docker environment is not required for the standard path.
 
 ```bash

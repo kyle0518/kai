@@ -1,6 +1,6 @@
 # Multi-token prediction (MTP)
 
-[English homepage](../README.md) · [繁體中文](mtp.zh-TW.md)
+[Home](../README.md) · **English** · [繁體中文](mtp.zh-TW.md) · [Training stages](training-stages.md)
 
 The default remains text-only next-token training. Enable the pretrained auxiliary predictor explicitly on a full-parameter CPT, SFT, or QAT run:
 

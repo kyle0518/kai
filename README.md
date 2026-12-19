@@ -77,7 +77,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B \
 | `--init-full RUN_DIR` | Unset | `./kai train sft … --init-full runs/cpt` starts a **new stage** with the prior weights and recorded base revision, but a fresh optimizer. |
 | `--epochs` | `1` full pass | `--epochs 2` runs two passes. |
 | `--max-steps` | Unset (no step cap) | `--max-steps 2000` stops at 2,000 total optimizer updates or the epoch limit, whichever comes first. |
-| `--max-length` | `2048` tokens | `--max-length 1024` uses shorter windows. For [SFT/QAT](docs/training-stages.zh-TW.md#sft), the limit includes the dialogue history and final answer. |
+| `--max-length` | `2048` tokens | `--max-length 1024` uses shorter windows. For [SFT/QAT](docs/training-stages.md#sft), the limit includes the dialogue history and final answer. |
 | `--attention-backend` | `auto` (SDPA on CUDA) | `--attention-backend eager` uses the reference full-attention path. See [CUDA training kernels](docs/attention.md) for optional DeltaNet acceleration. |
 | `--batch-size` | `1` per GPU | `--batch-size 2` processes two windows at a time per GPU. |
 | `--gradient-accumulation` | `16` batches | `--gradient-accumulation 32` doubles the number of batches per update without raising `--batch-size`. |
@@ -137,15 +137,16 @@ This path supports full-weight CPT/SFT and unquantized evaluation on CPU/CUDA. R
 | --- | --- |
 | Environment | [GPU Linux, uv and CUDA wheels](docs/environment.md) |
 | Data | [Text cleanup, conversation format and train/validation splits](docs/data-formats.md) |
-| Training stages | [CPT](docs/training-stages.zh-TW.md#cpt) · [SFT](docs/training-stages.zh-TW.md#sft) · [RL](docs/training-stages.zh-TW.md#rl) · [QAT](docs/training-stages.zh-TW.md#qat) (Traditional Chinese) |
+| Training stages | [CPT](docs/training-stages.md#cpt) · [SFT](docs/training-stages.md#sft) · [RL](docs/training-stages.md#rl) · [QAT](docs/training-stages.md#qat) |
 | GPU selection | [Single card, model splitting and DDP](docs/multi-gpu.md) |
 | CUDA acceleration | [SDPA and optional FLA kernels](docs/attention.md) |
 | Optimizer and learning rate | [Defaults by stage, Adafactor, AdamW and Muon](docs/optimizers.md) |
 | Loop Transformer | [Shared layers and stage transfer](docs/architecture-lab.md) |
 | Optional auxiliary training | [MTP flags, weight and checkpoint compatibility](docs/mtp.md) |
 | Checkpoints | [Private Hub backup, time limits, retry and restore](docs/time-limits.md) |
-| Evaluation and deployment | [Evaluation protocol](docs/stages/04-evaluation.md) · [Quantized deployment and CPU validation](docs/training-stages.zh-TW.md#cpu) (Traditional Chinese) |
+| Training monitoring | [Weights & Biases setup and resuming a run](docs/wandb.md) |
+| Evaluation and deployment | [Evaluation protocol](docs/stages/04-evaluation.md) · [Quantized deployment and CPU validation](docs/training-stages.md#cpu) |
 
-For a command's exact options, run `./kai --help` or `./kai train sft --help`. See the [roadmap](ROADMAP.md) for planned work and the [changelog](CHANGELOG.md) for past changes.
+For a command's exact options, run `./kai --help` or `./kai train sft --help`. See the [roadmap](ROADMAP.en.md) for planned work.
 
 **Licensing:** Use data you have permission to train on. Upstream models and tools retain their own licenses; this repository currently has no project-wide license grant.

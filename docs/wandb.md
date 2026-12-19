@@ -1,29 +1,31 @@
-# Weights & Biases 訓練監控
+# Weights & Biases training monitoring
 
-[首頁](../README.zh-TW.md) · [限時訓練與備份](time-limits.md)
+[Home](../README.md) · **English** · [繁體中文](wandb.zh-TW.md)
 
-## 啟用監控
+[Timed runs and checkpoint backups](time-limits.md)
 
-先在 W&B 建好私人專案，啟用 Kai 的虛擬環境，再登入：
+## Enable monitoring
+
+Create a private W&B project, activate the Kai environment, then sign in:
 
 ```bash
 uv pip install -r training/requirements-wandb.txt
 wandb login
 export KAI_WANDB_PROJECT=YOUR_PRIVATE_PROJECT
-# 團隊專案可加：export KAI_WANDB_ENTITY=YOUR_TEAM
+# Optional for team projects: export KAI_WANDB_ENTITY=YOUR_TEAM
 ```
 
-也可單次加 `--wandb-project YOUR_PRIVATE_PROJECT` 與 `--wandb-entity YOUR_TEAM`。不指定專案，新的訓練只寫本機 `metrics.jsonl`。啟用後會將每次權重更新的 loss、梯度大小、吞吐量等數值和驗證摘要傳到 W&B。DDP 只由主程序寫一次。Kai 不會把語料或 checkpoint 傳給 W&B，模型備份仍獨立走 Hugging Face。
+You can instead pass `--wandb-project YOUR_PRIVATE_PROJECT` and `--wandb-entity YOUR_TEAM` for one run. With no project configured, a new run writes only the local `metrics.jsonl`. Monitoring sends loss, gradient magnitude, throughput and validation summaries to W&B. DDP logs only from the main process. Kai does not send the corpus or checkpoint to W&B; model backups go separately to Hugging Face.
 
-## 續接同一張圖
+## Resume the same chart
 
-同一階段每次開新輸出目錄，用 `--resume 上次的/checkpoint.pt`，其他訓練設定及 Kai 版本維持相同。換機器記得在新環境安裝和登入 W&B，不必重新填專案：checkpoint 已帶著帳號、專案和 run ID。
+For the same stage, use a new output directory and `--resume /path/to/previous/checkpoint.pt`. Keep the original training settings and Kai revision. On another machine, install and sign in to W&B in that environment. The checkpoint already records the account, project and run ID.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-02 \
   --resume runs/cpt-01/checkpoint.pt --epochs 2
 ```
 
-假設 checkpoint 是第 100 次更新，正常續跑會沿著原圖記第 101 次更新。若被強制中斷時 W&B 已收到比 checkpoint 更新的點，重跑那段仍會寫到本機，但不會覆蓋雲端歷史；超過舊的最大步數才繼續畫。登入或連線失敗不影響本機訓練，Kai 不會用另一個 run ID 代替。
+If the checkpoint is at update 100, normal resumption adds update 101 to the previous chart. When W&B already received points beyond the most recent checkpoint before an interruption, replayed updates still write local metrics but do not overwrite remote history. The chart resumes at a step beyond the previous maximum. Login or connection failures do not stop local training, and Kai does not substitute a different run ID.
 
-`--no-wandb` 可讓本次只寫本機，checkpoint 仍保留原 run ID，之後可以再接回。`--init-full` 或 `--init-adapter` 會開始不同的訓練階段；監控開啟時會另開一個 run，不把不同階段的步數混在同一條曲線。
+`--no-wandb` keeps one session local without erasing the recorded run ID. `--init-full` or `--init-adapter` begins a new stage, so monitoring starts a separate run instead of mixing the two step counts.

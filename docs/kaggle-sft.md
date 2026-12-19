@@ -11,7 +11,7 @@
 1. 先從下面準備種子資料。首次驗證不需要取得大型訓練資料。
 2. 在 [GPU smoke](#gpu-smoke) 跑一個全量更新步（TPU 先做[硬體 probe 再跑 2B smoke](kaggle-cli.md#tpu)），檢查輸出後再擴大。建議從 GPU 開始。
 3. 結束試跑後，用 [Full SFT](#full-sft) 切換正式資料並另開 run；要接上原 run 的進度，用 [Resume](#resume)。
-4. 完成後用 [04 評估入口](stages/04-evaluation.md) 與原版同題比較；只有存在具體錯例才考慮 [03 後訓練](stages/03-post-training.md)。
+4. 完成後用 [04 評估入口](stages/04-evaluation.zh-TW.md) 與原版同題比較；只有存在具體錯例才考慮 [03 後訓練](stages/03-post-training.md)。
 
 ## 先準備資料
 

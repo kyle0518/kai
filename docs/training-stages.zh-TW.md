@@ -1,6 +1,6 @@
 # 訓練階段與驗收
 
-[首頁](../README.zh-TW.md) · [資料格式](data-formats.md) · [多卡選擇](multi-gpu.md) · [限時訓練與私人 HF 備份](time-limits.md) · [多 token 預測（MTP）](mtp.zh-TW.md)
+[首頁](../README.zh-TW.md) · [English](training-stages.md) · **繁體中文** · [資料格式](data-formats.zh-TW.md) · [多卡選擇](multi-gpu.zh-TW.md) · [限時訓練與私人 HF 備份](time-limits.zh-TW.md) · [多 token 預測（MTP）](mtp.zh-TW.md)
 
 以下指令從 checkout 執行。將資料與訓練結果放在可長期保存的磁碟。
 
@@ -38,7 +38,7 @@ D="$PWD/work"
   --max-length 2048 --epochs 1
 ```
 
-**學習率**：第一輪可直接用預設。全量 Adafactor 的相對步長上限是 `2e-4`；改用 AdamW 或 Muon 時自動是 `1e-5`。見[各階段預設與公開配方對照](optimizers.md#learning-rate)。
+**學習率**：第一輪可直接用預設。全量 Adafactor 的相對步長上限是 `2e-4`；改用 AdamW 或 Muon 時自動是 `1e-5`。見[各階段預設與公開配方對照](optimizers.zh-TW.md#learning-rate)。
 
 **建議先做直接 SFT 對照**：省略 `--init-full`，改加 `--model Qwen/Qwen3.5-2B`，並選另一個新的輸出目錄。同樣資料與預算下，若接 CPT 沒有改善，就保留較簡單的方案。
 
@@ -87,7 +87,7 @@ D="$PWD/work"
 QAT 與父權重應用**同一量化配方**匯出並比較。詳見[建置 llama.cpp、安裝轉換器及執行 CPU 驗收](./kaggle-manual.zh-TW.md#cpu)；這些 CPU 工具不是 GPU 訓練的必要條件。
 
 <a id="loop"></a>
-**LoopRes 實驗**：第一階段加 `--architecture loopres`，後續 SFT 用 `--init-full` 繼承。中段第 6–17 層共用權重跑三次；先做未量化訓練與評估，暫不支援量化匯出。LoopRes 尚未接 RL。[LoopRes 訓練指令](../README.zh-TW.md#loop)
+**Loop Transformer（LoopRes）**：第一階段加 `--architecture loopres`，後續 SFT 用 `--init-full` 繼承。中段第 6–17 層共用權重跑三次；先做未量化訓練與評估，暫不支援量化匯出。LoopRes 尚未接 RL。[LoopRes 訓練指令](../README.zh-TW.md#loop)
 
 <a id="edit"></a>
 **延伸閱讀**：[局部權重編輯（adapter）](./kaggle-manual.zh-TW.md#edit) · [訓練路線圖](../ROADMAP.md) · [可選 Kaggle／TPU 工作流程](./kaggle-manual.zh-TW.md)。使用自製或已取得許可的語料，不要提交私人文本、模型權重或憑證。第三方模型和工具保有各自授權；此專案未附整體授權條款。

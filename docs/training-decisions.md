@@ -1,6 +1,6 @@
 # 訓練配方為什麼這樣選？
 
-[操作入口](../README.md) · [資料與評測](sft-data-eval.md) · [架構對照](architecture-lab.md)
+[操作入口](../README.md) · [資料與評測](sft-data-eval.md) · [架構對照](architecture-lab.zh-TW.md)
 
 目標是台灣繁中對話，在一般 CPU 上可部署；不是追求訓練步數、極低位元數或最高訓練 reward。以下區分**已實作**和**可實驗**。論文的模型、語言與預算都不同，不能直接借用分數。
 
