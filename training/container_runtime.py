@@ -32,9 +32,14 @@ def setup(argv):
 
 
 def doctor(argv):
+    from . import acceleration
+    from .arguments import add_gdn_options
+
     p = argparse.ArgumentParser(prog='kai doctor', description='Check the actual training Python and visible GPUs.')
-    p.add_argument('--require-gdn-kernels', action='store_true', help='also verify local FLA and causal-conv1d backward')
+    add_gdn_options(p)
     args = p.parse_args(argv)
+    if args.require_gdn_kernels and args.gdn_kernels == 'off':
+        p.error('--require-gdn-kernels cannot be combined with --gdn-kernels off')
     print(f'Python: {sys.version.split()[0]} ({sys.executable})', flush=True)
     try:
         import torch
@@ -62,13 +67,12 @@ def doctor(argv):
             torch.nn.functional.scaled_dot_product_attention(qkv, qkv, qkv, is_causal=True).float().mean().backward()
             if qkv.grad is None or not torch.isfinite(qkv.grad).all().item() or not qkv.grad.abs().sum().item():
                 raise RuntimeError('SDPA produced a missing, zero or non-finite gradient')
-            if args.require_gdn_kernels:
-                from .qwen import probe_gdn_kernels
-                probe_gdn_kernels(device, dtype)
+            _, dispatch = acceleration.gdn_plan(torch, [device], dtype, mode=args.gdn_kernels,
+                                                required=args.require_gdn_kernels)
         except (RuntimeError, OSError, ValueError) as error:
             p.exit(1, f'cuda:{i}: attention check failed: {error}\n')
-        suffix = ', SDPA and GDN kernel backward OK' if args.require_gdn_kernels else ', SDPA backward OK'
-        print(f'cuda:{i}: {torch.cuda.get_device_name(i)}, {free/2**30:.1f}/{total/2**30:.1f} GiB free{suffix}')
+        print(f'cuda:{i}: {torch.cuda.get_device_name(i)}, {free/2**30:.1f}/{total/2**30:.1f} GiB free, SDPA backward OK')
+        acceleration.report_gdn(dispatch)
     for line in REQ.read_text(encoding='utf-8').splitlines():
         if not line.strip() or line.lstrip().startswith('#'):
             continue
@@ -87,4 +91,5 @@ def doctor(argv):
         p.exit(1, f'Training import failed: {error}. Check PyTorch compatibility and run ./kai setup.\n')
     if not hasattr(torch.optim, 'Muon'):
         print('Optional Muon unavailable in this PyTorch build; Adafactor and AdamW are available.')
-    print('GPU environment checks passed. No model or data was downloaded.')
+    print('GPU environment checks passed. Training will recheck and select local kernels automatically. '
+          'No model or data was downloaded.')

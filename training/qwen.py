@@ -111,19 +111,23 @@ def probe_gdn_kernels(device, dtype):
 
     try:
         with torch.cuda.device(device), torch.enable_grad():
-            shape = (1, 64, 2, 64)  # batch, sequence, heads, channels
+            # Exercise Qwen3.5-2B's real head and channel widths, not a toy head.
+            shape = (1, 64, 16, 128)  # batch, sequence, heads, channels
             query, key, value = (example(shape) for _ in range(3))
-            gates = example(shape[:-1], start=-0.5, end=-0.1, grad=False, precision=torch.float32)
-            beta = example(shape[:-1], start=0.2, end=0.8, grad=False)
+            gates = example(shape[:-1], start=-0.5, end=-0.1, precision=torch.float32)
+            beta = example(shape[:-1], start=0.2, end=0.8)
             out, _ = chunk_gated_delta_rule(query, key, value, g=gates, beta=beta,
                                             use_qk_l2norm_in_kernel=True)
-            x, weight = example((1, 64, 64)), example((64, 4))
+            # Q, K and V occupy 3 * 16 heads of width 128 at the input to the convolution.
+            channels = 3 * 16 * 128
+            x = example((1, 64, channels), grad=False).transpose(1, 2).requires_grad_()
+            weight = example((channels, 4))
             conv = causal_conv1d_fn(x, weight, activation='silu')
             loss = out.float().square().mean() + conv.float().square().mean()
             loss.backward()
             if not torch.isfinite(loss).item() or any(
                     p.grad is None or not torch.isfinite(p.grad).all().item()
-                    for p in (query, key, value, x, weight)):
+                    for p in (query, key, value, gates, beta, x, weight)):
                 raise RuntimeError('non-finite output or missing/non-finite gradient')
     except Exception as error:
         raise RuntimeError(f'Gated DeltaNet CUDA forward/backward failed on {device}: {error}') from error

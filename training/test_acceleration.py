@@ -1,0 +1,110 @@
+"""Offline tests for the decisions around CUDA acceleration, not GPU benchmarks."""
+import argparse
+from functools import wraps
+import importlib.util
+import inspect
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from training import acceleration, arguments
+
+
+PACKAGES = {'flash-linear-attention': '0.6.2', 'causal-conv1d': '1.7.0'}
+
+
+class AutoAcceleration(unittest.TestCase):
+    def setUp(self):
+        self.torch = SimpleNamespace(distributed=SimpleNamespace(is_available=lambda: False))
+
+    def plan(self, *, package_versions=PACKAGES, failure=None, **kwargs):
+        with patch.object(acceleration.qwen, 'gdn_kernel_versions', return_value=package_versions), \
+                patch.object(acceleration.qwen, 'probe_gdn_kernels', side_effect=failure) as probe:
+            result = acceleration.gdn_plan(self.torch, ['cuda:0'], 'bf16', **kwargs)
+            return result, probe.call_count
+
+    def test_automatic_enable_runs_backward_probe(self):
+        (packages, rows), calls = self.plan()
+        self.assertEqual(calls, 1)
+        self.assertEqual(packages, PACKAGES)
+        self.assertEqual(rows, [{'device': 'cuda:0', 'backend': 'fla+causal-conv1d', 'reason': None}])
+
+    def test_auto_falls_back_for_missing_and_incompatible_kernels(self):
+        (_, rows), calls = self.plan(package_versions={})
+        self.assertEqual(calls, 0)
+        self.assertEqual(rows[0]['backend'], 'torch')
+        (_, rows), calls = self.plan(failure=RuntimeError('unsupported SM version'))
+        self.assertEqual(calls, 1)
+        self.assertEqual(rows[0]['backend'], 'torch')
+        self.assertIn('unsupported SM', rows[0]['reason'])
+        self.assertEqual(acceleration.gdn_signature(
+            dict(gdn_kernel_packages=PACKAGES, gdn_kernel_dispatch=rows)),
+            {'gdn_reference_devices': [0]})
+
+    def test_strict_off_and_fatal_behavior(self):
+        with self.assertRaisesRegex(RuntimeError, 'Required Gated DeltaNet'):
+            self.plan(required=True, package_versions={})
+        with self.assertRaisesRegex(RuntimeError, 'Restart with'):
+            self.plan(failure=RuntimeError('CUDA illegal memory access'))
+        (_, rows), calls = self.plan(mode='off')
+        self.assertEqual(calls, 0)
+        self.assertIn('disabled', rows[0]['reason'])
+        parser = argparse.ArgumentParser()
+        arguments.add_attention_options(parser)
+        ns = parser.parse_args(['--gdn-kernels', 'off'])
+        self.assertEqual(ns.gdn_kernels, 'off')
+
+    def test_ddp_bad_peer_disables_local_fast_path(self):
+        state = SimpleNamespace(val=1)
+        state.item = lambda: state.val
+        self.torch.tensor = lambda *a, **kw: state
+        self.torch.int32 = 'int32'
+        self.torch.distributed = SimpleNamespace(
+            is_available=lambda: True, is_initialized=lambda: True,
+            ReduceOp=SimpleNamespace(MIN='min'),
+            all_reduce=lambda tensor, **kw: setattr(tensor, 'val', 0))
+        (_, rows), calls = self.plan()
+        self.assertEqual(calls, 1)
+        self.assertEqual(rows[0]['backend'], 'torch')
+        self.assertIn('DDP rank', rows[0]['reason'])
+
+    def test_fallback_changes_actual_hf_call_for_selected_device_only(self):
+        def reference(x, **kwargs):
+            return 'reference', kwargs
+
+        @wraps(reference)
+        def hf_wrapper(x, **kwargs):
+            return 'upstream', kwargs
+
+        module = SimpleNamespace(**{name: hf_wrapper for name in acceleration._FUNCTIONS})
+        acceleration.route_gdn(module, [{'device': 'cuda:0', 'backend': 'torch'}])
+        for name in acceleration._FUNCTIONS:
+            fn = getattr(module, name)
+            self.assertEqual(fn(SimpleNamespace(device='cuda:0'), sentinel=1), ('reference', {'sentinel': 1}))
+            self.assertEqual(fn(SimpleNamespace(device='cuda:1')), ('upstream', {}))
+        acceleration.route_gdn(module, [{'device': 'cuda:0', 'backend': 'fla+causal-conv1d'}])
+        self.assertIs(module.torch_chunk_gated_delta_rule, hf_wrapper)
+
+    @unittest.skipUnless(importlib.util.find_spec('torch') and importlib.util.find_spec('transformers'),
+                         'requires pinned Transformers and PyTorch')
+    def test_pinned_hf_exposes_all_reference_operators(self):
+        from transformers.models.qwen3_5 import modeling_qwen3_5
+
+        original = {name: getattr(modeling_qwen3_5, name) for name in acceleration._FUNCTIONS}
+        self.assertTrue(all(inspect.unwrap(fn) is not fn for fn in original.values()))
+        acceleration.route_gdn(modeling_qwen3_5, [{'device': 'cuda:0', 'backend': 'torch'}])
+        try:
+            self.assertTrue(all(getattr(getattr(modeling_qwen3_5, name), '_kai_upstream_gdn') is fn
+                                for name, fn in original.items()))
+        finally:
+            acceleration.route_gdn(modeling_qwen3_5, [])
+        self.assertTrue(all(getattr(modeling_qwen3_5, name) is fn for name, fn in original.items()))
+
+    def test_kaggle_bundle_includes_runtime_module(self):
+        from training.kaggle_cli import sources
+
+        self.assertIn('training/acceleration.py', sources())
+
+
+if __name__ == '__main__':
+    unittest.main()

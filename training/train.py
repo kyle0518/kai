@@ -162,12 +162,18 @@ def create_model(args, dtype, device, hardware):
     backend = getattr(args, 'attention_backend', 'eager')
     hardware['attention_backend'] = backend
     if device.type == 'cuda':
-        hardware['gdn_kernel_packages'] = qwen.gdn_kernel_versions()
+        from . import acceleration
+
+        count = full.placement_count(device, getattr(args, 'split_model', False))
+        devices = [torch.device('cuda', i if device.index is None else device.index) for i in range(count)]
+        mode = getattr(args, 'gdn_kernels', 'auto')
+        packages, dispatch = acceleration.gdn_plan(torch, devices, dtype, mode=mode,
+                                                   required=getattr(args, 'require_gdn_kernels', False))
+        from transformers.models.qwen3_5 import modeling_qwen3_5
+        acceleration.route_gdn(modeling_qwen3_5, dispatch)
+        acceleration.report_gdn(dispatch)
+        hardware.update(gdn_kernel_packages=packages, gdn_kernel_dispatch=dispatch, gdn_mode=mode)
         if getattr(args, 'require_gdn_kernels', False):
-            count = full.placement_count(device, getattr(args, 'split_model', False))
-            for i in range(count):
-                gpu = torch.device('cuda', i if device.index is None else device.index)
-                qwen.probe_gdn_kernels(gpu, dtype)
             hardware['gdn_kernel_probe'] = 'passed'
     if args.method == 'full':
         return full.create(args, dtype, device, hardware)
@@ -463,6 +469,10 @@ def train(args, stack):
                      gradient_accumulation=args.gradient_accumulation, method=args.method,
                      lr=args.learning_rate, attention_backend=hardware['attention_backend'],
                      gdn_kernel_packages=hardware.get('gdn_kernel_packages', {}))
+    if device.type == 'cuda':
+        from . import acceleration
+        signature.update(acceleration.gdn_signature(hardware))
+        signature['source_sha256']['acceleration.py'] = prepare_sft.file_hash(Path(acceleration.__file__))
     if whole:
         signature.update(full.signature(args))
         if getattr(args, 'mtp', False):
