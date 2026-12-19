@@ -33,6 +33,8 @@ class StageJobTests(unittest.TestCase):
                     '--mode', 'train', '--from-dataset', 'owner/data-' + stage, '--output', str(out)]
             if previous:
                 args.extend(['--from-kernel', 'owner/kai-' + previous])
+            else:
+                args.extend(['--model', job.MODEL_ID])
             config = cli.main(args)
             self.assertEqual(config['is_private'], 'true')
             self.assertEqual(config['dataset_sources'], ['owner/data-' + stage])

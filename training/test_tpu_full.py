@@ -23,7 +23,7 @@ class BuildTPUTests(unittest.TestCase):
                 args = ['build', '--kernel', f'owner/kai-{arch}-{stage}', '--device', 'tpu',
                         '--stage', stage, '--output', str(out), '--mode', 'train',
                         '--from-dataset', f'owner/data-{stage}']
-                args.extend(['--from-kernel', prev] if prev else ['--architecture', arch])
+                args.extend(['--from-kernel', prev] if prev else ['--architecture', arch, '--model', kaggle_job.MODEL_ID])
                 cfg = kaggle_cli.main(args)
                 plan = json.loads((out / 'kai-plan.json').read_text())
                 self.assertEqual((cfg['enable_gpu'], cfg['enable_tpu']), ('false', 'true'))

@@ -197,9 +197,10 @@ def build(args):
         resource(ref)
     dataset_sources = list(dict.fromkeys(args.dataset_source))
     kernel_sources = list(dict.fromkeys(args.kernel_source))
-    if any((args.data, args.model, args.resume, args.wheelhouse, args.init_adapter, args.init_full)) and not (dataset_sources or kernel_sources):
+    mounted_model = args.model is not None and Path(args.model).is_absolute()
+    if any((args.data, mounted_model, args.resume, args.wheelhouse, args.init_adapter, args.init_full)) and not (dataset_sources or kernel_sources):
         raise ValueError('Mounted paths need a --dataset-source or --kernel-source')
-    if args.offline and not args.model and args.mode != 'probe':
+    if args.offline and not mounted_model and args.mode != 'probe':
         raise ValueError('--offline requires --model pointing to an attached pinned snapshot')
     if args.offline and not (args.no_install or args.wheelhouse):
         raise ValueError('--offline requires --no-install or an attached --wheelhouse')
@@ -208,7 +209,7 @@ def build(args):
     settings = dict(version=1, stage=args.stage, init_adapter=args.init_adapter, init_full=args.init_full,
                     from_kernel=args.from_kernel, from_dataset=args.from_dataset,
                     group_size=args.group_size, max_new_tokens=args.max_new_tokens,
-                    device=args.device, mode=args.mode, data=args.data, model=args.model,
+                    device=args.device, mode=args.mode, data=args.data, model=args.model, revision=args.revision,
                     resume=args.resume, output=args.working_output or f'/kaggle/working/{name}',
                     max_steps=args.max_steps, max_length=args.max_length, epochs=args.epochs,
                     gradient_accumulation=args.gradient_accumulation, batch_size=args.batch_size,
@@ -375,7 +376,8 @@ def main(argv=None):
     nb.add_argument('--max-new-tokens', type=int, help='RL only: generated tokens including EOS')
     nb.add_argument('--mode', choices=('smoke', 'train', 'probe'), default='smoke', help='probe: download-free native TPU hardware check')
     nb.add_argument('--data', help='mounted folder containing the reviewed split and manifest')
-    nb.add_argument('--model', help='mounted official-format local model snapshot; default pinned Qwen3.5-2B')
+    nb.add_argument('--model', help='Hub model ID or mounted snapshot; required for fresh train/optional for smoke')
+    nb.add_argument('--revision', help='Hub revision to pin; inherited with the model when continuing a run')
     nb.add_argument('--resume', help='trusted mounted checkpoint.pt from the same stage and settings')
     nb.add_argument('--dataset-source', action='append', default=[], help='attach an owner/slug dataset')
     nb.add_argument('--kernel-source', action='append', default=[], help='attach outputs of an owner/slug notebook')

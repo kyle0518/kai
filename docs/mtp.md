@@ -5,7 +5,7 @@
 The default remains text-only next-token training. Enable the pretrained auxiliary predictor explicitly on a full-parameter CPT, SFT, or QAT run:
 
 ```bash
-./kai train cpt --data data/cpt --output runs/cpt-mtp --mtp --mtp-weight 0.3
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-mtp --mtp --mtp-weight 0.3
 ./kai train sft --data data/sft --output runs/sft-mtp --init-full runs/cpt-mtp --mtp
 ./kai smoke --mtp --output runs/mtp-smoke
 ```

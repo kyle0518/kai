@@ -1,5 +1,7 @@
 """Shared text-only Qwen3.5 loading and inference prompt for SFT and evaluation."""
+import os
 from pathlib import Path
+import re
 
 MODEL_ID = 'Qwen/Qwen3.5-2B'
 MODEL_REVISION = '15852e8c16360a2fea060d615a32b45270f8a8fc'
@@ -15,6 +17,27 @@ def revision_for(model, revision=None):
     if not revision:
         raise ValueError('Specify --revision for other Hub models, or supply a local directory')
     return revision
+
+
+def is_revision_commit(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-fA-F]{40}', value) is not None
+
+
+def training_revision(model, revision=None):
+    """Resolve a fresh Hub start to an immutable commit; do not use a mutable ref for training."""
+    revision = revision_for(model, revision)
+    if revision is None:
+        return None
+    if is_revision_commit(revision):
+        return revision.lower()
+    if 'LOCAL_RANK' in os.environ:
+        raise ValueError('Pass an immutable --revision commit with torchrun, or launch with --nproc')
+    from huggingface_hub import HfApi
+
+    commit = HfApi().model_info(str(model), revision=revision, timeout=15).sha
+    if not is_revision_commit(commit):
+        raise ValueError(f'Cannot pin {model}@{revision}: Hub did not return a commit SHA')
+    return commit.lower()
 
 
 def load_tokenizer(model=MODEL_ID, revision=None):

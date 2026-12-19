@@ -1,8 +1,6 @@
 """Shared arguments for local and hosted trainers. No accelerator imports at CLI startup."""
 from pathlib import Path
 
-from . import qwen
-
 
 def add_runtime(parser):
     from .timebox import add_options
@@ -10,13 +8,18 @@ def add_runtime(parser):
     add_model_split(parser)
     add_attention_options(parser)
     parser.add_argument('--output', type=Path, help='new run directory on persistent storage')
-    parser.add_argument('--model', default=qwen.MODEL_ID, help='Hub model ID or local snapshot directory')
-    parser.add_argument('--revision', help='Hub revision (not used with a local snapshot)')
+    parser.add_argument('--model', help='required for a fresh run; inherited from a checkpoint or parent stage')
+    parser.add_argument('--revision', help='Hub commit, tag or branch to pin; inherited when continuing a run')
     parser.add_argument('--device', choices=('cuda', 'cpu', 'tpu'), default='cuda',
                         help='default: cuda; no automatic CPU fallback')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--resume', type=Path, help='trusted checkpoint.pt from this stage; choose a NEW output')
     parser.add_argument('--dry-run', action='store_true', help='verify data/tokenization without loading weights')
+
+
+def require_model_source(parser, args):
+    if not args.model and not (args.resume or args.init_full or args.init_adapter):
+        parser.error('a fresh training run requires --model HUB_ID_OR_LOCAL_SNAPSHOT')
 
 
 def add_model_split(parser):

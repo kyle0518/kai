@@ -29,7 +29,7 @@ python3 -m training.prepare_sft --output /kaggle/working/sft-v1 --check
 
 私人 repo 用你自己的授權方式取用，或把程式與資料作為私人輸入掛載。避免在 Notebook cell、輸出或 repo 中放入 token。第一次下載 [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 需要網路；若 Notebook 不開網路，先將權重和依賴準備為私人輸入。輸出資料夾放在可寫的 `/kaggle/working`，不要寫入唯讀輸入。
 
-以下使用 Bash；在 Notebook 請將每段命令放進 `%%bash` cell，第一行是 `%%bash`，接著 `cd` 到專案根目錄。不同 cell 不會保留 shell 變數。`--train` 和 `--validation` 必須指向同一批資料，並保留 `manifest.json`。預設使用這個[固定版本](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc)；離線可在訓練、檢查及評估都加 `--model /kaggle/input/你的模型目錄`，目錄必須包含原始 safetensors、設定、tokenizer 和聊天模板。
+以下使用 Bash；在 Notebook 請將每段命令放進 `%%bash` cell，第一行是 `%%bash`，接著 `cd` 到專案根目錄。不同 cell 不會保留 shell 變數。`--train` 和 `--validation` 必須指向同一批資料，並保留 `manifest.json`。範例使用這個[固定版本](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc)；離線可在首次訓練、檢查及評估指定 `--model /kaggle/input/你的模型目錄`，目錄必須包含原始 safetensors、設定、tokenizer 和聊天模板。
 
 ### GPU smoke
 
@@ -39,8 +39,8 @@ python3 -m training.prepare_sft --output /kaggle/working/sft-v1 --check
 set -e
 python3 -m pip install -r training/requirements-sft.txt
 python -c 'import torch; assert torch.cuda.is_available(); print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(), torch.cuda.mem_get_info())'
-python3 -m training.train --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl --dry-run --max-length 256
-python3 -m training.train \
+python3 -m training.train --model Qwen/Qwen3.5-2B --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl --dry-run --max-length 256
+python3 -m training.train --model Qwen/Qwen3.5-2B \
   --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl \
   --output /kaggle/working/kai-gpu-smoke --device cuda \
   --max-steps 1 --max-length 256 --gradient-accumulation 1
@@ -58,7 +58,7 @@ py=/tmp/kai-tpu-env/bin/python
 "$py" -m pip install torch_tpu==0.3.0 libtpu==0.0.54 -r training/requirements-sft.txt
 "$py" -c 'import torch, torch_tpu; print(torch.__version__, torch.tpu.get_device_properties()); print(torch.ones(1, device="tpu", dtype=torch.bfloat16).cpu())'
 "$py" -m training.tpu_probe --architecture loop --output /kaggle/working/probe.json
-"$py" -m training.train \
+"$py" -m training.train --model Qwen/Qwen3.5-2B \
   --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl \
   --output /kaggle/working/kai-tpu-smoke --method full --device tpu \
   --max-steps 1 --max-length 256 --gradient-accumulation 1
@@ -91,9 +91,9 @@ set -e
 data=/kaggle/working/sft-v2
 run=/kaggle/working/kai-sft-v2
 python3 -m training.prepare_sft --check --output "$data"
-python3 -m training.train --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
+python3 -m training.train --model Qwen/Qwen3.5-2B --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
   --max-length 512 --dry-run
-python3 -m training.train --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
+python3 -m training.train --model Qwen/Qwen3.5-2B --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
   --device cuda --output "$run" --max-length 512 --epochs 1 \
   --method full --learning-rate 2e-4 \
   --batch-size 1 --gradient-accumulation 16 --save-every 50

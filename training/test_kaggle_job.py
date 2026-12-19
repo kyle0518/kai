@@ -40,10 +40,14 @@ class KaggleJobTests(unittest.TestCase):
 
     def test_validate_modes_paths_and_types(self):
         data = str(self.root / 'input/kai-reviewed/data')
-        cfg = self.config(mode='train', data=data)
+        cfg = self.config(mode='train', data=data, model=job.MODEL_ID)
+        self.assertEqual(cfg['model'], job.MODEL_ID)
+        resumed = self.config(mode='train', data=data, resume=str(self.root / 'input/old/checkpoint.pt'))
+        self.assertIsNone(resumed['model'])
         self.assertEqual((cfg['max_steps'], cfg['max_length'], cfg['gradient_accumulation']), (None, 512, 16))
         bad = [
             ({'mode': 'train'}, 'prepared data'),
+            ({'mode': 'train', 'data': data}, r'--model'),
             ({'device': 'tpu', 'method': 'rslora', 'evaluate': True}, 'separately'),
             ({'version': True}, 'version'),
             ({'evaluate': 'true'}, 'boolean'),
@@ -53,7 +57,7 @@ class KaggleJobTests(unittest.TestCase):
             ({'learning_rate': float('inf')}, 'finite'),
             ({'method': 'other'}, 'rslora or lora'),
             ({'steps': 1}, 'Unknown'),
-            ({'model': 'Qwen/Qwen3.5-2B'}, 'must be inside'),
+            ({'model': 'invalid-model-path'}, 'Hub model ID'),
             ({'output': data}, 'must be inside'),
             ({'data': str(self.root / 'input/../temp/path')}, 'must be inside'),
             ({'output': str(self.root / 'working')}, 'must be inside'),

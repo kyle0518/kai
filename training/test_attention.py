@@ -20,7 +20,8 @@ class BackendOptions(unittest.TestCase):
         self.assertEqual(resolve_attention_backend('cpu', 'sdpa'), 'sdpa')
 
     def test_train_flag_reaches_trainer(self):
-        args = ['train','sft','--data','split','--output','runs/check','--device','cpu']
+        args = ['train','sft','--data','split','--output','runs/check','--device','cpu',
+                '--model','Qwen/Qwen3.5-2B']
         with patch.object(train, 'run', side_effect=lambda params: params):
             effective = cli.main([*args,'--attention-backend','sdpa'])
         self.assertEqual(effective.attention_backend, 'sdpa')

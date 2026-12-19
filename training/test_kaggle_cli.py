@@ -84,6 +84,14 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.build()
 
+    def test_fresh_train_requires_explicit_hub_model(self):
+        fresh = ('--mode', 'train', '--from-dataset', 'testuser/reviewed')
+        with self.assertRaises(SystemExit):
+            self.build(*fresh)
+        self.build(*fresh, '--model', 'testuser/custom-qwen', '--revision', 'v1')
+        settings = self.read('kai-plan.json')['job']
+        self.assertEqual((settings['model'], settings['revision']), ('testuser/custom-qwen', 'v1'))
+
     def test_tpu_and_offline_settings(self):
         flags = self.build('--device', 'tpu', '--method', 'rslora', '--offline', '--no-install',
                            '--model', '/kaggle/input/qwen/snapshot', '--dataset-source', 'testuser/qwen')

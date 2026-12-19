@@ -14,8 +14,8 @@
 下面是用同一份語料跑兩種設定的例子。選其中一條即可；若要比較，請用不同的輸出目錄。
 
 ```bash
-./kai train cpt --data data/cpt --output runs/cpt --no-mtp
-./kai train cpt --data data/cpt --output runs/cpt-mtp --mtp --mtp-weight 0.3
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt --no-mtp
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-mtp --mtp --mtp-weight 0.3
 ```
 
 建議第一輪先用預設關閉，除非你有明確理由要保留這個輔助目標。MTP 會多用一些運算與記憶體，Kai 尚未用繁中資料證明開啟後對話品質會更好。
