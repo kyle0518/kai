@@ -69,16 +69,17 @@ class KaggleJobTests(unittest.TestCase):
     def test_architecture_commands_are_canonical_and_tpu_fails_closed(self):
         baseline = self.config()
         self.assertEqual(job.architecture_args(baseline), [])
-        loop = self.config(architecture='loop', architecture_layers='8,9', loop_repeats=3)
-        self.assertEqual(self.config(**loop), loop)
-        self.assertEqual(job.architecture_args(loop),
-                         ['--architecture', 'loop', '--architecture-layers', '8,9', '--loop-repeats', 3])
+        loopres = self.config(architecture='loopres')
+        self.assertEqual(self.config(**loopres), loopres)
+        self.assertEqual(job.architecture_args(loopres),
+                         ['--architecture', 'loopres', '--architecture-layers', ','.join(map(str, range(6, 18)))])
         moe = self.config(method='rslora', architecture='moe', architecture_layers=[11], moe_experts=2)
         self.assertEqual(job.architecture_args(moe),
                          ['--architecture', 'moe', '--architecture-layers', '11', '--moe-experts', 2])
-        self.assertEqual(self.config(device='tpu', architecture='loop')['loop_init'], 'damped')
-        with self.assertRaisesRegex(ValueError, 'require CUDA'):
-            self.config(device='tpu', method='rslora', architecture='loop')
+        with self.assertRaisesRegex(ValueError, 'requires|require'):
+            self.config(device='tpu', architecture='loopres')
+        with self.assertRaisesRegex(ValueError, 'architecture must be'):
+            self.config(architecture='loop')
 
     def test_runtime_keeps_cuda_and_finds_offline_tpu_wheels(self):
         with patch.object(job, 'execute') as called:
@@ -125,7 +126,7 @@ class KaggleJobTests(unittest.TestCase):
 
         snapshot = self.root / 'input/tiny'
         tiny_model(snapshot)
-        for architecture in ('dense', 'loop', 'moe'):
+        for architecture in ('dense', 'moe'):
             with self.subTest(architecture=architecture):
                 self.check_worker_artifacts(snapshot, architecture)
 

@@ -58,39 +58,9 @@ def merge(adapter, model, revision, folder, precision):
                         template_sha256=lineage.template_hash(tokenizer))
 
 
-def materialize(model, schedule):
-    """Give each logical visit its own physical weights and KV/DeltaNet cache index.
-
-    Reuse the first copy of each layer to keep the CPU peak below two full models.
-    Do NOT use this for training: it deliberately unties the repeated block.
-    """
-    from copy import deepcopy
-    import torch
-
-    decoder = model.model
-    original, types = decoder.layers, list(model.config.layer_types)
-    if set(schedule) != set(range(len(original))):
-        raise ValueError('Unroll schedule must cover every physical layer')
-    seen = set()
-    layers = torch.nn.ModuleList()
-    for index, slot in enumerate(schedule):
-        layer = deepcopy(original[slot]) if slot in seen else original[slot]
-        seen.add(slot)
-        attention = layer.linear_attn if types[slot] == 'linear_attention' else layer.self_attn
-        attention.layer_idx = index
-        if hasattr(attention, 'config'):
-            attention.config = model.config
-        layers.append(layer)
-    decoder.layers = layers
-    model.config.num_hidden_layers = len(layers)
-    model.config.layer_types = [types[slot] for slot in schedule]
-    decoder.config = model.config
-
-
 def export_full(run, model, revision, folder, precision):
-    """Convert a shared, trained checkpoint to an ordinary cache-compatible HF model."""
+    """Export a trained Dense checkpoint as an ordinary cache-compatible HF model."""
     import torch
-    from .architecture import LoopBackbone, loop_schedule
 
     revision = qwen.revision_for(model, revision)
     tok = qwen.load_tokenizer(model, revision)
@@ -99,29 +69,12 @@ def export_full(run, model, revision, folder, precision):
     full.initialize(candidate, run, parent)
     prompt = qwen.render_prompt(tok, [dict(role='user', content=PROBE)])
     inputs = tok(prompt, add_special_tokens=False, return_tensors='pt')
-    arch = parent['architecture']
-    decoder = candidate.model
-    physical = len(decoder.layers)
+    physical = len(candidate.model.layers)
     schedule = tuple(range(physical))
-
-    @torch.no_grad()
-    def logits():
-        return candidate.eval()(**inputs, use_cache=False, logits_to_keep=1).logits.float()
-
-    if arch['architecture'] == 'loop':
-        schedule = loop_schedule(physical, arch['layers'], arch['repeats'])
-        candidate.model = LoopBackbone(decoder, schedule)
-    reference = logits()
-    if len(schedule) != physical:
-        candidate.model = decoder
-        materialize(candidate, schedule)
-    else:
-        candidate.model = decoder
-    actual = logits()
-    relative = ((actual - reference).square().mean().sqrt().item()
-                / max(1., reference.square().mean().sqrt().item()))
-    if not math.isfinite(relative) or relative > 1e-5:
-        raise ValueError(f'Unrolled model and shared loop disagree before quantization: {relative}')
+    with torch.no_grad():
+        logits = candidate.eval()(**inputs, use_cache=False, logits_to_keep=1).logits
+    if not torch.isfinite(logits).all():
+        raise FloatingPointError('Non-finite Dense logits before quantized deployment')
     candidate.config.use_cache = candidate.generation_config.use_cache = True
     candidate.generation_config.eos_token_id = [tok.eos_token_id, tok.pad_token_id]
     candidate.generation_config.pad_token_id = tok.pad_token_id
@@ -129,7 +82,7 @@ def export_full(run, model, revision, folder, precision):
     tok.save_pretrained(folder)
     return prompt, dict(parent=parent, model=model, revision=revision, export_dtype=precision,
                         physical_layers=physical, exported_layers=len(schedule), schedule=schedule,
-                        relative_rms_logit_error=relative, template_sha256=lineage.template_hash(tok))
+                        relative_rms_logit_error=0.0, template_sha256=lineage.template_hash(tok))
 
 
 def invoke(command, *, capture=False):

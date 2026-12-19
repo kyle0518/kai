@@ -27,7 +27,7 @@ ADAPTER_LR = {'cpt': 5e-5, 'sft': 1e-4, 'rl': 1e-6, 'qat': 5e-6}
 DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None, method='full', rank=None, alpha=None,
                 learning_rate=None, stage='sft', group_size=None, max_new_tokens=None, revision=None,
                 from_kernel=None, from_dataset=None, seed=42, evaluate=False, install_dependencies=True, split_model=False,
-                architecture=None, architecture_layers=None, loop_repeats=None, loop_init=None, moe_experts=None,
+                architecture=None, architecture_layers=None, moe_experts=None,
                 **POSITIVE, **dict.fromkeys((*PATHS, *OPTIONAL_POSITIVE)))
 
 
@@ -57,7 +57,7 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     if cfg['split_model'] and (not whole or cfg['device'] != 'cuda'):
         raise ValueError('--split-model requires CUDA full-parameter training')
     if whole and cfg['architecture'] == 'moe':
-        raise ValueError('Full training supports dense/loop; MoE requires --method rslora on CUDA')
+        raise ValueError('Full training supports Dense/LoopRes; MoE requires --method rslora on CUDA')
     if (whole and cfg['init_adapter']) or (not whole and cfg['init_full']):
         raise ValueError('Do not mix full checkpoints with adapters')
     for key, default in [('rank', 16), ('alpha', 8)]:
@@ -108,26 +108,17 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         if any(cfg[k] is not None and cfg[k] != val for k, val in fixed.items()):
             raise ValueError('probe has fixed synthetic inputs and one update; use smoke to customize training')
         cfg.update(fixed)
-        if cfg['architecture'] == 'loop' and cfg['architecture_layers'] is None:
-            cfg['architecture_layers'] = [0, 1]
     arch = job_architecture(cfg)
+    if cfg['mode'] == 'probe' and arch['architecture'] != 'dense':
+        raise ValueError('TPU probe requires Dense')
     if arch['architecture'] == 'loopres' and (not whole or stage not in ('cpt', 'sft')
                                               or cfg['device'] != 'cuda' or cfg['split_model']):
         raise ValueError('LoopRes Kaggle jobs require full CPT/SFT on a single CUDA device')
-    if cfg['mode'] == 'probe' and arch['architecture'] == 'loop' and (
-            arch['layers'] != [0, 1] or arch['repeats'] != 2 or cfg['loop_init'] not in (None, 'damped')):
-        raise ValueError('probe uses a damped loop over its two-layer synthetic model')
-    if cfg['loop_init'] is not None:
-        if not whole or arch['architecture'] != 'loop' or cfg['loop_init'] not in ('damped', 'repeat'):
-            raise ValueError('loop_init requires a full Loop job and must be damped or repeat')
-    elif whole and not parent and arch['architecture'] == 'loop':
-        cfg['loop_init'] = 'damped'
     if not whole and arch['architecture'] != 'dense' and (stage != 'sft' or parent):
-        raise ValueError('Loop/MoE require a stock SFT start')
+        raise ValueError('MoE requires a stock SFT start')
     if not whole and arch['architecture'] != 'dense' and cfg['device'] == 'tpu':
-        raise ValueError('Experimental Loop and MoE jobs require CUDA, not TPU')
+        raise ValueError('Experimental MoE jobs require CUDA, not TPU')
     cfg.update(architecture_layers=arch['layers'] if arch['architecture'] != 'dense' else None,
-               loop_repeats=arch['repeats'] if arch['architecture'] == 'loop' else None,
                moe_experts=arch['experts'] if arch['architecture'] == 'moe' else None)
     for key in ('evaluate', 'install_dependencies'):
         if type(cfg[key]) is not bool:
@@ -216,7 +207,7 @@ def resolve_mounts(cfg, root):
 def job_architecture(cfg):
     return architecture_settings('dense' if cfg['architecture'] is None else cfg['architecture'],
                                  cfg['architecture_layers'],
-                                 cfg['loop_repeats'], cfg['moe_experts'])
+                                 experts=cfg['moe_experts'])
 
 
 def architecture_args(cfg):
@@ -226,9 +217,7 @@ def architecture_args(cfg):
     if kind == 'dense':
         return []
     args = ['--architecture', kind, '--architecture-layers', ','.join(map(str, arch['layers']))]
-    if kind == 'loop':
-        args.extend(('--loop-repeats', arch['repeats']))
-    elif kind == 'moe':
+    if kind == 'moe':
         args.extend(('--moe-experts', arch['experts']))
     return args
 
@@ -331,15 +320,13 @@ def train_job(python, cfg, data, out, env):
             raise ValueError('Expected a full parent run, not an adapter')
         if cfg['architecture'] is not None and job_architecture(cfg) != previous['architecture']:
             raise ValueError('Architecture mismatch with the parent full run')
-        if cfg['loop_init'] is not None and cfg['loop_init'] != previous['loop_init']:
-            raise ValueError('Loop initialization mismatch with the parent full run')
     module = 'training.rl' if rl else 'training.train'
     if rl:
         args = ['--data', data, '--group-size', cfg['group_size'], '--max-new-tokens', cfg['max_new_tokens']]
     else:
         args = ['--train', data / 'train.jsonl', '--validation', data / 'validation.jsonl',
                 '--stage', cfg['stage'], *architecture_args(cfg)]
-        for key in ('gradient_accumulation', 'batch_size', 'method', 'rank', 'alpha', 'loop_init'):
+        for key in ('gradient_accumulation', 'batch_size', 'method', 'rank', 'alpha'):
             if cfg[key] is not None:
                 args.extend(('--' + key.replace('_', '-'), cfg[key]))
     args.extend(('--max-length', cfg['max_length']))

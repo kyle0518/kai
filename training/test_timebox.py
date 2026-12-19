@@ -231,7 +231,7 @@ class BudgetTests(unittest.TestCase):
             cli.main(['prepare','sft','--output',str(root/'dialogs')])
             cli.main(['prepare','rl','--smoke','--output',str(root/'tasks')])
             cli.main(['train','sft','--device','cpu','--model',str(model),'--data',str(root/'dialogs'),
-                      '--architecture','loop','--architecture-layers','0,1','--output',str(root/'teacher'),
+                      '--output',str(root/'teacher'),
                       '--gradient-accumulation','1','--max-steps','1'])
             common = ['train','rl','--device','cpu','--attention-backend','sdpa','--model',str(model),'--data',str(root/'tasks'),
                       '--init-full',str(root/'teacher'),'--hf-repo','org/private','--max-new-tokens','6',

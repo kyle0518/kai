@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from .architecture import LoopBackbone, loop_schedule
+from .architecture import CachelessBackbone, loop_schedule
 
 
 def residual_read(pairs, loop_query, content_query, norm, eps):
@@ -24,11 +24,12 @@ def residual_read(pairs, loop_query, content_query, norm, eps):
     return (scores.softmax(dim=0).unsqueeze(-1) * x).sum(dim=0).to(values.dtype)
 
 
-class LoopResBackbone(LoopBackbone):
+class LoopResBackbone(CachelessBackbone):
     """Fixed 6/12/6 split; the two six-layer core blocks run three times, W=1."""
 
     def __init__(self, dense, core, steps):
-        super().__init__(dense, loop_schedule(len(dense.layers), core, steps))
+        super().__init__(dense)
+        self.schedule = loop_schedule(len(dense.layers), core, steps)
         if (len(self.layers) != 24 or tuple(core) != tuple(range(6, 18)) or steps != 3
                 or list(self.config.layer_types) != (['linear_attention'] * 3 + ['full_attention']) * 6):
             raise ValueError('LoopRes requires the 24-layer Qwen3.5-2B hybrid layout')

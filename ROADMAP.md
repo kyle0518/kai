@@ -18,7 +18,7 @@
 | 03 [RLVR](docs/training-stages.zh-TW.md#rl) | 有唯一正解、未見題改善、一般對話無退步 | `training.prepare_stage rl` → `training.rl`（RLOO）。[外部 DPO、蒸餾研究對照](docs/stages/03-post-training.md)。 |
 | 04 [QAT](docs/training-stages.zh-TW.md#qat) | 相同父權重及 Q4_0 配方下，能否修復 PTQ 的退步 | `training.train --stage qat --init-full …`，儲存全量浮點權重。 |
 | 05 [量化部署](docs/training-stages.zh-TW.md#cpu) | 量化成品的答題品質、峰值記憶體與延遲 | `training.export_cpu` → `evaluation.cpu_formats`。保留 Q8_0 和可回退的父權重。 |
-| [Loop／MoE](docs/training-stages.zh-TW.md#loop) | 同一算力下是否比直接增加 dense 訓練划算 | `--architecture loop` 可接全量四段，匯出時展開。MoE 僅支援獨立的 `--method rslora` 實驗。 |
+| [LoopRes／MoE](docs/training-stages.zh-TW.md#loop) | 評估中段重算和跨輪殘差注意力 | `--architecture loopres` 支援全量 CPT、SFT 與未量化評估；MoE 僅支援獨立的 `--method rslora` 實驗。 |
 | [局部編輯](docs/training-stages.zh-TW.md#edit) | 修正目標錯誤、無關題維持、移除增量能回復 | `training.edit` 只調整一層 LoRA B，驗證不通過時不輸出新權重。 |
 
 先用 **SFT → 直接量化** 建立成本與品質對照。正式加入 CPT、RL 或 QAT 時，每次只引入一項變動；保留所有 run 的版本、資料 SHA、optimizer 及驗收結果。四段都以一般 GPU Linux 與 CUDA PyTorch的 `./kai train` 為主，不需要 Kaggle。另可用[單晶片 TPU 全量路徑](docs/kaggle-cli.md#tpu)：先做原生硬體 probe，再試 2B；八晶片分散式未實作。接下來的實驗與部署驗收都以 2B 為主。
@@ -144,7 +144,7 @@ B、C 對齊監督 token 數、更新步數和解碼設定。報告答錯轉答�
 
 **優先試 Loop，保留不改架構的強對照。** [There Is No Free Loop，表 2 至 4](https://arxiv.org/html/2610.42030v1) 提供循環深度、解碼方式與訓練量的比較方法。Kai 的 2B 需要重新測試數學和繁中多輪對話，不能沿用論文的效果。
 
-1. 先在 PyTorch 測單次循環與原版等價，再比較原版 24 層、中段固定重算四層的 28 次運算，以及把相同延遲預算留給原版生成更多 tokens。分別測數學和多輪更新；六層循環另列為變體。
+1. 先用小模型核對 LoopRes 的跨輪殘差來源、48 次層執行和 CPT→SFT checkpoint 交接；正式繁中品質用未見題與生成終止規格驗收。
 2. 比較直接重算、[縮小殘差步長](https://arxiv.org/abs/2605.23872)和[每輪專屬 LoRA](https://arxiv.org/abs/2410.20672)。確認各循環的注意力快取與 DeltaNet 狀態互不污染，檢查整段與逐 token 解碼一致性。透過 PyTorch 比較後，才估算 llama.cpp 改動並回 VPS 驗證。
 3. 只有在不同任務的單獨 adapter 表現良好、混訓卻明顯互相干擾時，先比較固定選擇 adapter 與學習路由。完整 [MoE upcycling](https://arxiv.org/abs/2212.05055) 放在後面，另計專家權重、路由開銷及負載分布。
 

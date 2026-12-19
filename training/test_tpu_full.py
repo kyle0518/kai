@@ -13,10 +13,10 @@ from . import kaggle_cli, kaggle_job, prepare_sft, prepare_stage
 
 
 class BuildTPUTests(unittest.TestCase):
-    def test_build_all_four_stages_dense_and_loop(self):
+    def test_build_all_four_stages_dense(self):
         self.enterContext(redirect_stdout(io.StringIO()))
         root = Path(self.enterContext(TemporaryDirectory()))
-        for arch in ('dense', 'loop'):
+        for arch in ('dense',):
             prev = None
             for stage in ('cpt', 'sft', 'rl', 'qat'):
                 out = root / f'{arch}-{stage}'
@@ -38,10 +38,10 @@ class BuildTPUTests(unittest.TestCase):
         root = Path(self.enterContext(TemporaryDirectory()))
         out = root/'notebook'
         kaggle_cli.main(['build', '--kernel', 'owner/kai-tpu-probe', '--device', 'tpu', '--mode', 'probe',
-                         '--architecture', 'loop', '--offline', '--no-install', '--output', str(out)])
+                         '--architecture', 'dense', '--offline', '--no-install', '--output', str(out)])
         cfg = json.loads((out/'kai-plan.json').read_text())['job']
         self.assertEqual(kaggle_job.normalize_settings(cfg), cfg)
-        self.assertEqual(cfg['architecture_layers'], [0,1])
+        self.assertIsNone(cfg['architecture_layers'])
         self.assertIn('training/tpu_probe.py', json.loads((out/'kai-plan.json').read_text())['code_files'])
         for override in ({'device':'cuda'}, {'architecture_layers':[0]}, {'method':'rslora'}, {'max_steps': 2}):
             with self.assertRaises(ValueError): kaggle_job.normalize_settings({**cfg, **override})
@@ -53,7 +53,7 @@ class BuildTPUTests(unittest.TestCase):
             self.assertEqual(env['HF_HUB_OFFLINE'], '1')
             seen.append(argv)
             Path(argv[-1]).write_text(json.dumps(dict(synthetic=True, update_steps=1, device='cpu',
-                                                       architecture='loop', grad_norm=1, checkpoint_bytes=2)))
+                                                       architecture='dense', grad_norm=1, checkpoint_bytes=2)))
         with patch.object(kaggle_job, 'preflight'), patch.object(kaggle_job, 'execute', side_effect=execute):
             with self.assertRaisesRegex(RuntimeError, 'native TPU'):
                 kaggle_job.run(cfg, root)
@@ -90,7 +90,7 @@ class HostUpdateTests(unittest.TestCase):
     def test_synthetic_two_attention_probe(self):
         from . import train, tpu_probe
         device, dtype, hw = train.configure_device('tpu')
-        for arch in ('dense', 'loop'):
+        for arch in ('dense',):
             result = tpu_probe.probe(self.root/f'{arch}.json', arch, device, dtype, dict(hw))
             self.assertEqual(result['update_steps'], 1)
             self.assertEqual(result['layers'], ['linear_attention', 'full_attention'])
@@ -106,8 +106,7 @@ class HostUpdateTests(unittest.TestCase):
         prepare_stage.prepare('cpt', self.root / 'cpt')
         prepare_sft.main(['--output', str(self.root/'sft')])
         prepare_stage.prepare('rl', self.root/'rl')
-        loop = ['--architecture', 'loop', '--architecture-layers', '0,1']
-        self.train('cpt', 'c1', *loop)
+        self.train('cpt', 'c1')
         checkpoint = lambda folder: torch.load(self.root/folder/'checkpoint.pt', map_location='cpu', weights_only=True)
         one = checkpoint('c1')
         self.assertEqual(one['signature']['placement'], 'bf16-replica-fp32-host-v1')
@@ -117,11 +116,11 @@ class HostUpdateTests(unittest.TestCase):
         self.assertEqual(set(one['full']), set(dict(qwen.load_model(str(self.snap), dtype=torch.float32).named_parameters())))
         self.assertTrue(all(x.dtype == torch.float32 for x in one['full'].values()))
         self.assertEqual(len(one['optimizer']['state']), len(one['full']))
-        self.train('cpt', 'resumed', *loop, '--resume', str(self.root/'c1/checkpoint.pt'), '--max-steps', '2')
-        self.train('cpt', 'two', *loop, '--max-steps', '2')
+        self.train('cpt', 'resumed', '--resume', str(self.root/'c1/checkpoint.pt'), '--max-steps', '2')
+        self.train('cpt', 'two', '--max-steps', '2')
         torch.testing.assert_close(checkpoint('two')['full'], checkpoint('resumed')['full'], rtol=0, atol=0)
         self.assertTrue(any(not torch.equal(v,checkpoint('two')['full'][k]) for k,v in one['full'].items()))
-        # The loop schedule and full FP32 weights must survive the whole Kaggle stage order.
+        # The architecture and full FP32 weights must survive the whole Kaggle stage order.
         self.train('sft','s1','--init-full',str(self.root/'c1'))
         summary = rl.main(['--device','tpu','--model',str(self.snap),'--data',str(self.root/'rl'),
                            '--init-full',str(self.root/'s1'),'--group-size','64','--max-new-tokens','6',
@@ -130,14 +129,12 @@ class HostUpdateTests(unittest.TestCase):
         self.train('qat', 'q1', '--init-full', str(self.root/'r1'))
         quant = checkpoint('q1')
         self.assertEqual(quant['signature']['parent']['stage'], 'rl')
-        self.assertEqual(quant['signature']['architecture']['architecture'], 'loop')
+        self.assertEqual(quant['signature']['architecture']['architecture'], 'dense')
         self.assertIn('layers.0.mlp.down_proj', quant['signature']['quantization']['projections'])
         self.assertFalse(torch.equal(quant['full']['model.layers.0.mlp.down_proj.weight'],
                                      checkpoint('r1')['full']['model.layers.0.mlp.down_proj.weight']))
         # CPU consumers must not need torch_tpu to load a TPU-produced checkpoint.
         model = qwen.load_model(str(self.snap),dtype=torch.float32)
-        from .architecture import apply_architecture
-        apply_architecture(model,'loop',[0,1])
         # inspect() is the real CPU export/eval handoff.
         from . import lineage
         parent=full.inspect(self.root/'q1','eval',str(self.snap),None,qwen.load_tokenizer(str(self.snap)),lineage.snapshot(str(self.snap)))

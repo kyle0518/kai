@@ -16,10 +16,10 @@ from .architecture_config import ARCHITECTURE_FILE, architecture_settings, read_
 class ArchitectureSettingsTests(unittest.TestCase):
     def test_defaults_and_rejections(self):
         self.assertEqual(architecture_settings()['layers'], [])
-        self.assertEqual(architecture_settings('loop')['layers'], [8, 9, 10, 11])
+        self.assertEqual(architecture_settings('loopres')['layers'], list(range(6, 18)))
         self.assertEqual(architecture_settings('moe', '0, 2')['experts'], 2)
-        for args in [('dense', [0]), ('loop', [0, 2]), ('moe', [1, 1]),
-                     ('loop', [0], True), ('loop', [0], 5), ('moe', [0], None, 1)]:
+        for args in [('dense', [0]), ('loop',), ('moe', [1, 1]),
+                     ('loopres', None, True), ('loopres', None, 5), ('moe', [0], None, 1)]:
             with self.subTest(args=args), self.assertRaises(ValueError):
                 architecture_settings(*args)
 
@@ -81,36 +81,23 @@ class ArchitectureTests(unittest.TestCase):
 
         return torch.tensor([[4, 7, 17, 27, 35, 67], [44, 45, 52, 73, 64, 70]])
 
-    def test_loop_matches_at_r1_and_executes_shared_layers_at_r2(self):
+    def test_dense_cacheless_backbone_matches_stock_logits(self):
         import torch
 
-        from .architecture import apply_architecture, loop_schedule
+        from .architecture import CachelessBackbone
 
         tokens = self.tokens()
-        dense = self.base()
+        dense, explicit = self.base(), self.base()
+        before = dict(explicit.named_parameters())
+        explicit.model = CachelessBackbone(explicit.model)
+        self.assertEqual(set(before), set(dict(explicit.named_parameters())))
+        for name, p in explicit.named_parameters():
+            self.assertIs(p, before[name])
         with torch.no_grad():
-            expected = dense(tokens, use_cache=False).logits
-            loop = self.base()
-            before = dict(loop.named_parameters())
-            apply_architecture(loop, 'loop', [0, 1], repeats=1)
-            self.assertEqual(set(before), set(dict(loop.named_parameters())))
-            for name, p in loop.named_parameters():
-                self.assertIs(p, before[name])
-            torch.testing.assert_close(loop(tokens, use_cache=False).logits, expected)
-            loop = apply_architecture(self.base(), 'loop', [0, 1], repeats=2)
-            hits = []
-            for i, layer in enumerate(loop.model.layers):
-                layer.register_forward_pre_hook(lambda _m, _inp, i=i: hits.append(i))
-            actual = loop(tokens, use_cache=False).logits
-            self.assertEqual(hits, [0, 1, 0, 1])
-            self.assertFalse(torch.allclose(actual, expected))
-            self.assertEqual(len(loop_schedule(24, [8, 9, 10, 11], 2)), 28)
-            with self.assertRaisesRegex(ValueError, 'use_cache=False'):
-                loop(tokens, use_cache=True)
-            result = loop.generate(input_ids=tokens, attention_mask=torch.ones_like(tokens),
-                                   max_new_tokens=2, do_sample=False, pad_token_id=0,
-                                   eos_token_id=None)
-            self.assertEqual(result.shape[1], tokens.shape[1] + 2)
+            torch.testing.assert_close(explicit(tokens, use_cache=False).logits,
+                                       dense(tokens, use_cache=False).logits)
+        with self.assertRaisesRegex(ValueError, 'use_cache=False'):
+            explicit(tokens, use_cache=True)
 
     def test_moe_initial_equivalence_and_padding_statistics(self):
         import torch
@@ -160,7 +147,7 @@ class ArchitectureTests(unittest.TestCase):
         self.assertIn('.mlp.experts.', next(k for k in trainable if 'mlp.experts' in k))
         self.assertEqual(counts.shape, (1, 2))
 
-    def test_train_export_and_reload_both_variants(self):
+    def test_train_export_and_reload_moe(self):
         import torch
         from peft import PeftModel
         from safetensors.torch import load_file
@@ -168,7 +155,7 @@ class ArchitectureTests(unittest.TestCase):
         from . import qwen, sft
         from .architecture import apply_architecture
 
-        for mode in ('loop', 'moe'):
+        for mode in ('moe',):
             with self.subTest(mode=mode):
                 out = self.root / mode
                 with redirect_stdout(io.StringIO()):
@@ -196,7 +183,7 @@ class ArchitectureTests(unittest.TestCase):
                 loss = sft.validate(model, val, 2, tok.pad_token_id, torch.device('cpu'))
                 self.assertAlmostEqual(actual['validation_loss_after'], loss, places=6)
         with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, 'Resume mismatch'):
-            sft.main(self.sft_argv + ['--architecture', 'loop', '--architecture-layers', '0,1',
+            sft.main(self.sft_argv + ['--architecture', 'moe', '--architecture-layers', '0',
                                      '--output', str(self.root / 'mismatch'),
                                      '--resume', str(self.root / 'moe/checkpoint.pt')])
         with self.assertRaisesRegex(ValueError, 'not TPU'):

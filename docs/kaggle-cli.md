@@ -42,7 +42,7 @@ kaggle kernels output "$owner/kai-gpu-smoke" -p runs/kaggle/gpu-smoke-output
 owner=YOUR_KAGGLE_USERNAME
 accel=TpuV5E8  # 有 v6e 配額可改 TpuV6E8；build 和 push 一律選同一種
 python3 -m training.kaggle_cli build --kernel "$owner/kai-tpu-probe" \
-  --device tpu --accelerator "$accel" --mode probe --architecture loop --output runs/tpu-probe
+  --device tpu --accelerator "$accel" --mode probe --architecture dense --output runs/tpu-probe
 kaggle kernels push -p runs/tpu-probe --accelerator "$accel"
 kaggle kernels status "$owner/kai-tpu-probe"
 # 等 status 是 complete 再下載
@@ -50,14 +50,14 @@ kaggle kernels output "$owner/kai-tpu-probe" -p runs/out-probe
 cat runs/out-probe/kai-tpu-probe/probe.json
 ```
 
-通過條件：`job.json` 為 `complete`，`probe.json` 有 `synthetic=true`、`device=tpu`（可帶 `:0`）、`update_steps=1`、正的 `grad_norm` 與已改變的權重名稱。無 TPU 不會退到 CPU。可將 `--architecture loop` 換成 `dense`。probe 的 Loop 固定重訪第 0–1 層兩次；它不是正式模型或可接續的 checkpoint。
+通過條件：`job.json` 為 `complete`，`probe.json` 有 `synthetic=true`、`device=tpu`（可帶 `:0`）、`update_steps=1`、正的 `grad_norm` 與已改變的權重名稱。無 TPU 不會退到 CPU。這是 Dense 合成模型，不是正式模型或可接續的 checkpoint。
 
 **第二步：真實 2B 一步 SFT。** 通過 probe 後，另外建立 Notebook；這次會下載指定版本的 Qwen3.5-2B，使用內建短對話並保留完整 checkpoint。
 
 ```bash
 python3 -m training.kaggle_cli build --kernel "$owner/kai-tpu-smoke" \
   --device tpu --accelerator "$accel" --mode smoke --stage sft --method full \
-  --architecture loop --output runs/tpu-smoke
+  --architecture dense --output runs/tpu-smoke
 kaggle kernels push -p runs/tpu-smoke --accelerator "$accel"
 kaggle kernels status "$owner/kai-tpu-smoke"
 kaggle kernels output "$owner/kai-tpu-smoke" -p runs/out-smoke
@@ -65,7 +65,7 @@ cat runs/out-smoke/kai-tpu-smoke/train/summary.json
 cat runs/out-smoke/kai-tpu-smoke/train/run.json
 ```
 
-確認 `step=1`、loss 有限、`signature.method=full`，`hardware.trainable_parameters=hardware.total_parameters`、`compute_dtype=bfloat16`、`optimizer_device=cpu`，並確認 `train/checkpoint.pt` 可下載。做正式 CPT、SFT、RL、QAT 時沿用[下方各段指令](#stages)，每次 build 加 `--device tpu --accelerator "$accel"`，push 指定同一 accelerator。新訓練可指定 dense 或 damped Loop，後續階段用 `--from-kernel` 繼承；MoE 不支援。配對評估請另用 CPU／CUDA 讀取 `train/`，TPU build 不接受 `--evaluate`。
+確認 `step=1`、loss 有限、`signature.method=full`，`hardware.trainable_parameters=hardware.total_parameters`、`compute_dtype=bfloat16`、`optimizer_device=cpu`，並確認 `train/checkpoint.pt` 可下載。做正式 CPT、SFT、RL、QAT 時沿用[下方各段指令](#stages)，每次 build 加 `--device tpu --accelerator "$accel"`，push 指定同一 accelerator。TPU 新訓練使用 Dense，後續階段用 `--from-kernel` 繼承；LoopRes、MoE 不支援 TPU。配對評估請另用 CPU／CUDA 讀取 `train/`，TPU build 不接受 `--evaluate`。
 
 **目前是單晶片，不是八晶片分散式。** [TorchTPU](https://docs.cloud.google.com/tpu/docs/pytorch-on-tpu) 晶片執行 BF16 的全部權重與梯度；主機 RAM 保留 FP32 權重，以 Adafactor 更新後再同步回晶片。1.88B 參數僅 BF16 權重＋梯度約 **7.01 GiB HBM**；主機 FP32 權重＋梯度約 **14.02 GiB RAM**，另須預留 activation、optimizer、載入與 checkpoint 的空間。不是把八顆 HBM 合併；每次更新來回傳整份梯度／權重，速度需實測。RL 使用無 KV cache 的分桶生成，QAT 在主機計算 Q4_0 權重；兩者都可能比 GPU 慢。完整模型和真實 Kaggle TPU 尚未在本 repo 驗證，開長訓前先用自己的序列長度試短跑。失敗時執行 `kaggle kernels logs "$owner/kai-tpu-smoke"` 查第一個錯誤；不要把裝置不可用或缺少算子當成通過。
 
@@ -111,17 +111,18 @@ kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
 - 找不到資料先查 Dataset 狀態、掛載及帳號權限。序列太長先做[分詞預檢](sft-data-eval.md#2-準備正式教材)。缺裝置、網路或套件時先修第一個錯誤，不直接開長跑。
 
 
-## 4. Loop 和 MoE
+## 4. LoopRes 和 MoE
 
-第一段省略架構旗標時為 dense。要用[全量 Loop](training-stages.zh-TW.md#loop)，在第一段（CPT 或直接 SFT）選 `--architecture loop`；後面的作業靠 `--from-kernel` 繼承，不需要手填架構。`--loop-init damped` 是全量 Loop 預設，對照組選 `repeat`。MoE 是另一條 adapter 實驗，只能從原底模做 SFT。
+第一段預設 Dense。要用 [LoopRes](training-stages.zh-TW.md#loop)，在 CPT 或直接 SFT 選 `--architecture loopres`，只用單卡 CUDA，不加 `--split-model`。SFT 可透過 `--from-kernel` 讀取 LoopRes CPT；RL、QAT、量化匯出暫不支援。MoE 是另一路 adapter SFT。
 
 ```bash
 owner=YOUR_KAGGLE_USERNAME
 python3 -m training.kaggle_cli build \
-  --kernel "$owner/kai-loop-smoke" --device cuda --split-model \
-  --architecture loop --architecture-layers 8,9,10,11 --loop-repeats 2 \
-  --output runs/kaggle/loop-smoke
-kaggle kernels push -p runs/kaggle/loop-smoke --accelerator NvidiaTeslaT4
+  --kernel "$owner/kai-loopres-smoke" --device cuda --accelerator NvidiaL4 \
+  --architecture loopres --model Qwen/Qwen3.5-2B-Base \
+  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
+  --output runs/kaggle/loopres-smoke
+kaggle kernels push -p runs/kaggle/loopres-smoke --accelerator NvidiaL4
 
 python3 -m training.kaggle_cli build \
   --kernel "$owner/kai-moe-smoke" --device cuda \
@@ -130,7 +131,7 @@ python3 -m training.kaggle_cli build \
 kaggle kernels push -p runs/kaggle/moe-smoke --accelerator NvidiaTeslaT4
 ```
 
-打包前檢查 GPU 配額和 `kai-plan.json`；想先只登記，不運算，用 `--no-run`。保留整份 `train/`。`--evaluate` 可在 CUDA 接配對評估，共享版 Loop 不開生成快取；`training.export_cpu --full-run` 會將共享層展開成各自可快取的實體層。MoE 不需要 router 人工標籤；訓練資料留兩種以上任務和獨立驗證家族。
+打包前檢查 GPU 配額與 `kai-plan.json`，想先登記可用 `--no-run`。保留整份 `train/`。LoopRes `--evaluate` 只做未量化評估並關閉生成快取。MoE 不需要 router 人工標籤；訓練資料留兩種以上任務和獨立驗證家族。
 
 <a id="stages"></a>
 

@@ -101,7 +101,7 @@ class ExportTests(unittest.TestCase):
 
     @unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers', 'peft')),
                          'install training/requirements-sft.txt plus PyTorch')
-    def test_full_loop_unroll_cache_and_optional_gguf(self):
+    def test_full_dense_export_cache_and_optional_gguf(self):
         import torch
         from . import qwen
 
@@ -115,19 +115,15 @@ class ExportTests(unittest.TestCase):
         data, run, hf = self.root / 'data', self.root / 'full', self.root / 'hf'
         prepare_sft.main(['--output', str(data)])
         sft.main(['--model', model, '--device', 'cpu', '--method', 'full',
-                  '--architecture', 'loop', '--architecture-layers', '0,1',
                   '--train', str(data / 'train.jsonl'), '--validation', str(data / 'validation.jsonl'),
                   '--gradient-accumulation', '1', '--max-steps', '1', '--output', str(run)])
         _, info = export.export_full(run, model, None, hf, 'float32')
-        self.assertEqual(info['schedule'], (0, 1, 0, 1))
+        self.assertEqual(info['schedule'], (0, 1))
         self.assertLessEqual(info['relative_rms_logit_error'], 1e-5)
         reloaded = qwen.load_model(str(hf), dtype=torch.float32).eval()
         layers = reloaded.model.layers
-        self.assertEqual(len(layers), 4)
-        self.assertEqual([layers[0].linear_attn.layer_idx, layers[1].self_attn.layer_idx,
-                          layers[2].linear_attn.layer_idx, layers[3].self_attn.layer_idx], [0, 1, 2, 3])
-        self.assertIsNot(layers[0].mlp.down_proj.weight, layers[2].mlp.down_proj.weight)
-        torch.testing.assert_close(layers[0].mlp.down_proj.weight, layers[2].mlp.down_proj.weight)
+        self.assertEqual(len(layers), 2)
+        self.assertEqual([layers[0].linear_attn.layer_idx, layers[1].self_attn.layer_idx], [0, 1])
         ids = torch.tensor([[20, 5, 22, 3, 10, 11, 12]])
         with torch.no_grad():
             expected = reloaded(ids, use_cache=False, logits_to_keep=1).logits
@@ -139,6 +135,6 @@ class ExportTests(unittest.TestCase):
             out = self.root / 'cpu'
             result = export.main(['--full-run', str(run), '--model', model, '--output', str(out),
                                   '--llama-dir', os.environ['KAI_LLAMA_DIR'], '--threads', '2', '--bench'])
-            self.assertEqual(result['exported_layers'], 4)
+            self.assertEqual(result['exported_layers'], 2)
             self.assertGreater(result['files']['q4_0']['bytes'], 1024)
             self.assertTrue(json.loads((out / 'bench-q4_0.json').read_text()))

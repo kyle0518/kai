@@ -48,7 +48,7 @@ class StageChainTests(unittest.TestCase):
     def test_cpt_sft_rl_qat_offline(self):
         self.replay('rslora')
 
-    def test_full_loop_cpt_sft_rl_qat_offline(self):
+    def test_full_dense_cpt_sft_rl_qat_offline(self):
         self.replay('full')
 
     def replay(self, method):
@@ -71,8 +71,6 @@ class StageChainTests(unittest.TestCase):
                     '--dataset-source', 'owner/tiny-model', '--max-length', '512']
             if not whole:
                 argv.extend(['--method', method])
-            elif stage == 'cpt':
-                argv.extend(['--architecture', 'loop', '--architecture-layers', '0,1'])
             elif stage == 'sft':
                 argv.append('--evaluate')
             if stage == 'rl':
@@ -112,8 +110,8 @@ class StageChainTests(unittest.TestCase):
             last_hash = summary[key]
             self.assertEqual(signature['method'], method)
             if whole:
-                self.assertEqual(signature['architecture']['architecture'], 'loop')
-                self.assertEqual(signature['loop_init'], 'damped')
+                self.assertEqual(signature['architecture']['architecture'], 'dense')
+                self.assertIsNone(signature['loop_init'])
                 self.assertFalse((result / 'train/adapter').exists())
                 self.assertTrue((result / 'train/checkpoint.pt').is_file())
                 if stage == 'sft':

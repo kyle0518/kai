@@ -26,7 +26,6 @@ class FullTests(unittest.TestCase):
         tiny_model(self.model)
         prepare_stage.prepare('cpt', self.root / 'cpt')
         prepare_sft.main(['--output', str(self.root / 'sft')])
-        self.loop = ['--architecture', 'loop', '--architecture-layers', '0,1']
 
     def train(self, stage, name, *args):
         data = self.root / ('cpt' if stage == 'cpt' else 'sft')
@@ -76,57 +75,59 @@ class FullTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'single CUDA process'):
                 full.placement_count(device, split_model=True)
 
-    def test_damping_and_two_device_plan(self):
+    def test_dense_two_device_plan(self):
         import torch
-        from .architecture import apply_architecture, damp_loop
         net = qwen.load_model(str(self.model), dtype=torch.float32)
-        original = {k: p.clone() for k, p in net.named_parameters()}
-        apply_architecture(net, 'loop', [0, 1], repeats=2)
-        damp_loop(net)
-        for key, p in net.named_parameters():
-            scale = .5 if key.endswith(('out_proj.weight', 'o_proj.weight', 'down_proj.weight')) else 1.
-            torch.testing.assert_close(p, original[key] * scale)
-        with self.assertRaisesRegex(ValueError, 'fresh'):
-            damp_loop(net)
-        split, pieces = full.plan(net, 2, net._kai_architecture)
+        split, pieces = full.plan(net, 2, full.architecture_settings())
         self.assertEqual(split, 1)
         self.assertEqual(sum(n for n, _ in pieces), sum(full.cost(p) for p in net.parameters()))
 
-    def test_loop_transfer_resume_and_tamper(self):
+    def test_dense_transfer_resume_and_tamper(self):
         import torch
-        from .architecture import apply_architecture
-        origin = self.train('cpt', 'a', *self.loop)
+        origin = self.train('cpt', 'a')
         src = self.root / 'a'
         result = self.train('sft', 'b', '--init-full', str(src))
         expected = self.load('a')
         sig = self.load('b')['signature']
         self.assertEqual(sig['parent']['checkpoint_sha256'], origin['checkpoint_sha256'])
         self.assertEqual(sig['architecture'], expected['signature']['architecture'])
-        self.assertEqual(sig['loop_init'], 'damped')
-        net = apply_architecture(qwen.load_model(str(self.model), dtype=torch.float32), 'loop', [0, 1])
+        self.assertIsNone(sig['loop_init'])
+        net = qwen.load_model(str(self.model), dtype=torch.float32)
         full.initialize(net, src, sig['parent'])
         tok = qwen.load_tokenizer(str(self.model))
         rows = sft.read_split(self.root / 'sft/validation.jsonl', tok, 512)
         score = sft.validate(net, rows, 1, tok.pad_token_id, torch.device('cpu'))
         self.assertEqual(score, result['validation_loss_before'])
-        self.train('cpt', 'two', *self.loop, '--max-steps', '2')
-        self.train('cpt', 'resumed', *self.loop, '--resume', str(src / 'checkpoint.pt'), '--max-steps', '2')
+        self.train('cpt', 'two', '--max-steps', '2')
+        self.train('cpt', 'resumed', '--resume', str(src / 'checkpoint.pt'), '--max-steps', '2')
         torch.testing.assert_close(self.load('resumed')['full'], self.load('two')['full'], rtol=0, atol=0)
         with self.assertRaisesRegex(ValueError, 'Architecture mismatch'):
-            self.train('sft', 'wrong', '--init-full', str(src), '--architecture', 'dense')
+            self.train('sft', 'wrong', '--init-full', str(src), '--architecture', 'loopres')
         with (src / 'checkpoint.pt').open('ab') as f:
             f.write(b'changed')
         with self.assertRaisesRegex(ValueError, 'checkpoint changed'):
             self.train('sft', 'bad', '--init-full', str(src))
 
-    def test_sampled_rl_and_full_qat_inherit_loop(self):
+    def test_retired_loop_checkpoint_fails_closed(self):
+        self.train('sft', 'dense')
+        folder = self.root / 'dense'
+        path = folder / 'run.json'
+        run = json.loads(path.read_text())
+        run['signature']['architecture']['architecture'] = 'loop'
+        path.write_text(json.dumps(run))
+        tok = qwen.load_tokenizer(str(self.model))
+        from . import lineage
+        with self.assertRaisesRegex(ValueError, 'require their original Kai source'):
+            full.inspect(folder, 'eval', str(self.model), None, tok, lineage.snapshot(str(self.model)))
+
+    def test_sampled_rl_and_full_qat_inherit_dense(self):
         import torch
         from . import rl
         from .test_kaggle_chain import two_answer_snapshot
 
         two_answer_snapshot(self.model)
         prepare_stage.prepare('rl', self.root / 'rl')
-        self.train('sft', 'teacher', *self.loop)
+        self.train('sft', 'teacher')
         args = ['--device', 'cpu', '--model', str(self.model), '--init-full', str(self.root / 'teacher'),
                 '--data', str(self.root / 'rl'), '--max-new-tokens', '6', '--group-size', '64',
                 '--max-steps', '1']
@@ -148,7 +149,7 @@ class FullTests(unittest.TestCase):
 
     def test_paired_evaluation_full_weights(self):
         from evaluation import sft as evaluate
-        for name, flags in (('dense', []), ('loop', self.loop)):
+        for name, flags in (('dense', []),):
             self.train('sft', name, *flags)
             out = self.root / (name + '-evaluation')
             result = evaluate.main(['--device', 'cpu', '--model', str(self.model),

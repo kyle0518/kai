@@ -218,7 +218,7 @@ def build(args):
                     save_every=args.save_every, seed=args.seed, evaluate=args.evaluate, split_model=args.split_model,
                     install_dependencies=not args.no_install, wheelhouse=args.wheelhouse,
                     architecture=args.architecture, architecture_layers=args.architecture_layers,
-                    loop_repeats=args.loop_repeats, loop_init=args.loop_init, moe_experts=args.moe_experts)
+                    moe_experts=args.moe_experts)
     # Normalize once locally to catch bad options without registering a Kaggle job.
     job = normalize_settings(settings)
     files = sources()
@@ -389,8 +389,6 @@ def main(argv=None):
     nb.add_argument('--architecture', choices=ARCHITECTURES,
                     help='fresh full jobs default to dense, later stages inherit their parent architecture')
     nb.add_argument('--architecture-layers', help='comma-separated zero-based text layer indices')
-    nb.add_argument('--loop-repeats', type=int, help='number of visits to the shared Loop block')
-    nb.add_argument('--loop-init', choices=('damped', 'repeat'), help='full loop: damped residuals or plain repeats')
     nb.add_argument('--moe-experts', type=int, help='number of top-1 MoE experts per converted layer')
     nb.add_argument('--method', default='full', choices=('full', 'rslora', 'lora'))
     nb.add_argument('--learning-rate', type=float)
