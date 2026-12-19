@@ -4,13 +4,15 @@
 
 [![訓練測試](https://github.com/kyle0518/kai/actions/workflows/training.yml/badge.svg?branch=main)](https://github.com/kyle0518/kai/actions/workflows/training.yml)　[English](README.md) · **繁體中文**
 
-[快速上手](#快速上手) · [用自己的資料訓練](#用自己的資料訓練) · [操作指南](#操作指南)
+[快速上手](#快速上手) · [操作指南](#操作指南)
 
 預設從 **[Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹**開始訓練。你可以用自己的文章讓模型熟悉特定文體，也可以用審閱過的對話教它怎麼回答。訓練後，先跟原始模型在同一組題目上比較，再匯出給 [llama.cpp](https://github.com/ggml-org/llama.cpp) 在 CPU 上執行。這個專案提供工具，不附 Kai 成品權重或語料。
 
 ![Kai 流程：準備 TXT 或 JSONL，訓練 Qwen3.5-2B，匯出供 CPU 推論的 GGUF](docs/assets/kai-workflow.svg)
 
 ## 快速上手
+
+### 1. 安裝環境
 
 先確認 Linux 上的 `nvidia-smi` 看得到 GPU，並安裝 [uv](https://docs.astral.sh/uv/getting-started/installation/)。下面會從零建立 Python 3.12 環境，不用先裝 PyTorch。
 
@@ -21,20 +23,27 @@ uv venv --python 3.12
 source .venv/bin/activate
 uv pip install --torch-backend=auto -r requirements.txt
 ./kai doctor
-CUDA_VISIBLE_DEVICES=0 ./kai smoke --output runs/first-step
 ```
 
-`doctor` 會檢查目前的 Python 環境，並在 GPU 實際做一次反向傳播。`smoke` 首次會下載固定版本的底模，再用示範對話更新一步。打開 `runs/first-step/summary.json`，確認 `step: 1`；同目錄的 `checkpoint.pt` 可用來續跑。
+### 2. 準備資料
 
-## 用自己的資料訓練
-
-把 UTF-8 的書籍或文章 `.txt` 檔放到 `data/zh-tw/raw/`，一本或一篇一個檔案。在專案根目錄執行：
+建立 `data/zh-tw/raw/`，放入至少兩份不同來源的 UTF-8 書籍或文章，一本或一篇一個 `.txt` 檔。在專案根目錄執行：
 
 ```bash
 ./kai clean --output data/books.jsonl
 ```
 
-切分清理後的資料，或準備對話 JSONL，請見[資料指南](docs/data-formats.md)。
+### 3. 啟動訓練
+
+先切分清理後的語料，再做正文續訓。請把 `--license` 的範例文字換成實際的資料來源、版本與訓練許可。
+
+```bash
+./kai prepare cpt --input data/books.jsonl --output data/cpt \
+  --license '換成你的資料來源、版本和訓練許可'
+CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/books --max-steps 10
+```
+
+單卡放不下模型時，請見[多卡指南](docs/multi-gpu.md)。若只是想用示範資料確認流程，可改跑 `./kai smoke --output runs/first-step`。
 
 ## 操作指南
 
