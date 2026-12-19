@@ -4,7 +4,7 @@
 
 ### 目標與完成條件
 
-Loop Transformer 在第一段開啟，後面繼承，主線是文字全量更新；MoE 是另外的 Top-1 rsLoRA SFT 實驗。Loop 的共享訓練、評測與 CPU 展開匯出已有小型模型測試。尚未驗證正式 2B 或真實 Kaggle 裝置。
+Loop Transformer 在第一段開啟，後面繼承，主線是文字全量更新；MoE 是另外的 Top-1 rsLoRA SFT 實驗。Loop 的共享訓練、評測與現有量化部署所需的展開匯出已有小型模型測試。尚未驗證正式 2B 或真實 Kaggle 裝置。
 
 | 先看到的現象 | 下一步 | 不值得做的情況 |
 |---|---|---|
@@ -63,4 +63,4 @@ python3 -m evaluation.sft --device cuda --adapter runs/arch-moe-smoke/adapter --
 ### 交付與部署門檻
 
 - 先分開做 A0、Loop-only、MoE-only；兩者都可重現且守住 04 才做 Loop＋MoE，和最佳單項比較。每組保留原始 checkpoint 來源、執行順序／路由設定、測試、資料與成本表。
-- 全量 Loop：`python3 -m training.export_cpu --full-run runs/arch-loop-smoke --llama-dir runs/llama.cpp --output runs/cpu-loop`，見 [05 CPU 匯出](training-stages.zh-TW.md#cpu)。另開的 Loop／MoE adapter 不支援這條匯出路徑。[架構筆記](architecture.md)定義 2B 的對照和部署門檻；[原版 ARM 成績](baseline.md)不能代替 Loop 成品實測。
+- 全量 Loop：`python3 -m training.export_cpu --full-run runs/arch-loop-smoke --llama-dir runs/llama.cpp --output runs/cpu-loop`，見 [05 量化部署](training-stages.zh-TW.md#cpu)。另開的 Loop／MoE adapter 不支援這條匯出路徑。[架構筆記](architecture.md)定義 2B 的對照和部署門檻；[原版 ARM 成績](baseline.md)不能代替 Loop 成品實測。

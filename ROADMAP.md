@@ -17,7 +17,7 @@
 | 02 [SFT](docs/training-stages.zh-TW.md#sft) | 多輪修正、台灣語感、誤拒與誠實 | `training.prepare_sft` → `training.train`；直接 SFT 與接續 CPT 兩個版本都要保留。 |
 | 03 [RLVR](docs/training-stages.zh-TW.md#rl) | 有唯一正解、未見題改善、一般對話無退步 | `training.prepare_stage rl` → `training.rl`（RLOO）。[外部 DPO、蒸餾研究對照](docs/stages/03-post-training.md)。 |
 | 04 [QAT](docs/training-stages.zh-TW.md#qat) | 相同父權重及 Q4_0 配方下，能否修復 PTQ 的退步 | `training.train --stage qat --init-full …`，儲存全量浮點權重。 |
-| 05 [CPU 量化與部署](docs/training-stages.zh-TW.md#cpu) | 真實 GGUF 答案、峰值記憶體與延遲 | `training.export_cpu` → `evaluation.cpu_formats`。保留 Q8_0 和可回退的父權重。 |
+| 05 [量化部署](docs/training-stages.zh-TW.md#cpu) | 量化成品的答題品質、峰值記憶體與延遲 | `training.export_cpu` → `evaluation.cpu_formats`。保留 Q8_0 和可回退的父權重。 |
 | [Loop／MoE](docs/training-stages.zh-TW.md#loop) | 同一算力下是否比直接增加 dense 訓練划算 | `--architecture loop` 可接全量四段，匯出時展開。MoE 僅支援獨立的 `--method rslora` 實驗。 |
 | [局部編輯](docs/training-stages.zh-TW.md#edit) | 修正目標錯誤、無關題維持、移除增量能回復 | `training.edit` 只調整一層 LoRA B，驗證不通過時不輸出新權重。 |
 
@@ -36,7 +36,7 @@
 | 1 | [準備繁中語料](docs/midtraining.md) | [十億正文 tokens 的繁中語料](docs/corpus-1b.md)混合百科和網頁，驗證集獨立保留。下一批優先補授權清楚的自然敘事與訪談 |
 | 2 | 需要時，用同一 2B 指令版做繁中 CPT | 可續跑的 checkpoint、驗證 loss、實際 tokens/s 與繁中生成抽查 |
 | 3 | 以教師 API 生成多輪對話示範，蒸餾 SFT | 能入戲、接續劇情與討論不同議題的候選模型 |
-| 4 | [Kai Chat v0.3](docs/evaluation.md) 驗收 2B GGUF | 與現有聊天模型同題比較，保留原版供回退 |
+| 4 | [Kai Chat v0.3](docs/evaluation.md) 驗收 2B 量化成品 | 與現有聊天模型同題比較，保留原版供回退 |
 
 後面的章節是按需查閱的設計和研究備案。SDFT、偏好最佳化、RLVR、Loop 和 MoE 都屬於候選做法，不列為每版必跑的工作。算力不足時優先完成同一模型的資料、訓練和部署流程。
 
@@ -127,7 +127,7 @@ B、C 對齊監督 token 數、更新步數和解碼設定。報告答錯轉答�
 
 可驗證的推理與日常對話分開評量。參考 [DeepSeek-R1](https://arxiv.org/abs/2501.12948) 的多階段思路，先在具備明確正解的窄任務上驗證獎勵，再測混合資料能否保住聊天能力。敏感話題使用有依據的可回答情境進行人工複核，避免單純獎勵「永遠回答」。
 
-## 6　回到 VPS 驗收
+## 6　量化部署與 VPS 驗收
 
 - [ ] 合併 adapter，先比對合併前後的固定輸出與 logits 容差，再匯出 GGUF，以 Q8_0 驗收，另測 Q4_0。原版與微調版使用相同量化工具及參數。保留原版模型、啟動參數和回退步驟。
 - [ ] 比較原版與候選的封存集逐題結果。候選先用開發集選定。若看過封存錯例後再改版，下一輪另建獨立保留集。

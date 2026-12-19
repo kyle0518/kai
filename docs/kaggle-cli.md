@@ -2,7 +2,7 @@
 
 這條路不用在 Notebook 登入 GitHub。`training.kaggle_cli` 在本機把 Kai 程式、固定依賴清單和內建測試資料封進一個 Notebook，只收指定檔案，不收 `.git`、憑證、任意資料夾或現有權重。**產生檔案不會連線、上傳或啟動工作。** 真正啟動是你執行 `kaggle kernels push`。
 
-[四段資料與權重交接](#stages) · [CPU 匯出](training-stages.zh-TW.md#cpu)
+[四段資料與權重交接](#stages) · [量化部署](training-stages.zh-TW.md#cpu)
 
 ## 開始之前
 
