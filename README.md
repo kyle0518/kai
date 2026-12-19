@@ -14,20 +14,22 @@ Kai’s primary model architecture is [LoopRes](#loop), a Loop Transformer built
 
 ### 1. Set up the environment
 
-On Linux, check that `nvidia-smi` sees your GPU. The commands below install [uv](https://docs.astral.sh/uv/getting-started/installation/), create a Python 3.12 environment, and install PyTorch for the detected backend.
+Use a Linux Bash terminal on the GPU machine. If uv is not installed, use the [official installer](https://docs.astral.sh/uv/getting-started/installation/):
 
 ```bash
-# Skip the next two lines if uv is already installed.
-curl -LsSf https://astral.sh/uv/install.sh | sh
+curl -LsSf https://astral.sh/uv/0.13.15/install.sh | env UV_INSTALL_DIR="$HOME/.local/bin" UV_NO_MODIFY_PATH=1 sh
 export PATH="$HOME/.local/bin:$PATH"
+```
 
+Clone Kai (or enter your existing checkout). Setup uses Python 3.12 in `.venv` and picks a PyTorch wheel supported by your NVIDIA driver. Run the last line in the same terminal so the environment stays active. Start training only after `GPU environment checks passed`.
+
+```bash
 git clone https://github.com/kyle0518/kai.git
 cd kai
-uv venv --python 3.12
-source .venv/bin/activate
-uv pip install --torch-backend=auto -r requirements.txt
-./kai doctor
+bash training/setup-uv.sh && source .venv/bin/activate && ./kai doctor
 ```
+
+In a new terminal, return to the Kai directory and run `source .venv/bin/activate` again; there is no need to reinstall.
 
 **Optional: back up to Hugging Face.** Create a private model repo, authenticate with write access, then set the destination once per shell:
 

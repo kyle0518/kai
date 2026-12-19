@@ -14,20 +14,22 @@ Kai 採用 **[LoopRes](#loop)** 作為主要的 Loop Transformer 架構，沿用
 
 ### 1. 安裝環境
 
-先確認 Linux 上的 `nvidia-smi` 看得到 GPU。下面會安裝 [uv](https://docs.astral.sh/uv/getting-started/installation/)、建立 Python 3.12 環境，再依偵測到的後端安裝 PyTorch。
+在 GPU 主機的 Linux Bash 終端機操作。若還沒裝 uv，先用 [官方安裝程式](https://docs.astral.sh/uv/getting-started/installation/)：
 
 ```bash
-# 已安裝 uv 的話，跳過接下來兩行。
-curl -LsSf https://astral.sh/uv/install.sh | sh
+curl -LsSf https://astral.sh/uv/0.13.15/install.sh | env UV_INSTALL_DIR="$HOME/.local/bin" UV_NO_MODIFY_PATH=1 sh
 export PATH="$HOME/.local/bin:$PATH"
+```
 
+下載 Kai（已下載就直接進入原本的 Kai 目錄）。腳本會在 `.venv` 建立 Python 3.12 環境，並選擇 NVIDIA 驅動支援的 PyTorch 版本。最後一行請在同一個終端機執行，看到 `GPU environment checks passed` 再開始訓練。
+
+```bash
 git clone https://github.com/kyle0518/kai.git
 cd kai
-uv venv --python 3.12
-source .venv/bin/activate
-uv pip install --torch-backend=auto -r requirements.txt
-./kai doctor
+bash training/setup-uv.sh && source .venv/bin/activate && ./kai doctor
 ```
+
+換了終端機就回到 Kai 目錄，重新執行 `source .venv/bin/activate`，不用重裝。
 
 **選用：自動備份到 Hugging Face。** 先建立私人模型 repo，用有寫入權限的帳號／token 登入，再在同一個 shell 設一次目的地：
 
