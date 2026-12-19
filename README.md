@@ -42,11 +42,23 @@ Split the cleaned corpus. Replace the `--license` example with your data’s act
 
 ### 3. Train on your data
 
+Start full-parameter continued pretraining (CPT) on your prepared split. This single-GPU command runs one full pass over the training split, with no step cap. Use a new output directory on persistent storage.
+
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --max-steps 10
+CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epochs 1
 ```
 
-If the model does not fit one GPU, see the [multi-GPU guide](docs/multi-gpu.md). To test the pipeline without your own data, run `./kai smoke --output runs/first-step` instead.
+| Option | How to set it |
+| --- | --- |
+| `--epochs` / `--max-steps` | One full pass by default. Add epochs to train longer. Leave the step cap unset unless you want a shorter run. |
+| `--max-length` | 512 tokens by default. Raise it for longer context if memory allows; lower it if activations do not fit. |
+| `--batch-size` / `--gradient-accumulation` | Defaults: `1` per GPU, `16` accumulated batches. Start at batch size `1`; adjust accumulation for the desired batch per update. Under DDP, multiply by the number of GPUs. |
+| `--learning-rate` | Full CPT defaults to `3e-4`. Keep it for the first run; use validation loss to compare changes. |
+| `--save-every` / `--resume` | Overwrite the rolling `checkpoint.pt` every 50 updates and at the end. To resume, pass the checkpoint and choose a new `--output` directory. |
+| `--mtp` / `--no-mtp` | Off by default. Use `--mtp` to train the auxiliary prediction head; keep the same setting when resuming. See [MTP settings](docs/mtp.md). |
+| `--nproc` | Use single-node DDP only if the full model and optimizer fit on each GPU. If they fit only across two GPUs, see [two-GPU layer splitting](docs/multi-gpu.md). |
+
+Read `runs/cpt/metrics.jsonl` for progress and `runs/cpt/summary.json` for validation loss before and after training. For a fixed GPU allocation, see [timed runs and checkpoint backups](docs/time-limits.md).
 
 ## Guides
 
