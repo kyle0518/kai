@@ -102,7 +102,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B-Base \
 
 CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再乘卡數。實際 token 數看 `metrics.jsonl`。
 
-訓練進度看 `runs/cpt-01/metrics.jsonl`，訓練前後的驗證 loss 看 `runs/cpt-01/summary.json`。
+在互動式終端機執行單程序訓練時，會顯示即時進度條、loss、tokens/s 和預估剩餘時間。完整指標照常寫入 `runs/cpt-01/metrics.jsonl`；訓練前後的驗證 loss 看 `runs/cpt-01/summary.json`。
 
 #### 從自己的 Hugging Face repo 續訓
 
