@@ -32,7 +32,7 @@ jobs:
       - name: Test through the public entry point
         run: |
           ./kai --help
-          python -m unittest -v training.test_loop_res
+          python -m unittest -v training.test_loop_res training.test_acceleration
       - name: Check the other training entry points
         if: ${{ !startsWith(github.ref, 'refs/heads/loopres/') }}
         run: |

@@ -42,8 +42,14 @@ def check_model_split(parser, args, *, full, ddp=False):
 def add_attention_options(parser):
     parser.add_argument('--attention-backend', choices=('auto', 'sdpa', 'eager'), default='auto',
                         help='full attention backend (auto: SDPA on CUDA, eager elsewhere)')
+    add_gdn_options(parser)
+
+
+def add_gdn_options(parser):
+    parser.add_argument('--gdn-kernels', choices=('auto', 'off'), default='auto',
+                        help='probe and enable local Gated DeltaNet CUDA kernels when usable')
     parser.add_argument('--require-gdn-kernels', action='store_true',
-                        help='require local FLA and causal-conv1d to pass a CUDA backward check')
+                        help='fail unless local FLA and causal-conv1d pass the CUDA backward check')
 
 
 def resolve_attention_backend(device, requested='auto'):
@@ -54,6 +60,8 @@ def check_attention_options(parser, args):
     args.attention_backend = resolve_attention_backend(args.device, args.attention_backend)
     if args.require_gdn_kernels and args.device != 'cuda':
         parser.error('--require-gdn-kernels requires CUDA')
+    if args.require_gdn_kernels and args.gdn_kernels == 'off':
+        parser.error('--require-gdn-kernels cannot be combined with --gdn-kernels off')
 
 
 def add_split(parser, *, directory_only):

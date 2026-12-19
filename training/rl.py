@@ -203,6 +203,10 @@ def train(args, stack):
                      validation_prompts=args.validation_prompts,
                      source_sha256={Path(f).name: prepare_sft.file_hash(Path(f))
                                     for f in (__file__, qwen.__file__, sft.__file__, lineage.__file__)})
+    if device.type == 'cuda':
+        from . import acceleration
+        signature.update(acceleration.gdn_signature(hardware))
+        signature['source_sha256']['acceleration.py'] = prepare_sft.file_hash(Path(acceleration.__file__))
     if whole:
         from . import architecture, architecture_config
         signature.update(full.signature(args))

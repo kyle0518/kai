@@ -48,7 +48,7 @@ def smoke(argv):
         return train.main(['--data', str(data), '--output', str(args.output),
                            '--model', args.model, '--device', args.device, '--max-steps', '1',
                            '--gradient-accumulation', '1', '--save-every', '1',
-                           '--attention-backend', args.attention_backend,
+                           '--attention-backend', args.attention_backend, '--gdn-kernels', args.gdn_kernels,
                            *(['--require-gdn-kernels'] if args.require_gdn_kernels else []),
                            *[part for key in ('time_limit', 'upload_buffer', 'hf_repo') if getattr(args, key) is not None
                              for part in ('--'+key.replace('_','-'), str(getattr(args, key)))],
