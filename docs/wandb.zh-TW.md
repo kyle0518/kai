@@ -19,11 +19,11 @@ export KAI_WANDB_PROJECT=YOUR_PRIVATE_PROJECT
 
 ## 續接同一張圖
 
-同一階段每次開新輸出目錄，用 `--resume 上次的/checkpoint.pt`，其他訓練設定及 Kai 版本維持相同。換機器記得在新環境安裝和登入 W&B，不必重新填專案：checkpoint 已帶著帳號、專案和 run ID。
+同一階段用 `--resume OWNER/PRIVATE_MODEL_REPO` 或 `--resume runs/cpt-01/checkpoint.pt`，換新的輸出目錄，沿用同一份資料、訓練設定和 Kai 版本。換機時安裝 W&B 套件並登入有權限的帳號；原專案和 run ID 已寫在 checkpoint，不必重填。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-02 \
-  --resume runs/cpt-01/checkpoint.pt --epochs 2
+  --resume OWNER/PRIVATE_MODEL_REPO --epochs 2 --max-steps 200
 ```
 
 假設 checkpoint 是第 100 次更新，正常續跑會沿著原圖記第 101 次更新。若被強制中斷時 W&B 已收到比 checkpoint 更新的點，重跑那段仍會寫到本機，但不會覆蓋雲端歷史；超過舊的最大步數才繼續畫。登入或連線失敗不影響本機訓練，Kai 不會用另一個 run ID 代替。
