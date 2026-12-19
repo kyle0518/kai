@@ -13,6 +13,10 @@ from .architecture_config import architecture_settings
 # torch.optim.Adafactor uses a *relative* step size, not AdamW's absolute LR.
 LR = {'cpt': 3e-4, 'sft': 2e-4, 'rl': 2e-5, 'qat': 5e-5}
 OPTIMIZER = 'torch-adafactor-fp32-v1'
+OPTIMIZER_IDS = {'adafactor': OPTIMIZER, 'adamw': 'torch-adamw-fp32-v1',
+                 'muon': 'torch-muon-adamw-rms-fp32-v1'}
+# Starting points for continued training of a pretrained model, not pretraining from scratch.
+ADAM_STYLE_LR = {'cpt': 2e-5, 'sft': 1e-5, 'qat': 5e-6}
 FORMAT = 'kai-full-text-v1'
 
 
@@ -22,10 +26,10 @@ def cost(p):
     return 8 * p.numel() + 4 * factors
 
 
-def plan(model, devices, settings):
+def plan(model, devices, settings, optimizer_kind='adafactor'):
     """Pick a contiguous split, counting tied input/output only once.
 
-    Leave room for the largest single-tensor Adafactor update on each device.
+    Leave room for the largest single-tensor optimizer update on each device.
     This is a lower bound: activations, logits and library workspaces are extra.
     """
     layers = model.model.layers
@@ -37,8 +41,23 @@ def plan(model, devices, settings):
     candidates = [len(layers)] if devices == 1 else range(1, len(layers))
     selected = settings['layers']
 
+    muon_weights = set()
+    if optimizer_kind == 'muon':
+        from .optimizers import hidden_matrices
+        muon_weights = hidden_matrices(model)
+
+    def optimizer_bytes(p):
+        if optimizer_kind == 'adafactor':
+            return cost(p), 4 * p.numel()
+        if id(p) in muon_weights:
+            # FP32 param/grad/momentum; transient Newton-Schulz BF16 matrices and Gram products.
+            return 12 * p.numel(), 8 * (p.numel() + min(p.shape) ** 2)
+        # FP32 param/grad and two AdamW moment tensors, with foreach explicitly off.
+        return 16 * p.numel(), 8 * p.numel()
+
     def footprint(params):
-        return (sum(map(cost, params)), max(4 * p.numel() for p in params))
+        estimates = [optimizer_bytes(p) for p in params]
+        return sum(static for static, _ in estimates), max(tmp for _, tmp in estimates)
 
     def layout(split):
         groups = [shared + [p for layer in blocks[:split] for p in layer]]
@@ -67,7 +86,8 @@ def create(args, dtype, device, hardware):
     model.requires_grad_(True)
     settings = args.architecture_config
     count = min(torch.cuda.device_count(), 2) if device.type == 'cuda' and device.index is None else 1
-    split, memory = plan(model, count, settings)
+    optimizer_kind = getattr(args, 'optimizer', None) or 'adafactor'
+    split, memory = plan(model, count, settings, optimizer_kind)
     parts = []
     for i, (static, temporary) in enumerate(memory):
         part = dict(first_layer=0 if not i else split,
@@ -75,12 +95,16 @@ def create(args, dtype, device, hardware):
                     parameters_gradients_state_bytes=static, largest_update_bytes=temporary)
         if device.type == 'cuda':
             gpu = device.index if device.index is not None else i
+            if optimizer_kind == 'muon':
+                with torch.cuda.device(gpu):
+                    if not torch.cuda.is_bf16_supported(including_emulation=False):
+                        raise RuntimeError(f'cuda:{gpu} needs native BF16 for Muon; use Adafactor on this GPU')
             torch.cuda.reset_peak_memory_stats(gpu)
             free, total = torch.cuda.mem_get_info(gpu)
             part.update(device=f'cuda:{gpu}', free_bytes=free, total_bytes=total)
             if static + temporary >= free:
                 raise RuntimeError(f'cuda:{gpu} cannot hold the FP32 full-training state and largest '
-                                   'Adafactor update. Use a larger GPU or two-way layer splitting without DDP; no LoRA fallback.')
+                                   f'{optimizer_kind} update. Use a larger GPU or two-way layer splitting without DDP; no LoRA fallback.')
         parts.append(part)
     if settings['architecture'] == 'loop':
         apply_architecture(model, 'loop', settings['layers'], settings['repeats'])
@@ -119,7 +143,7 @@ def create(args, dtype, device, hardware):
     if not n or any(not p.requires_grad or p.dtype != torch.float32 for p in params):
         raise RuntimeError('Every text parameter must be trainable and stored in FP32')
     hardware.update(total_parameters=n, trainable_parameters=n, storage_dtype='float32',
-                    optimizer=OPTIMIZER, partitions=parts,
+                    optimizer=OPTIMIZER_IDS[optimizer_kind], partitions=parts,
                     physical_layers=len(model.model.layers),
                     logical_layers=len(getattr(model.model, 'schedule', model.model.layers)),
                     parameter_and_optimizer_bytes=sum(pair[0] for pair in memory))
@@ -157,14 +181,25 @@ def zero_grad(model, optimizer):
         model.zero_grad(set_to_none=True)
 
 
-def optimizer(model, lr):
+def optimizer(model, lr, kind='adafactor'):
     import torch
+    params = list(weights(model).values())
+    if kind == 'muon':
+        from .optimizers import MuonAdamW, hidden_matrices
+        matrices = hidden_matrices(model)
+        return MuonAdamW([p for p in params if id(p) in matrices],
+                        [p for p in params if id(p) not in matrices], lr=lr)
+    if kind == 'adamw':
+        return torch.optim.AdamW(params, lr=lr, weight_decay=0., foreach=False)
+    if kind != 'adafactor':
+        raise ValueError(f'Unknown full-training optimizer: {kind}')
     # Use FP32 parameters and factored second moments (no parameter-sized momentum).
-    return torch.optim.Adafactor(weights(model).values(), lr=lr, eps=(1e-16, 1e-3), foreach=False)
+    return torch.optim.Adafactor(params, lr=lr, eps=(1e-16, 1e-3), foreach=False)
 
 
 def signature(args):
-    return dict(optimizer=OPTIMIZER, storage_dtype='float32', architecture=args.architecture_config,
+    kind = getattr(args, 'optimizer', None) or 'adafactor'
+    return dict(optimizer=OPTIMIZER_IDS[kind], storage_dtype='float32', architecture=args.architecture_config,
                 **({'placement': 'bf16-replica-fp32-host-v1'} if args.device == 'tpu' else {}),
                 **({'mtp': {'scheme': 'qwen35-next-two-v1', 'weight': args.mtp_weight}}
                    if getattr(args, 'mtp', False) else {}),

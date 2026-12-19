@@ -89,6 +89,11 @@ class MTPTests(unittest.TestCase):
             torch.testing.assert_close(ckpt('two')['full'], ckpt('resume')['full'], atol=0, rtol=0)
             self.assertFalse(any(k.startswith('mtp.') for k in ckpt('off')['full']))
             self.assertIn('mtp.fc.weight', ckpt('qat')['full'])
+            command('train', 'cpt', '--data', 'books', '--output', 'muon',
+                    '--mtp', '--optimizer', 'muon', '--max-steps', '1', *base)
+            muon = ckpt('muon')
+            self.assertEqual(muon['signature']['optimizer'], 'torch-muon-adamw-rms-fp32-v1')
+            self.assertFalse(torch.equal(muon['full']['mtp.fc.weight'], params['mtp.fc.weight']))
             if os.getenv('GITHUB_ACTIONS') == 'true' or os.getenv('KAI_TEST_MTP_DDP') == '1':
                 # The hosted CI runner has Gloo sockets, unlike the restricted Dot.
                 # Exercise MTP through the real distributed wrapper on two ranks.

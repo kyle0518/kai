@@ -415,7 +415,7 @@ def train(args, stack):
     if args.stage == 'qat':
         from . import qat
         scheme = qat.enable_full(model) if whole else qat.enable(model)
-    optimizer = (full.optimizer(model, args.learning_rate) if whole else
+    optimizer = (full.optimizer(model, args.learning_rate, args.optimizer) if whole else
                  torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
                                    lr=args.learning_rate, weight_decay=0., foreach=False))
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
@@ -446,6 +446,9 @@ def train(args, stack):
             from . import mtp
             signature['source_sha256']['mtp.py'] = prepare_sft.file_hash(Path(mtp.__file__))
         signature['source_sha256']['full.py'] = prepare_sft.file_hash(Path(full.__file__))
+        if args.optimizer == 'muon':
+            from . import optimizers
+            signature['source_sha256']['optimizers.py'] = prepare_sft.file_hash(Path(optimizers.__file__))
         if args.device == 'tpu':
             from . import tpu_full
             signature['source_sha256']['tpu_full.py'] = prepare_sft.file_hash(Path(tpu_full.__file__))
@@ -609,6 +612,8 @@ def main(argv=None, *, stage=None, prog=None):
     p.add_argument('--mtp', action=argparse.BooleanOptionalAction, default=False,
                    help='jointly train the pretrained Qwen3.5 next-two-token predictor (default: off)')
     p.add_argument('--mtp-weight', type=float, default=0.3, help='auxiliary loss coefficient (default: 0.3)')
+    p.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon'),
+                   help='default: Adafactor for full training, AdamW for adapters; Muon requires full CPU/CUDA')
     p.add_argument('--learning-rate', type=float)
     for name, default in [('rank', None), ('alpha', None), ('epochs', 1), ('max-steps', None),
                           ('max-length', 512), ('batch-size', 1), ('gradient-accumulation', 16),
@@ -621,6 +626,15 @@ def main(argv=None, *, stage=None, prog=None):
         p.error('--mtp-weight must be finite and positive')
     if args.mtp and (args.method != 'full' or args.device == 'tpu'):
         p.error('--mtp requires --method full and CPU/CUDA')
+    args.optimizer = args.optimizer or ('adafactor' if args.method == 'full' else 'adamw')
+    if args.method != 'full' and args.optimizer != 'adamw':
+        p.error('Adapters require --optimizer adamw')
+    if args.method == 'full' and args.device == 'tpu' and args.optimizer != 'adafactor':
+        p.error('Full TPU training requires --optimizer adafactor')
+    if args.optimizer == 'muon':
+        import torch
+        if not hasattr(torch.optim, 'Muon'):
+            p.error('Muon requires the native torch.optim.Muon from the pinned PyTorch environment')
     if getattr(args, 'nproc', None) is not None:
         if args.ddp or args.dry_run or args.nproc < 2:
             p.error('--nproc requires N >= 2 and cannot be combined with --ddp or --dry-run')
@@ -642,7 +656,10 @@ def main(argv=None, *, stage=None, prog=None):
         args.rank = args.rank if args.rank is not None else 16
         args.alpha = args.alpha if args.alpha is not None else 8
     if args.learning_rate is None:
-        rates = full.LR if args.method == 'full' else {'cpt': 5e-5, 'sft': 1e-4, 'qat': 5e-6}
+        if args.method == 'full':
+            rates = full.LR if args.optimizer == 'adafactor' else full.ADAM_STYLE_LR
+        else:
+            rates = {'cpt': 5e-5, 'sft': 1e-4, 'qat': 5e-6}
         args.learning_rate = rates[args.stage]
     if args.max_length < 2:
         p.error('--max-length must be at least two')

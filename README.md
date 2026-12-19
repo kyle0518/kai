@@ -53,7 +53,8 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epoch
 | `--epochs` / `--max-steps` | One full pass by default. Add epochs to train longer. Leave the step cap unset unless you want a shorter run. |
 | `--max-length` | 512 tokens by default. Raise it for longer context if memory allows; lower it if activations do not fit. |
 | `--batch-size` / `--gradient-accumulation` | Defaults: `1` per GPU, `16` accumulated batches. Start at batch size `1`; adjust accumulation for the desired batch per update. Under DDP, multiply by the number of GPUs. |
-| `--learning-rate` | Full CPT defaults to `3e-4`. Keep it for the first run; use validation loss to compare changes. |
+| `--optimizer` | Full training defaults to `adafactor`. Try `muon` or `adamw` if memory allows; see [optimizer settings](docs/optimizers.md). |
+| `--learning-rate` | Full CPT starts at `3e-4` with Adafactor and `2e-5` with Muon or AdamW. Compare changes on the same validation split. |
 | `--save-every` / `--resume` | Overwrite the rolling `checkpoint.pt` every 50 updates and at the end. To resume, pass the checkpoint and choose a new `--output` directory. |
 | `--mtp` / `--no-mtp` | Off by default. Use `--mtp` to train the auxiliary prediction head; keep the same setting when resuming. See [MTP settings](docs/mtp.md). |
 | `--nproc` | Use single-node DDP only if the full model and optimizer fit on each GPU. If they fit only across two GPUs, see [two-GPU layer splitting](docs/multi-gpu.md). |

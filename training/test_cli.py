@@ -88,5 +88,63 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(info['hardware']['trainable_parameters'], info['hardware']['total_parameters'])
 
 
+    @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers', 'peft')), 'requires training stack')
+    def test_muon_cpt_updates_both_parameter_groups_and_resumes(self):
+        import torch
+        from . import qwen
+        from .optimizers import hidden_matrices
+        from .test_sft import tiny_model
+
+        tiny_model(self.work / 'tiny')
+        raw = self.work / 'data/zh-tw/raw'
+        raw.mkdir(parents=True)
+        sources = [
+            ("山路", "天色慢慢亮起，遠方山脈在潮濕的空氣中顯出清楚的輪廓。\n"
+                     "旅人走過石板小路，沿途聽見竹葉在風中輕輕摩擦。\n"
+                     "孩子在山徑轉彎的地方拾起種子，準備帶回家栽種。"),
+            ("港口", "漁船靠岸時，碼頭邊的人們忙著整理繩索與清晨捕獲的漁貨。\n"
+                     "漁夫打開船艙，把整理好的漁獲交給等候多時的店家。\n"
+                     "海風午後轉強，幾隻鳥停在路燈上等待浪潮慢慢退去。"),
+        ]
+        for name, content in sources:
+            (raw / f'{name}.txt').write_text(content, encoding='utf-8')
+        self.command('clean', '--output', 'data/corpus.jsonl')
+        self.command('prepare', 'cpt', '--input', 'data/corpus.jsonl',
+                     '--output', 'data/cpt', '--license', 'synthetic test fixtures')
+        base = ['train', 'cpt', '--data', 'data/cpt', '--device', 'cpu', '--model', 'tiny',
+                '--optimizer', 'muon', '--gradient-accumulation', '1', '--epochs', '2']
+        self.command(*base, '--output', 'one', '--max-steps', '1')
+        self.command(*base, '--output', 'resumed', '--resume', 'one/checkpoint.pt')
+        self.command(*base, '--output', 'reference')
+        mismatch = self.command(*base, '--optimizer', 'adamw', '--output', 'wrong',
+                                '--resume', 'one/checkpoint.pt', success=False)
+        self.assertIn('Resume mismatch', mismatch.stderr)
+
+        def load(name):
+            return torch.load(self.work / name / 'checkpoint.pt', weights_only=True, map_location='cpu')
+
+        initial = qwen.load_model(str(self.work / 'tiny'), dtype=torch.float32)
+        matrices = hidden_matrices(initial)
+        canonical = dict(initial.named_parameters())
+        one = load('one')
+        self.assertEqual(one['signature']['optimizer'], 'torch-muon-adamw-rms-fp32-v1')
+        self.assertEqual(one['signature']['lr'], 2e-5)
+        groups = one['optimizer']['param_groups']
+        self.assertEqual([group['kai_update'] for group in groups], ['muon', 'adamw'])
+        for group, muon_group in zip(groups, (True, False), strict=True):
+            names = [name for name, p in canonical.items() if (id(p) in matrices) == muon_group]
+            states = dict(zip(names, (one['optimizer']['state'][i] for i in group['params']), strict=True))
+            self.assertTrue(all(('momentum_buffer' if muon_group else 'exp_avg_sq') in s
+                                for s in states.values()))
+            name = ('model.layers.0.mlp.down_proj.weight' if muon_group else 'model.embed_tokens.weight')
+            self.assertIn(name, states)
+            self.assertFalse(torch.equal(canonical[name], one['full'][name]), name)
+        self.assertEqual(load('reference')['step'], 2)
+        torch.testing.assert_close(load('reference')['full'], load('resumed')['full'], atol=0, rtol=0)
+        reference, resumed = load('reference')['optimizer'], load('resumed')['optimizer']
+        self.assertEqual(reference['param_groups'], resumed['param_groups'])
+        torch.testing.assert_close(reference['state'], resumed['state'], atol=0, rtol=0)
+
+
 if __name__ == '__main__':
     unittest.main()

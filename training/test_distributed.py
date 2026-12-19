@@ -73,6 +73,13 @@ class DDPTests(unittest.TestCase):
             self.assertTrue(all(n > 0 for n in log(stage)[0]['supervised_tokens_per_rank']))
         self.assertIn('quantization', checkpoint['signature'])
 
+        # Native Muon updates both replicated parameter groups after Gloo synchronization.
+        command(*base, *ddp, '--optimizer', 'muon', '--max-steps', '1', '--output', 'muon')
+        muon = torch.load(root/'muon/checkpoint.pt', weights_only=True, map_location='cpu')
+        self.assertEqual(muon['signature']['world_size'], 2)
+        self.assertEqual(muon['signature']['optimizer'], 'torch-muon-adamw-rms-fp32-v1')
+        self.assertTrue(all(n > 0 for n in log('muon')[0]['supervised_tokens_per_rank']))
+
 
 if __name__ == '__main__':
     unittest.main()
