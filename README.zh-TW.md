@@ -1,28 +1,52 @@
 # Kai
 
-**用 NVIDIA GPU 訓練台灣繁體中文小模型，再用 CPU 執行。**
+**用 NVIDIA GPU 訓練台灣繁體中文小模型，再把成品放到 CPU 上執行。**
 
-[English](README.md) · **繁體中文**
+[![訓練測試](https://github.com/kyle0518/kai/actions/workflows/training.yml/badge.svg?branch=main)](https://github.com/kyle0518/kai/actions/workflows/training.yml)　[English](README.md) · **繁體中文**
 
-Kai 以 Qwen3.5-2B 的文字模型為基礎，可用自己的文章做繁中續訓，或用審閱過的對話做微調。從資料清理、訓練、評估到匯出 llama.cpp 用的 GGUF，都能用同一個命令列入口完成。倉庫提供工具，不含訓練好的 Kai 權重或語料。
+[快速上手](#快速上手) · [用自己的資料訓練](#用自己的資料訓練) · [操作指南](#操作指南)
+
+Kai 是以 **[Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 文字主幹**為基礎的訓練工具。你可以用自己的文章讓模型熟悉特定文體，也可以用審閱過的對話教它怎麼回答。訓練後，先跟原始模型在同一組題目上比較，再匯出給 [llama.cpp](https://github.com/ggml-org/llama.cpp) 在 CPU 上執行。這個專案提供工具，不附 Kai 成品權重或語料。
+
+![Kai 流程：準備 TXT 或 JSONL，訓練 Qwen3.5-2B，匯出供 CPU 推論的 GGUF](docs/assets/kai-workflow.svg)
 
 ## 快速上手
 
-在有 **NVIDIA GPU 的 Linux** 上，啟用已安裝 CUDA 版 PyTorch 的 Python 3.12 環境。進入專案根目錄後執行：
+在有 NVIDIA GPU 的 Linux 上，啟用已安裝 **CUDA 版 PyTorch** 的 **Python 3.12** 環境。
 
 ```bash
+git clone https://github.com/kyle0518/kai.git
+cd kai
 ./kai setup
 ./kai doctor
 CUDA_VISIBLE_DEVICES=0 ./kai smoke --output runs/first-step
 ```
 
-首次執行會下載固定版本的底模，用少量示範對話完成一次 SFT 更新。`runs/first-step/summary.json` 出現 `step: 1` 即可；重跑時請換新的輸出目錄。
+`doctor` 會檢查目前的 Python 環境，並在 GPU 實際做一次反向傳播。`smoke` 首次會下載固定版本的底模，再用示範對話更新一步。打開 `runs/first-step/summary.json`，確認 `step: 1`；同目錄的 `checkpoint.pt` 可用來續跑。
 
-## 文件
+## 用自己的資料訓練
 
-- [資料格式與準備](docs/data-formats.md)：多本 TXT、正文 JSONL、對話和可驗證問答。
-- [訓練階段與匯出](docs/training-stages.zh-TW.md)：CPT、SFT、RL、QAT、評估、續跑與 CPU GGUF。
-- [多卡訓練](docs/multi-gpu.md)：選擇雙卡分層或 DDP 資料並行。
-- [開發路線圖](ROADMAP.md) · [版本異動](CHANGELOG.md) · [架構實驗](docs/architecture-lab.md)
+如果手上有幾本書或一批文章，把 UTF-8 的 TXT 放在 `private/books/`，一個檔案一篇或一本，不必合併。請準備至少兩個獨立來源，讓訓練集和驗證集能分開。
 
-用 `./kai --help` 查看入口，或用 `./kai train sft --help` 查看單一階段的選項。請使用有訓練許可的資料；第三方模型與工具各自適用原授權，本專案目前未附整體授權條款。
+```bash
+./kai clean --input private/books --output data/books.jsonl
+./kai prepare cpt --input data/books.jsonl --output data/cpt \
+  --license '請換成實際的來源、版本與訓練許可'
+./kai train cpt --data data/cpt --output runs/books --max-steps 10
+```
+
+這是最多 10 步的繁中正文續訓，不代表已讀完整批語料。如果你要教的是**如何回答**而非正文語感，從 [SFT 對話範例](docs/training-stages.zh-TW.md#sft) 開始：只有最後一個助理回答計入 loss，不會把使用者的話或歷史回覆當成答案來學。
+
+## 操作指南
+
+| 我想做什麼 | 從這裡開始 |
+| --- | --- |
+| 準備書籍、對話或有唯一正解的題目 | [資料格式與切分](docs/data-formats.md) |
+| 選訓練階段、續跑，或驗收 CPU 上的成品 | [各階段訓練與 GGUF 匯出](docs/training-stages.zh-TW.md) |
+| 單卡放不下模型，或想用多卡提高吞吐 | [雙卡分層與 DDP 的選擇](docs/multi-gpu.md) |
+| 在 GPU 使用時限前備份可續跑的權重 | [限時訓練與私人備份](docs/time-limits.md) |
+| 在同一批題目上比較原始模型和訓練結果 | [評估方法](docs/stages/04-evaluation.md) |
+
+用 `./kai --help` 查看全部入口，或用 `./kai train sft --help` 查看單一階段的參數。後續規劃見[開發路線圖](ROADMAP.md)，過去異動見[變更記錄](CHANGELOG.md)。
+
+**授權：**請使用有訓練許可的資料。第三方模型與工具各自適用原授權，本專案目前未附整體授權條款。
