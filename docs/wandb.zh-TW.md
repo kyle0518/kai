@@ -11,8 +11,8 @@
 ```bash
 uv pip install -r training/requirements-wandb.txt
 wandb login
-export KAI_WANDB_PROJECT=YOUR_PRIVATE_PROJECT
-# 團隊專案可加：export KAI_WANDB_ENTITY=YOUR_TEAM
+export WANDB_PROJECT=YOUR_PRIVATE_PROJECT
+# 團隊專案可加：export WANDB_ENTITY=YOUR_TEAM
 ```
 
 也可單次加 `--wandb-project YOUR_PRIVATE_PROJECT` 與 `--wandb-entity YOUR_TEAM`。不指定專案，新的訓練只寫本機 `metrics.jsonl`。啟用後會將每次權重更新的 loss、梯度大小、吞吐量等數值和驗證摘要傳到 W&B。DDP 只由主程序寫一次。Kai 不會把語料或 checkpoint 傳給 W&B，模型備份仍獨立走 Hugging Face。

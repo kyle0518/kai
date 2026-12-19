@@ -11,7 +11,8 @@ import re
 from time import monotonic
 
 ORIGIN = 'KAI_SCRIPT_START_MONOTONIC'
-REPO_ENV = 'KAI_HF_REPO'
+REPO_ENV = 'HF_CHECKPOINT_REPO'
+LEGACY_REPO_ENV = 'KAI_HF_REPO'
 CHECKPOINT_STAGES = ('cpt', 'sft', 'rl', 'qat')
 REPO = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}')
 
@@ -33,9 +34,9 @@ def add_options(p):
     p.add_argument('--time-limit', type=seconds, metavar='4h', help='wall time from command startup; requires a private Hub repo')
     p.add_argument('--upload-buffer', type=seconds, metavar='15m', help='reserve for saving and uploading (default: min(15m, 20%% of limit))')
     p.add_argument('--hf-repo', metavar='OWNER/PRIVATE_MODEL_REPO',
-                   help='back up to this private Hugging Face model repo (overrides KAI_HF_REPO)')
+                   help='back up to this private Hugging Face model repo (overrides HF_CHECKPOINT_REPO)')
     p.add_argument('--no-hf-upload', action='store_true',
-                   help='ignore KAI_HF_REPO and do not back up this run')
+                   help='ignore HF_CHECKPOINT_REPO and do not back up this run')
 
 
 def configure(p, args, started):
@@ -45,15 +46,16 @@ def configure(p, args, started):
         p.error('Hub backup and time limits require an actual training run, not --dry-run')
     repo = None
     if not args.no_hf_upload and not args.dry_run:
-        repo = args.hf_repo if args.hf_repo is not None else (os.environ.get(REPO_ENV) or None)
+        repo = args.hf_repo if args.hf_repo is not None else (
+            os.environ.get(REPO_ENV, os.environ.get(LEGACY_REPO_ENV)) or None)
     if repo is not None and not REPO.fullmatch(repo):
-        p.error('expected OWNER/PRIVATE_MODEL_REPO in --hf-repo or KAI_HF_REPO')
+        p.error('expected OWNER/PRIVATE_MODEL_REPO in --hf-repo or HF_CHECKPOINT_REPO')
     if args.time_limit is None:
         if args.upload_buffer is not None:
             p.error('--upload-buffer requires --time-limit')
         return repo, None
     if not repo:
-        p.error('--time-limit needs --hf-repo OWNER/PRIVATE_MODEL_REPO or KAI_HF_REPO')
+        p.error('--time-limit needs --hf-repo OWNER/PRIVATE_MODEL_REPO or HF_CHECKPOINT_REPO')
     reserve = args.upload_buffer if args.upload_buffer is not None else min(900., args.time_limit * .2)
     if reserve >= args.time_limit:
         p.error('--upload-buffer must be shorter than --time-limit')

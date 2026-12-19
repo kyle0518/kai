@@ -9,8 +9,8 @@ _FIELDS = ('project', 'entity', 'id')
 
 
 def add_options(parser):
-    parser.add_argument('--wandb-project', help='log metrics to this W&B project (or KAI_WANDB_PROJECT)')
-    parser.add_argument('--wandb-entity', help='W&B team or user (or KAI_WANDB_ENTITY)')
+    parser.add_argument('--wandb-project', help='log metrics to this W&B project (or WANDB_PROJECT)')
+    parser.add_argument('--wandb-entity', help='W&B team or user (or WANDB_ENTITY)')
     parser.add_argument('--no-wandb', action='store_true',
                         help='pause tracking for this invocation without discarding a checkpoint run ID')
 
@@ -28,10 +28,15 @@ def _target(args, saved):
         return saved['project'], saved['entity'], saved['id']
     if getattr(args, 'no_wandb', False):
         return None, None, None
-    project, entity = [value or os.environ.get('KAI_WANDB_' + key.upper())
-                       for key, value in zip(_FIELDS, explicit)]
-    if entity and not project:
+    def env(key):
+        name = 'WANDB_' + key.upper()
+        return os.environ.get(name, os.environ.get('KAI_' + name)) or None
+
+    project = explicit[0] or env('project')
+    if explicit[1] and not project:
         raise ValueError('--wandb-entity requires a W&B project')
+    # An ambient team setting alone is not a request to start monitoring.
+    entity = (explicit[1] or env('entity')) if project else None
     if any(value is not None and not re.fullmatch(r'[A-Za-z0-9_.-]+', value) for value in (project, entity)):
         raise ValueError('W&B project and entity must be a name, not a URL or entity/project pair')
     return project, entity, uuid4().hex if project else None

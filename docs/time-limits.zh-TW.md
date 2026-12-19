@@ -8,7 +8,7 @@
 
 ```bash
 hf auth login
-export KAI_HF_REPO=YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO
+export HF_CHECKPOINT_REPO=YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO
 ```
 
 CPT、SFT、RL 或 QAT 正常完成後，會上傳最後一份本機 `checkpoint.pt`。遠端路徑為 `kai-checkpoints/<stage>/latest/<stage>-checkpoint.pt`；每次只更新該階段的最新版本，收據的 commit 仍可取回舊版。本機檔名不變。可用 `--hf-repo OWNER/PRIVATE_MODEL_REPO` 指定目的地，也可加 `--no-hf-upload` 讓單次訓練略過環境變數所指定的 repo。僅登入不會啟用備份。Kai 在訓練前和上傳前都會確認目的地是已存在的私人模型 repo，且只傳 checkpoint，不傳語料或整個 run 目錄。定期 checkpoint 留在本機。

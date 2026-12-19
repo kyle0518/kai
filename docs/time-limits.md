@@ -8,7 +8,7 @@ Create a **private** model repo first. Sign in with a token that has write acces
 
 ```bash
 hf auth login
-export KAI_HF_REPO=YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO
+export HF_CHECKPOINT_REPO=YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO
 ```
 
 Successful CPT, SFT, RL and QAT runs then upload the final local `checkpoint.pt` once. Backups go to `kai-checkpoints/<stage>/latest/<stage>-checkpoint.pt`. The latest file for that stage is replaced; the commit in each receipt keeps older versions retrievable. Local filenames are unchanged. A run can use `--hf-repo OWNER/PRIVATE_MODEL_REPO` instead, or `--no-hf-upload` to skip the shell's repo for one run. Authentication alone does not enable uploads. Kai checks that the destination is an existing private model repo before training, and again before upload. It sends only the checkpoint, not the dataset or entire run directory. Periodic checkpoints remain local.
