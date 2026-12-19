@@ -57,17 +57,35 @@ def report_gdn(rows):
               flush=True)
 
 
+def reference_gdn(upstream):
+    """Find the reference under a Transformers function or a Kernels Func module."""
+    plain = inspect.unwrap(upstream)
+    if plain is not upstream:
+        return plain
+    # The optional (often installed transitively) Kernels library reifies a
+    # decorated function as an nn.Module. Its class's original forward retains
+    # the decorated Python function in the `func` cell.
+    if getattr(upstream, 'kernel_layer_name', None):
+        forward = inspect.unwrap(getattr(type(upstream), 'forward', None))
+        if inspect.isfunction(forward):
+            wrapped = inspect.getclosurevars(forward).nonlocals.get('func')
+            if inspect.isfunction(wrapped):
+                plain = inspect.unwrap(wrapped)
+                if plain is not wrapped:
+                    return plain
+    return None
+
+
 def route_gdn(module, rows):
     """Prevent HF auto-dispatch from retrying a locally installed kernel that failed preflight.
 
-    Transformers 5.27.1 decorates the plain PyTorch references with functools.wraps.
     Configure once before model creation; reconfiguration restores the upstream wrapper
     for devices which passed. CPU/TPU and unselected devices keep upstream behavior.
     """
     reference = frozenset(row['device'] for row in rows if row['backend'] == _REFERENCE)
 
     def routed(upstream, plain):
-        @wraps(upstream)
+        @wraps(plain)
         def dispatch(*args, **kwargs):
             device = next((value.device for value in (*args, *kwargs.values())
                            if getattr(value, 'device', None) is not None), None)
@@ -81,8 +99,8 @@ def route_gdn(module, rows):
     for name in _FUNCTIONS:
         current = getattr(module, name)
         upstream = getattr(current, '_kai_upstream_gdn', current)
-        plain = inspect.unwrap(upstream)
-        if reference and plain is upstream:
+        plain = reference_gdn(upstream) if reference else None
+        if reference and plain is None:
             raise RuntimeError(f'Cannot safely route {name} to the reference implementation. '
                                'Use the pinned Transformers version or remove the incompatible local kernels.')
         replacements[name] = routed(upstream, plain) if reference else upstream
