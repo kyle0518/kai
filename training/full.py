@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from . import lineage, prepare_sft, qwen
-from .architecture_config import architecture_settings
+from .architecture_config import RECURRENT, architecture_settings
 
 # torch.optim.Adafactor uses a *relative* step size, not AdamW's absolute LR.
 LR = {'cpt': 3e-4, 'sft': 2e-4, 'rl': 2e-5, 'qat': 5e-5}
@@ -90,7 +90,7 @@ def create(args, dtype, device, hardware):
     from .architecture import LoopBackbone, apply_architecture, damp_loop
 
     if args.architecture_config['architecture'] == 'moe':
-        raise ValueError('Full training supports dense/loop, not MoE')
+        raise ValueError('Full training supports dense, loop or loopres, not MoE')
     count = placement_count(device, getattr(args, 'split_model', False))
     model = qwen.load_model(args.model, args.revision, dtype=torch.float32,
                             attention_backend=getattr(args, 'attention_backend', 'eager'))
@@ -99,6 +99,9 @@ def create(args, dtype, device, hardware):
         mtp.enable(model, args.model, args.revision, args.mtp_weight)
     model.requires_grad_(True)
     settings = args.architecture_config
+    if settings['architecture'] == 'loopres':
+        apply_architecture(model, 'loopres', settings['layers'], settings['repeats'])
+        model.model.checkpoint_blocks = True
     optimizer_kind = getattr(args, 'optimizer', None) or 'adafactor'
     split, memory = plan(model, count, settings, optimizer_kind)
     parts = []
@@ -128,7 +131,7 @@ def create(args, dtype, device, hardware):
         # Use the same explicit, cache-free forward to cross devices with autograd.
         model.model = LoopBackbone(model.model, tuple(range(len(model.model.layers))))
     model.config.use_cache = False
-    model._kai_no_cache = count == 2 or settings['architecture'] == 'loop'
+    model._kai_no_cache = count == 2 or settings['architecture'] in RECURRENT
     model._kai_full = True
     model._kai_amp = dtype if device.type == 'cuda' else None
     model.activation_checkpointing_enable(activation_checkpointing_kwargs={'use_reentrant': False})
@@ -234,9 +237,11 @@ def inspect(folder, stage, model, revision, tokenizer, snapshots):
             or (not snapshots and (sig['model'], sig['revision']) != (model, revision))):
         raise ValueError('Full run used a different model, revision or chat template')
     arch = sig['architecture']
-    if (arch['architecture'] not in ('dense', 'loop') or
+    if (arch['architecture'] not in ('dense', *RECURRENT) or
             architecture_settings(arch['architecture'], arch['layers'], arch['repeats'], arch['experts']) != arch):
         raise ValueError('Invalid full run architecture')
+    if arch['architecture'] == 'loopres' and stage not in ('cpt', 'sft', 'eval'):
+        raise ValueError('LoopRes currently supports training and unquantized evaluation only')
     if (summary['step'] <= summary['start_step'] or
             summary['checkpoint_sha256'] != prepare_sft.file_hash(folder / 'checkpoint.pt')):
         raise ValueError('Previous full run is incomplete or its checkpoint changed')

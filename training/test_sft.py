@@ -13,7 +13,7 @@ from unittest.mock import patch
 from . import prepare_sft, qwen, sft
 
 
-def tiny_model(folder):
+def tiny_model(folder, layer_types=('linear_attention', 'full_attention')):
     """Save an actual multimodal Transformers checkpoint, not a mocked CausalLM."""
     import torch
     from tokenizers.pre_tokenizers import ByteLevel
@@ -31,10 +31,10 @@ def tiny_model(folder):
     tok.save_pretrained(folder)
     config = Qwen3_5Config(
         text_config=dict(vocab_size=320, hidden_size=32, intermediate_size=64,
-                         num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1,
+                         num_hidden_layers=len(layer_types), num_attention_heads=2, num_key_value_heads=1,
                          head_dim=16, linear_key_head_dim=8, linear_value_head_dim=8,
                          linear_num_key_heads=2, linear_num_value_heads=2,
-                         layer_types=['linear_attention', 'full_attention'],
+                         layer_types=list(layer_types),
                          tie_word_embeddings=True, eos_token_id=0,
                          rope_parameters=dict(rope_type='default', rope_theta=10000000,
                                               mrope_section=[1, 1, 0], partial_rotary_factor=.25)),

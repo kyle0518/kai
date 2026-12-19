@@ -10,7 +10,7 @@ import re
 from time import perf_counter
 
 from training import full, qwen
-from training.architecture_config import read_architecture
+from training.architecture_config import RECURRENT, read_architecture
 from training.prepare_sft import digest, file_hash
 from training.zh_tw import HAN, SIMPLIFIED
 from . import runner
@@ -43,7 +43,7 @@ class HFEngine:
         architecture = read_architecture(args.adapter) if args.adapter else {'architecture': 'dense'}
         self.architecture = architecture if architecture['architecture'] != 'dense' else None
         self.variant = 'base'
-        self.use_cache = not (self.architecture and self.architecture['architecture'] == 'loop')
+        self.use_cache = not (self.architecture and self.architecture['architecture'] in RECURRENT)
         self.tokenizer = qwen.load_tokenizer(args.model, args.revision)
         revision = self.revision = qwen.revision_for(args.model, args.revision)
         self.info = dict(weights=args.model, revision=revision, device=device, dtype=str(dtype),
@@ -57,7 +57,7 @@ class HFEngine:
             self.parent = full.inspect(self.full_run, 'eval', args.model, revision, self.tokenizer,
                                        self.info.get('snapshots', {}))
             self.architecture = self.parent['architecture']
-            self.use_cache = self.architecture['architecture'] != 'loop'
+            self.use_cache = self.architecture['architecture'] not in RECURRENT
             self.info.update(full_run=str(self.full_run), full_checkpoint=self.parent)
         if args.adapter:
             cfg = json.loads((args.adapter / 'adapter_config.json').read_text(encoding='utf-8'))
@@ -270,7 +270,7 @@ def report(folder):
         kind = '全量訓練' if 'full' in records else '微調權重'
         lines[2:2] = [f"原始 dense 文字主幹 vs. {architecture['architecture']}＋{kind}。",
                      '兩組都不使用生成快取。耗時不可拿去宣稱已達部署效能。'
-                     if architecture['architecture'] == 'loop' else '', '']
+                     if architecture['architecture'] in RECURRENT else '', '']
     for metric, title in TITLES.items():
         cells = [s[metric] for s in stats.values()]
         lines.append('| ' + title + ' | ' + ' | '.join(f'{a}/{b}' if b else '—' for a, b in cells) + ' |')

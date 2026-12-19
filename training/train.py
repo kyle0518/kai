@@ -352,8 +352,10 @@ def train(args, stack):
     if getattr(args, 'mtp', False) and (not whole or args.device == 'tpu'):
         raise ValueError('MTP is supported for full-parameter CPT/SFT/QAT on CPU/CUDA only')
     settings = args.architecture_config
+    if settings['architecture'] == 'loopres' and not whole:
+        raise ValueError('LoopRes requires --method full')
     if whole and (settings['architecture'] == 'moe' or args.init_adapter):
-        raise ValueError('Use full for dense or loop; pass --init-full instead of --init-adapter')
+        raise ValueError('Use full for dense, loop or loopres; pass --init-full instead of --init-adapter')
     if not whole and args.device == 'tpu' and args.stage != 'sft':
         raise ValueError('TPU adapter jobs support dense SFT only; select --method full for other stages')
     if not whole and (args.init_full or args.loop_init):
@@ -396,6 +398,10 @@ def train(args, stack):
     if whole:
         parent = full.resolve(args, tokenizer, local_files)
         settings = args.architecture_config
+    if settings['architecture'] == 'loopres' and (
+            args.stage not in ('cpt', 'sft') or args.device not in ('cpu', 'cuda', 'auto')
+            or args.split_model or args.mtp):
+        raise ValueError('LoopRes supports full CPT/SFT on CPU or CUDA without --split-model or MTP')
     if args.init_adapter:
         parent = lineage.inspect(args.init_adapter, args.stage, args.model, args.revision,
                                  tokenizer, local_files)
@@ -485,6 +491,9 @@ def train(args, stack):
         signature['source_sha256'].update(
             {Path(f).name: prepare_sft.file_hash(Path(f))
              for f in (architecture.__file__, architecture_config.__file__)})
+        if settings['architecture'] == 'loopres':
+            from . import loop_res
+            signature['source_sha256']['loop_res.py'] = prepare_sft.file_hash(Path(loop_res.__file__))
         if settings['architecture'] == 'moe':
             signature['router_balance_weight'] = architecture.BALANCE_WEIGHT
     if group:
@@ -639,7 +648,7 @@ def main(argv=None, *, stage=None, prog=None):
         p.add_argument('--nproc', type=int, metavar='N', help='launch N single-node DDP workers (one per visible GPU)')
     p.add_argument('--architecture', choices=ARCHITECTURES)
     p.add_argument('--architecture-layers', help='ascending, zero-indexed layer IDs, e.g. 8,9,10,11')
-    p.add_argument('--loop-repeats', type=int, help='total passes over the loop block (default: 2)')
+    p.add_argument('--loop-repeats', type=int, help='total passes over the legacy loop block (default: 2; LoopRes fixes 3)')
     p.add_argument('--moe-experts', type=int, help='experts per selected MoE layer (default: 2)')
     p.add_argument('--method', choices=('full', 'rslora', 'lora'), default='full')
     p.add_argument('--mtp', action=argparse.BooleanOptionalAction, default=False,

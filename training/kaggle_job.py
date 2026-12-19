@@ -111,6 +111,9 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         if cfg['architecture'] == 'loop' and cfg['architecture_layers'] is None:
             cfg['architecture_layers'] = [0, 1]
     arch = job_architecture(cfg)
+    if arch['architecture'] == 'loopres' and (not whole or stage not in ('cpt', 'sft')
+                                              or cfg['device'] != 'cuda' or cfg['split_model']):
+        raise ValueError('LoopRes Kaggle jobs require full CPT/SFT on a single CUDA device')
     if cfg['mode'] == 'probe' and arch['architecture'] == 'loop' and (
             arch['layers'] != [0, 1] or arch['repeats'] != 2 or cfg['loop_init'] not in (None, 'damped')):
         raise ValueError('probe uses a damped loop over its two-layer synthetic model')
@@ -223,8 +226,10 @@ def architecture_args(cfg):
     if kind == 'dense':
         return []
     args = ['--architecture', kind, '--architecture-layers', ','.join(map(str, arch['layers']))]
-    args.extend(('--loop-repeats', arch['repeats']) if kind == 'loop'
-                else ('--moe-experts', arch['experts']))
+    if kind == 'loop':
+        args.extend(('--loop-repeats', arch['repeats']))
+    elif kind == 'moe':
+        args.extend(('--moe-experts', arch['experts']))
     return args
 
 

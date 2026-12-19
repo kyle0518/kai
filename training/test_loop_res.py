@@ -1,0 +1,138 @@
+"""LoopRes equations and real small Qwen3.5 CPT/SFT handoff, offline."""
+from collections import Counter
+from contextlib import redirect_stdout
+from importlib.util import find_spec
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+import io
+import unittest
+
+from .architecture_config import architecture_settings
+
+
+class LoopResConfigTests(unittest.TestCase):
+    def test_fixed_2b_schedule(self):
+        c = architecture_settings('loopres')
+        self.assertEqual(c['layers'], list(range(6, 18)))
+        self.assertEqual(c['repeats'], 3)
+        self.assertEqual(architecture_settings('loop')['layers'], [8, 9, 10, 11])
+        with self.assertRaisesRegex(ValueError, 'fixes layers'):
+            architecture_settings('loopres', repeats=2)
+        from .kaggle_job import architecture_args
+        argv = architecture_args(dict(architecture='loopres', architecture_layers=None,
+                                      loop_repeats=None, moe_experts=None))
+        self.assertIn('loopres', argv)
+        self.assertNotIn('--moe-experts', argv)
+
+
+@unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers', 'peft')), 'install training dependencies')
+class LoopResTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import torch
+
+        from . import prepare_sft, prepare_stage
+        from .test_sft import tiny_model
+
+        cls.addClassCleanup(torch.set_num_threads, torch.get_num_threads())
+        torch.set_num_threads(1)
+        env = patch.dict('os.environ', HF_HUB_OFFLINE='1')
+        env.start()
+        cls.addClassCleanup(env.stop)
+        cls.root = Path(cls.enterClassContext(TemporaryDirectory()))
+        cls.model = cls.root / 'tiny'
+        tiny_model(cls.model, (('linear_attention',) * 3 + ('full_attention',)) * 6)
+        with redirect_stdout(io.StringIO()):
+            prepare_stage.prepare('cpt', cls.root / 'cpt')
+            prepare_sft.main(['--output', str(cls.root / 'sft')])
+
+    def test_depth_read_matches_explicit_reference(self):
+        import torch
+
+        from .loop_res import residual_read
+
+        a = torch.tensor([[[2., 0.], [0., 3.]]])
+        b = torch.tensor([[[0., 1.], [4., 0.]]])
+        keys = (torch.tensor([0., 1.]), torch.tensor([1., 0.]))
+        q_loop, q_content, norm = torch.tensor([1., -1.]), torch.tensor([.5, .25]), torch.tensor([1., 2.])
+        expected = torch.empty_like(a)
+        for i in range(a.shape[1]):
+            ys = (a[0, i], b[0, i])
+            scores = torch.stack([torch.dot(key, q_loop) + torch.dot(
+                y / torch.sqrt(y.square().mean() + 1e-6), norm * q_content) for y, key in zip(ys, keys)])
+            expected[0, i] = sum(y * w for y, w in zip(ys, scores.softmax(0)))
+        torch.testing.assert_close(residual_read(tuple(zip((a, b), keys)), q_loop, q_content, norm, 1e-6),
+                                   expected)
+
+    def test_reuses_physical_layers_and_reads_one_previous_round(self):
+        import torch
+
+        from . import loop_res, qwen
+        from .architecture import apply_architecture
+
+        base = qwen.load_model(str(self.model), dtype=torch.float32)
+        core = apply_architecture(base, 'loopres').eval()
+        self.assertEqual(len(core.model.layers), 24)
+        self.assertEqual(len(core.model.schedule), 48)
+        calls = Counter()
+        for i, layer in enumerate(core.model.layers):
+            self.addCleanup(layer.mlp.register_forward_hook(
+                lambda *_, idx=i: calls.update([idx])).remove)
+        seen = []
+        actual_read = loop_res.residual_read
+
+        def record(pairs, *args):
+            seen.append(tuple(key.data_ptr() for _, key in pairs))
+            return actual_read(pairs, *args)
+
+        ids = torch.tensor([[5, 13, 41, 17]])
+        with torch.no_grad(), patch.object(loop_res, 'residual_read', side_effect=record):
+            out = core(ids, use_cache=False).logits
+        self.assertTrue(torch.isfinite(out).all())
+        self.assertEqual(calls, Counter({i: 3 if 6 <= i < 18 else 1 for i in range(24)}))
+        keys = core.model.block_keys
+        self.assertEqual(seen[-1], (core.model.prefix_key.data_ptr(), keys[1, 0].data_ptr(),
+                                    keys[1, 1].data_ptr(), keys[2, 0].data_ptr(), keys[2, 1].data_ptr()))
+        self.assertNotIn(keys[0, 0].data_ptr(), seen[-1])
+        with torch.no_grad():
+            changed = core(torch.tensor([[5, 13, 41, 19]]), use_cache=False).logits
+        torch.testing.assert_close(out[:, :-1], changed[:, :-1])
+        with self.assertRaisesRegex(ValueError, 'use_cache=False'):
+            core(ids, use_cache=True)
+
+    def test_public_training_transfer_and_unquantized_eval(self):
+        import torch
+
+        from evaluation.sft import HFEngine
+        from . import cli, full, lineage, qwen
+
+        common = ['--device', 'cpu', '--max-steps', '1', '--batch-size', '1', '--gradient-accumulation', '1',
+                  '--max-length', '256', '--no-hf-upload']
+        cpt, sft = self.root / 'trained-cpt', self.root / 'trained-sft'
+        with redirect_stdout(io.StringIO()):
+            cli.main(['train', 'cpt', '--model', str(self.model), '--architecture', 'loopres',
+                      '--data', str(self.root / 'cpt'), '--output', str(cpt), '--validation-windows', '1', *common])
+            cli.main(['train', 'sft', '--init-full', str(cpt), '--data', str(self.root / 'sft'),
+                      '--output', str(sft), *common])
+        before = torch.load(cpt / 'checkpoint.pt', map_location='cpu', weights_only=True)
+        after = torch.load(sft / 'checkpoint.pt', map_location='cpu', weights_only=True)
+        self.assertEqual(after['signature']['architecture'], architecture_settings('loopres'))
+        self.assertEqual(after['signature']['parent']['architecture'], architecture_settings('loopres'))
+        self.assertIn('loop_res.py', after['signature']['source_sha256'])
+        self.assertTrue(torch.isfinite(after['full']['model.queries']).all())
+        self.assertGreater(before['full']['model.queries'].abs().sum().item(), 0)
+        self.assertFalse(torch.equal(before['full']['model.queries'], after['full']['model.queries']))
+        with self.assertRaisesRegex(ValueError, 'unquantized evaluation only'):
+            full.inspect(sft, 'export', str(self.model), None, qwen.load_tokenizer(str(self.model)),
+                         lineage.snapshot(str(self.model)))
+        engine = HFEngine(SimpleNamespace(model=str(self.model), revision=None, adapter=None,
+                                          full_run=sft, device='cpu'))
+        self.assertFalse(engine.use_cache)
+        engine.select_experiment_variant('full')
+        ids = torch.tensor([[5, 13, 41, 17]])
+        with torch.no_grad():
+            result = engine.model.generate(ids, attention_mask=torch.ones_like(ids), do_sample=False,
+                                           use_cache=False, max_new_tokens=1)
+        self.assertEqual(result.shape, (1, 5))
