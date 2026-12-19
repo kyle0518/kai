@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 from time import monotonic
-from uuid import uuid4
 
 ORIGIN = 'KAI_SCRIPT_START_MONOTONIC'
 REPO_ENV = 'KAI_HF_REPO'
@@ -61,13 +60,13 @@ def configure(p, args, started):
     return repo, Budget(started, args.time_limit, reserve, repo)
 
 
-def private_api(repo):
+def private_api(repo, *, with_info=False):
     from huggingface_hub import HfApi
     api = HfApi(endpoint='https://huggingface.co', token=True)
     info = api.repo_info(repo, repo_type='model', timeout=15)
     if info.private is not True:
         raise ValueError('Hub backup requires an existing PRIVATE model repository. No file uploaded.')
-    return api
+    return (api, info) if with_info else api
 
 
 def atomic_json(path, obj):
@@ -91,7 +90,7 @@ def upload(checkpoint, repo, path_in_repo):
 def remote_path(stage):
     if stage not in CHECKPOINT_STAGES:
         raise ValueError(f'Unknown checkpoint stage: {stage}')
-    return f'kai-checkpoints/{stage}/{uuid4().hex}/{stage}-checkpoint.pt'
+    return f'kai-checkpoints/{stage}/latest/{stage}-checkpoint.pt'
 
 
 def _resolve_stage(out, explicit=None):

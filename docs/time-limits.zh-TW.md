@@ -11,7 +11,7 @@ hf auth login
 export KAI_HF_REPO=YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO
 ```
 
-CPT、SFT、RL 或 QAT 正常完成後，會上傳最後一份本機 `checkpoint.pt`。遠端路徑為 `kai-checkpoints/<stage>/<backup ID>/<stage>-checkpoint.pt`，例如 `kai-checkpoints/cpt/<backup ID>/cpt-checkpoint.pt`；本機檔名不變。可用 `--hf-repo OWNER/PRIVATE_MODEL_REPO` 指定目的地，也可加 `--no-hf-upload` 讓單次訓練略過環境變數所指定的 repo。僅登入不會啟用備份。Kai 在訓練前和上傳前都會確認目的地是已存在的私人模型 repo，且只傳 checkpoint，不傳語料或整個 run 目錄。定期 checkpoint 留在本機。
+CPT、SFT、RL 或 QAT 正常完成後，會上傳最後一份本機 `checkpoint.pt`。遠端路徑為 `kai-checkpoints/<stage>/latest/<stage>-checkpoint.pt`；每次只更新該階段的最新版本，收據的 commit 仍可取回舊版。本機檔名不變。可用 `--hf-repo OWNER/PRIVATE_MODEL_REPO` 指定目的地，也可加 `--no-hf-upload` 讓單次訓練略過環境變數所指定的 repo。僅登入不會啟用備份。Kai 在訓練前和上傳前都會確認目的地是已存在的私人模型 repo，且只傳 checkpoint，不傳語料或整個 run 目錄。定期 checkpoint 留在本機。
 
 ## 限定單次訓練時間
 
@@ -38,4 +38,14 @@ CPT、SFT、RL 或 QAT 正常完成後，會上傳最後一份本機 `checkpoint
 
 重試時會從 checkpoint 旁的 `run.json` 判斷原始階段。如果移動了 checkpoint 卻沒有一起移動該檔案，請依原始階段加上 `--stage cpt`、`--stage sft`、`--stage rl` 或 `--stage qat`。既有備份會留在紀錄所指的路徑。
 
-開新的訓練時段時，沿用原本的 Kai 版本、資料及優化器設定，換新的輸出目錄，並傳入 `--resume /path/to/checkpoint.pt`。Checkpoint 會帶回原始底模及版本，不必重填。從 Hub 下載時，用已驗證收據的 repo、路徑及版本，例如 `hf download OWNER/REPO kai-checkpoints/cpt/ID/cpt-checkpoint.pt --revision COMMIT --local-dir restored`。需要限時再重新傳 `--time-limit`；每次都是從本次啟動算起。Checkpoint 含模型與優化器狀態，請保持 repo 私人並只使用信任的檔案。
+開新的訓練時段時，先登入，沿用相同的 Kai Git 版本、切分好的資料及相容的裝置設定，並換新輸出目錄：
+
+```bash
+hf auth login
+./kai train cpt --resume YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO \
+  --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
+```
+
+`--resume` 的 repo 預設也是這次的備份目的地，不需重填 `--hf-repo`。它會先鎖定該 repo 的最新 commit，再抓對應訓練階段的檔案，讀出底模、架構、優化器與目前步數。`--max-steps` 是累計上限；原本的階段有父模型時，仍要提供相同的 `--init-full` 或 `--init-adapter`。裝置／DDP、未記錄的自訂參數和資料由你提供；設定不同時，Kai 會拒絕精確續訓。若本次有時限，再傳 `--time-limit`。不想更新 HF 可加 `--no-hf-upload`。
+
+要回到更早的備份，依收據的 `remote.repo`、`remote.path` 和 `remote.revision` 執行 `hf download OWNER/REPO CHECKPOINT_PATH --revision COMMIT --local-dir restored`，再用 `--resume LOCAL_CHECKPOINT`。舊版唯一備份可由 Kai 自動找到；歷史狀態無法判定先後時，不會猜測，要用收據指定。只使用信任的私人 repo；不會上傳語料或 Git 程式碼。

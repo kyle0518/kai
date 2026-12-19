@@ -96,6 +96,11 @@ def main(argv=None, *, started=None):
             if stage in ('cpt', 'rl'):
                 return import_module('training.prepare_stage').main([stage, *flags])
             return import_module('training.prepare_sft').main(flags)
+        from .hub_resume import prepare_cli
+        try:
+            flags = prepare_cli(stage, flags)
+        except (ValueError, OSError) as error:
+            stage_parser.error(str(error))
         if stage == 'rl':
             return import_module('training.rl').main(flags, prog='kai train rl')
         return import_module('training.train').main(flags, stage=stage, prog=f'kai train {stage}')
