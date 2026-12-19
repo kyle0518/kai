@@ -32,7 +32,7 @@ hf auth login
 export KAI_HF_REPO=OWNER/PRIVATE_MODEL_REPO
 ```
 
-Successful CPT, SFT, RL and QAT runs then back up `checkpoint.pt` automatically. Signing in alone never uploads anything. Add `--no-hf-upload` to skip one run.
+Successful CPT, SFT, RL and QAT runs then back up their final checkpoints to separate Hub folders by stage. Signing in alone never uploads anything. Add `--no-hf-upload` to skip one run.
 
 ### 2. Prepare your data
 
@@ -81,13 +81,13 @@ Read `runs/cpt/metrics.jsonl` for progress and `runs/cpt/summary.json` for valid
 
 #### Restore a checkpoint from Hugging Face
 
-A successful backup lands at `kai-checkpoints/<backup ID>/checkpoint.pt` in your private model repo. Use `remote.repo`, `remote.path` and `remote.revision` from `runs/cpt/backup.json` (finished run), `runs/cpt/pause.json` (timed pause), or the terminal receipt. Run `hf auth login` if you are not already authenticated.
+A successful backup lands at `kai-checkpoints/<stage>/<backup ID>/<stage>-checkpoint.pt` in your private model repo. Use `remote.repo`, `remote.path` and `remote.revision` from `runs/cpt/backup.json` (finished run), `runs/cpt/pause.json` (timed pause), or the terminal receipt. Run `hf auth login` if you are not already authenticated.
 
-Hub file URL: `https://huggingface.co/OWNER/PRIVATE_MODEL_REPO/blob/HUB_COMMIT_SHA/kai-checkpoints/BACKUP_ID/checkpoint.pt`
+Hub file URL: `https://huggingface.co/OWNER/PRIVATE_MODEL_REPO/blob/HUB_COMMIT_SHA/kai-checkpoints/cpt/BACKUP_ID/cpt-checkpoint.pt`
 
 ```bash
 REPO=OWNER/PRIVATE_MODEL_REPO
-CKPT=kai-checkpoints/BACKUP_ID/checkpoint.pt
+CKPT=kai-checkpoints/cpt/BACKUP_ID/cpt-checkpoint.pt
 REV=HUB_COMMIT_SHA
 
 hf download "$REPO" "$CKPT" --revision "$REV" --local-dir runs/restored

@@ -30,6 +30,9 @@ class Hub:
 
 
 class BudgetTests(unittest.TestCase):
+    def assert_stage_path(self, path, stage):
+        self.assertRegex(path, rf'^kai-checkpoints/{stage}/[0-9a-f]{{32}}/{stage}-checkpoint\.pt$')
+
     def test_durations_and_refuse_public_or_unconfigured_upload(self):
         self.assertEqual([timebox.seconds(x) for x in ('2h','30m','00:03:15','2.5s')],[7200,1800,195,2.5])
         from argparse import ArgumentTypeError
@@ -51,14 +54,18 @@ class BudgetTests(unittest.TestCase):
             root=Path(td)
             bud=timebox.Budget(timebox.monotonic(),120,20,'org/private')
             with patch.object(timebox,'private_api',side_effect=ConnectionError), self.assertRaises(ConnectionError):
-                bud.pause(root,0,2,lambda f:f.write_bytes(b'checkpoint-state'))
+                bud.pause(root,0,2,lambda f:f.write_bytes(b'checkpoint-state'), stage='cpt')
             self.assertEqual((root/'checkpoint.pt').read_bytes(),b'checkpoint-state')
-            self.assertEqual(json.loads((root/'pause.json').read_text())['status'],'upload_unverified')
+            receipt = json.loads((root/'pause.json').read_text())
+            self.assertEqual((receipt['status'], receipt['stage']), ('upload_unverified', 'cpt'))
+            self.assert_stage_path(receipt['remote_path'], 'cpt')
             hub=Hub()
             with patch.object(timebox,'private_api',return_value=hub):
-                cli.main(['upload-checkpoint','--checkpoint',str(root/'checkpoint.pt'),'--hf-repo','org/private'])
+                cli.main(['upload-checkpoint','--checkpoint',str(root/'checkpoint.pt'),'--hf-repo','org/private','--stage','cpt'])
             self.assertEqual(len(hub.calls),1)
-            self.assertEqual(json.loads((root/'checkpoint-upload.json').read_text())['revision'],'fake-commit')
+            receipt = json.loads((root/'checkpoint-upload.json').read_text())
+            self.assertEqual((receipt['revision'],receipt['stage']),('fake-commit','cpt'))
+            self.assert_stage_path(receipt['path'],'cpt')
 
     def test_completion_failure_keeps_summary_and_checkpoint(self):
         with TemporaryDirectory() as td:
@@ -68,13 +75,53 @@ class BudgetTests(unittest.TestCase):
             expected = {'step': 3, 'checkpoint_sha256': 'fixture'}
             (root / 'summary.json').write_text(json.dumps(expected), encoding='utf-8')
             with patch.object(timebox, 'upload', side_effect=ConnectionError), self.assertRaises(ConnectionError):
-                timebox.complete(root, 'org/private', 3)
+                timebox.complete(root, 'org/private', 3, stage='qat')
             self.assertEqual(checkpoint.read_bytes(), b'completed-checkpoint')
             self.assertEqual(json.loads((root / 'summary.json').read_text()), expected)
             receipt = json.loads((root / 'backup.json').read_text())
-            self.assertEqual((receipt['status'], receipt['step']), ('upload_unverified', 3))
+            self.assertEqual((receipt['status'], receipt['step'], receipt['stage']), ('upload_unverified', 3, 'qat'))
             self.assertNotIn('remote', receipt)
+            self.assert_stage_path(receipt['remote_path'], 'qat')
             self.assertFalse((root / 'pause.json').exists())
+
+    def test_completion_names_each_stage_without_overwriting(self):
+        with TemporaryDirectory() as td, ExitStack() as stack:
+            root = Path(td)
+            hub = Hub()
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(patch.object(timebox,'private_api',return_value=hub))
+            for i, stage in enumerate(('cpt','sft','rl','qat','cpt')):
+                run = root/f'run-{i}'
+                run.mkdir()
+                (run/'checkpoint.pt').write_bytes(b'local checkpoint')
+                timebox.complete(run, 'org/private', 1, stage=stage)
+                receipt = json.loads((run/'backup.json').read_text())
+                self.assertEqual(receipt['stage'], stage)
+                self.assert_stage_path(receipt['remote']['path'], stage)
+                self.assertEqual((run/'checkpoint.pt').read_bytes(), b'local checkpoint')
+            paths = [call['path_in_repo'] for call in hub.calls]
+            self.assertEqual(len(paths),5)
+            self.assertEqual(len(set(paths)),5)
+
+    def test_retry_infers_stage_refuses_conflicts_and_requires_stage_when_detached(self):
+        with TemporaryDirectory() as td, ExitStack() as stack:
+            root = Path(td)
+            (root/'checkpoint.pt').write_bytes(b'checkpoint')
+            command = ['upload-checkpoint','--checkpoint',str(root/'checkpoint.pt'),
+                       '--hf-repo','org/private']
+            hub = Hub()
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(redirect_stderr(io.StringIO()))
+            stack.enter_context(patch.object(timebox,'private_api',return_value=hub))
+            with self.assertRaises(SystemExit):
+                cli.main(command)
+            (root/'run.json').write_text(json.dumps({'signature':{'stage':'qat'}}), encoding='utf-8')
+            with self.assertRaises(SystemExit):
+                cli.main([*command,'--stage','rl'])
+            self.assertEqual(hub.calls, [])
+            cli.main(command)
+            self.assertEqual(len(hub.calls), 1)
+            self.assert_stage_path(hub.calls[0]['path_in_repo'], 'qat')
 
     def test_dry_run_rejects_explicit_upload_options(self):
         with patch.dict(os.environ, KAI_HF_REPO='org/default'), redirect_stderr(io.StringIO()):
@@ -120,7 +167,8 @@ class BudgetTests(unittest.TestCase):
                 run = root/folder
                 self.assertFalse((run/'pause.json').exists())
                 receipt = json.loads((run/'backup.json').read_text())
-                self.assertEqual((receipt['status'],receipt['step']), ('completed_uploaded',1))
+                self.assertEqual((receipt['status'],receipt['step'],receipt['stage']), ('completed_uploaded',1,'sft'))
+                self.assert_stage_path(receipt['remote']['path'], 'sft')
                 self.assertEqual((receipt['remote']['repo'],receipt['remote']['revision']), (repo,'fake-commit'))
                 self.assertEqual(receipt['remote']['bytes'], (run/'checkpoint.pt').stat().st_size)
                 checkpoint = torch.load(run/'checkpoint.pt', weights_only=True, map_location='cpu')
@@ -155,6 +203,8 @@ class BudgetTests(unittest.TestCase):
             self.assertEqual(hub.source,stopped/'checkpoint.pt')
             receipt=json.loads((stopped/'pause.json').read_text())
             self.assertEqual((receipt['status'],receipt['step'],receipt['elapsed_seconds']),('paused_uploaded',1,93))
+            self.assertEqual(receipt['stage'], 'sft')
+            self.assert_stage_path(receipt['remote']['path'], 'sft')
             self.assertFalse((stopped/'summary.json').exists())
             cli.main([*base,'--output',str(resumed),'--resume',str(stopped/'checkpoint.pt')])
             cli.main([*base,'--output',str(clean)])
@@ -191,7 +241,8 @@ class BudgetTests(unittest.TestCase):
             cli.main([*common,'--output',str(root/'rl')])
             self.assertEqual(len(hub.calls),1)
             receipt = json.loads((root/'rl/backup.json').read_text())
-            self.assertEqual((receipt['status'],receipt['step']),('completed_uploaded',1))
+            self.assertEqual((receipt['status'],receipt['step'],receipt['stage']),('completed_uploaded',1,'rl'))
+            self.assert_stage_path(receipt['remote']['path'], 'rl')
             self.assertGreater(json.loads((root/'rl/summary.json').read_text())['policy_tokens_this_run'],0)
             with patch.object(rl,'rollout',return_value=[]), self.assertRaisesRegex(RuntimeError,'No mixed-reward'):
                 cli.main([*common,'--output',str(root/'no-signal')])
@@ -248,7 +299,8 @@ class BudgetTests(unittest.TestCase):
                     self.assertEqual(proc.returncode,0,(proc.stdout+proc.stderr)[-3000:])
                     self.assertTrue((root/name/'unique-upload').is_file())
                     receipt = json.loads((root/name/receipt_file).read_text())
-                    self.assertEqual((receipt['status'],receipt['step']),(status,step))
+                    self.assertEqual((receipt['status'],receipt['step'],receipt['stage']),(status,step,'sft'))
+                    self.assert_stage_path(receipt['remote']['path'], 'sft')
                     self.assertEqual((root/name/'summary.json').exists(), name=='completed')
 
 
