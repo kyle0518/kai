@@ -159,11 +159,21 @@ def configure_device(name, *, local_rank=None):
 
 def create_model(args, dtype, device, hardware):
     import torch
+    backend = getattr(args, 'attention_backend', 'eager')
+    hardware['attention_backend'] = backend
+    if device.type == 'cuda':
+        hardware['gdn_kernel_packages'] = qwen.gdn_kernel_versions()
+        if getattr(args, 'require_gdn_kernels', False):
+            count = full.placement_count(device, getattr(args, 'split_model', False))
+            for i in range(count):
+                gpu = torch.device('cuda', i if device.index is None else device.index)
+                qwen.probe_gdn_kernels(gpu, dtype)
+            hardware['gdn_kernel_probe'] = 'passed'
     if args.method == 'full':
         return full.create(args, dtype, device, hardware)
     from peft import LoraConfig, TaskType, get_peft_model
 
-    base = qwen.load_model(args.model, args.revision, dtype=dtype)
+    base = qwen.load_model(args.model, args.revision, dtype=dtype, attention_backend=backend)
     settings = args.architecture_config
     targets, extra_modules = TARGETS.copy(), None
     if settings['architecture'] != 'dense':
@@ -442,7 +452,8 @@ def train(args, stack):
                      template_sha256=lineage.template_hash(tokenizer),
                      data=splits, seed=args.seed, batch_size=args.batch_size,
                      gradient_accumulation=args.gradient_accumulation, method=args.method,
-                     lr=args.learning_rate)
+                     lr=args.learning_rate, attention_backend=hardware['attention_backend'],
+                     gdn_kernel_packages=hardware.get('gdn_kernel_packages', {}))
     if whole:
         signature.update(full.signature(args))
         if getattr(args, 'mtp', False):
@@ -594,7 +605,7 @@ def train(args, stack):
 
 
 def main(argv=None, *, stage=None, prog=None):
-    from .arguments import add_runtime, add_split, check_model_split, resolve_split
+    from .arguments import add_runtime, add_split, check_attention_options, check_model_split, resolve_split
     from .timebox import configure, origin
     started = origin(perf_counter())
 
@@ -633,6 +644,7 @@ def main(argv=None, *, stage=None, prog=None):
     args = p.parse_args(argv)
     check_model_split(p, args, full=args.method == 'full',
                       ddp=args.ddp or getattr(args, 'nproc', None) is not None)
+    check_attention_options(p, args)
     if args.max_length is None:
         args.max_length = TPU_MAX_LENGTH if args.device == 'tpu' else LOCAL_MAX_LENGTH
     resolve_split(p, args)

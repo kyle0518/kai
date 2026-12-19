@@ -192,6 +192,8 @@ def run(args):
                      revision=args.revision, dtype=str(dtype), snapshots=snaps,
                      template_sha256=lineage.template_hash(tok), data=manifest['files'],
                      seed=args.seed, method=args.method, lr=args.learning_rate, group_size=args.group_size,
+                     attention_backend=hardware['attention_backend'],
+                     gdn_kernel_packages=hardware.get('gdn_kernel_packages', {}),
                      max_length=args.max_length, max_new_tokens=args.max_new_tokens,
                      validation_prompts=args.validation_prompts,
                      source_sha256={Path(f).name: prepare_sft.file_hash(Path(f))
@@ -319,7 +321,7 @@ def run(args):
 
 
 def main(argv=None, *, prog=None):
-    from .arguments import add_runtime, check_model_split
+    from .arguments import add_runtime, check_attention_options, check_model_split
     from .timebox import configure, origin
     started = origin(perf_counter())
 
@@ -336,6 +338,7 @@ def main(argv=None, *, prog=None):
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
     check_model_split(p, args, full=args.init_full is not None)
+    check_attention_options(p, args)
     args.backup_repo, args.budget = configure(p, args, started)
     if args.learning_rate is None:
         args.learning_rate = full.LR['rl'] if args.init_full else 1e-6

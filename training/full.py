@@ -92,7 +92,8 @@ def create(args, dtype, device, hardware):
     if args.architecture_config['architecture'] == 'moe':
         raise ValueError('Full training supports dense/loop, not MoE')
     count = placement_count(device, getattr(args, 'split_model', False))
-    model = qwen.load_model(args.model, args.revision, dtype=torch.float32)
+    model = qwen.load_model(args.model, args.revision, dtype=torch.float32,
+                            attention_backend=getattr(args, 'attention_backend', 'eager'))
     if getattr(args, 'mtp', False):
         from . import mtp
         mtp.enable(model, args.model, args.revision, args.mtp_weight)

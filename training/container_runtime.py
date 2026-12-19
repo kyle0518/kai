@@ -33,7 +33,8 @@ def setup(argv):
 
 def doctor(argv):
     p = argparse.ArgumentParser(prog='kai doctor', description='Check the actual training Python and visible GPUs.')
-    p.parse_args(argv)
+    p.add_argument('--require-gdn-kernels', action='store_true', help='also verify local FLA and causal-conv1d backward')
+    args = p.parse_args(argv)
     print(f'Python: {sys.version.split()[0]} ({sys.executable})', flush=True)
     try:
         import torch
@@ -54,7 +55,20 @@ def doctor(argv):
         (x @ x).mean().backward()
         if not torch.isfinite(x.grad).all().item() or x.grad.abs().sum().item() == 0:
             p.exit(1, f'cuda:{i}: backward check failed.\n')
-        print(f'cuda:{i}: {torch.cuda.get_device_name(i)}, {free/2**30:.1f}/{total/2**30:.1f} GiB free')
+        device = torch.device('cuda', i)
+        dtype = torch.bfloat16 if torch.cuda.get_device_capability(i)[0] >= 8 else torch.float16
+        try:
+            qkv = torch.ones((1, 2, 16, 64), device=device, dtype=dtype, requires_grad=True)
+            torch.nn.functional.scaled_dot_product_attention(qkv, qkv, qkv, is_causal=True).float().mean().backward()
+            if qkv.grad is None or not torch.isfinite(qkv.grad).all().item() or not qkv.grad.abs().sum().item():
+                raise RuntimeError('SDPA produced a missing, zero or non-finite gradient')
+            if args.require_gdn_kernels:
+                from .qwen import probe_gdn_kernels
+                probe_gdn_kernels(device, dtype)
+        except (RuntimeError, OSError, ValueError) as error:
+            p.exit(1, f'cuda:{i}: attention check failed: {error}\n')
+        suffix = ', SDPA and GDN kernel backward OK' if args.require_gdn_kernels else ', SDPA backward OK'
+        print(f'cuda:{i}: {torch.cuda.get_device_name(i)}, {free/2**30:.1f}/{total/2**30:.1f} GiB free{suffix}')
     for line in REQ.read_text(encoding='utf-8').splitlines():
         if not line.strip() or line.lstrip().startswith('#'):
             continue

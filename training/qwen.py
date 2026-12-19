@@ -32,15 +32,66 @@ def render_prompt(tokenizer, messages):
         messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
 
 
-def load_model(model=MODEL_ID, revision=None, *, dtype):
+def load_model(model=MODEL_ID, revision=None, *, dtype, attention_backend='eager'):
     from transformers import Qwen3_5ForCausalLM
 
-    # Load the language backbone only. Avoid optional GPU-only kernels on TPU.
+    # Load only the language backbone; never fetch executable kernels from the Hub.
     base, info = Qwen3_5ForCausalLM.from_pretrained(
         model, revision=revision_for(model, revision), dtype=dtype,
-        use_safetensors=True, use_kernels=False, attn_implementation='eager',
+        use_safetensors=True, use_kernels=False, attn_implementation=attention_backend,
         output_loading_info=True)
     for field in ('missing_keys', 'mismatched_keys', 'error_msgs'):
         if info.get(field):
             raise ValueError(f'Incomplete Qwen3.5 text weights: {field}={info[field]}')
     return base
+
+
+def gdn_kernel_versions():
+    """Report local packages separately from whether their CUDA kernels actually work."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    installed = {}
+    for name in ('flash-linear-attention', 'fla-core', 'causal-conv1d'):
+        try:
+            installed[name] = version(name)
+        except PackageNotFoundError:
+            pass
+    return installed
+
+
+def probe_gdn_kernels(device, dtype):
+    """Try local Gated DeltaNet forward/backward operators before expensive training."""
+    import torch
+
+    if device.type != 'cuda':
+        raise ValueError('Gated DeltaNet kernel probes require CUDA')
+    try:
+        from causal_conv1d import causal_conv1d_fn
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+    except (ImportError, OSError, RuntimeError) as error:
+        raise RuntimeError('Gated DeltaNet fast kernels need compatible flash-linear-attention '
+                           'and causal-conv1d installs; see docs/attention.md') from error
+
+    def example(shape, *, start=-0.2, end=0.2, grad=True, precision=dtype):
+        from math import prod
+        return (torch.linspace(start, end, prod(shape), device=device, dtype=torch.float32)
+                .reshape(shape).to(precision).requires_grad_(grad))
+
+    try:
+        with torch.cuda.device(device), torch.enable_grad():
+            shape = (1, 64, 2, 64)  # batch, sequence, heads, channels
+            query, key, value = (example(shape) for _ in range(3))
+            gates = example(shape[:-1], start=-0.5, end=-0.1, grad=False, precision=torch.float32)
+            beta = example(shape[:-1], start=0.2, end=0.8, grad=False)
+            out, _ = chunk_gated_delta_rule(query, key, value, g=gates, beta=beta,
+                                            use_qk_l2norm_in_kernel=True)
+            x, weight = example((1, 64, 64)), example((64, 4))
+            conv = causal_conv1d_fn(x, weight, activation='silu')
+            loss = out.float().square().mean() + conv.float().square().mean()
+            loss.backward()
+            if not torch.isfinite(loss).item() or any(
+                    p.grad is None or not torch.isfinite(p.grad).all().item()
+                    for p in (query, key, value, x, weight)):
+                raise RuntimeError('non-finite output or missing/non-finite gradient')
+    except Exception as error:
+        raise RuntimeError(f'Gated DeltaNet CUDA forward/backward failed on {device}: {error}') from error

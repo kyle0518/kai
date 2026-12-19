@@ -59,15 +59,17 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epoch
 
 | 常用參數 | 預設值 | 怎麼改 |
 | --- | --- | --- |
+| `--resume CHECKPOINT` | 不設定，啟動新訓練 | `--resume runs/cpt/checkpoint.pt` 接續**同一階段**和原本的優化器狀態。沿用原設定，換新的 `--output`。 |
+| `--init-full RUN_DIR` | 不設定，從底模開始 | 例如 `./kai train sft … --init-full runs/cpt` 用 CPT 的權重開始**新階段**，不沿用優化器狀態。 |
 | `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |
 | `--max-steps` | 不設定，沒有步數上限 | `--max-steps 2000` 最多累計更新 2,000 次；輪數先跑完就先停。 |
 | `--max-length` | `2048` tokens | `--max-length 1024` 可縮短視窗。[SFT／QAT](docs/training-stages.zh-TW.md#sft) 的上限包含對話歷史和最後回答。 |
+| `--attention-backend` | `auto`（CUDA 用 SDPA） | 用 `--attention-backend eager` 切回一般實作；DeltaNet 另有[選用加速](docs/attention.md#delta-net)。 |
 | `--batch-size` | 每卡 `1` 筆 | `--batch-size 2` 每卡一次處理兩筆。 |
 | `--gradient-accumulation` | 累積 `16` 批 | `--gradient-accumulation 32` 會把每次更新累積的批次加倍，不必增加每卡 batch。 |
 | `--optimizer` | 全量用 `adafactor` | 可改 `--optimizer muon` 或 `--optimizer adamw`。見[優化器怎麼選](docs/optimizers.md)。 |
 | `--learning-rate` | 全量 CPT：Adafactor 相對步長上限 `3e-4`；Muon／AdamW `2e-5` | 例如 `--optimizer adamw --learning-rate 1e-5`。見[各階段預設](docs/optimizers.md#learning-rate)。 |
 | `--save-every` | 每 `50` 次權重更新 | `--save-every 100` 改為每 100 次更新存一次。訓練結束仍會存。 |
-| `--resume` | 不設定，啟動新的一次訓練 | 用 `--resume runs/cpt/checkpoint.pt` 續跑，並把 `--output` 換成新目錄。 |
 | `--mtp`／`--no-mtp` | 關閉（`--no-mtp`） | 加 `--mtp` 開啟輔助預測；要明確關閉就加 `--no-mtp`。見 [MTP 開關](docs/mtp.zh-TW.md)。 |
 | `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。 |
 | `--split-model` | 關閉，預設用一張卡 | 單卡放不下完整模型時，加 `--split-model` 把一份模型分到前兩張可見 GPU。 |
@@ -107,6 +109,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed
 | 準備資料 | [正文清理、對話格式、訓練／驗證切分](docs/data-formats.md) |
 | 各階段訓練 | [正文續訓（CPT）](docs/training-stages.zh-TW.md#cpt) · [對話微調（SFT）](docs/training-stages.zh-TW.md#sft) · [可驗證答題（RL）](docs/training-stages.zh-TW.md#rl) · [量化感知訓練（QAT）](docs/training-stages.zh-TW.md#qat) |
 | 單卡與多卡 | [怎麼選單卡、雙卡分層或 DDP](docs/multi-gpu.md) |
+| CUDA 訓練加速 | [SDPA 與選用的 FLA 核心](docs/attention.md) |
 | 優化器與學習率 | [各階段預設、Adafactor、AdamW、Muon](docs/optimizers.md#learning-rate) |
 | 多 token 預測 | [MTP 開關、權重與續跑](docs/mtp.zh-TW.md) |
 | 備份與續跑 | [Hugging Face 私人備份、限時、重試與下載](docs/time-limits.md) |

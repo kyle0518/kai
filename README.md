@@ -59,15 +59,17 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epoch
 
 | Option | Default | How to change it |
 | --- | --- | --- |
+| `--resume CHECKPOINT` | Unset (new run) | `--resume runs/cpt/checkpoint.pt` resumes the **same stage and optimizer state**. Use the original settings and a new `--output` directory. |
+| `--init-full RUN_DIR` | Unset (start from the base model) | For example, `./kai train sft … --init-full runs/cpt` starts a **new stage** with prior model weights but a fresh optimizer. |
 | `--epochs` | `1` full pass | `--epochs 2` runs two passes. |
 | `--max-steps` | Unset (no step cap) | `--max-steps 2000` stops at 2,000 total optimizer updates or the epoch limit, whichever comes first. |
 | `--max-length` | `2048` tokens | `--max-length 1024` uses shorter windows. For [SFT/QAT](docs/training-stages.zh-TW.md#sft), the limit includes the dialogue history and final answer. |
+| `--attention-backend` | `auto` (SDPA on CUDA) | `--attention-backend eager` uses the reference full-attention path. See [CUDA training kernels](docs/attention.md) for optional DeltaNet acceleration. |
 | `--batch-size` | `1` per GPU | `--batch-size 2` processes two windows at a time per GPU. |
 | `--gradient-accumulation` | `16` batches | `--gradient-accumulation 32` doubles the number of batches per update without raising `--batch-size`. |
 | `--optimizer` | `adafactor` for full training | `--optimizer muon` or `--optimizer adamw`. See [optimizer settings](docs/optimizers.md). |
 | `--learning-rate` | CPT: `3e-4` Adafactor relative cap, `2e-5` Muon/AdamW | `--optimizer adamw --learning-rate 1e-5` overrides the AdamW rate. See [defaults by stage](docs/optimizers.md#learning-rate). |
 | `--save-every` | `50` optimizer updates | `--save-every 100` writes the rolling checkpoint every 100 updates. The run still saves at the end. |
-| `--resume` | Unset (new run) | Add `--resume runs/cpt/checkpoint.pt` and replace `--output` with a new directory. |
 | `--mtp` / `--no-mtp` | Off (`--no-mtp`) | Add `--mtp` to also predict the token two positions ahead, or `--no-mtp` to explicitly keep it off. [MTP settings](docs/mtp.md). |
 | `--mtp-weight` | `0.3` when MTP is on | `--mtp --mtp-weight 0.1` reduces the auxiliary loss weight. |
 | `--split-model` | Off; training uses one GPU | Add `--split-model` to spread one full model over the first two visible GPUs when it does not fit on one. |
@@ -107,6 +109,7 @@ Resume with the same Kai revision, base model, data split and training settings,
 | Data | [Text cleanup, conversation format and train/validation splits](docs/data-formats.md) |
 | Training stages | [CPT](docs/training-stages.zh-TW.md#cpt) · [SFT](docs/training-stages.zh-TW.md#sft) · [RL](docs/training-stages.zh-TW.md#rl) · [QAT](docs/training-stages.zh-TW.md#qat) (Traditional Chinese) |
 | GPU selection | [Single card, model splitting and DDP](docs/multi-gpu.md) |
+| CUDA acceleration | [SDPA and optional FLA kernels](docs/attention.md) |
 | Optimizer and learning rate | [Defaults by stage, Adafactor, AdamW and Muon](docs/optimizers.md) |
 | Optional auxiliary training | [MTP flags, weight and checkpoint compatibility](docs/mtp.md) |
 | Checkpoints | [Private Hub backup, time limits, retry and restore](docs/time-limits.md) |
