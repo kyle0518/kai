@@ -69,6 +69,24 @@ With full CPT windows, the default batch and accumulation give about 32K supervi
 
 Read `runs/cpt/metrics.jsonl` for progress and `runs/cpt/summary.json` for validation loss before and after training.
 
+#### Restore a checkpoint from Hugging Face
+
+A successful timed backup lands at `kai-checkpoints/<backup ID>/checkpoint.pt` in your private model repo. Replace the values below with `remote.repo`, `remote.path` and `remote.revision` from `runs/cpt/pause.json` or the receipt printed in the terminal. Run `hf auth login` if you are not already authenticated.
+
+Hub file URL: `https://huggingface.co/OWNER/PRIVATE_MODEL_REPO/blob/HUB_COMMIT_SHA/kai-checkpoints/BACKUP_ID/checkpoint.pt`
+
+```bash
+REPO=OWNER/PRIVATE_MODEL_REPO
+CKPT=kai-checkpoints/BACKUP_ID/checkpoint.pt
+REV=HUB_COMMIT_SHA
+
+hf download "$REPO" "$CKPT" --revision "$REV" --local-dir runs/restored
+CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed \
+  --resume "runs/restored/$CKPT"
+```
+
+Resume with the same Kai revision, base model, data split and training settings, using a new output directory. For another timed backup, pass `--time-limit` and `--hf-repo` again. See [backup and retry details](docs/time-limits.md).
+
 ## Guides
 
 For a custom CUDA build or an existing PyTorch environment, see [environment setup](docs/environment.md).
