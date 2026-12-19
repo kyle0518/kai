@@ -12,21 +12,29 @@ Kai 的 Loop Transformer 架構 LoopRes 在第一段以 `--architecture loopres`
 | 同一底模分別學兩類任務有進步，混成一批訓練時卻互相拖累 | 先試請求層級的 **LoRA 專家**，確定分工有價值才做 FFN MoE | 用已知任務類別選專家也不如單一混訓 LoRA：不加 router。 |
 
 
+<a id="dense"></a>
+### Dense 基線（選用）
+
+只在需要非循環基線時，用同一份正文與固定版 Qwen3.5-2B-Base 跑下面的指令。這不是 Kai 快速上手的主線。
+
+```bash
+./kai train cpt --model Qwen/Qwen3.5-2B-Base \
+  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
+  --architecture dense --data data/cpt --output runs/cpt-dense --epochs 1
+```
+
 ### 個別做一個更新步
 
 先完成 02 的資料準備，使 `data/sft-v2/` 有 `train.jsonl`、`validation.jsonl` 和 `manifest.json`。以下是個別的 CUDA 單步範例，不要求並行訓練多組。
 
 ```bash
 data=data/sft-v2
-common=(--model Qwen/Qwen3.5-2B --train "$data/train.jsonl" --validation "$data/validation.jsonl"
+common=(--train "$data/train.jsonl" --validation "$data/validation.jsonl"
         --device cuda --max-steps 1 --max-length 512 --gradient-accumulation 1 --seed 42)
-python3 -m training.train "${common[@]}" --output runs/arch-dense-smoke
-python3 -m training.train --model Qwen/Qwen3.5-2B-Base \
-  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
-  --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
-  --architecture loopres --device cuda --max-steps 1 --gradient-accumulation 1 \
-  --max-length 512 --output runs/arch-loopres-smoke
-python3 -m training.train "${common[@]}" --method rslora --architecture moe \
+base=(--model Qwen/Qwen3.5-2B-Base --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c)
+python3 -m training.train "${common[@]}" "${base[@]}" --architecture dense --output runs/arch-dense-smoke
+python3 -m training.train "${common[@]}" "${base[@]}" --architecture loopres --output runs/arch-loopres-smoke
+python3 -m training.train "${common[@]}" --model Qwen/Qwen3.5-2B --method rslora --architecture moe \
   --architecture-layers 11 --moe-experts 2 --output runs/arch-moe-smoke
 ```
 
@@ -45,11 +53,14 @@ LoopRes 的配對評估會讀回全量權重，與原始底模使用同一份評
 2. 訓練做兩個分組：**可驗證的狀態更新／多條件題**與**自然對話／一般指令**。前者保留 `family_id`、`messages`、事件順序和可獨立重算的真值，設計只有一步與需要多步的對例；後者保留經人工審核的繁中示範。目前 MoE 原型直接使用已審核的 SFT 資料，不要求 `task_type`。若後續實作有監督的 router，另存該欄位做標籤，不拼進使用者提示。兩組都保留普通對話回放，防止只會專項；與 00／04 題、變體和封存答案隔離。
 3. 先在 **PyTorch（CPU 小型配置）** 做等價、梯度和存檔測試，再用 Kaggle 與正式 2B 做 **GPU 單步**。一次只改一項。分別做「相同訓練資料和有效監督 tokens」及「相同訓練 GPU 時間」比較；推論另在相同實測延遲或運算預算下比較，不把更多算力誤作架構進步。用同一評分規則逐題看回歸。
 
+<a id="loopres-design"></a>
 ### 05A LoopRes：跨輪殘差注意力
 
-1. 第 0–5 層與 18–23 層各執行一次；第 6–17 層共用權重跑三次。A（6–11）與 B（12–17）是殘差來源區塊，不改原始注意力層型。共 24 個實體層、48 次層運算。
-2. 讀取來源包含前段輸出、上一輪 A/B、本輪已完成區塊與目前區塊部分和。最後讀出加權混合前段、第 2 與第 3 輪，再進尾段。參見 [LoopRes 論文 §2.4](https://arxiv.org/html/2611.31094v3#S2.SS4)。
-3. 現行訓練與生成用 `use_cache=False`；CPU／CUDA 全量 CPT/SFT 支援，暫不支援 TPU、雙卡分層、MTP、RL 或量化匯出。品質應用未見繁中、多條件推理與多輪更正實測。
+**為什麼是 6／12／6？** [論文表 7](https://arxiv.org/html/2611.31094v3#A1)在 24 層 Qwen3.5-2B-Base 上把首尾各留 1/4，中間 1/2 跑三次。0 起算是第 0–5 層、核心第 6–17 層、尾段第 18–23 層。核心再分成 A（6–11）和 B（12–17），各六層。它們是殘差讀取的區塊，不是 Qwen 的「3 層 Gated DeltaNet＋1 層完整注意力」週期。重跑跨度 12 是 4 的倍數，所以換輪時不會打亂層型順序。共 24 個實體層、48 次層運算。
+
+**殘差怎麼接？** 每個核心子層把前段輸出、上一輪的 A/B、本輪已完成的區塊和目前區塊中已累加的輸出作為加權來源。以第二輪 B 為例，它直接讀前段、第一輪 A/B、第二輪 A；它的第一個 Attention 算完後，B 自己的部分和才加入。第三輪讀第二輪，但不直接讀第一輪（`W=1`）。最後讀出加權混合前段、第 2 輪和第 3 輪的 A/B，再送到尾段；不是第四輪。見 [LoopRes §2.4](https://arxiv.org/html/2611.31094v3#S2.SS4)。
+
+現行訓練與生成用 `use_cache=False`；CPU／CUDA 全量 CPT/SFT 支援，暫不支援 TPU、雙卡分層、MTP、RL 或量化匯出。品質用未見繁中、多條件推理與多輪更正實測。
 
 ### 05B MoE：先驗證任務分工，再替換部分 FFN
 

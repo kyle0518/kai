@@ -11,21 +11,29 @@ LoopRes is Kai’s Loop Transformer architecture. Select it in the first stage w
 | The right evidence is already in the history, but the model fails at cross-turn corrections or multi-condition tasks. | Compare the fixed **LoopRes** architecture. | If supplying correct context fixes the failure, improve retrieval or data first. |
 | The same base improves on each task family separately, but one mixed run hurts both. | Test request-level **LoRA experts** before adding FFN MoE. | If even oracle task labels fail to beat one mixed LoRA, do not add a router. |
 
+<a id="dense"></a>
+### Dense baseline (optional)
+
+Use this only if you need a non-recurrent baseline, with the same prepared corpus and pinned Qwen3.5-2B-Base as the LoopRes quick start.
+
+```bash
+./kai train cpt --model Qwen/Qwen3.5-2B-Base \
+  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
+  --architecture dense --data data/cpt --output runs/cpt-dense --epochs 1
+```
+
 ### Run one update per configuration
 
 First prepare the Stage 02 data so `data/sft-v2/` contains `train.jsonl`, `validation.jsonl` and `manifest.json`. These are independent CUDA runs; there is no need to train them in parallel.
 
 ```bash
 data=data/sft-v2
-common=(--model Qwen/Qwen3.5-2B --train "$data/train.jsonl" --validation "$data/validation.jsonl"
+common=(--train "$data/train.jsonl" --validation "$data/validation.jsonl"
         --device cuda --max-steps 1 --max-length 512 --gradient-accumulation 1 --seed 42)
-python3 -m training.train "${common[@]}" --output runs/arch-dense-smoke
-python3 -m training.train --model Qwen/Qwen3.5-2B-Base \
-  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
-  --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
-  --architecture loopres --device cuda --max-steps 1 --gradient-accumulation 1 \
-  --max-length 512 --output runs/arch-loopres-smoke
-python3 -m training.train "${common[@]}" --method rslora --architecture moe \
+base=(--model Qwen/Qwen3.5-2B-Base --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c)
+python3 -m training.train "${common[@]}" "${base[@]}" --architecture dense --output runs/arch-dense-smoke
+python3 -m training.train "${common[@]}" "${base[@]}" --architecture loopres --output runs/arch-loopres-smoke
+python3 -m training.train "${common[@]}" --model Qwen/Qwen3.5-2B --method rslora --architecture moe \
   --architecture-layers 11 --moe-experts 2 --output runs/arch-moe-smoke
 ```
 
@@ -44,11 +52,14 @@ Paired LoopRes evaluation reloads the full checkpoint and uses the same examples
 2. Keep two training groups: **verifiable state updates and multi-condition tasks**, and **natural dialogue and general requests**. For the first group, retain `family_id`, `messages`, event order and ground truth that can be recomputed. Include matched one-step and multi-step cases. For the second group, use human-reviewed Traditional Chinese demonstrations. The current MoE prototype uses reviewed SFT data and does not require `task_type`. If supervised routing is added later, retain the task label separately rather than including it in the user prompt. Keep ordinary dialogue replay in both groups, and isolate Stage 00/04 items, their variants and held-out answers.
 3. Test equivalence, gradients and saving on a **small PyTorch CPU setup**, then run a **single GPU update** on the full 2B model. Change one thing at a time. Compare at equal data and supervised tokens, and separately at equal training GPU time. Compare inference at equal measured latency or compute. Evaluate regressions item by item rather than crediting extra compute as an architecture gain.
 
+<a id="loopres-design"></a>
 ### 05A LoopRes: cross-round attention residuals
 
-1. Layers 0–5 and 18–23 run once. Layers 6–17 reuse weights across three passes. A (6–11) and B (12–17) define the residual source blocks without changing the original attention-layer types. There are 24 physical layers and 48 layer passes.
-2. Residual sources include the prefix, blocks A/B from the prior pass, completed blocks from the current pass and the current block’s partial sum. The final readout combines the prefix and passes 2 and 3 with learned weights before the final layers. See [LoopRes §2.4](https://arxiv.org/html/2611.31094v3#S2.SS4).
-3. Current training and generation use `use_cache=False`. CPU/CUDA full CPT/SFT are supported. TPU, two-device layer splitting, MTP, RL and quantized export are not. Measure quality on unseen Traditional Chinese, multi-condition reasoning and cross-turn corrections.
+**Why 6/12/6?** [Table 7](https://arxiv.org/html/2611.31094v3#A1) uses the first and last quarters of the 24-layer Qwen3.5-2B-Base backbone once and repeats the middle half three times. With zero-based indices: prelude 0–5, core 6–17 and coda 18–23. The core's two six-layer blocks, A (6–11) and B (12–17), define residual sources, not Qwen's four-layer attention pattern of three Gated DeltaNet layers and one full-attention layer. A span of 12 preserves that pattern across passes. There are 24 physical layers and 48 layer passes.
+
+**How do the residual connections work?** Each sublayer reads a learned mixture of the prelude, A/B from the prior pass, completed blocks from the current pass and the current block's partial sum. For example, block B in pass 2 reads the prelude, A/B from pass 1 and A from pass 2. Its own partial sum becomes available after that block's first attention sublayer. Pass 3 has no direct connection to pass 1 (`W=1`). The final readout combines the prelude and both blocks from passes 2 and 3 before the coda; it is not a fourth pass. See [LoopRes §2.4](https://arxiv.org/html/2611.31094v3#S2.SS4).
+
+Current training and generation use `use_cache=False`. CPU/CUDA full CPT/SFT are supported. TPU, two-device layer splitting, MTP, RL and quantized export are not. Measure quality on unseen Traditional Chinese, multi-condition reasoning and cross-turn corrections.
 
 ### 05B MoE: validate task specialization before replacing FFNs
 
