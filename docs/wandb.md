@@ -19,11 +19,11 @@ You can instead pass `--wandb-project YOUR_PRIVATE_PROJECT` and `--wandb-entity 
 
 ## Resume the same chart
 
-For the same stage, use a new output directory and `--resume /path/to/previous/checkpoint.pt`. Keep the original training settings and Kai revision. On another machine, install and sign in to W&B in that environment. The checkpoint already records the account, project and run ID.
+For the same stage, use `--resume OWNER/PRIVATE_MODEL_REPO` or `--resume runs/cpt-01/checkpoint.pt` with a new output directory. Keep the original data, training settings and Kai revision. On another machine, install W&B and sign in to the authorized account. The checkpoint already records the original project and run ID.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-02 \
-  --resume runs/cpt-01/checkpoint.pt --epochs 2
+  --resume OWNER/PRIVATE_MODEL_REPO --epochs 2 --max-steps 200
 ```
 
 If the checkpoint is at update 100, normal resumption adds update 101 to the previous chart. When W&B already received points beyond the most recent checkpoint before an interruption, replayed updates still write local metrics but do not overwrite remote history. The chart resumes at a step beyond the previous maximum. Login or connection failures do not stop local training, and Kai does not substitute a different run ID.

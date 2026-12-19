@@ -32,7 +32,7 @@ hf auth login
 export KAI_HF_REPO=OWNER/PRIVATE_MODEL_REPO
 ```
 
-之後 CPT、SFT、RL、QAT 正常完成時會自動備份各自的 checkpoint，並在 Hugging Face 按階段分開。只登入、不指定 repo 不會上傳；單次不想上傳就加 `--no-hf-upload`。
+之後 CPT、SFT、RL、QAT 正常完成時會備份各自的 checkpoint。Hugging Face 按階段保留最新檔，單次略過備份可加 `--no-hf-upload`。
 
 **選用：用 Weights & Biases 看訓練曲線。** 先在 W&B 建立私人專案：
 
@@ -43,7 +43,16 @@ export KAI_WANDB_PROJECT=kai-training  # PROJECT
 # export KAI_WANDB_ENTITY=YOUR_TEAM
 ```
 
-把範例換成你的專案名稱。只登入不會啟用監控。[W&B 監控與續接](docs/wandb.zh-TW.md)。
+把 `kai-training` 換成你的私人專案名稱。
+
+**接回原本的 W&B 曲線。** 如果上一輪 CPT 已開 W&B，換機後在新環境安裝上面的套件、登入有權限的 W&B 帳號，然後用同一份資料續跑：
+
+```bash
+./kai train cpt --resume OWNER/PRIVATE_MODEL_REPO \
+  --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
+```
+
+也可把 repo 換成 `runs/cpt-01/checkpoint.pt` 從本機續跑。Kai 會從 checkpoint 接回原本的 W&B 專案與 run ID，不必重填；假如 checkpoint 在第 100 步，訓練會從第 101 步繼續，已上傳的曲線點不會重寫。每次換新的 `--output`。
 
 ### 2. 準備資料
 
@@ -107,6 +116,17 @@ CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再
 ```
 
 不用另下 `hf download`，也不用重填底模。Kai 會讀取該私人 repo 的 CPT 最新 checkpoint，沿用其中記錄的架構、優化器和步數；正常結束或限時暫停時，更新同一 repo 的 `kai-checkpoints/cpt/latest/cpt-checkpoint.pt`。舊版仍可用備份收據的 commit 取回。**只上傳 checkpoint；資料自行備份、程式由 Git 管理。** 步數是累計上限。若原本接上一階段，仍要傳相同的 `--init-full` 或 `--init-adapter`。[詳細用法與舊版回復](docs/time-limits.zh-TW.md#重試或續跑)
+
+#### CPT 完成後接 SFT
+
+如果不是繼續原來的 CPT，而是要開始 SFT，準備好 `data/sft` 後，將 `--init-full` 指向完整的 CPT 輸出目錄：
+
+```bash
+./kai train sft --data data/sft --init-full runs/cpt-02 \
+  --output runs/sft-01 --epochs 1
+```
+
+SFT 會沿用 CPT 的權重和架構，但重新建立優化器；有開 W&B 時也會另開一條曲線。換機時要保留 CPT 目錄裡的 `checkpoint.pt`、`run.json`、`summary.json`，因為 HF 自動備份只傳 checkpoint。
 
 <a id="loop"></a>
 ## Loop Transformer：LoopRes

@@ -32,7 +32,7 @@ hf auth login
 export KAI_HF_REPO=OWNER/PRIVATE_MODEL_REPO
 ```
 
-Successful CPT, SFT, RL and QAT runs then back up their final checkpoints to separate Hub folders by stage. Signing in alone never uploads anything. Add `--no-hf-upload` to skip one run.
+Completed CPT, SFT, RL and QAT runs back up their checkpoints to separate Hub folders by stage. Add `--no-hf-upload` to skip one run.
 
 **Optional: monitor training in Weights & Biases.** Use an existing private W&B project:
 
@@ -43,7 +43,16 @@ export KAI_WANDB_PROJECT=kai-training  # PROJECT
 # export KAI_WANDB_ENTITY=YOUR_TEAM
 ```
 
-Replace the example project name with yours. Login alone does not enable monitoring. [Monitor and resume a W&B run](docs/wandb.md).
+Replace `kai-training` with your private project name.
+
+**Continue the same W&B chart.** If your previous CPT run used W&B, install the package and sign in to the authorized account on the new machine, then resume with the same prepared split:
+
+```bash
+./kai train cpt --resume OWNER/PRIVATE_MODEL_REPO \
+  --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
+```
+
+To resume locally, replace the repo with `runs/cpt-01/checkpoint.pt`. Kai reads the original W&B project and run ID from the checkpoint. If the previous checkpoint is at step 100, training picks up at step 101 without rewriting points already logged. Use a new `--output` directory.
 
 ### 2. Prepare your data
 
@@ -107,6 +116,17 @@ On the first run, pass `--model` for the original Qwen weights and `--hf-repo OW
 ```
 
 Kai downloads the latest checkpoint for this stage, restores the saved architecture, optimizer and step, and updates `kai-checkpoints/cpt/latest/cpt-checkpoint.pt` in the same private repo on completion or a timed pause. Old versions remain accessible by the commit from the backup receipt. Only checkpoints are uploaded; manage data and code separately. An optimizer-step limit is cumulative. Reuse the same `--init-full` or `--init-adapter` if the run had a parent. [Details and rollback](docs/time-limits.md#retry-or-resume)
+
+#### Start SFT after finishing CPT
+
+If CPT is complete and you want to start SFT rather than resume CPT, prepare `data/sft` and pass the completed CPT output directory to `--init-full`:
+
+```bash
+./kai train sft --data data/sft --init-full runs/cpt-02 \
+  --output runs/sft-01 --epochs 1
+```
+
+SFT inherits the CPT weights and architecture but starts with a new optimizer and, if enabled, a new W&B run. When switching machines, keep the CPT directory’s `checkpoint.pt`, `run.json` and `summary.json`; automatic Hub backup only uploads the checkpoint.
 
 <a id="loop"></a>
 ## Loop Transformer: LoopRes
