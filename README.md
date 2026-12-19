@@ -6,7 +6,7 @@
 
 [Quick start](#quick-start) · [Loop Transformer](#loop) · [Detailed guides](#detailed-guides)
 
-The examples use the **text backbone of [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)**. Use your own books to adapt the model to a writing style, or reviewed conversations to teach it how to answer. Compare the result against the unchanged base model before exporting it to [llama.cpp](https://github.com/ggml-org/llama.cpp). This repository contains the tooling, not a pretrained Kai checkpoint or corpus.
+Kai’s primary model architecture is [LoopRes](#loop), a Loop Transformer built on the **text backbone of [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)**. Use your own books to adapt the model to a writing style, or reviewed conversations to teach it how to answer. Compare the result against the unchanged base model. The dense baseline can be exported to [llama.cpp](https://github.com/ggml-org/llama.cpp) for quantized CPU deployment. This repository contains the tooling, not a pretrained Kai checkpoint or corpus.
 
 ![Kai workflow: prepare TXT or JSONL, train Qwen3.5-2B, then prepare it for quantized CPU deployment](docs/assets/kai-workflow.svg)
 
@@ -62,7 +62,7 @@ Split the cleaned corpus. Replace the `--license` example with your data’s act
 
 ### 3. Train on your data
 
-Start full-parameter continued pretraining (CPT) on your prepared split. This single-GPU command runs one full pass over the training split, with no step cap. Use a new output directory on persistent storage.
+This quick start uses the dense baseline. For Kai’s [Loop Transformer](#loop), add `--architecture loopres`. The single-GPU command below runs full-parameter continued pretraining (CPT) for one pass over the training split, with no step cap. Use a new output directory on persistent storage.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B \
@@ -116,7 +116,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed
 Kai reads the base model and revision from the checkpoint; a conflicting override is rejected. Resume with the same Kai revision, data split and training settings, using a new output directory. If the new session has a time limit, add `--time-limit` again and set the destination with `KAI_HF_REPO` or `--hf-repo`. See [backup and retry details](docs/time-limits.md).
 
 <a id="loop"></a>
-## LoopRes training (experimental)
+## Loop Transformer: LoopRes
 
 Use `--architecture loopres` to train the 2B [LoopRes architecture](https://arxiv.org/html/2611.31094#A1): the first six layers run once, layers 6–17 run three times with shared weights, and the final six run once. The middle two blocks use attention residuals with learned loop-aware keys and a one-previous-round window. Each token executes 48 layer passes.
 
