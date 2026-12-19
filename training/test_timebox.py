@@ -36,7 +36,8 @@ class BudgetTests(unittest.TestCase):
         for bad in ('-1','0','12:68:00','nan','infinity'):
             with self.assertRaises(ArgumentTypeError):
                 timebox.seconds(bad)
-        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()), patch.dict(os.environ):
+            os.environ.pop('KAI_HF_REPO', None)
             cli.main(['train','cpt','--time-limit','1h','--data','does-not-exist','--output','nothing'])
         with TemporaryDirectory() as td:
             f = Path(td)/'checkpoint.pt'; f.write_bytes(b'example')
@@ -59,6 +60,75 @@ class BudgetTests(unittest.TestCase):
             self.assertEqual(len(hub.calls),1)
             self.assertEqual(json.loads((root/'checkpoint-upload.json').read_text())['revision'],'fake-commit')
 
+    def test_completion_failure_keeps_summary_and_checkpoint(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            checkpoint = root / 'checkpoint.pt'
+            checkpoint.write_bytes(b'completed-checkpoint')
+            expected = {'step': 3, 'checkpoint_sha256': 'fixture'}
+            (root / 'summary.json').write_text(json.dumps(expected), encoding='utf-8')
+            with patch.object(timebox, 'upload', side_effect=ConnectionError), self.assertRaises(ConnectionError):
+                timebox.complete(root, 'org/private', 3)
+            self.assertEqual(checkpoint.read_bytes(), b'completed-checkpoint')
+            self.assertEqual(json.loads((root / 'summary.json').read_text()), expected)
+            receipt = json.loads((root / 'backup.json').read_text())
+            self.assertEqual((receipt['status'], receipt['step']), ('upload_unverified', 3))
+            self.assertNotIn('remote', receipt)
+            self.assertFalse((root / 'pause.json').exists())
+
+    def test_dry_run_rejects_explicit_upload_options(self):
+        with patch.dict(os.environ, KAI_HF_REPO='org/default'), redirect_stderr(io.StringIO()):
+            for flags in (['--hf-repo', 'org/private'], ['--time-limit', '100s'],
+                          ['--upload-buffer', '10s']):
+                with self.subTest(flags=flags), self.assertRaises(SystemExit), patch.object(
+                        timebox, 'private_api', side_effect=AssertionError):
+                    cli.main(['train', 'sft', '--data', 'unused', '--dry-run', *flags])
+
+    @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers','peft')), 'needs training dependencies')
+    def test_ordinary_training_backup_opt_in_and_precedence(self):
+        import torch
+        from .test_sft import tiny_model
+
+        with TemporaryDirectory() as td, ExitStack() as stack:
+            root = Path(td)
+            tiny_model(root / 'tiny')
+            console = stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(patch.dict(os.environ, HF_HUB_OFFLINE='1'))
+            os.environ.pop('KAI_HF_REPO', None)
+            cli.main(['prepare','sft','--output',str(root/'split')])
+            base = ['train', 'sft', '--device', 'cpu', '--model', str(root/'tiny'),
+                    '--data', str(root/'split'), '--gradient-accumulation', '1', '--max-steps', '1']
+            hub = Hub()
+            api = stack.enter_context(patch.object(timebox, 'private_api', return_value=hub))
+            cli.main([*base, '--output', str(root/'local')])
+            self.assertFalse((root/'local/backup.json').exists())
+            api.assert_not_called()
+            with patch.dict(os.environ, KAI_HF_REPO='org/env'):
+                cli.main([*base, '--dry-run'])
+                cli.main([*base, '--no-hf-upload', '--output', str(root/'disabled')])
+                cli.main(['smoke', '--device', 'cpu', '--model', str(root/'tiny'),
+                          '--output', str(root/'smoke')])
+                api.assert_not_called()
+                for name in ('disabled', 'smoke'):
+                    self.assertFalse((root/name/'backup.json').exists())
+                cli.main([*base, '--output', str(root/'env')])
+                cli.main([*base, '--output', str(root/'explicit'), '--hf-repo', 'org/explicit'])
+            cli.main([*base, '--output', str(root/'flag'), '--hf-repo', 'org/flag'])
+            self.assertEqual([call['repo_id'] for call in hub.calls],
+                             ['org/env','org/explicit','org/flag'])
+            for folder, repo in [('env','org/env'),('explicit','org/explicit'),('flag','org/flag')]:
+                run = root/folder
+                self.assertFalse((run/'pause.json').exists())
+                receipt = json.loads((run/'backup.json').read_text())
+                self.assertEqual((receipt['status'],receipt['step']), ('completed_uploaded',1))
+                self.assertEqual((receipt['remote']['repo'],receipt['remote']['revision']), (repo,'fake-commit'))
+                self.assertEqual(receipt['remote']['bytes'], (run/'checkpoint.pt').stat().st_size)
+                checkpoint = torch.load(run/'checkpoint.pt', weights_only=True, map_location='cpu')
+                self.assertEqual(checkpoint['step'],1)
+                self.assertEqual(json.loads((run/'summary.json').read_text())['step'],1)
+            self.assertEqual(json.loads(console.getvalue().splitlines()[-1]),
+                             json.loads((root/'flag/summary.json').read_text()))
+
     @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers','peft')), 'needs training dependencies')
     def test_real_update_upload_once_and_exact_resume(self):
         import torch
@@ -66,6 +136,8 @@ class BudgetTests(unittest.TestCase):
         with TemporaryDirectory() as td, ExitStack() as st:
             root=Path(td); tiny_model(root/'tiny')
             st.enter_context(redirect_stdout(io.StringIO()))
+            st.enter_context(patch.dict(os.environ))
+            os.environ.pop('KAI_HF_REPO', None)
             cli.main(['prepare','sft','--output',str(root/'split')])
             base=['train','sft','--device','cpu','--model',str(root/'tiny'),'--data',str(root/'split'),
                   '--gradient-accumulation','1','--max-steps','2']
@@ -92,8 +164,43 @@ class BudgetTests(unittest.TestCase):
             for k in a['full']:
                 torch.testing.assert_close(a['full'][k],b['full'][k],rtol=0,atol=0)
 
+    @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers','peft')), 'needs training dependencies')
+    def test_rl_completion_uploads_but_no_signal_does_not(self):
+        from . import rl
+        from .test_sft import tiny_model
+        from .test_kaggle_chain import two_answer_snapshot
+
+        with TemporaryDirectory() as td, ExitStack() as stack:
+            root = Path(td)
+            model = root / 'model'
+            tiny_model(model)
+            two_answer_snapshot(model)
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(patch.dict(os.environ, HF_HUB_OFFLINE='1'))
+            os.environ.pop('KAI_HF_REPO', None)
+            cli.main(['prepare','sft','--output',str(root/'dialogs')])
+            cli.main(['prepare','rl','--smoke','--output',str(root/'tasks')])
+            cli.main(['train','sft','--device','cpu','--model',str(model),'--data',str(root/'dialogs'),
+                      '--architecture','loop','--architecture-layers','0,1','--output',str(root/'teacher'),
+                      '--gradient-accumulation','1','--max-steps','1'])
+            common = ['train','rl','--device','cpu','--model',str(model),'--data',str(root/'tasks'),
+                      '--init-full',str(root/'teacher'),'--hf-repo','org/private','--max-new-tokens','6',
+                      '--group-size','64','--max-steps','1']
+            hub = Hub()
+            stack.enter_context(patch.object(timebox,'private_api',return_value=hub))
+            cli.main([*common,'--output',str(root/'rl')])
+            self.assertEqual(len(hub.calls),1)
+            receipt = json.loads((root/'rl/backup.json').read_text())
+            self.assertEqual((receipt['status'],receipt['step']),('completed_uploaded',1))
+            self.assertGreater(json.loads((root/'rl/summary.json').read_text())['policy_tokens_this_run'],0)
+            with patch.object(rl,'rollout',return_value=[]), self.assertRaisesRegex(RuntimeError,'No mixed-reward'):
+                cli.main([*common,'--output',str(root/'no-signal')])
+            self.assertEqual(len(hub.calls),1)
+            self.assertFalse((root/'no-signal/backup.json').exists())
+            self.assertEqual(json.loads((root/'no-signal/summary.json').read_text())['status'],'no_signal')
+
     @unittest.skipUnless(os.environ.get('GITHUB_ACTIONS') == 'true', 'requires a runner allowing Gloo sockets')
-    def test_real_ddp_workers_stop_together_one_upload(self):
+    def test_real_ddp_only_rank_zero_uploads_at_pause_or_completion(self):
         from .test_sft import tiny_model
         with TemporaryDirectory() as td:
             root = Path(td)
@@ -112,10 +219,11 @@ class BudgetTests(unittest.TestCase):
                 class Hub:
                     def upload_file(self, **kw):
                         assert os.environ['RANK'] == '0'
-                        Path('unique-upload').open('x').close()
+                        self.checkpoint = Path(kw['path_or_fileobj'])
+                        self.checkpoint.with_name('unique-upload').open('x').close()
                         return SimpleNamespace(oid='test')
                     def get_paths_info(self, repo, paths, **kw):
-                        return [SimpleNamespace(path=paths[0],size=Path('out/checkpoint.pt').stat().st_size)]
+                        return [SimpleNamespace(path=paths[0],size=self.checkpoint.stat().st_size)]
                 b.private_api = lambda repo: Hub()
                 update = train.update
                 def clocked(*args, **kwargs):
@@ -125,16 +233,23 @@ class BudgetTests(unittest.TestCase):
                 train.update = clocked
                 train.main(sys.argv[1:], stage='sft')
             """))
-            proc = subprocess.run([sys.executable,'-m','torch.distributed.run','--standalone','--nproc-per-node=2',
-                str(worker),'--ddp','--device','cpu','--model','tiny','--data','data','--output','out',
-                '--time-limit','100','--upload-buffer','10','--hf-repo','org/private',
-                '--gradient-accumulation','1','--max-steps','2'],cwd=root,env={
-                    **os.environ,'HF_HUB_OFFLINE':'1','OMP_NUM_THREADS':'1',
-                    'PYTHONPATH':str(Path(__file__).resolve().parents[1])
-                },capture_output=True,text=True,timeout=180)
-            self.assertEqual(proc.returncode,0,(proc.stdout+proc.stderr)[-3000:])
-            self.assertTrue((root/'unique-upload').is_file())
-            self.assertEqual(json.loads((root/'out/pause.json').read_text())['step'],1)
+            for name, budget, receipt_file, status, step in (
+                    ('paused', ['--time-limit','100','--upload-buffer','10'],
+                     'pause.json', 'paused_uploaded', 1),
+                    ('completed', [], 'backup.json', 'completed_uploaded', 2)):
+                with self.subTest(name=name):
+                    proc = subprocess.run([sys.executable, '-m', 'torch.distributed.run',
+                        '--standalone', '--nproc-per-node=2', str(worker), '--ddp', '--device', 'cpu',
+                        '--model', 'tiny', '--data', 'data', '--output', name, *budget,
+                        '--hf-repo','org/private', '--gradient-accumulation','1', '--max-steps','2'],
+                        cwd=root, env={**os.environ, 'HF_HUB_OFFLINE':'1', 'OMP_NUM_THREADS':'1',
+                                       'PYTHONPATH':str(Path(__file__).resolve().parents[1])},
+                        capture_output=True, text=True, timeout=180)
+                    self.assertEqual(proc.returncode,0,(proc.stdout+proc.stderr)[-3000:])
+                    self.assertTrue((root/name/'unique-upload').is_file())
+                    receipt = json.loads((root/name/receipt_file).read_text())
+                    self.assertEqual((receipt['status'],receipt['step']),(status,step))
+                    self.assertEqual((root/name/'summary.json').exists(), name=='completed')
 
 
 if __name__=='__main__':

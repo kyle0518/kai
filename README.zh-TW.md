@@ -25,6 +25,15 @@ uv pip install --torch-backend=auto -r requirements.txt
 ./kai doctor
 ```
 
+**選用：自動備份到 Hugging Face。** 先建立私人模型 repo，用有寫入權限的帳號／token 登入，再在同一個 shell 設一次目的地：
+
+```bash
+hf auth login
+export KAI_HF_REPO=OWNER/PRIVATE_MODEL_REPO
+```
+
+之後 CPT、SFT、RL、QAT 正常完成時會自動備份 `checkpoint.pt`。只登入、不指定 repo 不會上傳；單次不想上傳就加 `--no-hf-upload`。
+
 ### 2. 準備資料
 
 建立 `data/zh-tw/raw/`，放入至少兩份不同來源的 UTF-8 書籍或文章，一本或一篇一個 `.txt` 檔。在專案根目錄執行：
@@ -62,7 +71,8 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epoch
 | `--mtp`／`--no-mtp` | 關閉（`--no-mtp`） | 加 `--mtp` 開啟輔助預測；要明確關閉就加 `--no-mtp`。見 [MTP 開關](docs/mtp.zh-TW.md)。 |
 | `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。 |
 | `--nproc` | 不設定，不啟用 DDP | 兩卡皆放得下完整模型與優化器時，可加 `--nproc 2`。需要兩卡合在一起才放得下，改用[雙卡分層](docs/multi-gpu.md)。 |
-| `--time-limit`／`--hf-repo` | 不設定，不計時也不上傳 | `--time-limit 4h --hf-repo OWNER/PRIVATE_MODEL_REPO` 從指令啟動時計時，到期前備份 checkpoint 到已建立的私人 repo。見[限時訓練](docs/time-limits.md)。 |
+| `--hf-repo` | 用 `KAI_HF_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
+| `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `KAI_HF_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](docs/time-limits.md)。 |
 | `--upload-buffer` | 有設限時時，取 `15m` 和總時間 `20%` 中較短者 | `--upload-buffer 20m` 會預留最後 20 分鐘存檔與上傳。 |
 
 CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再乘卡數。實際 token 數看 `metrics.jsonl`。
@@ -71,7 +81,7 @@ CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再
 
 #### 從 Hugging Face 拉回 checkpoint
 
-限時備份成功後，checkpoint 會在私人模型 repo 的 `kai-checkpoints/<備份 ID>/checkpoint.pt`。用 `runs/cpt/pause.json`（或終端印出的備份收據）中 `remote.repo`、`remote.path`、`remote.revision` 的值，換掉下面的範例。尚未登入時先執行 `hf auth login`。
+備份成功後，checkpoint 在私人模型 repo 的 `kai-checkpoints/<備份 ID>/checkpoint.pt`。用 `runs/cpt/backup.json`（正常結束）、`runs/cpt/pause.json`（限時暫停）或終端收據中的 `remote.repo`、`remote.path`、`remote.revision` 換掉範例值。尚未登入時先執行 `hf auth login`。
 
 Hugging Face 檔案網址：`https://huggingface.co/OWNER/PRIVATE_MODEL_REPO/blob/HUB_COMMIT_SHA/kai-checkpoints/BACKUP_ID/checkpoint.pt`
 
@@ -85,7 +95,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed
   --resume "runs/restored/$CKPT"
 ```
 
-續跑請用原本的 Kai 版本、底模、資料切分和訓練設定，輸出換成新目錄。若新一輪也需要限時備份，重新加上 `--time-limit` 和 `--hf-repo`。 [限時備份與故障重試](docs/time-limits.md)
+續跑請用原本的 Kai 版本、底模、資料切分和訓練設定，輸出換成新目錄。若新一輪也有時限，重新加上 `--time-limit`，並用 `KAI_HF_REPO` 或 `--hf-repo` 指定目的地。 [限時備份與故障重試](docs/time-limits.md)
 
 ## 操作指南
 

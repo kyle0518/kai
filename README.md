@@ -25,6 +25,15 @@ uv pip install --torch-backend=auto -r requirements.txt
 ./kai doctor
 ```
 
+**Optional: back up to Hugging Face.** Create a private model repo, authenticate with write access, then set the destination once per shell:
+
+```bash
+hf auth login
+export KAI_HF_REPO=OWNER/PRIVATE_MODEL_REPO
+```
+
+Successful CPT, SFT, RL and QAT runs then back up `checkpoint.pt` automatically. Signing in alone never uploads anything. Add `--no-hf-upload` to skip one run.
+
 ### 2. Prepare your data
 
 Create `data/zh-tw/raw/` and put at least two independent UTF-8 books or articles there, one `.txt` file each. From the repository root, run:
@@ -62,7 +71,8 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epoch
 | `--mtp` / `--no-mtp` | Off (`--no-mtp`) | Add `--mtp` to also predict the token two positions ahead, or `--no-mtp` to explicitly keep it off. [MTP settings](docs/mtp.md). |
 | `--mtp-weight` | `0.3` when MTP is on | `--mtp --mtp-weight 0.1` reduces the auxiliary loss weight. |
 | `--nproc` | Unset (no DDP) | With two visible GPUs, add `--nproc 2` if each card fits a replica. Otherwise see [two-GPU layer splitting](docs/multi-gpu.md). |
-| `--time-limit` / `--hf-repo` | Unset (no timer or upload) | `--time-limit 4h --hf-repo OWNER/PRIVATE_MODEL_REPO` starts the clock at launch and backs up the checkpoint to an existing private repo before time runs out. See [timed runs](docs/time-limits.md). |
+| `--hf-repo` | `KAI_HF_REPO` if set; otherwise no uploads | `--hf-repo OWNER/PRIVATE_MODEL_REPO` enables the final backup and overrides the shell setting. |
+| `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `KAI_HF_REPO` or `--hf-repo`. See [timed runs](docs/time-limits.md). |
 | `--upload-buffer` | With a timer, the smaller of 15 minutes and 20% of the time limit | `--upload-buffer 20m` reserves 20 minutes for saving and uploading. |
 
 With full CPT windows, the default batch and accumulation give about 32K supervised tokens per update on one GPU. With DDP, multiply by the number of GPUs. Actual counts appear in `metrics.jsonl`.
@@ -71,7 +81,7 @@ Read `runs/cpt/metrics.jsonl` for progress and `runs/cpt/summary.json` for valid
 
 #### Restore a checkpoint from Hugging Face
 
-A successful timed backup lands at `kai-checkpoints/<backup ID>/checkpoint.pt` in your private model repo. Replace the values below with `remote.repo`, `remote.path` and `remote.revision` from `runs/cpt/pause.json` or the receipt printed in the terminal. Run `hf auth login` if you are not already authenticated.
+A successful backup lands at `kai-checkpoints/<backup ID>/checkpoint.pt` in your private model repo. Use `remote.repo`, `remote.path` and `remote.revision` from `runs/cpt/backup.json` (finished run), `runs/cpt/pause.json` (timed pause), or the terminal receipt. Run `hf auth login` if you are not already authenticated.
 
 Hub file URL: `https://huggingface.co/OWNER/PRIVATE_MODEL_REPO/blob/HUB_COMMIT_SHA/kai-checkpoints/BACKUP_ID/checkpoint.pt`
 
@@ -85,7 +95,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed
   --resume "runs/restored/$CKPT"
 ```
 
-Resume with the same Kai revision, base model, data split and training settings, using a new output directory. For another timed backup, pass `--time-limit` and `--hf-repo` again. See [backup and retry details](docs/time-limits.md).
+Resume with the same Kai revision, base model, data split and training settings, using a new output directory. If the new session has a time limit, add `--time-limit` again and set the destination with `KAI_HF_REPO` or `--hf-repo`. See [backup and retry details](docs/time-limits.md).
 
 ## Guides
 

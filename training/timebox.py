@@ -1,4 +1,4 @@
-"""Opt-in wall-clock training budget and private Hub backup of one resumable checkpoint."""
+"""Opt-in private Hub backup of a resumable checkpoint, with an optional training timer."""
 from __future__ import annotations
 
 import argparse
@@ -12,6 +12,7 @@ from time import monotonic
 from uuid import uuid4
 
 ORIGIN = 'KAI_SCRIPT_START_MONOTONIC'
+REPO_ENV = 'KAI_HF_REPO'
 REPO = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}')
 
 
@@ -29,22 +30,34 @@ def seconds(raw):
 
 
 def add_options(p):
-    p.add_argument('--time-limit', type=seconds, metavar='4h', help='wall time from command startup; requires --hf-repo')
+    p.add_argument('--time-limit', type=seconds, metavar='4h', help='wall time from command startup; requires a private Hub repo')
     p.add_argument('--upload-buffer', type=seconds, metavar='15m', help='reserve for saving and uploading (default: min(15m, 20%% of limit))')
-    p.add_argument('--hf-repo', metavar='OWNER/PRIVATE_MODEL_REPO', help='existing private Hugging Face model repository for timed backups')
+    p.add_argument('--hf-repo', metavar='OWNER/PRIVATE_MODEL_REPO',
+                   help='back up to this private Hugging Face model repo (overrides KAI_HF_REPO)')
+    p.add_argument('--no-hf-upload', action='store_true',
+                   help='ignore KAI_HF_REPO and do not back up this run')
 
 
 def configure(p, args, started):
+    if args.hf_repo is not None and args.no_hf_upload:
+        p.error('--hf-repo and --no-hf-upload are mutually exclusive')
+    if args.dry_run and any(v is not None for v in (args.time_limit, args.upload_buffer, args.hf_repo)):
+        p.error('Hub backup and time limits require an actual training run, not --dry-run')
+    repo = None
+    if not args.no_hf_upload and not args.dry_run:
+        repo = args.hf_repo if args.hf_repo is not None else (os.environ.get(REPO_ENV) or None)
+    if repo is not None and not REPO.fullmatch(repo):
+        p.error('expected OWNER/PRIVATE_MODEL_REPO in --hf-repo or KAI_HF_REPO')
     if args.time_limit is None:
-        if args.upload_buffer is not None or args.hf_repo is not None:
-            p.error('--hf-repo and --upload-buffer require --time-limit')
-        return None
-    if args.dry_run or not args.hf_repo or not REPO.fullmatch(args.hf_repo):
-        p.error('--time-limit needs a training run and --hf-repo OWNER/PRIVATE_MODEL_REPO')
+        if args.upload_buffer is not None:
+            p.error('--upload-buffer requires --time-limit')
+        return repo, None
+    if not repo:
+        p.error('--time-limit needs --hf-repo OWNER/PRIVATE_MODEL_REPO or KAI_HF_REPO')
     reserve = args.upload_buffer if args.upload_buffer is not None else min(900., args.time_limit * .2)
     if reserve >= args.time_limit:
         p.error('--upload-buffer must be shorter than --time-limit')
-    return Budget(started, args.time_limit, reserve, args.hf_repo)
+    return repo, Budget(started, args.time_limit, reserve, repo)
 
 
 def private_api(repo):
@@ -52,7 +65,7 @@ def private_api(repo):
     api = HfApi(endpoint='https://huggingface.co', token=True)
     info = api.repo_info(repo, repo_type='model', timeout=15)
     if info.private is not True:
-        raise ValueError('Timed backup requires an existing PRIVATE model repository. No file uploaded.')
+        raise ValueError('Hub backup requires an existing PRIVATE model repository. No file uploaded.')
     return api
 
 
@@ -76,6 +89,37 @@ def upload(checkpoint, repo, path_in_repo):
 
 def remote_path():
     return f'kai-checkpoints/{uuid4().hex}/checkpoint.pt'
+
+
+def _publish(out, repo, receipt_name, result, *, uploaded_status, elapsed=None):
+    path = out / 'checkpoint.pt'
+    if not path.is_file():
+        raise RuntimeError('Cannot upload a missing checkpoint')
+    receipt = out / receipt_name
+    result.update(status='saved_locally', checkpoint=path.name, remote_path=remote_path())
+
+    def record(**fields):
+        result.update(fields)
+        if elapsed is not None:
+            result['elapsed_seconds'] = elapsed()
+        atomic_json(receipt, result)
+
+    record()
+    try:
+        remote = upload(path, repo, result['remote_path'])
+    except Exception:
+        record(status='upload_unverified')
+        print(f'Hub backup not confirmed. Keep {path}; retry with kai upload-checkpoint.', flush=True)
+        raise
+    record(status=uploaded_status, remote=remote)
+    print(json.dumps(result, ensure_ascii=False), flush=True)
+    return result
+
+
+def complete(out, repo, step):
+    """Back up a completed run without changing its local summary or resume state."""
+    return _publish(out, repo, 'backup.json', dict(step=step, hf_repo=repo),
+                    uploaded_status='completed_uploaded')
 
 
 @dataclass
@@ -106,26 +150,10 @@ class Budget:
         return bool(flag.item())
 
     def pause(self, out, start, step, save, *, already_saved=False):
-        path = out/'checkpoint.pt'
         if not already_saved:
-            save(path)
-        if not path.is_file():
-            raise RuntimeError('Cannot upload a missing checkpoint')
-        receipt = out/'pause.json'
-        result = dict(status='saved_locally', start_step=start, step=step, elapsed_seconds=self.elapsed(),
-                      checkpoint='checkpoint.pt', remote_path=remote_path(), **self.info())
-        atomic_json(receipt, result)
-        try:
-            remote = upload(path, self.repo, result['remote_path'])
-        except Exception:
-            result.update(status='upload_unverified', elapsed_seconds=self.elapsed())
-            atomic_json(receipt, result)
-            print(f'Hub backup not confirmed. Keep {path}; retry with kai upload-checkpoint.', flush=True)
-            raise
-        result.update(status='paused_uploaded', elapsed_seconds=self.elapsed(), remote=remote)
-        atomic_json(receipt, result)
-        print(json.dumps(result, ensure_ascii=False), flush=True)
-        return result
+            save(out / 'checkpoint.pt')
+        return _publish(out, self.repo, 'pause.json', dict(start_step=start, step=step, **self.info()),
+                        uploaded_status='paused_uploaded', elapsed=self.elapsed)
 
 
 def retry(argv):

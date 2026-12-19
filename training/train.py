@@ -368,9 +368,10 @@ def train(args, stack):
         group = distributed.Group.open(args.device, stack)
     lead = group is None or group.rank == 0
     budget = getattr(args, 'budget', None)
-    if lead and budget:
+    backup_repo = getattr(args, 'backup_repo', None)
+    if lead and backup_repo:
         from .timebox import private_api
-        private_api(budget.repo)
+        private_api(backup_repo)
     if not args.dry_run:
         if args.output.exists() or args.output.is_symlink():
             raise FileExistsError('Use a new output directory; never overwrite previous runs')
@@ -487,6 +488,8 @@ def train(args, stack):
                 versions={name: version(name) for name in ('torch', 'transformers', 'peft', 'accelerate')})
     if budget:
         info['budget'] = budget.info()
+    if backup_repo:
+        info['hf_backup_repo'] = backup_repo
     if lead:
         write_json(out / 'run.json', info)
         print(json.dumps(hardware), flush=True)
@@ -583,6 +586,9 @@ def train(args, stack):
     summary = dict(start_step=start, step=step, supervised_tokens_this_run=tokens, **artifact,
                    validation_loss_before=before, validation_loss_after=after)
     write_json(out / 'summary.json', summary)
+    if backup_repo:
+        from .timebox import complete
+        complete(out, backup_repo, step)
     print(json.dumps(summary), flush=True)
     return summary
 
@@ -628,7 +634,7 @@ def main(argv=None, *, stage=None, prog=None):
     if args.max_length is None:
         args.max_length = TPU_MAX_LENGTH if args.device == 'tpu' else LOCAL_MAX_LENGTH
     resolve_split(p, args)
-    args.budget = configure(p, args, started)
+    args.backup_repo, args.budget = configure(p, args, started)
     if not math.isfinite(args.mtp_weight) or args.mtp_weight <= 0:
         p.error('--mtp-weight must be finite and positive')
     if args.mtp and (args.method != 'full' or args.device == 'tpu'):
