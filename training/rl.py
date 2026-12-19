@@ -319,7 +319,7 @@ def run(args):
 
 
 def main(argv=None, *, prog=None):
-    from .arguments import add_runtime
+    from .arguments import add_runtime, check_model_split
     from .timebox import configure, origin
     started = origin(perf_counter())
 
@@ -335,6 +335,7 @@ def main(argv=None, *, prog=None):
                           ('validation-prompts', 32)]:
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
+    check_model_split(p, args, full=args.init_full is not None)
     args.backup_repo, args.budget = configure(p, args, started)
     if args.learning_rate is None:
         args.learning_rate = full.LR['rl'] if args.init_full else 1e-6

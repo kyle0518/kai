@@ -25,7 +25,7 @@ STAGE_LR = full.LR
 ADAPTER_LR = {'cpt': 5e-5, 'sft': 1e-4, 'rl': 1e-6, 'qat': 5e-6}
 DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None, method='full', rank=None, alpha=None,
                 learning_rate=None, stage='sft', group_size=None, max_new_tokens=None,
-                from_kernel=None, from_dataset=None, seed=42, evaluate=False, install_dependencies=True,
+                from_kernel=None, from_dataset=None, seed=42, evaluate=False, install_dependencies=True, split_model=False,
                 architecture=None, architecture_layers=None, loop_repeats=None, loop_init=None, moe_experts=None,
                 **POSITIVE, **dict.fromkeys((*PATHS, *OPTIONAL_POSITIVE)))
 
@@ -51,6 +51,10 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     if cfg['method'] not in ('full', 'rslora', 'lora'):
         raise ValueError('method must be full, rslora or lora')
     whole = cfg['method'] == 'full'
+    if type(cfg['split_model']) is not bool:
+        raise ValueError('split_model must be a boolean')
+    if cfg['split_model'] and (not whole or cfg['device'] != 'cuda'):
+        raise ValueError('--split-model requires CUDA full-parameter training')
     if whole and cfg['architecture'] == 'moe':
         raise ValueError('Full training supports dense/loop; MoE requires --method rslora on CUDA')
     if (whole and cfg['init_adapter']) or (not whole and cfg['init_full']):
@@ -328,6 +332,8 @@ def train_job(python, cfg, data, out, env):
         if cfg[key]:
             args.extend(('--' + key.replace('_', '-'), cfg[key]))
     execute([python, '-m', module, *args, '--dry-run'], env)
+    if cfg['split_model']:
+        args.append('--split-model')
     for key in ('device', 'max_steps', 'epochs', 'learning_rate', 'save_every', 'seed', 'resume'):
         if cfg[key] is not None:
             args.extend(('--' + key.replace('_', '-'), cfg[key]))

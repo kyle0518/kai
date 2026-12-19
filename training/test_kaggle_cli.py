@@ -52,6 +52,7 @@ class BuildTests(unittest.TestCase):
         plan = self.read('kai-plan.json')
         self.assertEqual(plan['job']['max_steps'], 1)
         self.assertEqual(plan['job']['method'], 'full')
+        self.assertFalse(plan['job']['split_model'])
         self.assertIsNone(plan['job']['rank'])
         self.assertIsNone(plan['job']['alpha'])
         self.assertEqual(plan['job']['output'], '/kaggle/working/kai-gpu-smoke')
@@ -106,11 +107,26 @@ class BuildTests(unittest.TestCase):
         self.assertIn('training/architecture.py', plan['code_files'])
         self.assertIn('training/architecture_config.py', plan['code_files'])
 
+    def test_model_split_is_an_explicit_kaggle_setting(self):
+        from . import kaggle_job
+        self.build('--split-model')
+        cfg = self.read('kai-plan.json')['job']
+        self.assertTrue(cfg['split_model'])
+        for split in (True, False):
+            with self.subTest(split=split), patch.object(kaggle_job, 'execute') as run:
+                with self.assertRaisesRegex(RuntimeError, 'did not write expected outputs'):
+                    kaggle_job.train_job('python', {**cfg, 'split_model': split},
+                                         self.root / 'data', self.root / 'out', {})
+                preflight, launch = [call.args[0] for call in run.call_args_list]
+                self.assertNotIn('--split-model', preflight)
+                self.assertEqual('--split-model' in launch, split)
+
     def test_refuse_inconsistent_settings(self):
         for args in (('--device', 'tpu', '--accelerator', 'NvidiaTeslaT4'),
                      ('--device', 'tpu', '--architecture', 'moe'),
                      ('--architecture', 'loop', '--architecture-layers', '8,11'),
                      ('--device', 'tpu', '--evaluate'),
+                     ('--device', 'tpu', '--split-model'), ('--method', 'lora', '--split-model'),
                      ('--mode', 'train'),
                      ('--rank', '4'), ('--loop-init', 'damped'), ('--architecture', 'moe'),
                      ('--model', '/kaggle/input/qwen'),

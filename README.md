@@ -4,7 +4,7 @@
 
 [![Training tests](https://github.com/kyle0518/kai/actions/workflows/training.yml/badge.svg?branch=main)](https://github.com/kyle0518/kai/actions/workflows/training.yml)　**English** · [繁體中文](README.zh-TW.md)
 
-[Quick start](#quick-start) · [Guides](#guides)
+[Quick start](#quick-start) · [Detailed guides](#detailed-guides)
 
 The default starting point is the **text backbone of [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)**. Use your own books to adapt the model to a writing style, or reviewed conversations to teach it how to answer. Compare the result against the unchanged base model before exporting it to [llama.cpp](https://github.com/ggml-org/llama.cpp). This repository contains the tooling, not a pretrained Kai checkpoint or corpus.
 
@@ -70,7 +70,8 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epoch
 | `--resume` | Unset (new run) | Add `--resume runs/cpt/checkpoint.pt` and replace `--output` with a new directory. |
 | `--mtp` / `--no-mtp` | Off (`--no-mtp`) | Add `--mtp` to also predict the token two positions ahead, or `--no-mtp` to explicitly keep it off. [MTP settings](docs/mtp.md). |
 | `--mtp-weight` | `0.3` when MTP is on | `--mtp --mtp-weight 0.1` reduces the auxiliary loss weight. |
-| `--nproc` | Unset (no DDP) | With two visible GPUs, add `--nproc 2` if each card fits a replica. Otherwise see [two-GPU layer splitting](docs/multi-gpu.md). |
+| `--split-model` | Off; training uses one GPU | Add `--split-model` to spread one full model over the first two visible GPUs when it does not fit on one. |
+| `--nproc` | Unset (no DDP) | Add `--nproc 2` to use one complete replica per GPU for higher throughput. Do not combine with `--split-model`. See [multi-GPU options](docs/multi-gpu.md). |
 | `--hf-repo` | `KAI_HF_REPO` if set; otherwise no uploads | `--hf-repo OWNER/PRIVATE_MODEL_REPO` enables the final backup and overrides the shell setting. |
 | `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `KAI_HF_REPO` or `--hf-repo`. See [timed runs](docs/time-limits.md). |
 | `--upload-buffer` | With a timer, the smaller of 15 minutes and 20% of the time limit | `--upload-buffer 20m` reserves 20 minutes for saving and uploading. |
@@ -97,17 +98,19 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed
 
 Resume with the same Kai revision, base model, data split and training settings, using a new output directory. If the new session has a time limit, add `--time-limit` again and set the destination with `KAI_HF_REPO` or `--hf-repo`. See [backup and retry details](docs/time-limits.md).
 
-## Guides
+<a id="guides"></a>
+## Detailed guides
 
-For a custom CUDA build or an existing PyTorch environment, see [environment setup](docs/environment.md).
-
-| I want to… | Start here |
+| Topic | Details |
 | --- | --- |
-| Prepare books, conversations or exact-answer tasks | [Data formats and splits](docs/data-formats.md) |
-| Choose a stage, resume a run, or export and test GGUF | [Training and CPU export](docs/training-stages.zh-TW.md) |
-| Fit the model across two GPUs or train faster with replicas | [Layer splitting vs. DDP](docs/multi-gpu.md) |
-| Save a checkpoint before my GPU allocation ends | [Timed runs and private backups](docs/time-limits.md) |
-| Compare a candidate with its base model | [Evaluation protocol](docs/stages/04-evaluation.md) |
+| Environment | [GPU Linux, uv and CUDA wheels](docs/environment.md) |
+| Data | [Text cleanup, conversation format and train/validation splits](docs/data-formats.md) |
+| Training stages | [CPT](docs/training-stages.zh-TW.md#cpt) · [SFT](docs/training-stages.zh-TW.md#sft) · [RL](docs/training-stages.zh-TW.md#rl) · [QAT](docs/training-stages.zh-TW.md#qat) (Traditional Chinese) |
+| GPU selection | [Single card, model splitting and DDP](docs/multi-gpu.md) |
+| Optimizer and learning rate | [Defaults by stage, Adafactor, AdamW and Muon](docs/optimizers.md) |
+| Optional auxiliary training | [MTP flags, weight and checkpoint compatibility](docs/mtp.md) |
+| Checkpoints | [Private Hub backup, time limits, retry and restore](docs/time-limits.md) |
+| Evaluation and deployment | [Evaluation protocol](docs/stages/04-evaluation.md) · [GGUF export and CPU acceptance](docs/training-stages.zh-TW.md#cpu) (Traditional Chinese) |
 
 For a command's exact options, run `./kai --help` or `./kai train sft --help`. See the [roadmap](ROADMAP.md) for planned work and the [changelog](CHANGELOG.md) for past changes.
 
