@@ -42,11 +42,23 @@ uv pip install --torch-backend=auto -r requirements.txt
 
 ### 3. 啟動訓練
 
+拿切分好的語料做全量正文續訓（CPT）。下面用單卡把訓練集完整跑一輪，不設步數上限。請在可長期保存的磁碟上指定一個新的輸出目錄。
+
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --max-steps 10
+CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epochs 1
 ```
 
-單卡放不下模型時，請見[多卡指南](docs/multi-gpu.md)。若只是想用示範資料確認流程，可改跑 `./kai smoke --output runs/first-step`。
+| 常用參數 | 怎麼設定 |
+| --- | --- |
+| `--epochs`／`--max-steps` | 預設完整跑一輪。要多跑幾輪就調高 `--epochs`；有意提早停才設步數上限。 |
+| `--max-length` | 預設 512 tokens。要學更長的上下文且顯存足夠時調高；若中間運算爆顯存則先調低。 |
+| `--batch-size`／`--gradient-accumulation` | 預設每卡 `1`、累積 `16` 次。先從每卡 `1` 開始，再用累積次數調整每次更新的批次；DDP 要再乘卡數。 |
+| `--learning-rate` | 全量 CPT 預設 `3e-4`。第一次先沿用，改動時用驗證集 loss 比較。 |
+| `--save-every`／`--resume` | 預設每 50 次更新和結束時寫入 `checkpoint.pt`。續跑時傳入該檔，並用新的 `--output` 目錄。 |
+| `--mtp`／`--no-mtp` | 預設關閉。`--mtp` 會一起訓練輔助預測頭；續跑需維持同樣設定。見 [MTP 說明](docs/mtp.md)。 |
+| `--nproc` | 每卡都放得下完整模型和優化器時才用 DDP。要兩張卡合起來才放得下，請用[雙卡分層](docs/multi-gpu.md)。 |
+
+訓練進度看 `runs/cpt/metrics.jsonl`，訓練前後的驗證 loss 看 `runs/cpt/summary.json`。GPU 有使用時限時，可參考[限時訓練與 checkpoint 備份](docs/time-limits.md)。
 
 ## 操作指南
 

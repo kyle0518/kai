@@ -14,12 +14,11 @@ D="$PWD/work"
 RIGHTS='改成你的資料來源、版本與訓練許可'
 ./kai clean --input data/zh-tw/raw --output data/books.jsonl --manifest data/books-clean.json
 ./kai prepare cpt --input data/books.jsonl --license "$RIGHTS" --output data/cpt
-./kai train cpt --data data/cpt --dry-run
 ./kai train cpt --data data/cpt --output "$D/runs/cpt" \
-  --max-length 512 --batch-size 1 --gradient-accumulation 4 --max-steps 100
+  --epochs 1
 ```
 
-`clean` 去除頁碼等非正文段落，請抽查丟棄原因。已有 JSONL 可跳過清洗：每行含 `doc_id`、`text`；同一本書分章時都給相同的 `family_id`，避免混進驗證集。100 步是示例上限，不表示整批資料已訓練完；請以實際 tokens 與獨立驗證為準。
+`clean` 去除頁碼等非正文段落，請抽查丟棄原因。已有 JSONL 可跳過清洗：每行含 `doc_id`、`text`；同一本書分章時都給相同的 `family_id`，避免混進驗證集。指令會完整訓練一輪。若要調整序列長度、批次、學習率或多卡配置，見[常用參數](../README.zh-TW.md#3-啟動訓練)。
 
 <a id="sft"></a>
 ## 02 · SFT：用示範教模型怎麼回答
