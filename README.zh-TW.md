@@ -33,13 +33,16 @@ uv pip install --torch-backend=auto -r requirements.txt
 ./kai clean --output data/corpus.jsonl
 ```
 
-### 3. 啟動訓練
-
-先切分清理後的語料，再做正文續訓。請把 `--license` 的範例文字換成實際的資料來源、版本與訓練許可。
+切分清理後的語料。請將 `--license` 的範例文字換成實際的資料來源、版本與訓練許可。
 
 ```bash
 ./kai prepare cpt --input data/corpus.jsonl --output data/cpt \
   --license '換成你的資料來源、版本和訓練許可'
+```
+
+### 3. 啟動訓練
+
+```bash
 CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --max-steps 10
 ```
 
