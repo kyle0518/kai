@@ -90,9 +90,11 @@ def bucketed_rollout(model, tokenizer, prompt, device, budget, *, sample):
     return tokens[len(prompt):]
 
 
-def evaluate(model, tok, data, device, budget):
+def evaluate(model, tok, data, device, budget, clock=None):
     good = ended = 0
     for prompt, expected in data:
+        if clock and clock.due():
+            return None
         answer = rollout(model, tok, prompt, device, budget, sample=False)
         reward, terminal = score(tok, answer, expected)
         good += reward
@@ -137,6 +139,10 @@ def policy_step(model, optimizer, scaler, prompt, samples, rewards, pad, device)
 
 
 def run(args):
+    budget = getattr(args, 'budget', None)
+    if budget:
+        from .timebox import private_api
+        private_api(budget.repo)
     data, out = args.data, args.output
     manifest = prepare_stage.verify(data, 'rl')
     args.revision = qwen.revision_for(args.model, args.revision)
@@ -208,12 +214,24 @@ def run(args):
     out.mkdir(parents=True)
     sft.write_json(out / 'run.json', dict(
         signature=signature, hardware=hardware, start_step=start, epochs=args.epochs,
-        max_steps=args.max_steps, manifest=manifest, versions={
+        max_steps=args.max_steps, manifest=manifest, **({'budget': budget.info()} if budget else {}), versions={
             name: version(name) for name in ('torch', 'transformers', 'peft', 'accelerate')}))
-    before = evaluate(model, tok, valid, device, args.max_new_tokens)
-    print(json.dumps(dict(step=start, validation=before)), flush=True)
-    attempts, skipped, tokens = offset, 0, 0
+    attempts, skipped, tokens, longest_attempt = offset, 0, 0, 0.
     saved_attempt = None
+
+    def pause_if_due(estimate=0.):
+        if budget and budget.due(estimate):
+            budget.pause(out, start, step, lambda path: sft.checkpoint(path, signature, step, model, optimizer,
+                         scaler, extra={'attempts': attempts}), already_saved=saved_attempt == attempts)
+            return True
+        return False
+
+    if pause_if_due():
+        return
+    before = evaluate(model, tok, valid, device, args.max_new_tokens, clock=budget)
+    if pause_if_due():
+        return
+    print(json.dumps(dict(step=start, validation=before)), flush=True)
     with (out / 'metrics.jsonl').open('x', encoding='utf-8') as log:
         for epoch in range(offset // len(train), args.epochs):
             order = list(range(len(train)))
@@ -221,12 +239,17 @@ def run(args):
             for position, index in enumerate(order):
                 if epoch * len(train) + position < offset:
                     continue
+                if pause_if_due(longest_attempt):
+                    return
                 began = perf_counter()
                 prompt, expected = train[index]
                 # Seed by attempt (not update) so skipped groups also replay identically.
                 torch.manual_seed((args.seed + attempts) % (2**63))
-                samples = [rollout(model, tok, prompt, device, args.max_new_tokens, sample=True)
-                           for _ in range(args.group_size)]
+                samples = []
+                for _ in range(args.group_size):
+                    if pause_if_due():
+                        return  # Partial sampling group did not change weights or the resume cursor.
+                    samples.append(rollout(model, tok, prompt, device, args.max_new_tokens, sample=True))
                 results = [score(tok, answer, expected) for answer in samples]
                 rewards, ended = zip(*results)
                 attempts += 1
@@ -248,6 +271,7 @@ def run(args):
                                        scaler, extra={'attempts': attempts})
                         saved_attempt = attempts
                 current.update(step=step, seconds=perf_counter() - began)
+                longest_attempt = max(longest_attempt, current['seconds'])
                 if device.type == 'tpu':
                     current['peak_allocated_tpu_bytes'] = torch.accelerator.max_memory_allocated()
                 if device.type == 'cuda':
@@ -257,6 +281,8 @@ def run(args):
                 line = json.dumps(current, allow_nan=False)
                 print(line, file=log, flush=True)
                 print(line, flush=True)
+                if pause_if_due():
+                    return
                 if step == args.max_steps:
                     break
             if step == args.max_steps:
@@ -269,7 +295,10 @@ def run(args):
     if saved_attempt != attempts:
         sft.checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer, scaler,
                        extra={'attempts': attempts})
-    after = evaluate(model, tok, valid, device, args.max_new_tokens)
+    saved_attempt = attempts
+    after = evaluate(model, tok, valid, device, args.max_new_tokens, clock=budget)
+    if pause_if_due():
+        return
     if whole:
         artifact = full.result(out)
     else:
@@ -286,6 +315,8 @@ def run(args):
 
 def main(argv=None, *, prog=None):
     from .arguments import add_runtime
+    from .timebox import configure, origin
+    started = origin(perf_counter())
 
     p = argparse.ArgumentParser(prog=prog, description=__doc__, allow_abbrev=False)
     p.add_argument('--data', type=Path, required=True)
@@ -299,6 +330,7 @@ def main(argv=None, *, prog=None):
                           ('validation-prompts', 32)]:
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
+    args.budget = configure(p, args, started)
     if args.learning_rate is None:
         args.learning_rate = full.LR['rl'] if args.init_full else 1e-6
     if not args.output and not args.dry_run:

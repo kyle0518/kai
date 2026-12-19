@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added opt-in wall-clock limits with a save/upload reserve and private Hugging Face backup of the independent resume checkpoint.
+
 - Added the `./kai` command for setup, GPU diagnostics, data preparation, training, evaluation and CPU export on Linux.
 - Added single-node data parallelism for CPT, SFT and QAT, plus a two-rank smoke test. Two-GPU full-model layer splitting remains available for memory-constrained runs.
 - Moved stage recipes, data schemas and multi-GPU guidance out of the English and Traditional Chinese homepages. The [optional Kaggle guide](docs/kaggle-manual.zh-TW.md) remains available.

@@ -14,13 +14,16 @@ COMMANDS = {
     'smoke': 'run one full dense SFT update using synthetic examples',
     'train': 'train a stage: train {cpt,sft,rl,qat} --data DIR --output NEW_DIR [options]',
     'eval': 'compare a completed run against the base model',
+    'upload-checkpoint': 'retry one checkpoint backup to an explicitly named private Hugging Face repo',
     'export': 'export a completed run to GGUF and test CPU decoding',
 }
 
 
 def smoke(argv):
     from . import prepare_sft, train, qwen
+    from .timebox import add_options
     p = argparse.ArgumentParser(prog='kai smoke', description=COMMANDS['smoke'])
+    add_options(p)
     p.add_argument('--output', type=Path, required=True, help='new directory on persistent storage')
     p.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B; or a local snapshot')
     p.add_argument('--revision')
@@ -37,12 +40,21 @@ def smoke(argv):
         return train.main(['--data', str(data), '--output', str(args.output),
                            '--model', args.model, '--device', args.device, '--max-steps', '1',
                            '--gradient-accumulation', '1', '--save-every', '1',
+                           *[part for key in ('time_limit', 'upload_buffer', 'hf_repo') if getattr(args, key) is not None
+                             for part in ('--'+key.replace('_','-'), str(getattr(args, key)))],
                            *(['--nproc', str(args.nproc)] if args.nproc is not None else []),
                            *(['--revision', args.revision] if args.revision else [])],
                           stage='sft', prog='kai smoke')
 
 
-def main(argv=None):
+def main(argv=None, *, started=None):
+    import os
+    from time import monotonic
+    from .timebox import ORIGIN
+    # A --nproc launcher passes its start to the local torchrun children. Fresh CLI
+    # invocations otherwise get a new budget, including a resumed training session.
+    if 'LOCAL_RANK' not in os.environ or ORIGIN not in os.environ:
+        os.environ[ORIGIN] = str(monotonic() if started is None else started)
     args = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog='kai', description=__doc__,
         epilog='Pass --help to a command or stage, e.g. kai train cpt --help.')
@@ -57,6 +69,9 @@ def main(argv=None):
     if command in ('setup', 'doctor'):
         from . import container_runtime
         return getattr(container_runtime, command)(tail)
+    if command == 'upload-checkpoint':
+        from .timebox import retry
+        return retry(tail)
     if command == 'smoke':
         return smoke(tail)
     if command in ('prepare', 'train'):
