@@ -14,9 +14,13 @@ Kai 採用 **[LoopRes](#loop)** 作為主要的 Loop Transformer 架構，沿用
 
 ### 1. 安裝環境
 
-先確認 Linux 上的 `nvidia-smi` 看得到 GPU，並安裝 [uv](https://docs.astral.sh/uv/getting-started/installation/)。下面會從零建立 Python 3.12 環境，不用先裝 PyTorch。
+先確認 Linux 上的 `nvidia-smi` 看得到 GPU。下面會安裝 [uv](https://docs.astral.sh/uv/getting-started/installation/)、建立 Python 3.12 環境，再依偵測到的後端安裝 PyTorch。
 
 ```bash
+# 已安裝 uv 的話，跳過接下來兩行。
+curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+
 git clone https://github.com/kyle0518/kai.git
 cd kai
 uv venv --python 3.12
