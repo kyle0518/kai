@@ -86,7 +86,9 @@ def main(argv=None, *, started=None):
         from .timebox import retry
         return retry(tail)
     if command == 'smoke':
-        return smoke(tail)
+        from .progress import training_display
+        with training_display('sft', tail):
+            return smoke(tail)
     if command in ('prepare', 'train'):
         stage_parser = argparse.ArgumentParser(prog=f'kai {command}', description=COMMANDS[command])
         stage_parser.add_argument('stage', choices=STAGES)
@@ -97,13 +99,15 @@ def main(argv=None, *, started=None):
                 return import_module('training.prepare_stage').main([stage, *flags])
             return import_module('training.prepare_sft').main(flags)
         from .hub_resume import prepare_cli
-        try:
-            flags = prepare_cli(stage, flags)
-        except (ValueError, OSError) as error:
-            stage_parser.error(str(error))
-        if stage == 'rl':
-            return import_module('training.rl').main(flags, prog='kai train rl')
-        return import_module('training.train').main(flags, stage=stage, prog=f'kai train {stage}')
+        from .progress import training_display
+        with training_display(stage, flags):
+            try:
+                flags = prepare_cli(stage, flags)
+            except (ValueError, OSError) as error:
+                stage_parser.error(str(error))
+            if stage == 'rl':
+                return import_module('training.rl').main(flags, prog='kai train rl')
+            return import_module('training.train').main(flags, stage=stage, prog=f'kai train {stage}')
     target = {'clean': 'training.clean_text', 'eval': 'evaluation.sft', 'export': 'training.export_cpu'}
     return import_module(target[command]).main(tail)
 

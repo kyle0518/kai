@@ -37,4 +37,4 @@ jobs:
       - name: Check the other training entry points
         if: ${{ !startsWith(github.ref, 'refs/heads/loopres/') }}
         run: |
-          python -m unittest -v training.test_cli training.test_uv_setup training.test_attention training.test_model_selection training.test_wandb training.test_timebox training.test_mtp training.test_distributed training.test_full training.test_kaggle_cli
+          python -m unittest -v training.test_cli training.test_uv_setup training.test_progress training.test_attention training.test_model_selection training.test_wandb training.test_timebox training.test_mtp training.test_distributed training.test_full training.test_kaggle_cli

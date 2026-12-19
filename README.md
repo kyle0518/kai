@@ -102,7 +102,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B-Base \
 
 With full CPT windows, the default batch and accumulation give about 32K supervised tokens per update on one GPU. With DDP, multiply by the number of GPUs. Actual counts appear in `metrics.jsonl`.
 
-Read `runs/cpt-01/metrics.jsonl` for progress and `runs/cpt-01/summary.json` for validation loss before and after training.
+In an interactive terminal, single-process training shows a live progress bar with loss, token throughput and an estimated time left. The complete metrics are always in `runs/cpt-01/metrics.jsonl`; validation loss before and after training is in `runs/cpt-01/summary.json`.
 
 #### Resume from your Hugging Face repo
 
