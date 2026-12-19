@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from importlib.metadata import version
 import json
 import math
@@ -9,7 +10,7 @@ from pathlib import Path
 import random
 from time import perf_counter
 
-from . import full, lineage, prepare_sft, prepare_stage, qwen, train as sft
+from . import full, lineage, prepare_sft, prepare_stage, qwen, train as sft, wandb_monitor
 from .architecture_config import architecture_settings
 
 
@@ -139,6 +140,11 @@ def policy_step(model, optimizer, scaler, prompt, samples, rewards, pad, device)
 
 
 def run(args):
+    with ExitStack() as stack:
+        return train(args, stack)
+
+
+def train(args, stack):
     budget = getattr(args, 'budget', None)
     backup_repo = getattr(args, 'backup_repo', None)
     if backup_repo:
@@ -208,17 +214,19 @@ def run(args):
             signature['source_sha256']['tpu_full.py'] = prepare_sft.file_hash(Path(tpu_full.__file__))
     else:
         signature.update(rank=args.rank, alpha=args.alpha, targets=parent['targets'])
-    cursor = {}
+    cursor, tracking = {}, {}
     step = start = sft.resume(args.resume, signature, model, optimizer, scaler,
-                              extra=cursor) if args.resume else 0
+                              extra=cursor, tracking=tracking) if args.resume else 0
     offset = cursor.get('attempts', 0)
     if offset >= args.epochs * len(train) or start >= args.max_steps:
         raise ValueError('No remaining attempts: increase --epochs or the absolute --max-steps cap')
     out.mkdir(parents=True)
+    monitor = wandb_monitor.start(args, out, 'rl', tracking.get('wandb'), stack)
     sft.write_json(out / 'run.json', dict(
         signature=signature, hardware=hardware, start_step=start, epochs=args.epochs,
         max_steps=args.max_steps, manifest=manifest, **({'budget': budget.info()} if budget else {}),
-        **({'hf_backup_repo': backup_repo} if backup_repo else {}), versions={
+        **({'hf_backup_repo': backup_repo} if backup_repo else {}),
+        **({'wandb': monitor.identity} if monitor.identity is not None else {}), versions={
             name: version(name) for name in ('torch', 'transformers', 'peft', 'accelerate')}))
     attempts, skipped, tokens, longest_attempt = offset, 0, 0, 0.
     saved_attempt = None
@@ -226,7 +234,7 @@ def run(args):
     def pause_if_due(estimate=0.):
         if budget and budget.due(estimate):
             budget.pause(out, start, step, lambda path: sft.checkpoint(path, signature, step, model, optimizer,
-                         scaler, extra={'attempts': attempts}), already_saved=saved_attempt == attempts)
+                         scaler, extra={'attempts': attempts}, wandb=monitor.identity), already_saved=saved_attempt == attempts)
             return True
         return False
 
@@ -236,6 +244,7 @@ def run(args):
     if pause_if_due():
         return
     print(json.dumps(dict(step=start, validation=before)), flush=True)
+    monitor.mark(validation_before=before)
     with (out / 'metrics.jsonl').open('x', encoding='utf-8') as log:
         for epoch in range(offset // len(train), args.epochs):
             order = list(range(len(train)))
@@ -272,7 +281,7 @@ def run(args):
                     full.zero_grad(model, optimizer)
                     if step % args.save_every == 0 or step == args.max_steps:
                         sft.checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer,
-                                       scaler, extra={'attempts': attempts})
+                                       scaler, extra={'attempts': attempts}, wandb=monitor.identity)
                         saved_attempt = attempts
                 current.update(step=step, seconds=perf_counter() - began)
                 longest_attempt = max(longest_attempt, current['seconds'])
@@ -285,6 +294,8 @@ def run(args):
                 line = json.dumps(current, allow_nan=False)
                 print(line, file=log, flush=True)
                 print(line, flush=True)
+                if 'policy_loss' in current:
+                    monitor.log(current)
                 if pause_if_due():
                     return
                 if step == args.max_steps:
@@ -313,6 +324,7 @@ def run(args):
     result = dict(start_step=start, step=step, attempts=attempts, skipped_this_run=skipped,
                   policy_tokens_this_run=tokens, validation_before=before, validation_after=after, **artifact)
     sft.write_json(out / 'summary.json', result)
+    monitor.mark(validation_after=after)
     if backup_repo:
         from .timebox import complete
         complete(out, backup_repo, step)

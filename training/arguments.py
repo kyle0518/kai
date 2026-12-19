@@ -4,7 +4,10 @@ from pathlib import Path
 
 def add_runtime(parser):
     from .timebox import add_options
+    from .wandb_monitor import add_options as add_wandb_options
+
     add_options(parser)
+    add_wandb_options(parser)
     add_model_split(parser)
     add_attention_options(parser)
     parser.add_argument('--output', type=Path, help='new run directory on persistent storage')

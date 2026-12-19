@@ -1,0 +1,2 @@
+# Optional online experiment monitoring. Not required for local-only training.
+wandb==0.31.0

@@ -34,6 +34,17 @@ export KAI_HF_REPO=OWNER/PRIVATE_MODEL_REPO
 
 Successful CPT, SFT, RL and QAT runs then back up their final checkpoints to separate Hub folders by stage. Signing in alone never uploads anything. Add `--no-hf-upload` to skip one run.
 
+**Optional: monitor training in Weights & Biases.** Use an existing private W&B project:
+
+```bash
+uv pip install -r training/requirements-wandb.txt
+wandb login
+export KAI_WANDB_PROJECT=kai-training  # PROJECT
+# export KAI_WANDB_ENTITY=YOUR_TEAM
+```
+
+Replace the example project name with yours. Login alone does not enable monitoring. [Monitor and resume a W&B run](docs/wandb.md).
+
 ### 2. Prepare your data
 
 Create `data/zh-tw/raw/` and put at least two independent UTF-8 books or articles there, one `.txt` file each. From the repository root, run:
@@ -78,6 +89,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B \
 | `--split-model` | Off; training uses one GPU | Add `--split-model` to spread one full model over the first two visible GPUs when it does not fit on one. |
 | `--nproc` | Unset (no DDP) | Add `--nproc 2` to use one complete replica per GPU for higher throughput. Do not combine with `--split-model`. See [multi-GPU options](docs/multi-gpu.md). |
 | `--hf-repo` | `KAI_HF_REPO` if set; otherwise no uploads | `--hf-repo OWNER/PRIVATE_MODEL_REPO` enables the final backup and overrides the shell setting. |
+| `--wandb-project PROJECT` | `KAI_WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project kai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
 | `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `KAI_HF_REPO` or `--hf-repo`. See [timed runs](docs/time-limits.md). |
 | `--upload-buffer` | With a timer, the smaller of 15 minutes and 20% of the time limit | `--upload-buffer 20m` reserves 20 minutes for saving and uploading. |
 
