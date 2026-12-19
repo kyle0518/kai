@@ -1,4 +1,4 @@
-# CPT optimizers · 正文續訓優化器
+# Optimizers and learning rates · 優化器與學習率
 
 | `--optimizer` | Full-parameter training | When to choose it |
 | --- | --- | --- |
@@ -12,6 +12,29 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-muon \
 ```
 
 Muon is available for full CPT, SFT and QAT on CPU and CUDA GPUs with native BF16. It can train the MTP hidden projections when `--mtp` is enabled. Adapter runs still use AdamW; full TPU and RL paths keep their existing Adafactor behavior. For CUDA [layer splitting and DDP](multi-gpu.md), each GPU must fit the optimizer state for its partition or replica respectively. Lowering the context length or per-GPU batch size reduces activation memory, not optimizer-state memory.
+
+<a id="learning-rate"></a>
+## Learning-rate defaults · 學習率預設
+
+| Stage | Full Adafactor (relative cap) | Full AdamW / Muon | (rs)LoRA AdamW |
+| --- | ---: | ---: | ---: |
+| CPT | `3e-4` | `2e-5` | `5e-5` |
+| SFT | `2e-4` | `1e-5` | `1e-4` |
+| QAT | `5e-5` | `5e-6` | `5e-6` |
+| RL (exact answers) | `2e-5` | Not supported | `1e-6` |
+
+For the first full dialogue SFT run, keep the default `2e-4` Adafactor cap. If you select `--optimizer adamw` or `--optimizer muon`, the trainer selects `1e-5` automatically. You can omit `--learning-rate` in either case. Kai keeps the configured rate constant across updates; it does not apply a separate warmup or decay schedule. [PyTorch Adafactor](https://github.com/pytorch/pytorch/blob/v2.12.0/torch/optim/_adafactor.py#L348-L356) additionally scales the update by each tensor's weight RMS (with a floor) and its internal relative-step rule. Its cap is not equivalent to the same number in AdamW.
+
+如果目標是繁中多輪對話，先用**全量 SFT 的預設**，不需要自己掃學習率。用 Adafactor 就是相對步長上限 `2e-4`；改用 AdamW 或 Muon 時會自動用 `1e-5`。不要把 Adafactor 的數值手動帶過去。
+
+### Published recipes and how they compare · 公開配方為什麼不照抄
+
+| Reference | Published rate | Why it matters for Kai |
+| --- | --- | --- |
+| [TAIDE-LX-7B-Chat](https://huggingface.co/taide/TAIDE-LX-7B-Chat/blob/main/README.md), AdamW | CPT `1e-4`; SFT `5e-5` | Same language goal, but about 1M and 256K tokens per update respectively. Those rates are not the default for a much smaller run. |
+| [Llama 3.2 1B/3B financial CPT](https://arxiv.org/html/2512.12384#S3.SS3), AdamW | Fixed `5e-6` | A conservative narrow-domain example at model sizes close to Kai; different data and batch. |
+| [Qwen2-7B-Instruct full SFT](https://github.com/QwenLM/Qwen3/blob/main/examples/llama-factory/qwen2-7b-full-sft.yaml) / [LoRA SFT](https://github.com/QwenLM/Qwen3/blob/main/examples/llama-factory/qwen2-7b-lora-sft.yaml) | Full `1e-5`; LoRA `1e-4` | Same starting rates as Kai's AdamW paths; Qwen's examples use warmup and cosine decay, so the training schedules still differ. |
+| [SmolLM3-3B SFT](https://github.com/huggingface/alignment-handbook/blob/main/recipes/smollm3/sft/sft.yaml) | Peak `2e-5` | A similarly sized dialogue model; it decays from that peak. Kai uses the lower constant `1e-5` with full AdamW/Muon. |
 
 ## 怎麼選
 
