@@ -48,18 +48,26 @@ Start full-parameter continued pretraining (CPT) on your prepared split. This si
 CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epochs 1
 ```
 
-| Option | How to set it |
-| --- | --- |
-| `--epochs` / `--max-steps` | One full pass by default. Add epochs to train longer. Leave the step cap unset unless you want a shorter run. |
-| `--max-length` | CPT, SFT and QAT default to **2,048 tokens**. CPT splits longer documents into windows. For [conversation training](docs/training-stages.zh-TW.md#sft), this limit includes the history and the final answer. |
-| `--batch-size` / `--gradient-accumulation` | Defaults: `1` window per GPU and `16` accumulated batches, about 32K supervised tokens per update on one GPU when windows are full. Under DDP, multiply by the number of GPUs. See `metrics.jsonl` for actual token counts. |
-| `--optimizer` | Full training defaults to `adafactor`. Try `muon` or `adamw` if memory allows; see [optimizer settings](docs/optimizers.md). |
-| `--learning-rate` | Full CPT defaults to `3e-4` as the Adafactor relative cap, or `2e-5` with Muon/AdamW. See [defaults by stage](docs/optimizers.md#learning-rate). |
-| `--save-every` / `--resume` | Overwrite the rolling `checkpoint.pt` every 50 updates and at the end. To resume, pass the checkpoint and choose a new `--output` directory. |
-| `--mtp` / `--no-mtp` | Off by default. Use `--mtp` to train the auxiliary prediction head; keep the same setting when resuming. See [MTP settings](docs/mtp.md). |
-| `--nproc` | Use single-node DDP only if the full model and optimizer fit on each GPU. If they fit only across two GPUs, see [two-GPU layer splitting](docs/multi-gpu.md). |
+| Option | Default | How to change it |
+| --- | --- | --- |
+| `--epochs` | `1` full pass | `--epochs 2` runs two passes. |
+| `--max-steps` | Unset (no step cap) | `--max-steps 2000` stops at 2,000 total optimizer updates or the epoch limit, whichever comes first. |
+| `--max-length` | `2048` tokens | `--max-length 1024` uses shorter windows. For [SFT/QAT](docs/training-stages.zh-TW.md#sft), the limit includes the dialogue history and final answer. |
+| `--batch-size` | `1` per GPU | `--batch-size 2` processes two windows at a time per GPU. |
+| `--gradient-accumulation` | `16` batches | `--gradient-accumulation 32` doubles the number of batches per update without raising `--batch-size`. |
+| `--optimizer` | `adafactor` for full training | `--optimizer muon` or `--optimizer adamw`. See [optimizer settings](docs/optimizers.md). |
+| `--learning-rate` | CPT: `3e-4` Adafactor relative cap, `2e-5` Muon/AdamW | `--optimizer adamw --learning-rate 1e-5` overrides the AdamW rate. See [defaults by stage](docs/optimizers.md#learning-rate). |
+| `--save-every` | `50` optimizer updates | `--save-every 100` writes the rolling checkpoint every 100 updates. The run still saves at the end. |
+| `--resume` | Unset (new run) | Add `--resume runs/cpt/checkpoint.pt` and replace `--output` with a new directory. |
+| `--mtp` / `--no-mtp` | Off (`--no-mtp`) | Add `--mtp` to also predict the token two positions ahead, or `--no-mtp` to explicitly keep it off. [MTP settings](docs/mtp.md). |
+| `--mtp-weight` | `0.3` when MTP is on | `--mtp --mtp-weight 0.1` reduces the auxiliary loss weight. |
+| `--nproc` | Unset (no DDP) | With two visible GPUs, add `--nproc 2` if each card fits a replica. Otherwise see [two-GPU layer splitting](docs/multi-gpu.md). |
+| `--time-limit` / `--hf-repo` | Unset (no timer or upload) | `--time-limit 4h --hf-repo OWNER/PRIVATE_MODEL_REPO` starts the clock at launch and backs up the checkpoint to an existing private repo before time runs out. See [timed runs](docs/time-limits.md). |
+| `--upload-buffer` | With a timer, the smaller of 15 minutes and 20% of the time limit | `--upload-buffer 20m` reserves 20 minutes for saving and uploading. |
 
-Read `runs/cpt/metrics.jsonl` for progress and `runs/cpt/summary.json` for validation loss before and after training. For a fixed GPU allocation, see [timed runs and checkpoint backups](docs/time-limits.md).
+With full CPT windows, the default batch and accumulation give about 32K supervised tokens per update on one GPU. With DDP, multiply by the number of GPUs. Actual counts appear in `metrics.jsonl`.
+
+Read `runs/cpt/metrics.jsonl` for progress and `runs/cpt/summary.json` for validation loss before and after training.
 
 ## Guides
 

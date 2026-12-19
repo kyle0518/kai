@@ -48,18 +48,26 @@ uv pip install --torch-backend=auto -r requirements.txt
 CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt --epochs 1
 ```
 
-| 常用參數 | 怎麼設定 |
-| --- | --- |
-| `--epochs`／`--max-steps` | 預設完整跑一輪。要多跑幾輪就調高 `--epochs`；有意提早停才設步數上限。 |
-| `--max-length` | CPT、SFT、QAT 預設 **2,048 tokens**。CPT 長文會分段；[對話訓練](docs/training-stages.zh-TW.md#sft)的上限包含對話歷史和最後的回答。 |
-| `--batch-size`／`--gradient-accumulation` | 預設每卡 `1` 段、累積 `16` 次，單卡在段長填滿時每次更新約 32K 個訓練 tokens；DDP 再乘卡數。實際值看 `metrics.jsonl`。 |
-| `--optimizer` | 全量預設 `adafactor`。顯存足夠可選 `muon` 或 `adamw`，見[優化器怎麼選](docs/optimizers.md)。 |
-| `--learning-rate` | 全量 CPT 的 Adafactor 相對步長上限是 `3e-4`，Muon／AdamW 則用 `2e-5`。見[各階段預設](docs/optimizers.md#learning-rate)。 |
-| `--save-every`／`--resume` | 預設每 50 次更新和結束時寫入 `checkpoint.pt`。續跑時傳入該檔，並用新的 `--output` 目錄。 |
-| `--mtp`／`--no-mtp` | 兩者是同一個開關：`--mtp` 開啟輔助預測，`--no-mtp` 明確關閉（也是預設）。見 [MTP 開關與權重](docs/mtp.zh-TW.md)。 |
-| `--nproc` | 每卡都放得下完整模型和優化器時才用 DDP。要兩張卡合起來才放得下，請用[雙卡分層](docs/multi-gpu.md)。 |
+| 常用參數 | 預設值 | 怎麼改 |
+| --- | --- | --- |
+| `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |
+| `--max-steps` | 不設定，沒有步數上限 | `--max-steps 2000` 最多累計更新 2,000 次；輪數先跑完就先停。 |
+| `--max-length` | `2048` tokens | `--max-length 1024` 可縮短視窗。[SFT／QAT](docs/training-stages.zh-TW.md#sft) 的上限包含對話歷史和最後回答。 |
+| `--batch-size` | 每卡 `1` 筆 | `--batch-size 2` 每卡一次處理兩筆。 |
+| `--gradient-accumulation` | 累積 `16` 批 | `--gradient-accumulation 32` 會把每次更新累積的批次加倍，不必增加每卡 batch。 |
+| `--optimizer` | 全量用 `adafactor` | 可改 `--optimizer muon` 或 `--optimizer adamw`。見[優化器怎麼選](docs/optimizers.md)。 |
+| `--learning-rate` | 全量 CPT：Adafactor 相對步長上限 `3e-4`；Muon／AdamW `2e-5` | 例如 `--optimizer adamw --learning-rate 1e-5`。見[各階段預設](docs/optimizers.md#learning-rate)。 |
+| `--save-every` | 每 `50` 次權重更新 | `--save-every 100` 改為每 100 次更新存一次。訓練結束仍會存。 |
+| `--resume` | 不設定，啟動新的一次訓練 | 用 `--resume runs/cpt/checkpoint.pt` 續跑，並把 `--output` 換成新目錄。 |
+| `--mtp`／`--no-mtp` | 關閉（`--no-mtp`） | 加 `--mtp` 開啟輔助預測；要明確關閉就加 `--no-mtp`。見 [MTP 開關](docs/mtp.zh-TW.md)。 |
+| `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。 |
+| `--nproc` | 不設定，不啟用 DDP | 兩卡皆放得下完整模型與優化器時，可加 `--nproc 2`。需要兩卡合在一起才放得下，改用[雙卡分層](docs/multi-gpu.md)。 |
+| `--time-limit`／`--hf-repo` | 不設定，不計時也不上傳 | `--time-limit 4h --hf-repo OWNER/PRIVATE_MODEL_REPO` 從指令啟動時計時，到期前備份 checkpoint 到已建立的私人 repo。見[限時訓練](docs/time-limits.md)。 |
+| `--upload-buffer` | 有設限時時，取 `15m` 和總時間 `20%` 中較短者 | `--upload-buffer 20m` 會預留最後 20 分鐘存檔與上傳。 |
 
-訓練進度看 `runs/cpt/metrics.jsonl`，訓練前後的驗證 loss 看 `runs/cpt/summary.json`。GPU 有使用時限時，可參考[限時訓練與 checkpoint 備份](docs/time-limits.md)。
+CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再乘卡數。實際 token 數看 `metrics.jsonl`。
+
+訓練進度看 `runs/cpt/metrics.jsonl`，訓練前後的驗證 loss 看 `runs/cpt/summary.json`。
 
 ## 操作指南
 
