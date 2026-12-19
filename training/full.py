@@ -87,10 +87,10 @@ def placement_count(device, split_model=False):
 
 def create(args, dtype, device, hardware):
     import torch
-    from .architecture import LoopBackbone, apply_architecture, damp_loop
+    from .architecture import CachelessBackbone, apply_architecture
 
     if args.architecture_config['architecture'] == 'moe':
-        raise ValueError('Full training supports dense, loop or loopres, not MoE')
+        raise ValueError('Full training supports dense or LoopRes, not MoE')
     count = placement_count(device, getattr(args, 'split_model', False))
     model = qwen.load_model(args.model, args.revision, dtype=torch.float32,
                             attention_backend=getattr(args, 'attention_backend', 'eager'))
@@ -123,13 +123,9 @@ def create(args, dtype, device, hardware):
                                    f'{optimizer_kind} update. Use a larger GPU or explicitly choose '
                                    '--split-model without DDP; no LoRA fallback.')
         parts.append(part)
-    if settings['architecture'] == 'loop':
-        apply_architecture(model, 'loop', settings['layers'], settings['repeats'])
-        if not args.init_full and not args.resume and args.loop_init == 'damped':
-            damp_loop(model)
-    elif count == 2:
-        # Use the same explicit, cache-free forward to cross devices with autograd.
-        model.model = LoopBackbone(model.model, tuple(range(len(model.model.layers))))
+    if count == 2:
+        # Use an explicit, cache-free forward to cross devices with autograd.
+        model.model = CachelessBackbone(model.model)
     model.config.use_cache = False
     model._kai_no_cache = count == 2 or settings['architecture'] in RECURRENT
     model._kai_full = True
@@ -221,7 +217,7 @@ def signature(args):
                 **({'placement': 'cuda-two-gpu-layer-split-v1'} if getattr(args, 'split_model', False) else {}),
                 **({'mtp': {'scheme': 'qwen35-next-two-v1', 'weight': args.mtp_weight}}
                    if getattr(args, 'mtp', False) else {}),
-                loop_init=args.loop_init, targets=['all_text_parameters'])
+                loop_init=None, targets=['all_text_parameters'])
 
 
 def inspect(folder, stage, model, revision, tokenizer, snapshots):
@@ -237,6 +233,8 @@ def inspect(folder, stage, model, revision, tokenizer, snapshots):
             or (not snapshots and (sig['model'], sig['revision']) != (model, revision))):
         raise ValueError('Full run used a different model, revision or chat template')
     arch = sig['architecture']
+    if arch['architecture'] == 'loop':
+        raise ValueError('Legacy Loop checkpoints require their original Kai source; this version supports Dense and LoopRes')
     if (arch['architecture'] not in ('dense', *RECURRENT) or
             architecture_settings(arch['architecture'], arch['layers'], arch['repeats'], arch['experts']) != arch):
         raise ValueError('Invalid full run architecture')
@@ -296,14 +294,7 @@ def resolve(args, tokenizer, snapshots):
         parent = inspect(args.init_full, args.stage, args.model, args.revision, tokenizer, snapshots)
         if args.architecture is not None and parent['architecture'] != args.architecture_config:
             raise ValueError('Architecture mismatch with the previous full run')
-        if args.loop_init is not None and args.loop_init != parent['loop_init']:
-            raise ValueError('Loop initialization mismatch with the previous full run')
         args.architecture_config = parent['architecture']
-        args.loop_init = parent['loop_init']
-    if args.architecture_config['architecture'] == 'loop':
-        args.loop_init = args.loop_init or 'damped'
-    elif args.loop_init:
-        raise ValueError('--loop-init requires --architecture loop')
     return parent
 
 

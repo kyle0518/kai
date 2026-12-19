@@ -355,15 +355,15 @@ def train(args, stack):
     if settings['architecture'] == 'loopres' and not whole:
         raise ValueError('LoopRes requires --method full')
     if whole and (settings['architecture'] == 'moe' or args.init_adapter):
-        raise ValueError('Use full for dense, loop or loopres; pass --init-full instead of --init-adapter')
+        raise ValueError('Use full for Dense or LoopRes; pass --init-full instead of --init-adapter')
     if not whole and args.device == 'tpu' and args.stage != 'sft':
         raise ValueError('TPU adapter jobs support dense SFT only; select --method full for other stages')
-    if not whole and (args.init_full or args.loop_init):
-        raise ValueError('--init-full and --loop-init require --method full')
+    if not whole and args.init_full:
+        raise ValueError('--init-full requires --method full')
     if not whole and settings['architecture'] != 'dense' and args.device == 'tpu':
-        raise ValueError('Loop/MoE research prototypes require CUDA or CPU, not TPU')
+        raise ValueError('MoE research prototypes require CUDA or CPU, not TPU')
     if not whole and settings['architecture'] != 'dense' and (args.stage != 'sft' or args.init_adapter):
-        raise ValueError('Loop/MoE research prototypes must start from stock SFT')
+        raise ValueError('MoE research prototypes must start from stock SFT')
     if args.stage == 'qat' and not (args.init_full or args.init_adapter):
         raise ValueError('QAT needs an SFT or RL --init-full or --init-adapter')
     if args.stage == 'cpt':
@@ -638,7 +638,6 @@ def main(argv=None, *, stage=None, prog=None):
     else:
         p.set_defaults(stage=stage)
     p.add_argument('--init-full', type=Path, help='previous full run directory, with checkpoint.pt + run/summary')
-    p.add_argument('--loop-init', choices=('damped', 'repeat'), help='full loop: residual damping or plain repeats')
     p.add_argument('--init-adapter', type=Path, help='previous stage adapter, with run.json + summary.json beside it')
     p.add_argument('--validation-windows', type=int, default=128, help='bounded CPT validation sample')
     add_split(p, directory_only=stage is not None)
@@ -648,7 +647,6 @@ def main(argv=None, *, stage=None, prog=None):
         p.add_argument('--nproc', type=int, metavar='N', help='launch N single-node DDP workers (one per visible GPU)')
     p.add_argument('--architecture', choices=ARCHITECTURES)
     p.add_argument('--architecture-layers', help='ascending, zero-indexed layer IDs, e.g. 8,9,10,11')
-    p.add_argument('--loop-repeats', type=int, help='total passes over the legacy loop block (default: 2; LoopRes fixes 3)')
     p.add_argument('--moe-experts', type=int, help='experts per selected MoE layer (default: 2)')
     p.add_argument('--method', choices=('full', 'rslora', 'lora'), default='full')
     p.add_argument('--mtp', action=argparse.BooleanOptionalAction, default=False,
@@ -726,7 +724,7 @@ def main(argv=None, *, stage=None, prog=None):
         p.error('Training sizes and learning rate must be positive and finite')
     try:
         args.architecture_config = architecture_settings(
-            args.architecture or 'dense', args.architecture_layers, args.loop_repeats, args.moe_experts)
+            args.architecture or 'dense', args.architecture_layers, experts=args.moe_experts)
     except ValueError as e:
         p.error(str(e))
     return run(args)

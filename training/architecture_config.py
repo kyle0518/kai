@@ -2,19 +2,19 @@
 import json
 from pathlib import Path
 
-ARCHITECTURES = ('dense', 'loop', 'loopres', 'moe')
+ARCHITECTURES = ('dense', 'loopres', 'moe')
 ARCHITECTURE_FILE = 'kai_architecture.json'
-DEFAULT_LAYERS = (8, 9, 10, 11)
+DEFAULT_MOE_LAYERS = (8, 9, 10, 11)
 LOOPRES_LAYERS = tuple(range(6, 18))
 LOOPRES_STEPS = 3
-RECURRENT = ('loop', 'loopres')
+RECURRENT = ('loopres',)
 
 
 def architecture_settings(architecture='dense', layers=None, repeats=None, experts=None):
     if architecture not in ARCHITECTURES:
         raise ValueError(f'architecture must be one of {ARCHITECTURES}')
     if layers is None:
-        layers = () if architecture == 'dense' else LOOPRES_LAYERS if architecture == 'loopres' else DEFAULT_LAYERS
+        layers = () if architecture == 'dense' else LOOPRES_LAYERS if architecture == 'loopres' else DEFAULT_MOE_LAYERS
     elif isinstance(layers, str):
         fields = layers.split(',')
         if not all(field.strip().isdigit() and field.strip().isascii() for field in fields):
@@ -29,14 +29,12 @@ def architecture_settings(architecture='dense', layers=None, repeats=None, exper
         raise ValueError('dense does not take architecture layers')
     if architecture != 'dense' and not layers:
         raise ValueError(f'{architecture} needs at least one selected layer')
-    if architecture == 'loop' and any(b != a + 1 for a, b in zip(layers, layers[1:])):
-        raise ValueError('loop layers must be one contiguous block')
     if repeats is None:
-        repeats = LOOPRES_STEPS if architecture == 'loopres' else 2 if architecture == 'loop' else 1
+        repeats = LOOPRES_STEPS if architecture == 'loopres' else 1
     if experts is None:
         experts = 2 if architecture == 'moe' else 1
-    if type(repeats) is not int or not 1 <= repeats <= 4 or (architecture not in RECURRENT and repeats != 1):
-        raise ValueError('loop repeats must be 1–4 and may only change for a recurrent architecture')
+    if type(repeats) is not int or (architecture not in RECURRENT and repeats != 1):
+        raise ValueError('Only LoopRes repeats layers; other architectures use one pass')
     if architecture == 'loopres' and (tuple(layers) != LOOPRES_LAYERS or repeats != LOOPRES_STEPS):
         raise ValueError('LoopRes fixes layers 6–17 and three passes (paper 2B setting)')
     if type(experts) is not int or (architecture == 'moe' and not 2 <= experts <= 4) or (

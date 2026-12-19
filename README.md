@@ -128,7 +128,7 @@ Use `--architecture loopres` to train the 2B [LoopRes architecture](https://arxi
 
 Use a prepared dialogue split. If you start with CPT instead, pass `--architecture loopres` to CPT, then use `--init-full` in SFT to inherit the architecture. Exact resumes need the matching checkout and LoopRes settings. The command starts from the selected Qwen weights and does not load a third-party LoopRes checkpoint automatically.
 
-This path supports full-weight CPT/SFT and unquantized evaluation on CPU/CUDA. It does not currently support quantized export or TPU, MTP, and two-device layer splitting. The older `--architecture loop` still selects the four-layer, two-pass baseline described in the [architecture guide](docs/architecture-lab.md); it is not a LoopRes alias. Kai reproduces the architecture in PyTorch, not the paper's tuned kernels, datasets, or scores.
+This path supports full-weight CPT/SFT and unquantized evaluation on CPU/CUDA. RL, quantized export, TPU, MTP, and two-device layer splitting are not supported for LoopRes. Kai reproduces the architecture in PyTorch, not the paper's tuned kernels, datasets, or scores.
 
 <a id="guides"></a>
 ## Detailed guides

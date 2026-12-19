@@ -17,9 +17,9 @@ from . import sft as evaluate
 @unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers', 'peft')),
                      'install training/requirements-sft.txt and PyTorch')
 class ArchitectureEvaluationTests(unittest.TestCase):
-    def test_train_reload_and_pair_both_architectures(self):
+    def test_train_reload_and_pair_moe(self):
         import torch
-        from training.architecture import LoopBackbone, SparseFFN
+        from training.architecture import CachelessBackbone, SparseFFN
         from training.test_sft import tiny_model
 
         threads = torch.get_num_threads()
@@ -32,7 +32,7 @@ class ArchitectureEvaluationTests(unittest.TestCase):
             data = root / 'data'
             tiny_model(snapshot)
             prepare_sft.main(['--output', str(data)])
-            for kind, config in [('loop', ('--loop-repeats', '2')), ('moe', ('--moe-experts', '2'))]:
+            for kind, config in [('moe', ('--moe-experts', '2'))]:
                 with self.subTest(architecture=kind):
                     trained, results = root / kind, root / ('eval-' + kind)
                     sft.main(['--model', str(snapshot), '--device', 'cpu', '--method', 'rslora', '--rank', '4',
@@ -45,17 +45,16 @@ class ArchitectureEvaluationTests(unittest.TestCase):
                                      output=results, resume=False, max_new_tokens=2, profile=None)
                     engine = evaluate.HFEngine(args)
                     self.assertEqual(engine.info['architecture']['architecture'], kind)
-                    self.assertEqual(engine.use_cache, kind != 'loop')
-                    self.assertFalse(any(isinstance(m, (LoopBackbone, SparseFFN)) for m in engine.model.modules()))
+                    self.assertTrue(engine.use_cache)
+                    self.assertFalse(any(isinstance(m, (CachelessBackbone, SparseFFN)) for m in engine.model.modules()))
 
                     summary = evaluate.run(engine, args)
                     self.assertEqual(engine.variant, 'adapter')
-                    expected = LoopBackbone if kind == 'loop' else SparseFFN
-                    self.assertTrue(any(isinstance(m, expected) for m in engine.model.modules()))
+                    self.assertTrue(any(isinstance(m, SparseFFN) for m in engine.model.modules()))
                     self.assertEqual(summary['metrics']['base']['exact'][1], 8)
                     self.assertEqual(summary['metrics']['adapter']['exact'][1], 8)
                     self.assertEqual(summary['architecture']['architecture'], kind)
-                    self.assertEqual(summary['generation_use_cache'], kind != 'loop')
+                    self.assertTrue(summary['generation_use_cache'])
                     cfg = json.loads((results / 'config.json').read_text(encoding='utf-8'))
                     self.assertEqual(cfg['variants'], ['base', 'adapter'])
                     self.assertEqual(len((results / 'review.jsonl').read_text(encoding='utf-8').splitlines()), 16)

@@ -6,7 +6,7 @@
 
 ## Start post-training
 
-主線請參考 [03 RL](../training-stages.zh-TW.md#rl)：用 `training.prepare_stage rl` 清洗 `prompt/answer`，再用 `training.rl --init-full runs/sft` 做串行同策略取樣，Kaggle 可指定 `--stage rl --from-kernel OWNER/kai-sft`。**這條路不需合併底模**，自動繼承 dense 或 Loop，交付的仍是一份全量 checkpoint。`training.train --stage qat` 也可跳過 RL，直接接 SFT。
+主線請參考 [03 RL](../training-stages.zh-TW.md#rl)：用 `training.prepare_stage rl` 清洗 `prompt/answer`，再用 `training.rl --init-full runs/sft` 做串行同策略取樣，Kaggle 可指定 `--stage rl --from-kernel OWNER/kai-sft`。**這條路不需合併底模**，使用 Dense checkpoint；LoopRes 尚未接 RL。交付的仍是一份全量 checkpoint。`training.train --stage qat` 也可跳過 RL，直接接 SFT。
 
 下方是另外的 **adapter 研究對照**（02 需先選 `--method rslora`）：A0/A1、B0、C1 可用 SFT 比較，SDFT、DPO、GRPO 和 SDPO 需另接外部 trainer。不要用 `--resume` 讓新資料延續舊 optimizer。若選擇這些外部方法，可先將 02 產物匯出成共同起點，保留原有 `run.json`、`summary.json`、`checkpoint.pt` 和 `adapter/`。
 

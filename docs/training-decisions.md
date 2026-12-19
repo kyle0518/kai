@@ -51,12 +51,12 @@
 [Reasoning-QAT](https://arxiv.org/abs/2601.14888)研究了 PTQ 起點與蒸餾；[QUASAR](https://arxiv.org/abs/2608.13966)分析了浮點與離散空間的落差。這裡採用較省資源的**decoder 投影 fake quant＋末輪交叉熵**，不載入第二份教師。未實作其完整蒸餾或重建演算法。像 [E8-QAT](https://arxiv.org/abs/2610.27699) 的格點碼本不等於可直接給目標 CPU 使用的 GGUF，暫不做為出貨配方。
 
 1. `training.qat` 模擬 [GGML 固定版本的 Q4_0 參考量化](https://github.com/ggml-org/llama.cpp/blob/e2dd959dea2a65f86019e6e99ad0c593d58eded1/ggml/src/ggml-quants.c)：先轉 F16，以每列連續 32 個權重分組，取第一個絕對最大值的帶號值除以 −8，整數範圍 −8 至 7，儲存尺度為 F16。反向用直通梯度。這和「凍結一個 4-bit 模型、另外加浮點 adapter」不同。
-2. 全量模式在每次前向模擬線性投影，反向用 STE；儲存未取整的 FP32 主權重，不儲存代理權重。部署讀取全量 checkpoint，先展開 Loop 並檢查固定提示的前後 logits，再使用 [官方轉換器](https://github.com/ggml-org/llama.cpp/blob/e2dd959dea2a65f86019e6e99ad0c593d58eded1/conversion/qwen.py) 的 `--no-mtp` 轉文字 GGUF，最後用 `llama-quantize --pure --token-embedding-type Q8_0 --output-tensor-type Q8_0`。投影順序、硬體算術、不對齊矩陣與輸出頭仍可能造成差異，必須測真檔。
+2. 全量模式在每次前向模擬線性投影，反向用 STE；儲存未取整的 FP32 主權重，不儲存代理權重。部署讀取全量 Dense checkpoint，確認固定提示 logits 有限，再使用 [官方轉換器](https://github.com/ggml-org/llama.cpp/blob/e2dd959dea2a65f86019e6e99ad0c593d58eded1/conversion/qwen.py) 的 `--no-mtp` 轉文字 GGUF，最後用 `llama-quantize --pure --token-embedding-type Q8_0 --output-tensor-type Q8_0`。投影順序、硬體算術、不對齊矩陣與輸出頭仍可能造成差異，必須測真檔。
 3. `export.json` 是相容性記錄，不是品質結論。`bench-*.json` 分開量 prompt processing 與逐 token 生成，不是完整聊天延遲。在目標機用 `llama-cli` 重跑封存題並記錄首字、RSS 與吞吐；保留 Q8_0 和原始 checkpoint 供回退。
 
 ## 4. 架構與局部編輯的界線
 
-[How to Loop Your Transformer](https://arxiv.org/abs/2610.40325)比較了固定參數與固定算力下不同的循環範圍。該工作從頭訓練的結果不能直接套到既有的 Qwen3.5。先用中段 4 層做一次額外運算；Loop 共用權重，但不同次的快取狀態不能共用。共享版本的訓練與評估禁用快取；[初始殘差阻尼](https://arxiv.org/abs/2605.23872) 是實作靈感。本專案把注意力輸出和 MLP 輸出投影各除以輪數一次，再全量更新，不等同原論文的免訓練方法。CPU 匯出將相同權重複製到各次訪問，以不同 layer index 持有快取。預設重用 8–11 層時，匯出模型會增加 228,877,280 個參數。可比較 `--loop-init repeat` 判斷阻尼效果；不假設一定改善。
+LoopRes 採用[論文表 7](https://arxiv.org/html/2611.31094v3#A1) 的 Qwen3.5-2B-Base 配置：前 6／中 12／後 6，中段跑三次，藉跨輪殘差注意力讀上一輪區塊。共 48 次層運算，不等於延遲一定兩倍。先驗證浮點訓練和評估；RL 與量化部署尚未接。
 
 [SLEA](https://arxiv.org/abs/2612.16371)強調多語編輯的正確性與局部性須分開量；[OR-Bench](https://arxiv.org/abs/2405.20947)提示正常問題遭誤拒需要獨立測量。用未見改寫與無關保留題做檢查，不以拒答總數下降作為唯一目標。針對單一業務事實或正常問題誤拒的修正，優先採可撤回的局部調整；不能把這種測試當成整體模型無副作用的證明。
 

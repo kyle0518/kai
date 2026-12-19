@@ -103,16 +103,14 @@ class BuildTests(unittest.TestCase):
         self.assertFalse(self.read('kai-plan.json')['job']['install_dependencies'])
 
     def test_experimental_bundle_contains_full_reproducible_settings(self):
-        flags = self.build('--architecture', 'loop', '--architecture-layers', '8,9,10,11',
-                           '--loop-repeats', '2', '--evaluate')
+        flags = self.build('--architecture', 'loopres', '--evaluate')
         plan = self.read('kai-plan.json')
         self.assertEqual(flags['machine_shape'], 'NvidiaTeslaT4')
-        self.assertEqual(plan['job']['architecture'], 'loop')
-        self.assertEqual(plan['job']['architecture_layers'], [8, 9, 10, 11])
-        self.assertEqual(plan['job']['loop_repeats'], 2)
-        self.assertEqual(plan['job']['loop_init'], 'damped')
+        self.assertEqual(plan['job']['architecture'], 'loopres')
+        self.assertEqual(plan['job']['architecture_layers'], list(range(6, 18)))
         self.assertIn('training/full.py', plan['code_files'])
         self.assertIn('training/architecture.py', plan['code_files'])
+        self.assertIn('training/loop_res.py', plan['code_files'])
         self.assertIn('training/architecture_config.py', plan['code_files'])
 
     def test_model_split_is_an_explicit_kaggle_setting(self):

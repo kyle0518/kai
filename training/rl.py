@@ -162,7 +162,6 @@ def train(args, stack):
         parent = full.inspect(args.init_full, 'rl', args.model, args.revision, tok, snaps)
         args.method = 'full'
         args.architecture_config = parent['architecture']
-        args.loop_init = parent['loop_init']
     else:
         parent = lineage.inspect(args.init_adapter, 'rl', args.model, args.revision, tok, snaps)
         if parent['targets'] != sorted(sft.TARGETS):

@@ -25,9 +25,9 @@ def probe(output, architecture, device, dtype, hardware):
     with TemporaryDirectory(prefix='kai-tpu-probe-') as tmp:
         folder = Path(tmp)
         Qwen3_5ForCausalLM(cfg).save_pretrained(folder)
-        settings = architecture_settings(architecture, [0, 1] if architecture == 'loop' else None)
+        settings = architecture_settings(architecture)
         args = SimpleNamespace(model=str(folder), revision=None, device='tpu', architecture_config=settings,
-                               init_full=None, resume=None, loop_init='damped' if architecture == 'loop' else None)
+                               init_full=None, resume=None)
         model = full.create(args, dtype, device, hardware)
         keys = ['model.embed_tokens.weight', 'model.layers.0.linear_attn.out_proj.weight',
                 'model.layers.1.self_attn.q_proj.weight', 'model.layers.1.mlp.down_proj.weight']
@@ -56,7 +56,7 @@ def probe(output, architecture, device, dtype, hardware):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--architecture', choices=['dense','loop'], required=True)
+    parser.add_argument('--architecture', choices=['dense'], required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     device, dtype, hardware = train.configure_device('tpu')

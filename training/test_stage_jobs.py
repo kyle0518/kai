@@ -69,12 +69,12 @@ class StageJobTests(unittest.TestCase):
     def test_invalid_stage_settings(self):
         for raw in (dict(stage='cpt', device='tpu', method='rslora'), dict(stage='rl'), dict(stage='qat'),
                     dict(stage='sft', group_size=2), dict(stage='cpt', from_kernel='user/kai-sft'),
-                    dict(stage='sft', method='rslora', architecture='loop', from_kernel='user/kai-cpt'),
+                    dict(stage='sft', method='rslora', architecture='loopres', from_kernel='user/kai-cpt'),
                     dict(stage='rl', from_kernel='u/kai-sft', group_size=1),
                     dict(stage='rl', from_kernel='u/kai-sft', max_new_tokens=128, max_length=64),
                     dict(stage='sft', from_dataset='user/../escape'),
                     dict(stage='rl', init_adapter='/kaggle/input/sft/adapter'),
                     dict(stage='sft', method='lora', init_full='/kaggle/input/cpt/train'),
-                    dict(stage='cpt', architecture='loop', loop_init='anything')):
+                    dict(stage='cpt', architecture='loop')):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 job.normalize_settings(raw)

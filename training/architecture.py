@@ -21,17 +21,16 @@ def loop_schedule(layer_count, layers, repeats):
     return (*range(start), *tuple(layers) * repeats, *range(stop, layer_count))
 
 
-class LoopBackbone(nn.Module):
-    """Reuse the existing decoder modules; loop uses no KV or DeltaNet state cache."""
+class CachelessBackbone(nn.Module):
+    """Run stock layers across placement boundaries without decode caches."""
 
-    def __init__(self, dense, schedule):
+    def __init__(self, dense):
         super().__init__()
         self.config = dense.config
         self.embed_tokens = dense.embed_tokens
         self.layers = dense.layers
         self.norm = dense.norm
         self.rotary_emb = dense.rotary_emb
-        self.schedule = schedule
 
     def forward(self, input_ids=None, attention_mask=None, position_ids=None,
                 cache=None, inputs_embeds=None, use_cache=None, **kwargs):
@@ -39,9 +38,9 @@ class LoopBackbone(nn.Module):
         from transformers.modeling_outputs import BaseModelOutputWithPast
 
         if cache is not None or kwargs.pop('past_key_values', None) is not None or use_cache:
-            raise ValueError('Loop prototype requires use_cache=False; cached decoding is not implemented')
+            raise ValueError('Cacheless backbone requires use_cache=False; cached decoding is not implemented')
         if kwargs.pop('output_attentions', False) or kwargs.pop('output_hidden_states', False):
-            raise ValueError('Loop prototype currently returns logits, not per-pass attention/hidden dumps')
+            raise ValueError('Cacheless backbone currently returns logits, not per-pass attention/hidden dumps')
         if (input_ids is None) == (inputs_embeds is None):
             raise ValueError('Specify exactly one of input_ids or inputs_embeds')
         x = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
@@ -68,7 +67,7 @@ class LoopBackbone(nn.Module):
     def _run(self, x, rotary, masks, text_pos, kwargs):
         # Copy masks and RoPE tensors once per device, not once per logical visit.
         context = {x.device: (rotary, masks, text_pos)}
-        for slot in self.schedule:
+        for slot in range(len(self.layers)):
             layer = self.layers[slot]
             target = layer.input_layernorm.weight.device
             if target not in context:
@@ -80,27 +79,6 @@ class LoopBackbone(nn.Module):
                       attention_mask=attention[self.config.layer_types[slot]],
                       position_ids=ids, cache=None, use_cache=False, **kwargs)
         return x
-
-
-@torch.no_grad()
-def damp_loop(base):
-    """Initialize each residual substep at 1/R. The scaled weights themselves train.
-
-    Applied only to a fresh full run, never to an inherited or resumed checkpoint.
-    Scaling the final projection (including bias) needs no extra inference operator.
-    """
-    settings = base._kai_architecture
-    if settings['architecture'] != 'loop' or getattr(base, '_kai_damped', False):
-        raise ValueError('Damping needs a fresh shared Loop block')
-    for index in settings['layers']:
-        layer = base.model.layers[index]
-        output = (layer.linear_attn.out_proj if layer.block_type == 'linear_attention'
-                  else layer.self_attn.o_proj)
-        for linear in (output, layer.mlp.down_proj):
-            linear.weight.div_(settings['repeats'])
-            if linear.bias is not None:
-                linear.bias.div_(settings['repeats'])
-    base._kai_damped = True
 
 
 class SparseFFN(nn.Module):
@@ -149,11 +127,8 @@ def apply_architecture(base, architecture='dense', layers=None, repeats=None, ex
     if layers[-1] >= len(decoder.layers):
         raise ValueError(f'architecture layer {layers[-1]} outside {len(decoder.layers)} decoder layers')
     if architecture in RECURRENT:
-        if architecture == 'loopres':
-            from .loop_res import LoopResBackbone
-            base.model = LoopResBackbone(decoder, layers, settings['repeats'])
-        else:
-            base.model = LoopBackbone(decoder, loop_schedule(len(decoder.layers), layers, settings['repeats']))
+        from .loop_res import LoopResBackbone
+        base.model = LoopResBackbone(decoder, layers, settings['repeats'])
         base.config.use_cache = False
         if base.generation_config is not None:
             base.generation_config.use_cache = False

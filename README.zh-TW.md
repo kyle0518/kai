@@ -128,7 +128,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed
 
 先準備切分好的對話資料。若要先做正文 CPT，在 CPT 指定 `--architecture loopres`，SFT 再用 `--init-full` 繼承。同階段續跑應沿用相同的程式版本與 LoopRes 設定。指令從指定的 Qwen 底模新開訓練，不會自動載入第三方的 LoopRes 權重。
 
-這條路徑支援 CPU／CUDA 全量 CPT、SFT 和未量化評估，暫不支援量化匯出、TPU、MTP 和雙卡分層。原本的 `--architecture loop` 仍是[中段四層重跑一次的舊基線](docs/architecture-lab.md)，不是 LoopRes 的別名。這是 PyTorch 的架構移植，不代表重現了論文的訓練配方或成績。
+這條路徑支援 CPU／CUDA 全量 CPT、SFT 和未量化評估。LoopRes 尚未接原生 RL、量化匯出、TPU、MTP 或雙卡分層。這是 PyTorch 的架構移植，不代表重現了論文的訓練配方或成績。
 
 <a id="操作指南"></a>
 ## 詳細指南

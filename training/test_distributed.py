@@ -62,7 +62,7 @@ class DDPTests(unittest.TestCase):
         # Exercise both additional DDP stages via their public entry points.
         command('prepare', 'cpt', '--smoke', '--output', 'books')
         command('train', 'cpt', '--data', 'books', '--model', 'tiny', '--device', 'cpu',
-                '--architecture', 'loop', '--architecture-layers', '0,1', '--nproc', '2',
+                '--nproc', '2',
                 '--gradient-accumulation', '1', '--max-steps', '1', '--output', 'cpt')
         command('train', 'qat', '--data', 'split', '--device', 'cpu',
                 '--init-full', 'both', '--nproc', '2', '--gradient-accumulation', '1',

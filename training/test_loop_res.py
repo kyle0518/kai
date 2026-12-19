@@ -17,12 +17,13 @@ class LoopResConfigTests(unittest.TestCase):
         c = architecture_settings('loopres')
         self.assertEqual(c['layers'], list(range(6, 18)))
         self.assertEqual(c['repeats'], 3)
-        self.assertEqual(architecture_settings('loop')['layers'], [8, 9, 10, 11])
+        with self.assertRaisesRegex(ValueError, 'architecture must be'):
+            architecture_settings('loop')
         with self.assertRaisesRegex(ValueError, 'fixes layers'):
             architecture_settings('loopres', repeats=2)
         from .kaggle_job import architecture_args
         argv = architecture_args(dict(architecture='loopres', architecture_layers=None,
-                                      loop_repeats=None, moe_experts=None))
+                                      moe_experts=None))
         self.assertIn('loopres', argv)
         self.assertNotIn('--moe-experts', argv)
 

@@ -46,7 +46,6 @@ class AttentionTests(unittest.TestCase):
         from torch.nn import functional as F
         from safetensors.torch import load_file, save_file
         from . import mtp, qwen
-        from .architecture import apply_architecture
 
         config_file = self.snapshot/'config.json'
         config = json.loads(config_file.read_text())
@@ -65,14 +64,12 @@ class AttentionTests(unittest.TestCase):
         inputs, labels = train.collate(examples, 0, device)
         self.assertTrue((inputs['attention_mask']==0).any())
         sdpa = F.scaled_dot_product_attention
-        for variant in ('dense', 'loop', 'mtp'):
+        for variant in ('dense', 'mtp'):
             measured = {}
             for backend in ('eager', 'sdpa'):
                 with self.subTest(variant=variant, backend=backend):
                     net = qwen.load_model(str(self.snapshot), dtype=torch.float32, attention_backend=backend)
-                    if variant == 'loop':
-                        apply_architecture(net,'loop',[0,1])
-                    elif variant == 'mtp':
+                    if variant == 'mtp':
                         mtp.enable(net, str(self.snapshot), None, .3)
                     net.train()
                     with patch.object(F, 'scaled_dot_product_attention', wraps=sdpa) as dispatcher:
@@ -90,7 +87,7 @@ class AttentionTests(unittest.TestCase):
                     if backend == 'eager':
                         dispatcher.assert_not_called()
                     else:
-                        self.assertGreaterEqual(dispatcher.call_count, {'dense':3,'loop':6,'mtp':4}[variant])
+                        self.assertGreaterEqual(dispatcher.call_count, {'dense':3,'mtp':4}[variant])
                         self.assertTrue(any(call.kwargs.get('attn_mask') is not None
                                             for call in dispatcher.call_args_list))
                     names = ['model.layers.0.linear_attn.in_proj_qkv.weight',
