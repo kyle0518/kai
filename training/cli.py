@@ -1,4 +1,4 @@
-"""Train and evaluate Kai in a regular GPU container, without a notebook or cloud account."""
+"""Train and evaluate Kai on GPU Linux, without a notebook or cloud account."""
 import argparse
 from importlib import import_module
 from pathlib import Path
@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 STAGES = ('cpt', 'sft', 'rl', 'qat')
 COMMANDS = {
-    'setup': 'install pinned training dependencies without replacing the image’s PyTorch',
+    'setup': 'install pinned training dependencies without replacing the installed PyTorch',
     'doctor': 'check imports, CUDA visibility, memory and a small backward pass',
     'clean': 'turn a directory of Traditional Chinese TXT files into CPT JSONL',
     'prepare': 'prepare or verify a split: prepare {cpt,sft,rl,qat} [options]',

@@ -1,4 +1,4 @@
-"""Container setup and preflight. Never auto-install PyTorch, start jobs, or access Kaggle."""
+"""GPU Linux setup and preflight. Never auto-install PyTorch, start jobs, or access Kaggle."""
 import argparse
 from importlib.metadata import PackageNotFoundError, version
 import os
@@ -18,9 +18,9 @@ def setup(argv):
         installed = version('torch')
         import torch
     except (PackageNotFoundError, ImportError, OSError) as error:
-        p.exit(1, f'Cannot import the container’s PyTorch: {error}. Use a CUDA PyTorch image.\n')
+        p.exit(1, f'Cannot import the current Python environment’s PyTorch: {error}. Install CUDA-enabled PyTorch into the active Python environment.\n')
     if torch.version.cuda is None:
-        p.exit(1, 'CPU-only PyTorch: use a CUDA-enabled PyTorch image. Nothing was installed.\n')
+        p.exit(1, 'CPU-only PyTorch: install CUDA-enabled PyTorch in the active environment. Nothing was installed.\n')
     # pip can otherwise silently replace the image’s CUDA build while resolving PEFT.
     with TemporaryDirectory(prefix='kai-install-') as tmp:
         constraint = Path(tmp) / 'torch.txt'
@@ -38,12 +38,12 @@ def doctor(argv):
     try:
         import torch
     except (ImportError, OSError) as error:
-        p.exit(1, f'Cannot import PyTorch: {error}. Start with a CUDA PyTorch image.\n')
+        p.exit(1, f'Cannot import PyTorch: {error}. Install CUDA-enabled PyTorch in the active environment.\n')
     print(f'PyTorch: {torch.__version__}; CUDA build: {torch.version.cuda}', flush=True)
     if int(os.environ.get('WORLD_SIZE', '1')) != 1:
         p.exit(1, 'Run doctor once before launching DDP workers.\n')
     if not torch.cuda.is_available():
-        p.exit(1, 'CUDA unavailable. Check the NVIDIA driver, GPU container runtime and device allocation.\n')
+        p.exit(1, 'CUDA unavailable. Check the NVIDIA driver, PyTorch CUDA build and device visibility.\n')
     count = torch.cuda.device_count()
     if count > 2:
         print('Default full training splits across two GPUs; use train ... --nproc N for N data-parallel GPUs.')
@@ -69,5 +69,5 @@ def doctor(argv):
         from peft import PeftModel
         from torch.optim import Adafactor
     except (ImportError, OSError, RuntimeError) as error:
-        p.exit(1, f'Training import failed: {error}. Check image compatibility and run ./kai setup.\n')
+        p.exit(1, f'Training import failed: {error}. Check PyTorch compatibility and run ./kai setup.\n')
     print('Ready for a one-step smoke run. No model or data was downloaded.')

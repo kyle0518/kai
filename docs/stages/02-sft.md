@@ -64,7 +64,7 @@ python3 -m evaluation.sft --full-run runs/sft-01 --output runs/eval-01
 | `adapter/` | 僅在指定 LoRA 或 rsLoRA 時產生。PEFT safetensors、adapter 設定與 tokenizer；不含完整底模或 optimizer。換機評估要提供同一底模。 |
 | `summary.json` | 本次起迄步數、監督 token、更新前後驗證 CE。續跑的「前」是載入 checkpoint 後，不是原版 2B。 |
 
-[Loop](../../README.md#loop) 可直接用於全量訓練，MoE 只供另開 adapter 實驗。不指定架構時，這一章仍跑原本的 dense 微調；不可跨架構續跑 optimizer checkpoint。
+[Loop](../training-stages.zh-TW.md#loop) 可直接用於全量訓練，MoE 只供另開 adapter 實驗。不指定架構時，這一章仍跑原本的 dense 微調；不可跨架構續跑 optimizer checkpoint。
 
 ## 2.4　決策次序
 

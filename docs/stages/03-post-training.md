@@ -6,13 +6,13 @@
 
 ## Start post-training
 
-主線請參考 [03 RL](../../README.md#rl)：用 `training.prepare_stage rl` 清洗 `prompt/answer`，再用 `training.rl --init-full runs/sft` 做串行同策略取樣，Kaggle 可指定 `--stage rl --from-kernel OWNER/kai-sft`。**這條路不需合併底模**，自動繼承 dense 或 Loop，交付的仍是一份全量 checkpoint。`training.train --stage qat` 也可跳過 RL，直接接 SFT。
+主線請參考 [03 RL](../training-stages.zh-TW.md#rl)：用 `training.prepare_stage rl` 清洗 `prompt/answer`，再用 `training.rl --init-full runs/sft` 做串行同策略取樣，Kaggle 可指定 `--stage rl --from-kernel OWNER/kai-sft`。**這條路不需合併底模**，自動繼承 dense 或 Loop，交付的仍是一份全量 checkpoint。`training.train --stage qat` 也可跳過 RL，直接接 SFT。
 
 下方是另外的 **adapter 研究對照**（02 需先選 `--method rslora`）：A0/A1、B0、C1 可用 SFT 比較，SDFT、DPO、GRPO 和 SDPO 需另接外部 trainer。不要用 `--resume` 讓新資料延續舊 optimizer。若選擇這些外部方法，可先將 02 產物匯出成共同起點，保留原有 `run.json`、`summary.json`、`checkpoint.pt` 和 `adapter/`。
 
 ### 先固定 02 的權重
 
-此合併範例只接受 **dense LoRA**。Loop／MoE 需要架構描述和相應模型重建，不能先合併成原版 dense，不然會失去架構變更。研究模型走 [獨立重載和評估](../../README.md#loop)。從 repo 根目錄、已裝 [SFT 套件](../kaggle-sft.md#gpu-smoke) 的環境執行。下面範例在 CPU 合併選定 run，讀取其 `run.json` 中的底模與 revision，不透過 `adapter_config.json` 猜模型；FP32 2B 底模權重本身約 7 GiB，需留足額外 RAM 和磁碟空間。離線 weight snapshot 必須仍在原路徑，或在同一環境以等同快照重建。檢查固定提示的下一 token logits 通過才寫新目錄；正式比較仍需做 [04](04-evaluation.md)。
+此合併範例只接受 **dense LoRA**。Loop／MoE 需要架構描述和相應模型重建，不能先合併成原版 dense，不然會失去架構變更。研究模型走 [獨立重載和評估](../training-stages.zh-TW.md#loop)。從 repo 根目錄、已裝 [SFT 套件](../kaggle-sft.md#gpu-smoke) 的環境執行。下面範例在 CPU 合併選定 run，讀取其 `run.json` 中的底模與 revision，不透過 `adapter_config.json` 猜模型；FP32 2B 底模權重本身約 7 GiB，需留足額外 RAM 和磁碟空間。離線 weight snapshot 必須仍在原路徑，或在同一環境以等同快照重建。檢查固定提示的下一 token logits 通過才寫新目錄；正式比較仍需做 [04](04-evaluation.md)。
 
 ```bash
 set -e
