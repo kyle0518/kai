@@ -116,24 +116,19 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-resumed
 Kai reads the base model and revision from the checkpoint; a conflicting override is rejected. Resume with the same Kai revision, data split and training settings, using a new output directory. If the new session has a time limit, add `--time-limit` again and set the destination with `KAI_HF_REPO` or `--hf-repo`. See [backup and retry details](docs/time-limits.md).
 
 <a id="loop"></a>
-## Loop Transformer (experimental)
+## LoopRes training (experimental)
 
-Kai can run the same middle block twice in Qwen3.5-2B’s text backbone. By default, it repeats zero-based layers **8–11** (three Gated DeltaNet layers, then one full-attention layer). The second pass takes the first pass’s hidden states; both passes use the same weights. The model keeps its 24 decoder layers but executes 28 layer passes per token. This adds computational depth, not new trainable layers.
-
-![Loop Transformer: layers 0–7 once, shared layers 8–11 twice, then layers 12–23 once. Training shares weights; the current deployment exporter materializes the repeated layers.](docs/assets/kai-loop.svg)
-
-Select `--architecture loop` on the **first** training stage. The example starts with CPT and then runs SFT on an already prepared dialogue split:
+Use `--architecture loopres` to train the 2B [LoopRes architecture](https://arxiv.org/html/2611.31094#A1): the first six layers run once, layers 6–17 run three times with shared weights, and the final six run once. The middle two blocks use attention residuals with learned loop-aware keys and a one-previous-round window. Each token executes 48 layer passes.
 
 ```bash
-./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt \
-  --output runs/cpt-loop --architecture loop
-./kai train sft --data data/sft --init-full runs/cpt-loop \
-  --output runs/sft-loop
+./kai train sft --model Qwen/Qwen3.5-2B-Base \
+  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
+  --data data/sft --output runs/sft-loopres --architecture loopres
 ```
 
-`--init-full` inherits the architecture. If you skip CPT, start a fresh SFT run with `--model Qwen/Qwen3.5-2B --architecture loop` instead. A dense CPT run cannot switch to Loop via `--init-full`.
+Use a prepared dialogue split. If you start with CPT instead, pass `--architecture loopres` to CPT, then use `--init-full` in SFT to inherit the architecture. Exact resumes need the matching checkout and LoopRes settings. The command starts from the selected Qwen weights and does not load a third-party LoopRes checkpoint automatically.
 
-The defaults are `--architecture-layers 8,9,10,11 --loop-repeats 2 --loop-init damped`. Damping scales the repeated block’s attention and feed-forward output projections at initialization only. The current quantized deployment path uses GGUF. Its exporter makes extra copies of those four layers so each execution has its own KV cache or DeltaNet state. This does not compress the model, and the pipeline has only been tested on small models. Deployment is a separate step after training. See the [architecture guide](docs/architecture-lab.md).
+This path supports full-weight CPT/SFT and unquantized evaluation on CPU/CUDA. It does not currently support quantized export or TPU, MTP, and two-device layer splitting. The older `--architecture loop` still selects the four-layer, two-pass baseline described in the [architecture guide](docs/architecture-lab.md); it is not a LoopRes alias. Kai reproduces the architecture in PyTorch, not the paper's tuned kernels, datasets, or scores.
 
 <a id="guides"></a>
 ## Detailed guides

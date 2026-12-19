@@ -5,6 +5,8 @@ import re
 
 MODEL_ID = 'Qwen/Qwen3.5-2B'
 MODEL_REVISION = '15852e8c16360a2fea060d615a32b45270f8a8fc'
+BASE_ID = 'Qwen/Qwen3.5-2B-Base'
+BASE_REVISION = 'b1485b2fa6dfa1287294f269f5fb618e03d52d7c'
 
 
 def revision_for(model, revision=None):
@@ -43,8 +45,15 @@ def training_revision(model, revision=None):
 def load_tokenizer(model=MODEL_ID, revision=None):
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        model, revision=revision_for(model, revision), trust_remote_code=False)
+    pin = revision_for(model, revision)
+    tokenizer = AutoTokenizer.from_pretrained(model, revision=pin, trust_remote_code=False)
+    if str(model) == BASE_ID and pin == BASE_REVISION:
+        # The official Base uses the document EOS, but its existing chat template
+        # closes assistant turns with im_end. Preserve the vocabulary and the PAD.
+        if (tokenizer.convert_tokens_to_ids('<|endoftext|>') != 248044
+                or tokenizer.convert_tokens_to_ids('<|im_end|>') != 248046):
+            raise ValueError('Pinned Qwen3.5 Base tokenizer IDs did not match')
+        tokenizer.eos_token = '<|im_end|>'
     if not tokenizer.chat_template or tokenizer.eos_token != '<|im_end|>' or tokenizer.pad_token_id is None:
         raise ValueError('Expected the Qwen3.5 chat tokenizer, including its template, EOS and PAD tokens')
     return tokenizer
