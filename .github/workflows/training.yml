@@ -29,4 +29,4 @@ jobs:
       - name: Test through the public entry point
         run: |
           ./kai --help
-          python -m unittest -v training.test_cli training.test_timebox training.test_distributed training.test_full training.test_kaggle_cli
+          python -m unittest -v training.test_cli training.test_timebox training.test_mtp training.test_distributed training.test_full training.test_kaggle_cli
