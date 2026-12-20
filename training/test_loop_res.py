@@ -112,6 +112,64 @@ class LoopResTests(unittest.TestCase):
             self.assertAlmostEqual(row['loopres_over_dense_latency'],
                                    row['loopres']['median_ms'] / row['dense']['median_ms'])
 
+    def test_generation_benchmark_really_decodes_with_the_expected_cache_paths(self):
+        from types import SimpleNamespace
+
+        import torch
+
+        from . import qwen
+        from .architecture import apply_architecture
+        from evaluation.generation_speed import compare
+
+        model = qwen.load_model(str(self.model), dtype=torch.float32).eval()
+        dense = model.model
+        loopres = apply_architecture(model, 'loopres').model.eval()
+        ids = torch.arange(5).view(1, 5)
+        calls = {'dense': [], 'loopres': []}
+
+        def record(lm, _args, kwargs):
+            name = 'dense' if lm.model is dense else 'loopres'
+            calls[name].append((kwargs['input_ids'].shape[-1], kwargs.get('use_cache')))
+
+        args = SimpleNamespace(dense_cache=True, new_tokens=3, warmup=1, repeats=2)
+        with model.register_forward_pre_hook(record, with_kwargs=True):
+            row = compare(torch, model, {'dense': dense, 'loopres': loopres}, ids, args)
+        self.assertEqual(calls['dense'], [(5, True), (1, True), (1, True)] * 3)
+        self.assertEqual(calls['loopres'], [(5, False), (6, False), (7, False)] * 3)
+        self.assertIs(model.model, dense)
+        self.assertEqual(row['new_tokens_per_sequence'], 3)
+        for name in calls:
+            self.assertEqual(len(row[name]['samples']), 2)
+            self.assertGreater(row[name]['generated_tokens_per_second'], 0)
+            for sample in row[name]['samples']:
+                self.assertAlmostEqual(sample['total_ms'], sample['ttft_ms'] + sample['decode_ms'])
+                self.assertGreater(sample['decode_ms'], 0)
+
+    def test_generation_benchmark_cli_reports_generated_tokens(self):
+        import json
+        import os
+        import subprocess
+        import sys
+
+        out = self.root / 'generation-speed.json'
+        entry = Path(__file__).resolve().parents[1] / 'lai'
+        completed = subprocess.run(
+            [sys.executable, str(entry), 'bench-generate', '--model', str(self.model),
+             '--device', 'cpu', '--cpu-threads', '1', '--lengths', '5', '--batch-size', '2',
+             '--new-tokens', '3', '--warmup', '1', '--repeats', '2', '--json', str(out)],
+            capture_output=True, text=True, timeout=90,
+            env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn('decode tok/s', completed.stdout)
+        row, = json.loads(out.read_text(encoding='utf-8'))['results']
+        self.assertEqual((row['batch_size'], row['prompt_tokens'], row['new_tokens_per_sequence']), (2, 5, 3))
+        self.assertTrue(row['dense']['use_cache'])
+        self.assertFalse(row['loopres']['use_cache'])
+        for name in ('dense', 'loopres'):
+            stats = row[name]
+            self.assertAlmostEqual(stats['generated_tokens_per_second'], 6000 / stats['median_total_ms'])
+            self.assertAlmostEqual(stats['decode_tokens_per_second'], 4000 / stats['median_decode_ms'])
+
     def test_pinned_base_tokenizer_keeps_document_token_but_uses_chat_eos(self):
         from transformers import AutoTokenizer
         from . import qwen

@@ -177,7 +177,7 @@ SFT inherits the CPT weights and architecture but starts with a new optimizer an
 
 LoopRes is Lai’s main architecture. It supports full-weight CPT, SFT and unquantized evaluation on CPU/CUDA, with optional two-GPU layer splitting for CUDA training. It does not support RL, quantized export, TPU or MTP. For the layer schedule and residual connections, see the [LoopRes architecture guide](docs/architecture-lab.md#loopres-design).
 
-Compare Dense and LoopRes on one GPU with `./lai bench-forward --device cuda` (cache-free forward only). See the [Kaggle benchmark recipe](docs/forward-speed.zh-TW.md).
+Compare real Dense and LoopRes generation with `./lai bench-generate --device cuda` (TTFT and decode included). See the [Kaggle benchmark recipe](docs/forward-speed.zh-TW.md).
 
 <a id="guides"></a>
 ## Detailed guides

@@ -486,9 +486,9 @@ python3 -m evaluation.runner --gguf "runs/cpu-$JOB/lai-q4_0.gguf" \
 
 <a id="05-架構變更研究選配"></a>
 <a id="loop"></a>
-## 量測 Dense 和 LoopRes 的前向速度
+## 量測 Dense 和 LoopRes 的生成速度
 
-不必訓練或準備語料。在 Kaggle Notebook 開 GPU 後，依照[前向測速步驟](forward-speed.zh-TW.md)執行。
+不必訓練或準備語料。在 Kaggle Notebook 開 GPU 後，依照[生成測速步驟](forward-speed.zh-TW.md)執行。
 
 ## LoopRes：跨輪殘差注意力
 

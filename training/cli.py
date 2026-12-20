@@ -16,6 +16,7 @@ COMMANDS = {
     'train': 'train a stage: train {cpt,sft,rl,qat} --data DIR --output NEW_DIR [options]',
     'eval': 'compare a completed run against the base model',
     'bench-forward': 'measure paired Dense vs LoopRes forward speed on the same model weights',
+    'bench-generate': 'compare actual Dense vs LoopRes generation speed, including decode',
     'upload-checkpoint': 'retry one checkpoint backup to an explicitly named private Hugging Face repo',
     'export': 'export a completed run to GGUF and test CPU decoding',
 }
@@ -121,7 +122,8 @@ def main(argv=None, *, started=None):
                 return import_module('training.rl').main(flags, prog='lai train rl')
             return import_module('training.train').main(flags, stage=stage, prog=f'lai train {stage}')
     target = {'clean': 'training.clean_text', 'eval': 'evaluation.sft',
-              'bench-forward': 'evaluation.forward_speed', 'export': 'training.export_cpu'}
+              'bench-forward': 'evaluation.forward_speed', 'bench-generate': 'evaluation.generation_speed',
+              'export': 'training.export_cpu'}
     return import_module(target[command]).main(tail)
 
 
