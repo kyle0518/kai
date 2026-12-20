@@ -310,7 +310,7 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
                        }.get(status, 'Trial failed'))
             progress.finish(f'{trial}: {summary}.', status='OK' if status == 'passed' else 'WARN',
                             count=(plan_benchmark.SAMPLES, plan_benchmark.SAMPLES, 'timed updates')
-                            if (progress.live or getattr(progress, 'notebook', False)) and status == 'passed' else None)
+                            if progress.animated and status == 'passed' else None)
         reports.append(dict(mode=layout.mode, mixed_precision=layout.mixed_precision, tf32=layout.tf32,
                             gpus=list(indices), mp_pipeline=layout.mp_pipeline, **timing))
         if timing['status'] == 'passed':
@@ -927,11 +927,13 @@ def main(argv=None):
             import torch
         except (ImportError, OSError):
             progress.finish('PyTorch import failed.', status='FAIL')
+            progress.clear()
             parser.exit(1, 'PyTorch could not be imported. Activate .venv or follow the README environment setup.\n')
         try:
             result = report(args, torch, progress=progress)
         except (ImportError, OSError, RuntimeError, ValueError) as error:
             progress.finish('Could not prepare a training plan.', status='FAIL')
+            progress.clear()
             parser.exit(1, f'Could not estimate training memory: {error}\n')
         if result.get('recommendation'):
             progress.dismiss()

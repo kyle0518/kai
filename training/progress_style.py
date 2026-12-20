@@ -154,13 +154,23 @@ class CommandProgress:
         self.enabled = enabled
         self.view = notebook_view(self.stream) if enabled and not notebook_events() else None
         self.notebook = enabled and (self.view is not None or notebook_events())
-        self.live = (enabled and not self.notebook and not notebook_shell()
+        shell = enabled and not self.notebook and notebook_shell()
+        # Notebook ! commands use a pseudo-terminal. Write the transient row
+        # to stdout, where the final report will overwrite it. A plain pipe
+        # should not receive cursor-control characters, even in a notebook.
+        shell_stream = sys.stdout if stream is None else stream
+        self.notebook_row = (transient and shell and getattr(shell_stream, 'isatty', lambda: False)())
+        if self.notebook_row:
+            self.stream = shell_stream
+        self.live = (enabled and not self.notebook and not shell
                      and self.stream.isatty() and os.environ.get('TERM') != 'dumb')
+        self.animated = self.live or self.notebook or self.notebook_row
         self.style = ProgressStyle(self.stream, color=self.live)
         self.command = command
         self.stages = stages
         self.label = self.short_label = command
         self.active = False
+        self.row_width = 0
         self.transient = enabled and transient
         self.milestones = [] if self.transient and not self.notebook else None
 
@@ -184,7 +194,11 @@ class CommandProgress:
 
     def clear(self):
         if self.active:
-            self.stream.write('\r\x1b[2K')
+            if self.notebook_row:
+                self.stream.write('\r' + ' ' * self.row_width + '\r')
+                self.row_width = 0
+            else:
+                self.stream.write('\r\x1b[2K')
             self.stream.flush()
             self.active = False
 
@@ -193,18 +207,25 @@ class CommandProgress:
         self.update(detail)
 
     def update(self, detail, *, count=None, tty_only=False):
-        if not self.enabled or (tty_only and not (self.live or self.notebook)):
+        if not self.enabled or (tty_only and not self.animated):
             return
         columns = self._columns()
         line = self._line(detail, count, columns)
         if self.notebook:
             progress_update(self.stream, self.view, self.command.lower(), line)
-        elif self.live:
+        elif self.live or self.notebook_row:
             if len(line) >= columns:
                 line = self._line(detail, count, columns, compact=True)
             if len(line) >= columns:
                 line = line[:max(0, columns - 4)] + '...'
-            self.stream.write('\r\x1b[2K' + self.style.accent(line))
+            if self.notebook_row:
+                # Carriage returns and padding work in notebook stream output
+                # without ANSI cursor escapes. Start on our own line so an
+                # earlier print without a newline cannot be overwritten.
+                self.row_width = max(self.row_width, len(line))
+                self.stream.write(('\r' if self.active else '\n') + line.ljust(self.row_width))
+            else:
+                self.stream.write('\r\x1b[2K' + self.style.accent(line))
             self.stream.flush()
             self.active = True
         elif not self.transient:

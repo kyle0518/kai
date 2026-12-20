@@ -762,16 +762,19 @@ print('result-marker', flush=True)
 
         doc = dict(gpus=[], recommendation='single', spare_bytes=GIB, stage='cpt',
                    recommended_usage='./lai train cpt --output runs/cpt-01')
+        displayed = []
         def report(_args, _torch, *, progress):
             progress.finish('CUDA fixture ready.')
+            displayed.append(output.getvalue())
             progress.stage(2, 'Model shape', 'Reading test configuration')
             progress.finish('Dimensions ready.')
             return doc
 
-        for render in ('terminal', 'notebook-shell', 'pipe', 'notebook-kernel', 'notebook-relay', 'json'):
+        for render in ('terminal', 'notebook-shell', 'notebook-pipe', 'pipe',
+                       'notebook-kernel', 'notebook-relay', 'json'):
             with self.subTest(render=render):
                 env = {'TERM': 'xterm', 'NO_COLOR': '1'}
-                if render == 'notebook-shell':
+                if render in ('notebook-shell', 'notebook-pipe'):
                     env['KAGGLE_KERNEL_RUN_TYPE'] = 'Interactive'
                 if render == 'notebook-relay':
                     env['LAI_NOTEBOOK_PROGRESS'] = 'events'
@@ -801,18 +804,34 @@ print('result-marker', flush=True)
                     self.assertNotIn('\n', rest.split('Recommended usage:', 1)[0])
                     self.assertTrue(rest.split('\r\x1b[2K')[-1].startswith('Recommended usage:'))
                     self.assertEqual(earlier, 'Earlier output')
+                elif render == 'notebook-shell':
+                    self.assertIn('CUDA fixture ready.', displayed[-1])
+                    self.assertNotIn('Recommended usage:', displayed[-1])
+                    self.assertIn('Dimensions ready.', text)
+                    # A terminal-backed notebook stream replaces text at the
+                    # carriage return; pad shorter frames so no tail survives.
+                    lines = []
+                    for line in text.split('\n'):
+                        rendered = ''
+                        for frame in line.split('\r'):
+                            rendered = frame + rendered[len(frame):]
+                        lines.append(rendered.rstrip())
+                    text = '\n'.join(lines).replace('Earlier output\n\n', 'Earlier output\n', 1)
                 elif render == 'notebook-relay':
                     sink = io.StringIO()
                     relay = progress_style.NotebookView(sink, str, display)
                     for line in text.splitlines(keepends=True):
                         relay.relay(line)
                     text = sink.getvalue()
+                if render == 'notebook-pipe':
+                    self.assertNotIn('\r', text)
+                    self.assertNotIn('CUDA fixture ready.', displayed[-1])
                 if render != 'terminal':
                     self.assertTrue(text.startswith('Earlier output\nRecommended usage:\n'))
                     self.assertNotIn('Dimensions ready.', text)
                     self.assertNotIn('\x1b', text)
                     self.assertNotIn(progress_style.NOTEBOOK_PREFIX, text)
-                if render.startswith('notebook-') and render != 'notebook-shell':
+                if render in ('notebook-kernel', 'notebook-relay'):
                     self.assertEqual([kind for kind, _ in progress_messages].count('display'), 1)
                     self.assertIn('Dimensions ready.', progress_messages[-2][1])
                     self.assertEqual(progress_messages[-1], ('update', ''))

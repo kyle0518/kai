@@ -36,7 +36,7 @@
 <a id="train"></a>
 ## 訓練：`./lai train`
 
-在 Jupyter 或 Kaggle，`!./lai plan …` 成功時只留下推薦結果，不在 cell 堆積進度紀錄；沒有推薦指令才會印出暫存的階段訊息。若想即時看進度、並在推薦出來時自動清掉，可用 Notebook 核心的 Python 直接呼叫 `training.cli.main([...])`，或在 Python cell 使用專案的獨立環境：
+在 Jupyter 或 Kaggle，`!./lai plan …` 執行時會即時更新一列進度，顯示推薦指令時清掉該列。若 Notebook 前端不支援 shell 原地更新，可用 Notebook 核心的 Python 直接呼叫 `training.cli.main([...])`，或在 Python cell 使用專案的獨立環境：
 
 ```python
 from training.progress_style import run_in_notebook
