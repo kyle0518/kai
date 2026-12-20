@@ -230,7 +230,7 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
 def worker_command(layout, visible, *, payload, timeout=None, startup_timeout=None, show_progress=None):
     timeout = payload.get('measurement_timeout', TIMEOUT) if timeout is None else timeout
     startup_timeout = payload.get('startup_timeout', STARTUP_TIMEOUT) if startup_timeout is None else startup_timeout
-    ranks = len(layout.cards) if layout.mode == 'fsdp2' else 1
+    ranks = len(layout.cards) if layout.mode in ('ddp', 'fsdp2') else 1
     # The planner has already gated this layout on VRAM. Linux free-page counts
     # omit reclaimable memory and are not a reliable reason to skip a CUDA trial.
     env = dict(os.environ)
@@ -242,7 +242,8 @@ def worker_command(layout, visible, *, payload, timeout=None, startup_timeout=No
     env.update(HF_HUB_OFFLINE='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1')
     child = [sys.executable]
     if ranks > 1:
-        child += ['-m', 'torch.distributed.run', '--standalone', '--nnodes=1', '--max-restarts=0',
+        child += ['-m', 'torch.distributed.run', '--standalone', '--nnodes=1',
+                  '--local-addr=127.0.0.1', '--max-restarts=0',
                   f'--nproc-per-node={ranks}', '--module']
     else:
         child += ['-m']
@@ -315,10 +316,11 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     from .architecture_config import architecture_settings
 
     phase('Reading model configuration')
-    is_fsdp = payload['mode'] == 'fsdp2'
+    mode = payload['mode']
+    is_fsdp = mode == 'fsdp2'
     args = SimpleNamespace(stage=payload['stage'], model=payload['model'], revision=None, device='cuda',
                            method='full', architecture_config=architecture_settings(payload['architecture']),
-                           attention_backend='sdpa', split_model=not is_fsdp, fsdp2=is_fsdp,
+                           attention_backend='sdpa', split_model=mode == 'split', fsdp2=is_fsdp,
                            mixed_precision=payload['mixed_precision'], tf32='on' if payload['tf32'] else 'off',
                            optimizer=payload['optimizer'], mp_pipeline=payload.get('mp_pipeline', False),
                            batch_size=payload['batch_size'], max_length=payload['max_length'],
@@ -336,7 +338,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
 
     with ExitStack() as stack:
         phase('Starting CUDA')
-        group = distributed.Group.open('cuda', stack) if is_fsdp else None
+        group = distributed.Group.open('cuda', stack) if mode in ('ddp', 'fsdp2') else None
         device, _, hw = train.configure_device('cuda', local_rank=group.local if group else None)
         dtype = precision.runtime(torch, args, device, hw, group=group)
         rng = random.Random(371 + (group.rank if group else 0))
@@ -355,8 +357,12 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         mp_pipeline.configure(model, args, hw)
         parallel = None
         if group:
-            fsdp2.wrap(model, device, group, dtype, False)
-            parallel = (group, model, tokens, examples[:count])
+            if is_fsdp:
+                fsdp2.wrap(model, device, group, dtype, False)
+                wrapper = model
+            else:
+                wrapper = group.wrap(model, device)
+            parallel = (group, wrapper, tokens, examples[:count])
         lr = full.LR[args.stage] if args.optimizer == 'adafactor' else full.ADAM_STYLE_LR[args.stage]
         optimizer = full.optimizer(model, lr, args.optimizer)
         scaler = torch.amp.GradScaler('cuda', enabled=(dtype == torch.float16))

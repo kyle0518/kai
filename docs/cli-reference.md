@@ -20,11 +20,11 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--optimizer {auto,adafactor,adamw,muon}` | `auto` | Prefers Muon for CPT on native BF16 or AdamW for SFT when the same layout fits; can choose Adafactor to save memory. A named optimizer is fixed. |
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | Use native BF16 when available. Otherwise prefer FP32; CPT can fall back to FP16 with a warning if needed to fit. For SFT, FP16 is opt-in. |
 | `--tf32 {auto,on,off}` | `auto` | Independently allow TF32 for eligible FP32 CUDA operations when the selected GPUs support it. |
-| `--goal {fit,throughput}` | `fit` | **`fit`:** Start here if you’re not sure the run fits or want to use fewer GPUs. **`throughput`:** Use this for a long run when multiple GPUs are available and you want to finish sooner. It prefers DDP when at least two compatible GPUs can each fit a full training replica. |
+| `--goal {fit,throughput}` | `fit` | **`fit`:** Start here if you’re not sure the run fits or want to use fewer GPUs. **`throughput`:** Use this for a long run when multiple GPUs are available and you want to finish sooner. An eligible DDP layout actually runs a short training trial; other fitting layouts at the same precision can win if faster. |
 | `--parallelism MODE` | Unset (automatic) | Only consider `ddp`, `fsdp2`, `mp`, or `mp-pipeline` when explicitly chosen. |
 | `--max-length N` | Start at `2048` tokens | Try shorter windows only if no length was specified. |
 | `--batch-size N` | `1` per GPU | Set examples per batch per device. |
-| `--no-benchmark` | Off | Estimate memory without running the synthetic MP/FSDP2 trial. |
+| `--no-benchmark` | Off | Estimate memory without running synthetic training on DDP, MP or FSDP2. |
 | `--details` | Off | Show memory estimates, candidate layouts, and trial diagnostics. |
 | `--json` | Off | Print machine-readable output instead of text. |
 | `-h` / `--help` | Off | Show help without probing GPUs. |

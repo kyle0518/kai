@@ -244,32 +244,34 @@ def choose(candidates, goal):
                default=None)
 
 
-def compare_split_modes(args, selected, candidates, budget, count, *, progress=None):
-    """Time real training kernels only for layouts that pass the memory gate."""
-    if getattr(args, 'no_benchmark', False) or selected is None or selected.mode not in ('split', 'fsdp2'):
+def compare_layouts(args, selected, candidates, budget, count, *, progress=None):
+    """Verify DDP and time eligible multi-GPU layouts with real optimizer updates."""
+    if getattr(args, 'no_benchmark', False) or selected is None or selected.mode == 'single':
         return selected, None
-    # For throughput, benchmark serial MP too when there is a viable pipeline;
-    # pipeline overlap doesn't automatically win on every interconnect.
+    goal = 'throughput' if getattr(args, 'parallelism', None) == 'ddp' else args.goal
+    # Compare the same precision and TF32 mode. A DDP replica uses the same
+    # batch and accumulation per rank, so count supervised tokens across ranks.
     options = [(selected.mode, selected.mp_pipeline)]
-    for mode, pipelined in (('split', False), ('split', True), ('fsdp2', False)):
+    for mode, pipelined in (('ddp', False), ('split', False), ('split', True), ('fsdp2', False)):
         if (mode, pipelined) in options:
             continue
-        if args.goal != 'throughput' and ((mode == 'split' and selected.mode == 'split') or pipelined):
+        if goal != 'throughput' and (mode == 'ddp' or (mode == 'split' and selected.mode == 'split') or pipelined):
             continue
         options.append((mode, pipelined))
     profiles = [choose([x for x in candidates if (x.mode, x.mp_pipeline) == option
-                        and x.mixed_precision == selected.mixed_precision and x.tf32 == selected.tf32], args.goal)
+                        and x.mixed_precision == selected.mixed_precision and x.tf32 == selected.tf32], goal)
                 for option in options]
-    profiles = [x for x in profiles if x is not None and (args.goal == 'throughput'
-                                                         or len(x.cards) == len(selected.cards))]
-    if len(profiles) < 2:
+    profiles = [x for x in profiles if x is not None and (goal == 'throughput' or len(x.cards) == len(selected.cards))]
+    # Even if DDP is the only requested/fitting layout, verify that it works.
+    if not profiles or (len(profiles) < 2 and selected.mode != 'ddp'):
         return selected, None
-    # Keep the familiar MP/FSDP order independent of which static candidate led.
-    profiles.sort(key=lambda x: (x.mode != 'split', x.mp_pipeline))
+    order = {'ddp': 0, 'split': 1, 'fsdp2': 2}
+    profiles.sort(key=lambda x: (order[x.mode], x.mp_pipeline))
     from . import plan_benchmark
 
     if progress is not None:
-        progress.stage(4, 'Layout trials', 'Comparing eligible layouts with synthetic training')
+        action = 'Comparing eligible layouts' if len(profiles) > 1 else 'Verifying DDP'
+        progress.stage(4, 'Layout trials', f'{action} with synthetic training')
     reports = []
     passing = []
     startup_timeout = getattr(args, 'benchmark_startup_timeout', plan_benchmark.STARTUP_TIMEOUT)
@@ -302,7 +304,7 @@ def compare_split_modes(args, selected, candidates, budget, count, *, progress=N
                        }.get(status, 'Trial failed'))
             progress.finish(f'{trial}: {summary}.', status='OK' if status == 'passed' else 'WARN',
                             count=(plan_benchmark.SAMPLES, plan_benchmark.SAMPLES, 'timed updates')
-                            if progress.live and status == 'passed' else None)
+                            if (progress.live or getattr(progress, 'notebook', False)) and status == 'passed' else None)
         reports.append(dict(mode=layout.mode, mixed_precision=layout.mixed_precision, tf32=layout.tf32,
                             gpus=list(indices), mp_pipeline=layout.mp_pipeline, **timing))
         if timing['status'] == 'passed':
@@ -317,8 +319,10 @@ def compare_split_modes(args, selected, candidates, budget, count, *, progress=N
     fast = max(passing, key=lambda item: item[1])
     close = [x for x, rate in passing if rate >= .95 * fast[1]]
     if len(close) > 1:
-        # Don't pay for an extra in-flight decoder when its measured gain is noise.
-        return choose(close, 'fit'), dict(comparison, decision='near_tie')
+        # Preserve DDP's throughput priority within the noise band; otherwise
+        # don't pay for an extra in-flight decoder if serial MP is effectively tied.
+        ddp = next((layout for layout in close if layout.mode == 'ddp'), None)
+        return ddp or choose(close, 'fit'), dict(comparison, decision='near_tie')
     return fast[0], dict(comparison, decision='faster')
 
 
@@ -439,7 +443,9 @@ def layout_options(args, candidates, selected, comparison, *, nccl, cards):
             else:
                 winner = tested.get((selected.mode, selected.mp_pipeline)) if selected else None
                 if winner and trial['tokens_per_second'] >= .95 * winner['tokens_per_second']:
-                    row.update(status='near_tie', reason='within 5%; preferred the simpler layout')
+                    reason = ('within 5%; preferred DDP' if selected.mode == 'ddp' else
+                              'within 5%; preferred the simpler layout')
+                    row.update(status='near_tie', reason=reason)
                 else:
                     row.update(status='slower', reason='lower measured throughput')
         elif getattr(args, 'parallelism', None) and key != PARALLEL_LAYOUTS[args.parallelism]:
@@ -465,12 +471,14 @@ def layout_options(args, candidates, selected, comparison, *, nccl, cards):
                 gpu, need = min(zip(best.cards, best.peaks, strict=True), key=lambda pair: pair[0].free - pair[1].required)
                 row.update(status='insufficient_vram', reason='not enough VRAM', gpu=gpu.index,
                            free_bytes=gpu.free, required_bytes=need.required)
-            elif selected and selected.mode == 'ddp':
-                row.update(status='not_tested', reason='DDP fit and had priority')
             elif selected and selected.mode == 'single':
                 row.update(status='not_tested', reason='one GPU was enough')
             elif args.no_benchmark:
                 row.update(status='not_tested', reason='benchmark disabled')
+            elif selected and comparison and not any(
+                    x.spare >= 0 and x.mixed_precision == selected.mixed_precision and x.tf32 == selected.tf32
+                    for x in same):
+                row.update(status='not_tested', reason='does not fit at the trial precision')
             elif selected and args.goal == 'fit' and len(best.cards) > len(selected.cards):
                 row.update(status='not_tested', reason='needs more GPUs')
             else:
@@ -599,14 +607,14 @@ def report(args, torch, *, progress=None):
     if layout is not None:
         if progress is not None:
             progress.finish('Found a layout with enough estimated VRAM.')
-        layout, comparison = compare_split_modes(args, layout, candidates, budget, count, progress=progress)
+        layout, comparison = compare_layouts(args, layout, candidates, budget, count, progress=progress)
         if comparison is None and progress is not None:
             why = 'Disabled by --no-benchmark.' if args.no_benchmark else 'No eligible layouts to compare.'
             progress.finish(why, status='SKIP', stage=(4, 'Layout trials'))
         if comparison is not None:
             result['benchmark'] = comparison
             if layout is None:
-                result['reason'] = 'None of the tested split layouts completed the synthetic training trial.'
+                result['reason'] = 'None of the tested layouts completed the synthetic training trial.'
     result['layout_options'] = layout_options(args, candidates, layout, comparison, nccl=nccl, cards=cards)
     if comparison and layout is None:
         return result
@@ -824,7 +832,7 @@ def main(argv=None):
     parser.add_argument('--output', metavar='DIR',
                         help='exact output path, must not exist; omit for first free runs/<stage>-01, -02, etc.')
     parser.add_argument('--no-benchmark', action='store_true',
-                        help='use VRAM estimates only; skip synthetic split-layout trials')
+                        help='use VRAM estimates only; skip synthetic multi-GPU training trials')
     from .plan_benchmark import STARTUP_TIMEOUT, TIMEOUT
     parser.add_argument('--benchmark-startup-timeout', type=int, default=STARTUP_TIMEOUT, metavar='SECONDS',
                         help=f'per-layout setup and warm-up limit (default: {STARTUP_TIMEOUT}s)')

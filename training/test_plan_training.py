@@ -107,7 +107,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(self.select(cards, goal='throughput', nccl=False).mode, 'single')
         self.assertEqual(self.select([cards[0], card(1, 23, False)], goal='throughput').mode, 'single')
 
-    def test_measured_throughput_only_compares_supported_split_layouts(self):
+    def test_measured_throughput_gates_vram_and_compares_matching_precision(self):
         a, b = card(0, 16), card(1, 16)
         mem = (Peak(7*GIB, 9*GIB, GIB),) * 2
         mp, fsdp = (plan.Layout(mode, (a,b), mem) for mode in ('split', 'fsdp2'))
@@ -120,17 +120,21 @@ class PlanTests(unittest.TestCase):
         p = lambda rate: dict(status='passed', tokens_per_second=rate)
         with (patch.object(plan_benchmark, 'worker_command', side_effect=[p(220), p(310)]) as worker,
               patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '2,4'}), redirect_stderr(io.StringIO())):
-            chosen, report = plan.compare_split_modes(args, mp, [mp, fsdp], budget, 2)
+            chosen, report = plan.compare_layouts(args, mp, [mp, fsdp], budget, 2)
         self.assertEqual(chosen, fsdp)
         self.assertEqual(report['decision'], 'faster')
         self.assertEqual([x['mode'] for x in report['runs']], ['split', 'fsdp2'])
         self.assertTrue(all(c.args[1] == '2,4' and c.kwargs['payload']['max_length'] == 2048
                             and c.kwargs['payload']['optimizer'] == 'adafactor' for c in worker.call_args_list))
+        with patch.object(plan_benchmark, 'worker_command', return_value=p(400)) as worker:
+            chosen, report = plan.compare_layouts(args, ddp, [ddp, mp, fsdp], budget, 2)
+        self.assertEqual(chosen, ddp)
+        self.assertEqual([x['mode'] for x in report['runs']], ['ddp'])
+        self.assertEqual(worker.call_args.kwargs['payload']['mixed_precision'], 'fp16')
         with patch.object(plan_benchmark, 'worker_command', side_effect=AssertionError('unexpected trial')):
-            self.assertEqual(plan.compare_split_modes(args, ddp, [ddp, mp, fsdp], budget, 2), (ddp, None))
-            self.assertEqual(plan.compare_split_modes(args, mp, [mp, bad], budget, 2), (mp, None))
+            self.assertEqual(plan.compare_layouts(args, mp, [mp, bad], budget, 2), (mp, None))
             args.no_benchmark = True
-            self.assertEqual(plan.compare_split_modes(args, mp, [mp, fsdp], budget, 2), (mp, None))
+            self.assertEqual(plan.compare_layouts(args, mp, [mp, fsdp], budget, 2), (mp, None))
         args.no_benchmark = False
         with redirect_stderr(io.StringIO()):
             for responses, expected, decision in (
@@ -139,8 +143,53 @@ class PlanTests(unittest.TestCase):
                 ([dict(status='oom'), dict(status='timeout')], None, 'failed'),
             ):
                 with patch.object(plan_benchmark, 'worker_command', side_effect=responses):
-                    actual, report = plan.compare_split_modes(args, mp, [mp, fsdp], budget, 2)
+                    actual, report = plan.compare_layouts(args, mp, [mp, fsdp], budget, 2)
                 self.assertEqual((actual, report['decision']), (expected, decision))
+
+    def test_public_plan_recommends_only_a_successful_measured_layout(self):
+        cards = [card(0, 64), card(1, 64)]
+        peaks = (Peak(7 * GIB, 9 * GIB, GIB),) * 2
+        modes = [plan.Layout('ddp', tuple(cards), peaks),
+                 plan.Layout('split', tuple(cards), peaks),
+                 plan.Layout('split', tuple(cards), peaks, mp_pipeline=True),
+                 plan.Layout('fsdp2', tuple(cards), peaks)]
+
+        def run(responses, *tail):
+            config = dict(self.budget, config={}, parameters=100)
+            stdout = io.StringIO()
+            with (patch.dict(sys.modules, {'torch': SimpleNamespace(optim=SimpleNamespace())}),
+                  patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0,1'}),
+                  patch.object(plan, 'detect', return_value=(cards, 2, True, [])),
+                  patch.object(plan, 'model_budget', return_value=(qwen.MODEL_REVISION, config)),
+                  patch.object(plan, 'layouts', side_effect=lambda *a, **_kw: iter(modes)),
+                  patch.object(plan_benchmark, 'worker_command', side_effect=responses) as worker,
+                  redirect_stdout(stdout)):
+                cli.main(['plan', 'cpt', '--goal', 'throughput', '--optimizer', 'adafactor',
+                          '--max-length', '128', '--json', *tail])
+            return json.loads(stdout.getvalue()), worker.call_args_list
+
+        def result(rate):
+            return dict(status='passed', tokens_per_second=rate)
+
+        doc, calls = run([dict(status='failed', error='NCCL failed'), result(300), result(250), result(220)])
+        self.assertEqual([x.kwargs['payload']['mode'] for x in calls], ['ddp', 'split', 'split', 'fsdp2'])
+        self.assertEqual(doc['parallelism'], 'mp')
+        self.assertEqual(doc['layout_options'][0]['status'], 'trial_failed')
+        self.assertIn('--parallelism mp', doc['recommended_usage'])
+
+        doc, _ = run([result(296), result(300), result(220), result(210)])
+        self.assertEqual(doc['parallelism'], 'ddp')
+        self.assertEqual(doc['benchmark']['decision'], 'near_tie')
+
+        doc, calls = run([dict(status='oom')] * 4)
+        self.assertEqual(len(calls), 4)
+        self.assertIsNone(doc['recommendation'])
+        self.assertNotIn('recommended_usage', doc)
+
+        doc, calls = run([], '--no-benchmark')
+        self.assertFalse(calls)
+        self.assertEqual(doc['parallelism'], 'ddp')
+        self.assertNotIn('benchmark', doc)
 
     def test_pipeline_has_a_memory_gate_and_unselected_reasons(self):
         cards = (card(0, 13), card(1, 13))
@@ -175,7 +224,7 @@ class PlanTests(unittest.TestCase):
         with (patch.object(plan_benchmark, 'worker_command', side_effect=[
                dict(status='passed', tokens_per_second=400),
                dict(status='passed', tokens_per_second=350)]) as worker, redirect_stderr(io.StringIO())):
-            choice, comparison = plan.compare_split_modes(args, pipeline, [serial, pipeline],
+            choice, comparison = plan.compare_layouts(args, pipeline, [serial, pipeline],
                                                          dict(config={}, parameters=1000), 2)
         self.assertIs(choice, serial)
         self.assertEqual(comparison['decision'], 'faster')
@@ -206,19 +255,22 @@ class PlanTests(unittest.TestCase):
 
     def test_probes_are_isolated_and_compare_tokens_not_step_time(self):
         gpus = (card(0, 16), card(1, 16))
-        layout = plan.Layout('fsdp2', gpus, ())
         payload = dict(parameters=1000)
         marker = plan_benchmark.MARKER + '{"tokens_per_step": 2048, "step_seconds": [1.5, 2.5]}'
         fake = SimpleNamespace(returncode=0, communicate=lambda **_: (marker, None))
-        with (patch.object(plan_benchmark.os, 'sysconf', side_effect=AssertionError('RAM preflight must not gate a trial')),
-              patch.object(plan_benchmark.subprocess, 'Popen', return_value=fake) as popen):
-            result = plan_benchmark.worker_command(layout, '3,5', payload=payload)
-        self.assertEqual(result['tokens_per_second'], 1024)
-        self.assertIn('--nproc-per-node=2', popen.call_args.args[0])
-        self.assertIn('--standalone', popen.call_args.args[0])
-        self.assertTrue(popen.call_args.kwargs['start_new_session'])
-        self.assertEqual(popen.call_args.kwargs['env']['CUDA_VISIBLE_DEVICES'], '3,5')
-        self.assertEqual(popen.call_args.kwargs['env']['HF_HUB_OFFLINE'], '1')
+        for mode in ('ddp', 'fsdp2'):
+            with (self.subTest(mode=mode),
+                  patch.object(plan_benchmark.os, 'sysconf', side_effect=AssertionError('RAM preflight must not gate a trial')),
+                  patch.object(plan_benchmark.subprocess, 'Popen', return_value=fake) as popen):
+                layout = plan.Layout(mode, gpus, ())
+                result = plan_benchmark.worker_command(layout, '3,5', payload=payload)
+                self.assertEqual(result['tokens_per_second'], 1024)
+                self.assertIn('--nproc-per-node=2', popen.call_args.args[0])
+                self.assertIn('--standalone', popen.call_args.args[0])
+                self.assertIn('--local-addr=127.0.0.1', popen.call_args.args[0])
+                self.assertTrue(popen.call_args.kwargs['start_new_session'])
+                self.assertEqual(popen.call_args.kwargs['env']['CUDA_VISIBLE_DEVICES'], '3,5')
+                self.assertEqual(popen.call_args.kwargs['env']['HF_HUB_OFFLINE'], '1')
 
     def test_trial_reports_real_cpu_ram_cuda_vram_and_killed_workers_separately(self):
         layout = plan.Layout('fsdp2', (card(0, 16), card(1, 16)), ())
@@ -241,12 +293,20 @@ class PlanTests(unittest.TestCase):
             with (patch.dict(sys.modules, {'torch': fixture}),
                   patch.object(plan, 'detect', return_value=(devices, len(devices), True, [])),
                   patch.object(plan, 'model_budget', return_value=(
-                      qwen.MODEL_REVISION, dict(self.budget, parameters=100))),
+                      qwen.MODEL_REVISION, dict(self.budget, parameters=100, config={}))),
+                  patch.object(plan_benchmark, 'worker_command',
+                               return_value=dict(status='passed', tokens_per_second=200)) as worker,
                   patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': ','.join(str(i) for i in range(len(devices)))}),
                   redirect_stdout(out)):
                 cli.main(['plan', 'cpt', '--parallelism', mode, '--optimizer', 'adafactor',
                           '--max-length', '128', '--json', *tail])
-            return json.loads(out.getvalue())
+            result = json.loads(out.getvalue())
+            if mode == 'ddp' and result['recommendation']:
+                worker.assert_called_once()
+                self.assertEqual(worker.call_args.args[0].mode, 'ddp')
+                self.assertEqual(len(worker.call_args.args[0].cards), 3)
+                self.assertEqual(result['benchmark']['runs'][0]['status'], 'passed')
+            return result
         devices = [card(i, 32) for i in range(4)]
         for mode in ('ddp', 'fsdp2', 'mp', 'mp-pipeline'):
             with self.subTest(mode=mode):
@@ -875,6 +935,84 @@ class RealModelPlan(unittest.TestCase):
                 self.assertIn(diagnostic, stderr.getvalue())
                 self.assertNotIn('Traceback', stderr.getvalue())
             read_config.assert_not_called()
+
+    @staticmethod
+    def ddp_trial_payload():
+        from transformers import Qwen3_5TextConfig
+
+        config = Qwen3_5TextConfig(vocab_size=128, hidden_size=32, intermediate_size=64,
+                                   num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1,
+                                   head_dim=16, linear_key_head_dim=8, linear_value_head_dim=8,
+                                   linear_num_key_heads=2, linear_num_value_heads=2,
+                                   layer_types=['linear_attention', 'full_attention'],
+                                   tie_word_embeddings=True, eos_token_id=0,
+                                   rope_parameters=dict(rope_type='default', rope_theta=10000000,
+                                                        mrope_section=[1, 1, 0], partial_rotary_factor=.25))
+        return dict(mode='ddp', optimizer='adafactor', batch_size=1, max_length=16,
+                    model='fixture/tiny', architecture='dense', stage='cpt', tf32=False,
+                    mixed_precision='off', config=config.to_dict())
+
+    def test_ddp_trial_runs_real_optimizer_with_ddp_backward_contract(self):
+        import torch
+        from . import distributed, fsdp2, full, train
+
+        payload = self.ddp_trial_payload()
+        seen, initial = [], []
+        cpu = torch.device('cpu')
+        original_optimizer = full.optimizer
+
+        class Wrapper(torch.nn.Module):
+            def __init__(self, model):
+                super().__init__()
+                self.module = model
+
+            def forward(self, **kw):
+                return self.module(**kw)
+
+            def no_sync(self):
+                seen.append('no_sync')
+                return nullcontext()
+
+        def wrap(model, device):
+            self.assertIs(device, cpu)
+            seen.append('wrap')
+            return Wrapper(model)
+
+        def optimizer(model, rate, kind):
+            initial.extend([model.lm_head.weight, model.lm_head.weight.detach().clone()])
+            return original_optimizer(model, rate, kind)
+
+        group = SimpleNamespace(rank=0, local=0, size=2, wrap=wrap, numbers=lambda n, d: [n, n])
+        out = io.StringIO()
+        with (patch.object(distributed.Group, 'open', return_value=group),
+              patch.object(train, 'configure_device', return_value=(cpu, torch.float32, {})),
+              patch.object(precision, 'runtime', return_value=torch.float32),
+              patch.object(torch.cuda, 'synchronize'),
+              patch.object(torch.distributed, 'barrier'),
+              patch.object(torch.distributed, 'all_reduce', side_effect=lambda tensor: tensor.mul_(2)),
+              patch.object(fsdp2, 'wrap', side_effect=AssertionError('DDP trial called FSDP2')),
+              patch.object(full, 'optimizer', side_effect=optimizer), redirect_stdout(out)):
+            plan_benchmark.train_trial(payload)
+        row = json.loads(next(line[len(plan_benchmark.MARKER):] for line in out.getvalue().splitlines()
+                              if line.startswith(plan_benchmark.MARKER)))
+        self.assertEqual(row['tokens_per_step'], 2 * (16 - 1) * plan_benchmark.MICROBATCHES)
+        self.assertEqual(len(row['step_seconds']), plan_benchmark.SAMPLES)
+        self.assertEqual(seen, ['wrap'] + ['no_sync'] * (plan_benchmark.WARMUP + plan_benchmark.SAMPLES))
+        self.assertFalse(torch.equal(*initial))
+
+    def test_two_cuda_devices_run_ddp_trial(self):
+        import torch
+
+        count = torch.cuda.device_count()
+        if count < 2 or not torch.distributed.is_nccl_available():
+            self.skipTest('requires two physical CUDA GPUs and NCCL')
+        payload = self.ddp_trial_payload()
+        layout = plan.Layout('ddp', (card(0, 16), card(1, 16)), ())
+        devices = plan.selected_visibility((0, 1), count, os.environ.get('CUDA_VISIBLE_DEVICES'))
+        measured = plan_benchmark.worker_command(layout, devices, payload=payload)
+        self.assertEqual(measured['status'], 'passed', measured)
+        self.assertEqual(measured['tokens_per_step'], 2 * (16 - 1) * plan_benchmark.MICROBATCHES)
+        self.assertGreater(measured['tokens_per_second'], 0)
 
     def test_synthetic_probe_model_runs_real_loss_backward_and_optimizer(self):
         import torch
