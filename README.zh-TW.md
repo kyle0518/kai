@@ -99,7 +99,7 @@ export WANDB_PROJECT=lai-training  # PROJECT
 | `--data DIR` | `data/cpt` 或 `data/sft` | 把已準備好的資料路徑填進建議指令；工具不讀取該目錄。 |
 | `--output DIR` | `runs/cpt-01` 或 `runs/sft-01` | 指定訓練輸出路徑。工具不建目錄，路徑已存在就加序號。 |
 | `--model MODEL` | 固定版 `Qwen/Qwen3.5-2B-Base` | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。 |
-| `--revision REF` | 預設模型的固定 commit | 指定 Hub commit、標籤或分支；本機權重不用填。 |
+| `--revision REF` | 內建 Qwen 模型自動用固定 commit | 需要改指定版本時才填 Hub commit、標籤或分支。內建模型與本機權重不用填。 |
 | `--architecture {loopres,dense}` | `loopres` | 選所要估算的模型架構。 |
 | `--optimizer {adafactor,adamw,muon}` | `adafactor` | 指定估算及建議指令使用的優化器。只有選 `adamw` 才會考慮 FSDP2。 |
 | `--goal {fit,throughput}` | `fit` | 優先用較少的卡；選 `throughput` 才會在每張卡都放得下完整模型時考慮 DDP。 |
@@ -114,14 +114,13 @@ export WANDB_PROJECT=lai-training  # PROJECT
 
 ```bash
 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
-  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
   --architecture loopres --data data/cpt --output runs/cpt-01 --epochs 1
 ```
 
 | 常用參數 | 預設值 | 怎麼改 |
 | --- | --- | --- |
 | `--model MODEL` | 無；新訓練必填 | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。從 checkpoint 或上一階段接續時不必填。 |
-| `--revision REF` | 上方例子固定 Base commit | 其他 Hub 模型須指定 commit、標籤或分支，Lai 會記錄實際的 commit；本機權重不用填。 |
+| `--revision REF` | 內建 Qwen 模型自動用固定 commit | `Qwen/Qwen3.5-2B-Base`、`Qwen/Qwen3.5-2B` 和本機權重不用填。要改用別的版本或另選 Hub 模型時再填。續訓沿用已記錄的版本。 |
 | `--resume CHECKPOINT_OR_REPO` | 不設定 | `--resume runs/cpt-01/checkpoint.pt` 或 `--resume OWNER/PRIVATE_MODEL_REPO` 用已記錄的模型版本接續**同一階段**和優化器狀態。沿用原設定。若 `--output` 已存在，這次續跑會寫入新的 `resume-NNNN/` 子目錄。 |
 | `--init-full RUN_DIR` | 不設定 | `./lai train sft … --init-full runs/cpt-01` 用 CPT 權重和原底模版本開始**新階段**，優化器重新初始化。 |
 | `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |

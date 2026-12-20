@@ -4,7 +4,7 @@
 
 以下指令從 checkout 執行。將資料與訓練結果放在可長期保存的磁碟。
 
-首次訓練必須給 `--model`。Hub 權重會鎖在確切的 commit；本機權重則記錄原路徑及檔案雜湊。用 `--resume`、`--init-full` 或 `--init-adapter` 接續時會沿用紀錄，手動指定不同模型或版本會報錯。若舊紀錄只有可變動的分支名稱而沒有 commit，不能用它猜原版。
+首次訓練必須給 `--model`。內建 Qwen3.5-2B-Base 與 Qwen3.5-2B 會自動鎖版本，不用加 `--revision`。其他 Hub 模型請指定 commit、標籤或分支，Lai 會記錄確切的 commit；本機權重則記錄原路徑及檔案雜湊。用 `--resume`、`--init-full` 或 `--init-adapter` 接續時會沿用紀錄，手動指定不同模型或版本會報錯。若舊紀錄只有可變動的分支名稱而沒有 commit，不能用它猜原版。
 
 <a id="cpt"></a>
 ## 01 · CPT：讓模型熟悉台灣繁中正文

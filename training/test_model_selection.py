@@ -17,6 +17,19 @@ ENTRY = Path(__file__).resolve().parents[1] / 'lai'
 
 
 class ModelArguments(unittest.TestCase):
+    def test_builtin_pin_is_automatic_at_the_public_training_entry(self):
+        from . import qwen, train
+
+        common = ['train', 'cpt', '--data', 'missing-split', '--output', 'new-run']
+        for model, revision in ((qwen.BASE_ID, qwen.BASE_REVISION), (qwen.MODEL_ID, qwen.MODEL_REVISION)):
+            with self.subTest(model=model), patch.object(train, 'run', side_effect=lambda args: args):
+                args = cli.main([*common, '--model', model])
+                self.assertEqual(args.revision, revision)
+                args = cli.main([*common, '--model', model, '--revision', 'e' * 40])
+                self.assertEqual(args.revision, 'e' * 40)
+                resumed = cli.main([*common, '--model', model, '--resume', 'previous/checkpoint.pt'])
+                self.assertIsNone(resumed.revision)
+
     @unittest.skipUnless(find_spec('huggingface_hub'), 'requires Hub dependency')
     def test_fresh_hub_ref_is_resolved_to_an_immutable_commit(self):
         from . import qwen

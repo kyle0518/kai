@@ -9,6 +9,7 @@ from pathlib import Path
 import shlex
 
 from . import qwen
+from .arguments import default_model_revision
 
 GIB = 2**30
 MODES = {
@@ -82,7 +83,7 @@ def model_budget(args, torch):
     from .architecture import apply_architecture
     from .architecture_config import architecture_settings
 
-    revision = qwen.training_revision(args.model, args.revision)
+    revision = qwen.training_revision(args.model, args.revision or default_model_revision(args.model))
     if (args.model, revision) == (qwen.BASE_ID, qwen.BASE_REVISION):
         config = pinned_text_config()
     else:
@@ -178,7 +179,7 @@ def command(args, revision, layout, count, original_visibility):
              '--model', args.model, '--optimizer', args.optimizer, '--max-length', str(args.max_length),
              '--batch-size', str(args.batch_size), '--data', args.data or f'data/{args.stage}',
              '--output', unused_output(args.output, args.stage)]
-    if revision:
+    if revision and (args.revision or revision != default_model_revision(args.model)):
         flags.extend(('--revision', revision))
     if layout.mode == 'split':
         flags.append('--split-model')
@@ -197,8 +198,8 @@ def report(args, torch):
                   max_length=args.max_length, batch_size=args.batch_size, goal=args.goal, gpus=[asdict(g) for g in cards],
                   notes=errors, recommendation=None)
     if not cards:
-        result['reason'] = ('Could not read free memory on any CUDA GPU. Check that CUDA GPUs are visible, '
-                            'then run ./lai doctor to diagnose the environment.')
+        result['reason'] = ('No CUDA GPU with readable free memory. Check the GPU runtime and ./lai doctor; '
+                            'the planner will not fall back to CPU.')
         if torch_version and cuda_build is None:
             result['notes'].append('This PyTorch build has no CUDA support. Use the README GPU environment setup.')
         return result
@@ -210,9 +211,7 @@ def report(args, torch):
     layout = recommend(cards, budget, goal=args.goal, optimizer=args.optimizer, batch_size=args.batch_size,
                        max_length=args.max_length, nccl=nccl)
     if layout is None:
-        result['reason'] = 'No supported CUDA layout fits the selected settings and available GPU memory.'
-        result['notes'].append('Free GPU memory, use a GPU with more VRAM, or choose a smaller model, '
-                               'then rerun ./lai plan.')
+        result['reason'] = 'No compatible CUDA layout cleared the estimated memory floor.'
         if len(cards) > 1 and nccl and args.optimizer != 'adamw':
             result['notes'].append('FSDP2 requires AdamW. Only rerun with --optimizer adamw if you want to change it.')
         if args.optimizer == 'muon' and not any(g.bf16 for g in cards):
@@ -250,7 +249,7 @@ def print_report(result):
         layout = ', '.join(f'cuda:{i} {gib(v)}' for i, v in zip(result['selected_gpus'], result['floor_bytes']))
         print(f'Estimated minimum per GPU: {layout}')
     else:
-        print('No training command available for this setup.')
+        print('Recommended: do not start training yet')
     print(result['reason'])
     for note in result['notes']:
         print(f'- {note}')
@@ -260,12 +259,12 @@ def print_report(result):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        prog='lai plan', description='Detect visible CUDA GPUs and recommend a command for fresh full CPT/SFT.')
+        prog='lai plan', description='Recommend a CUDA layout for fresh full CPT/SFT; never start training.')
     parser.add_argument('stage', nargs='?', choices=('cpt', 'sft'), default='cpt',
                         help='fresh full-weight training stage (default: cpt)')
     parser.add_argument('--model', default=qwen.BASE_ID, help='default: pinned Qwen3.5-2B-Base')
     parser.add_argument('--revision', metavar='REF',
-                        help='Hub commit, tag or branch; omit for local folders or the pinned default model')
+                        help='Hub commit, tag or branch override; omit for built-in Qwen models and local folders')
     parser.add_argument('--architecture', choices=('loopres', 'dense'), default='loopres',
                         help='architecture to estimate (default: loopres)')
     parser.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon'), default='adafactor',
@@ -284,8 +283,6 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.max_length < 2 or args.batch_size < 1:
         parser.error('--max-length must be at least 2 and --batch-size must be positive')
-    if args.model == qwen.BASE_ID and not args.revision:
-        args.revision = qwen.BASE_REVISION
     try:
         import torch
     except (ImportError, OSError):
@@ -293,7 +290,7 @@ def main(argv=None):
     try:
         result = report(args, torch)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
-        parser.exit(1, f'Could not estimate training memory: {error}\n')
+        parser.exit(1, f'Could not estimate training memory: {error}. No training was started.\n')
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:

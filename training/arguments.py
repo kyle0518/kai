@@ -14,7 +14,7 @@ def add_runtime(parser):
     add_attention_options(parser)
     parser.add_argument('--output', type=Path, help='output directory; lai train --resume uses a fresh child if it already exists')
     parser.add_argument('--model', help='required for a fresh run; inherited from a checkpoint or parent stage')
-    parser.add_argument('--revision', help='Hub commit, tag or branch to pin; inherited when continuing a run')
+    parser.add_argument('--revision', help='Hub commit, tag or branch override; built-in Qwen revisions are automatic and resumed runs inherit their pin')
     parser.add_argument('--device', choices=('cuda', 'cpu', 'tpu'), default='cuda',
                         help='default: cuda; no automatic CPU fallback')
     parser.add_argument('--seed', type=int, default=42)
@@ -22,9 +22,23 @@ def add_runtime(parser):
     parser.add_argument('--dry-run', action='store_true', help='verify data/tokenization without loading weights')
 
 
+def default_model_revision(model):
+    """The two built-in Hub checkpoints need no user-provided revision."""
+    from . import qwen
+
+    if model is None or Path(model).is_dir():
+        return None
+    return {qwen.BASE_ID: qwen.BASE_REVISION, qwen.MODEL_ID: qwen.MODEL_REVISION}.get(model)
+
+
 def require_model_source(parser, args):
-    if not args.model and not (args.resume or args.init_full or args.init_adapter):
+    if args.resume or args.init_full or args.init_adapter:
+        # Inherited training must never substitute the default for a recorded pin.
+        return
+    if not args.model:
         parser.error('a fresh training run requires --model HUB_ID_OR_LOCAL_SNAPSHOT')
+    if args.revision is None:
+        args.revision = default_model_revision(args.model)
 
 
 def add_model_split(parser):

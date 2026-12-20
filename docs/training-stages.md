@@ -4,7 +4,7 @@
 
 Run these commands from the checkout. Keep data and training outputs on persistent storage.
 
-The first run needs `--model`. Hub weights are pinned to an exact commit. For local weights, Lai records the path and file hashes. `--resume`, `--init-full` and `--init-adapter` recover the recorded model identity and reject a different model or revision. A movable branch name in an old record is not evidence of the original commit.
+The first run needs `--model`. Lai automatically pins the built-in Qwen3.5-2B-Base and Qwen3.5-2B models, so omit `--revision` unless you want another revision. Other Hub models require a commit, tag or branch that Lai resolves to a commit. For local weights, Lai records the path and file hashes. `--resume`, `--init-full` and `--init-adapter` recover the recorded model identity and reject a different model or revision. A movable branch name in an old record is not evidence of the original commit.
 
 <a id="cpt"></a>
 ## 01 · Continued pretraining (CPT): Taiwan Traditional Chinese text

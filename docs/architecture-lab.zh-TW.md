@@ -19,7 +19,6 @@ Lai 的 Loop Transformer 架構 LoopRes 在第一段以 `--architecture loopres`
 
 ```bash
 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
-  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
   --architecture dense --data data/cpt --output runs/cpt-dense --epochs 1
 ```
 
@@ -31,7 +30,7 @@ Lai 的 Loop Transformer 架構 LoopRes 在第一段以 `--architecture loopres`
 data=data/sft-v2
 common=(--train "$data/train.jsonl" --validation "$data/validation.jsonl"
         --device cuda --max-steps 1 --max-length 512 --gradient-accumulation 1 --seed 42)
-base=(--model Qwen/Qwen3.5-2B-Base --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c)
+base=(--model Qwen/Qwen3.5-2B-Base)
 python3 -m training.train "${common[@]}" "${base[@]}" --architecture dense --output runs/arch-dense-smoke
 python3 -m training.train "${common[@]}" "${base[@]}" --architecture loopres --output runs/arch-loopres-smoke
 python3 -m training.train "${common[@]}" --model Qwen/Qwen3.5-2B --method rslora --architecture moe \

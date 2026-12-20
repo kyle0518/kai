@@ -120,7 +120,6 @@ owner=YOUR_KAGGLE_USERNAME
 python3 -m training.kaggle_cli build \
   --kernel "$owner/lai-loopres-smoke" --device cuda --accelerator NvidiaL4 \
   --architecture loopres --model Qwen/Qwen3.5-2B-Base \
-  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
   --output runs/kaggle/loopres-smoke
 kaggle kernels push -p runs/kaggle/loopres-smoke --accelerator NvidiaL4
 
@@ -128,7 +127,6 @@ kaggle kernels push -p runs/kaggle/loopres-smoke --accelerator NvidiaL4
 python3 -m training.kaggle_cli build --mode smoke --stage cpt --method full \
   --kernel "$owner/lai-loopres-t4-smoke" --device cuda --accelerator NvidiaTeslaT4 \
   --architecture loopres --split-model --model Qwen/Qwen3.5-2B-Base \
-  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
   --output runs/kaggle/loopres-t4-smoke
 kaggle kernels push -p runs/kaggle/loopres-t4-smoke --accelerator NvidiaTeslaT4
 

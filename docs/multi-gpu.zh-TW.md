@@ -38,7 +38,6 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
-  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
   --architecture loopres --data data/cpt --output runs/fsdp2-01 \
   --nproc 2 --fsdp2 --optimizer adamw
 ```

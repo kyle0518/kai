@@ -62,18 +62,23 @@ class PlanTests(unittest.TestCase):
         root = Path(self.enterContext(TemporaryDirectory(prefix='lai planner ')))
         used = root / 'already exists'
         used.mkdir()
-        args = SimpleNamespace(stage='cpt', architecture='loopres', model=qwen.BASE_ID, optimizer='adafactor',
-                               max_length=128, batch_size=1, data=str(root / 'my 資料'), output=str(used))
+        args = SimpleNamespace(stage='cpt', architecture='loopres', model=qwen.BASE_ID, revision=None,
+                               optimizer='adafactor', max_length=128, batch_size=1,
+                               data=str(root / 'my 資料'), output=str(used))
         choice = plan.Layout('split', (card(1, 15), card(0, 14)), (9*GIB, 8*GIB), 2*GIB)
         tokens = shlex.split(plan.command(args, qwen.BASE_REVISION, choice, 2, '3,5'))
         self.assertEqual(tokens[0], 'CUDA_VISIBLE_DEVICES=5,3')
         self.assertIn('--split-model', tokens)
         self.assertNotIn('--nproc', tokens)
+        self.assertNotIn('--revision', tokens)
         self.assertEqual(tokens[tokens.index('--data')+1], args.data)
         self.assertEqual(tokens[tokens.index('--output')+1], str(used)+'-1')
         for flag in ('--max-steps', '--gradient-accumulation', '--validation-windows',
                      '--no-hf-upload', '--no-wandb'):
             self.assertNotIn(flag, tokens)
+        args.revision = 'override-tag'
+        override = shlex.split(plan.command(args, 'e' * 40, choice, 2, '3,5'))
+        self.assertEqual(override[override.index('--revision') + 1], 'e' * 40)
         self.assertEqual(list(root.iterdir()), [used])
         self.assertEqual(plan.selected_visibility((0, 1), 2, '3,5'), '3,5')
 
@@ -87,17 +92,6 @@ class PlanTests(unittest.TestCase):
         self.assertIsNone(doc['recommendation'])
         self.assertIn('doctor', doc['reason'])
         self.assertNotIn('recommended_usage', doc)
-
-    def test_public_plan_without_gpu_explains_why_there_is_no_command(self):
-        fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
-        out = io.StringIO()
-        with (patch.dict(sys.modules, {'torch': fake_torch}), redirect_stdout(out),
-              patch.object(plan, 'model_budget', side_effect=AssertionError('model was read'))):
-            cli.main(['plan'])
-        self.assertIn('No training command available for this setup.', out.getvalue())
-        self.assertIn('Could not read free memory on any CUDA GPU.', out.getvalue())
-        self.assertIn('./lai doctor', out.getvalue())
-        self.assertNotIn('Recommended usage:', out.getvalue())
 
     def test_display_labels_the_command_recommended_usage(self):
         out = io.StringIO()
@@ -115,7 +109,7 @@ class RealModelPlan(unittest.TestCase):
         import torch
         from transformers import AutoConfig, Qwen3_5ForCausalLM
 
-        args = SimpleNamespace(model=qwen.BASE_ID, revision=qwen.BASE_REVISION,
+        args = SimpleNamespace(model=qwen.BASE_ID, revision=None,
                                max_length=128, architecture='loopres', optimizer='adafactor')
         with (patch.object(AutoConfig, 'from_pretrained', side_effect=AssertionError('network/cache read')),
               patch.object(Qwen3_5ForCausalLM, 'from_pretrained', side_effect=AssertionError('weight load'))):

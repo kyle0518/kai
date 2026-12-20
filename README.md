@@ -99,7 +99,7 @@ These are all the **`plan`** options, not the `train` options. Run `./lai plan -
 | `--data DIR` | `data/cpt` or `data/sft` | Puts the prepared data path in the generated command without opening it. |
 | `--output DIR` | `runs/cpt-01` or `runs/sft-01` | Suggests an unused training output path. The planner creates nothing. |
 | `--model MODEL` | Pinned `Qwen/Qwen3.5-2B-Base` | Pick a compatible Qwen3.5 Hub model or a local snapshot. |
-| `--revision REF` | The pinned revision for the default model | Pick a Hub commit, tag, or branch. Omit for a local snapshot. |
+| `--revision REF` | Built-in Qwen models use their pinned commit | Override the pin with a Hub commit, tag, or branch. Omit for the built-in models and local snapshots. |
 | `--architecture {loopres,dense}` | `loopres` | Select the architecture to estimate. |
 | `--optimizer {adafactor,adamw,muon}` | `adafactor` | Use this optimizer in the estimate and command. FSDP2 is only considered with `adamw`. |
 | `--goal {fit,throughput}` | `fit` | Prefer fewer GPUs when they fit, or consider DDP for throughput when each selected card fits a full replica. |
@@ -114,14 +114,13 @@ Start with this example. Carry over the GPU selection and parallel flags from th
 
 ```bash
 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
-  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
   --architecture loopres --data data/cpt --output runs/cpt-01 --epochs 1
 ```
 
 | Option | Default | How to change it |
 | --- | --- | --- |
 | `--model MODEL` | None; required for a fresh run | Pick a compatible Qwen3.5 Hub model or a local snapshot directory. Omit when continuing from a Lai checkpoint or a parent run. |
-| `--revision REF` | The example above pins the Base commit | For another Hub model, pass a commit, tag or branch. Lai records the exact commit. Omit for a local snapshot. |
+| `--revision REF` | Built-in Qwen models use their pinned commit | Omit for `Qwen/Qwen3.5-2B-Base`, `Qwen/Qwen3.5-2B`, and local snapshots. Use it to override a pin or select a revision of another Hub model. Continuing runs inherit their pin. |
 | `--resume CHECKPOINT_OR_REPO` | Unset | `--resume runs/cpt-01/checkpoint.pt` or `--resume OWNER/PRIVATE_MODEL_REPO` resumes the **same stage and optimizer state** with the recorded model version. Use the original settings. An existing `--output` directory gets a new `resume-NNNN/` child. |
 | `--init-full RUN_DIR` | Unset | `./lai train sft … --init-full runs/cpt-01` starts a **new stage** with the prior weights and recorded base revision, but a fresh optimizer. |
 | `--epochs` | `1` full pass | `--epochs 2` runs two passes. |
