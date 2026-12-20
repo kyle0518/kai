@@ -98,24 +98,48 @@ Run the command printed under **Recommended usage**. The planner checks free VRA
 
 See the [GPU planner guide](docs/multi-gpu.md#plan-before-training) for how Lai chooses a layout.
 
+To run training without the planner, specify the settings directly. Use a new output directory:
+
+```bash
+./lai train cpt --model Qwen/Qwen3.5-2B --architecture loopres \
+  --data data/cpt --output runs/cpt-01 --optimizer adafactor \
+  --max-length 1024 --mixed-precision auto
+```
+
 ## Common options
 
-| Option | Command | When to use it |
-| --- | --- | --- |
-| `--goal fit` / `--goal throughput` | `plan` | Use `fit` (default) to see what runs with fewer GPUs. Use `throughput` when several GPUs are free and you want a shorter run; it prefers DDP if at least two compatible GPUs can each hold a full training replica. |
-| `--data DIR` | `plan`, `train` | Use the directory created by `prepare`, such as `data/cpt`. |
-| `--output DIR` | `plan`, `train` | Name the run directory. Leave it out of `plan` to get the first unused numbered path, such as `runs/cpt-01`. |
-| `--model MODEL` | `plan`, `train` | Start from a different compatible Qwen3.5 model or a local snapshot. |
-| `--architecture ARCH` | `plan`, `train` | Use `dense` for a non-recurrent baseline instead of the planner's default `loopres`. |
-| `--max-length N` | `plan`, `train` | Set the token limit for each CPT window or SFT conversation. Shorten it if VRAM is tight. |
-| `--batch-size N` | `plan`, `train` | Set how many examples each GPU processes at once. |
-| `--optimizer NAME` | `plan`, `train` | Fix the optimizer, for example `adafactor` if memory is tight. |
-| `--mixed-precision MODE` | `plan`, `train` | Set compute precision explicitly, for example `bf16` on a compatible GPU. |
-| `--parallelism MODE` | `plan`, `train` | Choose a specific multi-GPU layout, such as `ddp` or `fsdp2`. |
-| `--gradient-accumulation N` | `train` | Combine more batches per optimizer update without increasing the per-GPU batch size. |
-| `--epochs N` / `--max-steps N` | `train` | Set full passes through the data and, optionally, a cap on total optimizer updates. |
-| `--resume CHECKPOINT_OR_REPO` | `train` | Continue the same stage from a local checkpoint or private Hugging Face repo, keeping optimizer state. [Resume guide](docs/time-limits.md) |
-| `--init-full RUN_DIR` | `train` | Start [SFT from a completed CPT run](docs/training-stages.md#sft), keeping the weights and architecture but starting a fresh optimizer. |
+### Planning: `./lai plan`
+
+| Option | When to use it |
+| --- | --- |
+| `--goal fit` / `--goal throughput` | Use `fit` (default) to see what runs with fewer GPUs. Use `throughput` when several GPUs are free and you want a shorter run; it prefers DDP if at least two compatible GPUs can each hold a full training replica. |
+| `--data DIR` | Set the prepared data path in the recommended command, such as `data/cpt`. |
+| `--output DIR` | Name the run directory. Leave it out of `plan` to get the first unused numbered path, such as `runs/cpt-01`. |
+| `--model MODEL` | Start from a different compatible Qwen3.5 model or a local snapshot. |
+| `--architecture ARCH` | Use `dense` for a non-recurrent baseline instead of the planner's default `loopres`. |
+| `--max-length N` | Set the token limit for each CPT window or SFT conversation. Shorten it if VRAM is tight. |
+| `--batch-size N` | Set how many examples each GPU processes at once. |
+| `--optimizer NAME` | Fix the optimizer, for example `adafactor` if memory is tight. |
+| `--mixed-precision MODE` | Set compute precision explicitly, for example `bf16` on a compatible GPU. |
+| `--parallelism MODE` | Evaluate only the specified multi-GPU layout, such as `ddp` or `fsdp2`. |
+
+### Training: `./lai train`
+
+| Option | When to use it |
+| --- | --- |
+| `--data DIR` | Use the directory created by `prepare`, such as `data/cpt`. |
+| `--output DIR` | Use a new output directory for a fresh run. If it exists when resuming, Lai creates a new child directory. |
+| `--model MODEL` | Start from a different compatible Qwen3.5 model or a local snapshot. |
+| `--architecture ARCH` | Choose `loopres` or `dense` for a fresh run; the planner's recommendation already includes an architecture. |
+| `--max-length N` | Set the token limit for each CPT window or SFT conversation. Shorten it if VRAM is tight. |
+| `--batch-size N` | Set how many examples each GPU processes at once. |
+| `--optimizer NAME` | Fix the optimizer, for example `adafactor` if memory is tight. |
+| `--mixed-precision MODE` | Set compute precision explicitly, for example `bf16` on a compatible GPU. |
+| `--parallelism MODE` | Choose a specific multi-GPU layout, such as `ddp` or `fsdp2`. |
+| `--gradient-accumulation N` | Combine more batches per optimizer update without increasing the per-GPU batch size. |
+| `--epochs N` / `--max-steps N` | Set full passes through the data and, optionally, a cap on total optimizer updates. |
+| `--resume CHECKPOINT_OR_REPO` | Continue the same stage from a local checkpoint or private Hugging Face repo, keeping optimizer state. [Resume guide](docs/time-limits.md) |
+| `--init-full RUN_DIR` | Start [SFT from a completed CPT run](docs/training-stages.md#sft), keeping the weights and architecture but starting a fresh optimizer. |
 
 See the [command reference](docs/cli-reference.md) for defaults and other options.
 

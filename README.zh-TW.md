@@ -98,24 +98,48 @@ export WANDB_PROJECT=YOUR_PROJECT
 
 GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-training)。
 
+如果要略過規劃，直接指定訓練設定即可。請把輸出路徑換成未使用的目錄：
+
+```bash
+./lai train cpt --model Qwen/Qwen3.5-2B --architecture loopres \
+  --data data/cpt --output runs/cpt-01 --optimizer adafactor \
+  --max-length 1024 --mixed-precision auto
+```
+
 ## 常用參數
 
-| 參數 | 指令 | 什麼時候用 |
-| --- | --- | --- |
-| `--goal fit`／`--goal throughput` | `plan` | 不確定跑不跑得動，或想少用 GPU，選 `fit`（預設）。有多張空閒的卡、想縮短訓練時間時，選 `throughput`；至少兩張相容的卡各自放得下完整訓練副本，才優先用 DDP。 |
-| `--data DIR` | `plan`、`train` | 指定 `prepare` 產生的資料目錄，例如 `data/cpt`。 |
-| `--output DIR` | `plan`、`train` | 指定訓練輸出目錄。`plan` 不填時，會依序找未使用的目錄，例如 `runs/cpt-01`。 |
-| `--model MODEL` | `plan`、`train` | 改用其他相容的 Qwen3.5 模型或本機權重。 |
-| `--architecture ARCH` | `plan`、`train` | `plan` 預設用 `loopres`；需要不循環的對照時選 `dense`。 |
-| `--max-length N` | `plan`、`train` | 設定每個 CPT 視窗或 SFT 對話的 token 上限；顯存不足時可以縮短。 |
-| `--batch-size N` | `plan`、`train` | 設定每張 GPU 一次處理幾筆。 |
-| `--optimizer NAME` | `plan`、`train` | 指定優化器，例如顯存吃緊時可選 `adafactor`。 |
-| `--mixed-precision MODE` | `plan`、`train` | 指定運算精度，例如 GPU 支援時可選 `bf16`。 |
-| `--parallelism MODE` | `plan`、`train` | 指定多卡模式，例如 `ddp` 或 `fsdp2`。 |
-| `--gradient-accumulation N` | `train` | 增加每次權重更新累積的批次數，不必加大每卡 batch。 |
-| `--epochs N`／`--max-steps N` | `train` | 設定資料要跑幾輪，也可限制累計權重更新次數。 |
-| `--resume CHECKPOINT_OR_REPO` | `train` | 從本機 checkpoint 或私人 Hugging Face repo 續跑同一階段，保留優化器狀態。[續訓指南](docs/time-limits.zh-TW.md) |
-| `--init-full RUN_DIR` | `train` | [接續已完成的 CPT 做 SFT](docs/training-stages.zh-TW.md#sft)，沿用權重和架構，重新建立優化器。 |
+### 規劃：`./lai plan`
+
+| 參數 | 什麼時候用 |
+| --- | --- |
+| `--goal fit`／`--goal throughput` | 不確定跑不跑得動，或想少用 GPU，選 `fit`（預設）。有多張空閒的卡、想縮短訓練時間時，選 `throughput`；至少兩張相容的卡各自放得下完整訓練副本，才優先用 DDP。 |
+| `--data DIR` | 設定建議指令中的備料路徑，例如 `data/cpt`。 |
+| `--output DIR` | 指定訓練輸出目錄。`plan` 不填時，會依序找未使用的目錄，例如 `runs/cpt-01`。 |
+| `--model MODEL` | 改用其他相容的 Qwen3.5 模型或本機權重。 |
+| `--architecture ARCH` | `plan` 預設用 `loopres`；需要不循環的對照時選 `dense`。 |
+| `--max-length N` | 設定每個 CPT 視窗或 SFT 對話的 token 上限；顯存不足時可以縮短。 |
+| `--batch-size N` | 設定每張 GPU 一次處理幾筆。 |
+| `--optimizer NAME` | 指定優化器，例如顯存吃緊時可選 `adafactor`。 |
+| `--mixed-precision MODE` | 指定運算精度，例如 GPU 支援時可選 `bf16`。 |
+| `--parallelism MODE` | 只評估指定的多卡模式，例如 `ddp` 或 `fsdp2`。 |
+
+### 訓練：`./lai train`
+
+| 參數 | 什麼時候用 |
+| --- | --- |
+| `--data DIR` | 指定 `prepare` 產生的資料目錄，例如 `data/cpt`。 |
+| `--output DIR` | 新訓練請用未使用的輸出目錄。續訓時若目錄已存在，Lai 會另建子目錄。 |
+| `--model MODEL` | 改用其他相容的 Qwen3.5 模型或本機權重。 |
+| `--architecture ARCH` | 新訓練可選 `loopres` 或 `dense`；`plan` 的建議指令已填入架構。 |
+| `--max-length N` | 設定每個 CPT 視窗或 SFT 對話的 token 上限；顯存不足時可以縮短。 |
+| `--batch-size N` | 設定每張 GPU 一次處理幾筆。 |
+| `--optimizer NAME` | 指定優化器，例如顯存吃緊時可選 `adafactor`。 |
+| `--mixed-precision MODE` | 指定運算精度，例如 GPU 支援時可選 `bf16`。 |
+| `--parallelism MODE` | 指定多卡模式，例如 `ddp` 或 `fsdp2`。 |
+| `--gradient-accumulation N` | 增加每次權重更新累積的批次數，不必加大每卡 batch。 |
+| `--epochs N`／`--max-steps N` | 設定資料要跑幾輪，也可限制累計權重更新次數。 |
+| `--resume CHECKPOINT_OR_REPO` | 從本機 checkpoint 或私人 Hugging Face repo 續跑同一階段，保留優化器狀態。[續訓指南](docs/time-limits.zh-TW.md) |
+| `--init-full RUN_DIR` | [接續已完成的 CPT 做 SFT](docs/training-stages.zh-TW.md#sft)，沿用權重和架構，重新建立優化器。 |
 
 預設值和其他選項見[命令參考](docs/cli-reference.zh-TW.md)。
 
