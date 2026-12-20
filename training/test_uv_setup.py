@@ -73,17 +73,17 @@ printf '| NVIDIA-SMI 570.00  Driver Version: 570.00   CUDA Version: %s |\\n' "$C
         self.assertFalse(self.trace.exists())
 
     def test_public_launcher_prefers_checkout_venv_in_a_new_shell(self):
-        shutil.copy(ROOT / 'kai', self.root)
+        for entry in ('lai', 'kai'):
+            shutil.copy(ROOT / entry, self.root)
         (self.root / 'training/cli.py').write_text(
             'import sys\ndef main(**kwargs): print(sys.prefix)\n', encoding='utf-8')
         venv.EnvBuilder(with_pip=False).create(self.root / '.venv')
-        env = {key: val for key, val in self.env.items() if key not in ('CONDA_PREFIX', 'VIRTUAL_ENV')}
-        executable = sys._base_executable
-        output = subprocess.check_output([executable, str(self.root / 'kai')], cwd=self.bin,
-                                         env=env, text=True)
-        self.assertEqual(Path(output.strip()), self.root / '.venv')
         venv.EnvBuilder(with_pip=False).create(self.root / 'external')
-        output = subprocess.check_output(
-            [str(self.root / 'external/bin/python'), str(self.root / 'kai')], cwd=self.bin, env=env,
-            text=True)
-        self.assertEqual(Path(output.strip()), self.root / 'external')
+        env = {key: val for key, val in self.env.items() if key not in ('CONDA_PREFIX', 'VIRTUAL_ENV')}
+        for entry in ('lai', 'kai'):
+            for python, expected in ((sys._base_executable, '.venv'),
+                                     (str(self.root / 'external/bin/python'), 'external')):
+                with self.subTest(entry=entry, environment=expected):
+                    output = subprocess.check_output([python, str(self.root / entry)], cwd=self.bin,
+                                                     env=env, text=True)
+                    self.assertEqual(Path(output.strip()), self.root / expected)
