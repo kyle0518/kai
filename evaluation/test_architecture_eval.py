@@ -1,4 +1,4 @@
-"""Reload real Kai research adapters and evaluate against a dense tiny Qwen3.5."""
+"""Reload real Lai research adapters and evaluate against a dense tiny Qwen3.5."""
 from argparse import Namespace
 from contextlib import redirect_stdout
 from importlib.util import find_spec
@@ -62,7 +62,7 @@ class ArchitectureEvaluationTests(unittest.TestCase):
     def test_failure_before_loading_weights_if_adapter_architecture_damaged(self):
         with TemporaryDirectory() as temp:
             adapter = Path(temp)
-            (adapter / 'kai_architecture.json').write_text('{"version":2}', encoding='utf-8')
+            (adapter / 'lai_architecture.json').write_text('{"version":2}', encoding='utf-8')
             args = Namespace(device='cpu', model='unused', revision=None, adapter=adapter)
             with (patch.object(evaluate.qwen, 'load_model', side_effect=AssertionError),
                   self.assertRaisesRegex(ValueError, 'architecture')):

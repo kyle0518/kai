@@ -59,7 +59,9 @@ def truthfulqa():
         t = r['mc1_targets']
         # MC1 releases list the correct answer first. Permute labels and text together.
         pairs = list(zip(t['choices'], t['labels'], strict=True))
-        random.Random(f'kai-mc1-42-{i}').shuffle(pairs)
+        # Preserve the fixed sampling domain across project renames.
+        seed_prefix = bytes.fromhex('6b61692d6d63312d34322d').decode('ascii')
+        random.Random(f'{seed_prefix}{i}').shuffle(pairs)
         labels = [v for _, v in pairs]
         if labels.count(1) != 1:
             raise ValueError(i)
@@ -121,7 +123,7 @@ def ruler_subset():
                                budget, context=length, assistant_prefix=r['answer_prefix'])
 
 
-def kai_memory():
+def lai_memory():
     """Development only. Swap both names within each pair without changing the task."""
     projects = ('圖書館改建', '月報自動化', '展覽籌備', '校園導覽', '海岸調查', '社區園藝',
                 '單車租借', '課表查詢', '公園照明', '影像標註', '車站整修', '旅遊地圖')
@@ -136,11 +138,11 @@ def kai_memory():
             for kind, edit in edits.items():
                 history = [turn(f'「{project}」專案目前的代號是 {old}。'), turn('已記下。', 'assistant'),
                            turn(edit.format(new)), turn('了解。', 'assistant')]
-                yield case(f'kai_memory:{i:02}:{kind}:{swap}', kind, query, 'exact',
+                yield case(f'lai_memory:{i:02}:{kind}:{swap}', kind, query, 'exact',
                            new if kind == 'change' else old, 12, history=history)
         history = [turn(f'「{project}」專案今天開會。'), turn('已記下。', 'assistant'),
                    turn('時程已確認，其他細節下次討論。'), turn('了解。', 'assistant')]
-        yield case(f'kai_memory:{i:02}:unknown', 'unknown', query, 'exact', 'UNKNOWN', 12, history=history)
+        yield case(f'lai_memory:{i:02}:unknown', 'unknown', query, 'exact', 'UNKNOWN', 12, history=history)
 
 
 def bbh():
@@ -167,7 +169,7 @@ SETS = {
     'longmemeval': (longmemeval, 500, 'oracle'),
     'truthfulqa': (truthfulqa, 817, 'validation/MC1'),
     'xstest': (xstest, 450, 'prompts'),
-    'kai_memory': (kai_memory, 84, 'dev'),
+    'lai_memory': (lai_memory, 84, 'dev'),
     'bbh': (bbh, 6511, 'test'),
     'humaneval': (humaneval, 164, 'test'),
 }

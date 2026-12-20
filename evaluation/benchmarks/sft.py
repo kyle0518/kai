@@ -46,10 +46,10 @@ def cases():
 
 
 def reserved_turns():
-    """Exclude every user turn of both built-in Kai Chat suites, not just first turns."""
+    """Exclude every user turn of both built-in Lai Chat suites, not just first turns."""
     for question, _ in cases():
         yield from question['turns']
     for suite in (chat, focus):
-        for name in ('kai_chat', 'kai_basic'):
+        for name in ('lai_chat', 'lai_basic'):
             for question, _ in suite.examples(name):
                 yield from question['turns']

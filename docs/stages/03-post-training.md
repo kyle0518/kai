@@ -6,7 +6,7 @@
 
 ## Start post-training
 
-主線請參考 [03 RL](../training-stages.zh-TW.md#rl)：用 `training.prepare_stage rl` 清洗 `prompt/answer`，再用 `training.rl --init-full runs/sft` 做串行同策略取樣，Kaggle 可指定 `--stage rl --from-kernel OWNER/kai-sft`。**這條路不需合併底模**，使用 Dense checkpoint；LoopRes 尚未接 RL。交付的仍是一份全量 checkpoint。`training.train --stage qat` 也可跳過 RL，直接接 SFT。
+主線請參考 [03 RL](../training-stages.zh-TW.md#rl)：用 `training.prepare_stage rl` 清洗 `prompt/answer`，再用 `training.rl --init-full runs/sft` 做串行同策略取樣，Kaggle 可指定 `--stage rl --from-kernel OWNER/lai-sft`。**這條路不需合併底模**，使用 Dense checkpoint；LoopRes 尚未接 RL。交付的仍是一份全量 checkpoint。`training.train --stage qat` 也可跳過 RL，直接接 SFT。
 
 下方是另外的 **adapter 研究對照**（02 需先選 `--method rslora`）：A0/A1、B0、C1 可用 SFT 比較，SDFT、DPO、GRPO 和 SDPO 需另接外部 trainer。不要用 `--resume` 讓新資料延續舊 optimizer。若選擇這些外部方法，可先將 02 產物匯出成共同起點，保留原有 `run.json`、`summary.json`、`checkpoint.pt` 和 `adapter/`。
 
@@ -16,7 +16,7 @@
 
 ```bash
 set -e
-python - /kaggle/working/kai-sft-v2 /kaggle/working/kai-stage03-start <<'PY'
+python - /kaggle/working/lai-sft-v2 /kaggle/working/lai-stage03-start <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -57,9 +57,9 @@ PY
 
 ```bash
 set -e
-data=/kaggle/working/kai-stage03-a1-data
-model=/kaggle/working/kai-stage03-start
-run=/kaggle/working/kai-stage03-a1-smoke
+data=/kaggle/working/lai-stage03-a1-data
+model=/kaggle/working/lai-stage03-start
+run=/kaggle/working/lai-stage03-a1-smoke
 python3 -m training.prepare_sft --input /kaggle/working/a1-reviewed.jsonl \
   --license '自有或可供微調使用的資料；換成實際授權紀錄' \
   --reviewed --output "$data"
@@ -67,7 +67,7 @@ python3 -m training.train --method rslora --model "$model" --train "$data/train.
   --validation "$data/validation.jsonl" --output "$run" --device cuda \
   --max-steps 1 --gradient-accumulation 1
 python3 -m evaluation.sft --model "$model" --adapter "$run/adapter" \
-  --device cuda --output /kaggle/working/kai-stage03-a1-check
+  --device cuda --output /kaggle/working/lai-stage03-a1-check
 ```
 
 此處評估的 `base` 是合併過的 **02 SFT**，不是原版官方 2B。正式實驗另留原版 2B 的 00 紀錄與 02 評估；不同分支用相同資料比例、解碼、評估題及實測時間預算比較。

@@ -2,13 +2,13 @@
 
 **Lai 是一套繁體中文語言模型訓練工具，專注於台灣用語與對話。**
 
-[![訓練測試](https://github.com/kyle0518/kai/actions/workflows/training.yml/badge.svg?branch=main)](https://github.com/kyle0518/kai/actions/workflows/training.yml)　[English](README.md) · **繁體中文**
+[English](README.md) · **繁體中文**
 
 [快速上手](#快速上手) · [Loop Transformer](#loop) · [詳細指南](#詳細指南)
 
 Lai 採用 **[LoopRes](#loop)** 作為主要的 Loop Transformer 架構，沿用 **[Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹**。你可以用自己的文章讓模型熟悉特定文體，也可以用審閱過的對話教它怎麼回答。訓練後，先跟原始模型在同一組題目上比較。量化部署保留到訓練完成後處理。這個專案提供工具，不附 Lai 成品權重或語料。
 
-![Lai 流程：準備 TXT 或 JSONL，訓練 Qwen3.5-2B，準備在 CPU 上量化部署](docs/assets/kai-workflow.svg)
+![Lai 流程：準備 TXT 或 JSONL，訓練 Qwen3.5-2B，準備在 CPU 上量化部署](docs/assets/lai-workflow.svg)
 
 ## 快速上手
 
@@ -23,8 +23,10 @@ export PATH="$HOME/.local/bin:$PATH"
 
 下載 Lai（已下載就直接進入原本的 Lai 目錄）。腳本會在 `.venv` 建立 Python 3.12 環境，並選擇 NVIDIA 驅動支援的 PyTorch 版本。最後一行請在同一個終端機執行，看到 `GPU environment checks passed` 再開始訓練。
 
+在 GitHub 的 **Code** 選單複製 HTTPS 網址，換掉下方的 `REPO_URL`。
+
 ```bash
-git clone https://github.com/kyle0518/kai.git lai
+git clone REPO_URL lai
 cd lai
 bash training/setup-uv.sh && source .venv/bin/activate && ./lai doctor
 ```
@@ -113,7 +115,7 @@ CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再
   --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
 ```
 
-不用另下 `hf download`，也不用重填底模。Lai 會讀取該私人 repo 的 CPT 最新 checkpoint，沿用其中記錄的架構、優化器和步數；正常結束或限時暫停時，更新同一 repo 的 `kai-checkpoints/cpt/latest/cpt-checkpoint.pt`。舊版仍可用備份收據的 commit 取回。**只上傳 checkpoint；資料自行備份、程式由 Git 管理。** 步數是累計上限。若原本接上一階段，仍要傳相同的 `--init-full` 或 `--init-adapter`。若 checkpoint 在第 100 步，這條指令是接著跑到累計第 200 步，不是再加 200 步。[舊版 checkpoint 回復](docs/time-limits.zh-TW.md#重試或續跑)
+不用另下 `hf download`，也不用重填底模。Lai 會讀取該私人 repo 的 CPT 最新 checkpoint，沿用其中記錄的架構、優化器和步數；正常結束或限時暫停時，更新同一 repo 的 `lai-checkpoints/cpt/latest/cpt-checkpoint.pt`。舊版仍可用備份收據的 commit 取回。**只上傳 checkpoint；資料自行備份、程式由 Git 管理。** 步數是累計上限。若原本接上一階段，仍要傳相同的 `--init-full` 或 `--init-adapter`。若 checkpoint 在第 100 步，這條指令是接著跑到累計第 200 步，不是再加 200 步。[舊版 checkpoint 回復](docs/time-limits.zh-TW.md#重試或續跑)
 
 **一起接回 W&B 曲線。** 如果上一輪有開 W&B，上面同一條 `--resume` 指令也會接回原來的專案和 run ID，已上傳的點不會重寫。換機先裝好 W&B 套件並登入有權限的帳號，不用再填 run ID。若從本機接續，把 `OWNER/PRIVATE_MODEL_REPO` 換成 `runs/cpt-01/checkpoint.pt`。
 

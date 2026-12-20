@@ -54,7 +54,7 @@ class MTPTests(unittest.TestCase):
             train.loss_sum(initial, [train.Example([1], [2])], 0, torch.device('cpu')).backward()
             self.assertTrue(all(p.grad is not None and p.grad.abs().sum().item() == 0
                                 for p in initial.mtp.parameters()))
-            entry = str(Path(__file__).resolve().parents[1] / 'kai')
+            entry = str(Path(__file__).resolve().parents[1] / 'lai')
 
             def command(*args, success=True):
                 r = subprocess.run([sys.executable, entry, *args], cwd=root, text=True,
@@ -94,7 +94,7 @@ class MTPTests(unittest.TestCase):
             muon = ckpt('muon')
             self.assertEqual(muon['signature']['optimizer'], 'torch-muon-adamw-rms-fp32-v1')
             self.assertFalse(torch.equal(muon['full']['mtp.fc.weight'], params['mtp.fc.weight']))
-            if os.getenv('GITHUB_ACTIONS') == 'true' or os.getenv('KAI_TEST_MTP_DDP') == '1':
+            if os.getenv('GITHUB_ACTIONS') == 'true' or os.getenv('LAI_TEST_MTP_DDP') == '1':
                 # The hosted CI runner has Gloo sockets, unlike the restricted Dot.
                 # Exercise MTP through the real distributed wrapper on two ranks.
                 command('train', 'sft', '--data', 'dialogs', '--init-full', 'cpt',

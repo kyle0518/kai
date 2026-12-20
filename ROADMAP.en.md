@@ -36,7 +36,7 @@ First deliver a model that can chat on the VPS and can be updated or rolled back
 | 1 | Prepare Traditional Chinese prose. | The [billion-token corpus notes (Traditional Chinese)](docs/corpus-1b.md) describe encyclopedia and web inputs with a separate validation set. Prioritize clearly licensed natural narratives and interviews next. |
 | 2 | If needed, CPT the same 2B instruction model. | Resumable checkpoint, validation loss, measured tokens/s and a Traditional Chinese generation spot check. |
 | 3 | Generate multi-turn examples through a permitted teacher API and use them for SFT. | A candidate that can enter roles, continue a scene and discuss multiple kinds of topics. |
-| 4 | Evaluate the quantized 2B artifact with Kai Chat v0.3. | Paired comparison on the same cases and a retained base model for rollback. |
+| 4 | Evaluate the quantized 2B artifact with Lai Chat v0.3. | Paired comparison on the same cases and a retained base model for rollback. |
 
 SDFT, preference optimization, RLVR and architecture comparisons are optional research, not required for every release. LoopRes is Lai’s Loop Transformer architecture; keep a strong dense control. When compute is scarce, prioritize the data-to-deployment path for one model.
 
@@ -54,7 +54,7 @@ SDFT, preference optimization, RLVR and architecture comparisons are optional re
 
 ## 1 · Build tests that expose failures
 
-Run Kai Chat v0.3 for development. Start with three-turn dialogue, one-third role-play and one-third open discussion, then inspect everyday dialogue, character consistency and truncation. Track general knowledge separately. Academic knowledge, math and coding are optional; a release need not run all 667 older questions. For state failures, use an 84-item diagnostic for renaming, cancellation and unknown states. For evasion, add 20 matched contentious/neutral prompts.
+Run Lai Chat v0.3 for development. Start with three-turn dialogue, one-third role-play and one-third open discussion, then inspect everyday dialogue, character consistency and truncation. Track general knowledge separately. Academic knowledge, math and coding are optional; a release need not run all 667 older questions. For state failures, use an 84-item diagnostic for renaming, cancellation and unknown states. For evasion, add 20 matched contentious/neutral prompts.
 
 - [ ] Record event time, whether it took effect, answer, supporting evidence and acceptable replies. Compute labels from event rules. Test the grader independently; do not share the same potentially faulty reasoning function with the generator.
 - [ ] Split by scenario family before paraphrasing into train, development and sealed test. Keep at least 100 independent sealed scenarios. Never send sealed prompts to the teacher.
@@ -124,7 +124,7 @@ Evaluate verifiable reasoning and everyday dialogue separately. [DeepSeek-R1](ht
 - [ ] Fix core count, 8,192-token context, quantization, temperature and output budget. Run at least three independent repeats. Report cold load, an approximately 1,070-token first turn, cached follow-ups and near-8K inputs separately: median and range for time to first token, end-to-end time and throughput, plus peak RSS.
 - [ ] Record dataset versions, costs, source weights, evaluation, known failures and deployment in a model card. Daily service stays on port 18081 until a candidate clears evaluation.
 
-Hold Kai Chat fixed and inspect role entry, consistency, directness, evasion, naturalness, coherence and task completion. Report common knowledge and memory updates separately. Provisional everyday four-turn targets: at least 15 tokens/s, cached follow-up median time to first token at most 2.5 seconds, and peak RSS at most 2 GiB. Do not extrapolate short prompts to near-8K inputs. If quantization reverses a training gain, check the quantizer and template and retain the unquantized control.
+Hold Lai Chat fixed and inspect role entry, consistency, directness, evasion, naturalness, coherence and task completion. Report common knowledge and memory updates separately. Provisional everyday four-turn targets: at least 15 tokens/s, cached follow-up median time to first token at most 2.5 seconds, and peak RSS at most 2 GiB. Do not extrapolate short prompts to near-8K inputs. If quantization reverses a training gain, check the quantizer and template and retain the unquantized control.
 
 ## Architecture comparisons
 

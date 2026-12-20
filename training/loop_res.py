@@ -1,7 +1,7 @@
 """LoopRes for the Qwen3.5 text decoder (the 2B configuration in Zhao et al., Table 7).
 
 Reference: https://arxiv.org/abs/2611.31094, equations and Appendix A.6.
-This is a cache-free PyTorch implementation for Kai's full-weight training and
+This is a cache-free PyTorch implementation for Lai's full-weight training and
 evaluation. It preserves the physical decoder layers. Only the recurrent core
 changes its residual reads; the prelude and coda use the stock decoder.
 """

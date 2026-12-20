@@ -20,7 +20,7 @@ from .fetch_web import REPO, REV, digest, inventory
 from .prepare import OUTPUT, MODEL, MODEL_REV, EOS, TOKEN_SHA, check_inputs
 from .encode_web import PREP, PARTS, TARGET, STAGE, encode, validate
 
-OUT = PREP/'kai-zh-hant-1b-v1'
+OUT = PREP/'lai-zh-hant-1b-v1'
 SEED = 71235
 SPLITS = ('train','validation')
 # Exclude whole pages when the remaining prose contains commerce or site boilerplate.
@@ -172,7 +172,7 @@ def archive(folder):
     if final.exists():
         raise FileExistsError(final)
     with TemporaryDirectory(dir=folder.parent) as temp:
-        tmp=Path(temp)/'kai.zip'
+        tmp=Path(temp)/'lai.zip'
         with ZipFile(tmp,'x',compression=ZIP_DEFLATED,compresslevel=1) as z:
             for name in ['manifest.json','train.u32','validation.u32','train.parquet','validation.parquet']:
                 z.write(folder/name,name)

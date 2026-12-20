@@ -17,4 +17,4 @@ bash training/setup-uv.sh && source .venv/bin/activate && ./lai doctor
 
 GPU 訓練的完整注意力使用 PyTorch 內建的 SDPA。選用的 Gated DeltaNet 核心請見 [CUDA 訓練加速](attention.zh-TW.md)。這份 checkout 本身就是命令列工具，不必額外安裝成 Python 套件。
 
-舊的 `./kai` 仍可當作 `./lai` 的相容入口。改名不影響 checkpoint 格式或原有的 Hugging Face 備份路徑。
+新訓練使用 `./lai`。原有資料與 checkpoint 不會被修改；若要使用舊檔，請用產生它們的 Git 版本，或重新準備資料並開新的訓練。

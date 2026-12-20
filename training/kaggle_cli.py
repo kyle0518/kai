@@ -17,7 +17,7 @@ from . import prepare_sft, prepare_stage
 from .architecture_config import ARCHITECTURES
 
 ROOT = Path(__file__).resolve().parents[1]
-CODE_FILE = 'kai-training.ipynb'
+CODE_FILE = 'lai-training.ipynb'
 ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTeslaA100', 'NvidiaH100'),
                 'tpu': ('TpuV5E8', 'TpuV6E8')}
 # Do not package .git, auth files, fixtures, notebooks, arbitrary input data, or user outputs.
@@ -35,12 +35,12 @@ RUNTIME = (
 )
 DATA_FILES = ('manifest.json', 'train.jsonl', 'validation.jsonl')
 STAGED_FILES = (*DATA_FILES, 'dataset-metadata.json')
-BUILD_FILES = (CODE_FILE, 'kernel-metadata.json', 'kai-plan.json')
+BUILD_FILES = (CODE_FILE, 'kernel-metadata.json', 'lai-plan.json')
 OWNER = re.compile(r'[a-z0-9][a-z0-9_-]{0,49}')
 SLUG = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*')
 
-FORMAT = 'kai-utf8-cells-v1'
-MAGIC = '%%writefile {KAI_REPO}/'
+FORMAT = 'lai-utf8-cells-v1'
+MAGIC = '%%writefile {LAI_REPO}/'
 
 SETUP = """
 import hashlib
@@ -51,29 +51,29 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-KAI_TEMP = TemporaryDirectory(prefix='kai-kaggle-')
-KAI_REPO = Path(KAI_TEMP.name) / 'repo'
-for name in KAI_HASHES:
-    (KAI_REPO / name).parent.mkdir(parents=True, exist_ok=True)
+LAI_TEMP = TemporaryDirectory(prefix='lai-kaggle-')
+LAI_REPO = Path(LAI_TEMP.name) / 'repo'
+for name in LAI_HASHES:
+    (LAI_REPO / name).parent.mkdir(parents=True, exist_ok=True)
 """.strip()
 
 LAUNCH = """
 try:
-    for name, expected in KAI_HASHES.items():
-        path = KAI_REPO / name
+    for name, expected in LAI_HASHES.items():
+        path = LAI_REPO / name
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-            raise ValueError(f'Kai source missing or checksum mismatch: {name}. Rebuild the notebook.')
-    settings = Path(KAI_TEMP.name) / 'settings.json'
+            raise ValueError(f'Lai source missing or checksum mismatch: {name}. Rebuild the notebook.')
+    settings = Path(LAI_TEMP.name) / 'settings.json'
     settings.write_text(json.dumps(JOB, ensure_ascii=False), encoding='utf-8')
     env = dict(os.environ, PYTHONUNBUFFERED='1')
     if not ALLOW_INTERNET:
         env.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
     # Logs are the only record of which build ran, so print it before training starts.
-    print('Kai code sha256:', KAI_CODE_SHA256, flush=True)
+    print('Lai code sha256:', LAI_CODE_SHA256, flush=True)
     subprocess.run([sys.executable, '-u', '-m', 'training.kaggle_job', '--settings', str(settings)],
-                   cwd=KAI_REPO, env=env, check=True)
+                   cwd=LAI_REPO, env=env, check=True)
 finally:
-    KAI_TEMP.cleanup()
+    LAI_TEMP.cleanup()
 """.strip()
 
 def slug(value, minimum=3):
@@ -143,7 +143,7 @@ def summary(job, checksum, config=None, folder=None):
              f"max_length {job['max_length']}" if job.get('max_length') is not None else '']
     run = ' · '.join(part for part in parts if part) or '（預設值）'
     return [
-        f"# Kai · {job.get('stage', 'training')} / {job.get('mode', 'smoke')}",
+        f"# Lai · {job.get('stage', 'training')} / {job.get('mode', 'smoke')}",
         '',
         f"- kernel: `{config.get('id', 'local test build')}`",
         f"- datasets: {datasets}",
@@ -166,17 +166,17 @@ def notebook(job, internet, files, config=None, folder=None):
         return dict(cell_type='code', id=ident, metadata={}, source=source.splitlines(keepends=True),
                     execution_count=None, outputs=[])
 
-    header = dict(cell_type='markdown', id='kai-plan', metadata={},
+    header = dict(cell_type='markdown', id='lai-plan', metadata={},
                   source=[line + '\n' for line in summary(job, manifest_digest(hashes), config, folder)])
     # One setting per line; a single 5 KB line is unreadable in the Kaggle editor.
     settings = (f'JOB = {pprint.pformat(job, width=100, sort_dicts=False)}\n'
-                f'KAI_CODE_SHA256 = {manifest_digest(hashes)!r}\n'
+                f'LAI_CODE_SHA256 = {manifest_digest(hashes)!r}\n'
                 f'ALLOW_INTERNET = {internet!r}\n'
-                f'KAI_HASHES = {pprint.pformat(hashes, width=100, sort_dicts=False)}\n\n{SETUP}\n')
-    cells = [header, code('kai-setup', settings)]
+                f'LAI_HASHES = {pprint.pformat(hashes, width=100, sort_dicts=False)}\n\n{SETUP}\n')
+    cells = [header, code('lai-setup', settings)]
     for i, (name, body) in enumerate(files.items()):
-        cells.append(code(f'kai-file-{i:02}', f'{MAGIC}{name}\n{body}'))
-    cells.append(code('kai-run', LAUNCH + '\n'))
+        cells.append(code(f'lai-file-{i:02}', f'{MAGIC}{name}\n{body}'))
+    cells.append(code('lai-run', LAUNCH + '\n'))
     return dict(nbformat=4, nbformat_minor=5,
                 metadata={'kernelspec': {'name': 'python3', 'language': 'python', 'display_name': 'Python 3'},
                           'language_info': {'name': 'python'}}, cells=cells)
@@ -233,7 +233,7 @@ def build(args):
     def populate(folder):
         write_json(folder / 'kernel-metadata.json', config)
         write_json(folder / CODE_FILE, notebook(job, not args.offline, files, config, str(args.output)))
-        write_json(folder / 'kai-plan.json', {
+        write_json(folder / 'lai-plan.json', {
             'source_format': FORMAT, 'code_sha256': manifest_digest(hashes), 'file_sha256': hashes,
             'code_files': list(RUNTIME), 'job': job, 'accelerator': accelerator,
         })
@@ -262,9 +262,9 @@ def literals(source):
 
 def unpack(args):
     job = Path(args.job)
-    plan_file, notebook_file = job / 'kai-plan.json', job / CODE_FILE
+    plan_file, notebook_file = job / 'lai-plan.json', job / CODE_FILE
     if not (plan_file.is_file() and notebook_file.is_file()):
-        raise ValueError(f'{job} is not a folder this tool built; expected kai-plan.json and {CODE_FILE}')
+        raise ValueError(f'{job} is not a folder this tool built; expected lai-plan.json and {CODE_FILE}')
     plan = json.loads(plan_file.read_text(encoding='utf-8'))
     cells = json.loads(notebook_file.read_text(encoding='utf-8'))['cells']
     names = plan['code_files']
@@ -273,7 +273,7 @@ def unpack(args):
     if plan.get('source_format') == FORMAT:
         if len(cells) != len(names) + 3:
             raise ValueError('Unexpected number of notebook cells')
-        declared = literals(''.join(cells[1]['source'])).get('KAI_HASHES', {})
+        declared = literals(''.join(cells[1]['source'])).get('LAI_HASHES', {})
         files = {}
         for name, cell in zip(names, cells[2:-1], strict=True):
             line, _, body = ''.join(cell['source']).partition('\n')
@@ -371,7 +371,7 @@ def main(argv=None):
     nb.add_argument('--stage', choices=('cpt', 'sft', 'rl', 'qat'), default='sft')
     nb.add_argument('--init-full', help='mounted previous full run (train directory)')
     nb.add_argument('--init-adapter', help='mounted previous run adapter path, with sibling run and summary')
-    nb.add_argument('--from-kernel', help='attach and locate the previous Kai training output')
+    nb.add_argument('--from-kernel', help='attach and locate the previous Lai training output')
     nb.add_argument('--from-dataset', help='attach an owner/slug and find its prepared split')
     nb.add_argument('--group-size', type=int, help='RL only: samples per prompt (default: 4)')
     nb.add_argument('--max-new-tokens', type=int, help='RL only: generated tokens including EOS')

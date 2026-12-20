@@ -1,4 +1,4 @@
-"""Resolve a private Hub backup before the public Kai CLI starts training."""
+"""Resolve a private Hub backup before the public Lai CLI starts training."""
 from pathlib import Path
 import re
 
@@ -9,33 +9,13 @@ ABSOLUTE_REVISION = re.compile(r'[0-9a-fA-F]{40}')
 
 
 def _source_file(repo, stage, api, revision):
-    """Prefer the stable latest file. Migrate old backups without guessing UUID order."""
+    """Find the stage's current backup without scanning other namespaces."""
     latest = timebox.remote_path(stage)
     current = api.get_paths_info(repo, [latest], revision=revision, repo_type='model')
     if len(current) == 1 and current[0].path == latest:
         return current[0]
-
-    from huggingface_hub.errors import EntryNotFoundError
-
-    old_path = re.compile(rf'kai-checkpoints/{stage}/[0-9a-f]{{32}}/{stage}-checkpoint\.pt')
-    try:
-        older = [entry for entry in api.list_repo_tree(
-            repo, path_in_repo=f'kai-checkpoints/{stage}', recursive=True, expand=True,
-            revision=revision, repo_type='model') if old_path.fullmatch(entry.path)]
-    except EntryNotFoundError:
-        older = []
-    if len(older) == 1:
-        return older[0]
-    if older:
-        dated = [(getattr(getattr(entry, 'last_commit', None), 'date', None), entry) for entry in older]
-        if all(date is not None for date, _ in dated):
-            newest = max(date for date, _ in dated)
-            top = [entry for date, entry in dated if date == newest]
-            if len(top) == 1:
-                return top[0]
-        raise ValueError(f'Cannot safely choose between historical {stage} checkpoints in {repo}; '
-                         'download the exact file with its backup receipt and pass its local path.')
-    raise ValueError(f'No {stage} checkpoint found in {repo}; choose the original training stage or a local checkpoint.')
+    raise ValueError(f'No {stage} checkpoint at {latest} in {repo}; '
+                     'choose the original training stage or a local checkpoint.')
 
 
 def fetch_latest(repo, stage):
@@ -90,7 +70,7 @@ def _defaults(path, stage, argv):
     state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
     sig = state.get('signature') if isinstance(state, dict) else None
     if not isinstance(sig, dict) or sig.get('stage') != stage:
-        raise ValueError(f'Downloaded checkpoint is not a Kai {stage} checkpoint')
+        raise ValueError(f'Downloaded checkpoint is not a Lai {stage} checkpoint')
     extra = []
 
     def set_if_omitted(flag, value):

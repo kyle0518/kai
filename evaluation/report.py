@@ -54,7 +54,7 @@ def load_reviews(folder):
         with path.open() as f:
             for row in map(json.loads, f):
                 uid = row['id']
-                if uid.startswith('kai_chat:'):
+                if uid.startswith('lai_chat:'):
                     scores = row.get('scores')
                     if (not isinstance(scores, dict) or set(scores) != set(DIMENSIONS)
                             or 'correct' in row or any(v is not None and
@@ -137,7 +137,7 @@ def report(folder):
     reviews = load_reviews(folder)
     differences = []
     chat_lines = []
-    title = f"Kai · {config['engine']['weights']} · {config['mode']}"
+    title = f"Lai · {config['engine']['weights']} · {config['mode']}"
     if config.get('suite') == 'focus':
         title += ' · Chat v0.3'
     elif config.get('suite') == 'chat':
@@ -149,7 +149,7 @@ def report(folder):
     if timing.exists():
         elapsed = json.loads(timing.read_text())['elapsed_s']
         lines += [f'累計執行時間 {elapsed:.1f} 秒（含模型載入與服務關閉）。', '']
-    if 'kai_chat' in config['sets']:
+    if 'lai_chat' in config['sets']:
         lines += ['聊天提示　' + config.get('chat_style', '無額外系統提示'), '']
     table_start = len(lines)
     legend = ('聊天以完整對話評分，生活常識另計正確率。兩者不合併。'
@@ -171,14 +171,14 @@ def report(folder):
         if selected is not None and [r['id'] for r in records] != selected[:len(records)]:
             raise ValueError('Result IDs do not match profile for ' + name)
         reviewed = 0
-        if name == 'kai_chat':
+        if name == 'lai_chat':
             expected = {q['id']: (q, g) for q, g in examples(name, config['suite'])}
         for row in records:
             if row['id'] in reviews:
                 verdict = reviews.pop(row['id'])
                 if not row.get('review') or verdict['answers'] != row['answers']:
                     raise ValueError('Review must match saved answers for ' + row['id'])
-                if name == 'kai_chat':
+                if name == 'lai_chat':
                     question, grade = expected[row['id']]
                     if (verdict['turns'] != question['turns'] or verdict['grading'] != grade
                             or verdict.get('style') != config.get('chat_style')):
@@ -202,7 +202,7 @@ def report(folder):
         stats = summarize(records)
         stats['reviewed'] = reviewed
         stats['planned'] = total
-        if name == 'kai_memory' and len(records) == 84 and not stats['skipped']:
+        if name == 'lai_memory' and len(records) == 84 and not stats['skipped']:
             if 'generate' in stats:
                 stats['memory_generate'] = memory_score({r['id']: r['answers'][0] for r in records})
             if 'likelihood' in stats:
@@ -215,7 +215,7 @@ def report(folder):
             if 'memory_likelihood' in stats:
                 stats['memory_likelihood']['abstained_known'] = [
                     sum(r['likelihood']['prediction'] == 'UNKNOWN' for r in known), len(known)]
-        if name == 'kai_chat':
+        if name == 'lai_chat':
             chat_lines = chat_breakdown(records, stats, config.get('suite') == 'focus')
         summary[name] = stats
         invalid = stats['generate']['invalid_format'] if any('format_valid' in r for r in records) else '—'

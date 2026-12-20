@@ -87,17 +87,17 @@ def load_weights(module, model, revision, dtype):
 def enable(base, model, revision, weight):
     base.mtp = Predictor(base.config)
     load_weights(base.mtp, model, revision, next(base.parameters()).dtype)
-    base._kai_mtp_weight = weight
+    base._lai_mtp_weight = weight
     # The switch is confined to training's explicit objective. Normal generate/evaluate
     # calls still use the stock CausalLM forward and never allocate MTP logits.
-    base._kai_stock_forward = base.forward
+    base._lai_stock_forward = base.forward
     base.forward = MethodType(training_forward, base)
     return base
 
 
 def training_forward(base, *args, mtp_positions=None, **kwargs):
     if mtp_positions is None:
-        return base._kai_stock_forward(*args, **kwargs)
+        return base._lai_stock_forward(*args, **kwargs)
     if args or kwargs.get('use_cache') is not False:
         raise ValueError('MTP training requires an explicit cache-free batch')
     ids = kwargs['input_ids']

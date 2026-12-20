@@ -16,7 +16,7 @@ from . import rescreen
 from .mix import OUT, PREP, SEED, TARGET, EOS, archive, batches, digest, get_part, verify
 from .prepare import TOKENIZER, TOKEN_SHA, Tokenizer
 
-DEST = PREP/'kai-zh-hant-1b-v2'
+DEST = PREP/'lai-zh-hant-1b-v2'
 
 
 def rejected(meta):

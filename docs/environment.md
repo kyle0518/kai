@@ -17,4 +17,4 @@ The script creates a local Python 3.12 environment and uses a published PyTorch 
 
 GPU training uses native PyTorch SDPA for full attention. See [CUDA training acceleration](attention.md) for optional Gated DeltaNet kernels. The checkout is the command-line application; no editable package install is needed.
 
-The old `./kai` command remains an alias for `./lai`. The rename does not change checkpoint formats or existing Hugging Face backup paths.
+Use `./lai` for new runs. Previously prepared datasets and checkpoints stay on disk; use the original checkout for them or prepare a new dataset and start a new run.

@@ -2,9 +2,9 @@ name: Training entry points
 on:
   push:
     branches: [main, 'loopres/**']
-    paths: ['lai', 'kai', 'README*.md', 'requirements.txt', 'training/**', 'evaluation/**', '.github/workflows/training.yml']
+    paths: ['lai', 'README*.md', 'requirements.txt', 'training/**', 'evaluation/**', '.github/workflows/training.yml']
   pull_request:
-    paths: ['lai', 'kai', 'README*.md', 'requirements.txt', 'training/**', 'evaluation/**', '.github/workflows/training.yml']
+    paths: ['lai', 'README*.md', 'requirements.txt', 'training/**', 'evaluation/**', '.github/workflows/training.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -33,7 +33,6 @@ jobs:
       - name: Test through the public entry point
         run: |
           ./lai --help
-          ./kai --help
           python -m unittest -v training.test_loop_res training.test_acceleration
       - name: Check the other training entry points
         if: ${{ !startsWith(github.ref, 'refs/heads/loopres/') }}

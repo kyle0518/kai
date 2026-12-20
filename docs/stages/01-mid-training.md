@@ -11,7 +11,7 @@
 | 現況 | 要執行的入口 | 需要的檔案 |
 |---|---|---|
 | 從乾淨環境準備百科 | 按[來源與環境](../midtraining.md#資料來源與環境)下載固定分片和 tokenizer，再跑 `python3 -m training.prepare`、`python3 -m training.prepare --check --sample 3`。需要移轉再跑 `python3 -m training.package`。 | 已授權的原始 Parquet 分片及原版分詞器；輸出在 `data/zh-tw/prepared/wiki-zh-hant-v1/` |
-| 已有十億正文 tokens 語料 v2 | 把成品解壓到 `data/zh-tw/prepared/kai-zh-hant-1b-v2/`，跑 `python3 -m training.refill --check` 和 `python3 -m training.preview --v2 --count 3` | `manifest.json`、`train.u32`、`validation.u32` 和兩份 Parquet 索引 |
+| 已有十億正文 tokens 語料 v2 | 把成品解壓到 `data/zh-tw/prepared/lai-zh-hant-1b-v2/`，跑 `python3 -m training.refill --check` 和 `python3 -m training.preview --v2 --count 3` | `manifest.json`、`train.u32`、`validation.u32` 和兩份 Parquet 索引 |
 | 重建十億正文 tokens 語料 v2 | 依 [v1 重建](../corpus-1b.md#重建)和 [v2 清理步驟](../corpus-1b-v2.md#操作)逐步執行，重建這份正文資料不是 SFT 的必要條件 | 固定來源、指定 2B-Base 分詞器、暫存與磁碟空間 |
 
 **只想先把 2B 聊天跑起來：** 跳到 [02 SFT](02-sft.md)，不要把 `.u32` 餵給 `training.train`。
@@ -57,7 +57,7 @@ python3 -m training.audit --v2 --count 3000
 ```
 
 3. **分詞相容性是硬條件。** 既有 `.u32` 語料的分詞檔 SHA-256 與固定的 Qwen3.5-2B-Base `tokenizer.json` 相同，正文 EOS 仍為 248044。這只證明兩份分詞檔相同，不表示任一模型的聊天模板或 EOS 設定都相同。現行 2B 指令版 CPT 使用原始 JSONL 正文，由訓練端重新分詞；移植或重建其他 token stream 時必須核對分詞檔、特殊 token 與 manifest。
-4. 先依文章／網站來源及近重複群分割，再打包。固定既有驗證集，不拿驗證文本補量；查 SFT、Kai Chat、診斷與封存題的交集。相同段落、不同標點、長片段重刊都要查。重複率異常的來源單獨列出，不以文件數推論 token 比例。
+4. 先依文章／網站來源及近重複群分割，再打包。固定既有驗證集，不拿驗證文本補量；查 SFT、Lai Chat、診斷與封存題的交集。相同段落、不同標點、長片段重刊都要查。重複率異常的來源單獨列出，不以文件數推論 token 比例。
 5. 對每來源記錄讀取列、淘汰原因、文章及 token 數、平均重複次數、授權、版本、SHA-256 與 train/validation 分組。對封存題僅由資料管理者做比對，不把測試答案交給生成教師。
 
 ## 3. 先小後大的訓練計畫

@@ -67,8 +67,8 @@ LoopRes 採用[論文表 7](https://arxiv.org/html/2611.31094v3#A1) 的 Qwen3.5-
 ```bash
 python3 -m unittest training.test_prepare_stage training.test_prepare_sft training.test_rl training.test_full
 python3 -m unittest training.test_kaggle_chain
-KAI_LLAMA_DIR=runs/llama.cpp python3 -m unittest training.test_qat
+LAI_LLAMA_DIR=runs/llama.cpp python3 -m unittest training.test_qat
 ```
 
 - **四段交接**：從產生的 Notebook 解出真實程式，在暫存目錄模擬掛載，將裝置改成 CPU 並替換環境預檢。先用一個無關提示讓微型 Qwen3.5 學會抽樣兩個數字，避免隨機權重幾乎不可能答對並寫出 EOS。CPT、SFT、RL 和 QAT 各更新一次；分別執行全量 Loop 與舊版 rsLoRA，檢查父 checkpoint 或 adapter 的雜湊、權重確實改變、RL 得分有差異且梯度非零。真實取樣與計分沒有替身。這驗證的是管線，不是解題能力，也未涵蓋雲端安裝、顯存或 Kaggle 服務。
-- **Q4_0 數值**：把含零值與正負等幅極值的 65,536 個權重先轉 F16，比對模擬器與本機編譯的 `quantize_row_q4_0_ref` → `dequantize_row_q4_0`。容許誤差為零。沒設 `KAI_LLAMA_DIR` 會略過這個原生測試。通過只表示這些浮點輸入的參考格點一致，不表示整個量化模型與訓練代理等價。
+- **Q4_0 數值**：把含零值與正負等幅極值的 65,536 個權重先轉 F16，比對模擬器與本機編譯的 `quantize_row_q4_0_ref` → `dequantize_row_q4_0`。容許誤差為零。沒設 `LAI_LLAMA_DIR` 會略過這個原生測試。通過只表示這些浮點輸入的參考格點一致，不表示整個量化模型與訓練代理等價。

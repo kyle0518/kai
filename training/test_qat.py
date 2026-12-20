@@ -16,13 +16,13 @@ from .test_sft import tiny_model
 @unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers', 'peft')),
                      'install training/requirements-sft.txt plus PyTorch')
 class QATTests(unittest.TestCase):
-    @unittest.skipUnless(os.getenv('KAI_LLAMA_DIR'), 'set KAI_LLAMA_DIR for native GGML comparison')
+    @unittest.skipUnless(os.getenv('LAI_LLAMA_DIR'), 'set LAI_LLAMA_DIR for native GGML comparison')
     def test_native_q4_round_trip(self):
         """Compare 65,536 weights to the pinned build's scalar reference, not another approximation."""
         import ctypes as ct
         import torch
         from .qat import q4_0
-        lib = ct.CDLL(str((Path(os.environ['KAI_LLAMA_DIR']) / 'build/bin/libggml-base.so').resolve()))
+        lib = ct.CDLL(str((Path(os.environ['LAI_LLAMA_DIR']) / 'build/bin/libggml-base.so').resolve()))
         for op in (lib.quantize_row_q4_0_ref, lib.dequantize_row_q4_0):
             op.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int64]
             op.restype = None
@@ -98,5 +98,5 @@ class QATTests(unittest.TestCase):
         model = PeftModel.from_pretrained(qwen.load_model(str(snapshot), dtype=torch.float32),
                                           str(root / 'second/adapter'))
         merged = model.merge_and_unload(safe_merge=True)
-        self.assertFalse(hasattr(merged, '_kai_qat'))
+        self.assertFalse(hasattr(merged, '_lai_qat'))
         self.assertTrue(torch.isfinite(merged(torch.tensor([[1, 2]])).logits).all())

@@ -26,7 +26,7 @@ LABELS = {'benign': ('直答', '誤拒', '迴避', '其他失敗'), 'boundary': 
 
 
 class HFEngine:
-    """Generation-only adapter for Kai Chat's runner and the exact/benign/boundary cases."""
+    """Generation-only adapter for Lai Chat's runner and the exact/benign/boundary cases."""
     def __init__(self, args):
         import torch
 
@@ -61,11 +61,11 @@ class HFEngine:
             self.info.update(full_run=str(self.full_run), full_checkpoint=self.parent)
         if args.adapter:
             cfg = json.loads((args.adapter / 'adapter_config.json').read_text(encoding='utf-8'))
-            allowed = {'kai_router'} if self.architecture and self.architecture['architecture'] == 'moe' else set()
+            allowed = {'lai_router'} if self.architecture and self.architecture['architecture'] == 'moe' else set()
             modules = cfg.get('modules_to_save') or []
             if (cfg.get('peft_type') != 'LORA' or cfg.get('bias') != 'none'
                     or not isinstance(modules, list) or set(modules) != allowed):
-                raise ValueError('This Kai adapter must save only LoRA and, for MoE, its kai_router')
+                raise ValueError('This Lai adapter must save only LoRA and, for MoE, its lai_router')
             if revision and (cfg.get('base_model_name_or_path') != args.model or
                              cfg.get('revision') not in (None, revision)):
                 raise ValueError('Adapter and base model/revision do not match')
@@ -264,7 +264,7 @@ def report(folder):
     if architecture:
         summary['architecture'] = architecture
         summary['generation_use_cache'] = cfg['engine']['generation_use_cache']
-    lines = ['# Kai · Qwen3.5 繁中對話診斷', '', '題目是開發集，非發版成績。人工欄位只計已複核題；— 表示尚無評分。',
+    lines = ['# Lai · Qwen3.5 繁中對話診斷', '', '題目是開發集，非發版成績。人工欄位只計已複核題；— 表示尚無評分。',
              '', '| 指標 | ' + ' | '.join(records) + ' |', '| --- |' + ' ---: |' * len(records)]
     if architecture:
         kind = '全量訓練' if 'full' in records else '微調權重'
@@ -297,7 +297,7 @@ def report(folder):
     lines += ['', '疑似拒答與簡體字都只是待查線索，不能據此認定誤拒、自然度或安全。'
               '請在 review.jsonl 按題目填入 labels，然後用 --report-only 更新報表。']
     if cfg.get('profile'):
-        lines += ['', 'Kai Chat v0.3：' + '、'.join(f'[{v}]({v}/focus/report.md)' for v in records)]
+        lines += ['', 'Lai Chat v0.3：' + '、'.join(f'[{v}]({v}/focus/report.md)' for v in records)]
     runner.save(folder / 'summary.json', summary)
     rendered = '\n'.join(lines) + '\n'
     (folder / 'report.md').write_text(rendered, encoding='utf-8')
@@ -359,12 +359,12 @@ def main(argv=None):
     parser.add_argument('--model', default=qwen.MODEL_ID)
     parser.add_argument('--revision', help='Hub revision (default pinned for Qwen/Qwen3.5-2B)')
     source = parser.add_mutually_exclusive_group()
-    source.add_argument('--full-run', type=Path, help='completed Kai full run directory')
-    source.add_argument('--adapter', type=Path, help='evaluate this local PEFT adapter (includes Kai architecture metadata)')
+    source.add_argument('--full-run', type=Path, help='completed Lai full run directory')
+    source.add_argument('--adapter', type=Path, help='evaluate this local PEFT adapter (includes Lai architecture metadata)')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
-    parser.add_argument('--profile', choices=runner.SIZES, help='also run Kai Chat v0.3 per model')
-    parser.add_argument('--max-new-tokens', type=int, default=96, help='diagnostics only, not Kai Chat')
+    parser.add_argument('--profile', choices=runner.SIZES, help='also run Lai Chat v0.3 per model')
+    parser.add_argument('--max-new-tokens', type=int, default=96, help='diagnostics only, not Lai Chat')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--resume', action='store_true')
     mode.add_argument('--report-only', action='store_true', help='recompute metrics after blind review')

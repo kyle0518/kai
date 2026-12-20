@@ -78,7 +78,7 @@ python3 -m training.prepare_sft \
 - `--sample-size N` 在各檔案**篩選前**固定種子做 reservoir sampling，並非保證 N 筆可訓練樣本。大型資料優先用 JSONL 和抽樣，JSON 陣列會整檔載入。
 - 先做 NFC、換行與首尾空白正規化。排除空欄位、輪次錯誤、聊天控制符、疑似聯絡資料／金鑰、完全沒有漢字的助理對話與命中常見簡體字的回答。不改寫使用者輸入；短數字、純程式、含簡體引文的好答案也可能被排除。沒有「看到拒答就刪掉」的規則。
 - 以完整訊息內容雜湊去重。首輪使用者相同（忽略全半形、大小寫、空白和部分標點）或有相同 `family_id` 的情境合併，連鎖相同也不跨組。以 `--validation-fraction`（預設 0.1）切**家族數**而非列數；唯一家族不足兩個會停止。
-- 對 Kai Chat v0.2、v0.3 及新增診斷題的每個使用者回合做正規化比對。至少 16 個不同四字片段的長題，另查是否有 80% 以上片段被複製；命中會封鎖相連的樣本家族。這不是語意去重，也不會自動辨識 repo 外的封存題；資料提供者仍須做來源隔離及人工近似檢查。
+- 對 Lai Chat v0.2、v0.3 及新增診斷題的每個使用者回合做正規化比對。至少 16 個不同四字片段的長題，另查是否有 80% 以上片段被複製；命中會封鎖相連的樣本家族。這不是語意去重，也不會自動辨識 repo 外的封存題；資料提供者仍須做來源隔離及人工近似檢查。
 
 ## 3. 原版和全量模型同題比較
 
@@ -89,11 +89,11 @@ python3 -m training.prepare_sft \
 python3 -m evaluation.sft --output runs/score-base
 
 # 訓練後先跑原版，再重建完整的候選模型；共享 Loop 的兩組都不開快取。
-python3 -m evaluation.sft --full-run /kaggle/working/kai-gpu-smoke \
+python3 -m evaluation.sft --full-run /kaggle/working/lai-gpu-smoke \
   --profile quick --output runs/score-pair
 ```
 
-預設 24 題 29 輪，greedy、關閉 thinking、每輪最多 96 個新 token。`--max-new-tokens` 只調診斷題。`--profile quick` 另加 28 輪既有 Kai Chat v0.3；也可選 `standard` 或 `full`，沿用舊題庫長度。模型只收到提示和它自己先前的回答。中斷後用完全相同的命令加 `--resume`，逐題跳過已完成的案例；若設定不同請換新目錄。
+預設 24 題 29 輪，greedy、關閉 thinking、每輪最多 96 個新 token。`--max-new-tokens` 只調診斷題。`--profile quick` 另加 28 輪既有 Lai Chat v0.3；也可選 `standard` 或 `full`，沿用舊題庫長度。模型只收到提示和它自己先前的回答。中斷後用完全相同的命令加 `--resume`，逐題跳過已完成的案例；若設定不同請換新目錄。
 
 | 輸出 | 用途 |
 |---|---|
@@ -102,7 +102,7 @@ python3 -m evaluation.sft --full-run /kaggle/working/kai-gpu-smoke \
 | `review.jsonl` | 將開放題答案逐題打亂成 A／B，另含評分規則，不顯示模型名。 |
 | 各版本 `details.jsonl` | 原題、答案、判分依據、自動線索及已填人工標記。盲評時不要先看。 |
 | `summary.json`、`report.md` | 各分母、已評數、逐題變化。沒有人工評分時顯示「—」，不是零誤拒。 |
-| 各版本 `focus/` | 只有指定 profile 才有，供原版 Kai Chat 的 `evaluation.review` 使用。 |
+| 各版本 `focus/` | 只有指定 profile 才有，供原版 Lai Chat 的 `evaluation.review` 使用。 |
 
 ## 4. 盲評與重算
 

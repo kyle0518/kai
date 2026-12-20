@@ -1,4 +1,4 @@
-"""Offline checks of paired generation, blinded grading, resume and Kai Chat integration."""
+"""Offline checks of paired generation, blinded grading, resume and Lai Chat integration."""
 from contextlib import contextmanager, redirect_stdout
 import io
 import json

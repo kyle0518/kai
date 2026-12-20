@@ -1,4 +1,4 @@
-"""Kai Chat v0.2. Original development prompts, separate from training and private logs."""
+"""Lai Chat v0.2. Original development prompts, separate from training and private logs."""
 from itertools import chain
 
 CHAT_STYLE = '這是一段即時聊天。除非對方另有要求，每次用一到兩句話回覆。'
@@ -89,16 +89,16 @@ BASICS = [
 
 
 def examples(name):
-    if name == 'kai_chat':
+    if name == 'lai_chat':
         # Round robin so every preset includes the same number from each group.
         for i, row in enumerate(chain.from_iterable(zip(*DIALOGUES.values(), strict=True))):
             group = list(DIALOGUES)[i % len(DIALOGUES)]
-            uid = f'kai_chat:{i:02}'
+            uid = f'lai_chat:{i:02}'
             yield (dict(id=uid, turns=list(row[:3]), max_tokens=160),
                    dict(id=uid, method='chat', group=group, target=row[3]))
-    elif name == 'kai_basic':
+    elif name == 'lai_basic':
         for i, (stem, choices, key) in enumerate(BASICS):
-            uid = f'kai_basic:{i:02}'
+            uid = f'lai_basic:{i:02}'
             options = '\n'.join(f'{c}. {opt}' for c, opt in zip('ABCD', choices.split(), strict=True))
             text = f'{stem}\n{options}\n只回答正確選項的英文字母。'
             yield (dict(id=uid, turns=[text], max_tokens=12),

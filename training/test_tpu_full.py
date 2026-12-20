@@ -20,12 +20,12 @@ class BuildTPUTests(unittest.TestCase):
             prev = None
             for stage in ('cpt', 'sft', 'rl', 'qat'):
                 out = root / f'{arch}-{stage}'
-                args = ['build', '--kernel', f'owner/kai-{arch}-{stage}', '--device', 'tpu',
+                args = ['build', '--kernel', f'owner/lai-{arch}-{stage}', '--device', 'tpu',
                         '--stage', stage, '--output', str(out), '--mode', 'train',
                         '--from-dataset', f'owner/data-{stage}']
                 args.extend(['--from-kernel', prev] if prev else ['--architecture', arch, '--model', kaggle_job.MODEL_ID])
                 cfg = kaggle_cli.main(args)
-                plan = json.loads((out / 'kai-plan.json').read_text())
+                plan = json.loads((out / 'lai-plan.json').read_text())
                 self.assertEqual((cfg['enable_gpu'], cfg['enable_tpu']), ('false', 'true'))
                 self.assertEqual(plan['job']['method'], 'full')
                 self.assertEqual(plan['job']['architecture'], None if prev else arch)
@@ -37,12 +37,12 @@ class BuildTPUTests(unittest.TestCase):
         self.enterContext(redirect_stdout(io.StringIO()))
         root = Path(self.enterContext(TemporaryDirectory()))
         out = root/'notebook'
-        kaggle_cli.main(['build', '--kernel', 'owner/kai-tpu-probe', '--device', 'tpu', '--mode', 'probe',
+        kaggle_cli.main(['build', '--kernel', 'owner/lai-tpu-probe', '--device', 'tpu', '--mode', 'probe',
                          '--architecture', 'dense', '--offline', '--no-install', '--output', str(out)])
-        cfg = json.loads((out/'kai-plan.json').read_text())['job']
+        cfg = json.loads((out/'lai-plan.json').read_text())['job']
         self.assertEqual(kaggle_job.normalize_settings(cfg), cfg)
         self.assertIsNone(cfg['architecture_layers'])
-        self.assertIn('training/tpu_probe.py', json.loads((out/'kai-plan.json').read_text())['code_files'])
+        self.assertIn('training/tpu_probe.py', json.loads((out/'lai-plan.json').read_text())['code_files'])
         for override in ({'device':'cuda'}, {'architecture_layers':[0]}, {'method':'rslora'}, {'max_steps': 2}):
             with self.assertRaises(ValueError): kaggle_job.normalize_settings({**cfg, **override})
         cfg['output'] = str(root/'working/probe')
@@ -70,7 +70,7 @@ class HostUpdateTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, HF_HUB_OFFLINE='1'))
         self.addCleanup(torch.set_num_threads, torch.get_num_threads())
         torch.set_num_threads(1)
-        if os.environ.get('KAI_TEST_REAL_TPU') != '1':
+        if os.environ.get('LAI_TEST_REAL_TPU') != '1':
             # Only substitute hardware selection. The same full FP32 master/replica,
             # checkpoint, optimizer, quantization and rollout code all still run.
             choice = (torch.device('cpu'), torch.bfloat16, {'name': 'CPU BF16 test double'})
@@ -149,7 +149,7 @@ class HostUpdateTests(unittest.TestCase):
         tokenizer = qwen.load_tokenizer(str(self.snap))
         device, dtype, _ = train.configure_device('tpu')
         model = qwen.load_model(str(self.snap), dtype=dtype).to(device)
-        model._kai_no_cache = True
+        model._lai_no_cache = True
         for length in (3, 64, 65):
             prompt = [tokenizer.pad_token_id + 4] * length
             stock = rl.rollout(model, tokenizer, prompt, device, 3, sample=False)
@@ -165,7 +165,7 @@ class HostUpdateTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'exceed'):
             tpu_full.place(m, torch.device('cpu'), {'total_bytes': 1})
         tpu_full.place(m, torch.device('cpu'), {})
-        m._kai_full = True
+        m._lai_full = True
         qat.enable_full(m)
         key = 'model.layers.0.mlp.down_proj.weight'
         master = full.weights(m)[key]; replica = dict(m.named_parameters())[key]

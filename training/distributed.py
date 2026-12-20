@@ -17,7 +17,7 @@ def launch(stage, argv, count, device):
         raise ValueError('DDP supports CPT, SFT and QAT on CUDA (or CPU for integration tests)')
     if device == 'cuda' and count > torch.cuda.device_count():
         raise ValueError(f'Requested {count} DDP ranks but only {torch.cuda.device_count()} GPUs are visible')
-    entry = Path(__file__).resolve().parents[1] / 'kai'
+    entry = Path(__file__).resolve().parents[1] / 'lai'
     subprocess.run([sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nnodes=1', '--local-addr=127.0.0.1',
                     f'--nproc-per-node={count}', str(entry), 'train', stage, '--ddp', *argv], check=True)
 
@@ -54,7 +54,7 @@ class Group:
         wrapper = DistributedDataParallel(model, device_ids=[self.local] if device.type == 'cuda' else None,
                                           broadcast_buffers=False, gradient_as_bucket_view=True)
         # loss_sum chooses autocast from the training model, including when wrapped by DDP.
-        wrapper._kai_amp = getattr(model, '_kai_amp', None)
+        wrapper._lai_amp = getattr(model, '_lai_amp', None)
         return wrapper
 
     def numbers(self, value, device):

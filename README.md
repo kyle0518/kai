@@ -2,13 +2,13 @@
 
 **Lai is a toolkit for adapting language models to Traditional Chinese as it is used in Taiwan.**
 
-[![Training tests](https://github.com/kyle0518/kai/actions/workflows/training.yml/badge.svg?branch=main)](https://github.com/kyle0518/kai/actions/workflows/training.yml)　**English** · [繁體中文](README.zh-TW.md)
+**English** · [繁體中文](README.zh-TW.md)
 
 [Quick start](#quick-start) · [Loop Transformer](#loop) · [Detailed guides](#detailed-guides)
 
 Lai’s primary model architecture is [LoopRes](#loop), a Loop Transformer built on the **text backbone of [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)**. Use your own books to adapt the model to a writing style, or reviewed conversations to teach it how to answer. Compare the result against the unchanged base model. Quantized deployment comes after the training work. This repository contains the tooling, not a pretrained Lai checkpoint or corpus.
 
-![Lai workflow: prepare TXT or JSONL, train Qwen3.5-2B, then prepare it for quantized CPU deployment](docs/assets/kai-workflow.svg)
+![Lai workflow: prepare TXT or JSONL, train Qwen3.5-2B, then prepare it for quantized CPU deployment](docs/assets/lai-workflow.svg)
 
 ## Quick start
 
@@ -23,8 +23,10 @@ export PATH="$HOME/.local/bin:$PATH"
 
 Clone Lai (or enter your existing checkout). Setup uses Python 3.12 in `.venv` and picks a PyTorch wheel supported by your NVIDIA driver. Run the last line in the same terminal so the environment stays active. Start training only after `GPU environment checks passed`.
 
+Copy the HTTPS clone URL from this repository’s **Code** menu and replace `REPO_URL` below.
+
 ```bash
-git clone https://github.com/kyle0518/kai.git lai
+git clone REPO_URL lai
 cd lai
 bash training/setup-uv.sh && source .venv/bin/activate && ./lai doctor
 ```
@@ -113,7 +115,7 @@ On the first run, pass `--model` for the original Qwen weights and `--hf-repo OW
   --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
 ```
 
-Lai downloads the latest checkpoint for this stage, restores the saved architecture, optimizer and step, and updates `kai-checkpoints/cpt/latest/cpt-checkpoint.pt` in the same private repo on completion or a timed pause. Old versions remain accessible by the commit from the backup receipt. Only checkpoints are uploaded; manage data and code separately. An optimizer-step limit is cumulative. Reuse the same `--init-full` or `--init-adapter` if the run had a parent. If the checkpoint stopped at step 100, this example continues to step 200, not for 200 additional steps. [Restore older checkpoints](docs/time-limits.md#retry-or-resume)
+Lai downloads the latest checkpoint for this stage, restores the saved architecture, optimizer and step, and updates `lai-checkpoints/cpt/latest/cpt-checkpoint.pt` in the same private repo on completion or a timed pause. Old versions remain accessible by the commit from the backup receipt. Only checkpoints are uploaded; manage data and code separately. An optimizer-step limit is cumulative. Reuse the same `--init-full` or `--init-adapter` if the run had a parent. If the checkpoint stopped at step 100, this example continues to step 200, not for 200 additional steps. [Restore older checkpoints](docs/time-limits.md#retry-or-resume)
 
 **Continue the same W&B chart.** If the previous run used W&B, the same `--resume` command reuses its project and run ID without rewriting points already logged. On another machine, install W&B and sign in to an authorized account. To resume locally, replace `OWNER/PRIVATE_MODEL_REPO` with `runs/cpt-01/checkpoint.pt`.
 

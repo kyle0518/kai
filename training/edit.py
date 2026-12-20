@@ -1,4 +1,4 @@
-"""Bounded local edits to one dense Kai adapter projection, with protected benign examples.
+"""Bounded local edits to one dense Lai adapter projection, with protected benign examples.
 
 Use only for reviewed, everyday corrections. Never infer or remove a global refusal
 direction. No original weights are overwritten, even when the candidate passes.
@@ -61,7 +61,7 @@ def run(args):
     local = lineage.snapshot(args.model)
     parent = lineage.inspect(args.init_adapter, 'edit', args.model, args.revision, tok, local)
     if parent['targets'] != sorted(sft.TARGETS):
-        raise ValueError('Only stock Kai adapters can be edited')
+        raise ValueError('Only stock Lai adapters can be edited')
     fixes, paraphrases, questions, families, data = read_data(args.data, tok, args.max_length)
     anchors, unrelated, other, other_families, retain = read_data(args.retain, tok, args.max_length)
     if questions & other or families & other_families:

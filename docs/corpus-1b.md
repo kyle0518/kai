@@ -19,7 +19,7 @@
 
 ## 在 VPS 預覽正文
 
-在 `/home/ubuntu/kai` 開啟終端機。第一行預覽第 1 片初篩網頁，第二行從成品解碼第 101 至 103 篇，第三行查看驗證集。用 `--chars` 限制每篇顯示字數。預覽只在本機執行。
+在 `/home/ubuntu/lai` 開啟終端機。第一行預覽第 1 片初篩網頁，第二行從成品解碼第 101 至 103 篇，第三行查看驗證集。用 `--chars` 限制每篇顯示字數。預覽只在本機執行。
 
 ```bash
 .venv/bin/python3 -m training.preview --web 1
@@ -29,7 +29,7 @@
 
 ## 使用方式
 
-`data/zh-tw/prepared/kai-zh-hant-1b-v1.zip` 是供本機離線移轉的版本。解壓後有五個檔案。
+`data/zh-tw/prepared/lai-zh-hant-1b-v1.zip` 是供本機離線移轉的版本。解壓後有五個檔案。
 
 - `manifest.json` 記錄版本、來源、SHA-256、分詞器、各來源 token 數與程式雜湊。
 - `train.u32` 與 `validation.u32` 是小端序 uint32，分詞器 SHA-256 與固定的 Qwen3.5-2B-Base `tokenizer.json` 相同。續用時以 manifest 的雜湊為準，不覆寫既有產物的來源紀錄。每篇加一個 EOS 248044，無 padding。兩個集合各自以固定種子打亂整篇文章。

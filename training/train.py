@@ -103,7 +103,7 @@ def loss_sum(model, batch, pad, device):
     inputs, labels = collate(batch, pad, device)
     with full.precision(model):
         base = getattr(model, 'module', model)
-        weight = getattr(base, '_kai_mtp_weight', None)
+        weight = getattr(base, '_lai_mtp_weight', None)
         if weight is None or not base.training:
             return cross_entropy_sum(model(**inputs).logits, labels)
         from .mtp import positions_and_labels
@@ -277,7 +277,7 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, routi
                 scaler.scale(loss).backward()
         if not torch.isfinite(total + total_balance).item():
             raise FloatingPointError('Non-finite train loss')
-        if getattr(model, '_kai_full', False):
+        if getattr(model, '_lai_full', False):
             full.check_gradients(model)
         scaler.unscale_(optimizer)
         norm = torch.nn.utils.clip_grad_norm_(

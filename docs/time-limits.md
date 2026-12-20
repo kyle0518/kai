@@ -11,7 +11,7 @@ hf auth login
 export HF_CHECKPOINT_REPO=YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO
 ```
 
-Successful CPT, SFT, RL and QAT runs then upload the final local `checkpoint.pt` once. Backups go to `kai-checkpoints/<stage>/latest/<stage>-checkpoint.pt`. The latest file for that stage is replaced; the commit in each receipt keeps older versions retrievable. Local filenames are unchanged. A run can use `--hf-repo OWNER/PRIVATE_MODEL_REPO` instead, or `--no-hf-upload` to skip the shell's repo for one run. Authentication alone does not enable uploads. Lai checks that the destination is an existing private model repo before training, and again before upload. It sends only the checkpoint, not the dataset or entire run directory. Periodic checkpoints remain local.
+Successful CPT, SFT, RL and QAT runs then upload the final local `checkpoint.pt` once. Backups go to `lai-checkpoints/<stage>/latest/<stage>-checkpoint.pt`. The latest file for that stage is replaced; the commit in each receipt keeps older versions retrievable. Local filenames are unchanged. A run can use `--hf-repo OWNER/PRIVATE_MODEL_REPO` instead, or `--no-hf-upload` to skip the shell's repo for one run. Authentication alone does not enable uploads. Lai checks that the destination is an existing private model repo before training, and again before upload. It sends only the checkpoint, not the dataset or entire run directory. Periodic checkpoints remain local.
 
 ## Limit a training session
 
@@ -48,4 +48,4 @@ hf auth login
 
 Use a new output directory. Lai pins the repo's current commit, downloads the checkpoint for the requested stage, and restores the recorded base model, architecture, optimizer and step. By default the next backup updates the same repo. The step limit is cumulative. If the original run has a parent, pass the same `--init-full` or `--init-adapter`. Choose a compatible device and DDP setup and repeat any custom settings not recorded in the checkpoint. Add a new `--time-limit` if needed, or `--no-hf-upload` to skip publishing.
 
-To restore an older version, use the receipt's repo, path and commit: `hf download OWNER/REPO CHECKPOINT_PATH --revision COMMIT --local-dir restored`, then pass its local path to `--resume`. Legacy backup paths still work; if their ordering cannot be determined, specify the file from its receipt. Keep the backup repo private and use only trusted checkpoints. Lai does not upload training data or Git source.
+To restore an older version, use the receipt's repo, path and commit: `hf download OWNER/REPO CHECKPOINT_PATH --revision COMMIT --local-dir restored`, then pass its local path to `--resume`. Use the code revision that produced the checkpoint. The current CLI does not discover backups outside the current namespace. Keep the backup repo private and use only trusted checkpoints. Lai does not upload training data or Git source.

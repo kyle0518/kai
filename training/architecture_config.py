@@ -1,9 +1,9 @@
-"""Serializable Kai architecture settings. The Kaggle builder uses only the stdlib."""
+"""Serializable Lai architecture settings. The Kaggle builder uses only the stdlib."""
 import json
 from pathlib import Path
 
 ARCHITECTURES = ('dense', 'loopres', 'moe')
-ARCHITECTURE_FILE = 'kai_architecture.json'
+ARCHITECTURE_FILE = 'lai_architecture.json'
 DEFAULT_MOE_LAYERS = (8, 9, 10, 11)
 LOOPRES_LAYERS = tuple(range(6, 18))
 LOOPRES_STEPS = 3
@@ -49,10 +49,10 @@ def read_architecture(adapter_dir):
         return architecture_settings()
     obj = json.loads(path.read_text(encoding='utf-8'))
     if not isinstance(obj, dict) or set(obj) != {'version', 'architecture', 'layers', 'repeats', 'experts'}:
-        raise ValueError('Invalid Kai adapter architecture metadata')
+        raise ValueError('Invalid Lai adapter architecture metadata')
     if type(obj['version']) is not int or obj['version'] != 1:
-        raise ValueError('Unsupported Kai adapter architecture schema')
+        raise ValueError('Unsupported Lai adapter architecture schema')
     normalized = architecture_settings(obj['architecture'], obj['layers'], obj['repeats'], obj['experts'])
     if normalized != obj:
-        raise ValueError('Invalid Kai adapter architecture metadata')
+        raise ValueError('Invalid Lai adapter architecture metadata')
     return normalized

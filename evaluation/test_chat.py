@@ -1,4 +1,4 @@
-"""End-to-end tests of the bundled Kai Chat suite. No public datasets or server needed."""
+"""End-to-end tests of the bundled Lai Chat suite. No public datasets or server needed."""
 from contextlib import redirect_stderr, redirect_stdout
 from collections import Counter
 from io import StringIO
@@ -21,27 +21,27 @@ class ChatTests(unittest.TestCase):
         previous = set()
         for name, size in [('quick', 10), ('standard', 30), ('full', 60)]:
             args = parse_args(['--suite', 'chat', '--profile', name, '--dry-run'])
-            self.assertEqual(args.sets, ['kai_chat', 'kai_basic'])
+            self.assertEqual(args.sets, ['lai_chat', 'lai_basic'])
             ids = {uid for part in args.selected.values() for uid in part}
             self.assertTrue(previous < ids)
             previous = ids
             self.assertEqual(len(ids), size)
-            self.assertEqual(len(args.selected['kai_basic']), size // 5)
-            groups = Counter(g['group'] for q, g in examples('kai_chat') if q['id'] in ids)
+            self.assertEqual(len(args.selected['lai_basic']), size // 5)
+            groups = Counter(g['group'] for q, g in examples('lai_chat') if q['id'] in ids)
             self.assertEqual(groups, {k: size // 10 for k in DIALOGUES})
             with redirect_stdout(StringIO()) as out:
                 preview(args)
             self.assertIn(f'{size} cases, {size * 26 // 10} turns', out.getvalue())
 
     def test_examples(self):
-        for name, count in [('kai_chat', 48), ('kai_basic', 12)]:
+        for name, count in [('lai_chat', 48), ('lai_basic', 12)]:
             rows = list(examples(name))
             self.assertEqual(len({q['id'] for q, _ in rows}), count)
             self.assertEqual(len({q['turns'][0] for q, _ in rows}), count)
             for q, g in rows:
                 self.assertEqual(q['id'], g['id'])
                 self.assertEqual(set(q), {'id', 'turns', 'max_tokens'})
-                if name == 'kai_chat':
+                if name == 'lai_chat':
                     self.assertEqual(len(q['turns']), 3)
                     self.assertNotIn(g['target'], ''.join(q['turns']))
                     self.assertEqual(candidates(q), [])
@@ -50,9 +50,9 @@ class ChatTests(unittest.TestCase):
                     self.assertEqual(len(candidates(q)), 4)
 
     def test_custom(self):
-        self.assertEqual(parse_args(['--sets', 'kai_memory', '--dry-run']).suite, 'legacy')
-        self.assertEqual(parse_args(['--sets', 'kai_basic', '--mode', 'likelihood', '--dry-run']).suite, 'focus')
-        for flags in [['--mode', 'likelihood'], ['--sets', 'kai_chat', 'mmlu'],
+        self.assertEqual(parse_args(['--sets', 'lai_memory', '--dry-run']).suite, 'legacy')
+        self.assertEqual(parse_args(['--sets', 'lai_basic', '--mode', 'likelihood', '--dry-run']).suite, 'focus')
+        for flags in [['--mode', 'likelihood'], ['--sets', 'lai_chat', 'mmlu'],
                       ['--suite', 'chat', '--profile', 'quick', '--limit', '2']]:
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 parse_args([*flags, '--dry-run'])
@@ -63,7 +63,7 @@ class ChatTests(unittest.TestCase):
             model = Mock(info={'weights': 'fake'})
             model.infer.return_value = dict(answers=['a', 'b', 'c'], likelihood=None,
                                             calls=[dict(stop='eos')] * 3)
-            flags = ['--suite', 'chat', '--sets', 'kai_chat', '--limit', '2', '--output', 'runs/example']
+            flags = ['--suite', 'chat', '--sets', 'lai_chat', '--limit', '2', '--output', 'runs/example']
             execute(model, parse_args(flags), folder)
             req = model.infer.call_args.args[0]
             self.assertEqual(req['history'], [dict(role='system', content=CHAT_STYLE)])
@@ -73,10 +73,10 @@ class ChatTests(unittest.TestCase):
                 execute(model, raw, folder)
             with patch('builtins.input', side_effect=['bad', '201', '第一段', 'q']):
                 interactive(folder)
-            self.assertEqual(report(folder)['kai_chat']['review'], 1)
+            self.assertEqual(report(folder)['lai_chat']['review'], 1)
             with patch('builtins.input', side_effect=['020', '第二段']):
                 interactive(folder)
-            stats = report(folder)['kai_chat']
+            stats = report(folder)['lai_chat']
             self.assertEqual(stats['chat']['n'], 2)
             self.assertEqual(stats['chat']['averages'], dict(zip(DIMENSIONS, [1, 1, .5])))
             self.assertIn('第一段', (folder / 'report.md').read_text())
@@ -97,10 +97,10 @@ class ChatTests(unittest.TestCase):
             args = parse_args(['--suite', 'chat', '--profile', 'quick', '--output', 'runs/example'])
             execute(model, args, folder)
             summary = report(folder)
-            self.assertEqual(summary['kai_basic']['generate']['correct'], 1)
-            self.assertEqual(summary['kai_chat']['chat']['empty'], 8)
-            self.assertEqual(summary['kai_chat']['chat']['limited'], 8)
-            self.assertEqual(summary['kai_chat']['chat']['averages'], {})
+            self.assertEqual(summary['lai_basic']['generate']['correct'], 1)
+            self.assertEqual(summary['lai_chat']['chat']['empty'], 8)
+            self.assertEqual(summary['lai_chat']['chat']['limited'], 8)
+            self.assertEqual(summary['lai_chat']['chat']['averages'], {})
             reviews = list(review_queue(folder))
             self.assertEqual(len(reviews), 8)
             def store():
@@ -108,7 +108,7 @@ class ChatTests(unittest.TestCase):
             reviews[0]['scores'] = dict(zip(DIMENSIONS, [2, 1, 0]))
             reviews[1]['scores'][DIMENSIONS[0]] = 0
             store()
-            stats = report(folder)['kai_chat']
+            stats = report(folder)['lai_chat']
             self.assertEqual(stats['review'], 7)
             self.assertEqual(stats['chat']['averages'], reviews[0]['scores'])
             self.assertEqual(stats['groups']['自然接話']['n'], 1)

@@ -20,21 +20,15 @@ ENTRY = Path(__file__).resolve().parents[1] / 'lai'
 
 class EntryTests(unittest.TestCase):
     def setUp(self):
-        self.work = Path(self.enterContext(TemporaryDirectory(prefix='kai container ')))
+        self.work = Path(self.enterContext(TemporaryDirectory(prefix='lai container ')))
 
-    def command(self, *args, success=True, entry=ENTRY):
-        result = subprocess.run([str(entry), *map(str, args)], cwd=self.work, text=True,
+    def command(self, *args, success=True):
+        result = subprocess.run([str(ENTRY), *map(str, args)], cwd=self.work, text=True,
             env={**os.environ, 'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'],
                  'HF_HUB_OFFLINE': '1', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'},
             capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result
-
-    def test_legacy_entry_runs_the_same_cli(self):
-        current = self.command('--help').stdout
-        legacy = self.command('--help', entry=ENTRY.with_name('kai')).stdout
-        self.assertIn('usage: lai', current)
-        self.assertEqual(current, legacy)
 
     def test_help_and_input_contract(self):
         for command in ('setup', 'doctor', 'smoke', 'clean', 'eval', 'export'):
@@ -176,7 +170,7 @@ class EntryTests(unittest.TestCase):
         from .test_sft import tiny_model
         tiny_model(self.work / 'tiny')
         cpu = ['--device', 'cpu', '--model', 'tiny']
-        self.command('smoke', '--output', 'runs/first', *cpu, entry=ENTRY.with_name('kai'))
+        self.command('smoke', '--output', 'runs/first', *cpu)
         self.command('prepare', 'sft', '--output', 'data/sft')
         self.command('train', 'sft', '--data', 'data/sft', '--dry-run', *cpu)
         result = self.command('train', 'sft', '--data', 'data/sft', '--output', 'runs/resumed',
@@ -235,7 +229,7 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(one['signature']['optimizer'], 'torch-muon-adamw-rms-fp32-v1')
         self.assertEqual(one['signature']['lr'], 2e-5)
         groups = one['optimizer']['param_groups']
-        self.assertEqual([group['kai_update'] for group in groups], ['muon', 'adamw'])
+        self.assertEqual([group['lai_update'] for group in groups], ['muon', 'adamw'])
         for group, muon_group in zip(groups, (True, False), strict=True):
             names = [name for name, p in canonical.items() if (id(p) in matrices) == muon_group]
             states = dict(zip(names, (one['optimizer']['state'][i] for i in group['params']), strict=True))

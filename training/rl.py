@@ -52,13 +52,13 @@ def rollout(model, tokenizer, prompt, device, budget, *, sample):
     import torch
     from transformers import GenerationConfig
 
-    if hasattr(model, '_kai_host_weights'):
+    if hasattr(model, '_lai_host_weights'):
         return bucketed_rollout(model, tokenizer, prompt, device, budget, sample=sample)
     # A fresh config avoids inherited top_k, top_p, repetition penalties or forced-EOS
     # processors: the training log probability must match the sampling policy.
     config = GenerationConfig(
         max_new_tokens=budget, do_sample=sample, temperature=1., top_k=0 if sample else 50,
-        top_p=1., use_cache=not getattr(model, '_kai_no_cache', False), num_beams=1,
+        top_p=1., use_cache=not getattr(model, '_lai_no_cache', False), num_beams=1,
         eos_token_id=[tokenizer.eos_token_id, tokenizer.pad_token_id],
         pad_token_id=tokenizer.pad_token_id)
     x = torch.tensor([prompt], dtype=torch.long, device=device)
@@ -122,7 +122,7 @@ def policy_step(model, optimizer, scaler, prompt, samples, rewards, pad, device)
             scaler.scale(loss).backward()
         if not torch.isfinite(objective).item():
             raise FloatingPointError('Non-finite policy objective')
-        if getattr(model, '_kai_full', False):
+        if getattr(model, '_lai_full', False):
             full.check_gradients(model)
         scaler.unscale_(optimizer)
         norm = torch.nn.utils.clip_grad_norm_(

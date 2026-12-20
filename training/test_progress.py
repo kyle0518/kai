@@ -19,7 +19,7 @@ class FakeTerminal(io.StringIO):
 
 class ProgressTests(unittest.TestCase):
     def setUp(self):
-        self.run = Path(self.enterContext(TemporaryDirectory(prefix='kai progress ')))
+        self.run = Path(self.enterContext(TemporaryDirectory(prefix='lai progress ')))
         (self.run / 'run.json').write_text('{"start_step":50,"stop_step":100}', encoding='utf-8')
         self.flags = ['train', 'cpt', '--output', str(self.run)]
         self.metrics = dict(step=60, epoch=1, loss=2.5, seconds=3., supervised_tokens_per_second=500.,

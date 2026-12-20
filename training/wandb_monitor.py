@@ -30,7 +30,7 @@ def _target(args, saved):
         return None, None, None
     def env(key):
         name = 'WANDB_' + key.upper()
-        return os.environ.get(name, os.environ.get('KAI_' + name)) or None
+        return os.environ.get(name) or None
 
     project = explicit[0] or env('project')
     if explicit[1] and not project:

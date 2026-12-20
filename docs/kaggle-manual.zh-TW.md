@@ -44,26 +44,26 @@ Lai 是一套可重現的研究訓練流程，目標是改善小型語言模型�
 - Codespaces：[開發容器](../.devcontainer/devcontainer.json) 會裝輕量 CLI 並跑離線測試，終端機先 `source .venv/bin/activate`
 - 本機：Python 3.12 環境
 
-先登入 [Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md)。帳號不用寫進指令：下方可從 `~/.kaggle/credentials.json` 取使用者名稱，存到 `~/.kai.env`，每個區塊開頭 `source` 它。若該檔沒有 `username`，自行在 `~/.kai.env` 寫入 `U=你的Kaggle帳號`，不要寫 API token。Kaggle 帳號不一定等於 GitHub 帳號。`prepare_stage` 的輸出目錄必須是新的；`build` 與 `stage-data` 可以重跑同一個目錄覆蓋。
+先登入 [Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md)。帳號不用寫進指令：下方可從 `~/.kaggle/credentials.json` 取使用者名稱，存到 `~/.lai.env`，每個區塊開頭 `source` 它。若該檔沒有 `username`，自行在 `~/.lai.env` 寫入 `U=你的Kaggle帳號`，不要寫 API token。Kaggle 帳號不一定等於 GitHub 帳號。`prepare_stage` 的輸出目錄必須是新的；`build` 與 `stage-data` 可以重跑同一個目錄覆蓋。
 
 ```bash
 python3 -m pip install -r training/requirements-cli.txt  # Codespaces 已安裝可略過
 kaggle auth login  # 已登入可略過
-# 只做一次：把 Kaggle 帳號從憑證抓出來存到 ~/.kai.env，後面的區塊都靠它
-echo "U=$(python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/.kaggle/credentials.json")))["username"])')" > ~/.kai.env
+# 只做一次：把 Kaggle 帳號從憑證抓出來存到 ~/.lai.env，後面的區塊都靠它
+echo "U=$(python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/.kaggle/credentials.json")))["username"])')" > ~/.lai.env
 ```
 
 **A. 通路檢查：種子資料、1 步。** 確認雙卡分層、全量參數與 checkpoint。
 
 ```bash
-source ~/.kai.env   # U：你的 Kaggle 帳號
-python3 -m training.kaggle_cli build --kernel "$U/kai-sft-check" --split-model \
+source ~/.lai.env   # U：你的 Kaggle 帳號
+python3 -m training.kaggle_cli build --kernel "$U/lai-sft-check" --split-model \
   --method full --output runs/smoke
 kaggle kernels push -p runs/smoke --accelerator NvidiaTeslaT4
-kaggle kernels status "$U/kai-sft-check"
-kaggle kernels output "$U/kai-sft-check" -p runs/download
-cat runs/download/kai-sft-check/train/summary.json
-cat runs/download/kai-sft-check/train/run.json
+kaggle kernels status "$U/lai-sft-check"
+kaggle kernels output "$U/lai-sft-check" -p runs/download
+cat runs/download/lai-sft-check/train/summary.json
+cat runs/download/lai-sft-check/train/run.json
 ```
 
 - `build` 只在本機打包，**`push` 才上傳並啟動**；只想存草稿加 `--no-run`
@@ -74,15 +74,15 @@ cat runs/download/kai-sft-check/train/run.json
 **B. 真實情況：你自己的資料、2 步、真實長度。** 這一步用你的真實序列長度與梯度累積量測記憶體，並檢查第二次 checkpoint 能否替換第一次。需要先上傳自己的資料集，做法見 [02 SFT：清洗與上傳對話資料](#sft)。以 batch 1、梯度累積 16 跑滿兩步，先備妥至少 32 筆訓練對話及獨立驗證集。
 
 ```bash
-source ~/.kai.env   # U：你的 Kaggle 帳號
-python3 -m training.kaggle_cli build --kernel "$U/kai-sft-real" --mode train --stage sft --split-model \
+source ~/.lai.env   # U：你的 Kaggle 帳號
+python3 -m training.kaggle_cli build --kernel "$U/lai-sft-real" --mode train --stage sft --split-model \
   --model Qwen/Qwen3.5-2B \
   --method full \
-  --from-dataset "$U/kai-sft-dialogues" --max-length 1024 --gradient-accumulation 16 \
+  --from-dataset "$U/lai-sft-dialogues" --max-length 1024 --gradient-accumulation 16 \
   --max-steps 2 --save-every 1 --output runs/real
 kaggle kernels push -p runs/real --accelerator NvidiaTeslaT4 -t 3600
-kaggle kernels output "$U/kai-sft-real" -p runs/download
-ls -lh runs/download/kai-sft-real/train/checkpoint.pt
+kaggle kernels output "$U/lai-sft-real" -p runs/download
+ls -lh runs/download/lai-sft-real/train/checkpoint.pt
 ```
 
 `metrics.jsonl` 每行有 `peak_allocated_per_gpu` 與 `supervised_tokens_per_second`，用這四個數字決定後續排程：
@@ -97,8 +97,8 @@ ls -lh runs/download/kai-sft-real/train/checkpoint.pt
 **改用 Kaggle TPU？** 先跑不下載 2B 的微型 probe，通過後才跑正式模型。CPT／SFT／RL／QAT 可做全量 Dense；目前只用一顆 TPU，主機保存 FP32 權重，**不是八晶片並行**。以下 build 不耗配額，實際 push 與驗收見 [TPU 兩步教學](./kaggle-cli.md#tpu)。
 
 ```bash
-source ~/.kai.env
-python3 -m training.kaggle_cli build --kernel "$U/kai-tpu-probe" --device tpu \
+source ~/.lai.env
+python3 -m training.kaggle_cli build --kernel "$U/lai-tpu-probe" --device tpu \
   --mode probe --output runs/tpu-probe
 ```
 
@@ -182,7 +182,7 @@ python3 -m training.clean_text --output "$OUT" --manifest "$MANIFEST" --check
 **切分、打包、上傳：前兩步在本機，上傳才連網。三個區塊在同一條 shell 依序執行，變數會沿用。**
 
 ```bash
-source ~/.kai.env                          # U：你的 Kaggle 帳號
+source ~/.lai.env                          # U：你的 Kaggle 帳號
 OUT=data/zh-tw/prepared/zh-hant.jsonl      # 清洗的輸出
 # 記錄真實來源、版本和許可；只有確認授權允許訓練與雲端上傳，才執行後面的步驟
 RIGHTS='示例：自製繁中語料；已確認允許模型訓練與上傳至私有 Kaggle 資料集'
@@ -201,7 +201,7 @@ python3 -m training.prepare_stage cpt \
 
 ```bash
 python3 -m training.kaggle_cli stage-data --stage cpt --prepared data/cpt \
-  --dataset "$U/kai-cpt-corpus" --license "$LICENSE" \
+  --dataset "$U/lai-cpt-corpus" --license "$LICENSE" \
   --license-description "$RIGHTS" --output runs/upload-cpt
 ```
 
@@ -209,12 +209,12 @@ python3 -m training.kaggle_cli stage-data --stage cpt --prepared data/cpt \
 
 ```bash
 kaggle datasets create -p runs/upload-cpt -t
-kaggle datasets status "$U/kai-cpt-corpus"
+kaggle datasets status "$U/lai-cpt-corpus"
 ```
 
 新增資料後，可用 `python3 -m training.prepare_stage cpt --check --output data/cpt-v2 --keep-validation data/cpt` 確認新版完整保留舊驗證資料。
 
-- `--license` 必填；`--output` 不能是已存在的目錄。被硬殺（`kill -9`、斷電）會在輸出目錄旁留下 `.kai-split-*` 暫存目錄，直接刪掉即可。
+- `--license` 必填；`--output` 不能是已存在的目錄。被硬殺（`kill -9`、斷電）會在輸出目錄旁留下 `.lai-split-*` 暫存目錄，直接刪掉即可。
 - 訓練與驗證要能按來源分開，輸入至少要有兩個獨立 family。
 - 之後加資料時，帶 `--keep-validation data/cpt` 並指定新的 `--output`。程式會核對舊切分，再把每筆舊驗證資料所在的新 family 整組留在驗證；只要有任何舊驗證資料缺失或被清洗排除，就中止，不會默默把舊題移進訓練。新 family 可能新增內容；需要直接比較兩次 loss 時，另外固定同一份驗證檔。
 - `--validation-tokens`（預設 10 萬）是**估算**預算，按切分後的完整 family 累計；太大的新 family 會跳過。舊驗證 family 不受預算縮減影響；若沒有任何 family 塞得下，至少仍保留一組。訓練實際限制是 `--validation-windows`，所以被分到驗證不保證每個視窗都會計分。要按 family 比例抽才用 `--validation-fraction`。
@@ -226,18 +226,18 @@ kaggle datasets status "$U/kai-cpt-corpus"
 kaggle datasets version -p runs/upload-cpt -m "說明這次改了什麼"
 ```
 
-**Kaggle 名稱的規則**：資料集用 `<專案>-<階段>-<內容>`（`kai-cpt-corpus`、`kai-sft-dialogues`、`kai-rl-tasks`），Notebook 只用階段名（`kai-cpt`、`kai-sft`、`kai-rl`、`kai-qat`）。名稱建立後不能改，要換只能建新的資料集。
+**Kaggle 名稱的規則**：資料集用 `<專案>-<階段>-<內容>`（`lai-cpt-corpus`、`lai-sft-dialogues`、`lai-rl-tasks`），Notebook 只用階段名（`lai-cpt`、`lai-sft`、`lai-rl`、`lai-qat`）。名稱建立後不能改，要換只能建新的資料集。
 
 授權名稱不被接受時，錯誤訊息會列出可用值。人工複查不可省：正規表示式與保留題過濾擋不掉語意改寫、翻譯腔或個人資料。
 
 **資料集就緒後送訓。** 改參數就重跑同一條 `build`，它會覆蓋 `runs/job-cpt`（裡面有別的檔案會拒絕），push 之後就是新版本。
 
 ```bash
-source ~/.kai.env   # U：你的 Kaggle 帳號
+source ~/.lai.env   # U：你的 Kaggle 帳號
 # 產生 notebook 與 kernel-metadata.json；--from-dataset 讓它掛載上面的資料集
-python3 -m training.kaggle_cli build --stage cpt --mode train --kernel "$U/kai-cpt" --split-model \
+python3 -m training.kaggle_cli build --stage cpt --mode train --kernel "$U/lai-cpt" --split-model \
   --model Qwen/Qwen3.5-2B \
-  --from-dataset "$U/kai-cpt-corpus" \
+  --from-dataset "$U/lai-cpt-corpus" \
   --max-steps 100 --output runs/job-cpt
 # 推到 Kaggle 執行；權重與資料都在雲端，本機只留設定
 kaggle kernels push -p runs/job-cpt --accelerator NvidiaTeslaT4
@@ -276,7 +276,7 @@ kaggle kernels push -p runs/job-cpt --accelerator NvidiaTeslaT4
 **切分、打包、上傳。** 三段指令在同一條 shell 執行。設定這批對話的實際來源與授權，不沿用 CPT 語料的授權標註。
 
 ```bash
-source ~/.kai.env
+source ~/.lai.env
 OUT=private/dialogues.jsonl
 RIGHTS='填入對話的實際來源、版本與使用許可'
 LICENSE=other
@@ -287,24 +287,24 @@ python3 -m training.prepare_sft --input "$OUT" \
 
 # 2. 打包：本機驗證已審閱的切分
 python3 -m training.kaggle_cli stage-data --stage sft --prepared data/sft \
-  --dataset "$U/kai-sft-dialogues" --license "$LICENSE" \
+  --dataset "$U/lai-sft-dialogues" --license "$LICENSE" \
   --license-description "$RIGHTS" --output runs/upload-sft
 
 # 3. 上傳：私有資料集，狀態成為 ready 後才送訓
 kaggle datasets create -p runs/upload-sft -t
-kaggle datasets status "$U/kai-sft-dialogues"
+kaggle datasets status "$U/lai-sft-dialogues"
 ```
 
 **資料集就緒後送訓。** 以下是與上段 Dense CPT 相接的 SFT。LoopRes 單卡 CUDA 設定見 [LoopRes 章節](#loop)。
 
 ```bash
-python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/kai-sft" --split-model \
-  --from-dataset "$U/kai-sft-dialogues" --from-kernel "$U/kai-cpt" \
+python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/lai-sft" --split-model \
+  --from-dataset "$U/lai-sft-dialogues" --from-kernel "$U/lai-cpt" \
   --max-steps 100 --evaluate --output runs/job-sft
 kaggle kernels push -p runs/job-sft --accelerator NvidiaTeslaT4
 ```
 
-**怎麼驗收。** 在同一組未見題比較自然繁中、跨輪更正、台灣用語與資訊不足時是否亂猜。`--evaluate` 跑固定診斷，不含額外 Kai Chat quick 題；詳見[資料與評測規格](./sft-data-eval.md)。本機入口是 `python3 -m training.train --train data/sft/train.jsonl --validation data/sft/validation.jsonl --init-full runs/cpt --output runs/sft`。Adafactor 相對步長上限 `2e-4`，先用 batch 1。
+**怎麼驗收。** 在同一組未見題比較自然繁中、跨輪更正、台灣用語與資訊不足時是否亂猜。`--evaluate` 跑固定診斷，不含額外 Lai Chat quick 題；詳見[資料與評測規格](./sft-data-eval.md)。本機入口是 `python3 -m training.train --train data/sft/train.jsonl --validation data/sft/validation.jsonl --init-full runs/cpt --output runs/sft`。Adafactor 相對步長上限 `2e-4`，先用 batch 1。
 
 </details>
 
@@ -334,7 +334,7 @@ kaggle kernels push -p runs/job-sft --accelerator NvidiaTeslaT4
 **切分、打包、上傳。** 在同一條 shell 執行，記錄這份題庫的實際來源與授權。
 
 ```bash
-source ~/.kai.env
+source ~/.lai.env
 OUT=private/tasks.jsonl
 RIGHTS='填入題庫的實際來源、版本與使用許可'
 LICENSE=other
@@ -345,19 +345,19 @@ python3 -m training.prepare_stage rl --input "$OUT" \
 
 # 2. 打包：上傳前在本機驗證
 python3 -m training.kaggle_cli stage-data --stage rl --prepared data/rl \
-  --dataset "$U/kai-rl-tasks" --license "$LICENSE" \
+  --dataset "$U/lai-rl-tasks" --license "$LICENSE" \
   --license-description "$RIGHTS" --output runs/upload-rl
 
 # 3. 上傳：私有資料集
 kaggle datasets create -p runs/upload-rl -t
-kaggle datasets status "$U/kai-rl-tasks"
+kaggle datasets status "$U/lai-rl-tasks"
 ```
 
 **資料集就緒後送訓。** 接上驗收通過的 SFT 權重。
 
 ```bash
-python3 -m training.kaggle_cli build --stage rl --mode train --kernel "$U/kai-rl" --split-model \
-  --from-dataset "$U/kai-rl-tasks" --from-kernel "$U/kai-sft" \
+python3 -m training.kaggle_cli build --stage rl --mode train --kernel "$U/lai-rl" --split-model \
+  --from-dataset "$U/lai-rl-tasks" --from-kernel "$U/lai-sft" \
   --group-size 4 --max-new-tokens 32 --max-steps 20 --output runs/job-rl
 kaggle kernels push -p runs/job-rl --accelerator NvidiaTeslaT4
 ```
@@ -386,14 +386,14 @@ kaggle kernels push -p runs/job-rl --accelerator NvidiaTeslaT4
 | `messages` | 是 | 沿用 02 的資料格式，涵蓋常見的多輪、數字、專名與短答 |
 | `family_id` | 否 | 同一情境的變體放一起，不把 05 驗收題拿來訓練 |
 
-**1. 準備資料與父權重。** 最短路徑直接用 02 的私有 SFT 資料集。若需要更貼近使用情境的新資料，按 02 的清洗、切分、打包、上傳流程，另建 `kai-qat-dialogues`，並替換下方 `--from-dataset`。先用父權重做一份 PTQ 對照。以下選用 RL；跳過 RL 就改接 `"$U/kai-sft"`。
+**1. 準備資料與父權重。** 最短路徑直接用 02 的私有 SFT 資料集。若需要更貼近使用情境的新資料，按 02 的清洗、切分、打包、上傳流程，另建 `lai-qat-dialogues`，並替換下方 `--from-dataset`。先用父權重做一份 PTQ 對照。以下選用 RL；跳過 RL 就改接 `"$U/lai-sft"`。
 
 **2. 送訓。** 產生 Notebook 後再推上 Kaggle 執行。
 
 ```bash
-source ~/.kai.env
-python3 -m training.kaggle_cli build --stage qat --mode train --kernel "$U/kai-qat" --split-model \
-  --from-dataset "$U/kai-sft-dialogues" --from-kernel "$U/kai-rl" \
+source ~/.lai.env
+python3 -m training.kaggle_cli build --stage qat --mode train --kernel "$U/lai-qat" --split-model \
+  --from-dataset "$U/lai-sft-dialogues" --from-kernel "$U/lai-rl" \
   --max-steps 20 --learning-rate 5e-5 --output runs/job-qat
 kaggle kernels push -p runs/job-qat --accelerator NvidiaTeslaT4
 ```
@@ -407,24 +407,24 @@ kaggle kernels push -p runs/job-qat --accelerator NvidiaTeslaT4
 <a id="cpu"></a>
 ## 05 · 量化部署與 CPU 對話
 
-**目的**：讀回通過驗收的全量 checkpoint，得到可單獨執行的 `kai-q4_0.gguf`。預設保留較高精度的 Q8_0 詞嵌入／輸出頭。
+**目的**：讀回通過驗收的全量 checkpoint，得到可單獨執行的 `lai-q4_0.gguf`。預設保留較高精度的 Q8_0 詞嵌入／輸出頭。
 
 <details>
 <summary>下載、匯出、驗收</summary>
 
-Linux CPU 開發機需 Git、CMake、C++ 工具鏈與足夠的模型快取、權重展開及轉換暫存空間。所有操作在 repo 根目錄執行。範例選 `kai-qat`；要測直接量化，改為 `kai-sft` 或 `kai-rl`。本階段不用準備新的訓練資料。
+Linux CPU 開發機需 Git、CMake、C++ 工具鏈與足夠的模型快取、權重展開及轉換暫存空間。所有操作在 repo 根目錄執行。範例選 `lai-qat`；要測直接量化，改為 `lai-sft` 或 `lai-rl`。本階段不用準備新的訓練資料。
 
 | 輸入／輸出 | 必要內容 | 用途 |
 |---|---|---|
 | `train/` | `checkpoint.pt`、`run.json`、`summary.json` | 還原權重與架構、核對訓練來源 |
-| `kai-q4_0.gguf` | 量化成品 | 實際在 CPU 測試與對話 |
+| `lai-q4_0.gguf` | 量化成品 | 實際在 CPU 測試與對話 |
 | `export.json` | SHA-256、探針回覆、工具版本 | 驗證測到的就是準備交付的檔案 |
 
 **1. 抓回輸出。** 保留下載的整個 `train/`，不只權重檔。
 
 ```bash
-source ~/.kai.env   # U：你的 Kaggle 帳號
-JOB=kai-qat                                        # 要匯出的 Notebook
+source ~/.lai.env   # U：你的 Kaggle 帳號
+JOB=lai-qat                                        # 要匯出的 Notebook
 kaggle kernels output "$U/$JOB" -p "runs/download-$JOB"
 RUN="runs/download-$JOB/$JOB/train"                # 權重與 summary 在這裡
 ```
@@ -447,7 +447,7 @@ python3 -m training.export_cpu --full-run "$RUN" --llama-dir runs/llama.cpp \
 **4. 讀回對話。** 匯出器會先用 CPU 對話提示做一次相容性檢查；若只得到空白，不會發布這次匯出。正常出字也不等於品質達標，還要親自讀回成品。
 
 ```bash
-runs/llama.cpp/build/bin/llama-cli -m "runs/cpu-$JOB/kai-q4_0.gguf" \
+runs/llama.cpp/build/bin/llama-cli -m "runs/cpu-$JOB/lai-q4_0.gguf" \
   -ngl 0 -t 4 --offline --no-mmproj --reasoning off -c 2048
 ```
 
@@ -462,7 +462,7 @@ runs/llama.cpp/build/bin/llama-cli -m "runs/cpu-$JOB/kai-q4_0.gguf" \
 # 逐題比對兩個檔案：固定長度測速、對話記憶題與 14 個更正題，結果寫成 jsonl
 python3 -m evaluation.cpu_formats --bin runs/llama.cpp/build/bin --threads 4 \
   --fixed 128 32 3 --memory \
-  "Q4=runs/cpu-$JOB/kai-q4_0.gguf" "Q8=runs/cpu-$JOB/kai-q8_0.gguf" \
+  "Q4=runs/cpu-$JOB/lai-q4_0.gguf" "Q8=runs/cpu-$JOB/lai-q8_0.gguf" \
   > "runs/cpu-$JOB/comparison.jsonl"
 ```
 
@@ -471,7 +471,7 @@ python3 -m evaluation.cpu_formats --bin runs/llama.cpp/build/bin --threads 4 \
 **6. 用同一套題目評最終 GGUF。** 可以直接指定匯出的檔案，不用替換官方底模。Q8_0 或 PTQ 對照同樣跑一遍，改用不同輸出目錄。
 
 ```bash
-python3 -m evaluation.runner --gguf "runs/cpu-$JOB/kai-q4_0.gguf" \
+python3 -m evaluation.runner --gguf "runs/cpu-$JOB/lai-q4_0.gguf" \
   --llama-bin runs/llama.cpp/build/bin/llama-server --threads 4 \
   --suite focus --profile quick --mode generate --output "runs/eval-$JOB-q4"
 ```

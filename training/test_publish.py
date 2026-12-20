@@ -1,4 +1,4 @@
-"""Offline coverage for private Hugging Face publication of a finished Kai run."""
+"""Offline coverage for private Hugging Face publication of a finished Lai run."""
 import json
 from pathlib import Path
 import tempfile
@@ -44,7 +44,7 @@ def fixture(root, *, step=40, start=0, experimental=False):
     folder = root / 'train'
     adapter = folder / 'adapter'
     adapter.mkdir(parents=True)
-    (adapter / 'adapter_model.safetensors').write_bytes(b'kai-adapter-weights')
+    (adapter / 'adapter_model.safetensors').write_bytes(b'lai-adapter-weights')
     write(adapter / 'adapter_config.json', dict(peft_type='LORA', bias='none', r=16, lora_alpha=8,
                                                 use_rslora=True, target_modules=['q_proj', 'v_proj']))
     for name in ('tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja'):
@@ -74,7 +74,7 @@ class PublishTests(unittest.TestCase):
         self.folder = fixture(self.root)
 
     def test_dry_run_plans_a_private_upload_without_contacting_the_hub(self):
-        result = publish.publish(self.folder, 'kylefri/kai-cpt-v1', dry_run=True)
+        result = publish.publish(self.folder, 'kylefri/lai-cpt-v1', dry_run=True)
         self.assertTrue(result['private'])
         self.assertIn('Qwen/Qwen3.5-2B', result['card'])
         self.assertIn('3.5000 → 3.1000', result['card'])
@@ -82,27 +82,27 @@ class PublishTests(unittest.TestCase):
         self.assertIn('CC BY-SA 3.0', result['card'])
         self.assertEqual([dest for _, dest in result['uploads']][:2],
                          ['adapter_config.json', 'adapter_model.safetensors'])
-        self.assertIn('kai/run.json', [dest for _, dest in result['uploads']])
+        self.assertIn('lai/run.json', [dest for _, dest in result['uploads']])
 
     def test_upload_is_private_committed_with_message_and_tagged(self):
         api = FakeApi()
-        result = publish.publish(self.folder, 'kylefri/kai-cpt-v1', tag='cpt-v1', api=api)
+        result = publish.publish(self.folder, 'kylefri/lai-cpt-v1', tag='cpt-v1', api=api)
         self.assertEqual([c[0] for c in api.calls][:2], ['create_repo', 'repo_info'])
         self.assertTrue(api.calls[0][1]['private'])
         self.assertIn('README.md', api.uploads())
         self.assertEqual(api.uploads()[-1], 'README.md', 'card must land after the weights')
-        self.assertEqual(result['message'], 'kai cpt step 40 (loss 3.5000 -> 3.1000)')
+        self.assertEqual(result['message'], 'lai cpt step 40 (loss 3.5000 -> 3.1000)')
         self.assertEqual(api.calls[-1][0], 'create_tag')
         self.assertEqual(api.calls[-1][1]['tag'], 'cpt-v1')
 
     def test_refuses_a_public_repository(self):
         with self.assertRaisesRegex(ValueError, 'private repos only'):
-            publish.publish(self.folder, 'kylefri/kai-cpt-v1', api=FakeApi(private=False))
+            publish.publish(self.folder, 'kylefri/lai-cpt-v1', api=FakeApi(private=False))
 
     def test_refuses_an_adapter_that_changed_after_training(self):
         (self.folder / 'adapter/adapter_model.safetensors').write_bytes(b'edited')
         with self.assertRaisesRegex(ValueError, 'changed after training'):
-            publish.publish(self.folder, 'kylefri/kai-cpt-v1', dry_run=True)
+            publish.publish(self.folder, 'kylefri/lai-cpt-v1', dry_run=True)
 
     def test_refuses_a_run_that_trained_nothing(self):
         write(self.folder / 'summary.json', dict(start_step=10, step=10, supervised_tokens_this_run=0,
@@ -110,7 +110,7 @@ class PublishTests(unittest.TestCase):
                                                      self.folder / 'adapter/adapter_model.safetensors'),
                                                  validation_loss_before=3.5, validation_loss_after=3.5))
         with self.assertRaisesRegex(ValueError, 'no training steps'):
-            publish.publish(self.folder, 'kylefri/kai-cpt-v1', dry_run=True)
+            publish.publish(self.folder, 'kylefri/lai-cpt-v1', dry_run=True)
 
     def test_refuses_a_non_finite_loss(self):
         write(self.folder / 'summary.json', dict(start_step=0, step=40, supervised_tokens_this_run=1024,
@@ -118,22 +118,22 @@ class PublishTests(unittest.TestCase):
                                                      self.folder / 'adapter/adapter_model.safetensors'),
                                                  validation_loss_before=3.5, validation_loss_after='NaN'))
         with self.assertRaisesRegex(ValueError, 'non-finite'):
-            publish.publish(self.folder, 'kylefri/kai-cpt-v1', dry_run=True)
+            publish.publish(self.folder, 'kylefri/lai-cpt-v1', dry_run=True)
 
     def test_experimental_architecture_needs_an_explicit_flag(self):
         folder = fixture(self.root / 'exp', experimental=True)
         with self.assertRaisesRegex(ValueError, 'allow-experimental'):
-            publish.publish(folder, 'kylefri/kai-loop', dry_run=True)
-        result = publish.publish(folder, 'kylefri/kai-loop', dry_run=True, allow_experimental=True)
+            publish.publish(folder, 'kylefri/lai-loop', dry_run=True)
+        result = publish.publish(folder, 'kylefri/lai-loop', dry_run=True, allow_experimental=True)
         self.assertIn('experimental', result['card'])
 
     def test_refuses_an_incomplete_download(self):
         (self.folder / 'adapter/chat_template.jinja').unlink()
         with self.assertRaisesRegex(ValueError, 'missing'):
-            publish.publish(self.folder, 'kylefri/kai-cpt-v1', dry_run=True)
+            publish.publish(self.folder, 'kylefri/lai-cpt-v1', dry_run=True)
 
     def test_rejects_a_repo_id_that_is_not_owner_slash_name(self):
-        for bad in ('kai-cpt', 'https://huggingface.co/kylefri/kai', 'a/b/c', ''):
+        for bad in ('lai-cpt', 'https://huggingface.co/kylefri/lai', 'a/b/c', ''):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'repo id'):
                 publish.publish(self.folder, bad, dry_run=True)
 
@@ -144,10 +144,10 @@ class PublishTests(unittest.TestCase):
             self.assertEqual(publish.token_from_env(), 'hf_example')
 
     def test_gguf_is_published_under_its_own_folder(self):
-        gguf = self.root / 'kai-q4_0.gguf'
+        gguf = self.root / 'lai-q4_0.gguf'
         gguf.write_bytes(b'GGUF')
-        result = publish.publish(self.folder, 'kylefri/kai-cpt-v1', gguf=gguf, dry_run=True)
-        self.assertEqual([dest for _, dest in result['uploads']][-1], 'gguf/kai-q4_0.gguf')
+        result = publish.publish(self.folder, 'kylefri/lai-cpt-v1', gguf=gguf, dry_run=True)
+        self.assertEqual([dest for _, dest in result['uploads']][-1], 'gguf/lai-q4_0.gguf')
 
 
 if __name__ == '__main__':

@@ -1,4 +1,4 @@
-"""Prepare the Traditional Chinese Wikipedia component for Kai's text-only mid-training."""
+"""Prepare the Traditional Chinese Wikipedia component for Lai's text-only mid-training."""
 import argparse
 from collections import Counter
 import hashlib
@@ -41,6 +41,8 @@ NOISE = re.compile(r'\ufffd|[\x00-\x08\x0b-\x1f]|https?://|www\.|<\||\|>|\{\{|\[
 EMAIL = re.compile(r'[\w.+-]{1,64}@[\w.-]+\.[a-zA-Z]{2,}')
 MOBILE = re.compile(r'(?<!\d)(?:09|\+886[- ]?9)\d{2}[- ]?\d{3}[- ]?\d{3}(?!\d)')
 EOS = 248044
+# Frozen sampling domain; changing it would reorder the selected corpus rows.
+CORPUS_ORDER_SEED = bytes.fromhex('6b61692d7a682d68616e742d7631')
 
 
 def checksum(path):
@@ -143,7 +145,7 @@ def candidates(stats):
 
 def unique(rows, counts):
     seen_ids, seen_text = set(), set()
-    for row in sorted(rows, key=lambda r: sha('kai-zh-hant-v1:' + r['qid'])):
+    for row in sorted(rows, key=lambda r: sha(CORPUS_ORDER_SEED.decode('ascii') + ':' + r['qid'])):
         if row['qid'] in seen_ids:
             counts['duplicate_qid'] += 1
             continue
@@ -209,7 +211,7 @@ def build(path):
                  license='CC BY-SA 3.0', license_url='https://creativecommons.org/licenses/by-sa/3.0/',
                  source_url='https://huggingface.co/datasets/' + SOURCE,
                  tokenizer=MODEL, tokenizer_revision=MODEL_REV, tokenizer_sha256=TOKEN_SHA,
-                 dtype='<u4', eos=EOS, seed='kai-zh-hant-v1', code_sha256=checksum(Path(__file__)),
+                 dtype='<u4', eos=EOS, seed_hex=CORPUS_ORDER_SEED.hex(), code_sha256=checksum(Path(__file__)),
                  packages={n: version(n) for n in ('opencc','pyarrow','numpy','tokenizers')})
     stats['files'] = {p.name: checksum(p) for p in sorted(path.iterdir())}
     (path/'manifest.json').write_text(json.dumps(stats, indent=2, ensure_ascii=False)+'\n')

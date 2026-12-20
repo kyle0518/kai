@@ -28,7 +28,7 @@ def review_queue(folder):
             if uid in results:
                 record = results.pop(uid)
                 fields = dict(correct=None)
-                if name == 'kai_chat':
+                if name == 'lai_chat':
                     fields = dict(scores=dict.fromkeys(DIMENSIONS), note='', style=config.get('chat_style'),
                                   stops=[call['stop'] for call in record['calls']])
                     if config['suite'] == 'focus' and grade['group'] in LABELS:
@@ -43,7 +43,7 @@ def interactive(folder):
     """Review complete dialogues locally. Resume from the last saved score."""
     queue = list(review_queue(folder))
     if not queue or any('scores' not in row for row in queue):
-        raise ValueError('Interactive review requires completed Kai Chat cases')
+        raise ValueError('Interactive review requires completed Lai Chat cases')
     existing = load_reviews(folder)
     for row in queue:
         saved = existing.pop(row['id'], None)
@@ -102,7 +102,7 @@ def interactive(folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)
-    parser.add_argument('--interactive', action='store_true', help='score Kai Chat locally and resume saved progress')
+    parser.add_argument('--interactive', action='store_true', help='score Lai Chat locally and resume saved progress')
     args = parser.parse_args()
     if args.interactive:
         interactive(args.folder)

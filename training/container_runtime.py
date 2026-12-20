@@ -31,7 +31,7 @@ def setup(argv):
     if torch.version.cuda is None:
         p.exit(1, 'CPU-only PyTorch: install CUDA-enabled PyTorch in the active environment. Nothing was installed.\n')
     # pip can otherwise silently replace the image’s CUDA build while resolving PEFT.
-    with TemporaryDirectory(prefix='kai-install-') as tmp:
+    with TemporaryDirectory(prefix='lai-install-') as tmp:
         constraint = Path(tmp) / 'torch.txt'
         constraint.write_text(f'torch==={installed}\n', encoding='utf-8')
         source = ['--no-index', '--find-links', str(args.wheelhouse)] if args.wheelhouse else []

@@ -17,7 +17,7 @@ OPTIMIZER_IDS = {'adafactor': OPTIMIZER, 'adamw': 'torch-adamw-fp32-v1',
                  'muon': 'torch-muon-adamw-rms-fp32-v1'}
 # Starting points for continued training of a pretrained model, not pretraining from scratch.
 ADAM_STYLE_LR = {'cpt': 2e-5, 'sft': 1e-5, 'qat': 5e-6}
-FORMAT = 'kai-full-text-v1'
+FORMAT = 'lai-full-text-v1'
 
 
 def cost(p):
@@ -127,9 +127,9 @@ def create(args, dtype, device, hardware):
         # Use an explicit, cache-free forward to cross devices with autograd.
         model.model = CachelessBackbone(model.model)
     model.config.use_cache = False
-    model._kai_no_cache = count == 2 or settings['architecture'] in RECURRENT
-    model._kai_full = True
-    model._kai_amp = dtype if device.type == 'cuda' else None
+    model._lai_no_cache = count == 2 or settings['architecture'] in RECURRENT
+    model._lai_full = True
+    model._lai_amp = dtype if device.type == 'cuda' else None
     model.activation_checkpointing_enable(activation_checkpointing_kwargs={'use_reentrant': False})
     if count == 2:
         # Do not first move the whole model to a single device.
@@ -165,32 +165,32 @@ def create(args, dtype, device, hardware):
 
 def precision(model):
     import torch
-    dtype = getattr(model, '_kai_amp', None)
+    dtype = getattr(model, '_lai_amp', None)
     return (torch.autocast('cuda', dtype=dtype, cache_enabled=False)
             if dtype is not None else nullcontext())
 
 
 def weights(model):
-    masters = getattr(model, '_kai_host_weights', None)
+    masters = getattr(model, '_lai_host_weights', None)
     return masters if masters is not None else dict(model.named_parameters())
 
 
 def gradient_parameters(model):
-    if hasattr(model, '_kai_host_weights'):
+    if hasattr(model, '_lai_host_weights'):
         from .tpu_full import take_gradients
         return take_gradients(model)
     return [p for p in model.parameters() if p.requires_grad]
 
 
 def refreshed(model):
-    if hasattr(model, '_kai_host_weights'):
+    if hasattr(model, '_lai_host_weights'):
         from .tpu_full import refresh
         refresh(model)
 
 
 def zero_grad(model, optimizer):
     optimizer.zero_grad(set_to_none=True)
-    if hasattr(model, '_kai_host_weights'):
+    if hasattr(model, '_lai_host_weights'):
         model.zero_grad(set_to_none=True)
 
 
@@ -234,7 +234,7 @@ def inspect(folder, stage, model, revision, tokenizer, snapshots):
         raise ValueError('Full run used a different model, revision or chat template')
     arch = sig['architecture']
     if arch['architecture'] == 'loop':
-        raise ValueError('Legacy Loop checkpoints require their original Kai source; this version supports Dense and LoopRes')
+        raise ValueError('Legacy Loop checkpoints require their original Lai source; this version supports Dense and LoopRes')
     if (arch['architecture'] not in ('dense', *RECURRENT) or
             architecture_settings(arch['architecture'], arch['layers'], arch['repeats'], arch['experts']) != arch):
         raise ValueError('Invalid full run architecture')
@@ -249,7 +249,7 @@ def inspect(folder, stage, model, revision, tokenizer, snapshots):
 
 
 def initialize(model, folder, parent):
-    """Read only trusted Kai files; memory-map the CPU copy rather than loading two models."""
+    """Read only trusted Lai files; memory-map the CPU copy rather than loading two models."""
     import torch
     state = torch.load(folder / 'checkpoint.pt', map_location='cpu', mmap=True, weights_only=True)
     sig = json.loads((folder / 'run.json').read_text(encoding='utf-8'))['signature']

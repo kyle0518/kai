@@ -55,7 +55,7 @@ def enable(model):
     """
     from peft.tuners.lora.layer import Linear
 
-    if getattr(model, '_kai_qat', False):
+    if getattr(model, '_lai_qat', False):
         raise ValueError('QAT is already enabled')
     decoder = model.get_base_model().model
     adapted = {name: layer for name, layer in decoder.named_modules() if isinstance(layer, Linear)}
@@ -85,7 +85,7 @@ def enable(model):
         for layer in frozen:
             for chunk in layer.weight.split(512):
                 chunk.copy_(q4_0(chunk))
-    model._kai_qat = True
+    model._lai_qat = True
     return dict(scheme='q4_0-f16-grid-ste-v1', block_size=BLOCK, adapted=active,
                 frozen=len(frozen), non_aligned=ignored, simulation='decoder-linear-weights-only')
 
@@ -97,9 +97,9 @@ def full_forward(layer, x):
 
 def enable_full(model):
     """One hook per physical decoder projection, including shared Loop weights."""
-    if not getattr(model, '_kai_full', False) or getattr(model, '_kai_qat', False):
+    if not getattr(model, '_lai_full', False) or getattr(model, '_lai_qat', False):
         raise ValueError('Expected a fresh full-training model')
-    host = hasattr(model, '_kai_host_weights')
+    host = hasattr(model, '_lai_host_weights')
     active, ignored = [], []
     for name, layer in model.model.named_modules():
         if not isinstance(layer, torch.nn.Linear):
@@ -117,6 +117,6 @@ def enable_full(model):
     if host:
         from .tpu_full import record_qat
         record_qat(model)
-    model._kai_qat = True
+    model._lai_qat = True
     return dict(scheme='full-q4_0-f16-grid-ste-v1', block_size=BLOCK, projections=active,
                 frozen=0, non_aligned=ignored, simulation='decoder-linear-weights-only')

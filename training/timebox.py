@@ -10,9 +10,8 @@ from pathlib import Path
 import re
 from time import monotonic
 
-ORIGIN = 'KAI_SCRIPT_START_MONOTONIC'
+ORIGIN = 'LAI_SCRIPT_START_MONOTONIC'
 REPO_ENV = 'HF_CHECKPOINT_REPO'
-LEGACY_REPO_ENV = 'KAI_HF_REPO'
 CHECKPOINT_STAGES = ('cpt', 'sft', 'rl', 'qat')
 REPO = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}')
 
@@ -46,8 +45,7 @@ def configure(p, args, started):
         p.error('Hub backup and time limits require an actual training run, not --dry-run')
     repo = None
     if not args.no_hf_upload and not args.dry_run:
-        repo = args.hf_repo if args.hf_repo is not None else (
-            os.environ.get(REPO_ENV, os.environ.get(LEGACY_REPO_ENV)) or None)
+        repo = args.hf_repo if args.hf_repo is not None else (os.environ.get(REPO_ENV) or None)
     if repo is not None and not REPO.fullmatch(repo):
         p.error('expected OWNER/PRIVATE_MODEL_REPO in --hf-repo or HF_CHECKPOINT_REPO')
     if args.time_limit is None:
@@ -92,7 +90,7 @@ def upload(checkpoint, repo, path_in_repo):
 def remote_path(stage):
     if stage not in CHECKPOINT_STAGES:
         raise ValueError(f'Unknown checkpoint stage: {stage}')
-    return f'kai-checkpoints/{stage}/latest/{stage}-checkpoint.pt'
+    return f'lai-checkpoints/{stage}/latest/{stage}-checkpoint.pt'
 
 
 def _resolve_stage(out, explicit=None):
@@ -131,7 +129,7 @@ def _publish(out, repo, receipt_name, result, *, stage, uploaded_status, elapsed
         remote = upload(path, repo, result['remote_path'])
     except Exception:
         record(status='upload_unverified')
-        print(f'Hub backup not confirmed. Keep {path}; retry with kai upload-checkpoint.', flush=True)
+        print(f'Hub backup not confirmed. Keep {path}; retry with lai upload-checkpoint.', flush=True)
         raise
     record(status=uploaded_status, remote=remote)
     print(json.dumps(result, ensure_ascii=False), flush=True)

@@ -11,7 +11,7 @@ import unicodedata
 from . import prepare_sft as audit
 from .zh_tw import HAN, SIMPLIFIED
 
-SCHEMA = {'cpt': 'kai-cpt-v1', 'rl': 'kai-rlvr-v1'}
+SCHEMA = {'cpt': 'lai-cpt-v1', 'rl': 'lai-rlvr-v1'}
 # The trainer scores at most --validation-windows blocks, so holding out more is waste.
 DEFAULT_VALIDATION_TOKENS = 100000
 # Smoke data only. No web scrape, answer model, hidden instruction or external API.
@@ -232,7 +232,7 @@ def prepare(stage, output, inputs=None, license_name=None, fraction=None, seed=4
     output.parent.mkdir(parents=True, exist_ok=True)
     reserved = audit.Holdout()
     # Named so a killed run leaves something recognisable next to --output.
-    with TemporaryDirectory(dir=output.parent, prefix='.kai-split-') as td:
+    with TemporaryDirectory(dir=output.parent, prefix='.lai-split-') as td:
         tmp, folder = Path(td) / 'rows', Path(td) / 'ready'
         folder.mkdir()
         kept, weight, manifest = spool(stage, inputs, tmp, reserved)
@@ -252,7 +252,7 @@ def prepare(stage, output, inputs=None, license_name=None, fraction=None, seed=4
         manifest.update(schema=SCHEMA[stage], seed=seed, validation_fraction=fraction,
                         validation_budget=budget, validation_tokens=held_tokens,
                         kept_from_previous=len(pinned), kept_from_previous_rows=len(previous_ids),
-                        license=license_name or 'Kai synthetic smoke examples',
+                        license=license_name or 'Lai synthetic smoke examples',
                         held_out_sha256=reserved.sha256, review_required=False, files={},
                         pipeline_sha256=audit.file_hash(Path(__file__)))
         counts = Counter()

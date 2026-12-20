@@ -44,7 +44,7 @@ def training_model(args, stage):
         checkpoint = torch.load(args.resume, map_location='cpu', weights_only=True, mmap=True)
         signature = checkpoint.get('signature') if isinstance(checkpoint, dict) else None
         if not isinstance(signature, dict) or signature.get('stage') != stage:
-            raise ValueError('--resume requires a Kai checkpoint from the same training stage')
+            raise ValueError('--resume requires a Lai checkpoint from the same training stage')
         recorded.append(_model_record(signature))
         del checkpoint
     parent = args.init_full or (args.init_adapter.parent if args.init_adapter is not None else None)
@@ -77,7 +77,7 @@ def template_hash(tokenizer):
 
 def inspect(adapter, stage, model, revision, tokenizer, snapshots):
     if (adapter / ARCHITECTURE_FILE).exists():
-        raise ValueError('Only dense Kai adapters are supported for stage transfer')
+        raise ValueError('Only dense Lai adapters are supported for stage transfer')
     run = json.loads((adapter.parent / 'run.json').read_text(encoding='utf-8'))
     signature = run['signature']
     origin = signature.get('stage', 'sft')
@@ -94,7 +94,7 @@ def inspect(adapter, stage, model, revision, tokenizer, snapshots):
             or cfg.get('use_dora') or cfg.get('rank_pattern') or cfg.get('alpha_pattern')
             or (not snapshots and (cfg.get('base_model_name_or_path') != model
                                    or cfg.get('revision') not in (None, revision)))):
-        raise ValueError('Expected a plain Kai LoRA/rsLoRA adapter on the selected model')
+        raise ValueError('Expected a plain Lai LoRA/rsLoRA adapter on the selected model')
     if (cfg['r'] != signature['rank'] or cfg['lora_alpha'] != signature['alpha']
             or bool(cfg.get('use_rslora')) != (signature['method'] == 'rslora')
             or sorted(cfg['target_modules']) != signature['targets']):

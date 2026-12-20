@@ -65,7 +65,7 @@ class StageChainTests(unittest.TestCase):
         real_subprocess = job.subprocess.run
 
         for stage in ('cpt', 'sft', 'rl', 'qat'):
-            slug, folder = f'kai-{stage}', root / f'upload-{stage}'
+            slug, folder = f'lai-{stage}', root / f'upload-{stage}'
             argv = ['build', '--kernel', 'owner/' + slug, '--stage', stage, '--output', str(folder),
                     '--offline', '--no-install', '--model', '/kaggle/input/tiny',
                     '--dataset-source', 'owner/tiny-model', '--max-length', '512']

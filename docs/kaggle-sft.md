@@ -42,7 +42,7 @@ python -c 'import torch; assert torch.cuda.is_available(); print(torch.__version
 python3 -m training.train --model Qwen/Qwen3.5-2B --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl --dry-run --max-length 256
 python3 -m training.train --model Qwen/Qwen3.5-2B \
   --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl \
-  --output /kaggle/working/kai-gpu-smoke --device cuda \
+  --output /kaggle/working/lai-gpu-smoke --device cuda \
   --max-steps 1 --max-length 256 --gradient-accumulation 1
 ```
 
@@ -52,15 +52,15 @@ python3 -m training.train --model Qwen/Qwen3.5-2B \
 
 ```bash
 set -e
-python3 -m venv --without-pip --system-site-packages /tmp/kai-tpu-env
-py=/tmp/kai-tpu-env/bin/python
+python3 -m venv --without-pip --system-site-packages /tmp/lai-tpu-env
+py=/tmp/lai-tpu-env/bin/python
 "$py" -m pip install torch==2.12.0+cpu --index-url https://download.pytorch.org/whl/cpu
 "$py" -m pip install torch_tpu==0.3.0 libtpu==0.0.54 -r training/requirements-sft.txt
 "$py" -c 'import torch, torch_tpu; print(torch.__version__, torch.tpu.get_device_properties()); print(torch.ones(1, device="tpu", dtype=torch.bfloat16).cpu())'
 "$py" -m training.tpu_probe --architecture dense --output /kaggle/working/probe.json
 "$py" -m training.train --model Qwen/Qwen3.5-2B \
   --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl \
-  --output /kaggle/working/kai-tpu-smoke --method full --device tpu \
+  --output /kaggle/working/lai-tpu-smoke --method full --device tpu \
   --max-steps 1 --max-length 256 --gradient-accumulation 1
 ```
 
@@ -76,8 +76,8 @@ python3 -m training.train \
   --train /kaggle/working/sft-v1/train.jsonl \
   --validation /kaggle/working/sft-v1/validation.jsonl \
   --device cuda --max-length 256 --gradient-accumulation 1 --max-steps 2 \
-  --resume /kaggle/working/kai-gpu-smoke/checkpoint.pt \
-  --output /kaggle/working/kai-gpu-resume
+  --resume /kaggle/working/lai-gpu-smoke/checkpoint.pt \
+  --output /kaggle/working/lai-gpu-resume
 ```
 
 換到 TPU 時要在 TPU 環境呼叫 Python，保持相同精度與腳本；不要用 GPU FP16 checkpoint 在 TPU BF16 強行恢復。換精度、資料或底模時開新實驗。
@@ -89,7 +89,7 @@ python3 -m training.train \
 ```bash
 set -e
 data=/kaggle/working/sft-v2
-run=/kaggle/working/kai-sft-v2
+run=/kaggle/working/lai-sft-v2
 python3 -m training.prepare_sft --check --output "$data"
 python3 -m training.train --model Qwen/Qwen3.5-2B --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
   --max-length 512 --dry-run
@@ -98,7 +98,7 @@ python3 -m training.train --model Qwen/Qwen3.5-2B --train "$data/train.jsonl" --
   --method full --learning-rate 2e-4 \
   --batch-size 1 --gradient-accumulation 16 --save-every 50
 python3 -m evaluation.sft --device cuda --profile quick \
-  --full-run "$run" --output /kaggle/working/kai-sft-v2-eval
+  --full-run "$run" --output /kaggle/working/lai-sft-v2-eval
 ```
 
 若 `--dry-run` 報樣本太長，先看出錯行、評估合理上下文並重切資料或調整 `--max-length`，不要把答案裁掉。完整實驗請保存 `run.json`、`metrics.jsonl`、`checkpoint.pt`、`summary.json` 及獨立評估資料夾。只有 LoRA／rsLoRA 另存 `adapter/`。
@@ -108,10 +108,10 @@ python3 -m evaluation.sft --device cuda --profile quick \
 以 GPU 的輸出為例，確認 `summary.json` 中 `step=1`、兩個驗證 loss 皆為有限值，並比較相同原版與微調版。參考[續訓步驟與所有輸出欄位](stages/02-sft.md)。
 
 ```bash
-cat /kaggle/working/kai-gpu-smoke/summary.json
+cat /kaggle/working/lai-gpu-smoke/summary.json
 python3 -m evaluation.sft --device cuda \
-  --full-run /kaggle/working/kai-gpu-smoke \
-  --output /kaggle/working/kai-eval-smoke
+  --full-run /kaggle/working/lai-gpu-smoke \
+  --output /kaggle/working/lai-eval-smoke
 ```
 
 **驗證範圍**：本地 CPU 用隨機小型 Qwen3.5（含 linear / full attention）通過真實更新、loss 等價、續跑、全量與 adapter 重載測試。另以官方 2B tokenizer 和 64 筆 seed 驗證訓練入口。並未下載完整 2B 權重或實跑 Kaggle GPU/TPU。TorchTPU 依賴可安裝，但本地無 TPU 的受限環境在匯入原生 runtime 時中止，因此不能把 TPU 範例視為已驗證。不要由 smoke loss 或 seed 推論模型品質。

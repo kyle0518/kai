@@ -31,7 +31,7 @@ class Hub:
 
 class BudgetTests(unittest.TestCase):
     def assert_stage_path(self, path, stage):
-        self.assertRegex(path, rf'^kai-checkpoints/{stage}/latest/{stage}-checkpoint\.pt$')
+        self.assertRegex(path, rf'^lai-checkpoints/{stage}/latest/{stage}-checkpoint\.pt$')
 
     def test_durations_and_refuse_public_or_unconfigured_upload(self):
         self.assertEqual([timebox.seconds(x) for x in ('2h','30m','00:03:15','2.5s')],[7200,1800,195,2.5])
@@ -40,7 +40,6 @@ class BudgetTests(unittest.TestCase):
             with self.assertRaises(ArgumentTypeError):
                 timebox.seconds(bad)
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()), patch.dict(os.environ):
-            os.environ.pop('KAI_HF_REPO', None)
             os.environ.pop('HF_CHECKPOINT_REPO', None)
             cli.main(['train','cpt','--time-limit','1h','--data','does-not-exist','--output','nothing'])
         with TemporaryDirectory() as td:
@@ -60,14 +59,13 @@ class BudgetTests(unittest.TestCase):
         def settings(*flags):
             return timebox.configure(p, p.parse_args(flags), 0)[0]
 
-        with patch.dict(os.environ, {'KAI_HF_REPO': 'org/old'}, clear=True):
-            self.assertEqual(settings(), 'org/old')
-            with patch.dict(os.environ, HF_CHECKPOINT_REPO='org/new'):
-                self.assertEqual(settings(), 'org/new')
-                self.assertEqual(settings('--hf-repo', 'org/direct'), 'org/direct')
-                self.assertIsNone(settings('--no-hf-upload'))
+        with patch.dict(os.environ, {'HF_CHECKPOINT_REPO': 'org/default'}, clear=True):
+            self.assertEqual(settings(), 'org/default')
+            self.assertEqual(settings('--hf-repo', 'org/direct'), 'org/direct')
+            self.assertIsNone(settings('--no-hf-upload'))
             with patch.dict(os.environ, HF_CHECKPOINT_REPO=''):
                 self.assertIsNone(settings())
+
 
     def test_failed_upload_keeps_local_checkpoint_and_receipt(self):
         with TemporaryDirectory() as td:
@@ -162,8 +160,7 @@ class BudgetTests(unittest.TestCase):
                 local = ['--resume', str(path)]
                 self.assertEqual(hub_resume.prepare_cli('cpt', local), local)
 
-    def test_repo_fetch_is_pinned_and_legacy_uses_commit_date_not_uuid(self):
-        from datetime import datetime, timezone
+    def test_repo_fetch_is_pinned_to_the_stage_backup(self):
         with TemporaryDirectory() as td:
             local = Path(td) / 'checkpoint.pt'
             local.write_bytes(b'checkpoint')
@@ -179,17 +176,12 @@ class BudgetTests(unittest.TestCase):
                                                  repo_type='model', token=True)
                 api.list_repo_tree.assert_not_called()
                 api.get_paths_info.return_value = []
-                newest = SimpleNamespace(path='kai-checkpoints/sft/'+('1'*32)+'/sft-checkpoint.pt', size=10,
-                                         last_commit=SimpleNamespace(date=datetime(2026, 1, 2, tzinfo=timezone.utc)))
-                oldest = SimpleNamespace(path='kai-checkpoints/sft/'+('f'*32)+'/sft-checkpoint.pt', size=10,
-                                         last_commit=SimpleNamespace(date=datetime(2026, 1, 1, tzinfo=timezone.utc)))
-                api.list_repo_tree.return_value = [oldest, newest]
-                hub_resume.fetch_latest('org/private', 'sft')
-                self.assertEqual(download.call_args.kwargs['filename'], newest.path)
-                self.assertEqual(download.call_args.kwargs['revision'], revision)
-                oldest.last_commit.date = newest.last_commit.date
-                with self.assertRaisesRegex(ValueError, 'Cannot safely choose'):
+                download.reset_mock()
+                with self.assertRaisesRegex(ValueError, 'No sft checkpoint at lai-checkpoints/sft/latest'):
                     hub_resume.fetch_latest('org/private', 'sft')
+                api.list_repo_tree.assert_not_called()
+                download.assert_not_called()
+
 
     def test_dry_run_rejects_explicit_upload_options(self):
         with patch.dict(os.environ, HF_CHECKPOINT_REPO='org/default'), redirect_stderr(io.StringIO()):
@@ -209,7 +201,6 @@ class BudgetTests(unittest.TestCase):
             tiny_model(root / 'tiny')
             console = stack.enter_context(redirect_stdout(io.StringIO()))
             stack.enter_context(patch.dict(os.environ, HF_HUB_OFFLINE='1'))
-            os.environ.pop('KAI_HF_REPO', None)
             os.environ.pop('HF_CHECKPOINT_REPO', None)
             cli.main(['prepare','sft','--output',str(root/'split')])
             base = ['train', 'sft', '--device', 'cpu', '--model', str(root/'tiny'),
@@ -254,7 +245,6 @@ class BudgetTests(unittest.TestCase):
             root=Path(td); tiny_model(root/'tiny')
             st.enter_context(redirect_stdout(io.StringIO()))
             st.enter_context(patch.dict(os.environ))
-            os.environ.pop('KAI_HF_REPO', None)
             os.environ.pop('HF_CHECKPOINT_REPO', None)
             cli.main(['prepare','sft','--output',str(root/'split')])
             base=['train','sft','--device','cpu','--model',str(root/'tiny'),'--data',str(root/'split'),
@@ -312,7 +302,6 @@ class BudgetTests(unittest.TestCase):
             two_answer_snapshot(model)
             stack.enter_context(redirect_stdout(io.StringIO()))
             stack.enter_context(patch.dict(os.environ, HF_HUB_OFFLINE='1'))
-            os.environ.pop('KAI_HF_REPO', None)
             os.environ.pop('HF_CHECKPOINT_REPO', None)
             cli.main(['prepare','sft','--output',str(root/'dialogs')])
             cli.main(['prepare','rl','--smoke','--output',str(root/'tasks')])

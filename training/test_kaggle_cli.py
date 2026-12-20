@@ -22,7 +22,7 @@ def execute_notebook(nb):
         source = ''.join(cell['source'])
         if source.startswith(cli.MAGIC):
             line, _, body = source.partition('\n')
-            (namespace['KAI_REPO'] / line[len(cli.MAGIC):]).write_bytes(body.encode())
+            (namespace['LAI_REPO'] / line[len(cli.MAGIC):]).write_bytes(body.encode())
         else:
             exec(compile(source, cell['id'], 'exec'), namespace)
 
@@ -35,7 +35,7 @@ class BuildTests(unittest.TestCase):
         self.target = self.root / 'kernel'
 
     def build(self, *extra):
-        args = ['build', '--kernel', 'testuser/kai-gpu-smoke', '--output', str(self.target)]
+        args = ['build', '--kernel', 'testuser/lai-gpu-smoke', '--output', str(self.target)]
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             return cli.main(args + list(extra))
 
@@ -47,15 +47,15 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(flags['is_private'], 'true')
         self.assertEqual(flags['enable_gpu'], 'true')
         self.assertEqual(flags['machine_shape'], 'NvidiaTeslaT4')
-        self.assertEqual(flags['code_file'], 'kai-training.ipynb')
+        self.assertEqual(flags['code_file'], 'lai-training.ipynb')
         self.assertEqual(flags, self.read('kernel-metadata.json'))
-        plan = self.read('kai-plan.json')
+        plan = self.read('lai-plan.json')
         self.assertEqual(plan['job']['max_steps'], 1)
         self.assertEqual(plan['job']['method'], 'full')
         self.assertFalse(plan['job']['split_model'])
         self.assertIsNone(plan['job']['rank'])
         self.assertIsNone(plan['job']['alpha'])
-        self.assertEqual(plan['job']['output'], '/kaggle/working/kai-gpu-smoke')
+        self.assertEqual(plan['job']['output'], '/kaggle/working/lai-gpu-smoke')
         nb = self.read(cli.CODE_FILE)
         self.assertEqual(plan['source_format'], cli.FORMAT)
         self.assertNotIn('b64decode', (self.target / cli.CODE_FILE).read_text())
@@ -89,7 +89,7 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.build(*fresh)
         self.build(*fresh, '--model', 'testuser/custom-qwen', '--revision', 'v1')
-        settings = self.read('kai-plan.json')['job']
+        settings = self.read('lai-plan.json')['job']
         self.assertEqual((settings['model'], settings['revision']), ('testuser/custom-qwen', 'v1'))
 
     def test_tpu_and_offline_settings(self):
@@ -100,11 +100,11 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(flags['machine_shape'], 'TpuV5E8')
         self.assertNotIn('docker_image', flags)
         self.assertNotIn('kaggle', self.read(cli.CODE_FILE)['metadata'])
-        self.assertFalse(self.read('kai-plan.json')['job']['install_dependencies'])
+        self.assertFalse(self.read('lai-plan.json')['job']['install_dependencies'])
 
     def test_experimental_bundle_contains_full_reproducible_settings(self):
         flags = self.build('--architecture', 'loopres', '--evaluate')
-        plan = self.read('kai-plan.json')
+        plan = self.read('lai-plan.json')
         self.assertEqual(flags['machine_shape'], 'NvidiaTeslaT4')
         self.assertEqual(plan['job']['architecture'], 'loopres')
         self.assertEqual(plan['job']['architecture_layers'], list(range(6, 18)))
@@ -116,7 +116,7 @@ class BuildTests(unittest.TestCase):
     def test_model_split_is_an_explicit_kaggle_setting(self):
         from . import kaggle_job
         self.build('--split-model')
-        cfg = self.read('kai-plan.json')['job']
+        cfg = self.read('lai-plan.json')['job']
         self.assertTrue(cfg['split_model'])
         for split in (True, False):
             with self.subTest(split=split), patch.object(kaggle_job, 'execute') as run:
@@ -184,10 +184,10 @@ class BuildTests(unittest.TestCase):
             self.assertEqual((out / name).read_bytes(), (cli.ROOT / name).read_bytes())
         header = ''.join(self.read(cli.CODE_FILE)['cells'][0]['source'])
         self.assertIn('unpack --job', header)
-        self.assertIn('`testuser/kai-gpu-smoke`', header)
-        plan = self.read('kai-plan.json')
+        self.assertIn('`testuser/lai-gpu-smoke`', header)
+        plan = self.read('lai-plan.json')
         plan['code_sha256'] = '0' * 64
-        (self.target / 'kai-plan.json').write_text(json.dumps(plan), encoding='utf-8')
+        (self.target / 'lai-plan.json').write_text(json.dumps(plan), encoding='utf-8')
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cli.main(['unpack', '--job', str(self.target), '--output', str(self.root / 'again')])
         self.assertFalse((self.root / 'again').exists())
@@ -196,7 +196,7 @@ class BuildTests(unittest.TestCase):
         raw = self.root / 'prepared-rerun'
         with redirect_stdout(io.StringIO()):
             prepare_sft.main(['--output', str(raw)])
-        opts = ['stage-data', '--dataset', 'testuser/kai-rerun', '--license', 'other',
+        opts = ['stage-data', '--dataset', 'testuser/lai-rerun', '--license', 'other',
                 '--license-description', 'Test fixture']
         for _ in range(2):
             with redirect_stdout(io.StringIO()):
@@ -211,13 +211,13 @@ class BuildTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             prepare_sft.main(['--output', str(raw)])
         (raw / 'api-key.txt').write_text('Do not upload this', encoding='utf-8')
-        opts = ['stage-data', '--dataset', 'testuser/kai-reviewed', '--license', 'other',
+        opts = ['stage-data', '--dataset', 'testuser/lai-reviewed', '--license', 'other',
                 '--license-description', 'Test fixture, private use']
         with redirect_stdout(io.StringIO()):
             cli.main(opts + ['--prepared', str(raw), '--output', str(self.target)])
         self.assertEqual({p.name for p in self.target.iterdir()},
                          set(cli.DATA_FILES) | {'dataset-metadata.json'})
-        self.assertEqual(self.read('dataset-metadata.json')['id'], 'testuser/kai-reviewed')
+        self.assertEqual(self.read('dataset-metadata.json')['id'], 'testuser/lai-reviewed')
         self.assertFalse(prepare_sft.verify(self.target)['review_required'])
         candidate = self.root / 'candidate'
         with redirect_stdout(io.StringIO()):

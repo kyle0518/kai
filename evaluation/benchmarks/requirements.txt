@@ -1,4 +1,4 @@
-# Tested on the Kai VPS with CPython 3.14
+# Tested on the Lai VPS with CPython 3.14
 pyarrow==26.0.1
 tokenizers==0.23.3
 PyYAML==6.0.4

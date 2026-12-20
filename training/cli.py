@@ -42,7 +42,7 @@ def smoke(argv):
         p.error('--nproc must be at least two; omit it for a single process')
     if args.output.exists() or args.output.is_symlink():
         p.error('choose a new output directory')
-    with TemporaryDirectory(prefix='kai-smoke-') as scratch:
+    with TemporaryDirectory(prefix='lai-smoke-') as scratch:
         data = Path(scratch) / 'seed'
         prepare_sft.main(['--output', str(data)])
         return train.main(['--data', str(data), '--output', str(args.output),

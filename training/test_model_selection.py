@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from . import cli
 
-ENTRY = Path(__file__).resolve().parents[1] / 'kai'
+ENTRY = Path(__file__).resolve().parents[1] / 'lai'
 
 
 class ModelArguments(unittest.TestCase):
@@ -51,7 +51,7 @@ class InheritedModel(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.model = self.root/'tiny'
         self.enterContext(patch.dict(os.environ, HF_HUB_OFFLINE='1'))
-        os.environ.pop('KAI_HF_REPO',None)
+        os.environ.pop('HF_CHECKPOINT_REPO',None)
         os.environ.pop('HF_CHECKPOINT_REPO',None)
         self.addCleanup(torch.set_num_threads, torch.get_num_threads())
         torch.set_num_threads(1)

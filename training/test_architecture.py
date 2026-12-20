@@ -133,7 +133,7 @@ class ArchitectureTests(unittest.TestCase):
         tok = qwen.load_tokenizer(str(self.snapshot))
         rows = sft.read_split(self.data / 'train.jsonl', tok, 512)[:2]
         trainable = {k: p for k, p in model.named_parameters() if p.requires_grad}
-        router = next(p for k, p in trainable.items() if '.kai_router.modules_to_save.' in k)
+        router = next(p for k, p in trainable.items() if '.lai_router.modules_to_save.' in k)
         old = router.detach().clone()
         model.train()
         ce, aux, counts = sft.moe_terms(model, rows, tok.pad_token_id, torch.device('cpu'))
@@ -168,7 +168,7 @@ class ArchitectureTests(unittest.TestCase):
                 signature = json.loads((out / 'run.json').read_text())['signature']
                 self.assertEqual(signature['architecture'], config)
                 adapter = load_file(out / 'adapter/adapter_model.safetensors')
-                self.assertEqual(any('kai_router' in k for k in adapter), mode == 'moe')
+                self.assertEqual(any('lai_router' in k for k in adapter), mode == 'moe')
                 self.assertEqual(any('.mlp.experts.' in k for k in adapter), mode == 'moe')
                 metric = json.loads((out / 'metrics.jsonl').read_text())
                 self.assertEqual('routing' in metric, mode == 'moe')

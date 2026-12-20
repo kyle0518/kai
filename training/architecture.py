@@ -10,9 +10,9 @@ from torch.nn import functional as F
 
 from .architecture_config import RECURRENT, architecture_settings
 
-ROUTER = 'kai_router'
+ROUTER = 'lai_router'
 BALANCE_WEIGHT = 0.01
-_ROUTES = ContextVar('Kai MoE routes', default=None)
+_ROUTES = ContextVar('Lai MoE routes', default=None)
 
 
 def loop_schedule(layer_count, layers, repeats):
@@ -89,14 +89,14 @@ class SparseFFN(nn.Module):
         weight = dense.gate_proj.weight
         width = weight.shape[-1]
         self.experts = nn.ModuleList([dense, *(deepcopy(dense) for _ in range(expert_count - 1))])
-        self.kai_router = nn.Linear(width, expert_count, bias=False,
+        self.lai_router = nn.Linear(width, expert_count, bias=False,
                                     device=weight.device, dtype=torch.float32)
         # Break ties without scaling the selected expert in the forward pass.
-        nn.init.normal_(self.kai_router.weight, std=0.02 / math.sqrt(width))
+        nn.init.normal_(self.lai_router.weight, std=0.02 / math.sqrt(width))
 
     def forward(self, hidden_states):
         flat = hidden_states.flatten(0, -2)
-        probs = self.kai_router(flat.float()).float().softmax(-1)
+        probs = self.lai_router(flat.float()).float().softmax(-1)
         choice = probs.argmax(-1)
         if (routes := _ROUTES.get()) is not None:
             routes.append((probs, choice))
@@ -118,7 +118,7 @@ class SparseFFN(nn.Module):
 def apply_architecture(base, architecture='dense', layers=None, repeats=None, experts=None):
     """Apply a research architecture to a freshly loaded stock Qwen3.5 causal LM."""
     settings = architecture_settings(architecture, layers, repeats, experts)
-    if hasattr(base, '_kai_architecture'):
+    if hasattr(base, '_lai_architecture'):
         raise ValueError('Architecture already applied; load a fresh stock base')
     if architecture == 'dense':
         return base
@@ -135,7 +135,7 @@ def apply_architecture(base, architecture='dense', layers=None, repeats=None, ex
     else:
         for i in layers:
             decoder.layers[i].mlp = SparseFFN(decoder.layers[i].mlp, settings['experts'])
-    base._kai_architecture = settings
+    base._lai_architecture = settings
     return base
 
 

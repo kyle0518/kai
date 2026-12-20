@@ -1,4 +1,4 @@
-"""Publish one verified Kai training run to a private Hugging Face repo as a versioned commit."""
+"""Publish one verified Lai training run to a private Hugging Face repo as a versioned commit."""
 from __future__ import annotations
 
 import argparse
@@ -43,7 +43,7 @@ def validate(run_folder, *, allow_experimental=False):
     settings = read_json(written) if written.is_file() else (signature.get('architecture') or {})
     cfg = read_json(adapter / 'adapter_config.json')
     if cfg.get('peft_type') != 'LORA' or cfg.get('bias') != 'none' or cfg.get('modules_to_save'):
-        raise ValueError('Expected a plain Kai LoRA/rsLoRA adapter')
+        raise ValueError('Expected a plain Lai LoRA/rsLoRA adapter')
     digest = file_hash(adapter / 'adapter_model.safetensors')
     if summary.get('adapter_sha256') != digest:
         raise ValueError('adapter_model.safetensors changed after training; summary.json disagrees')
@@ -75,14 +75,14 @@ def card(facts):
         'library_name: peft',
         f"base_model: {facts['base_model']}",
         'tags:',
-        '- kai',
+        '- lai',
         '- peft',
         '- traditional-chinese',
         '---',
         '',
-        f"# Kai {facts['stage']} adapter: {facts['base_model']}",
+        f"# Lai {facts['stage']} adapter: {facts['base_model']}",
         '',
-        f"A {method} adapter trained with Kai on Traditional Chinese text. **This is an adapter, not a"
+        f"A {method} adapter trained with Lai on Traditional Chinese text. **This is an adapter, not a"
         f" full model.** Load `{facts['base_model']}`"
         + (f" at revision `{facts['revision']}`" if facts['revision'] else '')
         + ' first, then attach this adapter.',
@@ -125,7 +125,7 @@ def card(facts):
     lines += ['## Files', '',
               '- `adapter_config.json`, `adapter_model.safetensors`: the adapter',
               '- `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`: matching tokenizer',
-              '- `kai/run.json`, `kai/summary.json`, `kai/metrics.jsonl`: full training record',
+              '- `lai/run.json`, `lai/summary.json`, `lai/metrics.jsonl`: full training record',
               '', '## Limitations', '',
               '- Trained with a next-token objective on prose. It does not add safety tuning or RLHF.',
               '- Adapter weights inherit the license and terms of the base model.',
@@ -136,7 +136,7 @@ def card(facts):
 def plan(facts, *, gguf=None):
     """Map local files to repository paths, in upload order."""
     pairs = [(facts['adapter'] / name, name) for name in ADAPTER_FILES]
-    pairs += [(facts['folder'] / name, f'kai/{name}') for name in EXTRA_FILES
+    pairs += [(facts['folder'] / name, f'lai/{name}') for name in EXTRA_FILES
               if (facts['folder'] / name).is_file()]
     if gguf:
         gguf = Path(gguf)
@@ -155,7 +155,7 @@ def token_from_env():
 
 
 def commit_message(facts):
-    return (f"kai {facts['stage']} step {facts['step']} "
+    return (f"lai {facts['stage']} step {facts['step']} "
             f"(loss {facts['before']:.4f} -> {facts['after']:.4f})")
 
 
@@ -175,7 +175,7 @@ def publish(run_folder, repo, *, gguf=None, tag=None, dry_run=False, allow_exper
     api.create_repo(repo_id=repo, repo_type='model', private=True, exist_ok=True)
     info = api.repo_info(repo_id=repo, repo_type='model')
     if not getattr(info, 'private', False):
-        raise ValueError(f'{repo} is public; Kai publishes adapters to private repos only')
+        raise ValueError(f'{repo} is public; Lai publishes adapters to private repos only')
     with TemporaryDirectory() as td:
         card_path = Path(td) / 'README.md'
         card_path.write_text(text, encoding='utf-8')

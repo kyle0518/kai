@@ -15,23 +15,23 @@
 ```bash
 owner=YOUR_KAGGLE_USERNAME
 python3 -m training.kaggle_cli build \
-  --kernel "$owner/kai-gpu-smoke" --device cuda --split-model \
+  --kernel "$owner/lai-gpu-smoke" --device cuda --split-model \
   --output runs/kaggle/gpu-smoke
 ```
 
-查看資料夾中的 `kernel-metadata.json` 和 `kai-plan.json`。應是私人、`NvidiaTeslaT4`、`mode: smoke`、一個更新步，產物寫到 `/kaggle/working/kai-gpu-smoke`。第一次可選 `--no-run` 只上傳不運算；它仍會建立私人 Notebook 版本。
+查看資料夾中的 `kernel-metadata.json` 和 `lai-plan.json`。應是私人、`NvidiaTeslaT4`、`mode: smoke`、一個更新步，產物寫到 `/kaggle/working/lai-gpu-smoke`。第一次可選 `--no-run` 只上傳不運算；它仍會建立私人 Notebook 版本。
 
 ```bash
 # 選用：只登記版本，不執行。
 kaggle kernels push -p runs/kaggle/gpu-smoke --accelerator NvidiaTeslaT4 --no-run
 # 正式啟動，這會使用配額。
 kaggle kernels push -p runs/kaggle/gpu-smoke --accelerator NvidiaTeslaT4
-kaggle kernels status "$owner/kai-gpu-smoke"
-kaggle kernels logs "$owner/kai-gpu-smoke"
-kaggle kernels output "$owner/kai-gpu-smoke" -p runs/kaggle/gpu-smoke-output
+kaggle kernels status "$owner/lai-gpu-smoke"
+kaggle kernels logs "$owner/lai-gpu-smoke"
+kaggle kernels output "$owner/lai-gpu-smoke" -p runs/kaggle/gpu-smoke-output
 ```
 
-下載後確認 `kai-gpu-smoke/train/summary.json` 的 `step=1`、有限驗證 loss 和 `format=kai-full-text-v1`，並保留 `train/checkpoint.pt`。在 `train/run.json` 檢查 `signature.method=full`、訓練參數量等於總參數量，`hardware.partitions` 應列出兩張卡；`train/metrics.jsonl` 會逐卡記錄 PyTorch 峰值。Kaggle 的 `NvidiaTeslaT4` 提供兩卡；上面明確加 `--split-model`，才會用單程序分層，不會用 DDP 複製模型。單張 T4 放不下本設定，不會退回 adapter。有單卡 L4 配額可把 build 和 push 的 `--accelerator` 都改成 `NvidiaL4`，並在 build 拿掉 `--split-model`，不要只在提交時換成不同類型的硬體。
+下載後確認 `lai-gpu-smoke/train/summary.json` 的 `step=1`、有限驗證 loss 和 `format=lai-full-text-v1`，並保留 `train/checkpoint.pt`。在 `train/run.json` 檢查 `signature.method=full`、訓練參數量等於總參數量，`hardware.partitions` 應列出兩張卡；`train/metrics.jsonl` 會逐卡記錄 PyTorch 峰值。Kaggle 的 `NvidiaTeslaT4` 提供兩卡；上面明確加 `--split-model`，才會用單程序分層，不會用 DDP 複製模型。單張 T4 放不下本設定，不會退回 adapter。有單卡 L4 配額可把 build 和 push 的 `--accelerator` 都改成 `NvidiaL4`，並在 build 拿掉 `--split-model`，不要只在提交時換成不同類型的硬體。
 
 <a id="tpu"></a>
 ## 2. TPU：先驗證硬體，再做 Qwen3.5-2B 全量訓練
@@ -41,13 +41,13 @@ kaggle kernels output "$owner/kai-gpu-smoke" -p runs/kaggle/gpu-smoke-output
 ```bash
 owner=YOUR_KAGGLE_USERNAME
 accel=TpuV5E8  # 有 v6e 配額可改 TpuV6E8；build 和 push 一律選同一種
-python3 -m training.kaggle_cli build --kernel "$owner/kai-tpu-probe" \
+python3 -m training.kaggle_cli build --kernel "$owner/lai-tpu-probe" \
   --device tpu --accelerator "$accel" --mode probe --architecture dense --output runs/tpu-probe
 kaggle kernels push -p runs/tpu-probe --accelerator "$accel"
-kaggle kernels status "$owner/kai-tpu-probe"
+kaggle kernels status "$owner/lai-tpu-probe"
 # 等 status 是 complete 再下載
-kaggle kernels output "$owner/kai-tpu-probe" -p runs/out-probe
-cat runs/out-probe/kai-tpu-probe/probe.json
+kaggle kernels output "$owner/lai-tpu-probe" -p runs/out-probe
+cat runs/out-probe/lai-tpu-probe/probe.json
 ```
 
 通過條件：`job.json` 為 `complete`，`probe.json` 有 `synthetic=true`、`device=tpu`（可帶 `:0`）、`update_steps=1`、正的 `grad_norm` 與已改變的權重名稱。無 TPU 不會退到 CPU。這是 Dense 合成模型，不是正式模型或可接續的 checkpoint。
@@ -55,19 +55,19 @@ cat runs/out-probe/kai-tpu-probe/probe.json
 **第二步：真實 2B 一步 SFT。** 通過 probe 後，另外建立 Notebook；這次會下載指定版本的 Qwen3.5-2B，使用內建短對話並保留完整 checkpoint。
 
 ```bash
-python3 -m training.kaggle_cli build --kernel "$owner/kai-tpu-smoke" \
+python3 -m training.kaggle_cli build --kernel "$owner/lai-tpu-smoke" \
   --device tpu --accelerator "$accel" --mode smoke --stage sft --method full \
   --architecture dense --output runs/tpu-smoke
 kaggle kernels push -p runs/tpu-smoke --accelerator "$accel"
-kaggle kernels status "$owner/kai-tpu-smoke"
-kaggle kernels output "$owner/kai-tpu-smoke" -p runs/out-smoke
-cat runs/out-smoke/kai-tpu-smoke/train/summary.json
-cat runs/out-smoke/kai-tpu-smoke/train/run.json
+kaggle kernels status "$owner/lai-tpu-smoke"
+kaggle kernels output "$owner/lai-tpu-smoke" -p runs/out-smoke
+cat runs/out-smoke/lai-tpu-smoke/train/summary.json
+cat runs/out-smoke/lai-tpu-smoke/train/run.json
 ```
 
 確認 `step=1`、loss 有限、`signature.method=full`，`hardware.trainable_parameters=hardware.total_parameters`、`compute_dtype=bfloat16`、`optimizer_device=cpu`，並確認 `train/checkpoint.pt` 可下載。做正式 CPT、SFT、RL、QAT 時沿用[下方各段指令](#stages)，每次 build 加 `--device tpu --accelerator "$accel"`，push 指定同一 accelerator。TPU 新訓練使用 Dense，後續階段用 `--from-kernel` 繼承；LoopRes、MoE 不支援 TPU。配對評估請另用 CPU／CUDA 讀取 `train/`，TPU build 不接受 `--evaluate`。
 
-**目前是單晶片，不是八晶片分散式。** [TorchTPU](https://docs.cloud.google.com/tpu/docs/pytorch-on-tpu) 晶片執行 BF16 的全部權重與梯度；主機 RAM 保留 FP32 權重，以 Adafactor 更新後再同步回晶片。1.88B 參數僅 BF16 權重＋梯度約 **7.01 GiB HBM**；主機 FP32 權重＋梯度約 **14.02 GiB RAM**，另須預留 activation、optimizer、載入與 checkpoint 的空間。不是把八顆 HBM 合併；每次更新來回傳整份梯度／權重，速度需實測。RL 使用無 KV cache 的分桶生成，QAT 在主機計算 Q4_0 權重；兩者都可能比 GPU 慢。完整模型和真實 Kaggle TPU 尚未在本 repo 驗證，開長訓前先用自己的序列長度試短跑。失敗時執行 `kaggle kernels logs "$owner/kai-tpu-smoke"` 查第一個錯誤；不要把裝置不可用或缺少算子當成通過。
+**目前是單晶片，不是八晶片分散式。** [TorchTPU](https://docs.cloud.google.com/tpu/docs/pytorch-on-tpu) 晶片執行 BF16 的全部權重與梯度；主機 RAM 保留 FP32 權重，以 Adafactor 更新後再同步回晶片。1.88B 參數僅 BF16 權重＋梯度約 **7.01 GiB HBM**；主機 FP32 權重＋梯度約 **14.02 GiB RAM**，另須預留 activation、optimizer、載入與 checkpoint 的空間。不是把八顆 HBM 合併；每次更新來回傳整份梯度／權重，速度需實測。RL 使用無 KV cache 的分桶生成，QAT 在主機計算 Q4_0 權重；兩者都可能比 GPU 慢。完整模型和真實 Kaggle TPU 尚未在本 repo 驗證，開長訓前先用自己的序列長度試短跑。失敗時執行 `kaggle kernels logs "$owner/lai-tpu-smoke"` 查第一個錯誤；不要把裝置不可用或缺少算子當成通過。
 
 ## 3. 接入自己的資料和正式訓練
 
@@ -76,22 +76,22 @@ cat runs/out-smoke/kai-tpu-smoke/train/run.json
 ```bash
 owner=YOUR_KAGGLE_USERNAME
 python3 -m training.kaggle_cli stage-data \
-  --prepared data/sft-v2 --dataset "$owner/kai-sft-v2" \
+  --prepared data/sft-v2 --dataset "$owner/lai-sft-v2" \
   --license other --license-description '換成實際授權紀錄' \
   --output runs/kaggle/sft-v2-upload
 kaggle datasets create -p runs/kaggle/sft-v2-upload -t
-kaggle datasets status "$owner/kai-sft-v2"
+kaggle datasets status "$owner/lai-sft-v2"
 ```
 
-等 Dataset 就緒。`--dataset-source` 是 Kaggle 資源 ID，`--data` 是 **Input 面板顯示的實際掛載路徑**。下例路徑是範例，部分環境會掛在 `/kaggle/input/kai-sft-v2`；找不到可在 Notebook 中用 `find /kaggle/input -name manifest.json` 核對。正式訓練換成自己的審核資料，不用 seed 來宣稱品質。
+等 Dataset 就緒。`--dataset-source` 是 Kaggle 資源 ID，`--data` 是 **Input 面板顯示的實際掛載路徑**。下例路徑是範例，部分環境會掛在 `/kaggle/input/lai-sft-v2`；找不到可在 Notebook 中用 `find /kaggle/input -name manifest.json` 核對。正式訓練換成自己的審核資料，不用 seed 來宣稱品質。
 
 ```bash
 owner=YOUR_KAGGLE_USERNAME
-input="/kaggle/input/datasets/$owner/kai-sft-v2"  # 換成畫面上實際路徑
+input="/kaggle/input/datasets/$owner/lai-sft-v2"  # 換成畫面上實際路徑
 python3 -m training.kaggle_cli build \
-  --kernel "$owner/kai-gpu-train-v2" --device cuda --mode train --split-model \
+  --kernel "$owner/lai-gpu-train-v2" --device cuda --mode train --split-model \
   --model Qwen/Qwen3.5-2B \
-  --dataset-source "$owner/kai-sft-v2" --data "$input" \
+  --dataset-source "$owner/lai-sft-v2" --data "$input" \
   --epochs 1 --max-length 512 --gradient-accumulation 16 \
   --output runs/kaggle/gpu-train-v2
 kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
@@ -105,7 +105,7 @@ kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
 
 ### 產物與排錯
 
-- `kernel-metadata.json` 與 `kai-training.ipynb` 是提交檔。`kai-plan.json` 為本機審核用；單改它不會改 Notebook。調參後重新 build 到新目錄。
+- `kernel-metadata.json` 與 `lai-training.ipynb` 是提交檔。`lai-plan.json` 為本機審核用；單改它不會改 Notebook。調參後重新 build 到新目錄。
 - Notebook 顯示摘要、設定、每個檔案一格的可讀 UTF-8 原始碼（標準 IPython `%%writefile`），最後才啟動 worker。沒有 Base64、遠端 clone 或額外程式 Dataset。執行所有 cells，逐檔 SHA-256 不符即中止；要改程式請改 repo 後重建。可離線 `python3 -m training.kaggle_cli unpack --job runs/job-cpt --output /tmp/job-cpt-code` 與 repo 做 diff，舊 ZIP Notebook 仍可 unpack。
 - Notebook 的 `job.json` 記錄選項及檢查結果；`train/` 是訓練產物，CUDA 加 `--evaluate` 才有 `eval/`。用 `kernels logs` 看執行，`kernels output` 取結果。
 - 找不到資料先查 Dataset 狀態、掛載及帳號權限。序列太長先做[分詞預檢](sft-data-eval.md#2-準備正式教材)。缺裝置、網路或套件時先修第一個錯誤，不直接開長跑。
@@ -118,33 +118,33 @@ kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
 ```bash
 owner=YOUR_KAGGLE_USERNAME
 python3 -m training.kaggle_cli build \
-  --kernel "$owner/kai-loopres-smoke" --device cuda --accelerator NvidiaL4 \
+  --kernel "$owner/lai-loopres-smoke" --device cuda --accelerator NvidiaL4 \
   --architecture loopres --model Qwen/Qwen3.5-2B-Base \
   --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
   --output runs/kaggle/loopres-smoke
 kaggle kernels push -p runs/kaggle/loopres-smoke --accelerator NvidiaL4
 
 python3 -m training.kaggle_cli build \
-  --kernel "$owner/kai-moe-smoke" --device cuda \
+  --kernel "$owner/lai-moe-smoke" --device cuda \
   --method rslora --architecture moe --architecture-layers 11 --moe-experts 2 \
   --output runs/kaggle/moe-smoke
 kaggle kernels push -p runs/kaggle/moe-smoke --accelerator NvidiaTeslaT4
 ```
 
-打包前檢查 GPU 配額與 `kai-plan.json`，想先登記可用 `--no-run`。保留整份 `train/`。LoopRes `--evaluate` 只做未量化評估並關閉生成快取。MoE 不需要 router 人工標籤；訓練資料留兩種以上任務和獨立驗證家族。
+打包前檢查 GPU 配額與 `lai-plan.json`，想先登記可用 `--no-run`。保留整份 `train/`。LoopRes `--evaluate` 只做未量化評估並關閉生成快取。MoE 不需要 router 人工標籤；訓練資料留兩種以上任務和獨立驗證家族。
 
 <a id="stages"></a>
 
 ## 5. 分開提交四個 Notebook，逐段交接全量 checkpoint
 
-從 [Kaggle 專用的資料格式與命令](kaggle-manual.zh-TW.md#start) 開始。`build` 預設是 `--stage sft --mode smoke`；正式資料改用 `--mode train --from-dataset owner/slug`；新訓練另需 `--model`，接續前一階段或 checkpoint 則沿用紀錄。請先在本機確認各階段的 `kai-plan.json`，每次工作完成後檢查 `job.json` 與 `train/summary.json`，再送下一步。不要一次執行所有 push，也不要把正在運算中的 Notebook 當已完成的輸入。
+從 [Kaggle 專用的資料格式與命令](kaggle-manual.zh-TW.md#start) 開始。`build` 預設是 `--stage sft --mode smoke`；正式資料改用 `--mode train --from-dataset owner/slug`；新訓練另需 `--model`，接續前一階段或 checkpoint 則沿用紀錄。請先在本機確認各階段的 `lai-plan.json`，每次工作完成後檢查 `job.json` 與 `train/summary.json`，再送下一步。不要一次執行所有 push，也不要把正在運算中的 Notebook 當已完成的輸入。
 
 | `--stage` | Dataset schema | 上一段 `--from-kernel` | Adafactor 相對步長上限 |
 |---|---|---|---:|
-| `cpt` | `kai-cpt-v1` | 無 | 3e-4 |
-| `sft` | `kai-sft-dialogues` | 可選 CPT，延續其架構 | 2e-4 |
-| `rl` | `kai-rlvr-v1` | 必須是 SFT | 2e-5 |
-| `qat` | `kai-sft-dialogues` | SFT 或 RL | 5e-5 |
+| `cpt` | `lai-cpt-v1` | 無 | 3e-4 |
+| `sft` | `lai-sft-dialogues` | 可選 CPT，延續其架構 | 2e-4 |
+| `rl` | `lai-rlvr-v1` | 必須是 SFT | 2e-5 |
+| `qat` | `lai-sft-dialogues` | SFT 或 RL | 5e-5 |
 
 - **Dataset 打包**：`stage-data --stage cpt` 和 `--stage rl` 使用各自的驗證器；`--stage qat` 讀 SFT 對話格式。掛載路徑支援 `/kaggle/input/SLUG`、`/kaggle/input/datasets/OWNER/SLUG`。用 `--from-dataset` 自動搜尋時，manifest 必須在資料集根目錄。
 - **跨階段**：`--from-kernel OWNER/SLUG` 掛載前一個 Notebook，支援 `/kaggle/input/SLUG` 和 `/kaggle/input/notebooks/OWNER/SLUG`，在其中尋找含 `checkpoint.pt` 的 `SLUG/train` 或 `train`。找不到、找到兩份、有自訂 `--working-output`，請改用下方的顯式路徑。要保留同層 `run.json` 和 `summary.json`，不能只帶 checkpoint 檔。
@@ -154,13 +154,13 @@ kaggle kernels push -p runs/kaggle/moe-smoke --accelerator NvidiaTeslaT4
 
 ```bash
 # 當預設掛載路徑不合時用這組。路徑換成你 Notebook 看見的實際目錄。
-python3 -m training.kaggle_cli build --kernel "$owner/kai-rl-explicit" \
-  --stage rl --mode train --dataset-source "$owner/kai-rl-tasks" \
-  --data /kaggle/input/kai-rl-tasks --kernel-source "$owner/kai-sft" \
-  --init-full /kaggle/input/kai-sft/kai-sft/train \
+python3 -m training.kaggle_cli build --kernel "$owner/lai-rl-explicit" \
+  --stage rl --mode train --dataset-source "$owner/lai-rl-tasks" \
+  --data /kaggle/input/lai-rl-tasks --kernel-source "$owner/lai-sft" \
+  --init-full /kaggle/input/lai-sft/lai-sft/train \
   --max-steps 5 --output runs/kaggle/rl-explicit
 ```
 
-**可重現性**：`--from-kernel` 指向同一 slug 上可用的輸出；若你把已驗收的 Notebook 改成新版本，之前的資料可能跟著改變。正式比較用新 slug，另存 `kai-plan.json` 與父 checkpoint SHA。不要把 Notebook 網路權限和資料上傳授權混為一談。
+**可重現性**：`--from-kernel` 指向同一 slug 上可用的輸出；若你把已驗收的 Notebook 改成新版本，之前的資料可能跟著改變。正式比較用新 slug，另存 `lai-plan.json` 與父 checkpoint SHA。不要把 Notebook 網路權限和資料上傳授權混為一談。
 
 CLI 語法見[官方 kernels 指令](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels.md)與 [Notebook metadata 格式](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels_metadata.md)。

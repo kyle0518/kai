@@ -60,7 +60,7 @@ class FakeWandb(ModuleType):
         return f'fake{self._sequence:04x}'
 
     def login(self, *args, **kwargs):
-        raise AssertionError('Kai must leave optional login to the caller')
+        raise AssertionError('Lai must leave optional login to the caller')
 
     def init(self, *, project=None, entity=None, id=None, resume=None, **kwargs):
         self.calls.append(dict(project=project,entity=entity,id=id,resume=resume))
@@ -90,18 +90,17 @@ class FakeWandb(ModuleType):
 
 
 class WandbEnvironmentTests(unittest.TestCase):
-    def test_standard_names_and_legacy_precedence(self):
+    def test_standard_names_and_flag_precedence(self):
         args = SimpleNamespace()
-        with patch.dict(os.environ, {'KAI_WANDB_PROJECT': 'old', 'KAI_WANDB_ENTITY': 'old-team'}, clear=True):
-            self.assertEqual(wandb_monitor._target(args, None)[:2], ('old', 'old-team'))
-            with patch.dict(os.environ, WANDB_PROJECT='new', WANDB_ENTITY='new-team'):
-                self.assertEqual(wandb_monitor._target(args, None)[:2], ('new', 'new-team'))
-                explicit = SimpleNamespace(wandb_project='direct', wandb_entity='direct-team')
-                self.assertEqual(wandb_monitor._target(explicit, None)[:2], ('direct', 'direct-team'))
-                saved = {'project': 'saved', 'entity': 'saved-team', 'id': 'existing'}
-                self.assertEqual(wandb_monitor._target(args, saved), ('saved', 'saved-team', 'existing'))
+        with patch.dict(os.environ, {'WANDB_PROJECT': 'ambient', 'WANDB_ENTITY': 'ambient-team'}, clear=True):
+            self.assertEqual(wandb_monitor._target(args, None)[:2], ('ambient', 'ambient-team'))
+            explicit = SimpleNamespace(wandb_project='direct', wandb_entity='direct-team')
+            self.assertEqual(wandb_monitor._target(explicit, None)[:2], ('direct', 'direct-team'))
+            saved = {'project': 'saved', 'entity': 'saved-team', 'id': 'existing'}
+            self.assertEqual(wandb_monitor._target(args, saved), ('saved', 'saved-team', 'existing'))
             with patch.dict(os.environ, WANDB_PROJECT=''):
                 self.assertEqual(wandb_monitor._target(args, None), (None, None, None))
+
 
     def test_team_alone_does_not_enable_monitoring(self):
         with patch.dict(os.environ, {'WANDB_ENTITY': 'team'}, clear=True):
@@ -119,7 +118,7 @@ class WandbTrainingTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.snapshot = self.root/'tiny'
         self.enterContext(patch.dict(os.environ, HF_HUB_OFFLINE='1'))
-        for name in ('HF_CHECKPOINT_REPO','KAI_HF_REPO','KAI_WANDB_PROJECT','KAI_WANDB_ENTITY','WANDB_PROJECT',
+        for name in ('HF_CHECKPOINT_REPO','WANDB_PROJECT',
                      'WANDB_ENTITY','WANDB_RUN_ID','WANDB_RESUME','WANDB_MODE','WANDB_API_KEY'):
             os.environ.pop(name,None)
         self.addCleanup(torch.set_num_threads,torch.get_num_threads())
@@ -150,10 +149,10 @@ class WandbTrainingTests(unittest.TestCase):
     def test_resumed_checkpoint_appends_to_existing_run_at_global_steps(self):
         fake = FakeWandb()
         with patch.dict(sys.modules,wandb=fake):
-            self.train('first',1,'--wandb-project','kai-example','--wandb-entity','kai-team')
+            self.train('first',1,'--wandb-project','lai-example','--wandb-entity','lai-team')
             checkpoint = self.checkpoint('first')
             tracking = checkpoint['wandb']
-            self.assertEqual((tracking['project'],tracking['entity']),('kai-example','kai-team'))
+            self.assertEqual((tracking['project'],tracking['entity']),('lai-example','lai-team'))
             self.assertTrue(tracking['id'])
             first = self.root/'first/checkpoint.pt'
             self.train('resumed',3,'--resume',str(first))
@@ -162,7 +161,7 @@ class WandbTrainingTests(unittest.TestCase):
             self.assertEqual(resumed['wandb'],tracking)
             self.assertEqual(self.checkpoint('first')['step'],1)
             self.assertEqual([(call['project'],call['entity'],call['resume']) for call in fake.calls],
-                             [('kai-example','kai-team','never'),('kai-example','kai-team','must')])
+                             [('lai-example','lai-team','never'),('lai-example','lai-team','must')])
             self.assertEqual(fake.calls[1]['id'],tracking['id'])
             self.assertEqual({identity for identity,_,_ in fake.events},{tracking['id']})
             steps = [step for _,step,_ in fake.events]
@@ -178,7 +177,7 @@ class WandbTrainingTests(unittest.TestCase):
     def test_resuming_older_weights_does_not_overwrite_newer_remote_steps(self):
         fake = FakeWandb()
         with patch.dict(sys.modules, wandb=fake):
-            self.train('tracked', 1, '--wandb-project', 'kai-example')
+            self.train('tracked', 1, '--wandb-project', 'lai-example')
             run_id = self.checkpoint('tracked')['wandb']['id']
             # W&B recorded a step whose weights had not yet been checkpointed when the
             # process stopped. Recompute locally, but append only at the next new step.
@@ -190,7 +189,7 @@ class WandbTrainingTests(unittest.TestCase):
     def test_single_session_opt_out_preserves_identity_for_later_resume(self):
         fake = FakeWandb()
         with patch.dict(sys.modules, wandb=fake):
-            self.train('tracked', 1, '--wandb-project', 'kai-example')
+            self.train('tracked', 1, '--wandb-project', 'lai-example')
             first = self.root / 'tracked/checkpoint.pt'
             self.train('muted', 2, '--resume', str(first), '--no-wandb')
             self.assertEqual(self.checkpoint('tracked')['wandb'], self.checkpoint('muted')['wandb'])
@@ -203,7 +202,7 @@ class WandbTrainingTests(unittest.TestCase):
         with (patch.dict(sys.modules, wandb=fake),
               patch.object(fake, 'init', side_effect=ConnectionError('secret-safe')),
               redirect_stderr(io.StringIO()) as stderr):
-            self.train('local', 1, '--wandb-project', 'kai-example')
+            self.train('local', 1, '--wandb-project', 'lai-example')
         self.assertIn('local training', stderr.getvalue())
         self.assertNotIn('secret-safe', stderr.getvalue())
         self.assertEqual(self.checkpoint('local')['step'], 1)

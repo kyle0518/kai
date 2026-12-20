@@ -20,7 +20,7 @@ class MuonAdamW(torch.optim.Optimizer):
             torch.optim.Muon(matrices, lr=lr, weight_decay=0., adjust_lr_fn='match_rms_adamw'),
             torch.optim.AdamW(other, lr=lr, weight_decay=0., foreach=False),
         )
-        groups = [dict(child.param_groups[0], kai_update=kind)
+        groups = [dict(child.param_groups[0], lai_update=kind)
                   for child, kind in zip(self._children, ('muon', 'adamw'), strict=True)]
         super().__init__(groups, {})
         self._share_state()
@@ -31,7 +31,7 @@ class MuonAdamW(torch.optim.Optimizer):
             child.state = self.state
 
     def load_state_dict(self, state_dict):
-        if [group.get('kai_update') for group in state_dict['param_groups']] != ['muon', 'adamw']:
+        if [group.get('lai_update') for group in state_dict['param_groups']] != ['muon', 'adamw']:
             raise ValueError('Expected a Muon/AdamW checkpoint with matching groups')
         super().load_state_dict(state_dict)
         self._share_state()

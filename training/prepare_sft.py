@@ -294,14 +294,14 @@ def prepare(args):
         def length_check(turns):
             return encode(tok, turns).length <= args.max_length
 
-    rows, manifest = collect(paths, args.sample_size, args.seed, args.license or 'Kai synthetic seed',
+    rows, manifest = collect(paths, args.sample_size, args.seed, args.license or 'Lai synthetic seed',
                              tw=bool(args.tw_instruct), length_check=length_check)
     if args.max_length:
         manifest['token_budget'] = dict(tokenizer=args.tokenizer, max_length=args.max_length,
                                         revision=qwen.revision_for(args.tokenizer),
                                         template_sha256=hashlib.sha256(tok.chat_template.encode()).hexdigest())
     parts = dict(candidates=rows) if review else split(rows, args.seed, args.validation_fraction)
-    manifest.update(schema='kai-chat-sft-v1', review_required=review, files={},
+    manifest.update(schema='lai-chat-sft-v1', review_required=review, files={},
                     validation_fraction=None if review else args.validation_fraction,
                     pipeline_sha256=file_hash(Path(__file__)), script_markers=''.join(sorted(SIMPLIFIED)))
     out.parent.mkdir(parents=True, exist_ok=True)

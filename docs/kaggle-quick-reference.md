@@ -12,7 +12,7 @@ Build and inspect the one-update run before submitting. The default T4 allocatio
 ```bash
 owner=YOUR_KAGGLE_USERNAME
 python3 -m training.kaggle_cli build \
-  --kernel "$owner/kai-gpu-smoke" --device cuda --split-model \
+  --kernel "$owner/lai-gpu-smoke" --device cuda --split-model \
   --output runs/kaggle/gpu-smoke
 ```
 
@@ -21,12 +21,12 @@ python3 -m training.kaggle_cli build \
 kaggle kernels push -p runs/kaggle/gpu-smoke --accelerator NvidiaTeslaT4 --no-run
 # Start this run; this uses quota.
 kaggle kernels push -p runs/kaggle/gpu-smoke --accelerator NvidiaTeslaT4
-kaggle kernels status "$owner/kai-gpu-smoke"
-kaggle kernels logs "$owner/kai-gpu-smoke"
-kaggle kernels output "$owner/kai-gpu-smoke" -p runs/kaggle/gpu-smoke-output
+kaggle kernels status "$owner/lai-gpu-smoke"
+kaggle kernels logs "$owner/lai-gpu-smoke"
+kaggle kernels output "$owner/lai-gpu-smoke" -p runs/kaggle/gpu-smoke-output
 ```
 
-Confirm `train/summary.json` reports `step=1`, finite validation loss and `format=kai-full-text-v1`. Keep the complete `train/` directory with `run.json`, `metrics.jsonl` and `checkpoint.pt`. For the split build, verify two partitions and per-GPU peaks. That is a runtime smoke check, not evidence that a model improved. For evaluation, pass the actual downloaded `train/` directory to `--full-run`.
+Confirm `train/summary.json` reports `step=1`, finite validation loss and `format=lai-full-text-v1`. Keep the complete `train/` directory with `run.json`, `metrics.jsonl` and `checkpoint.pt`. For the split build, verify two partitions and per-GPU peaks. That is a runtime smoke check, not evidence that a model improved. For evaluation, pass the actual downloaded `train/` directory to `--full-run`.
 
 <a id="loop"></a>
 ## Single-GPU LoopRes smoke run
@@ -36,7 +36,7 @@ Specify `--architecture loopres` from the first CPT or direct SFT stage. Use one
 ```bash
 owner=YOUR_KAGGLE_USERNAME
 python3 -m training.kaggle_cli build \
-  --kernel "$owner/kai-loopres-smoke" --device cuda --accelerator NvidiaL4 \
+  --kernel "$owner/lai-loopres-smoke" --device cuda --accelerator NvidiaL4 \
   --architecture loopres --model Qwen/Qwen3.5-2B-Base \
   --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
   --output runs/kaggle/loopres-smoke

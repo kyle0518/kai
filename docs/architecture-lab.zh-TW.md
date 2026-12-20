@@ -38,7 +38,7 @@ python3 -m training.train "${common[@]}" --model Qwen/Qwen3.5-2B --method rslora
   --architecture-layers 11 --moe-experts 2 --output runs/arch-moe-smoke
 ```
 
-每組都應有有限 loss、有效監督 tokens 和可重載的 `checkpoint.pt`。保留整個訓練目錄；全量模型由 `run.json` 和 `summary.json` 追蹤架構及完整性，MoE 另讀 `adapter/kai_architecture.json`。續跑要保持相同架構、設定與程式版本。
+每組都應有有限 loss、有效監督 tokens 和可重載的 `checkpoint.pt`。保留整個訓練目錄；全量模型由 `run.json` 和 `summary.json` 追蹤架構及完整性，MoE 另讀 `adapter/lai_architecture.json`。續跑要保持相同架構、設定與程式版本。
 
 ```bash
 python3 -m evaluation.sft --device cuda --full-run runs/arch-loopres-smoke --output runs/arch-loopres-eval
@@ -68,7 +68,7 @@ LoopRes 的配對評估會讀回全量權重，與原始底模使用同一份評
 
 1. **E1：後續補上低成本的 LoRA 專家對照。** 在同一 2B 文字模型比較混訓 rank 16，對照兩個任務各 rank 8（總可訓練參數近似相同）及每次啟用量對齊的混訓 rank 8。先由已知任務標籤選一個 adapter 當診斷上限，再改成讀提示的請求層級 router；部署時沒有題型標籤。測單類、混合與未見題型，記錄錯選成本和 fallback 混訓模型的效果。標籤上限沒贏就暫停。
 2. **E2：已可跑小規模 dense → sparse。** 先只換一層 FFN（如第 11 層）；等價測試與單步通過，再擴到 8–11。每層把原 SwiGLU FFN 完整複製成兩份 expert，只新增 Top-1 router，attention / DeltaNet 不變。以「expert 權重完全複製、被選 expert 的輸出係數為 1」核對 logits 和原版一致。依 2B 的 `d=2048`、`ffn=6144` 及三組投影，一層多約 `37.75M` FFN 參數；四層多 `150.99M`（僅 BF16 權重約 `288 MiB`，未計 router、梯度、optimizer 與其他暫存）。**每 token 只算一個 expert，不代表只需載入一份權重。** 兩個 expert 都選 Top-2 會兩個都算，不是這條稀疏試驗。
-3. **讓 router 有可學訊號。** 完全相同的 expert 不會自然分工。現有實作會訓練 `kai_router`，並在各 expert 的 `gate_proj`、`up_proj`、`down_proj` 加 LoRA（兩專家、四層、rank 16 約增加 `3.15M` 可訓練 expert 參數，router 另計）。以 straight-through 的選中機率提供梯度，前向選中權重仍為 1；加 `0.01` 倍有效 token 的負載均衡損失。不要把 hard argmax 本身視為可微。第一版不丟 token、日誌記各 expert 負載；任務標籤暖身、固定容量和 overflow 屬後續。參考 [Sparse Upcycling](https://arxiv.org/abs/2212.05055)。
+3. **讓 router 有可學訊號。** 完全相同的 expert 不會自然分工。現有實作會訓練 `lai_router`，並在各 expert 的 `gate_proj`、`up_proj`、`down_proj` 加 LoRA（兩專家、四層、rank 16 約增加 `3.15M` 可訓練 expert 參數，router 另計）。以 straight-through 的選中機率提供梯度，前向選中權重仍為 1；加 `0.01` 倍有效 token 的負載均衡損失。不要把 hard argmax 本身視為可微。第一版不丟 token、日誌記各 expert 負載；任務標籤暖身、固定容量和 overflow 屬後續。參考 [Sparse Upcycling](https://arxiv.org/abs/2212.05055)。
 4. **驗收。** 納入每個 expert 的負載比例、路由熵、分組正確率、峰值顯存與有效 tokens/s。只落在單一 expert、兩組加總沒贏 E1、或 dispatch 讓延遲超標，就不擴到四個 expert。GPU 通過後才處理 TPU 上的動態分流與 shape／編譯限制，不把現有 TPU SFT 相容性當作 MoE 已支援。
 
 ### 交付與部署門檻

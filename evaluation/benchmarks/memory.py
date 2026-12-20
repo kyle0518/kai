@@ -1,4 +1,4 @@
-"""Run the 84-case Kai development probe only when explicitly requested."""
+"""Run the 84-case Lai development probe only when explicitly requested."""
 import argparse
 from collections import Counter, defaultdict
 import json
@@ -12,8 +12,8 @@ LABELS = {'ALPHA', 'BRAVO', 'UNKNOWN'}
 
 
 def cases():
-    folder = READY / 'kai_memory'
-    info = json.loads((READY / 'manifest.json').read_text())['sets']['kai_memory']
+    folder = READY / 'lai_memory'
+    info = json.loads((READY / 'manifest.json').read_text())['sets']['lai_memory']
     for filename in ('requests.jsonl', 'grades.jsonl'):
         if digest(folder / filename) != info['hashes'][filename]:
             raise ValueError(f'Invalid file {filename}')

@@ -3,7 +3,7 @@ from collections import Counter
 import json
 import unittest
 
-from .datasets import kai_memory, multi_if, parquet, truthfulqa
+from .datasets import lai_memory, multi_if, parquet, truthfulqa
 from .memory import cases, score
 from .prepare import READY, select
 from .sources import RAW
@@ -12,7 +12,7 @@ from .sources import RAW
 class PreparedData(unittest.TestCase):
     def test_memory(self):
         rows = list(cases())
-        self.assertEqual(rows, list(kai_memory()))
+        self.assertEqual(rows, list(lai_memory()))
         perfect, initially_stated = {}, {}
         for q, g in rows:
             uid = q['id']

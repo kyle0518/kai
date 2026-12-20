@@ -117,7 +117,7 @@ class FullTests(unittest.TestCase):
         path.write_text(json.dumps(run))
         tok = qwen.load_tokenizer(str(self.model))
         from . import lineage
-        with self.assertRaisesRegex(ValueError, 'require their original Kai source'):
+        with self.assertRaisesRegex(ValueError, 'require their original Lai source'):
             full.inspect(folder, 'eval', str(self.model), None, tok, lineage.snapshot(str(self.model)))
 
     def test_sampled_rl_and_full_qat_inherit_dense(self):
