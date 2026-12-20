@@ -548,7 +548,8 @@ def print_other_options(result):
         if status in ('selected', 'not_requested'):
             continue
         if status == 'trial_failed':
-            why = {'oom': 'trial OOM', 'timeout': 'trial timed out', 'nonfinite': 'non-finite trial',
+            why = {'oom': 'trial VRAM OOM', 'host_oom': 'trial RAM OOM', 'timeout': 'trial timed out',
+                   'nonfinite': 'non-finite trial', 'terminated': 'worker killed',
                    'skipped': 'trial skipped'}.get(option.get('trial_status'), 'trial failed')
         else:
             why = statuses.get(status, option['reason'])
@@ -615,6 +616,8 @@ def print_report(result, *, details=False, default_data=False):
             statuses = {r['status'] for r in comparison['runs']}
             if 'oom' in statuses:
                 print('Try lowering --max-length or --batch-size, then re-run plan.')
+            elif 'host_oom' in statuses:
+                print('The trial could not allocate system RAM. Free RAM, then re-run plan.')
             elif 'nonfinite' in statuses:
                 print('Try --mixed-precision off, then re-run plan.')
             else:

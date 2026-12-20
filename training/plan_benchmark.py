@@ -1,10 +1,12 @@
 """Bounded, isolated synthetic full-training timings for the planner."""
 from contextlib import ExitStack
+import errno
 import json
 import math
 import os
 from pathlib import Path
 import random
+import re
 import signal
 import statistics
 import subprocess
@@ -13,7 +15,6 @@ from time import perf_counter
 from types import SimpleNamespace
 from unittest.mock import patch
 
-GIB = 2**30
 MARKER = 'LAI_PLAN_BENCHMARK '
 TIMEOUT = 120
 WARMUP = 1
@@ -22,24 +23,10 @@ MICROBATCHES = 2
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def host_available():
-    """Best-effort guard against loading many FP32 CPU replicas at once."""
-    available = os.sysconf('SC_AVPHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
-    for limit, usage in (('/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory.current'),
-                         ('/sys/fs/cgroup/memory/memory.limit_in_bytes',
-                          '/sys/fs/cgroup/memory/memory.usage_in_bytes')):
-        try:
-            available = min(available, int(Path(limit).read_text()) - int(Path(usage).read_text()))
-        except (OSError, ValueError):
-            pass
-    return available
-
-
 def worker_command(layout, visible, *, payload, timeout=TIMEOUT):
     ranks = len(layout.cards) if layout.mode == 'fsdp2' else 1
-    expected_host = ranks * (4 * payload['parameters'] + 2 * GIB)
-    if host_available() < expected_host:
-        return dict(status='skipped', error='Not enough available host RAM for a safe synthetic trial.')
+    # The planner has already gated this layout on VRAM. Linux free-page counts
+    # omit reclaimable memory and are not a reliable reason to skip a CUDA trial.
     env = dict(os.environ)
     for key in ('LOCAL_RANK', 'RANK', 'WORLD_SIZE', 'LOCAL_WORLD_SIZE', 'GROUP_RANK',
                 'MASTER_ADDR', 'MASTER_PORT', 'TORCHELASTIC_RUN_ID'):
@@ -58,6 +45,8 @@ def worker_command(layout, visible, *, payload, timeout=TIMEOUT):
         worker = subprocess.Popen(child, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, start_new_session=True)
     except OSError as exc:
+        if exc.errno == errno.ENOMEM:
+            return dict(status='host_oom', error='The operating system reported insufficient RAM when starting the trial.')
         return dict(status='skipped', error=f'Could not start the trial: {exc}')
     def stop_worker():
         try:
@@ -86,8 +75,16 @@ def worker_command(layout, visible, *, payload, timeout=TIMEOUT):
             except (TypeError, ValueError, KeyError):
                 pass
     detail = output.lower()
-    if 'out of memory' in detail or 'outofmemoryerror' in detail:
+    if 'cuda out of memory' in detail or 'cuda error: out of memory' in detail:
         return dict(status='oom', error='CUDA ran out of memory during the synthetic trial.')
+    if (any(x in detail for x in ('defaultcpuallocator', 'alloc_cpu.cpp', 'std::bad_alloc',
+                                  'cpu out of memory', 'cannot allocate memory'))
+            or re.search(r'\bmemoryerror\b', detail)):
+        return dict(status='host_oom', error='The synthetic worker reported a CPU RAM allocation failure.')
+    if 'outofmemoryerror' in detail:
+        return dict(status='oom', error='The synthetic CUDA worker reported an out-of-memory error.')
+    if (worker.returncode == -signal.SIGKILL or 'signal 9 (sigkill)' in detail or 'exitcode: -9' in detail):
+        return dict(status='terminated', error='The runtime killed the worker without reporting whether RAM was exhausted.')
     if 'non-finite' in detail or 'overflow' in detail:
         return dict(status='nonfinite', error='The synthetic trial encountered non-finite values.')
     return dict(status='failed', error=f'The synthetic worker did not complete (exit {worker.returncode}).')

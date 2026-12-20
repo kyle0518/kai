@@ -72,11 +72,32 @@ def before_precision_flags(current):
     return dict(current, source_sha256=legacy)
 
 
+# The pipeline changes microbatch execution only when enabled. An exact,
+# reviewed serial trainer hash can be normalized before earlier migrations.
+PIPELINE_SERIAL = ('3dd15d6efc36d01973963c7853260be34c15f0e04c7b929f97de8cb7169b43ac',
+                   'd9bb354881491b67f7820450a1d91d75f21c92204ebf765fd2582cb829749e98')
+
+
+def before_mp_pipeline(current):
+    sources = current.get('source_sha256', {})
+    old, new = PIPELINE_SERIAL
+    if current.get('mp_pipeline') or 'mp_pipeline.py' in sources or sources.get('train.py') != new:
+        return None
+    return dict(current, source_sha256={**sources, 'train.py': old})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
-    if not isinstance(previous, dict):
+    if (not isinstance(previous, dict) or previous.get('mp_pipeline') or current.get('mp_pipeline')
+            or 'mp_pipeline.py' in previous.get('source_sha256', {})
+            or 'mp_pipeline.py' in current.get('source_sha256', {})):
         return False
+    serial = before_mp_pipeline(current)
+    if serial is not None:
+        if resume_matches(previous, serial):
+            return True
+        current = serial
     defaults = before_precision_flags(current)
     if defaults is not None:
         if previous == defaults:

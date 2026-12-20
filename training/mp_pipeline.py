@@ -9,8 +9,6 @@ from contextlib import ExitStack, contextmanager
 
 GIB = 2**30
 VERSION = 'two-slot-decoder-shared-head-v1'
-# Exact prior public trainer, before any scheduling branch was introduced.
-LEGACY_SERIAL_TRAIN_SHA = '3dd15d6efc36d01973963c7853260be34c15f0e04c7b929f97de8cb7169b43ac'
 
 
 def add_option(parser, argparse):
@@ -24,14 +22,10 @@ def compatible(args):
 
 
 def serial_resume(previous, current, matches):
-    """Allow only the single known pre-pipeline serial trainer revision."""
-    if previous.get('mp_pipeline') or current.get('mp_pipeline'):
-        return False
-    recorded = previous.get('source_sha256', {})
-    if recorded.get('train.py') != LEGACY_SERIAL_TRAIN_SHA:
-        return False
-    updated = {**previous, 'source_sha256': {**recorded, 'train.py': current['source_sha256']['train.py']}}
-    return matches(updated, current)
+    """Use the same reviewed legacy fingerprint mapping as other resume paths."""
+    from .data_cache_compat import before_mp_pipeline
+    legacy = before_mp_pipeline(current)
+    return legacy is not None and not previous.get('mp_pipeline') and matches(previous, legacy)
 
 
 def configure(model, args, hardware):

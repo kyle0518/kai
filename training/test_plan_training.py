@@ -163,7 +163,7 @@ class PlanTests(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             plan.print_other_options(dict(layout_options=options))
-        self.assertEqual(out.getvalue(), 'Not chosen: DDP (VRAM); MP serial (slower); FSDP2 (trial OOM).\n')
+        self.assertEqual(out.getvalue(), 'Not chosen: DDP (VRAM); MP serial (slower); FSDP2 (trial VRAM OOM).\n')
 
     def test_pipeline_benchmarks_serial_baseline_and_does_not_promise_its_win(self):
         cards = (card(0, 16), card(1, 16))
@@ -210,7 +210,7 @@ class PlanTests(unittest.TestCase):
         payload = dict(parameters=1000)
         marker = plan_benchmark.MARKER + '{"tokens_per_step": 2048, "step_seconds": [1.5, 2.5]}'
         fake = SimpleNamespace(returncode=0, communicate=lambda **_: (marker, None))
-        with (patch.object(plan_benchmark, 'host_available', return_value=32*GIB),
+        with (patch.object(plan_benchmark.os, 'sysconf', side_effect=AssertionError('RAM preflight must not gate a trial')),
               patch.object(plan_benchmark.subprocess, 'Popen', return_value=fake) as popen):
             result = plan_benchmark.worker_command(layout, '3,5', payload=payload)
         self.assertEqual(result['tokens_per_second'], 1024)
@@ -219,6 +219,18 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(popen.call_args.kwargs['start_new_session'])
         self.assertEqual(popen.call_args.kwargs['env']['CUDA_VISIBLE_DEVICES'], '3,5')
         self.assertEqual(popen.call_args.kwargs['env']['HF_HUB_OFFLINE'], '1')
+
+    def test_trial_reports_real_cpu_ram_cuda_vram_and_killed_workers_separately(self):
+        layout = plan.Layout('fsdp2', (card(0, 16), card(1, 16)), ())
+        for code, message, expected in (
+                (1, "DefaultCPUAllocator: cannot allocate memory", 'host_oom'),
+                (1, 'torch.OutOfMemoryError: CUDA out of memory', 'oom'),
+                (-9, '', 'terminated'),
+                (1, 'Signal 9 (SIGKILL) received by process 471', 'terminated')):
+            proc = SimpleNamespace(returncode=code, communicate=lambda **_: (message, None))
+            with patch.object(plan_benchmark.subprocess, 'Popen', return_value=proc):
+                result = plan_benchmark.worker_command(layout, '0,1', payload={})
+            self.assertEqual(result['status'], expected)
 
     def test_t4_dual_goes_to_split_not_ddp(self):
         t4 = [card(0, 13.9, False, 'Tesla T4'), card(1, 14.2, False, 'Tesla T4')]

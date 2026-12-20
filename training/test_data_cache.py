@@ -326,6 +326,24 @@ class CacheTests(unittest.TestCase):
                 self.assertFalse(compat.pre_cpt_tokens_match(
                     prior, dict(current, source_sha256={**post, 'fsdp_optimizers.py': 'new update'})))
 
+    def test_pipeline_hash_bridge_is_limited_to_exact_serial_paths(self):
+        from . import data_cache_compat as compat, mp_pipeline
+
+        old, new = compat.PIPELINE_SERIAL
+        current = dict(stage='cpt', optimizer='adafactor', source_sha256={'train.py': new, 'full.py': 'same'})
+        previous = dict(current, source_sha256={'train.py': old, 'full.py': 'same'})
+        self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+        self.assertTrue(mp_pipeline.serial_resume(previous, current, lambda a,b: a == b))
+        for changed in (
+            dict(current, source_sha256={'train.py': 'unreviewed', 'full.py': 'same'}),
+            dict(current, source_sha256={'train.py': new, 'full.py': 'different'}),
+            dict(current, source_sha256={'train.py': new, 'full.py': 'same', 'mp_pipeline.py': 'hash'}),
+            dict(current, mp_pipeline=mp_pipeline.VERSION),
+        ):
+            self.assertFalse(compat.pre_cpt_tokens_match(previous, changed))
+            self.assertFalse(mp_pipeline.serial_resume(previous, changed, lambda a,b: a == b))
+        self.assertFalse(compat.pre_cpt_tokens_match(dict(previous, mp_pipeline=mp_pipeline.VERSION), current))
+
     def test_precision_flags_do_not_silently_change_checkpoint_math(self):
         from . import data_cache_compat as compat
 
