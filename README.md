@@ -116,7 +116,7 @@ See the [GPU planner guide](docs/multi-gpu.md#plan-before-training) for how Lai 
 
 #### Set training options manually
 
-To run training without the planner, specify the settings directly. Use a new output directory:
+To run training without the planner, specify the settings directly. An existing output directory can be reused:
 
 ```bash
 ./lai train cpt --model Qwen/Qwen3.5-2B --architecture dualloop \
@@ -127,7 +127,7 @@ To run training without the planner, specify the settings directly. Use a new ou
 | Option | When to use it |
 | --- | --- |
 | `--data DIR` | Use the directory created by `prepare`, such as `data/cpt`. |
-| `--output DIR` | Use an unused path for a fresh run. Lai reports collisions without overwriting previous runs. On `--resume`, an existing directory gets a new `resume-NNNN/` child. |
+| `--output DIR` | If this path exists as a directory, a fresh run writes to a new `run-NNNN/` child and `--resume` writes to a new `resume-NNNN/` child. Previous files are untouched. |
 | `--model MODEL` | Start from a different compatible Qwen3.5 model or a local snapshot. |
 | `--architecture ARCH` | Choose `dualloop`, `loopres` or `dense` for a fresh run; the planner's recommendation already includes an architecture. |
 | `--max-length N` | Set the token limit for each CPT window or SFT conversation. Shorten it if VRAM is tight. |

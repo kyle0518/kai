@@ -1,4 +1,4 @@
-"""Protect training outputs and select a fresh child directory for resumed runs."""
+"""Allocate unused child directories when a training output directory is reused."""
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -21,13 +21,13 @@ def at_output(flags, path):
 
 
 @contextmanager
-def claim_child(root):
+def claim_child(root, prefix='resume'):
     # The actual trainer still owns creation of the output directory and still refuses
     # to overwrite anything. An exclusive side-file keeps two launchers from handing
     # the same absent directory to their trainers. Interrupted runs leave artifacts
     # (and, after a hard kill, a reserved number) intact.
     for number in range(1, 1_000_000):
-        path = root / f'resume-{number:04d}'
+        path = root / f'{prefix}-{number:04d}'
         if path.exists() or path.is_symlink():
             continue
         lock = root / f'.{path.name}.pending'
@@ -36,7 +36,7 @@ def claim_child(root):
         except FileExistsError:
             continue
         except OSError as error:
-            raise ValueError(f'Cannot reserve a resume directory under {root}: {error.strerror}') from error
+            raise ValueError(f'Cannot reserve an output directory under {root}: {error.strerror}') from error
         try:
             # An older launcher or an external user may have created it in between.
             if path.exists() or path.is_symlink():
@@ -53,37 +53,32 @@ def claim_child(root):
             except FileNotFoundError:
                 pass
             except OSError as error:
-                print(f'Could not release the resume reservation {lock}: {error.strerror}',
+                print(f'Could not release the output reservation {lock}: {error.strerror}',
                       file=sys.stderr, flush=True)
-    raise ValueError(f'No available resume directory under {root}')
+    raise ValueError(f'No available {prefix} directory under {root}')
 
 
 @contextmanager
 def training_output(flags):
-    """Refuse occupied fresh-run paths; never replace an earlier run."""
+    """Use a new child if the requested output directory already exists."""
     name = option(flags, '--output')
     if '--dry-run' in flags or '--help' in flags or '-h' in flags or not name:
         yield flags
         return
     root = Path(name)
-    if not option(flags, '--resume'):
-        if root.is_symlink() or root.exists():
-            raise ValueError(f'Output already exists: {root}. Choose a new --output for a fresh run. '
-                             'To continue the same run, pass --resume with its checkpoint.')
-        yield flags
-        return
     if root.is_symlink():
-        raise ValueError('--output must not be a symlink')
+        raise ValueError(f'--output must not be a symlink: {root}')
     if not root.exists():
         yield flags
         return
     if not root.is_dir():
-        raise ValueError('--output exists but is not a directory')
-    # With --nproc, the parent reserves a child and forwards its explicit path.
+        raise ValueError(f'--output exists but is not a directory: {root}')
+    # With --nproc, the parent reserves one child and forwards its explicit path.
     # Independent torchrun workers must not reserve different directories.
     if 'LOCAL_RANK' in os.environ:
         raise ValueError('To reuse an existing --output with DDP or FSDP2, launch with lai train ... --nproc N, '
                          'or pass a fresh --output path to torchrun.')
-    with claim_child(root) as path:
-        print(f'Lai resume output: {path}', file=sys.stderr, flush=True)
+    prefix = 'resume' if option(flags, '--resume') else 'run'
+    with claim_child(root, prefix) as path:
+        print(f'Lai {prefix} output: {path}', file=sys.stderr, flush=True)
         yield at_output(flags, path)

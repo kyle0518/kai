@@ -312,7 +312,7 @@ class ProgressTests(unittest.TestCase):
         display.flush()
         self.assertEqual(out.getvalue(), 'first\nsecond\n{"unrelated": true}\npartial prompt:')
 
-class ResumeOutputTests(unittest.TestCase):
+class TrainingOutputTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory(prefix='lai resume output ')))
         self.checkpoint = self.root / 'checkpoint.pt'
@@ -370,11 +370,53 @@ class ResumeOutputTests(unittest.TestCase):
                       [*self.flags[:2], '--output', str(new)]):
             with patch.dict(os.environ, {}, clear=True), run_output.training_output(flags) as output:
                 self.assertEqual(output, flags)
-        with (self.assertRaisesRegex(ValueError, 'Output already exists:'),
-              run_output.training_output(['--output', str(self.root)])):
-            self.fail('existing directory was accepted for a fresh run')
         self.assertFalse(new.exists())
         self.assertFalse(list(self.root.glob('resume-*')))
+        self.assertFalse(list(self.root.glob('run-*')))
+
+    def test_cli_reuses_existing_parent_for_fresh_runs_at_every_stage(self):
+        chosen = []
+
+        def train(flags, *, prog, stage='rl'):
+            child = Path(progress.option(flags, '--output'))
+            self.assertEqual(child.parent, self.root)
+            self.assertFalse(child.exists())
+            self.assertTrue((self.root / f'.{child.name}.pending').is_file())
+            child.mkdir()
+            chosen.append((stage, child.name))
+
+        broken = self.root / 'run-0001'
+        broken.symlink_to(self.root / 'missing')
+        stale = self.root / '.run-0002.pending'
+        stale.write_text('external reservation', encoding='utf-8')
+        error = io.StringIO()
+        with (patch.dict(os.environ, {'LAI_LOG_FORMAT': 'json'}, clear=True), redirect_stderr(error),
+              patch.object(cli, 'import_module', return_value=SimpleNamespace(main=train))):
+            for stage in ('cpt', 'sft', 'qat', 'rl'):
+                cli.main(['train', stage, '--output', str(self.root)])
+        self.assertEqual(chosen, [('cpt', 'run-0003'), ('sft', 'run-0004'),
+                                  ('qat', 'run-0005'), ('rl', 'run-0006')])
+        self.assertIn('Lai run output:', error.getvalue())
+        self.assertEqual(self.checkpoint.read_bytes(), b'old-checkpoint')
+        self.assertEqual((self.root / 'metrics.jsonl').read_text(), 'old metrics\n')
+        self.assertEqual(stale.read_text(encoding='utf-8'), 'external reservation')
+        self.assertEqual(list(self.root.glob('.run-*.pending')), [stale])
+        self.assertTrue(broken.is_symlink())
+        self.assertFalse(list(self.root.glob('resume-*')))
+
+    def test_local_distributed_launcher_forwards_one_reserved_path(self):
+        from . import train
+
+        flags = ['train', 'cpt', '--data', 'unused', '--model', 'fixture',
+                 '--parallelism', 'ddp', '--nproc', '2', '--device', 'cpu', '--output', str(self.root)]
+        with (patch.dict(os.environ, {'LAI_LOG_FORMAT': 'json'}, clear=True), redirect_stderr(io.StringIO()),
+              patch.object(train.lineage, 'training_model', return_value=('fixture', 'a' * 40)),
+              patch.object(distributed, 'launch') as launch):
+            cli.main(flags)
+        stage, worker_flags, ranks, device = launch.call_args.args
+        self.assertEqual((stage, ranks, device), ('cpt', 2, 'cpu'))
+        self.assertEqual(progress.option(worker_flags, '--output'), str(self.root / 'run-0001'))
+        self.assertFalse(list(self.root.glob('.*.pending')))
 
     def test_path_types_and_raw_torchrun_fail_closed(self):
         link = self.root / 'link'

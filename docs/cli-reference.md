@@ -41,7 +41,7 @@ run_in_notebook([".venv/bin/python", "lai", "plan", "cpt", "--data", "data/cpt"]
 
 The same wrapper supports `doctor` and `train`, including FSDP2 / DDP (rank 0 supplies progress). Use `--log-format json` for raw training logs. `metrics.jsonl` is unaffected.
 
-For a fresh full-weight CPT or SFT run, copy the planner's command. If you build the command yourself, specify a model and an unused output path. When resuming or starting from an earlier stage, keep the recorded model source.
+For a fresh full-weight CPT or SFT run, copy the planner's command. If you build the command yourself, specify a model and an output path. If the output directory already exists, a fresh run uses a new `run-NNNN/` child. When resuming or starting from an earlier stage, keep the recorded model source. To reuse an existing output with DDP or FSDP2, let Lai launch the workers. With an external `torchrun`, pass an unused output path.
 
 | Option | Default | How to change it |
 | --- | --- | --- |

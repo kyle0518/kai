@@ -43,32 +43,25 @@ class EntryTests(unittest.TestCase):
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             train.main(['--data', 'one', '--train', 'two/train.jsonl', '--dry-run'])
 
-    def test_train_reports_existing_output_without_overwriting_or_loading_model(self):
-        used = self.work / 'old run'
-        used.mkdir()
-        checkpoint = used / 'checkpoint.pt'
+    def test_train_rejects_files_and_symlinks_as_output(self):
+        checkpoint = self.work / 'checkpoint.pt'
         checkpoint.write_bytes(b'old-checkpoint')
-        metrics = used / 'metrics.jsonl'
-        metrics.write_text('old metrics\n', encoding='utf-8')
         broken = self.work / 'existing-link'
         broken.symlink_to('missing')
-        for stage, output in (('cpt', used), ('sft', broken), ('rl', checkpoint), ('qat', used)):
+        for stage, output in (('cpt', checkpoint), ('sft', broken), ('rl', checkpoint), ('qat', broken)):
             with self.subTest(stage=stage):
                 stage_opts = (('--init-full', 'missing-parent') if stage in ('rl', 'qat')
                               else ('--model', 'unavailable-model'))
-                path = str(output.relative_to(self.work))
+                path = output.name
                 output_flags = (f'--output={path}',) if stage == 'sft' else ('--output', path)
                 result = self.command('train', stage, '--data', 'missing-data', *stage_opts,
                                       *output_flags, success=False)
                 self.assertEqual(result.returncode, 2)
-                self.assertIn(f'Output already exists: {output.relative_to(self.work)}', result.stderr)
-                self.assertIn('Choose a new --output', result.stderr)
-                self.assertIn('--resume', result.stderr)
+                self.assertIn('must not be a symlink' if output == broken else 'not a directory', result.stderr)
+                self.assertIn(path, result.stderr)
                 self.assertNotIn('Traceback', result.stderr)
                 self.assertNotIn('FileExistsError', result.stderr)
         self.assertEqual(checkpoint.read_bytes(), b'old-checkpoint')
-        self.assertEqual(metrics.read_text(encoding='utf-8'), 'old metrics\n')
-        self.assertEqual(set(used.iterdir()), {checkpoint, metrics})
         self.assertTrue(broken.is_symlink())
         self.assertFalse((self.work / 'missing').exists())
 
@@ -435,6 +428,11 @@ class EntryTests(unittest.TestCase):
         checkpoint = self.work / 'runs/first/checkpoint.pt'
         first_bytes = checkpoint.read_bytes()
         self.command('train', 'sft', '--data', 'data/sft', '--output', 'runs/first', '--dry-run', *cpu)
+        first = self.command('train', 'sft', '--data', 'data/sft', '--output', 'runs/first',
+                             '--max-steps', '1', '--gradient-accumulation', '1', *cpu)
+        self.assertIn('Lai run output: runs/first/run-0001', first.stderr)
+        child_summary = json.loads((self.work / 'runs/first/run-0001/summary.json').read_text())
+        self.assertEqual((child_summary['start_step'], child_summary['step']), (0, 1))
         result = self.command('train', 'sft', '--data', 'data/sft', '--output', 'runs/first',
                               '--resume', 'runs/first/checkpoint.pt', '--max-steps', '2',
                               '--gradient-accumulation', '1', *cpu)

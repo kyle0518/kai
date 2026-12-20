@@ -116,7 +116,7 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 
 #### 手動指定訓練設定
 
-如果要略過規劃，直接指定訓練設定即可。請把輸出路徑換成未使用的目錄：
+如果要略過規劃，直接指定訓練設定即可。輸出目錄可以重複使用：
 
 ```bash
 ./lai train cpt --model Qwen/Qwen3.5-2B --architecture dualloop \
@@ -127,7 +127,7 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 | 參數 | 什麼時候用 |
 | --- | --- |
 | `--data DIR` | 指定 `prepare` 產生的資料目錄，例如 `data/cpt`。 |
-| `--output DIR` | 新訓練請用未使用的路徑；若已存在，Lai 會提示換路徑，不覆蓋舊結果。用 `--resume` 續訓時，若目錄已存在，則另建 `resume-NNNN/` 子目錄。 |
+| `--output DIR` | 輸出目錄已存在時，新訓練寫到新的 `run-NNNN/` 子目錄，`--resume` 寫到新的 `resume-NNNN/` 子目錄，不覆蓋舊結果。 |
 | `--model MODEL` | 改用其他相容的 Qwen3.5 模型或本機權重。 |
 | `--architecture ARCH` | 新訓練可選 `dualloop`、`loopres` 或 `dense`；`plan` 的建議指令已填入架構。 |
 | `--max-length N` | 設定每個 CPT 視窗或 SFT 對話的 token 上限；顯存不足時可以縮短。 |

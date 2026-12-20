@@ -17,7 +17,8 @@ def add_runtime(parser):
     add_model_split(parser)
     add_parallelism_option(parser)
     add_attention_options(parser)
-    parser.add_argument('--output', type=Path, help='output directory; lai train --resume uses a fresh child if it already exists')
+    parser.add_argument('--output', type=Path,
+                        help='output path; lai train reuses existing directories via run-NNNN or resume-NNNN children')
     parser.add_argument('--model', help='required for a fresh run; inherited from a checkpoint or parent stage')
     parser.add_argument('--revision', help='Hub commit, tag or branch override; built-in Qwen revisions are automatic and resumed runs inherit their pin')
     parser.add_argument('--device', choices=('cuda', 'cpu', 'tpu'), default='cuda',

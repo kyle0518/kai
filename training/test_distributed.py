@@ -33,12 +33,16 @@ class DDPTests(unittest.TestCase):
         base = [*inherited, '--model','tiny']
         ddp = ['--nproc','2','--gradient-accumulation','2']
         command(*base, *ddp, '--max-steps','1','--output','one')
-        command(*base, *ddp, '--max-steps','2','--output','both')
-        command(*inherited, *ddp, '--max-steps','2','--resume','one/checkpoint.pt','--output','resumed')
+        first = root / 'one/checkpoint.pt'
+        first_bytes = first.read_bytes()
+        command(*base, *ddp, '--max-steps','2','--output','one')
+        command(*inherited, *ddp, '--max-steps','2','--resume','one/checkpoint.pt','--output','one')
+        self.assertEqual(first.read_bytes(), first_bytes)
+        both, resumed = 'one/run-0001', 'one/resume-0001'
         command(*base, '--max-steps','2','--gradient-accumulation','4','--output','single')
         def log(name):
             return [json.loads(s) for s in (root/name/'metrics.jsonl').read_text().splitlines()]
-        a,b=log('both'),log('single')
+        a,b=log(both),log('single')
         self.assertEqual(len(a),2)
         self.assertTrue(all(x > 0 for x in a[0]['supervised_tokens_per_rank']))
         self.assertGreater(a[1]['supervised_tokens_per_rank'][0],0)
@@ -48,12 +52,12 @@ class DDPTests(unittest.TestCase):
             self.assertAlmostEqual(sharded['loss'],serial['loss'],places=4)
         def weights(name):
             return torch.load(root/name/'checkpoint.pt',weights_only=True,map_location='cpu')['full']
-        reference,resumed,single=weights('both'),weights('resumed'),weights('single')
+        reference,continued,single=weights(both),weights(resumed),weights('single')
         for key in reference:
-            torch.testing.assert_close(reference[key],resumed[key],atol=0,rtol=0)
+            torch.testing.assert_close(reference[key],continued[key],atol=0,rtol=0)
             torch.testing.assert_close(reference[key],single[key],atol=2e-5,rtol=1e-4)
-        self.assertEqual(log('resumed')[0]['step'],2)
-        info=json.loads((root/'both/run.json').read_text())
+        self.assertEqual(log(resumed)[0]['step'],2)
+        info=json.loads((root/both/'run.json').read_text())
         self.assertEqual((info['hardware']['backend'],info['signature']['world_size']),('gloo',2))
 
         command('smoke', '--model', 'tiny', '--device', 'cpu', '--nproc', '2', '--output', 'smoke-ddp')
@@ -65,7 +69,7 @@ class DDPTests(unittest.TestCase):
                 '--nproc', '2',
                 '--gradient-accumulation', '1', '--max-steps', '1', '--output', 'cpt')
         command('train', 'qat', '--data', 'split', '--device', 'cpu',
-                '--init-full', 'both', '--nproc', '2', '--gradient-accumulation', '1',
+                '--init-full', both, '--nproc', '2', '--gradient-accumulation', '1',
                 '--max-steps', '1', '--output', 'qat')
         for stage in ('cpt', 'qat'):
             checkpoint = torch.load(root/stage/'checkpoint.pt', weights_only=True, map_location='cpu')
