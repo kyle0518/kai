@@ -83,6 +83,14 @@ class EntryTests(unittest.TestCase):
                 self.assertIn('--split-model', result.stderr)
                 self.assertNotIn('Traceback', result.stderr)
 
+    def test_plan_help_lists_option_defaults(self):
+        result = self.command('plan', '--help')
+        help_text = ' '.join(result.stdout.split())
+        for value in ('default: cpt', 'default: loopres', 'default: adafactor',
+                      'default: fit', 'default: 2048', 'default: 1',
+                      'data/<stage>', 'runs/<stage>-plan-smoke', '--json'):
+            self.assertIn(value, help_text)
+
     def test_new_sharding_flags_fail_closed_before_loading_weights(self):
         base = ('train', 'cpt', '--data', 'any', '--output', 'out', '--model', 'tiny')
         for flags, reason in [

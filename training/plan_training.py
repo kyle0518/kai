@@ -256,23 +256,31 @@ def print_report(result):
     for note in result['notes']:
         print(f'- {note}')
     if mode:
-        print(f'\nOne-update smoke test (no uploads):\n{result["smoke_command"]}')
+        print(f'\nOne-update smoke test:\n{result["smoke_command"]}')
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog='lai plan', description='Recommend a CUDA layout for fresh full CPT/SFT; never start training.')
-    parser.add_argument('stage', nargs='?', choices=('cpt', 'sft'), default='cpt')
+    parser.add_argument('stage', nargs='?', choices=('cpt', 'sft'), default='cpt',
+                        help='fresh full-weight training stage (default: cpt)')
     parser.add_argument('--model', default=qwen.BASE_ID, help='default: pinned Qwen3.5-2B-Base')
-    parser.add_argument('--revision', help='for another Hub model; local folders need no revision')
-    parser.add_argument('--architecture', choices=('loopres', 'dense'), default='loopres')
-    parser.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon'), default='adafactor')
+    parser.add_argument('--revision', metavar='REF',
+                        help='Hub commit, tag or branch; omit for local folders or the pinned default model')
+    parser.add_argument('--architecture', choices=('loopres', 'dense'), default='loopres',
+                        help='architecture to estimate (default: loopres)')
+    parser.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon'), default='adafactor',
+                        help='optimizer for the estimate and command; FSDP2 needs AdamW (default: adafactor)')
     parser.add_argument('--goal', choices=('fit', 'throughput'), default='fit',
-                        help='fit: prefer fewer cards; throughput: consider DDP if every replica fits')
-    parser.add_argument('--max-length', type=int, default=2048)
-    parser.add_argument('--batch-size', type=int, default=1, help='examples per device')
-    parser.add_argument('--data', help='prepared directory; included in the command but not opened')
-    parser.add_argument('--output', help='suggested smoke output path; not created')
+                        help='fit: prefer fewer cards; throughput: consider DDP if every replica fits (default: fit)')
+    parser.add_argument('--max-length', type=int, default=2048, metavar='N',
+                        help='context length in tokens (default: 2048)')
+    parser.add_argument('--batch-size', type=int, default=1, metavar='N',
+                        help='examples per batch per device (default: 1)')
+    parser.add_argument('--data', metavar='DIR',
+                        help='prepared directory; not opened (default in command: data/<stage>)')
+    parser.add_argument('--output', metavar='DIR',
+                        help='test output path, not created (default in command: runs/<stage>-plan-smoke)')
     parser.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
     if args.max_length < 2 or args.batch_size < 1:

@@ -75,9 +75,44 @@ export WANDB_PROJECT=lai-training  # PROJECT
 ./lai plan cpt --data data/cpt --max-length 128
 ```
 
-先原樣執行它印出的指令。這一步用新目錄存檔，不上傳 Hugging Face，也不開 W&B。看到 `summary.json` 的 `step: 1` 後，**用正式要跑的長度再規劃、再測一步**（預設 2048）。正式跑時換一個新的 `--output`，拿掉 `--max-steps 1`、`--gradient-accumulation 1` 和 `--validation-windows 2` 即恢復預設。要啟用備份或監控，再各自拿掉測試用的停用旗標。
+執行它印出的指令，確認 `summary.json` 顯示 `step: 1`。若正式訓練會用不同長度，先用新長度規劃並測一步。見[建議是怎麼選的](docs/multi-gpu.zh-TW.md#plan-before-training)。
 
-若每卡都放得下模型、目標是加速，可加 `--goal throughput` 讓工具考慮 DDP。工具不會偷偷換優化器，也不會自動開 CPU offload。見[建議是怎麼選的](docs/multi-gpu.zh-TW.md#plan-before-training)。
+#### 規劃參數：`./lai plan`
+
+把你**實際要用的模型、長度、每卡批次和優化器**交給 `plan`；這些都會影響顯存估算。如果推薦雙卡分層，輸出會顯示 `Recommended: Two-GPU layer split`，測試指令便會自帶 `--split-model`。不用在 `plan` 裡先選 `--split-model`、`--nproc` 或 `--fsdp2`。
+
+例如，已有多張卡、想看正式的 2048-token 設定是否適合用 DDP：
+
+```bash
+./lai plan cpt --data data/cpt --max-length 2048 --goal throughput
+```
+
+下面是 **`plan`** 收的完整選項，不是 `train`。終端機也可直接跑 `./lai plan --help`。
+
+| 參數 | 預設值 | 用途 |
+| --- | --- | --- |
+| `cpt` 或 `sft` | `cpt` | 選擇要新開的全量訓練階段。做 CPT 可省略。 |
+| `--data DIR` | `data/cpt` 或 `data/sft` | 把已準備好的資料路徑填進建議指令；工具不讀取該目錄。 |
+| `--output DIR` | `runs/cpt-plan-smoke` 或 `runs/sft-plan-smoke` | 指定測試用的輸出路徑。工具不建目錄，路徑已存在就加序號。 |
+| `--model MODEL` | 固定版 `Qwen/Qwen3.5-2B-Base` | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。 |
+| `--revision REF` | 預設模型的固定 commit | 指定 Hub commit、標籤或分支；本機權重不用填。 |
+| `--architecture {loopres,dense}` | `loopres` | 選所要估算的模型架構。 |
+| `--optimizer {adafactor,adamw,muon}` | `adafactor` | 指定估算及建議指令使用的優化器。只有選 `adamw` 才會考慮 FSDP2。 |
+| `--goal {fit,throughput}` | `fit` | 優先用較少的卡；選 `throughput` 才會在每張卡都放得下完整模型時考慮 DDP。 |
+| `--max-length N` | `2048` tokens | 用此長度估算。上方第一步的範例刻意縮到 `128`。 |
+| `--batch-size N` | 每卡 `1` 筆 | 每張卡每批處理的樣本數。 |
+| `--json` | 關閉 | 輸出機器可讀的 JSON，而非一般文字。 |
+| `-h`／`--help` | 關閉 | 只顯示說明，不探測 GPU。 |
+
+#### 啟動正式訓練：`./lai train`
+
+以這條指令為起點，沿用規劃工具建議的 GPU 選擇和多卡旗標。例如建議雙卡分層，就加 `--split-model`。長度、每卡批次和優化器用你測過的設定。
+
+```bash
+./lai train cpt --model Qwen/Qwen3.5-2B-Base \
+  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
+  --architecture loopres --data data/cpt --output runs/cpt-01 --epochs 1
+```
 
 | 常用參數 | 預設值 | 怎麼改 |
 | --- | --- | --- |
