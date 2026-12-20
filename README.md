@@ -21,36 +21,57 @@ curl -LsSf https://astral.sh/uv/0.13.15/install.sh | env UV_INSTALL_DIR="$HOME/.
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Clone Lai (or enter your existing checkout). Setup uses Python 3.12 in `.venv` and picks a PyTorch wheel supported by your NVIDIA driver, then installs the [required CUDA kernels](docs/attention.md). Run the last line in the same terminal so the environment stays active. Start training only after `GPU environment checks passed`.
+Clone Lai, or enter your existing checkout:
 
 ```bash
 git clone https://github.com/kyle0518/kai.git lai
 cd lai
-bash training/setup-uv.sh && source .venv/bin/activate && ./lai doctor
 ```
 
-#### Prebuild causal-conv1d to save setup time
+Choose one installation route. If you have a wheel, go straight to A. To build it on a separate machine, [prepare the wheel first](#build-causal-wheel), then use A. To do everything on this machine, use B.
 
-If there is no matching official wheel, CUDA setup compiles `causal-conv1d`. This can take a while. If you pay by the hour for a GPU, build the wheel first on a compatible Linux machine instead of waiting on the training machine.
+#### A. Install with a prebuilt wheel
 
-1. In a Lai checkout on the build machine, activate the same Python and CUDA PyTorch build you will use for training. With a compatible `nvcc` installed, run:
+Put the `.whl` and its corresponding `.whl.json` in `wheelhouse/` under the Lai checkout. `--causal-wheel` takes one `.whl` **file**, not a directory or the JSON file. If there is only one causal-conv1d wheel in the folder, run:
 
-   ```bash
-   python -m training.build_causal_conv1d_wheel --output wheelhouse
-   ```
+```bash
+bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
+```
 
-2. Save the resulting `.whl` and the matching `.whl.json` together on persistent storage, not in a temporary session folder. Copy both to `wheelhouse/` in the training checkout. Keep only the wheel for that machine in this folder; the JSON records the matching Python, PyTorch, CUDA, C++ ABI and checksum.
-3. Point setup at the exported wheel, then check that the GPU can actually use the kernels:
+If the folder contains multiple versions, pass the exact filename instead. Setup uses that wheel without rebuilding causal-conv1d; other dependencies still download normally.
 
-   ```bash
-   bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
-   source .venv/bin/activate
-   ./lai doctor --require-gdn-kernels
-   ```
+#### B. Install without a prebuilt wheel
 
-If CUDA PyTorch is already installed, use `./lai setup --causal-wheel wheelhouse/causal_conv1d-*.whl` instead. The other dependencies still install normally. You only need a full `--wheelhouse` of dependencies for [offline setup](docs/attention.md#prebuild-and-export-the-causal-conv1d-wheel).
+```bash
+bash training/setup-uv.sh
+```
 
-In a new terminal, return to the Lai directory and run `source .venv/bin/activate` again; there is no need to reinstall.
+Setup creates a Python 3.12 `.venv`, selects a PyTorch wheel for your NVIDIA driver, and installs the [required CUDA packages](docs/attention.md). If there is no matching official wheel, it builds causal-conv1d using local `nvcc`, which can take a while.
+
+#### Check the environment after either route
+
+Run this in the same terminal:
+
+```bash
+source .venv/bin/activate && ./lai doctor
+```
+
+Wait for `GPU environment checks passed` before training. To require working Gated DeltaNet kernels, run `./lai doctor --require-gdn-kernels` instead.
+
+**Kaggle Notebook:** Put `cd lai`, your chosen install command, and the check above in one `%%bash` cell. Separate `!` lines don't share `cd`, `source`, or `export PATH`. If you installed uv in a different cell, repeat the `export PATH` command above in the setup cell.
+
+In a new terminal, return to the Lai checkout and activate `.venv` again; there's no need to reinstall. If you're using an existing CUDA PyTorch environment, see [installation with `./lai setup`](docs/attention.md#prebuild-and-export-the-causal-conv1d-wheel).
+
+<a id="build-causal-wheel"></a>
+#### Prebuild a wheel on another machine
+
+On a Linux build machine, enter the Lai checkout and activate a Python and CUDA PyTorch environment matching the training machine. You also need a compatible `nvcc` and C++ compiler. You don't need to run full Lai setup on the build machine before exporting.
+
+```bash
+python -m training.build_causal_conv1d_wheel --output wheelhouse
+```
+
+Save the `.whl` and `.whl.json` together on storage that survives the session. The JSON records the Python, PyTorch, CUDA, C++ ABI, and wheel checksum. When you're ready to install, copy both files to the training checkout's `wheelhouse/` folder and follow A.
 
 **Optional: back up to Hugging Face.** Create a private model repo, authenticate with write access, then set the destination once per shell:
 
