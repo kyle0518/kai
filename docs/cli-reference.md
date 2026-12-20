@@ -36,14 +36,14 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 <a id="train"></a>
 ## Train: `./lai train`
 
-In a Jupyter or Kaggle notebook, `!./lai …` automatically uses clean progress text without ANSI cursor controls. With the kernel's Python, `training.cli.main([...])` updates a single inline display. To use the checkout's separate environment and still get live inline updates, call:
+In Jupyter or Kaggle, `!./lai plan …` prints the final recommendation without leaving progress logs in the cell. This shell form buffers milestones and prints them only if no recommendation is produced. To see live progress that disappears when the recommendation is ready, call `training.cli.main([...])` with the kernel's Python, or use the checkout's separate environment from a Python cell:
 
 ```python
 from training.progress_style import run_in_notebook
 run_in_notebook([".venv/bin/python", "lai", "plan", "cpt", "--data", "data/cpt"])
 ```
 
-The same wrapper supports `doctor` and `train`, including FSDP2 / DDP (rank 0 supplies progress). Use `--log-format json` for raw training logs. `metrics.jsonl` is unaffected.
+The same wrapper supports `doctor` and `train`, including FSDP2 / DDP (rank 0 supplies progress). Notebook shell commands for training use clean progress text without ANSI cursor controls. Use `--log-format json` for raw training logs. `metrics.jsonl` is unaffected.
 
 For a fresh full-weight CPT or SFT run, copy the planner's command. If you build the command yourself, specify a model and an output path. If the output directory already exists, a fresh run uses a new `run-NNNN/` child. When resuming or starting from an earlier stage, keep the recorded model source. To reuse an existing output with DDP or FSDP2, let Lai launch the workers. With an external `torchrun`, pass an unused output path.
 

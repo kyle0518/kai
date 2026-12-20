@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from . import cli, mp_pipeline, plan_benchmark, plan_training as plan, precision, qwen
+from . import cli, mp_pipeline, plan_benchmark, plan_training as plan, precision, progress_style, qwen
 from .plan_memory import Peak, Shape, fsdp_state
 
 ENTRY = Path(__file__).resolve().parents[1] / 'lai'
@@ -754,6 +754,92 @@ print('result-marker', flush=True)
         self.assertIn('2/2 timed updates', screen)
         self.assertNotIn('\x1b[36m', screen)
         self.assertEqual(screen.count('\n'), 1)
+
+    def test_public_plan_removes_success_progress_from_terminal_notebook_and_pipes(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        doc = dict(gpus=[], recommendation='single', spare_bytes=GIB, stage='cpt',
+                   recommended_usage='./lai train cpt --output runs/cpt-01')
+        def report(_args, _torch, *, progress):
+            progress.finish('CUDA fixture ready.')
+            progress.stage(2, 'Model shape', 'Reading test configuration')
+            progress.finish('Dimensions ready.')
+            return doc
+
+        for render in ('terminal', 'notebook-shell', 'pipe', 'notebook-kernel', 'notebook-relay', 'json'):
+            with self.subTest(render=render):
+                env = {'TERM': 'xterm', 'NO_COLOR': '1'}
+                if render == 'notebook-shell':
+                    env['KAGGLE_KERNEL_RUN_TYPE'] = 'Interactive'
+                if render == 'notebook-relay':
+                    env['LAI_NOTEBOOK_PROGRESS'] = 'events'
+                output = Terminal() if render in ('terminal', 'notebook-shell') else io.StringIO()
+                progress_messages = []
+                def display(value, *, display_id):
+                    progress_messages.append(('display', value))
+                    return SimpleNamespace(update=lambda x: progress_messages.append(('update', x)))
+                view = (progress_style.NotebookView(output, str, display)
+                        if render == 'notebook-kernel' else None)
+                with (patch.dict(os.environ, env, clear=True), patch.dict(sys.modules, {'torch': SimpleNamespace()}),
+                      redirect_stdout(output), redirect_stderr(output),
+                      patch.object(progress_style, 'notebook_view', return_value=view),
+                      patch.object(plan, 'report', side_effect=report)):
+                    if render != 'json':
+                        print('Earlier output')
+                    cli.main(['plan', '--no-benchmark', *(['--json'] if render == 'json' else [])])
+
+                text = output.getvalue()
+                if render == 'json':
+                    self.assertEqual(json.loads(text), doc)
+                    continue
+                if render == 'terminal':
+                    self.assertIn('Plan [1/4]', text)
+                    self.assertIn('Dimensions ready.', text)
+                    earlier, rest = text.split('\n', 1)
+                    self.assertNotIn('\n', rest.split('Recommended usage:', 1)[0])
+                    self.assertTrue(rest.split('\r\x1b[2K')[-1].startswith('Recommended usage:'))
+                    self.assertEqual(earlier, 'Earlier output')
+                elif render == 'notebook-relay':
+                    sink = io.StringIO()
+                    relay = progress_style.NotebookView(sink, str, display)
+                    for line in text.splitlines(keepends=True):
+                        relay.relay(line)
+                    text = sink.getvalue()
+                if render != 'terminal':
+                    self.assertTrue(text.startswith('Earlier output\nRecommended usage:\n'))
+                    self.assertNotIn('Dimensions ready.', text)
+                    self.assertNotIn('\x1b', text)
+                    self.assertNotIn(progress_style.NOTEBOOK_PREFIX, text)
+                if render.startswith('notebook-') and render != 'notebook-shell':
+                    self.assertEqual([kind for kind, _ in progress_messages].count('display'), 1)
+                    self.assertIn('Dimensions ready.', progress_messages[-2][1])
+                    self.assertEqual(progress_messages[-1], ('update', ''))
+
+    def test_public_plan_keeps_buffered_notes_when_there_is_no_recommendation(self):
+        for error in (False, True):
+            with self.subTest(error=error):
+                def report(_args, _torch, *, progress):
+                    progress.finish('CUDA milestone.')
+                    if error:
+                        raise ValueError('configuration fixture failed')
+                    return dict(gpus=[], recommendation=None, reason='No GPU fits.', optimizer='auto')
+                output = io.StringIO()
+                with (patch.dict(os.environ, {'KAGGLE_KERNEL_RUN_TYPE': 'Interactive'}, clear=True),
+                      patch.dict(sys.modules, {'torch': SimpleNamespace()}), redirect_stdout(output),
+                      redirect_stderr(output), patch.object(plan, 'report', side_effect=report),
+                      patch.object(progress_style, 'notebook_view', return_value=None)):
+                    if error:
+                        with self.assertRaises(SystemExit):
+                            cli.main(['plan', '--no-benchmark'])
+                    else:
+                        cli.main(['plan', '--no-benchmark'])
+                text = output.getvalue()
+                self.assertIn('CUDA milestone.', text)
+                self.assertIn('configuration fixture failed' if error else 'No GPU fits.', text)
+                self.assertNotIn('Recommended usage:', text)
+                self.assertNotIn('\x1b', text)
 
     def test_default_display_leads_with_the_command_and_details_are_optional(self):
         doc = dict(gpus=[dict(index=0, name='test', free=3*GIB, total=4*GIB)], recommendation='single',

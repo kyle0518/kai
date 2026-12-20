@@ -57,7 +57,10 @@ class NotebookView:
             except Exception:
                 # Display errors must not stop a running job.
                 self.display = None
-        print(line, file=self.stream, flush=True)
+        # A plain-text fallback cannot remove a printed plan progress line.
+        # Keep the final report and errors readable even without a display.
+        if channel != 'plan':
+            print(line, file=self.stream, flush=True)
 
     def relay(self, raw):
         if raw.startswith(NOTEBOOK_PREFIX):
@@ -144,9 +147,9 @@ class ProgressStyle:
 
 
 class CommandProgress:
-    """A single live terminal row, with plain milestones when redirected."""
+    """A single live row; transient commands retain plain milestones only on failure."""
 
-    def __init__(self, command, stages, *, enabled=True, stream=None):
+    def __init__(self, command, stages, *, enabled=True, stream=None, transient=False):
         self.stream = sys.stderr if stream is None else stream
         self.enabled = enabled
         self.view = notebook_view(self.stream) if enabled and not notebook_events() else None
@@ -158,12 +161,26 @@ class CommandProgress:
         self.stages = stages
         self.label = self.short_label = command
         self.active = False
+        self.transient = enabled and transient
+        self.milestones = [] if self.transient and not self.notebook else None
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_exc):
         self.clear()
+        if self.milestones:
+            print('\n'.join(self.milestones), file=self.stream, flush=True)
+
+    def dismiss(self):
+        """Remove this command's progress, without clearing other terminal/cell output."""
+        self.clear()
+        if self.milestones is not None:
+            self.milestones.clear()
+        if self.transient and self.notebook:
+            # Reuse our display ID to blank only the progress output. The empty
+            # text is also compatible with existing notebook relay clients.
+            progress_update(self.stream, self.view, self.command.lower(), '')
 
     def clear(self):
         if self.active:
@@ -190,13 +207,18 @@ class CommandProgress:
             self.stream.write('\r\x1b[2K' + self.style.accent(line))
             self.stream.flush()
             self.active = True
-        else:
+        elif not self.transient:
             print(line, file=self.stream, flush=True)
 
     def finish(self, detail, *, status='OK', count=None, stage=None):
         if stage is not None:
             self._stage(*stage)
-        if self.enabled:
+        if self.transient:
+            detail = f'[{status}] {detail}'
+            if self.milestones is not None:
+                self.milestones.append(self._line(detail, count, self._columns()))
+            self.update(detail, count=count)
+        elif self.enabled:
             self.clear()
             line = self._line(f'{self.style.accent(f"[{status}]")} {detail}', count, self._columns())
             if self.notebook:

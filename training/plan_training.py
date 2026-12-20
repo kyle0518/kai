@@ -921,7 +921,7 @@ def main(argv=None):
     if (args.max_length is not None and args.max_length < 2) or args.batch_size < 1:
         parser.error('--max-length must be at least 2 and --batch-size must be positive')
     stages = 5 if not args.no_benchmark and plan_eta.has_training_file(args) else 4
-    with CommandProgress('Plan', stages, enabled=not args.json) as progress:
+    with CommandProgress('Plan', stages, enabled=not args.json, transient=True) as progress:
         progress.stage(1, 'Python & CUDA', 'Importing PyTorch')
         try:
             import torch
@@ -933,6 +933,8 @@ def main(argv=None):
         except (ImportError, OSError, RuntimeError, ValueError) as error:
             progress.finish('Could not prepare a training plan.', status='FAIL')
             parser.exit(1, f'Could not estimate training memory: {error}\n')
+        if result.get('recommendation'):
+            progress.dismiss()
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:

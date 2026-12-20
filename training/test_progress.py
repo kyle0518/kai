@@ -250,6 +250,8 @@ class ProgressTests(unittest.TestCase):
         def error(*_a, **_kw):
             raise RuntimeError('display unavailable')
         view = progress_style.NotebookView(out, str, error)
+        view.update('plan', 'progress that would persist as text')
+        view.update('plan', '')
         view.update('training', 'still training')
         view.update('training', 'finished')
         self.assertEqual(out.getvalue(), 'still training\nfinished\n')
