@@ -94,6 +94,17 @@ class DocumentTokenTests(unittest.TestCase):
             self.assertGreater(train.supervised, 0)
             self.assertEqual(len(valid), 4)
 
+    def test_overwriting_cpt_rebuilds_or_removes_the_previous_token_artifact(self):
+        self.create()
+        before = cpt_tokens.inspect(self.data)[1]['split_manifest_sha256']
+        prepare_stage.prepare('cpt', self.data, [self.src], tokenizer=str(self.model),
+                              seed=123, overwrite=True)
+        after = cpt_tokens.inspect(self.data)[1]['split_manifest_sha256']
+        self.assertNotEqual(before, after)
+        prepare_stage.prepare('cpt', self.data, [self.src], overwrite=True)
+        self.assertIsNone(cpt_tokens.inspect(self.data))
+        self.assertEqual({p.name for p in self.data.iterdir()}, {'manifest.json', 'train.jsonl', 'validation.jsonl'})
+
     def test_wrong_tokenizer_or_same_size_corruption_errors(self):
         self.create()
         alternate = self.root / 'alternate'

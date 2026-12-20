@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import unicodedata
 
 from evaluation.benchmarks.sft import reserved_turns
-from . import prep_workers
+from . import prep_workers, prepared_output
 from .data_progress import DataProgress, add_progress_option
 from .data_preview import add_preview_option, show_previews
 from .zh_tw import HAN, SIMPLIFIED
@@ -339,9 +339,15 @@ def verify(folder, *, jobs=None, progress=False):
 
 def prepare(args, *, progress=False):
     out = args.output
-    if out.exists():
-        raise FileExistsError('Choose a new output directory: ' + str(out))
+    overwrite = getattr(args, 'overwrite', False)
+    schema = 'lai-chat-sft-v1'
+    files = {'manifest.json', 'train.jsonl', 'validation.jsonl', 'candidates.jsonl'}
     paths = args.input or ([args.tw_instruct] if args.tw_instruct else [SEED])
+    protected = [*paths]
+    if args.max_length and Path(args.tokenizer).is_dir():
+        protected.append(args.tokenizer)
+    prepared_output.check_inputs(out, protected, directory=True)
+    prepared_output.check_split(out, overwrite, schema, files, {})
     review = bool(args.tw_instruct or (args.input and not args.reviewed))
     length_batch = None
     if args.max_length:
@@ -366,7 +372,7 @@ def prepare(args, *, progress=False):
                                         revision=qwen.revision_for(args.tokenizer),
                                         template_sha256=hashlib.sha256(tok.chat_template.encode()).hexdigest())
     parts = dict(candidates=rows) if review else split(rows, args.seed, args.validation_fraction)
-    manifest.update(schema='lai-chat-sft-v1', review_required=review, files={},
+    manifest.update(schema=schema, review_required=review, files={},
                     validation_fraction=None if review else args.validation_fraction,
                     pipeline_sha256=file_hash(Path(__file__)), script_markers=''.join(sorted(SIMPLIFIED)))
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -384,7 +390,7 @@ def prepare(args, *, progress=False):
         (stage / 'manifest.json').write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + '\n', encoding='utf-8')
         verify(stage, jobs=getattr(args, 'jobs', None), progress=progress)
-        stage.rename(out)
+        prepared_output.publish_split(stage, out, overwrite, schema, files, {})
     return manifest
 
 
@@ -395,6 +401,7 @@ def main(argv=None):
     mode.add_argument('--tw-instruct', type=Path, help='pinned sample_500k.jsonl, candidate review only')
     mode.add_argument('--check', action='store_true', help='verify an existing output')
     p.add_argument('--output', type=Path, default=DEFAULT_OUTPUT)
+    p.add_argument('--overwrite', action='store_true', help='replace an existing Lai dialogue split')
     p.add_argument('--accept-cc-by-nc-sa-4.0', dest='accept_tw', action='store_true')
     p.add_argument('--reviewed', action='store_true', help='--input rows were reviewed for safety and quality')
     p.add_argument('--sample-size', type=int, help='sample this many raw rows per file before filtering')
@@ -407,6 +414,8 @@ def main(argv=None):
     add_preview_option(p)
     args = p.parse_args(argv)
     prep_workers.check_jobs(p, args.jobs)
+    if args.overwrite and args.check:
+        p.error('--overwrite is for rebuilding, not --check')
     if not 0 < args.validation_fraction < 1:
         p.error('--validation-fraction must be between 0 and 1')
     if args.sample_size is not None and args.sample_size < 1:
@@ -417,8 +426,11 @@ def main(argv=None):
         p.error('--tw-instruct requires --sample-size and --accept-cc-by-nc-sa-4.0')
     if args.reviewed and not args.input:
         p.error('--reviewed applies only to --input')
-    manifest = (verify(args.output, jobs=args.jobs, progress=not args.no_progress) if args.check else
-                prepare(args, progress=not args.no_progress))
+    try:
+        manifest = (verify(args.output, jobs=args.jobs, progress=not args.no_progress) if args.check else
+                    prepare(args, progress=not args.no_progress))
+    except OSError as exc:
+        p.error(str(exc))
     print(json.dumps(dict(counts=manifest['counts'], files=manifest['files']), ensure_ascii=False))
     if manifest['review_required']:
         print('Review candidates.jsonl before preparing training splits. No train files written.')

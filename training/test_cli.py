@@ -104,12 +104,23 @@ class EntryTests(unittest.TestCase):
                 self.assertIn(reason, result.stderr)
                 self.assertNotIn('Traceback', result.stderr)
 
-    def test_prepare_only_uses_caller_paths_and_never_overwrites(self):
+    def test_prepare_only_rebuilds_when_explicitly_requested(self):
         self.command('prepare', 'cpt', '--smoke', '--output', 'my split')
         self.command('prepare', 'cpt', '--check', '--output', 'my split')
         manifest = json.loads((self.work / 'my split/manifest.json').read_text())
         self.assertGreater(manifest['files']['train']['rows'], 0)
-        self.command('prepare', 'cpt', '--smoke', '--output', 'my split', success=False)
+        cmd = ('prepare', 'cpt', '--smoke', '--output', 'my split')
+        failed = self.command(*cmd, success=False)
+        self.assertEqual(failed.returncode, 2)
+        self.assertIn('--check', failed.stderr)
+        self.assertIn('--overwrite', failed.stderr)
+        self.assertNotIn('Traceback', failed.stderr)
+        self.assertEqual(json.loads((self.work / 'my split/manifest.json').read_text()), manifest)
+        result = self.command(*cmd, '--seed', 73, '--overwrite', '--preview', '1')
+        self.assertIn('train.jsonl', result.stderr)
+        self.assertEqual(json.loads((self.work / 'my split/manifest.json').read_text())['seed'], 73)
+        self.command('prepare', 'cpt', '--check', '--overwrite', '--output', 'my split', success=False)
+        self.command('prepare', 'cpt', '--check', '--output', 'my split')
 
     def test_clean_requires_an_explicit_txt_folder(self):
         ignored = self.work / 'data/zh-tw/raw'
@@ -130,6 +141,14 @@ class EntryTests(unittest.TestCase):
         rows = [json.loads(line) for line in output.read_text(encoding='utf-8').splitlines()]
         self.assertEqual([row['doc_id'] for row in rows], ['選定來源'])
         self.command('clean', '--check', '--output', str(output))
+        failed = self.command('clean', '--input', picked, '--output', output, success=False)
+        self.assertIn('--overwrite', failed.stderr)
+        self.assertIn('--check', failed.stderr)
+        self.assertNotIn('Traceback', failed.stderr)
+        (picked / '選定來源.txt').write_text(text.replace('清晨', '傍晚'), encoding='utf-8')
+        self.command('clean', '--input', picked, '--output', output, '--overwrite')
+        self.assertIn('傍晚', output.read_text(encoding='utf-8'))
+        self.command('clean', '--check', '--output', output)
 
     def test_clean_prunes_environment_folders_and_reports_absolute_conflicts(self):
         picked = self.work / '語料庫'

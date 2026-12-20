@@ -69,6 +69,8 @@ Split the cleaned corpus. Keep any source and permission records separately.
 
 Data preparation shows progress in the terminal. Use `--no-progress` with `./lai clean` or `./lai prepare` to hide it. Add `--preview` to see the first two examples from each output file as short excerpts when the command finishes, or `--preview 1` to see one. To preview an existing output, use `--check --output PATH --preview`.
 
+Existing outputs are protected by default. Add `--overwrite` to rebuild them at the same path, or use a different output path to keep both versions.
+
 ### 3. Check your GPU and start LoopRes training
 
 Run the planner against your prepared data path. It checks the CUDA GPUs that are actually visible and their free memory, then prints one recommended layout and a ready-to-copy training command. The default is the pinned Qwen3.5-2B-Base with LoopRes and Adafactor. Planning does not open your data, download model weights, or start training.

@@ -5,6 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from . import prepare_stage as stage
 
@@ -34,6 +35,46 @@ class PrepareStageTests(unittest.TestCase):
             (out / 'train.jsonl').write_text('bad\n')
             with self.assertRaisesRegex(ValueError, 'Checksum'):
                 stage.verify(out, name)
+
+    def test_overwrite_replaces_validated_splits_and_leaves_other_data_alone(self):
+        for name in stage.SCHEMA:
+            with self.subTest(stage=name):
+                out = self.root / name
+                stage.prepare(name, out)
+                before = {p.name: p.read_bytes() for p in out.iterdir()}
+                self.write(stage.SEEDS[name][:1])
+                with self.assertRaisesRegex(ValueError, 'two usable'):
+                    stage.prepare(name, out, [self.source], overwrite=True)
+                self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, before)
+
+                extra = out / 'notes.txt'
+                extra.write_text('keep this')
+                with self.assertRaisesRegex(FileExistsError, 'unrelated'):
+                    stage.prepare(name, out, overwrite=True)
+                self.assertEqual(extra.read_text(), 'keep this')
+                extra.unlink()
+                with self.assertRaisesRegex(FileExistsError, 'replace an input'):
+                    stage.prepare(name, out, [out / 'train.jsonl'], overwrite=True)
+                with self.assertRaisesRegex(FileExistsError, 'not an existing'):
+                    stage.prepare('cpt' if name == 'rl' else 'rl', out, overwrite=True)
+                self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, before)
+                stage.prepare(name, out, seed=11, overwrite=True)
+                self.assertEqual(stage.verify(out, name)['seed'], 11)
+
+    def test_overwrite_restores_previous_split_if_publication_fails(self):
+        stage.prepare('cpt', self.output)
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        rename = Path.rename
+
+        def fail_to_publish(src, dst):
+            if src.name == 'ready':
+                raise OSError('injected publication error')
+            return rename(src, dst)
+
+        with patch.object(Path, 'rename', fail_to_publish), self.assertRaisesRegex(OSError, 'injected'):
+            stage.prepare('cpt', self.output, seed=11, overwrite=True)
+        self.assertEqual({p.name: p.read_bytes() for p in self.output.iterdir()}, before)
+        self.assertFalse(list(self.root.glob('.lai-previous-*')))
 
     def test_group_leakage_and_cleaning(self):
         a, b, c, d, *_ = stage.SEEDS['cpt']

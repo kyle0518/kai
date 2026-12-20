@@ -2,7 +2,9 @@
 
 [Home](../README.md) · **English** · [繁體中文](data-formats.zh-TW.md)
 
-All inputs below are your own local files. No dataset upload is required. Each split is a new directory with `train.jsonl`, `validation.jsonl` and `manifest.json`. Keep independent sources on opposite sides; documents or prompts from the same family belong together. Keep source, version, and permission records separately.
+All inputs below are your own local files. No dataset upload is required. Each split directory contains `train.jsonl`, `validation.jsonl` and `manifest.json`. Keep independent sources on opposite sides; documents or prompts from the same family belong together. Keep source, version, and permission records separately.
+
+`--check` reads an existing output without modifying it. Add `--overwrite` to rerun cleaning or replace an existing prepared split from the same stage. The tool refuses to replace a directory with unrelated files. Keep the old data in a separate location if you need it to resume a previous run.
 
 | Stage | Input |
 |---|---|

@@ -44,7 +44,7 @@ Lai 是一套可重現的研究訓練流程，目標是改善小型語言模型�
 - Codespaces：[開發容器](../.devcontainer/devcontainer.json) 會裝輕量 CLI 並跑離線測試，終端機先 `source .venv/bin/activate`
 - 本機：Python 3.12 環境
 
-先登入 [Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md)。帳號不用寫進指令：下方可從 `~/.kaggle/credentials.json` 取使用者名稱，存到 `~/.lai.env`，每個區塊開頭 `source` 它。若該檔沒有 `username`，自行在 `~/.lai.env` 寫入 `U=你的Kaggle帳號`，不要寫 API token。Kaggle 帳號不一定等於 GitHub 帳號。`prepare_stage` 的輸出目錄必須是新的；`build` 與 `stage-data` 可以重跑同一個目錄覆蓋。
+先登入 [Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md)。帳號不用寫進指令：下方可從 `~/.kaggle/credentials.json` 取使用者名稱，存到 `~/.lai.env`，每個區塊開頭 `source` 它。若該檔沒有 `username`，自行在 `~/.lai.env` 寫入 `U=你的Kaggle帳號`，不要寫 API token。Kaggle 帳號不一定等於 GitHub 帳號。`prepare_stage` 預設保護既有產物；要重建同階段的產物可加 `--overwrite`。一般的 `build` 與 `stage-data` 可以重跑同一個由工具產出的目錄。
 
 ```bash
 python3 -m pip install -r training/requirements-cli.txt  # Codespaces 已安裝可略過

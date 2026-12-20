@@ -69,6 +69,8 @@ export WANDB_PROJECT=lai-training  # PROJECT
 
 清理和切分資料時會顯示處理進度。想關掉時，在 `./lai clean` 或 `./lai prepare` 加 `--no-progress`。加 `--preview` 可在完成後預覽每個輸出檔的前兩筆節錄；想只看一筆就用 `--preview 1`。已經產出資料的話，可用 `--check --output PATH --preview` 重看。
 
+預設不會覆蓋已有產物。要在原路徑重建就加 `--overwrite`；要保留新舊兩份，就換一個輸出路徑。
+
 ### 3. 先用工具看建議，再開始 LoopRes 訓練
 
 把上一步切好的資料路徑交給工具。它會讀取實際可見的 CUDA GPU 和剩餘顯存，列出一個推薦模式，再印出可直接複製的訓練指令。預設為固定版 Qwen3.5-2B-Base、LoopRes 和 Adafactor；規劃階段不讀語料、不下載模型權重，也不啟動訓練。

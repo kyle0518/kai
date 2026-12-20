@@ -38,12 +38,31 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(meta['counts'], dict(sampled=64, accepted=64))
         self.assertEqual([meta['files'][k]['rows'] for k in ('train', 'validation')], [58, 6])
         self.assertEqual(prep.verify(self.cli('again')), meta)
-        with self.assertRaises(FileExistsError):
+        with self.assertRaises(SystemExit):
             self.cli('splits')
         with (folder / 'train.jsonl').open('ab') as stream:
             stream.write(b' ')
         with self.assertRaisesRegex(ValueError, 'Checksum'):
             prep.verify(folder)
+
+    def test_overwrite_switches_review_mode_without_stale_training_files(self):
+        from . import cli
+        out = self.root / 'reused'
+        source = self.source([pair('在車站等車'), pair('週末去市場'), pair('要怎麼還書')])
+        for stage in ('sft', 'qat'):
+            with self.subTest(stage=stage), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                args = ['prepare', stage, '--input', str(source), '--output', str(out)]
+                cli.main([*args, '--reviewed', '--overwrite'])
+                self.assertFalse(prep.verify(out)['review_required'])
+                self.assertTrue((out / 'train.jsonl').is_file())
+                cli.main([*args, '--overwrite'])
+                self.assertTrue(prep.verify(out)['review_required'])
+                self.assertEqual({p.name for p in out.iterdir()}, {'manifest.json', 'candidates.jsonl'})
+                candidates = out / 'candidates.jsonl'
+                with self.assertRaises(SystemExit):
+                    cli.main(['prepare', stage, '--input', str(candidates), '--reviewed', '--output',
+                              str(out), '--overwrite'])
+                self.assertTrue(candidates.is_file())
 
     def test_roles_compatibility_and_script_checks(self):
         row = dict(conversations=[{'from':'system', 'value':'精簡'},

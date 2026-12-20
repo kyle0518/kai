@@ -13,7 +13,7 @@ import re
 from tempfile import NamedTemporaryFile
 import unicodedata
 
-from . import prep_workers
+from . import prep_workers, prepared_output
 from .data_progress import DataProgress, add_progress_option
 from .data_preview import add_preview_option, show_previews
 from .prepare_sft import CONTROL, PRIVATE, digest, file_hash
@@ -170,16 +170,23 @@ def clean_source(path, *, cache=None, policy=None, **kwargs):
 
 
 def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
-          rules=(), rule_files=(), jobs=None, cache=None, progress=False):
+          rules=(), rule_files=(), jobs=None, cache=None, progress=False,
+          overwrite=False, manifest=None):
     input_dir, output = Path(input_dir), Path(output)
     if not input_dir.is_dir():
         raise FileNotFoundError(f'No such input directory: {input_dir}')
-    if output.exists() or output.is_symlink():
-        raise FileExistsError(f'Choose a new output file: {output}')
+    prepared_output.check_file(output, overwrite)
+    if manifest is not None:
+        prepared_output.check_file(manifest, overwrite)
+        prepared_output.check_inputs(manifest, [output])
     sources = sorted(txt_sources(input_dir))
     if not sources:
         raise ValueError(f'No .txt files under {input_dir.absolute()} '
                          '(environment and cache directories are skipped)')
+    protected = [*sources, *rule_files]
+    prepared_output.check_inputs(output, protected)
+    if manifest is not None:
+        prepared_output.check_inputs(manifest, protected)
     by_stem = {}
     for path in sources:
         by_stem.setdefault(path.stem, []).append(path)
@@ -191,7 +198,6 @@ def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
             lines.extend(f'    {path.absolute()}' for path in paths)
         lines.append('Rename the conflicting files or move unwanted copies outside --input.')
         raise ValueError('\n'.join(lines))
-    output.parent.mkdir(parents=True, exist_ok=True)
     totals, rows, dropped = Counter(), Counter(), []
     chars = tokens = 0
     policy = None
@@ -206,30 +212,34 @@ def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
     sizes = {path: path.stat().st_size for path in sources}
     workers = min(len(sources), prep_workers.select(jobs, sum(sizes.values())))
     results = prep_workers.ordered(work, sources, workers, size_of=sizes.__getitem__, rows=1)
-    with (output.open('x', encoding='utf-8') as dest,
-          DataProgress('Clean | TXT files', len(sources), unit='files', enabled=progress) as meter):
-        for path, text, counters, verdict in meter.steps(results):
-            totals.update(counters)
-            totals[verdict] += 1
-            if verdict != 'accepted':
-                dropped.append(dict(file=path.name, reason=verdict, **dict(counters)))
-                continue
-            # One source file is one family, so the validation split cannot share it with train.
-            row = dict(doc_id=path.stem, family_id=path.stem,
-                       source=str(path.relative_to(input_dir)),
-                       paragraphs=text.count('\n') + 1, chars=len(text),
-                       tokens=estimate_tokens(text), text=text)
-            dest.write(json.dumps(row, ensure_ascii=False) + '\n')
-            rows[verdict] += 1
-            chars += row['chars']
-            tokens += row['tokens']
-    report = dict(input=str(input_dir), output=str(output), files=len(sources),
-                  documents=rows['accepted'], dropped=dropped,
-                  reasons={k: v for k, v in sorted(totals.items())},
-                  rules=[dict(file=Path(f).name, path=str(Path(f).resolve()), sha256=file_hash(Path(f)))
-                         for f in rule_files],
-                  chars=chars, tokens=tokens,
-                  output_sha256=file_hash(output))
+    with prepared_output.staged_file(output, overwrite) as part:
+        with (part.open('w', encoding='utf-8') as dest,
+              DataProgress('Clean | TXT files', len(sources), unit='files', enabled=progress) as meter):
+            for path, text, counters, verdict in meter.steps(results):
+                totals.update(counters)
+                totals[verdict] += 1
+                if verdict != 'accepted':
+                    dropped.append(dict(file=path.name, reason=verdict, **dict(counters)))
+                    continue
+                # One source file is one family, so the validation split cannot share it with train.
+                row = dict(doc_id=path.stem, family_id=path.stem,
+                           source=str(path.relative_to(input_dir)),
+                           paragraphs=text.count('\n') + 1, chars=len(text),
+                           tokens=estimate_tokens(text), text=text)
+                dest.write(json.dumps(row, ensure_ascii=False) + '\n')
+                rows[verdict] += 1
+                chars += row['chars']
+                tokens += row['tokens']
+        report = dict(input=str(input_dir), output=str(output), files=len(sources),
+                      documents=rows['accepted'], dropped=dropped,
+                      reasons={k: v for k, v in sorted(totals.items())},
+                      rules=[dict(file=Path(f).name, path=str(Path(f).resolve()), sha256=file_hash(Path(f)))
+                             for f in rule_files],
+                      chars=chars, tokens=tokens,
+                      output_sha256=file_hash(part))
+    if manifest is not None:
+        with prepared_output.staged_file(manifest, overwrite) as part:
+            part.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     return report
 
 
@@ -292,7 +302,7 @@ def main(argv=None):
     p.add_argument('--input', type=Path, metavar='TXT_DIR',
                    help='required when cleaning: recursively search your .txt folder, '
                         'skipping environment and cache directories such as .venv and .git')
-    p.add_argument('--output', type=Path, help='new JSONL file to write')
+    p.add_argument('--output', type=Path, help='JSONL file to write')
     p.add_argument('--manifest', type=Path,
                    help='manifest to write after a build, or to read back with --check')
     p.add_argument('--rules', type=Path, action='append',
@@ -303,7 +313,9 @@ def main(argv=None):
     p.add_argument('--dedup-min', type=int, default=45,
                    help='drop exact repeats of paragraphs at least this long')
     p.add_argument('--min-paragraphs', type=int, default=3)
-    p.add_argument('--check', action='store_true', help='verify an existing output instead of building')
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--check', action='store_true', help='verify an existing output instead of building')
+    mode.add_argument('--overwrite', action='store_true', help='replace existing output and manifest files')
     from . import data_cache
 
     data_cache.add_options(p)
@@ -336,11 +348,9 @@ def main(argv=None):
                        dedup_min=args.dedup_min, min_paragraphs=args.min_paragraphs,
                        rules=rules, rule_files=files, jobs=args.jobs,
                        cache=cache / 'clean-v1' if cache is not None else None,
-                       progress=not args.no_progress)
-    except (ValueError, FileNotFoundError) as exc:
+                       progress=not args.no_progress, overwrite=args.overwrite, manifest=args.manifest)
+    except (ValueError, OSError) as exc:
         p.error(str(exc))
-    if args.manifest:
-        args.manifest.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     print(json.dumps({k: report[k] for k in ('files', 'documents', 'chars', 'tokens', 'reasons')},
                      ensure_ascii=False))
     if report['dropped']:

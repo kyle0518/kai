@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unicodedata
 
-from . import prepare_sft as audit, prep_workers
+from . import prepare_sft as audit, prep_workers, prepared_output
 from .data_progress import DataProgress, add_progress_option
 from .data_preview import add_preview_option, show_previews
 from .zh_tw import HAN, SIMPLIFIED
@@ -246,7 +246,7 @@ def hold_out(groups, weight, *, fraction=None, budget=None, keep=None):
 
 
 def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, budget=None, jobs=None,
-            tokenizer=None, revision=None, progress=False):
+            tokenizer=None, revision=None, progress=False, overwrite=False):
     if (tokenizer is not None and stage != 'cpt') or (revision is not None and tokenizer is None):
         raise ValueError('CPT --tokenizer is required to prepare token IDs or use --revision')
     if fraction is not None and not 0 < fraction < 1:
@@ -255,8 +255,19 @@ def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, bu
         budget = DEFAULT_VALIDATION_TOKENS
     if budget is not None and budget < 1:
         raise ValueError('Expected a positive validation token budget')
-    if output.exists() or output.is_symlink():
-        raise FileExistsError(f'Choose a new output: {output}')
+    files = {'manifest.json', 'train.jsonl', 'validation.jsonl'}
+    nested = {}
+    if stage == 'cpt':
+        from . import cpt_tokens
+
+        token_files = (cpt_tokens.MANIFEST, *cpt_tokens.FILES)
+        nested[cpt_tokens.SUBDIR] = token_files
+        files.update(cpt_tokens.PREFIX + name for name in token_files)
+    protected = list(inputs or ())
+    if tokenizer and Path(tokenizer).is_dir():
+        protected.append(tokenizer)
+    prepared_output.check_inputs(output, protected, directory=True)
+    prepared_output.check_split(output, overwrite, SCHEMA[stage], files, nested)
     output.parent.mkdir(parents=True, exist_ok=True)
     reserved = audit.Holdout()
     # Named so a killed run leaves something recognisable next to --output.
@@ -305,7 +316,7 @@ def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, bu
             from . import cpt_tokens
 
             cpt_tokens.build(folder, tokenizer, revision, verified=manifest, progress=progress)
-        folder.rename(output)
+        prepared_output.publish_split(folder, output, overwrite, SCHEMA[stage], files, nested)
     return manifest
 
 
@@ -316,7 +327,8 @@ def main(argv=None):
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument('--input', type=Path, nargs='+')
     mode.add_argument('--smoke', action='store_true', help='use tiny synthetic data for plumbing only')
-    mode.add_argument('--check', action='store_true')
+    mode.add_argument('--check', action='store_true', help='verify an existing output without changing it')
+    p.add_argument('--overwrite', action='store_true', help='replace an existing Lai split for this stage')
     mode.add_argument('--tokenize-existing', action='store_true',
                       help='CPT only: append whole-document tokens to an audited split')
     p.add_argument('--tokenizer', help='CPT only: local tokenizer snapshot or Hugging Face model ID')
@@ -334,6 +346,8 @@ def main(argv=None):
     add_preview_option(p)
     args = p.parse_args(argv)
     prep_workers.check_jobs(p, args.jobs)
+    if args.overwrite and (args.check or args.tokenize_existing):
+        p.error('--overwrite is for rebuilding, not --check or --tokenize-existing')
     if args.stage != 'cpt' and (args.tokenizer or args.revision or args.tokenize_existing):
         p.error('Portable tokenizer preparation is only for CPT')
     if (args.revision or args.tokenize_existing) and not args.tokenizer:
@@ -360,7 +374,8 @@ def main(argv=None):
         else:
             manifest = prepare(args.stage, args.output, args.input, fraction=args.validation_fraction,
                                seed=args.seed, keep=prior, budget=budget, jobs=args.jobs,
-                               tokenizer=args.tokenizer, revision=args.revision, progress=progress)
+                               tokenizer=args.tokenizer, revision=args.revision, progress=progress,
+                               overwrite=args.overwrite)
             if args.tokenizer:
                 from . import cpt_tokens
 

@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from . import clean_text
 
@@ -182,6 +183,27 @@ class BuildTests(unittest.TestCase):
         for name in ('戊.txt', 'nested/戊.txt', 'nested/deeper/戊.txt', '己.txt', 'nested/己.txt'):
             self.assertIn(str(self.raw / name), str(caught.exception))
         self.assertFalse((self.root / 'out.jsonl').exists())
+
+    def test_overwrite_preserves_the_old_file_on_failure_and_protects_raw_input(self):
+        paragraphs = ['一段正文。', '第二段正文。', '第三段正文。']
+        self.doc('甲.txt', paragraphs)
+        self.doc('乙.txt', paragraphs)
+        self.build()
+        target = self.root / 'out.jsonl'
+        before = target.read_bytes()
+        clean = clean_text.clean_source
+
+        def break_second_doc(path, **kwargs):
+            if path.name == '乙.txt':
+                raise OSError('injected read failure')
+            return clean(path, **kwargs)
+
+        with patch.object(clean_text, 'clean_source', break_second_doc), self.assertRaisesRegex(OSError, 'injected'):
+            clean_text.build(self.raw, target, overwrite=True, jobs=1)
+        self.assertEqual(target.read_bytes(), before)
+        self.assertFalse(list(self.root.glob('.lai-data-*')))
+        with self.assertRaisesRegex(FileExistsError, 'replace an input'):
+            clean_text.build(self.raw, self.raw / '乙.txt', overwrite=True)
 
     def test_only_environment_directory_names_are_excluded_at_every_depth(self):
         paragraphs = ['一段正文。', '第二段正文。', '第三段正文。']
