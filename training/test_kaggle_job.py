@@ -157,9 +157,9 @@ class KaggleJobTests(unittest.TestCase):
         self.assertEqual(record['training']['step'], 1)
         self.assertGreater(record['training']['supervised_tokens_this_run'], 0)
         self.assertEqual([c[2] for c in commands],
-                         ['training.prepare_sft', 'training.prepare_sft',
-                          'training.progress', 'training.progress', 'evaluation.sft'])
-        self.assertEqual([c[3] for c in commands if c[2] == 'training.progress'], ['sft', 'sft'])
+                         ['training.prepare_sft', 'training.progress', 'evaluation.sft'])
+        self.assertEqual([c[3] for c in commands if c[2] == 'training.progress'], ['sft'])
+        self.assertFalse(any('--dry-run' in c or '--check' in c for c in commands))
         out = Path(cfg['output'])
         self.assertEqual({p.name for p in out.iterdir()}, {'train', 'eval', 'job.json'})
         adapter = out / 'train/adapter'

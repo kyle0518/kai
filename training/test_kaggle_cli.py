@@ -109,6 +109,8 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(plan['job']['architecture'], 'loopres')
         self.assertEqual(plan['job']['architecture_layers'], list(range(6, 18)))
         self.assertIn('training/full.py', plan['code_files'])
+        self.assertIn('training/data_cache.py', plan['code_files'])
+        self.assertIn('training/prep_workers.py', plan['code_files'])
         self.assertIn('training/architecture.py', plan['code_files'])
         self.assertIn('training/loop_res.py', plan['code_files'])
         self.assertIn('training/architecture_config.py', plan['code_files'])
@@ -123,8 +125,8 @@ class BuildTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'did not write expected outputs'):
                     kaggle_job.train_job('python', {**cfg, 'split_model': split},
                                          self.root / 'data', self.root / 'out', {})
-                preflight, launch = [call.args[0] for call in run.call_args_list]
-                self.assertNotIn('--split-model', preflight)
+                launch, = [call.args[0] for call in run.call_args_list]
+                self.assertNotIn('--dry-run', launch)
                 self.assertEqual('--split-model' in launch, split)
 
     def test_refuse_inconsistent_settings(self):

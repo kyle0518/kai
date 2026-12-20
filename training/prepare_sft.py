@@ -1,6 +1,7 @@
 """Prepare audited, disjoint zh-TW chat splits. Offline stdlib by default; optional Qwen token check."""
 import argparse
 from collections import Counter, defaultdict
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ from tempfile import TemporaryDirectory
 import unicodedata
 
 from evaluation.benchmarks.sft import reserved_turns
+from . import prep_workers
 from .zh_tw import HAN, SIMPLIFIED
 
 SEED = Path(__file__).with_name('sft_seed.json')
@@ -65,11 +67,17 @@ class Holdout:
         for text in prompts:
             if text in self.prompts:
                 return True
-            hits = Counter()
-            for gram in self.grams(text):
-                hits.update(self.index.get(gram, ()))
-            if any(count >= .8 * self.length[s] for s, count in hits.items()):
-                return True
+            hits, seen = Counter(), set()
+            for i in range(len(text) - 3):
+                gram = text[i:i + 4]
+                matches = self.index.get(gram)
+                if not matches or gram in seen:
+                    continue
+                seen.add(gram)
+                for prompt in matches:
+                    hits[prompt] += 1
+                    if hits[prompt] >= .8 * self.length[prompt]:
+                        return True
         return False
 
 
@@ -168,47 +176,78 @@ class Families:
         self.parent[y] = x
 
 
-def collect(paths, limit, seed, *, tw=False, length_check=None):
+def raw_size(item):
+    raw = item[1]
+    return len(raw) if isinstance(raw, bytes) else 1024
+
+
+def screen_dialogue(reserved, item):
+    line, raw = item
+    try:
+        row = json.loads(raw) if isinstance(raw, bytes) else raw
+        turns = messages(row)
+        label = row.get('family_id')
+        if label is not None and (not isinstance(label, str) or not label.strip() or CONTROL.search(label)):
+            raise ValueError('bad_family')
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return line, 'invalid_json', None
+    except ValueError as exc:
+        return line, str(exc), None
+    prompts = [key(t['content']) for t in turns if t['role'] == 'user']
+    origin = None
+    if (isinstance(row.get('id'), str) and re.fullmatch('[a-f0-9]{64}', row['id'])
+            and isinstance(row.get('source'), int) and isinstance(row.get('row'), int)):
+        origin = {k: row[k] for k in ('id', 'source', 'row')}
+    return line, None, (turns, label, digest(['prompt', prompts[0]]),
+                        reserved.overlaps(prompts), digest(turns), origin)
+
+
+def checked_lengths(results, length_batch):
+    if length_batch is None:
+        for line, reason, result in results:
+            yield line, reason, result, True
+        return
+    def size(item):
+        return sum(len(t['content']) for t in item[2][0]) if item[2] else 0
+    for batch in prep_workers.chunked(results, size, max_rows=64):
+        candidates = [r[0] for _, reason, r in batch if not reason and not r[3]]
+        lengths = iter(length_batch(candidates)) if candidates else iter(())
+        for line, reason, result in batch:
+            valid = next(lengths) if not reason and not result[3] else True
+            yield line, reason, result, valid
+
+
+def collect(paths, limit, seed, *, tw=False, length_check=None, jobs=None, length_batch=None):
     sources, kept, counts = [], {}, Counter()
     reserved = Holdout()
     families, blocked = Families(), set()
     for index, path in enumerate(paths):
         source = dict(file=path.name)
         sources.append(source)
-        for line, raw in read_rows(path, limit, seed, source):
+        workers = prep_workers.select(jobs, min(path.stat().st_size, limit * 1024) if limit else path.stat().st_size)
+        work = partial(screen_dialogue, reserved)
+        results = prep_workers.ordered(work, read_rows(path, limit, seed, source), workers, size_of=raw_size)
+        for line, reason, result, valid_length in checked_lengths(results, length_batch):
             counts['sampled'] += 1
-            try:
-                row = json.loads(raw) if isinstance(raw, bytes) else raw
-                turns = messages(row)
-                label = row.get('family_id')
-                if label is not None and (not isinstance(label, str) or not label.strip() or CONTROL.search(label)):
-                    raise ValueError('bad_family')
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                counts['invalid_json'] += 1
+            if reason:
+                counts[reason] += 1
                 continue
-            except ValueError as exc:
-                counts[str(exc)] += 1
-                continue
-            prompts = [key(t['content']) for t in turns if t['role'] == 'user']
-            family = digest(['prompt', prompts[0]])
+            turns, label, family, is_blocked, uid, origin = result
             if label:
                 families.link(family, digest(['family', label.strip()]))
-            if reserved.overlaps(prompts):
+            if is_blocked:
                 blocked.add(family)
                 counts['held_out'] += 1
                 continue
-            if length_check and not length_check(turns):
+            if not valid_length or (length_check and not length_check(turns)):
                 counts['over_budget'] += 1
                 continue
-            uid = digest(turns)
             if uid in kept:
                 counts['duplicate'] += 1
                 continue
             record = dict(id=uid, family_id=family, source=index, row=line, messages=turns)
-            # Keep a pointer to the original candidate when importing a reviewed subset.
-            if (isinstance(row.get('id'), str) and re.fullmatch('[a-f0-9]{64}', row['id'])
-                    and isinstance(row.get('source'), int) and isinstance(row.get('row'), int)):
-                record['origin'] = {k: row[k] for k in ('id', 'source', 'row')}
+            if origin is not None:
+                record['origin'] = origin
             kept[uid] = record
         if tw and source['sha256'] != TW['sha256']:
             raise ValueError('Unexpected tw-instruct file; verify the version and SHA-256')
@@ -243,7 +282,17 @@ def split(rows, seed, fraction):
     return result
 
 
-def verify(folder):
+def verify_dialogue(reserved, line):
+    row = json.loads(line)
+    turns = messages(row)
+    uid = digest(turns)
+    prompts = [key(t['content']) for t in turns if t['role'] == 'user']
+    if uid != row['id'] or reserved.overlaps(prompts):
+        raise ValueError('Invalid, duplicate or held-out example')
+    return uid, row['family_id'], prompts[0]
+
+
+def verify(folder, *, jobs=None):
     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
     reserved = Holdout()
     if reserved.sha256 != manifest['held_out_sha256']:
@@ -258,16 +307,15 @@ def verify(folder):
         current_groups, current_starts = set(), set()
         total = 0
         with path.open(encoding='utf-8') as stream:
-            for total, line in enumerate(stream, 1):
-                row = json.loads(line)
-                turns = messages(row)
-                uid = digest(turns)
-                prompts = [key(t['content']) for t in turns if t['role'] == 'user']
-                if uid in ids or uid != row['id'] or reserved.overlaps(prompts):
+            work = partial(verify_dialogue, reserved)
+            results = prep_workers.ordered(work, stream, prep_workers.select(jobs, path.stat().st_size),
+                                           size_of=len)
+            for total, (uid, group, first) in enumerate(results, 1):
+                if uid in ids:
                     raise ValueError('Invalid, duplicate or held-out example')
                 ids.add(uid)
-                current_groups.add(row['family_id'])
-                current_starts.add(prompts[0])
+                current_groups.add(group)
+                current_starts.add(first)
         if total != meta['rows'] or not total:
             raise ValueError('Unexpected row count')
         if current_groups & groups or current_starts & starts:
@@ -285,17 +333,24 @@ def prepare(args):
         raise FileExistsError('Choose a new output directory: ' + str(out))
     paths = args.input or ([args.tw_instruct] if args.tw_instruct else [SEED])
     review = bool(args.tw_instruct or (args.input and not args.reviewed))
-    length_check = None
+    length_batch = None
     if args.max_length:
-        from . import qwen
-        from .train import encode
+        from . import data_cache, qwen
+        from .train import chat_parts
 
+        data_cache.fast_threads()
         tok = qwen.load_tokenizer(args.tokenizer)
-        def length_check(turns):
-            return encode(tok, turns).length <= args.max_length
+
+        def length_batch(dialogues):
+            encoded = data_cache.ids(tok, [text for turns in dialogues for text in chat_parts(tok, turns)])
+            for prompt, answer in zip(encoded[::2], encoded[1::2], strict=True):
+                if not prompt or not answer:
+                    raise ValueError('Empty prompt or answer tokens')
+                yield len(prompt) + len(answer) + 1 <= args.max_length
 
     rows, manifest = collect(paths, args.sample_size, args.seed,
-                             tw=bool(args.tw_instruct), length_check=length_check)
+                             tw=bool(args.tw_instruct), length_batch=length_batch,
+                             jobs=getattr(args, 'jobs', None))
     if args.max_length:
         manifest['token_budget'] = dict(tokenizer=args.tokenizer, max_length=args.max_length,
                                         revision=qwen.revision_for(args.tokenizer),
@@ -317,7 +372,7 @@ def prepare(args):
                                            families=len({row['family_id'] for row in examples}))
         (stage / 'manifest.json').write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-        verify(stage)
+        verify(stage, jobs=getattr(args, 'jobs', None))
         stage.rename(out)
     return manifest
 
@@ -336,7 +391,9 @@ def main(argv=None):
     p.add_argument('--tokenizer', default='Qwen/Qwen3.5-2B', help='local path or pinned official tokenizer')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--validation-fraction', type=float, default=.1, help='fraction of independent families')
+    prep_workers.job_count(p)
     args = p.parse_args(argv)
+    prep_workers.check_jobs(p, args.jobs)
     if not 0 < args.validation_fraction < 1:
         p.error('--validation-fraction must be between 0 and 1')
     if args.sample_size is not None and args.sample_size < 1:
@@ -347,7 +404,7 @@ def main(argv=None):
         p.error('--tw-instruct requires --sample-size and --accept-cc-by-nc-sa-4.0')
     if args.reviewed and not args.input:
         p.error('--reviewed applies only to --input')
-    manifest = verify(args.output) if args.check else prepare(args)
+    manifest = verify(args.output, jobs=args.jobs) if args.check else prepare(args)
     print(json.dumps(dict(counts=manifest['counts'], files=manifest['files']), ensure_ascii=False))
     if manifest['review_required']:
         print('Review candidates.jsonl before preparing training splits. No train files written.')

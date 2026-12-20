@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from functools import partial
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unicodedata
 
-from . import prepare_sft as audit
+from . import prepare_sft as audit, prep_workers
 from .zh_tw import HAN, SIMPLIFIED
 
 SCHEMA = {'cpt': 'lai-cpt-v1', 'rl': 'lai-rlvr-v1'}
@@ -87,7 +88,24 @@ def sample(stage, path, source):
         yield from audit.read_rows(path, None, 0, source)
 
 
-def spool(stage, inputs, tmp, reserved):
+def screen(stage, reserved, item):
+    line, raw = item
+    try:
+        row = json.loads(raw) if isinstance(raw, bytes) else raw
+        payload = fields(stage, row)
+        doc = clean(row.get('doc_id')) if stage == 'cpt' else None
+        label = clean(row['family_id']) if 'family_id' in row else None
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return line, 'invalid_json', None
+    except ValueError as exc:
+        return line, str(exc), None
+    uid = identity(stage, payload)
+    blocked = reserved.overlaps([audit.key(value) for value in payload.values()])
+    weight = tokens(payload.get('text') or payload.get('prompt') or '')
+    return line, None, (payload, doc, label, uid, blocked, weight)
+
+
+def spool(stage, inputs, tmp, reserved, jobs=None):
     # Keep text on disk. Linked documents, aliases, duplicate prompts and declared
     # near-duplicate families cannot bridge the two splits.
     groups, seen, blocked = audit.Families(), {}, set()
@@ -98,26 +116,20 @@ def spool(stage, inputs, tmp, reserved):
                 raise ValueError('Expected newline-delimited .jsonl input')
             source = {'file': path.name if path else 'synthetic-smoke'}
             sources.append(source)
-            for line, raw in sample(stage, path, source):
+            work = partial(screen, stage, reserved)
+            workers = prep_workers.select(jobs, path.stat().st_size) if path else 1
+            for line, reason, result in prep_workers.ordered(work, sample(stage, path, source),
+                                                           workers, size_of=audit.raw_size):
                 counts['sampled'] += 1
-                try:
-                    row = json.loads(raw) if isinstance(raw, bytes) else raw
-                    payload = fields(stage, row)
-                    if stage == 'cpt':
-                        doc = clean(row.get('doc_id'))
-                    label = clean(row['family_id']) if 'family_id' in row else None
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    counts['invalid_json'] += 1
+                if reason:
+                    counts[reason] += 1
                     continue
-                except ValueError as e:
-                    counts[str(e)] += 1
-                    continue
-                uid = identity(stage, payload)
+                payload, doc, label, uid, is_blocked, weight = result
                 if stage == 'cpt':
                     groups.link(uid, audit.digest(['doc_id', doc]))
                 if label:
                     groups.link(uid, audit.digest(['family_id', label]))
-                if reserved.overlaps([audit.key(value) for value in payload.values()]):
+                if is_blocked:
                     blocked.add(uid)
                     counts['held_out'] += 1
                     continue
@@ -127,7 +139,7 @@ def spool(stage, inputs, tmp, reserved):
                     counts['duplicate'] += 1
                     continue
                 seen[uid] = payload.get('answer')
-                row_weights[uid] = tokens(payload.get('text') or payload.get('prompt') or '')
+                row_weights[uid] = weight
                 record = dict(id=uid, source=index, row=line, **payload)
                 dest.write(json.dumps(record, ensure_ascii=False) + '\n')
     excluded = {groups.root(uid) for uid in blocked}
@@ -141,7 +153,18 @@ def spool(stage, inputs, tmp, reserved):
     return kept, weight, dict(counts=dict(counts), sources=sources)
 
 
-def verify(folder, stage, *, previous_ids=()):
+def verify_row(stage, reserved, line):
+    row = json.loads(line)
+    payload = fields(stage, row)
+    uid = identity(stage, payload)
+    if (set(row) != {'id', 'source', 'row', 'family_id', *payload}
+            or not payload.items() <= row.items() or uid != row['id']
+            or reserved.overlaps([audit.key(t) for t in payload.values()])):
+        raise ValueError('Unexpected fields, duplicate or held-out example')
+    return uid, row['family_id']
+
+
+def verify(folder, stage, *, previous_ids=(), jobs=None):
     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
     reserved = audit.Holdout()
     if (manifest.get('schema') != SCHEMA[stage] or manifest.get('review_required') is not False
@@ -157,15 +180,13 @@ def verify(folder, stage, *, previous_ids=()):
         families = set()
         with file.open(encoding='utf-8') as stream:
             n = 0
-            for n, line in enumerate(stream, 1):
-                row = json.loads(line)
-                payload = fields(stage, row)
-                uid = identity(stage, payload)
-                if (set(row) != {'id', 'source', 'row', 'family_id', *payload}
-                        or not payload.items() <= row.items() or uid in ids or uid != row['id']
-                        or reserved.overlaps([audit.key(t) for t in payload.values()])):
+            work = partial(verify_row, stage, reserved)
+            results = prep_workers.ordered(work, stream, prep_workers.select(jobs, file.stat().st_size),
+                                           size_of=len)
+            for n, (uid, family) in enumerate(results, 1):
+                if uid in ids:
                     raise ValueError('Unexpected fields, duplicate or held-out example')
-                families.add(row['family_id'])
+                families.add(family)
                 ids.add(uid)
                 if split == 'validation':
                     missing.discard(uid)
@@ -217,7 +238,7 @@ def hold_out(groups, weight, *, fraction=None, budget=None, keep=None):
     return chosen, sum(weight.get(g, 0) for g in chosen)
 
 
-def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, budget=None):
+def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, budget=None, jobs=None):
     if fraction is not None and not 0 < fraction < 1:
         raise ValueError('Expected 0 < validation fraction < 1')
     if fraction is None and budget is None:
@@ -232,7 +253,7 @@ def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, bu
     with TemporaryDirectory(dir=output.parent, prefix='.lai-split-') as td:
         tmp, folder = Path(td) / 'rows', Path(td) / 'ready'
         folder.mkdir()
-        kept, weight, manifest = spool(stage, inputs, tmp, reserved)
+        kept, weight, manifest = spool(stage, inputs, tmp, reserved, jobs)
         groups = sorted(set(kept.values()), key=lambda g: audit.digest([seed, g]))
         if len(groups) < 2:
             raise ValueError('Need at least two usable independent families: ' + str(manifest['counts']))
@@ -267,7 +288,7 @@ def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, bu
             manifest['files'][name] = dict(rows=counts[name], sha256=audit.file_hash(folder / f'{name}.jsonl'))
         (folder / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n',
                                                encoding='utf-8')
-        verify(folder, stage, previous_ids=previous_ids)
+        verify(folder, stage, previous_ids=previous_ids, jobs=jobs)
         folder.rename(output)
     return manifest
 
@@ -288,12 +309,14 @@ def main(argv=None):
                         '(default 100000)')
     p.add_argument('--keep-validation', type=Path,
                    help='verified earlier split whose rows must remain in validation (also with --check)')
+    prep_workers.job_count(p)
     args = p.parse_args(argv)
+    prep_workers.check_jobs(p, args.jobs)
     budget = None if args.validation_fraction else args.validation_tokens
     prior = previous_validation(args.keep_validation, args.stage) if args.keep_validation else {}
-    manifest = (verify(args.output, args.stage, previous_ids=prior) if args.check else
+    manifest = (verify(args.output, args.stage, previous_ids=prior, jobs=args.jobs) if args.check else
                 prepare(args.stage, args.output, args.input, fraction=args.validation_fraction,
-                        seed=args.seed, keep=prior, budget=budget))
+                        seed=args.seed, keep=prior, budget=budget, jobs=args.jobs))
     print(json.dumps({k: manifest[k] for k in ('schema', 'counts', 'files')}, ensure_ascii=False))
 
 

@@ -335,7 +335,6 @@ def train_job(python, cfg, data, out, env):
             args.extend(('--' + key.replace('_', '-'), cfg[key]))
     if cfg['mode'] == 'smoke' and not (cfg['model'] or cfg['resume'] or cfg['init_full'] or cfg['init_adapter']):
         args.extend(('--model', MODEL_ID))
-    execute([*command, *args, '--dry-run'], env)
     if cfg['split_model']:
         args.append('--split-model')
     for key in ('device', 'max_steps', 'epochs', 'learning_rate', 'save_every', 'seed'):
@@ -394,7 +393,6 @@ def run(cfg, kaggle_root=KAGGLE_ROOT):
 
     mark('prepare')
     env = os.environ.copy()
-    env.setdefault('TOKENIZERS_PARALLELISM', 'false')
     if cfg['model'] and Path(cfg['model']).is_absolute():
         env['HF_HUB_OFFLINE'] = '1'
     scratch = kaggle_root / 'temp'
@@ -403,6 +401,8 @@ def run(cfg, kaggle_root=KAGGLE_ROOT):
             temp = Path(tmp)
             # Do not include the snapshot/cache, environment or seed in notebook outputs.
             env.setdefault('HF_HOME', str(temp / 'hf'))
+            # Trainer may also reuse a matching portable token-cache next to mounted data.
+            env.setdefault('LAI_DATA_CACHE_DIR', str(temp / 'data-cache'))
             if cfg['mode'] == 'probe':
                 env['HF_HUB_OFFLINE'] = '1'
                 mark('environment')
@@ -424,7 +424,7 @@ def run(cfg, kaggle_root=KAGGLE_ROOT):
             prep = ['training.prepare_stage', cfg['stage']] if custom else ['training.prepare_sft']
             if cfg['data'] is None:
                 execute([sys.executable, '-m', *prep, *(['--smoke'] if custom else []), '--output', data], env)
-            execute([sys.executable, '-m', *prep, '--check', '--output', data], env)
+            # The actual trainer audits this split before loading model weights; don't scan or tokenize it twice.
             if not all((data / f).is_file() for f in ('train.jsonl', 'validation.jsonl')):
                 raise ValueError('Use reviewed train/validation splits, not unreviewed candidates')
             mark('environment')

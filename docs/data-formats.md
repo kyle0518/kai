@@ -43,4 +43,20 @@ For local SFT and QAT, the default 2,048-token limit covers the entire formatted
 ./lai prepare rl --input private/tasks.jsonl --output data/rl
 ```
 
+### Parallel preparation and reusable tokens
+
+`clean` and `prepare {cpt,sft,rl,qat}` automatically use the available CPU cores for larger inputs, taking container quotas into account. Use `--jobs N` to set the worker count, or `--jobs 1` to compare with a single CPU. Jobs keep the original output order and the same train/validation family split. Fast Qwen tokenizers also batch work across CPU threads; `RAYON_NUM_THREADS` can override the default.
+
+Lai stores cleaned TXT documents and tokenized training splits locally under `~/.cache/lai/data` (or `$XDG_CACHE_HOME/lai/data`). Override the location with `LAI_DATA_CACHE_DIR` or `--data-cache-dir` on `clean` and `train`. Use `--no-data-cache` to bypass them. Training checks input content before reuse. A new data version, tokenizer, window length, or incompatible processing change rebuilds the cache. DDP and FSDP2 ranks read one shared cache, and Kaggle does not do a separate tokenizing dry run before training.
+
+For repeated Kaggle jobs or a move to another machine, optionally seed a portable cache locally. No model weights are loaded; the tokenizer must be available:
+
+```bash
+./lai train cpt --dry-run --data data/cpt --model Qwen/Qwen3.5-2B-Base \
+  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c --max-length 2048 \
+  --no-hf-upload --no-hf-upload --data-cache-dir data/cpt/token-cache
+```
+
+Use the same tokenizer, processing code, and window size when you train. If you mount this prepared dataset, Lai can read its `token-cache/` even when it is read-only. When staging a private Kaggle dataset with `stage-data`, add `--include-token-cache` and use a new staging directory to include the cache. A missing or nonmatching portable cache is rebuilt in a writable local cache, not on the mounted dataset. The cache can be deleted and rebuilt; it contains your text or token IDs and should stay as private as the corpus. It is not included in Hugging Face checkpoint backups.
+
 [Stage commands and acceptance criteria](training-stages.md)

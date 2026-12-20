@@ -10,7 +10,7 @@ from pathlib import Path
 import random
 from time import perf_counter
 
-from . import full, lineage, prepare_sft, prepare_stage, qwen, train as sft, wandb_monitor
+from . import data_cache, full, lineage, prepare_sft, prepare_stage, qwen, train as sft, wandb_monitor
 from .architecture_config import architecture_settings
 
 
@@ -151,7 +151,6 @@ def train(args, stack):
         from .timebox import private_api
         private_api(backup_repo)
     data, out = args.data, args.output
-    manifest = prepare_stage.verify(data, 'rl')
     args.model, args.revision = lineage.training_model(args, 'rl')
     tok = qwen.load_tokenizer(args.model, args.revision)
     snaps = lineage.snapshot(args.model)
@@ -168,8 +167,16 @@ def train(args, stack):
             raise ValueError('Use a stock dense SFT adapter')
         args.method, args.rank, args.alpha = parent['method'], parent['rank'], parent['alpha']
         args.architecture_config = architecture_settings()
-    train, valid = [list(tasks(data / f'{split}.jsonl', tok, args.max_length, args.max_new_tokens))
-                    for split in ('train', 'validation')]
+    def verify_data():
+        return prepare_stage.verify(data, 'rl')
+
+    cached = data_cache.load(args, stack, data, 'rl', tok, verify_data, budget=args.max_new_tokens)
+    if cached is not None:
+        manifest, train, valid = cached
+    else:
+        manifest = verify_data()
+        train, valid = [list(tasks(data / f'{split}.jsonl', tok, args.max_length, args.max_new_tokens))
+                        for split in ('train', 'validation')]
     valid = valid[:args.validation_prompts]
     print(json.dumps(dict(train_prompts=len(train), validation_prompts=len(valid))), flush=True)
     if args.dry_run:
@@ -202,7 +209,7 @@ def train(args, stack):
                      max_length=args.max_length, max_new_tokens=args.max_new_tokens,
                      validation_prompts=args.validation_prompts,
                      source_sha256={Path(f).name: prepare_sft.file_hash(Path(f))
-                                    for f in (__file__, qwen.__file__, sft.__file__, lineage.__file__)})
+                                    for f in (__file__, qwen.__file__, sft.__file__, lineage.__file__, data_cache.__file__)})
     if device.type == 'cuda':
         from . import acceleration
         signature.update(acceleration.gdn_signature(hardware))
@@ -346,6 +353,7 @@ def main(argv=None, *, prog=None):
     parent.add_argument('--init-full', type=Path, help='full SFT run directory; inherits the loop settings')
     parent.add_argument('--init-adapter', type=Path, help='legacy dense SFT adapter')
     add_runtime(p)
+    data_cache.add_options(p)
     p.add_argument('--learning-rate', type=float)
     for name, default in [('max-steps', 100), ('epochs', 1), ('max-length', 512),
                           ('max-new-tokens', 32), ('group-size', 4), ('save-every', 10),

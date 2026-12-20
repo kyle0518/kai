@@ -3,14 +3,18 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from functools import partial
 from fnmatch import fnmatch
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
+from tempfile import NamedTemporaryFile
 import unicodedata
 
-from .prepare_sft import CONTROL, PRIVATE, file_hash
+from . import prep_workers
+from .prepare_sft import CONTROL, PRIVATE, digest, file_hash
 from .zh_tw import HAN, SIMPLIFIED
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,8 +98,12 @@ def fingerprint(line):
 
 def document(path, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3, rules=(), hits=None):
     """Read one file into a single document, reporting every paragraph it dropped."""
+    return clean_document(path.read_text(encoding='utf-8', errors='replace'), min_ratio=min_ratio,
+                          dedup_min=dedup_min, min_paragraphs=min_paragraphs, rules=rules, hits=hits)
+
+
+def clean_document(text, *, min_ratio, dedup_min, min_paragraphs, rules, hits=None):
     counters, seen, kept = Counter(), set(), []
-    text = path.read_text(encoding='utf-8', errors='replace')
     for raw in text.splitlines():
         line, reason = clean_line(raw, min_ratio, rules)
         if line:
@@ -130,8 +138,37 @@ def txt_sources(input_dir):
                     yield path
 
 
+def clean_source(path, *, cache=None, policy=None, **kwargs):
+    if cache is None:
+        return path, *document(path, **kwargs)
+    raw = path.read_bytes()
+    key = digest([policy, sha256(raw).hexdigest()])
+    entry = cache / (key + '.json')
+    if entry.is_file():
+        try:
+            record = json.loads(entry.read_bytes())
+            result = record['result']
+            if record['key'] == key and record['sha256'] == digest(result):
+                text, counters, verdict = result
+                return path, text, counters, verdict
+        except (OSError, TypeError, KeyError, ValueError):
+            pass
+    result = clean_document(raw.decode('utf-8', errors='replace'), **kwargs)
+    # Two launchers may compute the same deterministic document; neither can expose a partial entry.
+    with NamedTemporaryFile(dir=cache, prefix='.clean-', delete=False) as temp:
+        part = Path(temp.name)
+        try:
+            temp.write(json.dumps(dict(key=key, result=result, sha256=digest(result)),
+                                  ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+            temp.close()
+            os.replace(part, entry)
+        finally:
+            part.unlink(missing_ok=True)
+    return path, *result
+
+
 def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
-          rules=(), rule_files=()):
+          rules=(), rule_files=(), jobs=None, cache=None):
     input_dir, output = Path(input_dir), Path(output)
     if not input_dir.is_dir():
         raise FileNotFoundError(f'No such input directory: {input_dir}')
@@ -153,11 +190,22 @@ def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
         lines.append('Rename the conflicting files or move unwanted copies outside --input.')
         raise ValueError('\n'.join(lines))
     output.parent.mkdir(parents=True, exist_ok=True)
-    totals, rows, dropped, hits = Counter(), Counter(), [], Counter()
+    totals, rows, dropped = Counter(), Counter(), []
+    chars = tokens = 0
+    policy = None
+    if cache is not None:
+        cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+        policy = digest([file_hash(Path(__file__)), file_hash(Path(__file__).with_name('zh_tw.py')),
+                         CONTROL.pattern, CONTROL.flags, PRIVATE.pattern, PRIVATE.flags,
+                         [[mode, short, regex.pattern, regex.flags] for _, _, mode, short, regex, _ in rules],
+                         min_ratio, dedup_min, min_paragraphs, unicodedata.unidata_version])
+    work = partial(clean_source, min_ratio=min_ratio, dedup_min=dedup_min,
+                   min_paragraphs=min_paragraphs, rules=rules, cache=cache, policy=policy)
+    sizes = {path: path.stat().st_size for path in sources}
+    workers = min(len(sources), prep_workers.select(jobs, sum(sizes.values())))
     with output.open('x', encoding='utf-8') as dest:
-        for path in sources:
-            text, counters, verdict = document(path, min_ratio=min_ratio, dedup_min=dedup_min,
-                                               min_paragraphs=min_paragraphs, rules=rules, hits=hits)
+        for path, text, counters, verdict in prep_workers.ordered(work, sources, workers,
+                                                                  size_of=sizes.__getitem__, rows=1):
             totals.update(counters)
             totals[verdict] += 1
             if verdict != 'accepted':
@@ -170,14 +218,14 @@ def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
                        tokens=estimate_tokens(text), text=text)
             dest.write(json.dumps(row, ensure_ascii=False) + '\n')
             rows[verdict] += 1
-    lines = output.read_text(encoding='utf-8').splitlines()
+            chars += row['chars']
+            tokens += row['tokens']
     report = dict(input=str(input_dir), output=str(output), files=len(sources),
                   documents=rows['accepted'], dropped=dropped,
                   reasons={k: v for k, v in sorted(totals.items())},
                   rules=[dict(file=Path(f).name, path=str(Path(f).resolve()), sha256=file_hash(Path(f)))
                          for f in rule_files],
-                  chars=sum(json.loads(line)['chars'] for line in lines),
-                  tokens=sum(json.loads(line)['tokens'] for line in lines),
+                  chars=chars, tokens=tokens,
                   output_sha256=file_hash(output))
     return report
 
@@ -198,23 +246,34 @@ def recorded_rules(manifest):
     return paths
 
 
-def verify(path, *, min_ratio=0.3, rules=()):
+def verify_row(min_ratio, rules, raw):
+    row = json.loads(raw)
+    if set(row) != {'doc_id', 'family_id', 'source', 'paragraphs', 'chars', 'tokens', 'text'}:
+        raise ValueError('Unexpected JSONL fields')
+    if row['doc_id'] != row['family_id']:
+        raise ValueError(f'Duplicate or unbound document: {row["doc_id"]}')
+    paragraphs = 0
+    for text in row['text'].splitlines():
+        cleaned, reason = clean_line(text, min_ratio, rules)
+        if cleaned != text:
+            raise ValueError(f'Dirty paragraph survived in {row["doc_id"]}: {reason}')
+        paragraphs += 1
+    if not row['text'].strip() or row['tokens'] <= 0:
+        raise ValueError(f'Empty document: {row["doc_id"]}')
+    return row['doc_id'], paragraphs
+
+
+def verify(path, *, min_ratio=0.3, rules=(), jobs=None):
     """Re-check a produced file: no template noise may survive and no document may be empty."""
     path, seen, paragraphs = Path(path), set(), 0
-    for line in path.read_text(encoding='utf-8').splitlines():
-        row = json.loads(line)
-        if set(row) != {'doc_id', 'family_id', 'source', 'paragraphs', 'chars', 'tokens', 'text'}:
-            raise ValueError('Unexpected JSONL fields')
-        if row['doc_id'] != row['family_id'] or row['doc_id'] in seen:
-            raise ValueError(f'Duplicate or unbound document: {row["doc_id"]}')
-        seen.add(row['doc_id'])
-        for raw in row['text'].splitlines():
-            cleaned, reason = clean_line(raw, min_ratio, rules)
-            if cleaned != raw:
-                raise ValueError(f'Dirty paragraph survived in {row["doc_id"]}: {reason}')
-            paragraphs += 1
-        if not row['text'].strip() or row['tokens'] <= 0:
-            raise ValueError(f'Empty document: {row["doc_id"]}')
+    work = partial(verify_row, min_ratio, rules)
+    with path.open(encoding='utf-8') as stream:
+        for doc, count in prep_workers.ordered(work, stream, prep_workers.select(jobs, path.stat().st_size),
+                                              size_of=len):
+            if doc in seen:
+                raise ValueError(f'Duplicate or unbound document: {doc}')
+            seen.add(doc)
+            paragraphs += count
     return dict(documents=len(seen), paragraphs=paragraphs)
 
 
@@ -240,7 +299,12 @@ def main(argv=None):
                    help='drop exact repeats of paragraphs at least this long')
     p.add_argument('--min-paragraphs', type=int, default=3)
     p.add_argument('--check', action='store_true', help='verify an existing output instead of building')
+    from . import data_cache
+
+    data_cache.add_options(p)
+    prep_workers.job_count(p)
     args = p.parse_args(argv)
+    prep_workers.check_jobs(p, args.jobs)
     if not args.check and args.input is None:
         p.error('--input is required when cleaning; specify the folder containing your .txt files')
     try:
@@ -253,14 +317,16 @@ def main(argv=None):
         if args.check:
             if not args.output:
                 p.error('--check needs --output')
-            result = verify(args.output, min_ratio=args.min_han_ratio, rules=rules)
+            result = verify(args.output, min_ratio=args.min_han_ratio, rules=rules, jobs=args.jobs)
             print(json.dumps(result, ensure_ascii=False))
             return result
         if not args.output:
             p.error('--output is required')
+        cache = data_cache.location(args)
         report = build(args.input, args.output, min_ratio=args.min_han_ratio,
                        dedup_min=args.dedup_min, min_paragraphs=args.min_paragraphs,
-                       rules=rules, rule_files=files)
+                       rules=rules, rule_files=files, jobs=args.jobs,
+                       cache=cache / 'clean-v1' if cache is not None else None)
     except (ValueError, FileNotFoundError) as exc:
         p.error(str(exc))
     if args.manifest:

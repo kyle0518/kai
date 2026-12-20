@@ -24,7 +24,7 @@ ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTesla
 RUNTIME = (
     'training/timebox.py', 'training/arguments.py', 'training/progress.py', 'training/acceleration.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/mtp.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/rl.py', 'training/qat.py',
     'training/kaggle_job.py', 'training/architecture.py', 'training/architecture_config.py', 'training/loop_res.py',
-    'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
+    'training/prep_workers.py', 'training/data_cache.py', 'training/data_cache_compat.py', 'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
     'training/requirements-sft.txt', 'training/sft.py', 'training/train.py', 'training/sft_seed.json', 'training/zh_tw.py',
     'evaluation/engine.py', 'evaluation/grading.py', 'evaluation/profiles.py',
     'evaluation/report.py', 'evaluation/runner.py', 'evaluation/sft.py', 'evaluation/smoke.py',
@@ -340,9 +340,22 @@ def stage_data(args):
     if manifest['review_required']:
         raise ValueError('Do not upload the unreviewed candidate pool as training data')
 
+    cache_files = []
+    if args.include_token_cache:
+        from . import data_cache
+
+        kind = 'sft' if args.stage == 'qat' else args.stage
+        cache_files = data_cache.portable_files(args.prepared, kind)
+        if not cache_files:
+            raise ValueError('No matching token cache; first run lai train --dry-run with --data-cache-dir PREPARED/token-cache')
+        if args.output.exists() or args.output.is_symlink():
+            raise FileExistsError('Stage the portable token cache into a fresh output directory')
+
     def populate(folder):
         for name in DATA_FILES:
             shutil.copyfile(args.prepared / name, folder / name)
+        for source, filename in cache_files:
+            shutil.copyfile(source, folder / filename)
         # Check the copied data, not only the source, before creating the upload metadata.
         verify(folder)
         write_json(folder / 'dataset-metadata.json', dict(
@@ -405,6 +418,8 @@ def main(argv=None):
     data.add_argument('--prepared', required=True, type=Path)
     data.add_argument('--dataset', required=True, help='Kaggle owner/dataset-slug')
     data.add_argument('--output', required=True, type=Path, help='new local upload directory')
+    data.add_argument('--include-token-cache', action='store_true',
+                      help='also stage matching prepared/token-cache files; use a new output directory')
     data.add_argument('--license', required=True, help='actual Kaggle-compatible license name')
     data.add_argument('--license-description', required=True, help='actual redistribution/use rights; never add secrets')
     data.set_defaults(function=stage_data)

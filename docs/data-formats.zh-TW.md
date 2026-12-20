@@ -43,4 +43,20 @@ Lai 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、
 ./lai prepare rl --input private/tasks.jsonl --output data/rl
 ```
 
+### 多核心備料與重用分詞
+
+資料較大時，`clean` 與 `prepare {cpt,sft,rl,qat}` 會依可用 CPU 核心及容器配額平行處理。可用 `--jobs N` 指定程序數，或用 `--jobs 1` 比較單核心。產物列序、來源分組與切分規則不變。Qwen fast tokenizer 也會分批使用多核心分詞；如需自行控制執行緒數，可設定 `RAYON_NUM_THREADS`。
+
+清理好的 TXT 及分詞結果預設存在本機 `~/.cache/lai/data`（若有設定 `XDG_CACHE_HOME` 則用 `$XDG_CACHE_HOME/lai/data`）。可設定 `LAI_DATA_CACHE_DIR`，或在 `clean`、`train` 加 `--data-cache-dir`；要略過快取用 `--no-data-cache`。每次訓練仍會驗原始資料內容；資料、分詞器、視窗長度或不相容的處理程式有變才重建。DDP／FSDP2 共讀同一份快取，Kaggle 也不再於正式訓練前把整份資料額外分詞一次。
+
+若會反覆啟動 Kaggle，或要換機續跑，可先在本機建立可攜快取。底模權重不會載入；第一次仍要有可用的分詞器：
+
+```bash
+./lai train cpt --dry-run --data data/cpt --model Qwen/Qwen3.5-2B-Base \
+  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c --max-length 2048 \
+  --no-hf-upload --no-hf-upload --data-cache-dir data/cpt/token-cache
+```
+
+正式訓練用相同分詞器、程式與視窗長度。把準備好的資料掛載後，Lai 可直接讀裡面的 `token-cache/`，即使它是唯讀。如果用 Kaggle 的 `stage-data`，加入 `--include-token-cache` 並指定新的 staging 目錄，才會把快取一併帶上。找不到相符快取時，在可寫的本機建立，不會動掛載資料。快取可刪除後重建，內含正文或 token ID，隱私等級與原語料相同；Hugging Face checkpoint 備份不會上傳這些檔案。
+
 [訓練階段指令與驗收方式](training-stages.zh-TW.md)

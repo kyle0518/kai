@@ -10,7 +10,7 @@ from pathlib import Path
 import random
 from time import perf_counter
 
-from . import full, lineage, prepare_sft, qwen, wandb_monitor
+from . import data_cache, full, lineage, prepare_sft, qwen, wandb_monitor
 from .architecture_config import ARCHITECTURE_FILE, ARCHITECTURES, architecture_settings
 
 # Qwen3.5 has both full-attention and Gated DeltaNet blocks.
@@ -29,15 +29,20 @@ class Example:
         return len(self.prompt) + len(self.target)
 
 
-def encode(tokenizer, turns):
-    """Supervise only the final answer and its turn terminator, never a historical reply."""
+def chat_parts(tokenizer, turns):
+    """Render the identical historical prompt and final answer used by the reference reader."""
     prefix = qwen.render_prompt(tokenizer, turns[:-1])
     answer = turns[-1]['content']
     rendered = tokenizer.apply_chat_template(
         turns, tokenize=False, add_generation_prompt=False, enable_thinking=False)
     if rendered.rstrip('\n') != prefix + answer + tokenizer.eos_token:
         raise ValueError('Chat template training/generation mismatch')
-    # Keep the prompt tokenization identical to inference, including the empty thinking block.
+    return prefix, answer
+
+
+def encode(tokenizer, turns):
+    """Supervise the final answer and its terminator, not historical replies."""
+    prefix, answer = chat_parts(tokenizer, turns)
     prompt = tokenizer.encode(prefix, add_special_tokens=False)
     target = tokenizer.encode(answer, add_special_tokens=False)
     if not prompt or not target:
@@ -330,7 +335,7 @@ def resume(path, signature, model, optimizer, scaler, *, extra=None, tracking=No
     import torch
 
     state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
-    if state['signature'] != signature:
+    if not data_cache.resume_matches(state['signature'], signature):
         raise ValueError('Resume mismatch: model, data or training settings changed')
     if signature.get('distribution') == 'fsdp2':
         from .fsdp2 import restore_state
@@ -389,9 +394,13 @@ def train(args, stack):
             raise ValueError('Start CPT from a fresh backbone')
         if args.train.name != 'train.jsonl' or args.validation != args.train.parent / 'validation.jsonl':
             raise ValueError('Supply the two files from a single CPT split')
-        manifest = prepare_stage.verify(args.train.parent, 'cpt')
+        def verify_data():
+            return prepare_stage.verify(args.train.parent, 'cpt')
     else:
-        manifest = verify_inputs(args.train, args.validation)
+        def verify_data():
+            return verify_inputs(args.train, args.validation)
+        if args.train.name != 'train.jsonl' or args.validation != args.train.parent / 'validation.jsonl':
+            raise ValueError('Use train.jsonl and validation.jsonl from one training.prepare_sft run')
     group = None
     sharded = getattr(args, 'fsdp2', False)
     if getattr(args, 'ddp', False) or sharded:
@@ -440,20 +449,29 @@ def train(args, stack):
         if (parent['rank'], parent['alpha'], parent['method'], parent['targets']) != (
                 args.rank, args.alpha, args.method, sorted(TARGETS)):
             raise ValueError('Use the same rank, alpha, method and targets as the parent adapter')
-    if args.stage == 'cpt':
-        train = cpt.Corpus(args.train, tokenizer, args.max_length)
-        stack.callback(train.close)
-        valid = cpt.Corpus(args.validation, tokenizer, args.max_length, cap=args.validation_windows)
-        stack.callback(valid.close)
-        splits = {name: dict(**manifest['files'][name], supervised_tokens=rows.supervised,
-                             max_tokens=rows.longest, used_windows=len(rows))
-                  for name, rows in [('train', train), ('validation', valid)]}
+    kind = 'cpt' if args.stage == 'cpt' else 'sft'
+    cached = data_cache.load(args, stack, args.train.parent, kind, tokenizer, verify_data,
+                             cap=args.validation_windows if kind == 'cpt' else None, group=group)
+    if cached is not None:
+        manifest, train, valid = cached
     else:
-        train, valid = [read_split(path, tokenizer, args.max_length)
-                        for path in (args.train, args.validation)]
-        splits = {name: dict(**manifest['files'][name], supervised_tokens=token_count(rows),
-                             max_tokens=max(e.length for e in rows))
-                  for name, rows in [('train', train), ('validation', valid)]}
+        manifest = verify_data()
+        if kind == 'cpt':
+            train = cpt.Corpus(args.train, tokenizer, args.max_length)
+            stack.callback(train.close)
+            valid = cpt.Corpus(args.validation, tokenizer, args.max_length, cap=args.validation_windows)
+            stack.callback(valid.close)
+        else:
+            train, valid = [read_split(path, tokenizer, args.max_length)
+                            for path in (args.train, args.validation)]
+    splits = {}
+    for name, rows in [('train', train), ('validation', valid)]:
+        cached_counts = cached is not None or kind == 'cpt'
+        splits[name] = dict(**manifest['files'][name],
+                            supervised_tokens=rows.supervised if cached_counts else token_count(rows),
+                            max_tokens=rows.longest if cached_counts else max(e.length for e in rows))
+        if kind == 'cpt':
+            splits[name]['used_windows'] = len(rows)
     if lead:
         print(json.dumps(splits), flush=True)
     if args.dry_run:
@@ -491,7 +509,7 @@ def train(args, stack):
     # their actual weights and tokenizer as well as the train and validation checksums.
     signature = dict(stage=args.stage, parent=parent, model=args.model, revision=args.revision, dtype=str(dtype), snapshots=local_files,
                      source_sha256={Path(f).name: prepare_sft.file_hash(Path(f))
-                                    for f in (__file__, qwen.__file__)},
+                                    for f in (__file__, qwen.__file__, data_cache.__file__)},
                      template_sha256=lineage.template_hash(tokenizer),
                      data=splits, seed=args.seed, batch_size=args.batch_size,
                      gradient_accumulation=args.gradient_accumulation, method=args.method,
@@ -684,6 +702,7 @@ def main(argv=None, *, stage=None, prog=None):
     p.add_argument('--validation-windows', type=int, default=128, help='bounded CPT validation sample')
     add_split(p, directory_only=stage is not None)
     add_runtime(p)
+    data_cache.add_options(p)
     parallel = p.add_mutually_exclusive_group()
     parallel.add_argument('--ddp', action='store_true', help='replicate the full model per rank under torchrun')
     parallel.add_argument('--fsdp2', action='store_true',
