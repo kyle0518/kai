@@ -1,4 +1,4 @@
-"""Recommend one CUDA layout for a fresh full CPT/SFT run, without training."""
+"""Recommend one CUDA layout for a fresh full CPT/SFT run."""
 import argparse
 from dataclasses import asdict, dataclass, replace
 from itertools import permutations
@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import sys
 
 from . import precision, qwen
 from .arguments import default_model_revision
@@ -169,11 +170,56 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
 
 
 def choose(candidates, goal):
-    order = ('ddp', 'single', 'split', 'fsdp2') if goal == 'throughput' else ('single', 'split', 'fsdp2')
-    return min((x for x in candidates if x.spare >= 0),
-               key=lambda x: (x.mixed_precision == 'fp16', order.index(x.mode),
-                              -len(x.cards) if x.mode == 'ddp' else len(x.cards), -x.spare),
+    fits = [x for x in candidates if x.spare >= 0]
+    if goal == 'throughput':
+        ddp = [x for x in fits if x.mode == 'ddp']
+        if ddp:
+            return min(ddp, key=lambda x: (x.mixed_precision == 'fp16', -len(x.cards), -x.spare))
+    order = ('single', 'split', 'fsdp2')
+    return min((x for x in fits if x.mode != 'ddp'),
+               key=lambda x: (x.mixed_precision == 'fp16', order.index(x.mode), len(x.cards), -x.spare),
                default=None)
+
+
+def compare_split_modes(args, selected, candidates, budget, count):
+    """Time actual MP/FSDP2 workers only when both pass the memory gate."""
+    if getattr(args, 'no_benchmark', False) or selected is None or selected.mode not in ('split', 'fsdp2'):
+        return selected, None
+    profiles = [choose([x for x in candidates if x.mode == mode], 'fit') for mode in ('split', 'fsdp2')]
+    if any(x is None for x in profiles):
+        return selected, None
+    if args.goal == 'fit' and len(profiles[0].cards) != len(profiles[1].cards):
+        # Measured speed isn't a reason to spend more cards in fit mode.
+        return selected, None
+    from . import plan_benchmark
+
+    print('Comparing MP and FSDP2 with short synthetic training trials...', file=sys.stderr, flush=True)
+    reports = []
+    passing = []
+    for layout in profiles:
+        indices = tuple(g.index for g in layout.cards)
+        visible = selected_visibility(indices, count, os.environ.get('CUDA_VISIBLE_DEVICES'))
+        payload = dict(stage=args.stage, model=args.model, config=budget['config'], parameters=budget['parameters'],
+                       architecture=args.architecture, optimizer=args.optimizer, max_length=args.max_length,
+                       batch_size=args.batch_size, mode=layout.mode, mixed_precision=layout.mixed_precision,
+                       tf32=layout.tf32)
+        timing = plan_benchmark.worker_command(layout, visible, payload=payload)
+        reports.append(dict(mode=layout.mode, mixed_precision=layout.mixed_precision, tf32=layout.tf32,
+                            gpus=list(indices), **timing))
+        if timing['status'] == 'passed':
+            passing.append((layout, timing['tokens_per_second']))
+    comparison = dict(runs=reports, warmup_steps=plan_benchmark.WARMUP, timed_steps=plan_benchmark.SAMPLES,
+                      microbatches_per_step=plan_benchmark.MICROBATCHES, per_layout_timeout=plan_benchmark.TIMEOUT)
+    if not passing:
+        return None, dict(comparison, decision='failed')
+    if len(passing) == 1:
+        return passing[0][0], dict(comparison, decision='only_completed')
+    descending = sorted(passing, key=lambda item: item[1], reverse=True)
+    fast, slow = descending
+    if slow[1] >= .95 * fast[1]:
+        # A few synthetic steps aren't precise enough to call a small gap.
+        return selected, dict(comparison, decision='near_tie')
+    return fast[0], dict(comparison, decision='faster')
 
 
 def recommend(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
@@ -263,7 +309,7 @@ def report(args, torch):
     result = dict(torch_version=str(torch_version) if torch_version else None, cuda_build=cuda_build,
                   stage=args.stage, model=args.model, architecture=args.architecture, optimizer=args.optimizer,
                   max_length=args.max_length, batch_size=args.batch_size, goal=args.goal, gpus=[asdict(g) for g in cards],
-                  notes=errors, recommendation=None)
+                  notes=list(errors), recommendation=None)
     if not cards:
         result['reason'] = ('Could not read free memory on any CUDA GPU. Check that CUDA GPUs are visible, '
                             'then run ./lai doctor to diagnose the environment.')
@@ -295,6 +341,13 @@ def report(args, torch):
     result['notes'].append('Shape-based VRAM estimate, not a CUDA measurement. Includes full-length training '
                            'backward (including logits/loss), optimizer update and extra safety margin. '
                            'Model/data access and runtime errors unrelated to VRAM are not checked.')
+    if layout is not None:
+        layout, comparison = compare_split_modes(args, layout, candidates, budget, count)
+        if comparison is not None:
+            result['benchmark'] = comparison
+            if layout is None:
+                result['reason'] = 'Neither MP nor FSDP2 completed the synthetic training trial.'
+                return result
     result['precision_warnings'] = []
     if not any(g.bf16 for g in (layout.cards if layout else cards)):
         result['precision_warnings'].append(precision.BF16_WARNING)
@@ -345,6 +398,20 @@ def gib(value):
     return f'{value / GIB:.2f} GiB'
 
 
+def print_comparison(comparison):
+    labels = {'split': 'MP', 'fsdp2': 'FSDP2'}
+    trial = []
+    for run in comparison['runs']:
+        label = labels[run['mode']]
+        if run['status'] == 'passed':
+            trial.append(f"{label} {run['tokens_per_second']:,.0f} tokens/s")
+        else:
+            trial.append(f"{label}: {run['status']}")
+    print('Synthetic trial: ' + '; '.join(trial) + '.')
+    if comparison['decision'] == 'near_tie':
+        print('Speeds were within 5%; kept the default layout.')
+
+
 def print_details(result, planned, gpus):
     print('\nVRAM details:')
     if 'single_floor_bytes' in result:
@@ -366,6 +433,11 @@ def print_details(result, planned, gpus):
         print(line)
     for note in result['notes']:
         print(f'  - {note}')
+    for trial in result.get('benchmark', {}).get('runs', []):
+        print(f"  {MODES[trial['mode']]}: CUDA devices {trial['gpus']}; "
+              f"{precision.LABELS[trial['mixed_precision']]}; TF32 {'on' if trial['tf32'] else 'off'}.")
+        if error := trial.get('error'):
+            print(f'    {error}')
 
 
 def print_report(result, *, details=False, default_data=False):
@@ -376,11 +448,23 @@ def print_report(result, *, details=False, default_data=False):
         print(f'Recommended usage:\n{result["recommended_usage"]}')
         print(f'\n{MODES[mode]}: {gib(result["spare_bytes"])} spare on the tightest GPU '
               'after the estimated peak and safety margin.')
+        if comparison := result.get('benchmark'):
+            print_comparison(comparison)
         if default_data and not details:
             print(f'Replace data/{result["stage"]} if your prepared data is elsewhere.')
     else:
         print('No recommended training command.')
-        if planned:
+        if comparison := result.get('benchmark'):
+            print(result['reason'])
+            print_comparison(comparison)
+            statuses = {r['status'] for r in comparison['runs']}
+            if 'oom' in statuses:
+                print('Try lowering --max-length or --batch-size, then re-run plan.')
+            elif 'nonfinite' in statuses:
+                print('Try --mixed-precision off, then re-run plan.')
+            else:
+                print('Check the GPU runtime and available host RAM; use --details for trial errors.')
+        elif planned:
             needs = dict(zip(planned['selected_gpus'], planned['required_bytes'], strict=True))
             i = min(needs, key=lambda index: gpus[index]['free'] - needs[index])
             length, batch = result['max_length'], result['batch_size']
@@ -435,6 +519,8 @@ def main(argv=None):
                         help='prepared directory; not opened (default in command: data/<stage>)')
     parser.add_argument('--output', metavar='DIR',
                         help='training output path, not created (default in command: runs/<stage>-01)')
+    parser.add_argument('--no-benchmark', action='store_true',
+                        help='use VRAM estimates only; skip synthetic MP vs FSDP2 training trials')
     display = parser.add_mutually_exclusive_group()
     display.add_argument('--details', action='store_true', help='show per-GPU estimates and notes after the summary')
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from . import cli, plan_training as plan, precision, qwen
+from . import cli, plan_benchmark, plan_training as plan, precision, qwen
 from .plan_memory import Peak, Shape, fsdp_state
 
 ENTRY = Path(__file__).resolve().parents[1] / 'lai'
@@ -41,6 +41,57 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(self.select(cards, goal='throughput').mode, 'ddp')
         self.assertEqual(self.select(cards, goal='throughput', nccl=False).mode, 'single')
         self.assertEqual(self.select([cards[0], card(1, 23, False)], goal='throughput').mode, 'single')
+
+    def test_measured_throughput_only_compares_supported_split_layouts(self):
+        a, b = card(0, 16), card(1, 16)
+        mem = (Peak(7*GIB, 9*GIB, GIB),) * 2
+        mp, fsdp = (plan.Layout(mode, (a,b), mem) for mode in ('split', 'fsdp2'))
+        bad = plan.Layout('fsdp2', (a,b), (Peak(20*GIB, 20*GIB, GIB),) * 2)
+        ddp = plan.Layout('ddp', (a,b), mem, 'fp16')
+        args = SimpleNamespace(goal='throughput', stage='cpt', model=qwen.BASE_ID, architecture='loopres',
+                               optimizer='adafactor', max_length=2048, batch_size=1)
+        self.assertEqual(plan.choose([mp, fsdp, ddp], 'throughput'), ddp)
+        budget = dict(config={'vocab_size': 248320}, parameters=1000000)
+        p = lambda rate: dict(status='passed', tokens_per_second=rate)
+        with (patch.object(plan_benchmark, 'worker_command', side_effect=[p(220), p(310)]) as worker,
+              patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '2,4'}), redirect_stderr(io.StringIO())):
+            chosen, report = plan.compare_split_modes(args, mp, [mp, fsdp], budget, 2)
+        self.assertEqual(chosen, fsdp)
+        self.assertEqual(report['decision'], 'faster')
+        self.assertEqual([x['mode'] for x in report['runs']], ['split', 'fsdp2'])
+        self.assertTrue(all(c.args[1] == '2,4' and c.kwargs['payload']['max_length'] == 2048
+                            and c.kwargs['payload']['optimizer'] == 'adafactor' for c in worker.call_args_list))
+        with patch.object(plan_benchmark, 'worker_command', side_effect=AssertionError('unexpected trial')):
+            self.assertEqual(plan.compare_split_modes(args, ddp, [ddp, mp, fsdp], budget, 2), (ddp, None))
+            self.assertEqual(plan.compare_split_modes(args, mp, [mp, bad], budget, 2), (mp, None))
+            args.no_benchmark = True
+            self.assertEqual(plan.compare_split_modes(args, mp, [mp, fsdp], budget, 2), (mp, None))
+        args.no_benchmark = False
+        with redirect_stderr(io.StringIO()):
+            for responses, expected, decision in (
+                ([p(299), p(302)], mp, 'near_tie'),
+                ([dict(status='oom'), p(302)], fsdp, 'only_completed'),
+                ([dict(status='oom'), dict(status='timeout')], None, 'failed'),
+            ):
+                with patch.object(plan_benchmark, 'worker_command', side_effect=responses):
+                    actual, report = plan.compare_split_modes(args, mp, [mp, fsdp], budget, 2)
+                self.assertEqual((actual, report['decision']), (expected, decision))
+
+    def test_probes_are_isolated_and_compare_tokens_not_step_time(self):
+        gpus = (card(0, 16), card(1, 16))
+        layout = plan.Layout('fsdp2', gpus, ())
+        payload = dict(parameters=1000)
+        marker = plan_benchmark.MARKER + '{"tokens_per_step": 2048, "step_seconds": [1.5, 2.5]}'
+        fake = SimpleNamespace(returncode=0, communicate=lambda **_: (marker, None))
+        with (patch.object(plan_benchmark, 'host_available', return_value=32*GIB),
+              patch.object(plan_benchmark.subprocess, 'Popen', return_value=fake) as popen):
+            result = plan_benchmark.worker_command(layout, '3,5', payload=payload)
+        self.assertEqual(result['tokens_per_second'], 1024)
+        self.assertIn('--nproc-per-node=2', popen.call_args.args[0])
+        self.assertIn('--standalone', popen.call_args.args[0])
+        self.assertTrue(popen.call_args.kwargs['start_new_session'])
+        self.assertEqual(popen.call_args.kwargs['env']['CUDA_VISIBLE_DEVICES'], '3,5')
+        self.assertEqual(popen.call_args.kwargs['env']['HF_HUB_OFFLINE'], '1')
 
     def test_t4_dual_goes_to_split_not_ddp(self):
         t4 = [card(0, 13.9, False, 'Tesla T4'), card(1, 14.2, False, 'Tesla T4')]
@@ -292,7 +343,7 @@ class RealModelPlan(unittest.TestCase):
         def run(length, batch=1, json_output=True):
             out = io.StringIO()
             flags = ['plan', 'cpt', '--data', 'data/cpt', '--goal', 'throughput',
-                     '--optimizer', 'adafactor', '--max-length', str(length), '--batch-size', str(batch)]
+                     '--optimizer', 'adafactor', '--max-length', str(length), '--batch-size', str(batch), '--no-benchmark']
             with (patch.object(plan, 'detect', return_value=(cards, 2, True, [])),
                   patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0,1'}), redirect_stdout(out)):
                 cli.main([*flags, *(['--json'] if json_output else [])])
@@ -324,6 +375,34 @@ class RealModelPlan(unittest.TestCase):
         self.assertEqual(tokens[tokens.index('--batch-size') + 1], '1')
         self.assertTrue(all(needed <= gpu.free for needed, gpu in zip(accepted['required_bytes'], cards)))
         self.assertEqual(run(1024, 2)['alternative_settings'], dict(max_length=1024, batch_size=1))
+
+    def test_synthetic_probe_model_runs_real_loss_backward_and_optimizer(self):
+        import torch
+        from training import full, train
+        from training.architecture_config import architecture_settings
+        from transformers import Qwen3_5TextConfig
+
+        config = Qwen3_5TextConfig(vocab_size=128, hidden_size=32, intermediate_size=64,
+                                   num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1,
+                                   head_dim=16, linear_key_head_dim=8, linear_value_head_dim=8,
+                                   linear_num_key_heads=2, linear_num_value_heads=2,
+                                   layer_types=['linear_attention', 'full_attention'],
+                                   tie_word_embeddings=True, eos_token_id=0,
+                                   rope_parameters=dict(rope_type='default', rope_theta=10000000,
+                                                        mrope_section=[1, 1, 0], partial_rotary_factor=.25))
+        args = SimpleNamespace(method='full', device='cpu', model='unused', revision=None, optimizer='adafactor',
+                               architecture_config=architecture_settings('dense'), attention_backend='sdpa')
+        device = torch.device('cpu')
+        with patch.object(qwen, 'load_model', side_effect=lambda *a, dtype, attention_backend:
+                          plan_benchmark.random_model(config, dtype, attention_backend)):
+            model = train.create_model(args, torch.float32, device, {})
+        tensor = model.lm_head.weight
+        before = tensor.detach().clone()
+        loss, _ = train.update(model, full.optimizer(model, 3e-4), torch.amp.GradScaler('cuda', enabled=False),
+                               [train.Example([1], [2,3,4])], 1, 0, device)
+        self.assertGreater(loss, 0)
+        self.assertFalse(torch.equal(tensor, before))
+        self.assertIs(tensor, model.model.embed_tokens.weight)
 
     def test_real_launcher_with_no_visible_cuda(self):
         result = subprocess.run([sys.executable, str(ENTRY), 'plan', '--json'],
