@@ -338,8 +338,10 @@ class PlanTests(unittest.TestCase):
 
             stopped, display = [], io.StringIO()
             with patch.object(plan_benchmark, 'perf_counter', side_effect=lambda: clock[0]), redirect_stderr(display):
+                progress = plan.CommandProgress('Plan', 4)
+                progress.stage(4, 'Layout trials', 'Trial 1/2 MP serial')
                 output, failure = plan_benchmark.wait_for_trial(
-                    Worker(), kill, started=0, startup_timeout=startup, timeout=timeout, label='Trial 1/2 MP serial')
+                    Worker(), kill, started=0, startup_timeout=startup, timeout=timeout, show_progress=progress.update)
             return output, failure, stopped, display.getvalue()
 
         setup = phase('Creating the synthetic model and checking kernels', at=1)
@@ -350,21 +352,22 @@ class PlanTests(unittest.TestCase):
         self.assertIsNone(failure)
         self.assertFalse(stopped)
         self.assertIn('Finished trial', output)
-        self.assertIn('Plan | Trial 1/2 MP serial: Running warm-up', display)
-        self.assertIn('0/3 updates', display)
-        self.assertIn('3/3 updates', display)
+        warm_display = next(line for line in display.splitlines() if 'Running warm-up' in line)
+        self.assertNotIn('timed updates', warm_display)
+        self.assertIn('0/2 timed updates', display)
+        self.assertIn('2/2 timed updates', display)
 
         _, failure, stopped, display = simulate([(1,setup),(4,warm),(8,ready)])
         self.assertEqual(stopped, [11])
         self.assertEqual(failure['timeout_phase'], 'measurement')
         self.assertEqual(failure['last_stage'], 'Measuring update 1/2')
-        self.assertNotIn('100%', display)
+        self.assertNotIn('2/2 timed updates', display)
 
         _, failure, stopped, display = simulate([(1,setup),(4,warm)])
         self.assertEqual(stopped, [9])
         self.assertEqual(failure['timeout_phase'], 'startup')
         self.assertIn('startup/warm-up limit', failure['error'])
-        self.assertNotIn('100%', display)
+        self.assertNotIn('2/2 timed updates', display)
 
     def test_real_subprocess_phase_marker_survives_timeout_polling(self):
         code = """
@@ -385,9 +388,11 @@ print('result-marker', flush=True)
         buf = io.StringIO()
         try:
             with patch.object(plan_benchmark, 'POLL_SECONDS', .1), redirect_stderr(buf):
+                progress = plan.CommandProgress('Plan', 4)
+                progress.stage(4, 'Layout trials', 'Trial fixture')
                 output, failure = plan_benchmark.wait_for_trial(
                     proc, lambda: (proc.kill(), proc.communicate()[0])[1],
-                    started=started, startup_timeout=5, timeout=.75, label='Trial fixture')
+                    started=started, startup_timeout=5, timeout=.75, show_progress=progress.update)
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -395,7 +400,7 @@ print('result-marker', flush=True)
         self.assertIsNone(failure)
         self.assertIn('result-marker', output)
         self.assertIn('Preparing test worker', buf.getvalue())
-        self.assertIn('3/3 updates', buf.getvalue())
+        self.assertIn('2/2 timed updates', buf.getvalue())
 
     def test_plan_bounds_benchmark_deadlines(self):
         for flag in ('--benchmark-startup-timeout', '--benchmark-timeout'):
@@ -649,14 +654,46 @@ print('result-marker', flush=True)
 
     def test_public_plan_without_gpu_reports_action_and_does_not_read_model(self):
         fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
-        out = io.StringIO()
-        with (patch.dict(sys.modules, {'torch': fake_torch}), redirect_stdout(out),
+        out, err = io.StringIO(), io.StringIO()
+        with (patch.dict(sys.modules, {'torch': fake_torch}), redirect_stdout(out), redirect_stderr(err),
               patch.object(plan, 'model_budget', side_effect=AssertionError('model was read'))):
             cli.main(['plan', '--json'])
+        self.assertEqual(err.getvalue(), '')
         doc = json.loads(out.getvalue())
         self.assertIsNone(doc['recommendation'])
         self.assertIn('doctor', doc['reason'])
         self.assertNotIn('recommended_usage', doc)
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(sys.modules, {'torch': fake_torch}), redirect_stdout(out), redirect_stderr(err):
+            cli.main(['plan'])
+        self.assertIn('No recommended training command.', out.getvalue())
+        self.assertIn('Plan [1/4] Python & CUDA | [WARN] Could not read any CUDA GPU.', err.getvalue())
+        self.assertNotIn('Plan [2/4]', err.getvalue())
+        self.assertNotIn('\x1b', err.getvalue())
+
+    def test_progress_live_uses_one_row_and_counts_survive_narrow_terminals(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+            def fileno(self):
+                return 2
+
+        stream = Terminal()
+        with (patch.dict(os.environ, {'TERM': 'xterm', 'NO_COLOR': '1'}),
+              patch.object(os, 'get_terminal_size', return_value=os.terminal_size((55, 24))),
+              plan.CommandProgress('Plan', 4, stream=stream) as progress):
+            progress.stage(4, 'Layout trials', 'A synthetic training worker is starting')
+            progress.update('Timing optimizer update on the second layout', count=(1, 2, 'timed updates'))
+            self.assertNotIn('\n', stream.getvalue())
+            progress.finish('Timing recorded.', count=(2, 2, 'timed updates'))
+        screen = stream.getvalue()
+        self.assertIn('\r\x1b[2K', screen)
+        self.assertIn('[━━───] 1/2 timed updates', screen)
+        self.assertIn('2/2 timed updates', screen)
+        self.assertNotIn('\x1b[36m', screen)
+        self.assertEqual(screen.count('\n'), 1)
 
     def test_default_display_leads_with_the_command_and_details_are_optional(self):
         doc = dict(gpus=[dict(index=0, name='test', free=3*GIB, total=4*GIB)], recommendation='single',

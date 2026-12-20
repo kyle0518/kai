@@ -53,9 +53,8 @@ def setup(argv):
 
 
 def doctor(argv):
-    from . import acceleration, gpu_kernels
-    from .arguments import PARALLELISMS, add_gdn_options
-    from .progress_style import ProgressStyle
+    from .arguments import add_gdn_options
+    from .progress_style import CommandProgress
 
     p = argparse.ArgumentParser(prog='lai doctor', description='Check the actual training Python and visible GPUs.')
     add_gdn_options(p)
@@ -63,84 +62,99 @@ def doctor(argv):
     check_python(p)
     if args.require_gdn_kernels and args.gdn_kernels == 'off':
         p.error('--require-gdn-kernels cannot be combined with --gdn-kernels off')
-    style = ProgressStyle(sys.stdout)
+    try:
+        with CommandProgress('Doctor', 4) as progress:
+            check_environment(args, progress)
+    except (ImportError, OSError, RuntimeError, ValueError) as error:
+        p.exit(1, f'{error}\n')
 
-    def progress(message):
-        print(f'Doctor | {message}', flush=True)
 
-    def completed(label, done, total, units):
-        if total:
-            ratio = done / total
-            _, bar = style.bar(ratio)
-            progress(f'{label} [{bar}] {style.counter(ratio, done, total, units)}')
+def check_environment(args, progress):
+    from . import acceleration, gpu_kernels
+    from .arguments import PARALLELISMS
+
+    def fail(message, detail):
+        progress.finish(message, status='FAIL')
+        raise RuntimeError(detail)
 
     print(f'Python: {sys.version.split()[0]} ({sys.executable})', flush=True)
-    progress('Importing PyTorch')
+    progress.stage(1, 'Python & CUDA', 'Importing PyTorch')
     try:
         import torch
     except (ImportError, OSError) as error:
-        p.exit(1, f'Cannot import PyTorch: {error}. {UV_SETUP_HINT}\n')
+        fail('PyTorch import failed.', f'Cannot import PyTorch: {error}. {UV_SETUP_HINT}')
+    progress.clear()
     print(f'PyTorch: {torch.__version__}; CUDA build: {torch.version.cuda}', flush=True)
     if int(os.environ.get('WORLD_SIZE', '1')) != 1:
-        p.exit(1, 'Run doctor once before launching DDP workers.\n')
-    progress('Checking CUDA visibility')
-    if not torch.cuda.is_available():
-        p.exit(1, 'CUDA unavailable. Check the NVIDIA driver, PyTorch CUDA build and device visibility.\n')
-    count = torch.cuda.device_count()
-    progress('Checking Gated DeltaNet packages')
+        fail('Multiple worker processes detected.', 'Run doctor once before launching DDP workers.')
+    progress.update('Looking for CUDA GPUs')
+    if not torch.cuda.is_available() or not (count := torch.cuda.device_count()):
+        fail('No visible CUDA GPUs.', 'CUDA unavailable. Check the NVIDIA driver, PyTorch CUDA build and device visibility.')
+    progress.finish(f'{count} CUDA GPU{"s" if count != 1 else ""} visible.')
+
+    progress.stage(2, 'GPU checks', 'Checking Gated DeltaNet packages')
     try:
         gpu_kernels.check_installed()
     except (RuntimeError, ImportError, OSError) as error:
-        p.exit(1, f'{error}. {UV_SETUP_HINT}\n')
+        fail('Gated DeltaNet package check failed.', f'{error}. {UV_SETUP_HINT}')
     if count > 1:
-        modes = ', '.join(PARALLELISMS)
-        print(f'Default training uses one GPU. For multi-GPU training, set --parallelism to {modes}.')
-    completed('CUDA checks complete', 0, count, 'GPUs')
+        progress.clear()
+        print(f'Default training uses one GPU. For multi-GPU training, set --parallelism to {", ".join(PARALLELISMS)}.',
+              flush=True)
     for i in range(count):
-        label = f'GPU {i + 1}/{count} (cuda:{i})'
-        progress(f'{label}: checking memory and basic gradients')
-        free, total = torch.cuda.mem_get_info(i)
-        x = torch.ones((16, 16), device=f'cuda:{i}', requires_grad=True)
-        (x @ x).mean().backward()
-        if not torch.isfinite(x.grad).all().item() or x.grad.abs().sum().item() == 0:
-            p.exit(1, f'cuda:{i}: backward check failed.\n')
+        label = f'cuda:{i}'
+        running = (i, count, 'GPUs')
+        progress.update(f'{label}: Testing memory and gradients', count=running)
+        try:
+            free, total = torch.cuda.mem_get_info(i)
+            x = torch.ones((16, 16), device=label, requires_grad=True)
+            (x @ x).mean().backward()
+            if not torch.isfinite(x.grad).all().item() or x.grad.abs().sum().item() == 0:
+                raise RuntimeError('missing, zero or non-finite tensor gradient')
+        except (RuntimeError, OSError, ValueError) as error:
+            fail(f'{label} failed the basic GPU check.', f'{label}: backward check failed: {error}')
         device = torch.device('cuda', i)
         dtype = torch.bfloat16 if torch.cuda.get_device_capability(i)[0] >= 8 else torch.float16
         try:
-            progress(f'{label}: checking SDPA gradients')
+            progress.update(f'{label}: Testing attention gradients (SDPA)', count=running, tty_only=True)
             qkv = torch.ones((1, 2, 16, 64), device=device, dtype=dtype, requires_grad=True)
             torch.nn.functional.scaled_dot_product_attention(qkv, qkv, qkv, is_causal=True).float().mean().backward()
             if qkv.grad is None or not torch.isfinite(qkv.grad).all().item() or not qkv.grad.abs().sum().item():
                 raise RuntimeError('SDPA produced a missing, zero or non-finite gradient')
             if args.gdn_kernels != 'off':
-                progress(f'{label}: probing Gated DeltaNet kernels (first run may compile kernels)')
+                progress.update(f'{label}: Testing Gated DeltaNet (may compile)', count=running)
             _, dispatch = acceleration.gdn_plan(torch, [device], dtype, mode=args.gdn_kernels,
                                                 required=args.require_gdn_kernels)
         except (RuntimeError, OSError, ValueError) as error:
-            p.exit(1, f'cuda:{i}: attention check failed: {error}\n')
-        print(f'cuda:{i}: {torch.cuda.get_device_name(i)}, {free/2**30:.1f}/{total/2**30:.1f} GiB free, SDPA backward OK')
+            fail(f'{label} failed the attention or kernel check.', f'{label}: attention check failed: {error}')
+        progress.clear()
+        print(f'{label}: {torch.cuda.get_device_name(i)}, {free/2**30:.1f}/{total/2**30:.1f} GiB free, '
+              'SDPA backward OK', flush=True)
         acceleration.report_gdn(dispatch)
-        completed('CUDA checks complete', i + 1, count, 'GPUs')
+    progress.finish('All GPU probes finished.', count=(count, count, 'GPUs'))
 
+    progress.stage(3, 'Package versions', 'Checking the pinned versions')
     requirements = [line.strip() for line in REQ.read_text(encoding='utf-8').splitlines()
                     if line.strip() and not line.lstrip().startswith('#')]
-    completed('Pinned package versions', 0, len(requirements), 'packages')
-    for i, requirement in enumerate(requirements, 1):
+    for i, requirement in enumerate(requirements):
         name, expected = requirement.split('==')
+        progress.update(f'Checking {name}', count=(i, len(requirements), 'packages'), tty_only=True)
         try:
             found = version(name)
         except PackageNotFoundError:
             found = 'missing'
         if found != expected:
-            p.exit(1, f'{name}: expected {expected}, got {found}. {UV_SETUP_HINT}\n')
-        completed('Pinned package versions', i, len(requirements), 'packages')
-    progress('Checking Qwen and PEFT imports')
+            fail(f'{name} does not match the pinned version.', f'{name}: expected {expected}, got {found}. {UV_SETUP_HINT}')
+    progress.finish('All pinned versions match.', count=(len(requirements), len(requirements), 'packages'))
+
+    progress.stage(4, 'Training imports', 'Loading Qwen, PEFT and optimizers')
     try:
         from transformers import Qwen3_5ForCausalLM
         from peft import PeftModel
         from torch.optim import Adafactor
     except (ImportError, OSError, RuntimeError) as error:
-        p.exit(1, f'Training import failed: {error}. {UV_SETUP_HINT}\n')
+        fail('Training import failed.', f'Training import failed: {error}. {UV_SETUP_HINT}')
+    progress.finish('Training packages imported.')
     if not hasattr(torch.optim, 'Muon'):
         print('Optional Muon unavailable in this PyTorch build; Adafactor and AdamW are available.')
     print('GPU environment checks passed. Training will recheck and select local kernels automatically. '

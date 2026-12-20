@@ -8,12 +8,12 @@ import json
 import os
 from pathlib import Path
 import shlex
-import sys
 
 from . import mp_pipeline, mtp_config, plan_choices, precision, qwen
 from .arguments import (LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS, add_parallelism_option,
                         default_model_revision)
 from .plan_memory import GIB, Shape, estimate, fsdp_state
+from .progress_style import CommandProgress
 MODES = {
     'single': 'Single GPU',
     'ddp': 'DDP (full replica per GPU)',
@@ -225,7 +225,7 @@ def choose(candidates, goal):
                default=None)
 
 
-def compare_split_modes(args, selected, candidates, budget, count):
+def compare_split_modes(args, selected, candidates, budget, count, *, progress=None):
     """Time real training kernels only for layouts that pass the memory gate."""
     if getattr(args, 'no_benchmark', False) or selected is None or selected.mode not in ('split', 'fsdp2'):
         return selected, None
@@ -249,7 +249,8 @@ def compare_split_modes(args, selected, candidates, budget, count):
     profiles.sort(key=lambda x: (x.mode != 'split', x.mp_pipeline))
     from . import plan_benchmark
 
-    print('Comparing supported split layouts with short synthetic training trials...', file=sys.stderr, flush=True)
+    if progress is not None:
+        progress.stage(4, 'Layout trials', 'Comparing eligible layouts with synthetic training')
     reports = []
     passing = []
     startup_timeout = getattr(args, 'benchmark_startup_timeout', plan_benchmark.STARTUP_TIMEOUT)
@@ -257,15 +258,32 @@ def compare_split_modes(args, selected, candidates, budget, count):
     for position, layout in enumerate(profiles, 1):
         indices = tuple(g.index for g in layout.cards)
         visible = selected_visibility(indices, count, os.environ.get('CUDA_VISIBLE_DEVICES'))
+        trial = f'{option_name(layout.mode, layout.mp_pipeline)} ({position}/{len(profiles)})'
+
+        def show_trial(detail, *, count=None):
+            progress.update(f'{trial}: {detail}', count=count)
         payload = dict(stage=args.stage, model=args.model, config=budget['config'], parameters=budget['parameters'],
                        architecture=args.architecture, optimizer=args.optimizer, max_length=args.max_length,
                        batch_size=args.batch_size, mode=layout.mode, mixed_precision=layout.mixed_precision,
                        tf32=layout.tf32, mp_pipeline=layout.mp_pipeline, startup_timeout=startup_timeout,
-                       measurement_timeout=measurement_timeout,
-                       trial_label=f'Trial {position}/{len(profiles)} {option_name(layout.mode, layout.mp_pipeline)}')
+                       measurement_timeout=measurement_timeout)
         if getattr(args, 'mtp', False):
             payload.update(mtp_depth=args.mtp_depth, mtp_weight=args.mtp_weight)
-        timing = plan_benchmark.worker_command(layout, visible, payload=payload)
+        if progress is None or not progress.enabled:
+            timing = plan_benchmark.worker_command(layout, visible, payload=payload)
+        else:
+            show_trial('Starting synthetic worker')
+            timing = plan_benchmark.worker_command(layout, visible, payload=payload, show_progress=show_trial)
+            status = timing['status']
+            summary = (f'{timing["tokens_per_second"]:,.0f} supervised tokens/s'
+                       if status == 'passed' else {
+                           'oom': 'CUDA memory exhausted', 'host_oom': 'System RAM exhausted',
+                           'timeout': 'Timed out', 'nonfinite': 'Non-finite values',
+                           'terminated': 'Worker terminated', 'skipped': 'Worker could not start',
+                       }.get(status, 'Trial failed'))
+            progress.finish(f'{trial}: {summary}.', status='OK' if status == 'passed' else 'WARN',
+                            count=(plan_benchmark.SAMPLES, plan_benchmark.SAMPLES, 'timed updates')
+                            if progress.live and status == 'passed' else None)
         reports.append(dict(mode=layout.mode, mixed_precision=layout.mixed_precision, tf32=layout.tf32,
                             gpus=list(indices), mp_pipeline=layout.mp_pipeline, **timing))
         if timing['status'] == 'passed':
@@ -442,8 +460,15 @@ def layout_options(args, candidates, selected, comparison, *, nccl, cards):
     return options if len(cards) > 1 else []
 
 
-def report(args, torch):
+def report(args, torch, *, progress=None):
+    if progress is not None:
+        progress.update('Reading available GPU memory')
     cards, count, nccl, errors = detect(torch)
+    if progress is not None:
+        if cards:
+            progress.finish(f'{len(cards)} usable CUDA GPU{"s" if len(cards) != 1 else ""}.')
+        else:
+            progress.finish('Could not read any CUDA GPU.', status='WARN')
     torch_version = getattr(torch, '__version__', None)
     cuda_build = getattr(getattr(torch, 'version', None), 'cuda', None)
     result = dict(torch_version=str(torch_version) if torch_version else None, cuda_build=cuda_build,
@@ -496,7 +521,12 @@ def report(args, torch):
                                            native_bf16=any(g.bf16 for g in cards))
     model_args = copy(args)
     model_args.optimizer, model_args.optimizer_candidates = allowed[0], allowed
+    if progress is not None:
+        progress.stage(2, 'Model shape', 'Reading configuration (no model weights)')
     revision, metadata = model_budget(model_args, torch)
+    if progress is not None:
+        progress.finish('Model dimensions ready.')
+        progress.stage(3, 'Memory fit', 'Estimating VRAM for allowed layouts')
     budgets = metadata.get('by_optimizer', {allowed[0]: metadata})
 
     planning_goal = 'throughput' if args.parallelism == 'ddp' else args.goal
@@ -537,7 +567,12 @@ def report(args, torch):
                            'Model/data access and runtime errors unrelated to VRAM are not checked.')
     comparison = None
     if layout is not None:
-        layout, comparison = compare_split_modes(args, layout, candidates, budget, count)
+        if progress is not None:
+            progress.finish('Found a layout with enough estimated VRAM.')
+        layout, comparison = compare_split_modes(args, layout, candidates, budget, count, progress=progress)
+        if comparison is None and progress is not None:
+            why = 'Disabled by --no-benchmark.' if args.no_benchmark else 'No eligible layouts to compare.'
+            progress.finish(why, status='SKIP', stage=(4, 'Layout trials'))
         if comparison is not None:
             result['benchmark'] = comparison
             if layout is None:
@@ -556,6 +591,8 @@ def report(args, torch):
                             'No supported CUDA layout has enough free memory for the estimated peak plus safety margin.')
         if candidates:
             result['closest_layout'] = layout_report(max(candidates, key=lambda x: x.spare))
+            if progress is not None:
+                progress.update('Checking whether a smaller context or batch fits')
             if alternative := smaller_settings(args, cards, budget, nccl, candidates_at=candidates_at):
                 result['alternative_settings'] = alternative
                 result['notes'].append('A smaller setting cleared the estimate. The requested settings were not changed.')
@@ -566,6 +603,9 @@ def report(args, torch):
             result['notes'].append('A multi-GPU layout uses devices with matching native BF16 support.')
         if args.optimizer == 'muon' and not any(g.bf16 for g in cards):
             result['notes'].append('Muon needs native BF16 GPUs.')
+        if progress is not None:
+            progress.finish('No layout fits the requested settings.', status='WARN')
+            progress.finish('No layout cleared the VRAM estimate.', status='SKIP', stage=(4, 'Layout trials'))
         return result
 
     reasons = {
@@ -774,14 +814,18 @@ def main(argv=None):
         parser.error('--nproc needs --parallelism ddp or fsdp2 and a value of at least 2')
     if (args.max_length is not None and args.max_length < 2) or args.batch_size < 1:
         parser.error('--max-length must be at least 2 and --batch-size must be positive')
-    try:
-        import torch
-    except (ImportError, OSError):
-        parser.exit(1, 'PyTorch could not be imported. Activate .venv or follow the README environment setup.\n')
-    try:
-        result = report(args, torch)
-    except (ImportError, OSError, RuntimeError, ValueError) as error:
-        parser.exit(1, f'Could not estimate training memory: {error}\n')
+    with CommandProgress('Plan', 4, enabled=not args.json) as progress:
+        progress.stage(1, 'Python & CUDA', 'Importing PyTorch')
+        try:
+            import torch
+        except (ImportError, OSError):
+            progress.finish('PyTorch import failed.', status='FAIL')
+            parser.exit(1, 'PyTorch could not be imported. Activate .venv or follow the README environment setup.\n')
+        try:
+            result = report(args, torch, progress=progress)
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            progress.finish('Could not prepare a training plan.', status='FAIL')
+            parser.exit(1, f'Could not estimate training memory: {error}\n')
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:

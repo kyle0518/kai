@@ -17,8 +17,6 @@ import traceback
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from .progress_style import ProgressStyle
-
 MARKER = 'LAI_PLAN_BENCHMARK '
 ERROR_MARKER = 'LAI_PLAN_BENCHMARK_ERROR '
 PHASE_MARKER = 'LAI_PLAN_BENCHMARK_PHASE '
@@ -158,7 +156,7 @@ def worker_phases(output):
         yield item
 
 
-def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, label=None):
+def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, show_progress=None):
     # Popen.communicate can be retried after TimeoutExpired without losing the
     # captured output. The worker and parent share the system monotonic clock.
     startup_deadline = started + startup_timeout
@@ -167,27 +165,24 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, la
     current = None
     last_printed = None
     last_notice = started
-    style = ProgressStyle(sys.stderr) if label else None
 
     def progress(now, *, final=False):
         nonlocal last_notice, last_printed
         name = bounded_detail(current['name']) if current else 'Waiting for the worker to start'
         done = current.get('completed') if current else None
         key = name, done
-        if not label or (final and done != WARMUP + SAMPLES):
+        if show_progress is None or (final and done != WARMUP + SAMPLES):
             return
         if key == last_printed and (final or now - last_notice < HEARTBEAT_SECONDS):
             return
-        total = WARMUP + SAMPLES
-        suffix = ''
-        if type(done) is int and 0 <= done <= total:
-            _, bar = style.bar(done / total)
-            suffix = f' [{bar}] {style.counter(done / total, done, total, "updates")}'
+        count = None
+        if type(done) is int and WARMUP <= done <= WARMUP + SAMPLES:
+            count = (done - WARMUP, SAMPLES, 'timed updates')
         if key == last_printed:
             at = current.get('at') if current else None
             since = at if type(at) in (int, float) and started <= at <= now else started
-            suffix += f' ({int(now - since)}s in this stage)'
-        print(f'Plan | {label}: {name}{suffix}', file=sys.stderr, flush=True)
+            name += f' ({int(now - since)}s in this stage)'
+        show_progress(name, count=count)
         last_printed = key
         last_notice = now
 
@@ -232,7 +227,7 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, la
             return output, None
 
 
-def worker_command(layout, visible, *, payload, timeout=None, startup_timeout=None):
+def worker_command(layout, visible, *, payload, timeout=None, startup_timeout=None, show_progress=None):
     timeout = payload.get('measurement_timeout', TIMEOUT) if timeout is None else timeout
     startup_timeout = payload.get('startup_timeout', STARTUP_TIMEOUT) if startup_timeout is None else startup_timeout
     ranks = len(layout.cards) if layout.mode == 'fsdp2' else 1
@@ -271,7 +266,7 @@ def worker_command(layout, visible, *, payload, timeout=None, startup_timeout=No
             return error.output
 
     output, failure = wait_for_trial(worker, stop_worker, started=started, startup_timeout=startup_timeout,
-                                     timeout=timeout, label=payload.get('trial_label'))
+                                     timeout=timeout, show_progress=show_progress)
     if failure is not None:
         return failure
     for line in reversed(output.splitlines()):
@@ -312,14 +307,14 @@ def random_model(config, dtype, attention_backend):
 
 
 def train_trial(payload, *, phase=lambda _name, **_state: None):
-    phase('Importing the worker dependencies')
+    phase('Importing training packages')
     import torch
     from transformers import Qwen3_5TextConfig
 
     from . import distributed, fsdp2, full, mp_pipeline, mtp, precision, qwen, train
     from .architecture_config import architecture_settings
 
-    phase('Reading the synthetic model configuration')
+    phase('Reading model configuration')
     is_fsdp = payload['mode'] == 'fsdp2'
     args = SimpleNamespace(stage=payload['stage'], model=payload['model'], revision=None, device='cuda',
                            method='full', architecture_config=architecture_settings(payload['architecture']),
@@ -340,7 +335,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         return model
 
     with ExitStack() as stack:
-        phase('Initializing the CUDA training runtime')
+        phase('Starting CUDA')
         group = distributed.Group.open('cuda', stack) if is_fsdp else None
         device, _, hw = train.configure_device('cuda', local_rank=group.local if group else None)
         dtype = precision.runtime(torch, args, device, hw, group=group)
@@ -352,10 +347,10 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         world = group.size if group else 1
         tokens = count * world * (length - 1) * MICROBATCHES
         torch.manual_seed(319)
-        phase('Creating the synthetic model and checking kernels')
+        phase('Building synthetic model and checking kernels')
         with patch.object(qwen, 'load_model', random_backbone):
             model = train.create_model(args, dtype, device, hw)
-        phase('Configuring layout and optimizer')
+        phase('Setting up the optimizer and GPU layout')
         args.mtp = bool(payload.get('mtp_depth'))
         mp_pipeline.configure(model, args, hw)
         parallel = None
@@ -368,7 +363,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         times = []
         for step in range(WARMUP + SAMPLES):
             if step < WARMUP:
-                phase('Running warm-up; the first run may compile kernels', completed=step)
+                phase('Warming up (may compile kernels)', completed=step)
             if group:
                 torch.cuda.synchronize(device)
                 torch.distributed.barrier(device_ids=[group.local])
@@ -376,7 +371,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 for i in range(2):
                     torch.cuda.synchronize(i)
             if step >= WARMUP:
-                phase(f'Measuring update {step - WARMUP + 1}/{SAMPLES}', completed=step, timing=step == WARMUP)
+                phase('Measuring', completed=step, timing=step == WARMUP)
             start = perf_counter()
             rows = list(train.batches(examples, count)) if group else examples
             train.update(model, optimizer, scaler, rows, count, 0, device, parallel=parallel)
@@ -390,7 +385,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             if step >= WARMUP:
                 times.append(elapsed)
         if group is None or group.rank == 0:
-            phase('Finished trial', completed=WARMUP + SAMPLES)
+            phase('Collecting trial results', completed=WARMUP + SAMPLES)
             print(MARKER + json.dumps(dict(step_seconds=times, tokens_per_step=tokens)), flush=True)
 
 

@@ -256,7 +256,8 @@ class EntryTests(unittest.TestCase):
         flushed = []
         class Output(io.StringIO):
             def flush(self):
-                flushed.append(self.getvalue().splitlines()[-1])
+                if self.getvalue():
+                    flushed.append(self.getvalue().splitlines()[-1])
 
         class Tensor:
             @property
@@ -278,21 +279,21 @@ class EntryTests(unittest.TestCase):
                 return 1
 
         def packages():
-            self.assertEqual(flushed[-1], 'Doctor | Checking Gated DeltaNet packages')
+            self.assertIn('GPU checks | Checking Gated DeltaNet packages', flushed[-1])
 
         def memory(index):
-            self.assertEqual(flushed[-1],
-                             f'Doctor | GPU {index + 1}/2 (cuda:{index}): checking memory and basic gradients')
+            self.assertIn(f'{index}/2 GPUs', flushed[-1])
+            self.assertIn(f'cuda:{index}: Testing memory and gradients', flushed[-1])
             return 10 * 2**30, 16 * 2**30
 
         def sdpa(*args, **kwargs):
-            self.assertIn('checking SDPA gradients', flushed[-1])
+            self.assertIn('Testing memory and gradients', flushed[-1])
             return Tensor()
 
         stop_on_second = True
 
         def gdn(_torch, devices, _dtype, **kwargs):
-            self.assertIn(f'{devices[0]}): probing Gated DeltaNet kernels', flushed[-1])
+            self.assertIn(f'{devices[0]}: Testing Gated DeltaNet (may compile)', flushed[-1])
             if stop_on_second and devices[0] == 'cuda:1':
                 raise RuntimeError('end of probe fixture')
             return {}, {}
@@ -305,7 +306,7 @@ class EntryTests(unittest.TestCase):
                                 device=lambda kind, i: f'{kind}:{i}',
                                 float16='float16',
                                 nn=SimpleNamespace(functional=SimpleNamespace(scaled_dot_product_attention=sdpa)))
-        stdout, stderr = Output(), io.StringIO()
+        stdout, stderr = io.StringIO(), Output()
         with (patch.dict(sys.modules, torch=torch), patch.dict(os.environ, WORLD_SIZE='1'),
               patch.object(gpu_kernels, 'check_installed', side_effect=packages),
               patch.object(acceleration, 'gdn_plan', side_effect=gdn),
@@ -313,13 +314,14 @@ class EntryTests(unittest.TestCase):
             runtime.doctor([])
         self.assertEqual(outcome.exception.code, 1)
         self.assertIn('end of probe fixture', stderr.getvalue())
-        self.assertIn('Doctor | Importing PyTorch', flushed)
-        self.assertIn('Doctor | Checking CUDA visibility', flushed)
-        done = [line for line in flushed if line.startswith('Doctor | CUDA checks complete')]
-        self.assertEqual(len(done), 2)
-        self.assertIn('0/2 GPUs', done[0])
-        self.assertIn('1/2 GPUs  50%', done[1])
-        self.assertNotIn('100%', stdout.getvalue())
+        display = stderr.getvalue()
+        self.assertIn('Doctor [1/4] Python & CUDA | Importing PyTorch', display)
+        self.assertIn('Looking for CUDA GPUs', display)
+        self.assertIn('0/2 GPUs', display)
+        self.assertIn('1/2 GPUs', display)
+        self.assertNotIn('2/2 GPUs', display)
+        self.assertNotIn('Doctor [3/4]', display)
+        self.assertNotIn('Doctor [', stdout.getvalue())
 
         stop_on_second = False
         req = self.work / 'doctor-requirements.txt'
@@ -328,18 +330,19 @@ class EntryTests(unittest.TestCase):
                              peft=SimpleNamespace(PeftModel=object()))
         torch.optim = fake_packages['torch.optim'] = SimpleNamespace(Adafactor=object(), Muon=object())
         flushed.clear()
-        stdout = Output()
+        stdout, stderr = io.StringIO(), Output()
         with (patch.dict(sys.modules, fake_packages), patch.dict(os.environ, WORLD_SIZE='1'),
               patch.object(gpu_kernels, 'check_installed', side_effect=packages),
               patch.object(acceleration, 'gdn_plan', side_effect=gdn),
               patch.object(runtime, 'REQ', req), patch.object(runtime, 'version', side_effect=['1', '2']),
-              redirect_stdout(stdout)):
+              redirect_stdout(stdout), redirect_stderr(stderr)):
             runtime.doctor([])
-        counted = [line for line in flushed if line.startswith('Doctor | Pinned package versions')]
-        self.assertEqual(len(counted), 3)
-        for line, n in zip(counted, range(3), strict=True):
-            self.assertIn(f'{n}/2 packages', line)
-        self.assertIn('Doctor | Checking Qwen and PEFT imports', flushed)
+        display = stderr.getvalue()
+        self.assertIn('2/2 GPUs | [OK] All GPU probes finished.', display)
+        self.assertIn('2/2 packages | [OK] All pinned versions match.', display)
+        self.assertIn('Doctor [4/4] Training imports | [OK] Training packages imported.', display)
+        self.assertNotIn('Checking fixture-', display)
+        self.assertNotIn('\x1b', display)
         self.assertIn('GPU environment checks passed.', stdout.getvalue())
 
     def test_setup_constraints_and_cpu_refusal(self):
