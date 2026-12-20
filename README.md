@@ -82,7 +82,7 @@ CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
 | --- | --- | --- |
 | `--model MODEL` | None; required for a fresh run | Pick a compatible Qwen3.5 Hub model or a local snapshot directory. Omit when continuing from a Lai checkpoint or a parent run. |
 | `--revision REF` | The example above pins the Base commit | For another Hub model, pass a commit, tag or branch. Lai records the exact commit. Omit for a local snapshot. |
-| `--resume CHECKPOINT_OR_REPO` | Unset | `--resume runs/cpt-01/checkpoint.pt` or `--resume OWNER/PRIVATE_MODEL_REPO` resumes the **same stage and optimizer state** with the recorded model version. Use the original settings and a new `--output` directory. |
+| `--resume CHECKPOINT_OR_REPO` | Unset | `--resume runs/cpt-01/checkpoint.pt` or `--resume OWNER/PRIVATE_MODEL_REPO` resumes the **same stage and optimizer state** with the recorded model version. Use the original settings. An existing `--output` directory gets a new `resume-NNNN/` child. |
 | `--init-full RUN_DIR` | Unset | `./lai train sft … --init-full runs/cpt-01` starts a **new stage** with the prior weights and recorded base revision, but a fresh optimizer. |
 | `--epochs` | `1` full pass | `--epochs 2` runs two passes. |
 | `--max-steps` | Unset (no step cap) | `--max-steps 2000` stops at 2,000 total optimizer updates or the epoch limit, whichever comes first. |
@@ -104,7 +104,7 @@ CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
 
 With full CPT windows, the default batch and accumulation give about 32K supervised tokens per update on one GPU. With DDP, multiply by the number of GPUs. Actual counts appear in `metrics.jsonl`.
 
-In an interactive terminal, single-process training shows a live progress bar with loss, token throughput and an estimated time left. The complete metrics are always in `runs/cpt-01/metrics.jsonl`; validation loss before and after training is in `runs/cpt-01/summary.json`.
+Training reports the data split, runtime, progress and validation in readable text. Single-process terminals show an updating progress bar; DDP, Kaggle and redirected logs use normal text lines. To consume the original console JSON, pass `--log-format json` or set `LAI_LOG_FORMAT=json`. The complete per-step metrics are still in `runs/cpt-01/metrics.jsonl`; validation before and after training is in `runs/cpt-01/summary.json`.
 
 #### Resume from your Hugging Face repo
 
@@ -116,6 +116,8 @@ On the first run, pass `--model` for the original Qwen weights and `--hf-repo OW
 ```
 
 Lai downloads the latest checkpoint for this stage, restores the saved architecture, optimizer and step, and updates `lai-checkpoints/cpt/latest/cpt-checkpoint.pt` in the same private repo on completion or a timed pause. Old versions remain accessible by the commit from the backup receipt. Only checkpoints are uploaded; manage data and code separately. An optimizer-step limit is cumulative. Reuse the same `--init-full` or `--init-adapter` if the run had a parent. If the checkpoint stopped at step 100, this example continues to step 200, not for 200 additional steps. [Restore older checkpoints](docs/time-limits.md#retry-or-resume)
+
+**Reuse your output directory.** With `--resume`, an existing `--output runs/cpt-01` writes the next session under `runs/cpt-01/resume-0001`, then `resume-0002`, and prints the actual path. A fresh path is used as given. Existing artifacts are not overwritten. Pass the completed child directory to `--init-full` if you start a new stage. For multi-GPU runs, use Lai’s `--nproc` launcher to reuse an output directory; with direct `torchrun`, pass a fresh path shared by all ranks.
 
 **Continue the same W&B chart.** If the previous run used W&B, the same `--resume` command reuses its project and run ID without rewriting points already logged. On another machine, install W&B and sign in to an authorized account. To resume locally, replace `OWNER/PRIVATE_MODEL_REPO` with `runs/cpt-01/checkpoint.pt`.
 

@@ -3,20 +3,22 @@ from pathlib import Path
 
 
 def add_runtime(parser):
+    from .progress import add_options as add_log_options
     from .timebox import add_options
     from .wandb_monitor import add_options as add_wandb_options
 
     add_options(parser)
+    add_log_options(parser)
     add_wandb_options(parser)
     add_model_split(parser)
     add_attention_options(parser)
-    parser.add_argument('--output', type=Path, help='new run directory on persistent storage')
+    parser.add_argument('--output', type=Path, help='output directory; lai train --resume uses a fresh child if it already exists')
     parser.add_argument('--model', help='required for a fresh run; inherited from a checkpoint or parent stage')
     parser.add_argument('--revision', help='Hub commit, tag or branch to pin; inherited when continuing a run')
     parser.add_argument('--device', choices=('cuda', 'cpu', 'tpu'), default='cuda',
                         help='default: cuda; no automatic CPU fallback')
     parser.add_argument('--seed', type=int, default=42)
-    parser.add_argument('--resume', type=Path, help='trusted local checkpoint.pt, or OWNER/PRIVATE_REPO via lai train; choose a NEW output')
+    parser.add_argument('--resume', type=Path, help='trusted local checkpoint.pt, or OWNER/PRIVATE_REPO via lai train')
     parser.add_argument('--dry-run', action='store_true', help='verify data/tokenization without loading weights')
 
 

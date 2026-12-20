@@ -43,7 +43,7 @@ D="$PWD/work"
 
 **Run a direct-SFT baseline first.** Omit `--init-full`, pass `--model Qwen/Qwen3.5-2B`, and choose a different output directory. With the same data and budget, keep the simpler path if adding CPT does not help.
 
-**Resuming a stage is not the same as starting another stage.** Keep the Lai revision, base model, split, architecture, hyperparameters and parent model fixed, and use a new output directory. Pass the previous `checkpoint.pt`, not the run directory. A step cap is **absolute**. If you have completed one epoch, increase `--epochs` before resuming. For example:
+**Resuming a stage is not the same as starting another stage.** Keep the Lai revision, base model, split, architecture, hyperparameters and parent model fixed. If the output directory already exists, the Lai CLI saves the resumed session to a fresh `resume-NNNN/` child without overwriting it. Pass the previous `checkpoint.pt`, not the run directory. A step cap is **absolute**. If you have completed one epoch, increase `--epochs` before resuming. For example:
 
 ```bash
 ./lai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft-resumed" \

@@ -320,7 +320,7 @@ def train_job(python, cfg, data, out, env):
             raise ValueError('Expected a full parent run, not an adapter')
         if cfg['architecture'] is not None and job_architecture(cfg) != previous['architecture']:
             raise ValueError('Architecture mismatch with the parent full run')
-    module = 'training.rl' if rl else 'training.train'
+    command = [python, '-m', 'training.progress', cfg['stage']]
     if rl:
         args = ['--data', data, '--group-size', cfg['group_size'], '--max-new-tokens', cfg['max_new_tokens']]
     else:
@@ -335,13 +335,13 @@ def train_job(python, cfg, data, out, env):
             args.extend(('--' + key.replace('_', '-'), cfg[key]))
     if cfg['mode'] == 'smoke' and not (cfg['model'] or cfg['resume'] or cfg['init_full'] or cfg['init_adapter']):
         args.extend(('--model', MODEL_ID))
-    execute([python, '-m', module, *args, '--dry-run'], env)
+    execute([*command, *args, '--dry-run'], env)
     if cfg['split_model']:
         args.append('--split-model')
     for key in ('device', 'max_steps', 'epochs', 'learning_rate', 'save_every', 'seed'):
         if cfg[key] is not None:
             args.extend(('--' + key.replace('_', '-'), cfg[key]))
-    execute([python, '-m', module, *args, '--output', out / 'train'], env)
+    execute([*command, *args, '--output', out / 'train'], env)
     required = ('run.json', 'summary.json', 'metrics.jsonl', 'checkpoint.pt')
     if not whole:
         required += ('adapter/adapter_config.json', 'adapter/adapter_model.safetensors',

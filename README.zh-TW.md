@@ -82,7 +82,7 @@ CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
 | --- | --- | --- |
 | `--model MODEL` | 無；新訓練必填 | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。從 checkpoint 或上一階段接續時不必填。 |
 | `--revision REF` | 上方例子固定 Base commit | 其他 Hub 模型須指定 commit、標籤或分支，Lai 會記錄實際的 commit；本機權重不用填。 |
-| `--resume CHECKPOINT_OR_REPO` | 不設定 | `--resume runs/cpt-01/checkpoint.pt` 或 `--resume OWNER/PRIVATE_MODEL_REPO` 用已記錄的模型版本接續**同一階段**和優化器狀態。沿用原設定，換新的 `--output`。 |
+| `--resume CHECKPOINT_OR_REPO` | 不設定 | `--resume runs/cpt-01/checkpoint.pt` 或 `--resume OWNER/PRIVATE_MODEL_REPO` 用已記錄的模型版本接續**同一階段**和優化器狀態。沿用原設定。若 `--output` 已存在，這次續跑會寫入新的 `resume-NNNN/` 子目錄。 |
 | `--init-full RUN_DIR` | 不設定 | `./lai train sft … --init-full runs/cpt-01` 用 CPT 權重和原底模版本開始**新階段**，優化器重新初始化。 |
 | `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |
 | `--max-steps` | 不設定，沒有步數上限 | `--max-steps 2000` 最多累計更新 2,000 次；輪數先跑完就先停。 |
@@ -104,7 +104,7 @@ CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
 
 CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再乘卡數。實際 token 數看 `metrics.jsonl`。
 
-在互動式終端機執行單程序訓練時，會顯示即時進度條、loss、tokens/s 和預估剩餘時間。完整指標照常寫入 `runs/cpt-01/metrics.jsonl`；訓練前後的驗證 loss 看 `runs/cpt-01/summary.json`。
+訓練會以好讀的文字顯示資料、執行環境、進度與驗證結果。單程序互動式終端機顯示即時進度條；DDP、Kaggle 或將輸出接到檔案時改用逐行純文字。若腳本需要原本的控制台 JSON，可加 `--log-format json` 或設定 `LAI_LOG_FORMAT=json`。完整指標照常寫入 `runs/cpt-01/metrics.jsonl`，訓練前後的驗證結果則在 `runs/cpt-01/summary.json`。
 
 #### 從自己的 Hugging Face repo 續訓
 
@@ -116,6 +116,8 @@ CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再
 ```
 
 不用另下 `hf download`，也不用重填底模。Lai 會讀取該私人 repo 的 CPT 最新 checkpoint，沿用其中記錄的架構、優化器和步數；正常結束或限時暫停時，更新同一 repo 的 `lai-checkpoints/cpt/latest/cpt-checkpoint.pt`。舊版仍可用備份收據的 commit 取回。**只上傳 checkpoint；資料自行備份、程式由 Git 管理。** 步數是累計上限。若原本接上一階段，仍要傳相同的 `--init-full` 或 `--init-adapter`。若 checkpoint 在第 100 步，這條指令是接著跑到累計第 200 步，不是再加 200 步。[舊版 checkpoint 回復](docs/time-limits.zh-TW.md#重試或續跑)
+
+**重用同一個輸出目錄。** `--resume` 搭配已存在的 `--output runs/cpt-01`，會依序在 `runs/cpt-01/resume-0001`、`resume-0002` 等新子目錄寫入產物，並印出本次實際路徑。若指定的目錄還不存在，就直接使用該路徑。不覆寫舊產物。要換訓練階段時，把已完成的子目錄交給 `--init-full`。多卡要重用目錄請用 Lai 的 `--nproc`；直接用 `torchrun` 時，所有 GPU 程序請共用一條尚未存在的輸出路徑。
 
 **一起接回 W&B 曲線。** 如果上一輪有開 W&B，上面同一條 `--resume` 指令也會接回原來的專案和 run ID，已上傳的點不會重寫。換機先裝好 W&B 套件並登入有權限的帳號，不用再填 run ID。若從本機接續，把 `OWNER/PRIVATE_MODEL_REPO` 換成 `runs/cpt-01/checkpoint.pt`。
 

@@ -42,7 +42,7 @@ D="$PWD/work"
 
 **建議先做直接 SFT 對照**：省略 `--init-full`，改加 `--model Qwen/Qwen3.5-2B`，並選另一個新的輸出目錄。同樣資料與預算下，若接 CPT 沒有改善，就保留較簡單的方案。
 
-**同階段續跑不是換階段**：用同一版程式、相同底模、切分、架構、超參數和父模型，改用新輸出目錄；傳上一輪的 `checkpoint.pt`，不是整個目錄。步數是**絕對上限**。如果已用完 1 個 epoch，也要提高 `--epochs`。例如接續上面的 SFT：
+**同階段續跑不是換階段**：用同一版程式、相同底模、切分、架構、超參數和父模型。如果 `--output` 已存在，Lai 命令列會自動使用新的 `resume-NNNN/` 子目錄，不覆寫舊結果。請傳上一輪的 `checkpoint.pt`，不是整個目錄。步數是**絕對上限**。如果已用完 1 個 epoch，也要提高 `--epochs`。例如接續上面的 SFT：
 
 ```bash
 ./lai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft-resumed" \

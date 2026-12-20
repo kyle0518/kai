@@ -22,9 +22,11 @@ COMMANDS = {
 def smoke(argv):
     from . import prepare_sft, train, qwen
     from .arguments import add_attention_options, add_model_split, check_attention_options, check_model_split
+    from .progress import add_options as add_log_options
     from .timebox import add_options
     p = argparse.ArgumentParser(prog='lai smoke', description=COMMANDS['smoke'])
     add_options(p)
+    add_log_options(p)
     add_model_split(p)
     add_attention_options(p)
     p.add_argument('--output', type=Path, required=True, help='new directory on persistent storage')
@@ -55,6 +57,7 @@ def smoke(argv):
                            *(['--mtp', '--mtp-weight', str(args.mtp_weight)] if args.mtp else []),
                            *(['--no-hf-upload'] if args.no_hf_upload or args.hf_repo is None else []),
                            *(['--split-model'] if args.split_model else []),
+                           *(['--log-format', args.log_format] if args.log_format else []),
                            *(['--nproc', str(args.nproc)] if args.nproc is not None else []),
                            *(['--revision', args.revision] if args.revision else [])],
                           stage='sft', prog='lai smoke')
@@ -98,13 +101,17 @@ def main(argv=None, *, started=None):
             if stage in ('cpt', 'rl'):
                 return import_module('training.prepare_stage').main([stage, *flags])
             return import_module('training.prepare_sft').main(flags)
+        from contextlib import ExitStack
         from .hub_resume import prepare_cli
         from .progress import training_display
-        with training_display(stage, flags):
+        from .run_output import resume_output
+        with ExitStack() as contexts:
             try:
+                flags = contexts.enter_context(resume_output(flags))
                 flags = prepare_cli(stage, flags)
             except (ValueError, OSError) as error:
                 stage_parser.error(str(error))
+            contexts.enter_context(training_display(stage, flags))
             if stage == 'rl':
                 return import_module('training.rl').main(flags, prog='lai train rl')
             return import_module('training.train').main(flags, stage=stage, prog=f'lai train {stage}')

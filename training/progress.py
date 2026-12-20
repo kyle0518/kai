@@ -1,4 +1,4 @@
-"""Interactive, display-only training progress; redirected stdout stays JSON."""
+"""Console presentation for Lai training; never writes metrics or checkpoint state."""
 from contextlib import contextmanager, redirect_stdout
 import json
 import math
@@ -9,11 +9,18 @@ import sys
 
 
 def option(flags, name):
+    value = None
     for index, flag in enumerate(flags):
         if flag.startswith(name + '='):
-            return flag.partition('=')[2]
-        if flag == name and index + 1 < len(flags):
-            return flags[index + 1]
+            value = flag.partition('=')[2]
+        elif flag == name and index + 1 < len(flags):
+            value = flags[index + 1]
+    return value
+
+
+def add_options(parser):
+    parser.add_argument('--log-format', choices=('text', 'json'),
+                        help='console output (default: text; JSONL files are unchanged)')
 
 
 def duration(seconds):
@@ -27,16 +34,26 @@ def numeric(value):
     return type(value) in (float, int) and math.isfinite(value)
 
 
+def number(value, format_spec=','):
+    return format(value, format_spec) if numeric(value) else 'n/a'
+
+
+def clean(value):
+    """Keep paths and model IDs on one line without adding terminal control bytes."""
+    return ''.join(c if c.isprintable() else ' ' for c in str(value))
+
+
 class TerminalProgress:
-    def __init__(self, stream, stage, output):
+    def __init__(self, stream, stage, output=None, *, live=None):
         self.stream = stream
         self.stage = stage.upper()
-        self.output = Path(output)
+        self.output = Path(output) if output else None
         self.run = {}
         self.buffer = ''
         self.live = False
+        self.animated = (bool(getattr(stream, 'isatty', lambda: False)()) if live is None else live)
         self.mean_seconds = None
-        self.color = 'NO_COLOR' not in os.environ
+        self.color = self.animated and 'NO_COLOR' not in os.environ
         try:
             '━─│→'.encode(getattr(stream, 'encoding', None) or 'utf-8')
             self.blocks, self.separator, self.arrow = '━─', '  │  ', '→'
@@ -55,10 +72,15 @@ class TerminalProgress:
 
     def flush(self):
         if self.buffer:
-            self.clear()
+            self.end_line()
             self.stream.write(self.buffer)
             self.buffer = ''
         self.stream.flush()
+
+    def end_line(self):
+        if self.live:
+            self.stream.write('\n')
+            self.live = False
 
     def clear(self):
         if self.live:
@@ -66,27 +88,115 @@ class TerminalProgress:
             self.live = False
 
     def close(self):
-        if self.live:
-            self.stream.write('\n')
-            self.live = False
+        self.end_line()
         self.flush()
 
     def static(self, line):
-        if self.live:
-            self.stream.write('\n')
-            self.live = False
+        self.end_line()
         self.stream.write(line + '\n')
 
-    def bounds(self):
-        if not self.run:
+    def section(self, title, text):
+        tag = f'{title:<10}'
+        if self.color:
+            tag = f'\x1b[36m{tag}\x1b[0m'
+        self.static(f'  {tag}  {text}')
+
+    def metadata(self):
+        if not self.run and self.output:
             try:
                 value = json.loads((self.output / 'run.json').read_text(encoding='utf-8'))
                 if isinstance(value, dict):
                     self.run = value
             except (ValueError, OSError):
                 pass
-        limit = self.run.get('stop_step', self.run.get('max_steps'))
+        return self.run
+
+    def bounds(self):
+        run = self.metadata()
+        limit = run.get('stop_step', run.get('max_steps'))
         return limit if type(limit) is int and limit > 0 else None
+
+    def dataset(self, row):
+        if 'train_prompts' in row:
+            self.section('Data', f'Train {number(row.get("train_prompts"))} prompts  |  '
+                                  f'Validation {number(row.get("validation_prompts"))} prompts')
+            return
+        cells = []
+        for name, title in (('train', 'Train'), ('validation', 'Validation')):
+            data = row[name]
+            size = data.get('used_windows')
+            units = 'windows' if type(size) is int else 'examples'
+            count = number(data.get('rows') if units == 'examples' else size)
+            tokens = number(data.get('supervised_tokens'))
+            cells.append(f'{title} {count} {units}, {tokens} supervised tokens')
+        self.section('Data', '  |  '.join(cells))
+
+    def runtime(self, hardware):
+        run = self.metadata()
+        sig = run.get('signature') or {}
+        devices = hardware.get('devices') or []
+        configured = [clean(x.get('name') if isinstance(x, dict) else x) for x in devices]
+        device = clean(hardware.get('name') or hardware.get('device', 'device'))
+        world = hardware.get('world_size')
+        if type(world) is int and world > 1:
+            device += f' / DDP x{world}'
+        if configured:
+            device += ' / ' + ', '.join(configured)
+        dtype = hardware.get('dtype') or sig.get('dtype')
+        memory = []
+        if numeric(hardware.get('free_bytes')) and numeric(hardware.get('total_bytes')):
+            memory.append(f'{hardware["free_bytes"] / 2**30:.1f}/{hardware["total_bytes"] / 2**30:.1f} GiB free')
+        self.section('Runtime', '  |  '.join([device] +
+            [clean(x) for x in (dtype, hardware.get('attention_backend')) if x] + memory))
+        architecture = sig.get('architecture') or {}
+        arch = architecture.get('architecture') if isinstance(architecture, dict) else architecture
+        model = [sig.get('model'), arch, sig.get('method'), hardware.get('optimizer') or sig.get('optimizer')]
+        if any(model):
+            lr = sig.get('lr')
+            lr_note = [f'{("LR cap" if "adafactor" in str(model[-1]).lower() else "LR")} {lr:g}'] if numeric(lr) else []
+            self.section('Model', '  |  '.join([clean(x) for x in model if x] + lr_note))
+
+    def validation(self, row, step):
+        if isinstance(row.get('validation'), dict):
+            hardware = self.metadata().get('hardware')
+            if isinstance(hardware, dict) and hardware:
+                self.runtime(hardware)
+            exact = number(row['validation'].get('exact'), '.1%')
+            self.section('Validate', f'initial exact match {exact}  |  starting at step {step:,}')
+        else:
+            loss = number(row['validation_loss'], '.4f')
+            self.section('Validate', f'initial validation loss {loss}  |  starting at step {step:,}')
+
+    def summary(self, row, step):
+        cells = [f'{self.stage} finished at step {step:,}']
+        if isinstance(row.get('validation_after'), dict):
+            before = number((row.get('validation_before') or {}).get('exact'), '.1%')
+            after = number(row['validation_after'].get('exact'), '.1%')
+            cells.append(f'validation exact {before} {self.arrow} {after}')
+        elif 'validation_loss_after' in row:
+            before = number(row.get('validation_loss_before'), '.4f')
+            after = number(row['validation_loss_after'], '.4f')
+            cells.append(f'validation loss {before} {self.arrow} {after}')
+        tokens = row.get('supervised_tokens_this_run', row.get('policy_tokens_this_run'))
+        if numeric(tokens):
+            cells.append(f'{tokens:,} tokens this run')
+        if numeric(row.get('skipped_this_run')):
+            cells.append(f'{row["skipped_this_run"]:,} skipped groups')
+        self.section('Complete', '  |  '.join(cells))
+        if self.output:
+            self.section('Files', f'{clean(self.output)}/  (metrics.jsonl, summary.json, checkpoint.pt)')
+
+    def backup(self, row, step):
+        remote = row['remote']
+        paused = row['status'] == 'paused_uploaded'
+        revision = clean(remote.get('revision', ''))[:12]
+        where = f'{clean(remote.get("repo", ""))}/{clean(remote.get("path", ""))}'
+        detail = f'Private Hub checkpoint verified  |  step {step:,}  |  {where}'
+        if revision:
+            detail += f' @ {revision}'
+        self.section('Paused' if paused else 'Backup', detail)
+        if paused and self.output:
+            self.section('Resume', f'checkpoint and receipt: {clean(self.output)}/')
 
     def line(self, line):
         if not line.startswith('{'):
@@ -97,74 +207,126 @@ class TerminalProgress:
         except ValueError:
             self.static(line)
             return
-        step = row.get('step')
-        if type(step) is not int:
+        if not isinstance(row, dict):
             self.static(line)
-        elif numeric(row.get('seconds')) and ('loss' in row or 'attempts' in row):
+            return
+        step = row.get('step')
+        if (all(isinstance(row.get(k), dict) for k in ('train', 'validation'))
+                and all('supervised_tokens' in row[k] for k in ('train', 'validation'))) or (
+                'train_prompts' in row and 'validation_prompts' in row):
+            self.dataset(row)
+        elif isinstance(row.get('files'), dict) and isinstance(row.get('counts'), dict) and (
+                all(isinstance(row['files'].get(k), dict) for k in ('train', 'validation'))):
+            train = number(row['files']['train'].get('rows'))
+            valid = number(row['files']['validation'].get('rows'))
+            self.section('Prepared', f'{train} training examples  |  {valid} validation examples')
+        elif ('name' in row or 'device' in row) and any(k in row for k in ('dtype', 'attention_backend', 'devices')):
+            self.runtime(row)
+        elif type(step) is int and numeric(row.get('seconds')) and ('loss' in row or 'attempts' in row):
             self.draw(row, step)
-        elif numeric(row.get('validation_loss_after')) and numeric(row.get('validation_loss_before')):
-            self.static(f'  {self.stage} finished | step {step:,} | validation loss '
-                        f'{row["validation_loss_before"]:.4f} {self.arrow} {row["validation_loss_after"]:.4f}')
-        elif numeric(row.get('validation_loss')):
-            self.static(f'  {self.stage} | initial validation loss {row["validation_loss"]:.4f} '
-                        f'| starting at step {step:,}')
+        elif type(step) is int and (
+                'validation_loss_after' in row or isinstance(row.get('validation_after'), dict)):
+            self.summary(row, step)
+        elif type(step) is int and ('validation_loss' in row or isinstance(row.get('validation'), dict)):
+            self.validation(row, step)
+        elif (type(step) is int and row.get('status') in ('paused_uploaded', 'completed_uploaded')
+              and isinstance(row.get('remote'), dict)):
+            self.backup(row, step)
         else:
             self.static(line)
 
     def draw(self, row, step):
         limit = self.bounds()
-        width = max(30, get_terminal_size(fallback=(100, 24)).columns - 1)
-        ratio = min(1., step / limit) if limit else 0.
-        bar_width = 20 if width >= 95 else 12 if width >= 70 else 6
+        width = max(26, get_terminal_size(fallback=(100, 24)).columns - 1) if self.animated else None
+        ratio = min(1., max(0., step / limit)) if limit else 0.
+        bar_width = 16 if width and width >= 95 else 10 if width and width >= 70 else 5
         filled = round(bar_width * ratio)
         bar = self.blocks[0] * filled + self.blocks[1] * (bar_width - filled)
         colored = f'\x1b[36m{bar}\x1b[0m' if self.color else bar
         counter = f'{step:,}/{limit:,}  {ratio:>3.0%}' if limit else f'step {step:,}'
-        plain = f'  {self.stage} [{bar}] {counter}' if limit else f'  {self.stage} {counter}'
-        rendered = f'  {self.stage} [{colored}] {counter}' if limit else plain
+        if width and limit and width >= len(counter) + bar_width + len(self.stage) + 6:
+            plain = f'  {self.stage} [{bar}] {counter}'
+            rendered = f'  {self.stage} [{colored}] {counter}'
+        else:
+            plain = rendered = f'  {self.stage}  {counter}'
         extras = []
         loss = row.get('loss', row.get('policy_loss'))
         if numeric(loss):
             extras.append(f'loss {loss:.4f}')
         if numeric(row.get('supervised_tokens_per_second')):
             extras.append(f'{row["supervised_tokens_per_second"]:,.0f} tok/s')
-        if 'attempts' in row:
-            extras.append(f'attempts {row["attempts"]:,}')
+        if numeric(row.get('attempts')):
+            extras.append(f'attempt {row["attempts"]:,}')
             if numeric(row.get('exact')):
                 extras.append(f'exact {row["exact"]:.0%}')
+            if row.get('skipped') == 'equal_rewards':
+                extras.append('no update: equal rewards')
         elif limit and step < limit:
             seconds = row['seconds']
             self.mean_seconds = seconds if self.mean_seconds is None else (.2 * seconds + .8 * self.mean_seconds)
             extras.append(f'ETA {duration((limit - step) * self.mean_seconds)}')
+        if numeric(row.get('epoch')):
+            extras.append(f'epoch {row["epoch"]:,}')
         peak = row.get('peak_allocated_per_gpu') or [row.get('peak_allocated_bytes')]
-        sizes = [size for size in peak if numeric(size)]
+        sizes = [size for size in peak if numeric(size)] if isinstance(peak, (list, tuple)) else []
         if sizes:
             extras.append(f'VRAM {max(sizes) / 2**30:.1f} GiB')
+        if numeric(row.get('peak_allocated_tpu_bytes')):
+            extras.append(f'TPU {row["peak_allocated_tpu_bytes"] / 2**30:.1f} GiB')
         if limit and step >= limit:
             extras.insert(0, 'finalizing')
         for value in extras:
             item = self.separator + value
-            if len(plain) + len(item) <= width:
+            if width is None or len(plain) + len(item) <= width:
                 plain += item
                 rendered += item
-        self.clear()
-        self.stream.write(rendered)
-        self.live = True
+        if self.animated:
+            self.clear()
+            self.stream.write(rendered)
+            self.live = True
+        else:
+            self.static(rendered)
 
 
 @contextmanager
-def training_display(stage, flags):
-    """Draw aggregation only for interactive local runs; never touch metrics or checkpoint state."""
+def training_display(stage, flags, *, preflight=False):
+    """Render training output only; progress rows and artifacts remain untouched."""
     output = option(flags, '--output')
-    if (not sys.stdout.isatty() or os.environ.get('TERM', '') == 'dumb' or not output
-            or '-h' in flags or '--help' in flags or '--dry-run' in flags
-            or '--ddp' in flags or option(flags, '--nproc') is not None or 'LOCAL_RANK' in os.environ):
+    mode = option(flags, '--log-format') or os.environ.get('LAI_LOG_FORMAT', 'text')
+    rank = os.environ.get('RANK', os.environ.get('LOCAL_RANK', '0'))
+    distributed = '--ddp' in flags or 'LOCAL_RANK' in os.environ
+    if (mode == 'json' or (not output and not preflight) or '--help' in flags or '-h' in flags
+            or ('--dry-run' in flags and not preflight) or option(flags, '--nproc') is not None
+            or (distributed and rank != '0') or isinstance(sys.stdout, TerminalProgress)):
         yield
         return
-    display = TerminalProgress(sys.stdout, stage, output)
-    display.static(f'  {stage.upper()} | preparing data and model')
+    live = (not distributed and os.environ.get('TERM', '') != 'dumb'
+            and bool(getattr(sys.stdout, 'isatty', lambda: False)()))
+    display = TerminalProgress(sys.stdout, stage, output, live=live)
+    display.section(stage.upper(), 'checking data before training' if '--dry-run' in flags
+                    else 'preparing data and model')
     with redirect_stdout(display):
         try:
             yield
         finally:
             display.close()
+
+
+def main(argv=None):
+    """Hosted launcher for the same trainer entry points; forwards all training options."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0] not in ('cpt', 'sft', 'rl', 'qat'):
+        raise SystemExit('Usage: python -m training.progress {cpt,sft,rl,qat} [training options]')
+    stage, *flags = args
+    from . import rl, train
+    if stage != 'rl':
+        if option(flags, '--stage') not in (None, stage):
+            raise SystemExit('Hosted console stage does not match --stage')
+        if option(flags, '--stage') is None:
+            flags.extend(('--stage', stage))
+    with training_display(stage, flags, preflight=True):
+        return rl.main(flags) if stage == 'rl' else train.main(flags)
+
+
+if __name__ == '__main__':
+    main()
