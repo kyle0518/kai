@@ -348,7 +348,8 @@ def main(argv=None):
     parser.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon'), default='adafactor',
                         help='optimizer for the estimate and command; FSDP2 needs AdamW (default: adafactor)')
     parser.add_argument('--goal', choices=('fit', 'throughput'), default='fit',
-                        help='fit: prefer fewer cards; throughput: consider DDP if every replica fits (default: fit)')
+                        help='fit: check if the run fits using fewer GPUs; throughput: try to finish '
+                             'sooner with DDP when at least two GPUs can each fit a replica (default: fit)')
     parser.add_argument('--max-length', type=int, default=2048, metavar='N',
                         help='context length in tokens (default: 2048)')
     parser.add_argument('--batch-size', type=int, default=1, metavar='N',

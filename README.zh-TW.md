@@ -105,7 +105,7 @@ export WANDB_PROJECT=lai-training  # PROJECT
 | `--revision REF` | 內建 Qwen 模型自動用固定 commit | 需要改指定版本時才填 Hub commit、標籤或分支。內建模型與本機權重不用填。 |
 | `--architecture {loopres,dense}` | `loopres` | 選所要估算的模型架構。 |
 | `--optimizer {adafactor,adamw,muon}` | `adafactor` | 指定估算及建議指令使用的優化器。只有選 `adamw` 才會考慮 FSDP2。 |
-| `--goal {fit,throughput}` | `fit` | 優先用較少的卡；選 `throughput` 才會在每張卡都放得下完整模型時考慮 DDP。 |
+| `--goal {fit,throughput}` | `fit` | **`fit`：** 不確定設定跑不跑得動，或想少用 GPU，先用這個。**`throughput`：** 有多張可用的卡、想縮短長訓練時用；若至少兩張相容的卡各自放得下一份完整訓練副本，就優先用 DDP。 |
 | `--max-length N` | `2048` tokens | 用此長度估算顯存。 |
 | `--batch-size N` | 每卡 `1` 筆 | 每張卡每批處理的樣本數。 |
 | `--json` | 關閉 | 輸出機器可讀的 JSON，而非一般文字。 |

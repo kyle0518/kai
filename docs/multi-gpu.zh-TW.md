@@ -28,7 +28,12 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 <a id="plan-before-training"></a>
 ## 開訓前先用工具看建議
 
-新開全量訓練可先跑 `./lai plan cpt --data data/cpt`。單卡有餘裕就優先用一張；雙卡分層比較合適才用分層；只有明確選 AdamW 時才考慮 FSDP2。加 `--goal throughput` 才會另外考慮 DDP。工具看的是**當下剩餘**顯存，不是卡的標稱容量。請用實際要跑的 `--max-length` 和每張卡的 `--batch-size`。工具估算各卡的顯存峰值，納入重算時的中間張量、全長 logits 與反向傳播、最佳化器更新和多卡通訊開銷，並要求每張選用的卡都留有安全餘裕。這不是實際跑 CUDA 訓練，也不保證不會遇到顯存不足。若指定設定未通過，工具會列出最接近的配置，並在可行時建議縮短視窗或減小 batch 後重新估算；不會自行更改設定，也不會給出未通過估算的訓練指令。直接複製最上方 **Recommended usage** 的指令。加 `--details` 可查看各卡顯存與估算依據；程式則可讀 `--json` 的 `recommended_usage`。檢查訓練環境用 `./lai doctor`。
+新開全量訓練可先跑 `./lai plan cpt --data data/cpt`。選哪個目標，取決於你想少用 GPU，還是想縮短訓練時間：
+
+- **`--goal fit`（預設）：** 不確定目前設定放不放得下，或想把其他 GPU 留給別的工作，先用這個。有餘裕就用一張，單卡放不下才考慮雙卡分層。只有明確選 AdamW 時才會考慮 FSDP2。
+- **`--goal throughput`：** 有多張可用的 GPU、想早一點跑完長訓練時用。至少兩張相容的 GPU 都能各自放下一份完整訓練副本，才優先推薦 DDP，讓不同 GPU 同時處理不同批次。DDP 不會把多張卡的顯存加起來；不適合 DDP 時，配置順序就跟 `fit` 一樣。這是配置建議，不是速度實測。
+
+工具看的是**當下剩餘**顯存，不是卡的標稱容量。請用實際要跑的 `--max-length` 和每張卡的 `--batch-size`。工具估算各卡的顯存峰值，納入重算時的中間張量、全長 logits 與反向傳播、最佳化器更新和多卡通訊開銷，並要求每張選用的卡都留有安全餘裕。這不是實際跑 CUDA 訓練，也不保證不會遇到顯存不足。若指定設定未通過，工具會列出最接近的配置，並在可行時建議縮短視窗或減小 batch 後重新估算；不會自行更改設定，也不會給出未通過估算的訓練指令。直接複製最上方 **Recommended usage** 的指令。加 `--details` 可查看各卡顯存與估算依據；程式則可讀 `--json` 的 `recommended_usage`。檢查訓練環境用 `./lai doctor`。
 
 預設的 [Qwen3.5-2B-Base 文字模型尺寸](https://huggingface.co/Qwen/Qwen3.5-2B-Base/blob/b1485b2fa6dfa1287294f269f5fb618e03d52d7c/config.json) 隨 Lai 提供，可離線規劃。其他相容的 Qwen3.5 可以指定版本只讀模型設定，或用本機目錄。工具只給**新開全量 CPT/SFT**的指令，不替舊 checkpoint、TPU 或 adapter 重新選模式。訓練時仍照常執行驗證。
 

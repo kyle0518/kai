@@ -105,7 +105,7 @@ These are all the **`plan`** options, not the `train` options. Run `./lai plan -
 | `--revision REF` | Built-in Qwen models use their pinned commit | Override the pin with a Hub commit, tag, or branch. Omit for the built-in models and local snapshots. |
 | `--architecture {loopres,dense}` | `loopres` | Select the architecture to estimate. |
 | `--optimizer {adafactor,adamw,muon}` | `adafactor` | Use this optimizer in the estimate and command. FSDP2 is only considered with `adamw`. |
-| `--goal {fit,throughput}` | `fit` | Prefer fewer GPUs when they fit, or consider DDP for throughput when each selected card fits a full replica. |
+| `--goal {fit,throughput}` | `fit` | **`fit`:** Start here if you’re not sure the run fits or want to use fewer GPUs. **`throughput`:** Use this for a long run when multiple GPUs are available and you want to finish sooner. It prefers DDP when at least two compatible GPUs can each fit a full training replica. |
 | `--max-length N` | `2048` tokens | Estimate memory at this context length. |
 | `--batch-size N` | `1` per GPU | Set examples per batch per device. |
 | `--json` | Off | Print machine-readable output instead of text. |
