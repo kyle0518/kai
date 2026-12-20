@@ -15,7 +15,7 @@ import unicodedata
 
 from . import prep_workers, prepared_output
 from .data_progress import DataProgress, add_progress_option
-from .data_preview import add_preview_option, show_previews
+from .data_preview import add_preview_option, show_clean_preview
 from .prepare_sft import CONTROL, PRIVATE, digest, file_hash
 from .zh_tw import HAN, SIMPLIFIED
 
@@ -171,7 +171,7 @@ def clean_source(path, *, cache=None, policy=None, **kwargs):
 
 def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
           rules=(), rule_files=(), jobs=None, cache=None, progress=False,
-          overwrite=False, manifest=None):
+          overwrite=False, manifest=None, on_kept=None):
     input_dir, output = Path(input_dir), Path(output)
     if not input_dir.is_dir():
         raise FileNotFoundError(f'No such input directory: {input_dir}')
@@ -227,6 +227,8 @@ def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
                            paragraphs=text.count('\n') + 1, chars=len(text),
                            tokens=estimate_tokens(text), text=text)
                 dest.write(json.dumps(row, ensure_ascii=False) + '\n')
+                if on_kept is not None:
+                    on_kept(counters)
                 rows[verdict] += 1
                 chars += row['chars']
                 tokens += row['tokens']
@@ -321,11 +323,17 @@ def main(argv=None):
     data_cache.add_options(p)
     prep_workers.job_count(p)
     add_progress_option(p)
-    add_preview_option(p)
+    add_preview_option(p, what='show filtering and cleaned paragraphs for the first N documents')
     args = p.parse_args(argv)
     prep_workers.check_jobs(p, args.jobs)
     if not args.check and args.input is None:
         p.error('--input is required when cleaning; specify the folder containing your .txt files')
+    sample_stats = []
+
+    def track_sample(counters):
+        if len(sample_stats) < args.preview:
+            sample_stats.append(counters)
+
     try:
         # --check can replay the rules a build recorded, so the flag is not retyped.
         if args.check and args.manifest and not args.rules:
@@ -339,7 +347,7 @@ def main(argv=None):
             result = verify(args.output, min_ratio=args.min_han_ratio, rules=rules,
                             jobs=args.jobs, progress=not args.no_progress)
             print(json.dumps(result, ensure_ascii=False))
-            show_previews([args.output], args.preview)
+            show_clean_preview(args.output, args.preview)
             return result
         if not args.output:
             p.error('--output is required')
@@ -348,7 +356,8 @@ def main(argv=None):
                        dedup_min=args.dedup_min, min_paragraphs=args.min_paragraphs,
                        rules=rules, rule_files=files, jobs=args.jobs,
                        cache=cache / 'clean-v1' if cache is not None else None,
-                       progress=not args.no_progress, overwrite=args.overwrite, manifest=args.manifest)
+                       progress=not args.no_progress, overwrite=args.overwrite, manifest=args.manifest,
+                       on_kept=track_sample if args.preview else None)
     except (ValueError, OSError) as exc:
         p.error(str(exc))
     print(json.dumps({k: report[k] for k in ('files', 'documents', 'chars', 'tokens', 'reasons')},
@@ -357,7 +366,7 @@ def main(argv=None):
         print(f"dropped {len(report['dropped'])} files:")
         for item in report['dropped']:
             print(f"  {item['file']}: {item['reason']}")
-    show_previews([args.output], args.preview)
+    show_clean_preview(args.output, args.preview, stats=sample_stats)
     return report
 
 

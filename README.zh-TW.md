@@ -67,7 +67,10 @@ export WANDB_PROJECT=lai-training  # PROJECT
 ./lai prepare cpt --input data/corpus.jsonl --output data/cpt --preview
 ```
 
-清理和切分資料時會顯示處理進度。想關掉時，在 `./lai clean` 或 `./lai prepare` 加 `--no-progress`。加 `--preview` 可在完成後預覽每個輸出檔的前兩筆節錄；想只看一筆就用 `--preview 1`。已經產出資料的話，可用 `--check --output PATH --preview` 重看。
+- `clean --preview` 看前兩份保留下來的原稿清掉了什麼：保留／移除幾行、移除原因，以及清理後的段落。搭配 `--check` 時只顯示已存的段落，不重讀原文。
+- `prepare --preview` 看各份資料切到哪裡：訓練集和保留的驗證集各有幾筆、占多少，並列出各自前兩筆樣本的來源列與分組。
+
+想只看一筆就用 `--preview 1`，想關進度條就加 `--no-progress`。
 
 預設不會覆蓋已有產物。要在原路徑重建就加 `--overwrite`；要保留新舊兩份，就換一個輸出路徑。
 

@@ -86,10 +86,17 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(checked.stdout, shown.stdout)
         previewed = self.command(*opts, '--output','previewed','--no-progress','--preview','1')
         self.assertEqual(previewed.stdout, shown.stdout)
-        for part in ('train','validation'):
-            expected = json.loads((self.work/'shown'/f'{part}.jsonl').read_text().splitlines()[0])['text']
-            self.assertIn(f'Preview | {part}.jsonl', previewed.stderr)
-            self.assertIn(expected, previewed.stderr)
+        for part, label in (('train', 'Training samples'), ('validation', 'Validation samples (held out)')):
+            records = (self.work/'shown'/f'{part}.jsonl').read_text().splitlines()
+            first = json.loads(records[0])
+            size = len(records)
+            share = size / len(prepare_stage.SEEDS['cpt'])
+            self.assertIn(f'{label} | {part}.jsonl: {size} rows ({share:.1%})', previewed.stderr)
+            self.assertIn(f'Input: books.jsonl:{first["row"]} · family {first["family_id"][:12]}', previewed.stderr)
+            self.assertIn(first['text'], previewed.stderr)
+        self.assertIn('Prepare preview | split assignments', previewed.stderr)
+        self.assertIn('Prepared document:', previewed.stderr)
+        self.assertNotIn('Kept paragraphs:', previewed.stderr)
         self.assertEqual(previewed.stderr.count('  [1]'), 2)
         self.assertNotIn('  [2]', previewed.stderr)
         self.assertNotIn('Preview |', shown.stderr)
@@ -104,8 +111,8 @@ class EntryTests(unittest.TestCase):
                 self.assertIn('Writing', result.stderr)
                 self.assertIn('Verifying', result.stderr)
                 self.assertIn('files', json.loads(result.stdout))
-                self.assertIn('Preview | train.jsonl', result.stderr)
-                self.assertIn('Preview | validation.jsonl', result.stderr)
+                self.assertIn('Training samples | train.jsonl', result.stderr)
+                self.assertIn('Validation samples (held out) | validation.jsonl', result.stderr)
                 for label in (('Prompt:', 'Expected answer:') if stage == 'rl' else ('user:', 'assistant:')):
                     self.assertIn(label, result.stderr)
 
@@ -115,8 +122,9 @@ class EntryTests(unittest.TestCase):
         prose = ('清晨的海風穿過窗邊，旅人慢慢走進市場。\n'
                  '遠處的漁船靠岸，碼頭上的人忙著整理貨物。\n'
                  '店家把新鮮水果排進木箱，等第一批客人來。\n')
+        filtered = 'https://example.invalid/DO-NOT-SHOW'
         for name in ('甲.txt','乙.txt'):
-            (raw / name).write_text(prose, encoding='utf-8')
+            (raw / name).write_text(prose + '\n' + filtered + '\n', encoding='utf-8')
         result = self.command('clean','--input','raw','--output','corpus.jsonl')
         self.assertEqual(json.loads(result.stdout)['documents'], 2)
         self.assertIn('2/2 files', result.stderr)
@@ -124,24 +132,36 @@ class EntryTests(unittest.TestCase):
         check = self.command('clean','--check','--output','corpus.jsonl','--no-progress')
         self.assertEqual(check.stderr, '')
         self.assertEqual(json.loads(check.stdout)['documents'], 2)
-        previewed = self.command('clean','--check','--output','corpus.jsonl','--no-progress','--preview')
-        self.assertEqual(previewed.stdout, check.stdout)
-        self.assertIn('Preview | corpus.jsonl', previewed.stderr)
-        self.assertIn('Source: 甲.txt', previewed.stderr)
-        self.assertIn('Source: 乙.txt', previewed.stderr)
-        self.assertIn(prose.splitlines()[0], previewed.stderr)
-        self.assertEqual(previewed.stderr.count('  Text:'), 2)
-        self.assertNotIn('Preview |', result.stderr)
+        previewed = self.command('clean','--input','raw','--output','previewed.jsonl','--no-progress','--preview','1')
+        self.assertEqual(previewed.stdout, result.stdout)
+        self.assertEqual((self.work/'corpus.jsonl').read_bytes(), (self.work/'previewed.jsonl').read_bytes())
+        self.assertIn('Clean preview | previewed.jsonl', previewed.stderr)
+        self.assertIn('5 input lines → 3 kept, 2 removed', previewed.stderr)
+        self.assertIn('Removed by rule: blank: 1, link/contact: 1', previewed.stderr)
+        self.assertNotIn(filtered, previewed.stderr)
+        self.assertNotIn('split assignments', previewed.stderr)
+        self.assertEqual(previewed.stderr.count('Kept paragraphs:'), 1)
+        for name in ('甲.txt','乙.txt'):
+            (raw / name).unlink()
+        saved = self.command('clean','--check','--output','corpus.jsonl','--no-progress','--preview')
+        self.assertEqual(saved.stdout, check.stdout)
+        self.assertIn('Clean preview | corpus.jsonl', saved.stderr)
+        self.assertIn('Source: 甲.txt', saved.stderr)
+        self.assertIn('Source: 乙.txt', saved.stderr)
+        self.assertIn(prose.splitlines()[0], saved.stderr)
+        self.assertIn('Saved: 3 paragraphs', saved.stderr)
+        self.assertNotIn('Removed by rule:', saved.stderr)
+        self.assertNotIn('Clean preview |', result.stderr)
 
     def test_preview_sft_candidates_not_mislabeled_as_training_data(self):
         seed = ENTRY.parent / 'training' / 'sft_seed.json'
         prepared = self.command('prepare','sft','--input',str(seed),'--output','review','--preview','1')
         self.assertIn('Review candidates.jsonl', prepared.stdout)
-        self.assertIn('Preview | candidates.jsonl', prepared.stderr)
+        self.assertIn('Review candidates (not ready for training) | candidates.jsonl', prepared.stderr)
         self.assertIn('assistant:', prepared.stderr)
-        self.assertNotIn('Preview | train.jsonl', prepared.stderr)
+        self.assertNotIn('Training samples', prepared.stderr)
         checked = self.command('prepare','sft','--check','--output','review','--no-progress','--preview','1')
-        self.assertIn('Preview | candidates.jsonl', checked.stderr)
+        self.assertIn('Review candidates (not ready for training) | candidates.jsonl', checked.stderr)
         self.assertEqual(json.loads(checked.stdout.splitlines()[0]), json.loads(prepared.stdout.splitlines()[0]))
 
     def test_preview_checks_count_before_reading_inputs(self):

@@ -11,7 +11,7 @@ import unicodedata
 
 from . import prepare_sft as audit, prep_workers, prepared_output
 from .data_progress import DataProgress, add_progress_option
-from .data_preview import add_preview_option, show_previews
+from .data_preview import add_preview_option, show_split_preview
 from .zh_tw import HAN, SIMPLIFIED
 
 SCHEMA = {'cpt': 'lai-cpt-v1', 'rl': 'lai-rlvr-v1'}
@@ -343,7 +343,7 @@ def main(argv=None):
                    help='verified earlier split whose rows must remain in validation (also with --check)')
     prep_workers.job_count(p)
     add_progress_option(p)
-    add_preview_option(p)
+    add_preview_option(p, what='show split sizes and the first N samples in each split')
     args = p.parse_args(argv)
     prep_workers.check_jobs(p, args.jobs)
     if args.overwrite and (args.check or args.tokenize_existing):
@@ -386,7 +386,7 @@ def main(argv=None):
     if tokenization is not None:
         result['tokenization'] = {k: tokenization[k] for k in ('model', 'revision', 'splits')}
     print(json.dumps(result, ensure_ascii=False))
-    show_previews((args.output / (name + '.jsonl') for name in ('train', 'validation')), args.preview)
+    show_split_preview(args.output, manifest, args.preview)
 
 
 

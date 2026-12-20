@@ -67,7 +67,10 @@ Split the cleaned corpus. Keep any source and permission records separately.
 ./lai prepare cpt --input data/corpus.jsonl --output data/cpt --preview
 ```
 
-Data preparation shows progress in the terminal. Use `--no-progress` with `./lai clean` or `./lai prepare` to hide it. Add `--preview` to see the first two examples from each output file as short excerpts when the command finishes, or `--preview 1` to see one. To preview an existing output, use `--check --output PATH --preview`.
+- `clean --preview` shows what filtering changed in the first two saved documents: how many lines were kept or removed, why lines were dropped, and how the cleaned paragraphs read. With `--check`, it shows the saved paragraphs without rereading the original TXT.
+- `prepare --preview` shows split counts and percentages, then the first two samples per split, labeled with the input row and family. Check that training and held-out validation contain the examples you expect.
+
+Use `--preview 1` to show one example, or `--no-progress` to hide the progress bar.
 
 Existing outputs are protected by default. Add `--overwrite` to rebuild them at the same path, or use a different output path to keep both versions.
 

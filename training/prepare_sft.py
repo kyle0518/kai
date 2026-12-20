@@ -13,7 +13,7 @@ import unicodedata
 from evaluation.benchmarks.sft import reserved_turns
 from . import prep_workers, prepared_output
 from .data_progress import DataProgress, add_progress_option
-from .data_preview import add_preview_option, show_previews
+from .data_preview import add_preview_option, show_split_preview
 from .zh_tw import HAN, SIMPLIFIED
 
 SEED = Path(__file__).with_name('sft_seed.json')
@@ -411,7 +411,7 @@ def main(argv=None):
     p.add_argument('--validation-fraction', type=float, default=.1, help='fraction of independent families')
     prep_workers.job_count(p)
     add_progress_option(p)
-    add_preview_option(p)
+    add_preview_option(p, what='show split sizes and the first N samples in each split')
     args = p.parse_args(argv)
     prep_workers.check_jobs(p, args.jobs)
     if args.overwrite and args.check:
@@ -434,7 +434,7 @@ def main(argv=None):
     print(json.dumps(dict(counts=manifest['counts'], files=manifest['files']), ensure_ascii=False))
     if manifest['review_required']:
         print('Review candidates.jsonl before preparing training splits. No train files written.')
-    show_previews((args.output / (name + '.jsonl') for name in manifest['files']), args.preview)
+    show_split_preview(args.output, manifest, args.preview)
 
 
 if __name__ == '__main__':
