@@ -488,7 +488,7 @@ python3 -m evaluation.runner --gguf "runs/cpu-$JOB/lai-q4_0.gguf" \
 <a id="loop"></a>
 ## LoopRes：跨輪殘差注意力
 
-`--architecture loopres` 使用前 6／中 12／後 6；中間第 6–17 層共用權重跑三次，每輪讀取前段及上一輪數值。用 [Kaggle CLI 的單卡與雙卡分層範例](./kaggle-cli.md#4-loopres-和-moe) 打包。若先做 CPT，後續 SFT 用 `--from-kernel` 繼承相同架構；直接做 SFT 則選 `--architecture loopres`，使用固定版 Qwen3.5-2B-Base。
+`--architecture loopres` 使用前 6／中 12／後 6；中間第 6–17 層共用權重跑三次，每輪讀取前段及上一輪數值。用 [Kaggle CLI 的單卡與雙卡分層範例](./kaggle-cli.md#4-loopres-和-moe) 打包。若先做 CPT，後續 SFT 用 `--from-kernel` 繼承相同架構；直接做 SFT 則選 `--architecture loopres`，使用固定版 Qwen3.5-2B 指令模型。
 
 先驗證 `checkpoint.pt` 可重載、生成能正常結束，並評估未見繁中多輪問題。LoopRes 目前只接 CPT、SFT 和未量化評估，CUDA 支援雙卡分層，但不支援 TPU、RL、QAT 或量化匯出。
 

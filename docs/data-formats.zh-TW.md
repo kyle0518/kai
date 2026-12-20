@@ -51,12 +51,12 @@ Lai 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、
 
 ```bash
 ./lai prepare cpt --input data/books.jsonl --output data/cpt \
-  --tokenizer Qwen/Qwen3.5-2B-Base --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c
+  --tokenizer Qwen/Qwen3.5-2B
 ```
 
-如果已經切分好，改用 `./lai prepare cpt --tokenize-existing --output data/cpt --tokenizer ... --revision ...`。只新增 `cpt-tokens/`，不會改寫 JSONL 或原本的 manifest。本機分詞器快照也可用，指定快照路徑時不要加 `--revision`。沒有指定 `--tokenizer` 時，原本只產生 JSONL 的流程仍可用。
+如果已切分好且尚未先分詞，改用 `./lai prepare cpt --tokenize-existing --output data/cpt --tokenizer Qwen/Qwen3.5-2B`。只新增 `cpt-tokens/`，不會改寫 JSONL 或原本的 manifest。要改用指令版的其他版本，或選 Base 等其他 Hub 分詞器，請指定 `--revision`；用本機快照時不要加。沒有指定 `--tokenizer` 時，原本只產生 JSONL 的流程仍可用。
 
-分詞結果保留整篇文件及其邊界，不截斷、不補齊。訓練用同一分詞器，換 `--max-length` 或驗證視窗上限時只重新切視窗，不必重新分詞；這不代表既有 checkpoint 能以不同設定續跑。訓練仍會核對資料切分、分詞器及檔案雜湊。要刻意略過預分詞檔而讀 JSONL，可用 `--no-data-cache`。用 Kaggle 時，`stage-data --include-token-cache` 可將這些 CPT 檔案一併放進新的本機上傳資料夾。分詞檔的隱私等級與原語料相同。
+分詞結果保留整篇文件及其邊界，不截斷、不補齊。訓練用同一分詞器，換 `--max-length` 或驗證視窗上限時只重新切視窗，不必重新分詞；這不代表既有 checkpoint 能以不同設定續跑。訓練仍會核對資料切分、分詞器及檔案雜湊。若既有產物是用 Base 分詞器製作，改用指令版訓練時，請從原 JSONL 用指令版分詞器重建到新資料夾，或在訓練時加 `--no-data-cache` 直接讀 JSONL。若還要接續 Base checkpoint，請保留舊資料。用 Kaggle 時，`stage-data --include-token-cache` 可將這些 CPT 檔案一併放進新的本機上傳資料夾。分詞檔的隱私等級與原語料相同。
 
 ### 多核心備料與重用分詞
 
@@ -67,8 +67,8 @@ Lai 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、
 若會反覆啟動 Kaggle，或要換機續跑，可先在本機建立可攜快取。底模權重不會載入；第一次仍要有可用的分詞器：
 
 ```bash
-./lai train cpt --dry-run --data data/cpt --model Qwen/Qwen3.5-2B-Base \
-  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c --max-length 2048 \
+./lai train cpt --dry-run --data data/cpt --model Qwen/Qwen3.5-2B \
+  --max-length 2048 \
   --no-hf-upload --data-cache-dir data/cpt/token-cache
 ```
 

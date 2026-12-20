@@ -14,10 +14,10 @@ LoopRes is Lai’s Loop Transformer architecture. Select it in the first stage w
 <a id="dense"></a>
 ### Dense baseline (optional)
 
-Use this only if you need a non-recurrent baseline, with the same prepared corpus and pinned Qwen3.5-2B-Base as the LoopRes quick start.
+Use this only if you need a non-recurrent baseline, with the same prepared corpus and pinned Qwen3.5-2B instruction model as the LoopRes quick start.
 
 ```bash
-./lai train cpt --model Qwen/Qwen3.5-2B-Base \
+./lai train cpt --model Qwen/Qwen3.5-2B \
   --architecture dense --data data/cpt --output runs/cpt-dense --epochs 1
 ```
 
@@ -29,7 +29,7 @@ First prepare the Stage 02 data so `data/sft-v2/` contains `train.jsonl`, `valid
 data=data/sft-v2
 common=(--train "$data/train.jsonl" --validation "$data/validation.jsonl"
         --device cuda --max-steps 1 --max-length 512 --gradient-accumulation 1 --seed 42)
-base=(--model Qwen/Qwen3.5-2B-Base)
+base=(--model Qwen/Qwen3.5-2B)
 python3 -m training.train "${common[@]}" "${base[@]}" --architecture dense --output runs/arch-dense-smoke
 python3 -m training.train "${common[@]}" "${base[@]}" --architecture loopres --output runs/arch-loopres-smoke
 python3 -m training.train "${common[@]}" --model Qwen/Qwen3.5-2B --method rslora --architecture moe \

@@ -15,10 +15,10 @@ Lai 的 Loop Transformer 架構 LoopRes 在第一段以 `--architecture loopres`
 <a id="dense"></a>
 ### Dense 基線（選用）
 
-只在需要非循環基線時，用同一份正文與固定版 Qwen3.5-2B-Base 跑下面的指令。這不是 Lai 快速上手的主線。
+只在需要非循環基線時，用與快速上手相同的正文和固定版 Qwen3.5-2B 指令模型跑下面的指令。這不是 Lai 快速上手的主線。
 
 ```bash
-./lai train cpt --model Qwen/Qwen3.5-2B-Base \
+./lai train cpt --model Qwen/Qwen3.5-2B \
   --architecture dense --data data/cpt --output runs/cpt-dense --epochs 1
 ```
 
@@ -30,7 +30,7 @@ Lai 的 Loop Transformer 架構 LoopRes 在第一段以 `--architecture loopres`
 data=data/sft-v2
 common=(--train "$data/train.jsonl" --validation "$data/validation.jsonl"
         --device cuda --max-steps 1 --max-length 512 --gradient-accumulation 1 --seed 42)
-base=(--model Qwen/Qwen3.5-2B-Base)
+base=(--model Qwen/Qwen3.5-2B)
 python3 -m training.train "${common[@]}" "${base[@]}" --architecture dense --output runs/arch-dense-smoke
 python3 -m training.train "${common[@]}" "${base[@]}" --architecture loopres --output runs/arch-loopres-smoke
 python3 -m training.train "${common[@]}" --model Qwen/Qwen3.5-2B --method rslora --architecture moe \

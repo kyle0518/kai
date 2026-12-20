@@ -121,14 +121,14 @@ kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
 owner=YOUR_KAGGLE_USERNAME
 python3 -m training.kaggle_cli build \
   --kernel "$owner/lai-loopres-smoke" --device cuda --accelerator NvidiaL4 \
-  --architecture loopres --model Qwen/Qwen3.5-2B-Base \
+  --architecture loopres --model Qwen/Qwen3.5-2B \
   --output runs/kaggle/loopres-smoke
 kaggle kernels push -p runs/kaggle/loopres-smoke --accelerator NvidiaL4
 
 # 若只有 T4 ×2，將 build 和 push 的硬體都改為 NvidiaTeslaT4，build 加 --split-model。
 python3 -m training.kaggle_cli build --mode smoke --stage cpt --method full \
   --kernel "$owner/lai-loopres-t4-smoke" --device cuda --accelerator NvidiaTeslaT4 \
-  --architecture loopres --split-model --model Qwen/Qwen3.5-2B-Base \
+  --architecture loopres --split-model --model Qwen/Qwen3.5-2B \
   --output runs/kaggle/loopres-t4-smoke
 kaggle kernels push -p runs/kaggle/loopres-t4-smoke --accelerator NvidiaTeslaT4
 

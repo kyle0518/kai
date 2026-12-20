@@ -51,12 +51,12 @@ With a pinned tokenizer, CPT can tokenize on a CPU before you start a paid GPU j
 
 ```bash
 ./lai prepare cpt --input data/books.jsonl --output data/cpt \
-  --tokenizer Qwen/Qwen3.5-2B-Base --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c
+  --tokenizer Qwen/Qwen3.5-2B
 ```
 
-If you already have an audited split, use `./lai prepare cpt --tokenize-existing --output data/cpt --tokenizer ... --revision ...`. This adds `cpt-tokens/` without rewriting JSONL or its manifest. A local tokenizer snapshot is also accepted; omit `--revision` for a local path. Without `--tokenizer`, the original JSONL-only route still works.
+If you have an audited JSONL split without portable tokens, use `./lai prepare cpt --tokenize-existing --output data/cpt --tokenizer Qwen/Qwen3.5-2B`. This adds `cpt-tokens/` without rewriting JSONL or its manifest. Use `--revision` to override the Instruct pin or to select the revision of another Hub tokenizer, including Base. Omit it for a local tokenizer snapshot. Without `--tokenizer`, the original JSONL-only route still works.
 
-The portable files hold complete documents and their boundaries without truncation or padding. Train with the same tokenizer and any supported `--max-length`; changing the window size or validation-window limit does not tokenize the corpus again. This does not change which options an existing checkpoint allows on resume. The trainer validates the split, tokenizer, and file digests. If you intentionally want to ignore prepared bytes and read JSONL, use `--no-data-cache`. For Kaggle, `stage-data --include-token-cache` copies these CPT files into a new local staging directory for a private dataset. Treat these files as privately as the source text.
+The portable files hold complete documents and their boundaries without truncation or padding. Train with the same tokenizer and any supported `--max-length`; changing the window size or validation-window limit does not tokenize the corpus again. This does not change which options an existing checkpoint allows on resume. The trainer validates the split, tokenizer, and file digests. If your existing portable tokens were prepared for Qwen3.5-2B-Base, rebuild from the original JSONL with the Instruct tokenizer into a new output directory, or pass `--no-data-cache` to train from JSONL directly. Keep the old data if you need it to resume a Base checkpoint. For Kaggle, `stage-data --include-token-cache` copies these CPT files into a new local staging directory for a private dataset. Treat these files as privately as the source text.
 
 ### Parallel preparation and reusable tokens
 
@@ -67,8 +67,8 @@ Lai stores cleaned TXT documents and tokenized training splits locally under `~/
 For repeated Kaggle jobs or a move to another machine, optionally seed a portable cache locally. No model weights are loaded; the tokenizer must be available:
 
 ```bash
-./lai train cpt --dry-run --data data/cpt --model Qwen/Qwen3.5-2B-Base \
-  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c --max-length 2048 \
+./lai train cpt --dry-run --data data/cpt --model Qwen/Qwen3.5-2B \
+  --max-length 2048 \
   --no-hf-upload --data-cache-dir data/cpt/token-cache
 ```
 

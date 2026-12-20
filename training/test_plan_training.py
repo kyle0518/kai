@@ -484,22 +484,24 @@ class PlanTests(unittest.TestCase):
 
 @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'requires training dependencies')
 class RealModelPlan(unittest.TestCase):
-    def test_exact_default_pinned_model_is_constructed_on_meta_offline(self):
+    def test_both_pinned_models_are_constructed_on_meta_offline(self):
         import torch
         from transformers import AutoConfig, Qwen3_5ForCausalLM
 
-        args = SimpleNamespace(model=qwen.BASE_ID, revision=None,
-                               max_length=128, architecture='loopres', optimizer='adafactor')
-        with (patch.object(AutoConfig, 'from_pretrained', side_effect=AssertionError('network/cache read')),
-              patch.object(Qwen3_5ForCausalLM, 'from_pretrained', side_effect=AssertionError('weight load'))):
-            revision, budget = plan.model_budget(args, torch)
-        self.assertEqual(revision, qwen.BASE_REVISION)
-        self.assertEqual(budget['parameters'], 1882201920)
-        self.assertTrue(14*GIB < sum(budget['single']) < 17*GIB)
-        gpu = [plan.GPU(i, 'Tesla T4', int(14.5*GIB), 16*GIB, False) for i in range(2)]
-        selected = plan.recommend(gpu, budget, goal='fit', optimizer='adafactor', max_length=128,
-                                  batch_size=1, nccl=True)
-        self.assertEqual(selected.mode, 'split')
+        for model, pin in ((qwen.MODEL_ID, qwen.MODEL_REVISION), (qwen.BASE_ID, qwen.BASE_REVISION)):
+            args = SimpleNamespace(model=model, revision=None, max_length=128,
+                                   architecture='loopres', optimizer='adafactor')
+            with (self.subTest(model=model),
+                  patch.object(AutoConfig, 'from_pretrained', side_effect=AssertionError('network/cache read')),
+                  patch.object(Qwen3_5ForCausalLM, 'from_pretrained', side_effect=AssertionError('weight load'))):
+                revision, budget = plan.model_budget(args, torch)
+                self.assertEqual(revision, pin)
+                self.assertEqual(budget['parameters'], 1882201920)
+                self.assertTrue(14*GIB < sum(budget['single']) < 17*GIB)
+                gpu = [plan.GPU(i, 'Tesla T4', int(14.5*GIB), 16*GIB, False) for i in range(2)]
+                selected = plan.recommend(gpu, budget, goal='fit', optimizer='adafactor', max_length=128,
+                                          batch_size=1, nccl=True)
+                self.assertEqual(selected.mode, 'split')
 
     def test_kaggle_oom_replay_does_not_recommend_2048_but_1024_clears(self):
         cards = [plan.GPU(i, 'Tesla T4', int(14.46*GIB), int(14.56*GIB), False) for i in range(2)]
@@ -654,7 +656,24 @@ class RealModelPlan(unittest.TestCase):
         self.assertGreaterEqual(worker.call_count, 2)
         self.assertEqual(doc['recommendation'], 'split')
         self.assertTrue(doc['mp_pipeline'])
-        self.assertIn('--mp-pipeline', shlex.split(doc['recommended_usage']))
+        self.assertEqual((doc['model'], doc['revision']), (qwen.MODEL_ID, qwen.MODEL_REVISION))
+        argv = shlex.split(doc['recommended_usage'])
+        self.assertEqual(argv[argv.index('--model') + 1], qwen.MODEL_ID)
+        self.assertNotIn('--revision', argv)
+        self.assertIn('--mp-pipeline', argv)
+
+    def test_public_plan_still_accepts_explicit_base(self):
+        cards = [card(0, 30)]
+        out = io.StringIO()
+        with (patch.object(plan, 'detect', return_value=(cards, 1, False, [])),
+              patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0'}),
+              redirect_stdout(out)):
+            cli.main(['plan', 'sft', '--model', qwen.BASE_ID, '--max-length', '128', '--no-benchmark', '--json'])
+        doc = json.loads(out.getvalue())
+        self.assertEqual((doc['model'], doc['revision']), (qwen.BASE_ID, qwen.BASE_REVISION))
+        argv = shlex.split(doc['recommended_usage'])
+        self.assertEqual(argv[argv.index('--model') + 1], qwen.BASE_ID)
+        self.assertNotIn('--revision', argv)
 
     def test_real_launcher_with_no_visible_cuda(self):
         result = subprocess.run([sys.executable, str(ENTRY), 'plan', '--json'],

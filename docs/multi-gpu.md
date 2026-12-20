@@ -39,7 +39,7 @@ Run `./lai plan cpt --data data/cpt` for a fresh full-weight run. Choose the goa
 
 The planner reads current free memory, not advertised card capacity. Omit `--max-length` to try 2048 tokens and reduce it if needed. An explicit context length and per-device batch size are never changed. The planner estimates the per-GPU VRAM peak from the checkpointed decoder, full-length logits and backward pass, optimizer update, and distributed overhead; it requires extra headroom on every selected GPU. The VRAM check and synthetic trials are not guarantees that your data and pretrained weights will train without issues. The trials do not read your data, download model weights, or write checkpoints, and are limited to 120 seconds per layout. Pass `--no-benchmark` to use only the VRAM estimate and layout rules. If the requested settings do not clear the estimate, it reports the closest layout and may suggest re-planning with a smaller length or batch. It never silently changes the requested settings or prints a training command that does not clear the estimate. Copy the command at the top under **Recommended usage**. Use `--details` to see per-GPU memory and assumptions, or `--json` for machine-readable output (`recommended_usage` contains the command). Use `./lai doctor` to check the training environment.
 
-The default [Qwen3.5-2B-Base text dimensions](https://huggingface.co/Qwen/Qwen3.5-2B-Base/blob/b1485b2fa6dfa1287294f269f5fb618e03d52d7c/config.json) are bundled for offline planning. Other compatible Qwen3.5 IDs may download only the model config for the given revision, or use a local snapshot. The planner emits a **fresh CPT/SFT** command; it does not infer a layout for older checkpoints, TPU or adapter runs. The trainer still runs normal validation.
+The default is the pinned [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc). Lai bundles its text dimensions for offline planning; the pinned Base model has the same dimensions and is also available offline for planning. Other compatible Qwen3.5 IDs may download only the model config for the given revision, or use a local snapshot. The planner emits a **fresh CPT/SFT** command; it does not infer a layout for older checkpoints, TPU or adapter runs. The trainer still runs normal validation.
 
 ### Optimizer selection
 
@@ -60,7 +60,7 @@ Omitting the flags on `train` keeps the old defaults for existing commands. Use 
 [PyTorch FSDP2](https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html) uses per-parameter shards. It all-gathers each active layer for computation and reduce-scatters the gradients. This saves persistent GPU memory but costs communication; it is not necessarily faster than DDP or the two-GPU layer split.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
+CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B \
   --architecture loopres --data data/cpt --output runs/fsdp2-01 \
   --nproc 2 --fsdp2 --optimizer adamw
 ```

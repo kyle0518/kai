@@ -37,7 +37,7 @@ Specify `--architecture loopres` from the first CPT or direct SFT stage. Use one
 owner=YOUR_KAGGLE_USERNAME
 python3 -m training.kaggle_cli build \
   --kernel "$owner/lai-loopres-smoke" --device cuda --accelerator NvidiaL4 \
-  --architecture loopres --model Qwen/Qwen3.5-2B-Base \
+  --architecture loopres --model Qwen/Qwen3.5-2B \
   --output runs/kaggle/loopres-smoke
 kaggle kernels push -p runs/kaggle/loopres-smoke --accelerator NvidiaL4
 ```

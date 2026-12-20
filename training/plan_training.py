@@ -69,8 +69,8 @@ def detect(torch):
 
 
 def pinned_text_config():
-    # Language-backbone dimensions and RoPE from the exact Qwen3.5-2B-Base
-    # config at qwen.BASE_REVISION. Ignore vision/MTP: Lai does not train them here.
+    # The two pinned Qwen3.5-2B configs have identical text dimensions and RoPE.
+    # This is for planning only, not for loading either set of weights or tokenizer.
     from transformers import Qwen3_5TextConfig
 
     return Qwen3_5TextConfig(
@@ -92,7 +92,7 @@ def model_budget(args, torch):
     from .architecture_config import architecture_settings
 
     revision = qwen.training_revision(args.model, args.revision or default_model_revision(args.model))
-    if (args.model, revision) == (qwen.BASE_ID, qwen.BASE_REVISION):
+    if (args.model, revision) in ((qwen.MODEL_ID, qwen.MODEL_REVISION), (qwen.BASE_ID, qwen.BASE_REVISION)):
         config = pinned_text_config()
     else:
         config = AutoConfig.from_pretrained(args.model, revision=revision, trust_remote_code=False)
@@ -658,7 +658,7 @@ def main(argv=None):
                         help='fresh full-weight training stage (default: cpt)')
     precision.add_options(parser, planner=True)
     mp_pipeline.add_option(parser, argparse)
-    parser.add_argument('--model', default=qwen.BASE_ID, help='default: pinned Qwen3.5-2B-Base')
+    parser.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B (Instruct)')
     parser.add_argument('--revision', metavar='REF',
                         help='Hub commit, tag or branch; omit for local folders or the pinned default model')
     parser.add_argument('--architecture', choices=('loopres', 'dense'), default='loopres',

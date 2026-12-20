@@ -76,7 +76,7 @@ Existing outputs are protected by default. Add `--overwrite` to rebuild them at 
 
 ### 3. Check your GPU and start LoopRes training
 
-Run the planner against your prepared data path. It checks the CUDA GPUs that are actually visible and their free memory, then prints one recommended layout and a ready-to-copy training command. It defaults to the pinned Qwen3.5-2B-Base with LoopRes and chooses the optimizer and precision. Planning does not open your data, download model weights, or start your training run. When both layer splitting and FSDP2 fit, it can briefly compare them on synthetic data.
+Run the planner against your prepared data path. It checks the CUDA GPUs that are actually visible and their free memory, then prints one recommended layout and a ready-to-copy training command. It starts from the pinned Qwen3.5-2B instruction model with LoopRes and chooses the optimizer and precision. Planning does not open your data, download model weights, or start your training run. When both layer splitting and FSDP2 fit, it can briefly compare them on synthetic data.
 
 ```bash
 ./lai plan cpt --data data/cpt
@@ -95,7 +95,7 @@ Run `./lai plan --help` to see the options in your terminal.
 | `cpt` or `sft` | `cpt` | Choose a fresh full-weight training stage. You can omit `cpt`. |
 | `--data DIR` | `data/cpt` or `data/sft` | Puts the prepared data path in the generated command without opening it. |
 | `--output DIR` | `runs/cpt-01` or `runs/sft-01` | If omitted, suggests the first free numbered directory. If supplied, uses that exact path and warns if it already exists. |
-| `--model MODEL` | Pinned `Qwen/Qwen3.5-2B-Base` | Pick a compatible Qwen3.5 Hub model or a local snapshot. |
+| `--model MODEL` | Pinned `Qwen/Qwen3.5-2B` (Instruct) | Specify `Qwen/Qwen3.5-2B-Base` for the base model, another compatible Qwen3.5 Hub model, or a local snapshot. |
 | `--revision REF` | Built-in Qwen models use their pinned commit | Override the pin with a Hub commit, tag, or branch. Omit for the built-in models and local snapshots. |
 | `--architecture {loopres,dense}` | `loopres` | Select the architecture to estimate. |
 | `--optimizer {auto,adafactor,adamw,muon}` | `auto` | Prefers Muon for CPT on native BF16 or AdamW for SFT when the same layout fits; can choose Adafactor to save memory. A named optimizer is fixed. |
@@ -112,7 +112,7 @@ Run `./lai plan --help` to see the options in your terminal.
 Start with this example. Carry over the GPU selection and parallel flags from the planner (for example, add `--split-model` if it recommends layer splitting). Use the context length, batch size and optimizer you gave the planner.
 
 ```bash
-./lai train cpt --model Qwen/Qwen3.5-2B-Base \
+./lai train cpt --model Qwen/Qwen3.5-2B \
   --architecture loopres --data data/cpt --output runs/cpt-01 --epochs 1
 ```
 
