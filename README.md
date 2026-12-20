@@ -88,12 +88,6 @@ Copy the command under **Recommended usage**. To check the training environment,
 
 Give `plan` the **model, context length, batch size per card, and optimizer you actually intend to use**. Each affects the memory estimate. For example, if it prints `Recommended: Two-GPU layer split`, the command already includes `--split-model`. You do not pass `--split-model`, `--nproc`, or `--fsdp2` into the planner.
 
-To check whether DDP is a good fit for a 2048-token run:
-
-```bash
-./lai plan cpt --data data/cpt --max-length 2048 --goal throughput
-```
-
 Run `./lai plan --help` to see the options in your terminal.
 
 | Option | Default | What it controls |

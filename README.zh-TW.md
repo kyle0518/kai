@@ -88,12 +88,6 @@ export WANDB_PROJECT=lai-training  # PROJECT
 
 把你**實際要用的模型、長度、每卡批次和優化器**交給 `plan`；這些都會影響顯存估算。如果推薦雙卡分層，輸出會顯示 `Recommended: Two-GPU layer split`，建議指令會自帶 `--split-model`。不用在 `plan` 裡先選 `--split-model`、`--nproc` 或 `--fsdp2`。
 
-例如，已有多張卡、想看正式的 2048-token 設定是否適合用 DDP：
-
-```bash
-./lai plan cpt --data data/cpt --max-length 2048 --goal throughput
-```
-
 也可用 `./lai plan --help` 查看參數。
 
 | 參數 | 預設值 | 用途 |
