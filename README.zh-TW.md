@@ -150,7 +150,7 @@ export WANDB_PROJECT=lai-training  # PROJECT
 
 CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再乘卡數。實際 token 數看 `metrics.jsonl`。
 
-訓練會以好讀的文字顯示資料、執行環境、進度與驗證結果。單程序互動式終端機顯示即時進度條；DDP、Kaggle 或將輸出接到檔案時改用逐行純文字。若腳本需要原本的控制台 JSON，可加 `--log-format json` 或設定 `LAI_LOG_FORMAT=json`。完整指標照常寫入 `runs/cpt-01/metrics.jsonl`，訓練前後的驗證結果則在 `runs/cpt-01/summary.json`。
+訓練會以好讀的文字顯示資料、執行環境、進度與驗證結果。`clean`、`prepare` 和 `train` 使用同一種進度條。互動式終端和新建的 Kaggle Notebook 會更新原有進度列；DDP 終端、Notebook 的手動 shell 指令和重新導向的輸出則顯示可讀的逐行進度。訓練會先標示準備與驗證，再按實際更新步數顯示百分比。若腳本需要原本的控制台 JSON，可加 `--log-format json` 或設定 `LAI_LOG_FORMAT=json`。完整指標照常寫入 `runs/cpt-01/metrics.jsonl`，訓練前後的驗證結果則在 `runs/cpt-01/summary.json`。
 
 #### 從自己的 Hugging Face repo 續訓
 

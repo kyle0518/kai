@@ -13,6 +13,7 @@ import shlex
 import shutil
 from tempfile import TemporaryDirectory
 
+from .progress_style import NOTEBOOK_PREFIX
 from . import prepare_sft, prepare_stage
 from .architecture_config import ARCHITECTURES
 
@@ -22,7 +23,7 @@ ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTesla
                 'tpu': ('TpuV5E8', 'TpuV6E8')}
 # Do not package .git, auth files, fixtures, notebooks, arbitrary input data, or user outputs.
 RUNTIME = (
-    'training/timebox.py', 'training/arguments.py', 'training/precision.py', 'training/progress.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/fsdp_optimizers.py', 'training/mtp.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
+    'training/timebox.py', 'training/arguments.py', 'training/precision.py', 'training/progress.py', 'training/progress_style.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/fsdp_optimizers.py', 'training/mtp.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
     'training/kaggle_job.py', 'training/architecture.py', 'training/architecture_config.py', 'training/loop_res.py',
     'training/prep_workers.py', 'training/prepared_output.py', 'training/data_cache.py', 'training/data_cache_compat.py', 'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
     'training/requirements-sft.txt', 'training/sft.py', 'training/train.py', 'training/sft_seed.json', 'training/zh_tw.py',
@@ -57,7 +58,48 @@ for name in LAI_HASHES:
     (LAI_REPO / name).parent.mkdir(parents=True, exist_ok=True)
 """.strip()
 
-LAUNCH = """
+LAUNCH = ('LAI_PROGRESS_PREFIX = ' + repr(NOTEBOOK_PREFIX) + '\n' + """
+def lai_notebook_display():
+    try:
+        from IPython import get_ipython
+        from IPython.display import Pretty, display
+    except ImportError:
+        return None
+    if getattr(get_ipython(), 'kernel', None) is None:
+        return None
+    return Pretty, display
+
+
+def lai_show_line(raw, renderer, handles):
+    if raw.startswith(LAI_PROGRESS_PREFIX):
+        try:
+            item = json.loads(raw[len(LAI_PROGRESS_PREFIX):])
+            channel, line = item['channel'], item['line']
+            if channel not in ('prepare', 'training') or not isinstance(line, str) or len(line) > 4096:
+                raise ValueError('Unknown progress record')
+        except (ValueError, KeyError, TypeError):
+            pass
+        else:
+            if renderer is not None:
+                pretty, display = renderer
+                try:
+                    if channel in handles:
+                        handles[channel].update(pretty(line))
+                    else:
+                        handle = display(pretty(line), display_id=True)
+                        if handle is None:
+                            raise RuntimeError('Notebook does not support updating this display')
+                        handles[channel] = handle
+                    return True
+                except Exception:
+                    # Display transport must never stop a real training run.
+                    renderer = None
+            print(line, flush=True)
+            return renderer is not None
+    print(raw, end='' if raw.endswith('\\n') else '\\n', flush=True)
+    return renderer is not None
+
+
 try:
     for name, expected in LAI_HASHES.items():
         path = LAI_REPO / name
@@ -65,16 +107,30 @@ try:
             raise ValueError(f'Lai source missing or checksum mismatch: {name}. Rebuild the notebook.')
     settings = Path(LAI_TEMP.name) / 'settings.json'
     settings.write_text(json.dumps(JOB, ensure_ascii=False), encoding='utf-8')
-    env = dict(os.environ, PYTHONUNBUFFERED='1')
+    env = dict(os.environ, PYTHONUNBUFFERED='1', LAI_NOTEBOOK_PROGRESS='events')
     if not ALLOW_INTERNET:
         env.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
-    # Logs are the only record of which build ran, so print it before training starts.
+    # A kernel worker is not a TTY. Relay complete lines to the kernel so IPython can update a display.
     print('Lai code sha256:', LAI_CODE_SHA256, flush=True)
-    subprocess.run([sys.executable, '-u', '-m', 'training.kaggle_job', '--settings', str(settings)],
-                   cwd=LAI_REPO, env=env, check=True)
+    argv = [sys.executable, '-u', '-m', 'training.kaggle_job', '--settings', str(settings)]
+    renderer, handles = lai_notebook_display(), {}
+    with subprocess.Popen(argv, cwd=LAI_REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          encoding='utf-8', errors='replace', bufsize=1) as child:
+        try:
+            for line in child.stdout:
+                if not lai_show_line(line, renderer, handles):
+                    renderer = None
+        except BaseException:
+            if child.poll() is None:
+                child.terminate()
+            raise
+        returncode = child.wait()
+        if returncode:
+            raise subprocess.CalledProcessError(returncode, argv)
 finally:
     LAI_TEMP.cleanup()
-""".strip()
+""".strip())
+
 
 def slug(value, minimum=3):
     if not (minimum <= len(value) <= 50 and SLUG.fullmatch(value)):

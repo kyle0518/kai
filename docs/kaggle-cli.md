@@ -105,6 +105,8 @@ kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
 
 ### 產物與排錯
 
+- 最後一格會更新同一個訓練進度顯示，先標示準備及驗證，再依已完成的權重更新顯示百分比、loss 和速度。如果執行介面不能更新顯示，會改用逐行進度。Notebook 內含程式快照，舊的 `lai-training.ipynb` 要重新 build 才會有新版介面。
+
 - `kernel-metadata.json` 與 `lai-training.ipynb` 是提交檔。`lai-plan.json` 為本機審核用；單改它不會改 Notebook。調參後重新 build 到新目錄。
 - Notebook 顯示摘要、設定、每個檔案一格的可讀 UTF-8 原始碼（標準 IPython `%%writefile`），最後才啟動 worker。沒有 Base64、遠端 clone 或額外程式 Dataset。執行所有 cells，逐檔 SHA-256 不符即中止；要改程式請改 repo 後重建。可離線 `python3 -m training.kaggle_cli unpack --job runs/job-cpt --output /tmp/job-cpt-code` 與 repo 做 diff，舊 ZIP Notebook 仍可 unpack。
 - Notebook 的 `job.json` 記錄選項及檢查結果；`train/` 是訓練產物，CUDA 加 `--evaluate` 才有 `eval/`。用 `kernels logs` 看執行，`kernels output` 取結果。

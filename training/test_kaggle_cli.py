@@ -3,6 +3,9 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
+import subprocess
+import sys
+from types import SimpleNamespace
 from pathlib import Path
 import tempfile
 import unittest
@@ -11,6 +14,7 @@ import ast
 
 from . import kaggle_cli as cli
 from . import prepare_sft
+from .progress_style import NOTEBOOK_PREFIX
 
 
 def execute_notebook(nb):
@@ -25,6 +29,28 @@ def execute_notebook(nb):
             (namespace['LAI_REPO'] / line[len(cli.MAGIC):]).write_bytes(body.encode())
         else:
             exec(compile(source, cell['id'], 'exec'), namespace)
+
+
+class FakeProcess:
+    def __init__(self, lines=(), status=0):
+        self.stdout = iter(lines)
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def wait(self):
+        return self.status
+
+    def poll(self):
+        return self.status
+
+
+def notebook_event(channel, line):
+    return NOTEBOOK_PREFIX + json.dumps(dict(channel=channel, line=line), ensure_ascii=False) + '\n'
 
 
 class BuildTests(unittest.TestCase):
@@ -62,18 +88,21 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(len(nb['cells']), len(cli.RUNTIME) + 3)
         calls = []
 
-        def launch(argv, cwd, env, check):
+        def launch(argv, cwd, env, **options):
             calls.append(argv)
-            self.assertTrue(check)
+            self.assertEqual(options['stdout'], subprocess.PIPE)
+            self.assertEqual(options['stderr'], subprocess.STDOUT)
+            self.assertEqual(env['LAI_NOTEBOOK_PROGRESS'], 'events')
             self.assertEqual(env['PYTHONUNBUFFERED'], '1')
             self.assertEqual(argv[2:5], ['-m', 'training.kaggle_job', '--settings'])
             self.assertEqual(json.loads(Path(argv[-1]).read_text(encoding='utf-8')), plan['job'])
             self.assertEqual(sorted(str(f.relative_to(cwd)) for f in cwd.rglob('*') if f.is_file()),
                              sorted(cli.RUNTIME))
             self.assertEqual(cli.manifest_digest(cli.file_hashes(cli.sources(cwd))), plan['code_sha256'])
+            return FakeProcess()
 
         env = {'KAGGLE_KEY': 'never-copy,this-key'}
-        with (patch.dict(os.environ, env), patch('subprocess.run', side_effect=launch),
+        with (patch.dict(os.environ, env), patch('subprocess.Popen', side_effect=launch),
               redirect_stdout(io.StringIO())):
             execute_notebook(nb)
         self.assertEqual(len(calls), 1)
@@ -91,6 +120,52 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(settings['tf32'], 'off')
         with self.assertRaises(SystemExit):
             self.build('--device', 'tpu', '--tf32', 'on')
+
+    def test_notebook_updates_existing_preparation_and_training_displays(self):
+        self.build()
+        nb = self.read(cli.CODE_FILE)
+        calls = []
+        def display(line, *, display_id):
+            self.assertIs(display_id, True)
+            log = [line]
+            calls.append(log)
+            return SimpleNamespace(update=log.append)
+        mock_kernel = SimpleNamespace(get_ipython=lambda: SimpleNamespace(kernel=object()))
+        ipython = {'IPython': mock_kernel, 'IPython.display': SimpleNamespace(Pretty=str, display=display)}
+        process = FakeProcess([
+            notebook_event('prepare', 'CPT [━━──] 2/4 docs 50%'),
+            'ordinary worker log\n',
+            notebook_event('prepare', 'CPT [━━━━] 4/4 docs 100%'),
+            notebook_event('training', 'Initial validation'),
+            notebook_event('training', 'CPT [━━━━] 10/10 100%'),
+        ])
+        with (patch.dict(sys.modules, ipython), patch('subprocess.Popen', return_value=process),
+              redirect_stdout(io.StringIO()) as out):
+            execute_notebook(nb)
+        self.assertEqual(calls, [['CPT [━━──] 2/4 docs 50%', 'CPT [━━━━] 4/4 docs 100%'],
+                                 ['Initial validation', 'CPT [━━━━] 10/10 100%']])
+        self.assertIn('ordinary worker log', out.getvalue())
+        self.assertNotIn(NOTEBOOK_PREFIX, out.getvalue())
+
+    def test_notebook_plain_text_fallback_and_failed_child_are_visible(self):
+        self.build()
+        nb = self.read(cli.CODE_FILE)
+        captured = []
+        mock_kernel = SimpleNamespace(get_ipython=lambda: None)
+        mock_display = SimpleNamespace(Pretty=str, display=lambda *a, **kw: self.fail('not a notebook kernel'))
+        def launch(*args, cwd, **kwargs):
+            captured.append(cwd)
+            return FakeProcess([notebook_event('training', 'CPT [━━──] 2/4 50%'),
+                                'training error\n'], status=7)
+        with (patch.dict(sys.modules, {'IPython': mock_kernel, 'IPython.display': mock_display}),
+              patch('subprocess.Popen', side_effect=launch), redirect_stdout(io.StringIO()) as out,
+              self.assertRaises(subprocess.CalledProcessError) as failure):
+            execute_notebook(nb)
+        self.assertEqual(failure.exception.returncode, 7)
+        self.assertIn('CPT [━━──] 2/4 50%', out.getvalue())
+        self.assertIn('training error', out.getvalue())
+        self.assertNotIn(NOTEBOOK_PREFIX, out.getvalue())
+        self.assertFalse(captured[0].parent.exists())
 
     def test_fresh_train_requires_explicit_hub_model(self):
         fresh = ('--mode', 'train', '--from-dataset', 'testuser/reviewed')
@@ -156,7 +231,7 @@ class BuildTests(unittest.TestCase):
     def test_corrupt_source_stops_before_execution(self):
         nb = cli.notebook({}, False, cli.sources())
         nb['cells'][2]['source'].append('# changed\n')
-        with patch('subprocess.run', side_effect=AssertionError), self.assertRaisesRegex(ValueError, 'checksum'):
+        with patch('subprocess.Popen', side_effect=AssertionError), self.assertRaisesRegex(ValueError, 'checksum'):
             execute_notebook(nb)
 
     def test_published_relative_imports_have_packaged_modules(self):

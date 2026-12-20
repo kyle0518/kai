@@ -150,7 +150,7 @@ Start with this example. Carry over the GPU selection and parallel flags from th
 
 With full CPT windows, the default batch and accumulation give about 32K supervised tokens per update on one GPU. With DDP, multiply by the number of GPUs. Actual counts appear in `metrics.jsonl`.
 
-Training reports the data split, runtime, progress and validation in readable text. Single-process terminals show an updating progress bar; DDP, Kaggle and redirected logs use normal text lines. To consume the original console JSON, pass `--log-format json` or set `LAI_LOG_FORMAT=json`. The complete per-step metrics are still in `runs/cpt-01/metrics.jsonl`; validation before and after training is in `runs/cpt-01/summary.json`.
+Training reports the data split, runtime, progress and validation in readable text. `clean`, `prepare`, and `train` share one progress-bar style. Interactive terminals and newly built Kaggle notebooks update the display in place. DDP terminals, manual notebook shell commands, and redirected logs use readable progress lines. Training labels startup and validation before tracking completed updates. To consume the original console JSON, pass `--log-format json` or set `LAI_LOG_FORMAT=json`. The complete per-step metrics are still in `runs/cpt-01/metrics.jsonl`; validation before and after training is in `runs/cpt-01/summary.json`.
 
 #### Resume from your Hugging Face repo
 

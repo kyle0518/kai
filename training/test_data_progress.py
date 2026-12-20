@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from . import prepare_stage
 from .data_progress import DataProgress
+from .progress_style import NOTEBOOK_PREFIX
 from .data_preview import excerpt
 
 ENTRY = Path(__file__).resolve().parents[1] / 'lai'
@@ -50,6 +51,24 @@ class ProgressTests(unittest.TestCase):
         self.assertIn('50%', lines[-1])
         self.assertNotIn('100%', out.getvalue())
         self.assertNotIn('\x1b', out.getvalue())
+
+    def test_notebook_uses_the_same_visual_bar_without_control_characters(self):
+        out, clock = io.StringIO(), [0.]
+        with patch.dict(os.environ, LAI_NOTEBOOK_PROGRESS='events'):
+            with DataProgress('Preparing CPT', 4, enabled=True, stream=out, clock=lambda: clock[0]) as meter:
+                clock[0] = 3.
+                meter.advance(2)
+                clock[0] = 6.
+                meter.advance(2)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(all(line.startswith(NOTEBOOK_PREFIX) for line in lines))
+        records = [json.loads(line[len(NOTEBOOK_PREFIX):]) for line in lines]
+        self.assertTrue(all(row['channel'] == 'prepare' for row in records))
+        self.assertIn('[━━━━━━━━────────] 2/4 rows', records[1]['line'])
+        self.assertIn('100%', records[-1]['line'])
+        self.assertNotIn('\x1b', out.getvalue())
+
 
 
 class PreviewTextTests(unittest.TestCase):

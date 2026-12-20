@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from . import cli, kaggle_job, progress, run_output
+from .progress_style import NOTEBOOK_PREFIX
 
 
 class FakeTerminal(io.StringIO):
@@ -70,7 +71,7 @@ class ProgressTests(unittest.TestCase):
     def test_public_cli_uses_live_progress_in_a_terminal(self):
         out = self.dispatch(FakeTerminal())
         for expected in ('CPT', '60/100', '60%', '500 tok/s', 'loss 2.5000', 'Train 3 windows',
-                         'NVIDIA RTX 3090', 'loopres', 'ETA 02:00', 'VRAM 2.0 GiB', 'finalizing',
+                         'NVIDIA RTX 3090', 'loopres', 'ETA 02:00', 'VRAM 2.0 GiB', 'saving and validating',
                          'validation loss 3.0000', '1,000 tokens this run'):
             self.assertIn(expected, out)
         self.assertIn('\r\x1b[2K', out)
@@ -80,13 +81,31 @@ class ProgressTests(unittest.TestCase):
         for stream, env in ((io.StringIO(), None), (FakeTerminal(), {'TERM': 'dumb'})):
             out = self.dispatch(stream, env=env)
             self.assertIn('60/100', out)
+            self.assertIn('CPT [━━', out)
             self.assertIn('Complete', out)
             self.assertNotIn('\r', out)
             self.assertNotIn('\x1b', out)
             self.assertFalse(any(line.startswith('{') for line in out.splitlines()))
 
+    def test_notebook_status_precedes_validation_and_training_and_updates_the_same_channel(self):
+        out = self.dispatch(io.StringIO(), env={'LAI_NOTEBOOK_PROGRESS': 'events'})
+        records = [json.loads(line[len(NOTEBOOK_PREFIX):]) for line in out.splitlines()
+                   if line.startswith(NOTEBOOK_PREFIX)]
+        self.assertTrue(all(row['channel'] == 'training' for row in records))
+        labels = [row['line'] for row in records]
+        self.assertIn('Preparing data and model', labels[0])
+        self.assertIn('Initial validation', labels[1])
+        self.assertIn('50/100 updates', labels[1])
+        self.assertIn('60/100', labels[3])
+        self.assertIn('500 tok/s', labels[3])
+        self.assertIn('100/100', labels[-1])
+        self.assertIn('complete', labels[-1])
+        self.assertNotIn('\x1b', out)
+        self.assertNotIn('\r', out)
+
     def test_json_opt_out_preserves_stdout_rows_and_metrics(self):
-        for flags, env in ((('--log-format=json',), None), ((), {'LAI_LOG_FORMAT': 'json'})):
+        for flags, env in ((('--log-format=json',), None),
+                           ((), {'LAI_LOG_FORMAT': 'json', 'LAI_NOTEBOOK_PROGRESS': 'events'})):
             out = self.dispatch(io.StringIO(), flags, env)
             self.assertEqual([json.loads(line) for line in out.splitlines()], list(self.rows))
 

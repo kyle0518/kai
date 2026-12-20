@@ -4,6 +4,8 @@ from shutil import get_terminal_size
 import sys
 from time import monotonic
 
+from .progress_style import ProgressStyle, event, notebook_events
+
 
 def add_progress_option(parser):
     parser.add_argument('--no-progress', action='store_true',
@@ -28,7 +30,10 @@ class DataProgress:
         self.clock = clock
         self.current = 0
         self.last_update = None
-        self.live = (enabled and os.environ.get('TERM', '') != 'dumb' and self.stream.isatty())
+        self.notebook = notebook_events()
+        self.live = (enabled and not self.notebook and os.environ.get('TERM', '') != 'dumb'
+                     and bool(getattr(self.stream, 'isatty', lambda: False)()))
+        self.style = ProgressStyle(self.stream, color=self.live)
 
     def __enter__(self):
         self.render()
@@ -66,18 +71,22 @@ class DataProgress:
         done = amount(self.current, self.unit)
         if self.total:
             ratio = min(self.current / self.total, 1.0 if final else .99)
-            width = 12 if self.live and get_terminal_size((96, 24)).columns < 84 else 20
-            complete = int(ratio * width)
-            bar = '#' * complete + '-' * (width - complete)
-            detail = f'{done}/{amount(self.total, self.unit)}'
-            if self.unit != 'bytes':
-                detail += f' {self.unit}'
-            line = f'{self.label} [{bar}] {ratio:>4.0%}  {detail}'
+            columns = get_terminal_size((100, 24)).columns if self.live else None
+            _, bar = self.style.bar(ratio, columns)
+            units = '' if self.unit == 'bytes' else self.unit
+            detail = self.style.counter(ratio, done, amount(self.total, self.unit), units)
+            line = f'{self.label} [{bar}] {detail}'
         else:
             line = f'{self.label}  {done}' + (f' {self.unit}' if self.unit != 'bytes' else '')
             if final:
                 line += '  done'
-        self.emit(('\r\x1b[2K' if self.live else '') + line + ('\n' if final or not self.live else ''))
+        if self.notebook:
+            try:
+                event(self.stream, 'prepare', line)
+            except (OSError, ValueError):
+                self.enabled = False
+        else:
+            self.emit(('\r\x1b[2K' if self.live else '') + line + ('\n' if final or not self.live else ''))
 
     def emit(self, text):
         try:

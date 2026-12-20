@@ -7,6 +7,8 @@ from pathlib import Path
 from shutil import get_terminal_size
 import sys
 
+from .progress_style import ProgressStyle, event, notebook_events
+
 
 def option(flags, name):
     value = None
@@ -51,14 +53,13 @@ class TerminalProgress:
         self.run = {}
         self.buffer = ''
         self.live = False
-        self.animated = (bool(getattr(stream, 'isatty', lambda: False)()) if live is None else live)
+        self.notebook = notebook_events()
+        self.animated = not self.notebook and (
+            bool(getattr(stream, 'isatty', lambda: False)()) if live is None else live)
         self.mean_seconds = None
-        self.color = self.animated and 'NO_COLOR' not in os.environ
-        try:
-            '━─│→'.encode(getattr(stream, 'encoding', None) or 'utf-8')
-            self.blocks, self.separator, self.arrow = '━─', '  │  ', '→'
-        except UnicodeEncodeError:
-            self.blocks, self.separator, self.arrow = '#-', '  |  ', '->'
+        self.last_progress = None
+        self.style = ProgressStyle(stream, color=self.animated)
+        self.separator, self.arrow = self.style.separator, self.style.arrow
 
     def __getattr__(self, name):
         return getattr(self.stream, name)
@@ -97,9 +98,23 @@ class TerminalProgress:
 
     def section(self, title, text):
         tag = f'{title:<10}'
-        if self.color:
-            tag = f'\x1b[36m{tag}\x1b[0m'
+        tag = self.style.accent(tag)
         self.static(f'  {tag}  {text}')
+
+    def phase(self, label, step=None):
+        if self.notebook:
+            limit = self.bounds() if type(step) is int else None
+            if limit:
+                ratio = min(1., max(0., step / limit))
+                bar, _ = self.style.bar(ratio)
+                counter = self.style.counter(ratio, f'{step:,}', f'{limit:,}', 'updates')
+                line = f'  {self.stage} [{bar}] {counter}{self.separator}{label}'
+            else:
+                line = f'  {self.stage}{self.separator}{label}'
+            event(self.stream, 'training', line)
+        else:
+            self.section('Status', label)
+            self.stream.flush()
 
     def metadata(self):
         if not self.run and self.output:
@@ -131,7 +146,7 @@ class TerminalProgress:
             cells.append(f'{title} {count} {units}, {tokens} supervised tokens')
         self.section('Data', '  |  '.join(cells))
 
-    def runtime(self, hardware):
+    def runtime(self, hardware, *, before_validation=True):
         run = self.metadata()
         sig = run.get('signature') or {}
         devices = hardware.get('devices') or []
@@ -156,18 +171,28 @@ class TerminalProgress:
             lr_note = [f'{("LR cap" if "adafactor" in str(model[-1]).lower() else "LR")} {lr:g}'] if numeric(lr) else []
             self.section('Model', '  |  '.join([clean(x) for x in model if x] + lr_note))
 
+        if before_validation and type(run.get('start_step')) is int:
+            self.phase('Initial validation', run['start_step'])
+
     def validation(self, row, step):
         if isinstance(row.get('validation'), dict):
             hardware = self.metadata().get('hardware')
             if isinstance(hardware, dict) and hardware:
-                self.runtime(hardware)
+                self.runtime(hardware, before_validation=False)
             exact = number(row['validation'].get('exact'), '.1%')
             self.section('Validate', f'initial exact match {exact}  |  starting at step {step:,}')
         else:
             loss = number(row['validation_loss'], '.4f')
             self.section('Validate', f'initial validation loss {loss}  |  starting at step {step:,}')
 
+        if self.notebook:
+            self.phase('Training', step)
+
     def summary(self, row, step):
+        if self.notebook and self.last_progress is not None:
+            old = self.separator + 'saving and validating'
+            if old in self.last_progress:
+                event(self.stream, 'training', self.last_progress.replace(old, self.separator + 'complete', 1))
         cells = [f'{self.stage} finished at step {step:,}']
         if isinstance(row.get('validation_after'), dict):
             before = number((row.get('validation_before') or {}).get('exact'), '.1%')
@@ -239,12 +264,9 @@ class TerminalProgress:
         limit = self.bounds()
         width = max(26, get_terminal_size(fallback=(100, 24)).columns - 1) if self.animated else None
         ratio = min(1., max(0., step / limit)) if limit else 0.
-        bar_width = 16 if width and width >= 95 else 10 if width and width >= 70 else 5
-        filled = round(bar_width * ratio)
-        bar = self.blocks[0] * filled + self.blocks[1] * (bar_width - filled)
-        colored = f'\x1b[36m{bar}\x1b[0m' if self.color else bar
-        counter = f'{step:,}/{limit:,}  {ratio:>3.0%}' if limit else f'step {step:,}'
-        if width and limit and width >= len(counter) + bar_width + len(self.stage) + 6:
+        bar, colored = self.style.bar(ratio, width)
+        counter = self.style.counter(ratio, f'{step:,}', f'{limit:,}') if limit else f'step {step:,}'
+        if limit and (width is None or width >= len(counter) + len(bar) + len(self.stage) + 6):
             plain = f'  {self.stage} [{bar}] {counter}'
             rendered = f'  {self.stage} [{colored}] {counter}'
         else:
@@ -274,18 +296,23 @@ class TerminalProgress:
         if numeric(row.get('peak_allocated_tpu_bytes')):
             extras.append(f'TPU {row["peak_allocated_tpu_bytes"] / 2**30:.1f} GiB')
         if limit and step >= limit:
-            extras.insert(0, 'finalizing')
+            extras.insert(0, 'saving and validating')
         for value in extras:
             item = self.separator + value
             if width is None or len(plain) + len(item) <= width:
                 plain += item
                 rendered += item
-        if self.animated:
+        if self.notebook:
+            self.last_progress = rendered
+            event(self.stream, 'training', rendered)
+        elif self.animated:
             self.clear()
             self.stream.write(rendered)
             self.live = True
+            self.stream.flush()
         else:
             self.static(rendered)
+            self.stream.flush()
 
 
 @contextmanager
@@ -303,8 +330,11 @@ def training_display(stage, flags, *, preflight=False):
     live = (not distributed and os.environ.get('TERM', '') != 'dumb'
             and bool(getattr(sys.stdout, 'isatty', lambda: False)()))
     display = TerminalProgress(sys.stdout, stage, output, live=live)
-    display.section(stage.upper(), 'checking data before training' if '--dry-run' in flags
-                    else 'preparing data and model')
+    if display.notebook and '--dry-run' not in flags:
+        display.phase('Preparing data and model')
+    else:
+        display.section(stage.upper(), 'checking data before training' if '--dry-run' in flags
+                        else 'preparing data and model')
     with redirect_stdout(display):
         try:
             yield
