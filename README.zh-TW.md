@@ -177,6 +177,8 @@ SFT 會沿用 CPT 的權重和架構，但重新建立優化器；有開 W&B 時
 
 LoopRes 是 Lai 的主要架構。目前支援全量 CPT、SFT 和未量化評估；CPU／CUDA 可用；CUDA 訓練可用雙卡分層，暫不支援原生 RL、量化匯出、TPU 或 MTP。技術細節見[架構指南：LoopRes 跨輪殘差](docs/architecture-lab.zh-TW.md#loopres-design)。
 
+要量測關閉快取的前向速度差，執行 `./lai bench-forward --device cuda`；可直接使用 [Kaggle 測速步驟](docs/forward-speed.zh-TW.md)。
+
 <a id="操作指南"></a>
 ## 詳細指南
 

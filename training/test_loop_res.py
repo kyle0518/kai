@@ -79,6 +79,39 @@ class LoopResTests(unittest.TestCase):
             prepare_stage.prepare('cpt', cls.root / 'cpt')
             prepare_sft.main(['--output', str(cls.root / 'sft')])
 
+    def test_forward_benchmark_cli_produces_paired_measurements(self):
+        import json
+        import os
+        import subprocess
+        import sys
+
+        out = self.root / 'forward-speed.json'
+        entry = Path(__file__).resolve().parents[1] / 'lai'
+        completed = subprocess.run(
+            [sys.executable, str(entry), 'bench-forward', '--model', str(self.model),
+             '--device', 'cpu', '--cpu-threads', '1', '--lengths', '4', '7', '--batch-size', '2',
+             '--logits-to-keep', '0', '--warmup', '1', '--repeats', '2', '--json', str(out)],
+            capture_output=True, text=True, timeout=90,
+            env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn('latency', completed.stdout)
+        report = json.loads(out.read_text(encoding='utf-8'))
+        self.assertEqual(report['physical_layers'], 24)
+        self.assertEqual(report['logical_layer_visits'], {'dense': 24, 'loopres': 48})
+        self.assertEqual(report['dtype'], 'float32')
+        self.assertEqual(report['logits_to_keep'], 0)
+        self.assertEqual([r['prompt_tokens'] for r in report['results']], [4, 7])
+        for row in report['results']:
+            self.assertEqual(row['batch_size'], 2)
+            for name in ('dense', 'loopres'):
+                stats = row[name]
+                self.assertEqual(len(stats['samples_ms']), 2)
+                self.assertGreater(min(stats['samples_ms']), 0)
+                self.assertAlmostEqual(stats['input_tokens_per_second'],
+                                       2000 * row['prompt_tokens'] / stats['median_ms'])
+            self.assertAlmostEqual(row['loopres_over_dense_latency'],
+                                   row['loopres']['median_ms'] / row['dense']['median_ms'])
+
     def test_pinned_base_tokenizer_keeps_document_token_but_uses_chat_eos(self):
         from transformers import AutoTokenizer
         from . import qwen

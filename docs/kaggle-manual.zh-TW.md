@@ -486,6 +486,10 @@ python3 -m evaluation.runner --gguf "runs/cpu-$JOB/lai-q4_0.gguf" \
 
 <a id="05-架構變更研究選配"></a>
 <a id="loop"></a>
+## 量測 Dense 和 LoopRes 的前向速度
+
+不必訓練或準備語料。在 Kaggle Notebook 開 GPU 後，依照[前向測速步驟](forward-speed.zh-TW.md)執行。
+
 ## LoopRes：跨輪殘差注意力
 
 `--architecture loopres` 使用前 6／中 12／後 6；中間第 6–17 層共用權重跑三次，每輪讀取前段及上一輪數值。用 [Kaggle CLI 的單卡與雙卡分層範例](./kaggle-cli.md#4-loopres-和-moe) 打包。若先做 CPT，後續 SFT 用 `--from-kernel` 繼承相同架構；直接做 SFT 則選 `--architecture loopres`，使用固定版 Qwen3.5-2B 指令模型。

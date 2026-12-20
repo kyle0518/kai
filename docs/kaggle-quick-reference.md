@@ -42,6 +42,10 @@ python3 -m training.kaggle_cli build \
 kaggle kernels push -p runs/kaggle/loopres-smoke --accelerator NvidiaL4
 ```
 
+## Measure Dense vs LoopRes forward speed
+
+Run `./lai bench-forward --device cuda` in your own Kaggle notebook. See the [copy-and-paste notebook recipe](forward-speed.zh-TW.md) for setup and how to read the speed ratio.
+
 ## Continue a private run
 
 Use a reviewed and prepared data split and keep the model revision, architecture, training settings and code revision identical for an exact resume. Save the full output and pin the downloaded checkpoint to its recorded backup revision. For Hub backups, timeout handling and resume, see [timed runs and checkpoints](time-limits.md).
