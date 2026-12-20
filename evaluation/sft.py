@@ -43,7 +43,7 @@ class HFEngine:
         architecture = read_architecture(args.adapter) if args.adapter else {'architecture': 'dense'}
         self.architecture = architecture if architecture['architecture'] != 'dense' else None
         self.variant = 'base'
-        self.use_cache = not (self.architecture and self.architecture['architecture'] in RECURRENT)
+        self.use_cache = getattr(args, 'use_cache', True)
         self.tokenizer = qwen.load_tokenizer(args.model, args.revision)
         revision = self.revision = qwen.revision_for(args.model, args.revision)
         self.info = dict(weights=args.model, revision=revision, device=device, dtype=str(dtype),
@@ -57,7 +57,6 @@ class HFEngine:
             self.parent = full.inspect(self.full_run, 'eval', args.model, revision, self.tokenizer,
                                        self.info.get('snapshots', {}))
             self.architecture = self.parent['architecture']
-            self.use_cache = self.architecture['architecture'] not in RECURRENT
             self.info.update(full_run=str(self.full_run), full_checkpoint=self.parent)
         if args.adapter:
             cfg = json.loads((args.adapter / 'adapter_config.json').read_text(encoding='utf-8'))
@@ -85,7 +84,9 @@ class HFEngine:
                 args.adapter / 'adapter_model.safetensors'), adapter_config_sha256=digest(cfg),
                 peft=version('peft'))
         if self.architecture:
-            self.info.update(architecture=self.architecture, generation_use_cache=self.use_cache)
+            self.info['architecture'] = self.architecture
+        if self.architecture or not self.use_cache:
+            self.info['generation_use_cache'] = self.use_cache
 
         # Preserve dense PEFT's one-load toggle. Research comparisons need the real unmodified
         # dense checkpoint, not the same modified network with its adapter disabled.
@@ -263,14 +264,15 @@ def report(folder):
     architecture = cfg['engine'].get('architecture')
     if architecture:
         summary['architecture'] = architecture
+    if 'generation_use_cache' in cfg['engine']:
         summary['generation_use_cache'] = cfg['engine']['generation_use_cache']
     lines = ['# Lai · Qwen3.5 繁中對話診斷', '', '題目是開發集，非發版成績。人工欄位只計已複核題；— 表示尚無評分。',
              '', '| 指標 | ' + ' | '.join(records) + ' |', '| --- |' + ' ---: |' * len(records)]
     if architecture:
         kind = '全量訓練' if 'full' in records else '微調權重'
         lines[2:2] = [f"原始 dense 文字主幹 vs. {architecture['architecture']}＋{kind}。",
-                     '兩組都不使用生成快取。耗時不可拿去宣稱已達部署效能。'
-                     if architecture['architecture'] in RECURRENT else '', '']
+                     ('兩組都使用生成快取。' if summary.get('generation_use_cache') else '兩組都不使用生成快取。')
+                     + '耗時不可拿去宣稱已達部署效能。' if architecture['architecture'] in RECURRENT else '', '']
     for metric, title in TITLES.items():
         cells = [s[metric] for s in stats.values()]
         lines.append('| ' + title + ' | ' + ' | '.join(f'{a}/{b}' if b else '—' for a, b in cells) + ' |')
@@ -363,6 +365,8 @@ def main(argv=None):
     source.add_argument('--adapter', type=Path, help='evaluate this local PEFT adapter (includes Lai architecture metadata)')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
+    parser.add_argument('--use-cache', action=argparse.BooleanOptionalAction, default=True,
+                        help='use generation caches for both models (default: on)')
     parser.add_argument('--profile', choices=runner.SIZES, help='also run Lai Chat v0.3 per model')
     parser.add_argument('--max-new-tokens', type=int, default=96, help='diagnostics only, not Lai Chat')
     mode = parser.add_mutually_exclusive_group()

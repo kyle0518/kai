@@ -128,11 +128,32 @@ def before_recurrent_mtp(current):
     return dict(current, source_sha256=old)
 
 
+
+# Only the inference path changes in this exact LoopRes source pair. All
+# training/validation still pass use_cache=False, so old state can resume.
+LOOPRES_INFERENCE = (
+    '639fbfd1fff905ffcdd5ec7a3bc7a9d1124eafe390ef8f91097a8c9a9a19945e',
+    '960b9adcbf98ba964e2872c5fc6a29942c6f61c62ba54170a05a52611313a4df',
+)
+
+
+def before_loopres_inference(current):
+    sources = current.get('source_sha256', {})
+    old, new = LOOPRES_INFERENCE
+    if (current.get('architecture', {}).get('architecture') != 'loopres'
+            or sources.get('loop_res.py') != new):
+        return None
+    return dict(current, source_sha256={**sources, 'loop_res.py': old})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    uncached = before_loopres_inference(current)
+    if uncached is not None and (resume_matches(previous, uncached) or pre_cpt_tokens_match(previous, uncached)):
+        return True
     ordinary = before_recurrent_mtp(current)
     if ordinary is not None:
         if resume_matches(previous, ordinary):

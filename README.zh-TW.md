@@ -220,7 +220,7 @@ SFT 會沿用 CPT 的權重和架構，但重新建立優化器；有開 W&B 時
 
 LoopRes 是 Lai 的主要架構。目前支援全量 CPT、SFT 和未量化評估；CPU／CUDA 可用；CUDA 訓練可用雙卡分層，CPT/SFT 可啟用[遞迴 MTP](docs/mtp.zh-TW.md)，暫不支援原生 RL、量化匯出或 TPU。技術細節見[架構指南：LoopRes 跨輪殘差](docs/architecture-lab.zh-TW.md#loopres-design)。
 
-要量測實際生成速度差（包括首 token 與逐 token 解碼），執行 `./lai bench-generate --device cuda`；可直接使用 [Kaggle 測速步驟](docs/forward-speed.zh-TW.md)。
+要量測實際生成速度差（包括首 token 與逐 token 解碼），執行 `./lai bench-generate --device cuda`（Dense、LoopRes 預設都開快取）；可直接使用 [Kaggle 測速步驟](docs/forward-speed.zh-TW.md)。
 
 <a id="操作指南"></a>
 ## 詳細指南

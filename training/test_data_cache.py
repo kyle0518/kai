@@ -384,6 +384,20 @@ class CacheTests(unittest.TestCase):
         self.assertFalse(compat.pre_cpt_tokens_match(
             previous, dict(current, source_sha256={**post, 'full.py': 'unknown'})))
 
+    def test_loopres_inference_bridge_preserves_exact_training_configuration(self):
+        from . import data_cache_compat as compat
+
+        old, new = compat.LOOPRES_INFERENCE
+        here = Path(data_cache.__file__).parent
+        self.assertEqual(prepare_sft.file_hash(here / 'loop_res.py'), new)
+        current = dict(stage='cpt', architecture={'architecture': 'loopres'}, optimizer='adafactor',
+                       source_sha256={'loop_res.py': new}, mtp={'depth': 2})
+        previous = dict(current, source_sha256={'loop_res.py': old})
+        self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+        for fields in ({'optimizer': 'adamw'}, {'mtp': {'depth': 3}}, {'stage': 'sft'},
+                       {'source_sha256': {'loop_res.py': 'unreviewed'}}):
+            self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, **fields)))
+
     def test_clean_cache_is_reused_by_identical_content_and_scoped_to_rules(self):
         raw = self.root / 'raw'
         raw.mkdir()

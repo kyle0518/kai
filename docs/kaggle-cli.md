@@ -139,7 +139,7 @@ python3 -m training.kaggle_cli build \
 kaggle kernels push -p runs/kaggle/moe-smoke --accelerator NvidiaTeslaT4
 ```
 
-打包前檢查 GPU 配額與 `lai-plan.json`，想先登記可用 `--no-run`。保留整份 `train/`。LoopRes `--evaluate` 只做未量化評估並關閉生成快取。MoE 不需要 router 人工標籤；訓練資料留兩種以上任務和獨立驗證家族。
+打包前檢查 GPU 配額與 `lai-plan.json`，想先登記可用 `--no-run`。保留整份 `train/`。LoopRes `--evaluate` 只做未量化評估，預設使用生成快取。MoE 不需要 router 人工標籤；訓練資料留兩種以上任務和獨立驗證家族。
 
 <a id="stages"></a>
 

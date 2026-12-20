@@ -44,7 +44,7 @@ python3 -m evaluation.sft --device cuda --full-run runs/arch-loopres-smoke --out
 python3 -m evaluation.sft --device cuda --adapter runs/arch-moe-smoke/adapter --output runs/arch-moe-eval
 ```
 
-LoopRes 的配對評估會讀回全量權重，與原始底模使用同一份評估集，兩組都關閉生成快取。這不是部署速度測試。見 [Kaggle CLI](kaggle-cli.md#4-loopres-和-moe)。
+LoopRes 的配對評估會讀回全量權重，與原始底模使用同一份評估集，兩組預設都開啟生成快取。這不是部署速度測試。見 [Kaggle CLI](kaggle-cli.md#4-loopres-和-moe)。
 
 ### 共同起點、資料與對照
 
@@ -59,7 +59,7 @@ LoopRes 的配對評估會讀回全量權重，與原始底模使用同一份評
 
 **殘差怎麼接？** 每個核心子層把前段輸出、上一輪的 A/B、本輪已完成的區塊和目前區塊中已累加的輸出作為加權來源。以第二輪 B 為例，它直接讀前段、第一輪 A/B、第二輪 A；它的第一個 Attention 算完後，B 自己的部分和才加入。第三輪讀第二輪，但不直接讀第一輪（`W=1`）。最後讀出加權混合前段、第 2 輪和第 3 輪的 A/B，再送到尾段；不是第四輪。見 [LoopRes §2.4](https://arxiv.org/html/2611.31094v3#S2.SS4)。
 
-現行訓練與生成用 `use_cache=False`；支援 CPU／CUDA 全量 CPT/SFT；CUDA 可在迴圈之外雙卡切分。CPT/SFT 可選用[遞迴 MTP](mtp.zh-TW.md)。暫不支援 TPU、RL 或量化匯出。品質用未見繁中、多條件推理與多輪更正實測。
+訓練仍用 `use_cache=False`。未量化生成則為 48 次邏輯訪問分別保留歷史：12 份 KV、36 份卷積與遞迴狀態。首輪處理完整 prompt，之後只執行新增 token；跨輪殘差仍是同一 token 內的讀取。支援 CPU／CUDA 全量 CPT/SFT；CUDA 可在迴圈之外雙卡切分。CPT/SFT 可選用[遞迴 MTP](mtp.zh-TW.md)。暫不支援 TPU、RL 或量化匯出。品質用未見繁中、多條件推理與多輪更正實測。
 
 ### 05B MoE：先驗證任務分工，再替換部分 FFN
 

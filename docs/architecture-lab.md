@@ -43,7 +43,7 @@ python3 -m evaluation.sft --device cuda --full-run runs/arch-loopres-smoke --out
 python3 -m evaluation.sft --device cuda --adapter runs/arch-moe-smoke/adapter --output runs/arch-moe-eval
 ```
 
-Paired LoopRes evaluation reloads the full checkpoint and uses the same examples as the base model. Generation caches are disabled for both. This is not a deployment-speed test. See the [Kaggle quick reference](kaggle-quick-reference.md#loop).
+Paired LoopRes evaluation reloads the full checkpoint and uses the same examples as the base model. Both use generation caches by default. This is not a deployment-speed test. See the [Kaggle quick reference](kaggle-quick-reference.md#loop).
 
 ### Shared starting point, data and controls
 
@@ -58,7 +58,7 @@ Paired LoopRes evaluation reloads the full checkpoint and uses the same examples
 
 **How do the residual connections work?** Each sublayer reads a learned mixture of the prelude, A/B from the prior pass, completed blocks from the current pass and the current block's partial sum. For example, block B in pass 2 reads the prelude, A/B from pass 1 and A from pass 2. Its own partial sum becomes available after that block's first attention sublayer. Pass 3 has no direct connection to pass 1 (`W=1`). The final readout combines the prelude and both blocks from passes 2 and 3 before the coda; it is not a fourth pass. See [LoopRes §2.4](https://arxiv.org/html/2611.31094v3#S2.SS4).
 
-Current training and generation use `use_cache=False`. CPU/CUDA full CPT/SFT are supported, including CUDA layer splitting outside the recurrent core. [Recurrent MTP](mtp.md) is optional in CPT/SFT. TPU, RL and quantized export are not supported. Measure quality on unseen Traditional Chinese, multi-condition reasoning and cross-turn corrections.
+Training still uses `use_cache=False`. For unquantized generation, the 48 logical visits each keep their own history: 12 KV caches and 36 convolution/recurrent states. Only unprocessed tokens go through the 48 visits after prefill; depth-residual reads are local to each token. CPU/CUDA full CPT/SFT are supported, including CUDA layer splitting outside the recurrent core. [Recurrent MTP](mtp.md) is optional in CPT/SFT. TPU, RL and quantized export are not supported. Measure quality on unseen Traditional Chinese, multi-condition reasoning and cross-turn corrections.
 
 ### 05B MoE: validate task specialization before replacing FFNs
 

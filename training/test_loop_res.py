@@ -131,10 +131,16 @@ class LoopResTests(unittest.TestCase):
             name = 'dense' if lm.model is dense else 'loopres'
             calls[name].append((kwargs['input_ids'].shape[-1], kwargs.get('use_cache')))
 
-        args = SimpleNamespace(dense_cache=True, new_tokens=3, warmup=1, repeats=2)
+        args = SimpleNamespace(dense_cache=True, loopres_cache=True, new_tokens=3, warmup=1, repeats=2)
         with model.register_forward_pre_hook(record, with_kwargs=True):
             row = compare(torch, model, {'dense': dense, 'loopres': loopres}, ids, args)
         self.assertEqual(calls['dense'], [(5, True), (1, True), (1, True)] * 3)
+        self.assertEqual(calls['loopres'], [(5, True), (1, True), (1, True)] * 3)
+        calls['loopres'].clear()
+        args.loopres_cache = False
+        with model.register_forward_pre_hook(record, with_kwargs=True):
+            off = compare(torch, model, {'dense': dense, 'loopres': loopres}, ids, args)
+        self.assertFalse(off['loopres']['use_cache'])
         self.assertEqual(calls['loopres'], [(5, False), (6, False), (7, False)] * 3)
         self.assertIs(model.model, dense)
         self.assertEqual(row['new_tokens_per_sequence'], 3)
@@ -144,6 +150,68 @@ class LoopResTests(unittest.TestCase):
             for sample in row[name]['samples']:
                 self.assertAlmostEqual(sample['total_ms'], sample['ttft_ms'] + sample['decode_ms'])
                 self.assertGreater(sample['decode_ms'], 0)
+
+    def test_cached_logits_equal_reference_and_keep_each_logical_visit_separate(self):
+        import torch
+
+        from . import qwen
+        from .architecture import apply_architecture
+        from .loop_cache import LoopResCache
+
+        ids = torch.tensor([[3, 5, 13, 34, 25, 18, 42, 31], [0, 0, 9, 11, 24, 39, 31, 19]])
+        mask = (ids != 0).long()
+        pos = (mask.cumsum(-1) - 1).clamp_min(0)
+        for backend in ('eager', 'sdpa'):
+            model = qwen.load_model(str(self.model), dtype=torch.float32, attention_backend=backend)
+            apply_architecture(model, 'loopres').eval()
+            with torch.inference_mode():
+                # Use actual teacher-forced input at each continuation. Including
+                # a >1 token chunk tests offset/mask handling beyond greedy decode.
+                for explicit_positions in (True, False):
+                    def forward(start, end, cache=None, use_cache=True):
+                        return model(input_ids=ids[:, start:end], attention_mask=mask[:, :end],
+                                     position_ids=pos[:, start:end] if explicit_positions else None,
+                                     cache=cache, use_cache=use_cache)
+
+                    expected = forward(0, 8, use_cache=False)
+                    self.assertIsNone(expected.cache)
+                    first = forward(0, 4)
+                    cache = first.cache
+                    self.assertIsInstance(cache, LoopResCache)
+                    self.assertEqual(len(cache), 48)
+                    self.assertEqual(sum(cache.is_linear), 36)
+                    self.assertEqual(cache.get_seq_length(), 4)
+                    one = forward(4, 5, cache)
+                    self.assertEqual(cache.get_seq_length(), 5)
+                    last = forward(5, 8, cache)
+                    self.assertIs(last.cache, cache)
+                    self.assertEqual(cache.get_seq_length(), 8)
+                    self.assertTrue(all(int(cache.get_seq_length(slot)) == 8 for slot in range(48)))
+                    actual = torch.cat([first.logits, one.logits, last.logits], dim=1)
+                    torch.testing.assert_close(actual[mask.bool()], expected.logits[mask.bool()],
+                                               atol=8e-6, rtol=1e-4)
+                    for physical in (6, 7, 8, 15):  # DeltaNet and Full Attention
+                        memories = [
+                            cache.get_recurrent_state(slot) if cache.is_linear[slot] else cache.layers[slot].keys
+                            for slot in (physical, physical + 12, physical + 24)
+                        ]
+                        self.assertEqual(len({memory.data_ptr() for memory in memories}), 3)
+                        self.assertFalse(torch.equal(memories[0], memories[-1]))
+
+                # The public generate path supplies its own fresh native cache
+                # placeholder. It must switch to one logical cache per request.
+                prompt, padding = ids[:, :4], mask[:, :4]
+                opts = dict(attention_mask=padding, do_sample=False, max_new_tokens=4,
+                            eos_token_id=None, pad_token_id=0)
+                for beams in (1, 2):
+                    reference = model.generate(prompt, use_cache=False, num_beams=beams, **opts)
+                    for _ in range(2):
+                        out = model.generate(prompt, use_cache=True, num_beams=beams,
+                                             return_dict_in_generate=True, **opts)
+                        self.assertIsInstance(out.cache, LoopResCache)
+                        self.assertTrue(torch.equal(out.sequences, reference))
+                with self.assertRaisesRegex(ValueError, 'its own dynamic cache'):
+                    model.generate(prompt, use_cache=True, cache_implementation='static', **opts)
 
     def test_generation_benchmark_cli_reports_generated_tokens(self):
         import json
@@ -164,7 +232,7 @@ class LoopResTests(unittest.TestCase):
         row, = json.loads(out.read_text(encoding='utf-8'))['results']
         self.assertEqual((row['batch_size'], row['prompt_tokens'], row['new_tokens_per_sequence']), (2, 5, 3))
         self.assertTrue(row['dense']['use_cache'])
-        self.assertFalse(row['loopres']['use_cache'])
+        self.assertTrue(row['loopres']['use_cache'])
         for name in ('dense', 'loopres'):
             stats = row[name]
             self.assertAlmostEqual(stats['generated_tokens_per_second'], 6000 / stats['median_total_ms'])
@@ -243,7 +311,7 @@ class LoopResTests(unittest.TestCase):
         with torch.no_grad():
             changed = core(torch.tensor([[5, 13, 41, 19]]), use_cache=False).logits
         torch.testing.assert_close(out[:, :-1], changed[:, :-1])
-        with self.assertRaisesRegex(ValueError, 'use_cache=False'):
+        with self.assertRaisesRegex(ValueError, 'gradients disabled'):
             core(ids, use_cache=True)
 
     def test_split_planner_never_cuts_the_recurrent_core(self):
@@ -310,10 +378,10 @@ class LoopResTests(unittest.TestCase):
                          lineage.snapshot(str(self.model)))
         engine = HFEngine(SimpleNamespace(model=str(self.model), revision=None, adapter=None,
                                           full_run=sft, device='cpu'))
-        self.assertFalse(engine.use_cache)
+        self.assertTrue(engine.use_cache)
         engine.select_experiment_variant('full')
         ids = torch.tensor([[5, 13, 41, 17]])
         with torch.no_grad():
             result = engine.model.generate(ids, attention_mask=torch.ones_like(ids), do_sample=False,
-                                           use_cache=False, max_new_tokens=1)
-        self.assertEqual(result.shape, (1, 5))
+                                           use_cache=True, max_new_tokens=3)
+        self.assertEqual(result.shape, (1, 7))
