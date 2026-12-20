@@ -32,13 +32,24 @@ cd lai
 
 #### A. 用預先編譯好的 wheel 安裝
 
-把 `.whl` 和同名的 `.whl.json` 放到 Lai 目錄下的 `wheelhouse/`。`--causal-wheel` 要指定一個 `.whl` **檔案**，不是目錄，也不是 JSON。若目錄裡只有一個 causal-conv1d wheel，可直接用這條指令：
+**已有 wheel：** 把 `.whl` 和同名的 `.whl.json` 放到 Lai 目錄下的 `wheelhouse/`。`--causal-wheel` 要指定一個 `.whl` **檔案**，不是目錄，也不是 JSON。若目錄裡只有一個 causal-conv1d wheel，可直接用這條指令：
 
 ```bash
 bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
 如果目錄裡有多個版本，請改填要用的確切檔名。安裝會沿用這顆 wheel，不會重新編譯 causal-conv1d；其他依賴照常下載。
+
+<a id="build-causal-wheel"></a>
+**還沒有 wheel、想先編譯：**
+
+在編譯機的 Lai 目錄，啟用與訓練機相符的 Python 和 CUDA PyTorch 環境，並確認有相容的 `nvcc` 和 C++ 編譯器。編譯機不用先跑完整 Lai 安裝。
+
+```bash
+python -m training.build_causal_conv1d_wheel --output wheelhouse
+```
+
+把匯出的 `.whl` 和 `.whl.json` 一起存到持久磁碟或其他不會隨工作階段清除的儲存空間。JSON 有 Python、PyTorch、CUDA、C++ ABI 和檔案雜湊，可用來核對環境及檔案。把兩個檔案複製到訓練機的 `wheelhouse/`，再執行上面的 `--causal-wheel` 安裝指令。
 
 #### B. 沒有 wheel，直接安裝
 
@@ -61,17 +72,6 @@ source .venv/bin/activate && ./lai doctor
 **Kaggle Notebook：** 把 `cd lai`、你選的安裝指令和上面的檢查放在同一個 `%%bash` cell。不同的 `!` 行不會保留 `cd`、`source` 或 `export PATH` 的狀態；若 uv 是在另一個 cell 裝的，在安裝用的 cell 裡再執行一次上面的 `export PATH`。
 
 換了終端機，回 Lai 目錄重新執行 `source .venv/bin/activate` 即可，不用重裝。若你用的是已裝好 CUDA PyTorch 的環境，見[用 `./lai setup` 安裝](docs/attention.zh-TW.md#預先編譯與匯出-causal-conv1d-wheel)。
-
-<a id="build-causal-wheel"></a>
-#### 如果想在另一台機器先編譯
-
-在編譯機的 Lai 目錄，啟用與訓練機相符的 Python 和 CUDA PyTorch 環境，並確認有相容的 `nvcc` 和 C++ 編譯器。編譯機不用先跑完整 Lai 安裝。
-
-```bash
-python -m training.build_causal_conv1d_wheel --output wheelhouse
-```
-
-把匯出的 `.whl` 和 `.whl.json` 一起存到持久磁碟或其他不會隨工作階段清除的儲存空間。JSON 有 Python、PyTorch、CUDA、C++ ABI 和檔案雜湊，可用來核對環境及檔案。準備好後，把兩個檔案複製到訓練機的 `wheelhouse/`，從 A 開始。
 
 **選用：自動備份到 Hugging Face。** 先建立私人模型 repo，用有寫入權限的帳號／token 登入，再在同一個 shell 設一次目的地：
 
