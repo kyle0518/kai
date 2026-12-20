@@ -377,8 +377,8 @@ class EntryTests(unittest.TestCase):
               redirect_stdout(stdout), redirect_stderr(stderr)):
             runtime.doctor([])
         display = stderr.getvalue()
-        self.assertIn('2/2 GPUs | [OK] All GPU probes finished.', display)
-        self.assertIn('2/2 packages | [OK] All pinned versions match.', display)
+        self.assertRegex(display, r'2/2 GPUs\s+100% \| \[OK\] All GPU probes finished\.')
+        self.assertRegex(display, r'2/2 packages\s+100% \| \[OK\] All pinned versions match\.')
         self.assertIn('Doctor [4/4] Training imports | [OK] Training packages imported.', display)
         self.assertNotIn('Checking fixture-', display)
         self.assertNotIn('\x1b', display)

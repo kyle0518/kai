@@ -122,6 +122,34 @@ def run_in_notebook(argv):
         raise subprocess.CalledProcessError(code, argv)
 
 
+class NotebookLine:
+    """One rewriteable stream line for the pseudo-terminal behind a notebook bang command."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.width = 0
+
+    def show(self, line, *, fresh=False):
+        # A carriage return moves to the start; spaces erase the tail of a
+        # shorter update. Unlike ANSI escapes this works in notebook streams.
+        start = '\r' if self.width else '\n' if fresh else ''
+        self.width = max(self.width, len(line))
+        self.stream.write(start + line.ljust(self.width))
+        self.stream.flush()
+
+    def clear(self):
+        if self.width:
+            self.stream.write('\r' + ' ' * self.width + '\r')
+            self.stream.flush()
+            self.width = 0
+
+    def commit(self):
+        if self.width:
+            self.stream.write('\n')
+            self.stream.flush()
+            self.width = 0
+
+
 class ProgressStyle:
     def __init__(self, stream, *, color=False):
         self.color = color and 'NO_COLOR' not in os.environ
@@ -139,6 +167,11 @@ class ProgressStyle:
         filled = round(width * min(1., max(0., ratio)))
         plain = self.blocks[0] * filled + self.blocks[1] * (width - filled)
         return plain, self.accent(plain)
+
+    def meter(self, label, ratio, done, total, units='', *, columns=None):
+        plain, colored = self.bar(ratio, columns)
+        counter = self.counter(ratio, done, total, units)
+        return f'{label} [{plain}] {counter}', f'{label} [{colored}] {counter}'
 
     @staticmethod
     def counter(ratio, done, total, units=''):
@@ -159,18 +192,19 @@ class CommandProgress:
         # to stdout, where the final report will overwrite it. A plain pipe
         # should not receive cursor-control characters, even in a notebook.
         shell_stream = sys.stdout if stream is None else stream
-        self.notebook_row = (transient and shell and getattr(shell_stream, 'isatty', lambda: False)())
-        if self.notebook_row:
+        self.notebook_row = (NotebookLine(shell_stream)
+                             if transient and shell and getattr(shell_stream, 'isatty', lambda: False)()
+                             else None)
+        if self.notebook_row is not None:
             self.stream = shell_stream
         self.live = (enabled and not self.notebook and not shell
                      and self.stream.isatty() and os.environ.get('TERM') != 'dumb')
-        self.animated = self.live or self.notebook or self.notebook_row
+        self.animated = self.live or self.notebook or self.notebook_row is not None
         self.style = ProgressStyle(self.stream, color=self.live)
         self.command = command
         self.stages = stages
         self.label = self.short_label = command
         self.active = False
-        self.row_width = 0
         self.transient = enabled and transient
         self.milestones = [] if self.transient and not self.notebook else None
 
@@ -193,12 +227,10 @@ class CommandProgress:
             progress_update(self.stream, self.view, self.command.lower(), '')
 
     def clear(self):
-        if self.active:
-            if self.notebook_row:
-                self.stream.write('\r' + ' ' * self.row_width + '\r')
-                self.row_width = 0
-            else:
-                self.stream.write('\r\x1b[2K')
+        if self.notebook_row is not None:
+            self.notebook_row.clear()
+        elif self.active:
+            self.stream.write('\r\x1b[2K')
             self.stream.flush()
             self.active = False
 
@@ -213,19 +245,14 @@ class CommandProgress:
         line = self._line(detail, count, columns)
         if self.notebook:
             progress_update(self.stream, self.view, self.command.lower(), line)
-        elif self.live or self.notebook_row:
+        elif self.notebook_row is not None:
+            self.notebook_row.show(line, fresh=True)
+        elif self.live:
             if len(line) >= columns:
                 line = self._line(detail, count, columns, compact=True)
             if len(line) >= columns:
                 line = line[:max(0, columns - 4)] + '...'
-            if self.notebook_row:
-                # Carriage returns and padding work in notebook stream output
-                # without ANSI cursor escapes. Start on our own line so an
-                # earlier print without a newline cannot be overwritten.
-                self.row_width = max(self.row_width, len(line))
-                self.stream.write(('\r' if self.active else '\n') + line.ljust(self.row_width))
-            else:
-                self.stream.write('\r\x1b[2K' + self.style.accent(line))
+            self.stream.write('\r\x1b[2K' + self.style.accent(line))
             self.stream.flush()
             self.active = True
         elif not self.transient:
@@ -252,14 +279,12 @@ class CommandProgress:
         self.label = f'{self.short_label} {name}'
 
     def _line(self, detail, count, columns, *, compact=False):
-        parts = [self.short_label if compact else self.label]
+        label = self.short_label if compact else self.label
         if count is not None:
             done, total, units = count
             if total > 0:
-                graphic, _ = self.style.bar(done / total, 50 if compact else columns)
-                parts.append(f'[{graphic}] {done}/{total} {units}')
-        parts.append(detail)
-        return ' | '.join(parts)
+                label, _ = self.style.meter(label, done / total, done, total, units, columns=50 if compact else columns)
+        return f'{label} | {detail}'
 
     def _columns(self):
         if self.live:
@@ -267,4 +292,4 @@ class CommandProgress:
                 return os.get_terminal_size(self.stream.fileno()).columns or 80
             except (AttributeError, OSError, ValueError):
                 pass
-        return 80
+        return None if self.notebook or self.notebook_row is not None else 100

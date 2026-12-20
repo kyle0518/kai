@@ -73,10 +73,8 @@ class DataProgress:
         if self.total:
             ratio = min(self.current / self.total, 1.0 if final else .99)
             columns = get_terminal_size((100, 24)).columns if self.live else None
-            _, bar = self.style.bar(ratio, columns)
             units = '' if self.unit == 'bytes' else self.unit
-            detail = self.style.counter(ratio, done, amount(self.total, self.unit), units)
-            line = f'{self.label} [{bar}] {detail}'
+            _, line = self.style.meter(self.label, ratio, done, amount(self.total, self.unit), units, columns=columns)
         else:
             line = f'{self.label}  {done}' + (f' {self.unit}' if self.unit != 'bytes' else '')
             if final:

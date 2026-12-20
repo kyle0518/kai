@@ -8,7 +8,7 @@ from shutil import get_terminal_size
 import sys
 from time import monotonic
 
-from .progress_style import ProgressStyle, notebook_events, notebook_shell, notebook_view, progress_update
+from .progress_style import NotebookLine, ProgressStyle, notebook_events, notebook_shell, notebook_view, progress_update
 
 
 def option(flags, name):
@@ -57,6 +57,10 @@ class TerminalProgress:
         self.view = None if notebook_events() else notebook_view(stream)
         self.notebook = self.view is not None or notebook_events()
         self.notebook_child = not self.notebook and notebook_shell()
+        self.notebook_row = (NotebookLine(stream)
+                             if self.notebook_child and getattr(stream, 'isatty', lambda: False)()
+                             else None)
+        self.notebook_live = self.notebook or self.notebook_row is not None
         self.last_snapshot = None
         self.animated = not (self.notebook or self.notebook_child) and (
             bool(getattr(stream, 'isatty', lambda: False)()) if live is None else live)
@@ -83,6 +87,8 @@ class TerminalProgress:
         self.stream.flush()
 
     def end_line(self):
+        if self.notebook_row is not None:
+            self.notebook_row.commit()
         if self.live:
             self.stream.write('\n')
             self.live = False
@@ -97,6 +103,8 @@ class TerminalProgress:
         self.flush()
 
     def static(self, line):
+        if self.notebook_row is not None:
+            self.notebook_row.clear()
         self.end_line()
         self.stream.write(line + '\n')
 
@@ -105,17 +113,21 @@ class TerminalProgress:
         tag = self.style.accent(tag)
         self.static(f'  {tag}  {text}')
 
+    def show_notebook(self, line, *, fresh=False):
+        if self.notebook_row is not None:
+            self.notebook_row.show(line, fresh=fresh)
+        else:
+            progress_update(self.stream, self.view, 'training', line)
+
     def phase(self, label, step=None):
-        if self.notebook:
+        if self.notebook_live:
             limit = self.bounds() if type(step) is int else None
             if limit:
                 ratio = min(1., max(0., step / limit))
-                bar, _ = self.style.bar(ratio)
-                counter = self.style.counter(ratio, f'{step:,}', f'{limit:,}', 'updates')
-                line = f'  {self.stage} [{bar}] {counter}{self.separator}{label}'
+                line, _ = self.style.meter(f'  {self.stage}', ratio, f'{step:,}', f'{limit:,}', 'updates')
             else:
-                line = f'  {self.stage}{self.separator}{label}'
-            progress_update(self.stream, self.view, 'training', line)
+                line = f'  {self.stage}'
+            self.show_notebook(line + self.separator + label, fresh=step is None)
         else:
             self.section('Status', label)
             self.stream.flush()
@@ -190,15 +202,15 @@ class TerminalProgress:
             loss = number(row['validation_loss'], '.4f')
             self.section('Validate', f'initial validation loss {loss}  |  starting at step {step:,}')
 
-        if self.notebook:
+        if self.notebook_live:
             self.phase('Training', step)
 
     def summary(self, row, step):
-        if self.notebook and self.last_progress is not None:
+        if self.notebook_live and self.last_progress is not None:
             old = self.separator + 'saving and validating'
             if old in self.last_progress:
-                progress_update(self.stream, self.view, 'training',
-                                self.last_progress.replace(old, self.separator + 'complete', 1))
+                self.show_notebook(self.last_progress.replace(old, self.separator + 'complete', 1))
+                self.end_line()
         cells = [f'{self.stage} finished at step {step:,}']
         if isinstance(row.get('validation_after'), dict):
             before = number((row.get('validation_before') or {}).get('exact'), '.1%')
@@ -270,13 +282,14 @@ class TerminalProgress:
         limit = self.bounds()
         width = max(26, get_terminal_size(fallback=(100, 24)).columns - 1) if self.animated else None
         ratio = min(1., max(0., step / limit)) if limit else 0.
-        bar, colored = self.style.bar(ratio, width)
-        counter = self.style.counter(ratio, f'{step:,}', f'{limit:,}') if limit else f'step {step:,}'
-        if limit and (width is None or width >= len(counter) + len(bar) + len(self.stage) + 6):
-            plain = f'  {self.stage} [{bar}] {counter}'
-            rendered = f'  {self.stage} [{colored}] {counter}'
+        if limit:
+            plain, rendered = self.style.meter(f'  {self.stage}', ratio, f'{step:,}', f'{limit:,}', 'updates',
+                                               columns=width)
+            if width is not None and len(plain) > width:
+                counter = self.style.counter(ratio, f'{step:,}', f'{limit:,}')
+                plain = rendered = f'  {self.stage}  {counter}'
         else:
-            plain = rendered = f'  {self.stage}  {counter}'
+            plain = rendered = f'  {self.stage}  step {step:,}'
         extras = []
         loss = row.get('loss', row.get('policy_loss'))
         if numeric(loss):
@@ -308,17 +321,23 @@ class TerminalProgress:
             if width is None or len(plain) + len(item) <= width:
                 plain += item
                 rendered += item
-        if self.notebook:
+        if self.notebook_live:
+            if self.notebook_row is not None:
+                now = monotonic()
+                if (self.last_snapshot is not None and now - self.last_snapshot < .15
+                        and (not limit or step < limit)):
+                    return
+                self.last_snapshot = now
             self.last_progress = rendered
-            progress_update(self.stream, self.view, 'training', rendered)
+            self.show_notebook(rendered)
         elif self.animated:
             self.clear()
             self.stream.write(rendered)
             self.live = True
             self.stream.flush()
         else:
-            # Kaggle/Jupyter ! commands stream plain text. Keep it readable
-            # without relying on carriage return or flooding the output cell.
+            # A redirected notebook stream cannot be rewritten. Keep
+            # occasional readable snapshots without cursor controls.
             if self.notebook_child:
                 now = monotonic()
                 if (self.last_snapshot is not None and now - self.last_snapshot < 2.
@@ -347,7 +366,7 @@ def training_display(stage, flags, *, preflight=False):
     live = (not distributed and os.environ.get('TERM', '') != 'dumb'
             and bool(getattr(sys.stdout, 'isatty', lambda: False)()))
     display = TerminalProgress(sys.stdout, stage, output, live=live)
-    if display.notebook and '--dry-run' not in flags:
+    if display.notebook_live and '--dry-run' not in flags:
         display.phase('Preparing data and model')
     else:
         display.section(stage.upper(), 'checking data before training' if '--dry-run' in flags

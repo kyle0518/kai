@@ -136,14 +136,28 @@ class ProgressTests(unittest.TestCase):
                                                            'KAGGLE_KERNEL_RUN_TYPE': 'Interactive'})
         self.assertIn('FSDP2 x2', out)
         self.assertNotIn('DDP x2', out)
-        self.assertIn('60/100', out)
-        self.assertIn('100/100', out)
+        self.assertIn('60/100 updates', out)
+        self.assertIn('100/100 updates', out)
+        self.assertIn('\r', out)
         self.assertNotIn('\x1b', out)
-        self.assertNotIn('\r', out)
         self.assertNotIn(NOTEBOOK_PREFIX, out)
 
-    def test_notebook_shell_limits_only_intermediate_updates(self):
-        out = FakeTerminal()
+        # Simulate a notebook replacing characters after each carriage return.
+        visible = []
+        for raw_line in out.split('\n'):
+            line = ''
+            for frame in raw_line.split('\r'):
+                line = frame + line[len(frame):]
+            visible.append(line.rstrip())
+        meters = [line for line in visible if line.startswith('  CPT [')]
+        self.assertEqual(len(meters), 1)
+        self.assertIn('[━━━━━━━━━━━━━━━━] 100/100 updates  100%', meters[0])
+        self.assertIn('complete', meters[0])
+        self.assertIn('VRAM 2.0 GiB', meters[0])
+        self.assertTrue(any('1,000 tokens this run' in line for line in visible))
+
+    def test_redirected_notebook_limits_only_intermediate_updates(self):
+        out = io.StringIO()
         with (patch.dict(os.environ, {'JPY_PARENT_PID': '123'}, clear=True),
               patch.object(progress, 'monotonic', side_effect=[0., .01, .02, 4.])):
             display = progress.TerminalProgress(out, 'cpt', self.run)

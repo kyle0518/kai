@@ -43,7 +43,7 @@ from training.progress_style import run_in_notebook
 run_in_notebook([".venv/bin/python", "lai", "plan", "cpt", "--data", "data/cpt"])
 ```
 
-這也適用於 `doctor` 和 `train`；FSDP2／DDP 只由 rank 0 發送進度。在 Notebook 用 `!./lai train …` 會輸出不含 ANSI 控制碼的進度文字。用 `--log-format json` 保留原始訓練日誌，`metrics.jsonl` 不受進度顯示影響。
+這也適用於 `doctor` 和 `train`；FSDP2／DDP 只由 rank 0 發送進度。Notebook 的 `!./lai train …` 會原地更新一列，條形、完成數和百分比與 `clean` 一致，並保留訓練指標和最終摘要。若將輸出重導向，則改用間隔顯示的純文字進度。用 `--log-format json` 保留原始訓練日誌，`metrics.jsonl` 不受進度顯示影響。
 
 要開始新的全量 CPT／SFT，可用 `plan` 給的指令；手動執行時請指定底模和輸出路徑。若輸出目錄已存在，新訓練會另外建立 `run-NNNN/` 子目錄。接上一階段或續訓時，請保留原本的模型來源。 若在 DDP／FSDP2 沿用輸出目錄，請讓 Lai 啟動各進程；直接用 `torchrun` 時，請傳入尚未使用的輸出路徑。
 
