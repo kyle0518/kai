@@ -43,7 +43,7 @@ from training.progress_style import run_in_notebook
 run_in_notebook([".venv/bin/python", "lai", "plan", "cpt", "--data", "data/cpt"])
 ```
 
-The same wrapper supports `doctor` and `train`, including FSDP2 / DDP (rank 0 supplies progress). `!./lai train …` updates one progress bar in place, like the bar for `clean`: a count and percentage, with training metrics alongside it and a separate final summary. Redirected notebook output uses occasional plain-text snapshots. Use `--log-format json` for raw training logs. `metrics.jsonl` is unaffected.
+The same wrapper supports `doctor` and `train`, including FSDP2 / DDP (rank 0 supplies progress). In a terminal or a Notebook shell cell, `clean`, `prepare`, and `train` use the same live bar format: stage, count, and percentage. Training labels the bar `CPT | Training` (or the selected stage) and retains metrics and a final summary. Redirected notebook output uses occasional plain-text snapshots. Use `--log-format json` for raw training logs. `metrics.jsonl` is unaffected.
 
 For a fresh full-weight CPT or SFT run, copy the planner's command. If you build the command yourself, specify a model and an output path. If the output directory already exists, a fresh run uses a new `run-NNNN/` child. When resuming or starting from an earlier stage, keep the recorded model source. To reuse an existing output with DDP or FSDP2, let Lai launch the workers. With an external `torchrun`, pass an unused output path.
 

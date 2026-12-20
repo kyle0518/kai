@@ -50,6 +50,7 @@ class TerminalProgress:
     def __init__(self, stream, stage, output=None, *, live=None):
         self.stream = stream
         self.stage = stage.upper()
+        self.label = f'{self.stage} | Training'
         self.output = Path(output) if output else None
         self.run = {}
         self.buffer = ''
@@ -124,9 +125,9 @@ class TerminalProgress:
             limit = self.bounds() if type(step) is int else None
             if limit:
                 ratio = min(1., max(0., step / limit))
-                line, _ = self.style.meter(f'  {self.stage}', ratio, f'{step:,}', f'{limit:,}', 'updates')
+                line, _ = self.style.meter(self.label, ratio, f'{step:,}', f'{limit:,}', 'updates')
             else:
-                line = f'  {self.stage}'
+                line = self.label
             self.show_notebook(line + self.separator + label, fresh=step is None)
         else:
             self.section('Status', label)
@@ -283,13 +284,16 @@ class TerminalProgress:
         width = max(26, get_terminal_size(fallback=(100, 24)).columns - 1) if self.animated else None
         ratio = min(1., max(0., step / limit)) if limit else 0.
         if limit:
-            plain, rendered = self.style.meter(f'  {self.stage}', ratio, f'{step:,}', f'{limit:,}', 'updates',
+            plain, rendered = self.style.meter(self.label, ratio, f'{step:,}', f'{limit:,}', 'updates',
                                                columns=width)
             if width is not None and len(plain) > width:
-                counter = self.style.counter(ratio, f'{step:,}', f'{limit:,}')
-                plain = rendered = f'  {self.stage}  {counter}'
+                plain, rendered = self.style.meter(self.stage, ratio, f'{step:,}', f'{limit:,}', 'updates',
+                                                   columns=width)
+                if len(plain) > width:
+                    counter = self.style.counter(ratio, f'{step:,}', f'{limit:,}')
+                    plain = rendered = f'{self.stage}  {counter}'
         else:
-            plain = rendered = f'  {self.stage}  step {step:,}'
+            plain = rendered = f'{self.label}  step {step:,}'
         extras = []
         loss = row.get('loss', row.get('policy_loss'))
         if numeric(loss):
@@ -306,14 +310,14 @@ class TerminalProgress:
             seconds = row['seconds']
             self.mean_seconds = seconds if self.mean_seconds is None else (.2 * seconds + .8 * self.mean_seconds)
             extras.append(f'ETA {duration((limit - step) * self.mean_seconds)}')
-        if numeric(row.get('epoch')):
-            extras.append(f'epoch {row["epoch"]:,}')
         peak = row.get('peak_allocated_per_gpu') or [row.get('peak_allocated_bytes')]
         sizes = [size for size in peak if numeric(size)] if isinstance(peak, (list, tuple)) else []
         if sizes:
             extras.append(f'VRAM {max(sizes) / 2**30:.1f} GiB')
         if numeric(row.get('peak_allocated_tpu_bytes')):
             extras.append(f'TPU {row["peak_allocated_tpu_bytes"] / 2**30:.1f} GiB')
+        if numeric(row.get('epoch')):
+            extras.append(f'epoch {row["epoch"]:,}')
         if limit and step >= limit:
             extras.insert(0, 'saving and validating')
         for value in extras:
@@ -363,8 +367,9 @@ def training_display(stage, flags, *, preflight=False):
             or (distributed and rank != '0') or isinstance(sys.stdout, TerminalProgress)):
         yield
         return
-    live = (not distributed and os.environ.get('TERM', '') != 'dumb'
-            and bool(getattr(sys.stdout, 'isatty', lambda: False)()))
+    # The launcher and non-leading ranks were excluded above. The one
+    # visible worker uses the same terminal rules as single-device training.
+    live = (os.environ.get('TERM', '') != 'dumb' and bool(getattr(sys.stdout, 'isatty', lambda: False)()))
     display = TerminalProgress(sys.stdout, stage, output, live=live)
     if display.notebook_live and '--dry-run' not in flags:
         display.phase('Preparing data and model')

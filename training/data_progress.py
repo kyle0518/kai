@@ -4,7 +4,7 @@ from shutil import get_terminal_size
 import sys
 from time import monotonic
 
-from .progress_style import ProgressStyle, notebook_events, notebook_shell, notebook_view, progress_update
+from .progress_style import NotebookLine, ProgressStyle, notebook_events, notebook_shell, notebook_view, progress_update
 
 
 def add_progress_option(parser):
@@ -32,8 +32,10 @@ class DataProgress:
         self.last_update = None
         self.view = notebook_view(self.stream) if enabled and not notebook_events() else None
         self.notebook = self.view is not None or notebook_events()
-        self.live = (enabled and not self.notebook and not notebook_shell() and os.environ.get('TERM', '') != 'dumb'
-                     and bool(getattr(self.stream, 'isatty', lambda: False)()))
+        tty = enabled and not self.notebook and bool(getattr(self.stream, 'isatty', lambda: False)())
+        shell = tty and notebook_shell()
+        self.notebook_row = NotebookLine(self.stream) if shell else None
+        self.live = tty and not shell and os.environ.get('TERM', '') != 'dumb'
         self.style = ProgressStyle(self.stream, color=self.live)
 
     def __enter__(self):
@@ -43,6 +45,8 @@ class DataProgress:
     def __exit__(self, error_type, *_):
         if error_type is None:
             self.render(final=True)
+        elif self.notebook_row is not None:
+            self.emit_notebook(final=True)
         elif self.live:
             self.emit('\n')
 
@@ -66,7 +70,8 @@ class DataProgress:
         if not self.enabled:
             return
         now = self.clock()
-        if not final and self.last_update is not None and now - self.last_update < (.15 if self.live else 2.):
+        interval = .15 if self.live or self.notebook_row is not None else 2.
+        if not final and self.last_update is not None and now - self.last_update < interval:
             return
         self.last_update = now
         done = amount(self.current, self.unit)
@@ -84,8 +89,21 @@ class DataProgress:
                 progress_update(self.stream, self.view, 'prepare', line)
             except (OSError, ValueError):
                 self.enabled = False
+        elif self.notebook_row is not None:
+            self.emit_notebook(line, final=final)
         else:
             self.emit(('\r\x1b[2K' if self.live else '') + line + ('\n' if final or not self.live else ''))
+
+    def emit_notebook(self, line=None, *, final=False):
+        if not self.enabled:
+            return
+        try:
+            if line is not None:
+                self.notebook_row.show(line)
+            if final:
+                self.notebook_row.commit()
+        except (OSError, ValueError):
+            self.enabled = False
 
     def emit(self, text):
         try:

@@ -52,6 +52,20 @@ class ProgressTests(unittest.TestCase):
         self.assertNotIn('100%', out.getvalue())
         self.assertNotIn('\x1b', out.getvalue())
 
+    def test_notebook_shell_rewrites_each_data_phase_in_place(self):
+        out, clock = TTY(), [0.]
+        with patch.dict(os.environ, {'KAGGLE_KERNEL_RUN_TYPE': 'Interactive'}, clear=True):
+            for label, unit in (('Clean | TXT files', 'files'), ('CPT | Verifying train', 'rows')):
+                with DataProgress(label, 4, unit=unit, enabled=True, stream=out, clock=lambda: clock[0]) as meter:
+                    clock[0] += 1
+                    meter.advance(2)
+                    self.assertIn(f'\r{label} [━━━━━━━━────────] 2/4 {unit}  50%', out.getvalue())
+                    meter.advance(2)
+        frames = out.getvalue().split('\n')
+        self.assertEqual(len(frames), 3)
+        self.assertNotIn('\x1b', out.getvalue())
+        self.assertTrue(all('  100%' in line.split('\r')[-1] for line in frames[:2]))
+
     def test_notebook_uses_the_same_visual_bar_without_control_characters(self):
         out, clock = io.StringIO(), [0.]
         with patch.dict(os.environ, LAI_NOTEBOOK_PROGRESS='events'):

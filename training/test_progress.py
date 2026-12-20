@@ -86,7 +86,7 @@ class ProgressTests(unittest.TestCase):
         for stream, env in ((io.StringIO(), None), (FakeTerminal(), {'TERM': 'dumb'})):
             out = self.dispatch(stream, env=env)
             self.assertIn('60/100', out)
-            self.assertIn('CPT [━━', out)
+            self.assertIn('CPT | Training [━━', out)
             self.assertIn('Complete', out)
             self.assertNotIn('\r', out)
             self.assertNotIn('\x1b', out)
@@ -114,11 +114,16 @@ class ProgressTests(unittest.TestCase):
             out = self.dispatch(io.StringIO(), flags, env)
             self.assertEqual([json.loads(line) for line in out.splitlines()], list(self.rows))
 
-    def test_rank_zero_ddp_uses_static_text(self):
-        out = self.dispatch(FakeTerminal(), ('--ddp',), {'RANK': '0', 'LOCAL_RANK': '0'})
+    def test_rank_zero_ddp_uses_the_same_live_meter_as_single_gpu(self):
+        env = {'RANK': '0', 'LOCAL_RANK': '0'}
+        out = self.dispatch(FakeTerminal(), ('--ddp',), env)
         self.assertIn('DDP', out)
-        self.assertIn('60/100', out)
-        self.assertNotIn('\r', out)
+        self.assertIn('CPT | Training [━━━━━━━━━━──────] 60/100 updates  60%', out.replace('\x1b[36m','').replace('\x1b[0m',''))
+        self.assertIn('\r\x1b[2K', out)
+        piped = self.dispatch(io.StringIO(), ('--ddp',), env)
+        self.assertIn('CPT | Training [━━━━━━━━━━──────] 60/100 updates  60%', piped)
+        self.assertNotIn('\r', piped)
+        self.assertNotIn('\x1b', piped)
 
     def test_ddp_launcher_and_nonleading_ranks_add_no_headers(self):
         for args, env in ((['--nproc', '2'], {}), (['--parallelism', 'fsdp2'], {'LAI_NOTEBOOK_PROGRESS': 'events'}),
@@ -149,7 +154,7 @@ class ProgressTests(unittest.TestCase):
             for frame in raw_line.split('\r'):
                 line = frame + line[len(frame):]
             visible.append(line.rstrip())
-        meters = [line for line in visible if line.startswith('  CPT [')]
+        meters = [line for line in visible if line.startswith('CPT | Training [')]
         self.assertEqual(len(meters), 1)
         self.assertIn('[━━━━━━━━━━━━━━━━] 100/100 updates  100%', meters[0])
         self.assertIn('complete', meters[0])
