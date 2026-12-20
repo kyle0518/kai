@@ -12,6 +12,7 @@ import unicodedata
 
 from evaluation.benchmarks.sft import reserved_turns
 from . import prep_workers
+from .data_progress import DataProgress, add_progress_option
 from .zh_tw import HAN, SIMPLIFIED
 
 SEED = Path(__file__).with_name('sft_seed.json')
@@ -129,24 +130,28 @@ def messages(row):
     return result
 
 
-def read_rows(path, limit, seed, source):
+def read_rows(path, limit, seed, source, *, progress=False, label='Read input'):
     """Hash and stream JSONL. Reservoir sampling bounds memory for large source files."""
     h = hashlib.sha256()
     rng = random.Random(seed)
     sampled = []
-    with path.open('rb') as f:
+    with (path.open('rb') as f,
+          DataProgress(label, path.stat().st_size if progress else None,
+                       unit='bytes', enabled=progress) as reading):
         if path.suffix.lower() == '.json':
             raw = f.read()
             h.update(raw)
             rows = json.loads(raw)
             if not isinstance(rows, list):
                 raise ValueError('Expected a JSON array or a .jsonl file')
+            reading.advance(len(raw))
         else:
             rows = f
         count = 0
         for count, raw in enumerate(rows, 1):
             if rows is f:
                 h.update(raw)
+                reading.advance(len(raw))
             if not limit:
                 yield count, raw
             elif count <= limit:
@@ -217,7 +222,8 @@ def checked_lengths(results, length_batch):
             yield line, reason, result, valid
 
 
-def collect(paths, limit, seed, *, tw=False, length_check=None, jobs=None, length_batch=None):
+def collect(paths, limit, seed, *, tw=False, length_check=None, jobs=None, length_batch=None,
+            progress=False):
     sources, kept, counts = [], {}, Counter()
     reserved = Holdout()
     families, blocked = Families(), set()
@@ -226,7 +232,9 @@ def collect(paths, limit, seed, *, tw=False, length_check=None, jobs=None, lengt
         sources.append(source)
         workers = prep_workers.select(jobs, min(path.stat().st_size, limit * 1024) if limit else path.stat().st_size)
         work = partial(screen_dialogue, reserved)
-        results = prep_workers.ordered(work, read_rows(path, limit, seed, source), workers, size_of=raw_size)
+        raw = read_rows(path, limit, seed, source, progress=progress,
+                        label=f'Data | Reading input {index + 1}/{len(paths)}')
+        results = prep_workers.ordered(work, raw, workers, size_of=raw_size)
         for line, reason, result, valid_length in checked_lengths(results, length_batch):
             counts['sampled'] += 1
             if reason:
@@ -292,7 +300,7 @@ def verify_dialogue(reserved, line):
     return uid, row['family_id'], prompts[0]
 
 
-def verify(folder, *, jobs=None):
+def verify(folder, *, jobs=None, progress=False):
     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
     reserved = Holdout()
     if reserved.sha256 != manifest['held_out_sha256']:
@@ -306,11 +314,12 @@ def verify(folder, *, jobs=None):
             raise ValueError('Checksum mismatch: ' + name)
         current_groups, current_starts = set(), set()
         total = 0
-        with path.open(encoding='utf-8') as stream:
+        with (path.open(encoding='utf-8') as stream,
+              DataProgress(f'Data | Verifying {name}', meta['rows'], enabled=progress) as meter):
             work = partial(verify_dialogue, reserved)
             results = prep_workers.ordered(work, stream, prep_workers.select(jobs, path.stat().st_size),
                                            size_of=len)
-            for total, (uid, group, first) in enumerate(results, 1):
+            for total, (uid, group, first) in enumerate(meter.steps(results), 1):
                 if uid in ids:
                     raise ValueError('Invalid, duplicate or held-out example')
                 ids.add(uid)
@@ -327,7 +336,7 @@ def verify(folder, *, jobs=None):
     return manifest
 
 
-def prepare(args):
+def prepare(args, *, progress=False):
     out = args.output
     if out.exists():
         raise FileExistsError('Choose a new output directory: ' + str(out))
@@ -350,7 +359,7 @@ def prepare(args):
 
     rows, manifest = collect(paths, args.sample_size, args.seed,
                              tw=bool(args.tw_instruct), length_batch=length_batch,
-                             jobs=getattr(args, 'jobs', None))
+                             jobs=getattr(args, 'jobs', None), progress=progress)
     if args.max_length:
         manifest['token_budget'] = dict(tokenizer=args.tokenizer, max_length=args.max_length,
                                         revision=qwen.revision_for(args.tokenizer),
@@ -365,14 +374,15 @@ def prepare(args):
         stage.mkdir()
         for name, examples in parts.items():
             path = stage / (name + '.jsonl')
-            with path.open('w', encoding='utf-8') as dest:
-                for row in examples:
+            with (path.open('w', encoding='utf-8') as dest,
+                  DataProgress(f'Data | Writing {name}', len(examples), enabled=progress) as meter):
+                for row in meter.steps(examples):
                     dest.write(json.dumps(row, ensure_ascii=False, separators=(',', ':')) + '\n')
             manifest['files'][name] = dict(rows=len(examples), sha256=file_hash(path),
                                            families=len({row['family_id'] for row in examples}))
         (stage / 'manifest.json').write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-        verify(stage, jobs=getattr(args, 'jobs', None))
+        verify(stage, jobs=getattr(args, 'jobs', None), progress=progress)
         stage.rename(out)
     return manifest
 
@@ -392,6 +402,7 @@ def main(argv=None):
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--validation-fraction', type=float, default=.1, help='fraction of independent families')
     prep_workers.job_count(p)
+    add_progress_option(p)
     args = p.parse_args(argv)
     prep_workers.check_jobs(p, args.jobs)
     if not 0 < args.validation_fraction < 1:
@@ -404,7 +415,8 @@ def main(argv=None):
         p.error('--tw-instruct requires --sample-size and --accept-cc-by-nc-sa-4.0')
     if args.reviewed and not args.input:
         p.error('--reviewed applies only to --input')
-    manifest = verify(args.output, jobs=args.jobs) if args.check else prepare(args)
+    manifest = (verify(args.output, jobs=args.jobs, progress=not args.no_progress) if args.check else
+                prepare(args, progress=not args.no_progress))
     print(json.dumps(dict(counts=manifest['counts'], files=manifest['files']), ensure_ascii=False))
     if manifest['review_required']:
         print('Review candidates.jsonl before preparing training splits. No train files written.')

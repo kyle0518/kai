@@ -1,0 +1,105 @@
+"""Preparation progress is observable without changing datasets or machine output."""
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from . import prepare_stage
+from .data_progress import DataProgress
+
+ENTRY = Path(__file__).resolve().parents[1] / 'lai'
+
+
+class TTY(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class ProgressTests(unittest.TestCase):
+    def test_tty_rewrites_the_line_without_claiming_an_unfinished_phase_is_done(self):
+        out, clock = TTY(), [0.]
+        with patch.dict(os.environ, TERM='xterm'):
+            with DataProgress('Writing rows', 4, enabled=True, stream=out, clock=lambda: clock[0]) as meter:
+                clock[0] = 1.
+                meter.advance(2)
+                self.assertNotIn('100%', out.getvalue())
+                meter.advance(2)
+                self.assertNotIn('100%', out.getvalue())
+        text = out.getvalue()
+        self.assertIn('\r\x1b[2K', text)
+        self.assertIn('50%', text)
+        self.assertEqual(text.count('100%'), 1)
+        self.assertTrue(text.endswith('\n'))
+
+    def test_piped_progress_is_throttled_and_exceptions_do_not_complete_the_bar(self):
+        out, clock = io.StringIO(), [0.]
+        with self.assertRaises(ValueError):
+            with DataProgress('Read', 4, enabled=True, stream=out, clock=lambda: clock[0]) as meter:
+                meter.advance()
+                clock[0] = 3.
+                meter.advance()
+                raise ValueError('test failure')
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn('50%', lines[-1])
+        self.assertNotIn('100%', out.getvalue())
+        self.assertNotIn('\x1b', out.getvalue())
+
+
+class EntryTests(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(TemporaryDirectory(prefix='lai-data-progress ')))
+
+    def command(self, *args):
+        return subprocess.run([sys.executable, str(ENTRY), *args], cwd=self.work,
+                              text=True, capture_output=True, check=True, timeout=25)
+
+    def test_cpt_progress_and_silence_produce_identical_artifacts(self):
+        raw = b''.join(json.dumps(row, ensure_ascii=False).encode() + b'\r\n'
+                       for row in prepare_stage.SEEDS['cpt'])
+        (self.work / 'books.jsonl').write_bytes(raw)
+        opts = ('prepare','cpt','--input','books.jsonl','--jobs','2')
+        shown = self.command(*opts, '--output','shown')
+        quiet = self.command(*opts, '--output','quiet','--no-progress')
+        self.assertEqual(shown.stdout, quiet.stdout)
+        self.assertIsInstance(json.loads(shown.stdout)['counts']['accepted'], int)
+        for part in ('Reading input', 'Writing splits', 'Verifying train', 'Verifying validation'):
+            self.assertIn(part, shown.stderr)
+        self.assertIn('100%', shown.stderr)
+        self.assertNotIn('\x1b', shown.stderr)
+        self.assertEqual(quiet.stderr, '')
+        for name in ('train.jsonl','validation.jsonl','manifest.json'):
+            self.assertEqual((self.work/'shown'/name).read_bytes(), (self.work/'quiet'/name).read_bytes())
+        checked = self.command('prepare','cpt','--check','--output','shown')
+        self.assertIn('Verifying validation', checked.stderr)
+        self.assertEqual(checked.stdout, shown.stdout)
+
+    def test_rl_sft_and_qat_show_prepare_progress(self):
+        for stage in ('rl','sft','qat'):
+            with self.subTest(stage=stage):
+                opts = ('--smoke',) if stage == 'rl' else ()
+                result = self.command('prepare',stage,'--output',stage,*opts)
+                self.assertIn('Writing', result.stderr)
+                self.assertIn('Verifying', result.stderr)
+                self.assertIn('files', json.loads(result.stdout))
+
+    def test_clean_progress_counts_files(self):
+        raw = self.work / 'raw'
+        raw.mkdir()
+        prose = ('清晨的海風穿過窗邊，旅人慢慢走進市場。\n'
+                 '遠處的漁船靠岸，碼頭上的人忙著整理貨物。\n'
+                 '店家把新鮮水果排進木箱，等第一批客人來。\n')
+        for name in ('甲.txt','乙.txt'):
+            (raw / name).write_text(prose, encoding='utf-8')
+        result = self.command('clean','--input','raw','--output','corpus.jsonl')
+        self.assertEqual(json.loads(result.stdout)['documents'], 2)
+        self.assertIn('2/2 files', result.stderr)
+        self.assertIn('100%', result.stderr)
+        check = self.command('clean','--check','--output','corpus.jsonl','--no-progress')
+        self.assertEqual(check.stderr, '')
+        self.assertEqual(json.loads(check.stdout)['documents'], 2)

@@ -14,6 +14,7 @@ from tempfile import NamedTemporaryFile
 import unicodedata
 
 from . import prep_workers
+from .data_progress import DataProgress, add_progress_option
 from .prepare_sft import CONTROL, PRIVATE, digest, file_hash
 from .zh_tw import HAN, SIMPLIFIED
 
@@ -168,7 +169,7 @@ def clean_source(path, *, cache=None, policy=None, **kwargs):
 
 
 def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
-          rules=(), rule_files=(), jobs=None, cache=None):
+          rules=(), rule_files=(), jobs=None, cache=None, progress=False):
     input_dir, output = Path(input_dir), Path(output)
     if not input_dir.is_dir():
         raise FileNotFoundError(f'No such input directory: {input_dir}')
@@ -203,9 +204,10 @@ def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
                    min_paragraphs=min_paragraphs, rules=rules, cache=cache, policy=policy)
     sizes = {path: path.stat().st_size for path in sources}
     workers = min(len(sources), prep_workers.select(jobs, sum(sizes.values())))
-    with output.open('x', encoding='utf-8') as dest:
-        for path, text, counters, verdict in prep_workers.ordered(work, sources, workers,
-                                                                  size_of=sizes.__getitem__, rows=1):
+    results = prep_workers.ordered(work, sources, workers, size_of=sizes.__getitem__, rows=1)
+    with (output.open('x', encoding='utf-8') as dest,
+          DataProgress('Clean | TXT files', len(sources), unit='files', enabled=progress) as meter):
+        for path, text, counters, verdict in meter.steps(results):
             totals.update(counters)
             totals[verdict] += 1
             if verdict != 'accepted':
@@ -263,13 +265,15 @@ def verify_row(min_ratio, rules, raw):
     return row['doc_id'], paragraphs
 
 
-def verify(path, *, min_ratio=0.3, rules=(), jobs=None):
+def verify(path, *, min_ratio=0.3, rules=(), jobs=None, progress=False):
     """Re-check a produced file: no template noise may survive and no document may be empty."""
     path, seen, paragraphs = Path(path), set(), 0
     work = partial(verify_row, min_ratio, rules)
-    with path.open(encoding='utf-8') as stream:
-        for doc, count in prep_workers.ordered(work, stream, prep_workers.select(jobs, path.stat().st_size),
-                                              size_of=len):
+    with (path.open(encoding='utf-8') as stream,
+          DataProgress('Clean | Verifying JSONL', enabled=progress) as meter):
+        results = prep_workers.ordered(work, stream, prep_workers.select(jobs, path.stat().st_size),
+                                       size_of=len)
+        for doc, count in meter.steps(results):
             if doc in seen:
                 raise ValueError(f'Duplicate or unbound document: {doc}')
             seen.add(doc)
@@ -303,6 +307,7 @@ def main(argv=None):
 
     data_cache.add_options(p)
     prep_workers.job_count(p)
+    add_progress_option(p)
     args = p.parse_args(argv)
     prep_workers.check_jobs(p, args.jobs)
     if not args.check and args.input is None:
@@ -317,7 +322,8 @@ def main(argv=None):
         if args.check:
             if not args.output:
                 p.error('--check needs --output')
-            result = verify(args.output, min_ratio=args.min_han_ratio, rules=rules, jobs=args.jobs)
+            result = verify(args.output, min_ratio=args.min_han_ratio, rules=rules,
+                            jobs=args.jobs, progress=not args.no_progress)
             print(json.dumps(result, ensure_ascii=False))
             return result
         if not args.output:
@@ -326,7 +332,8 @@ def main(argv=None):
         report = build(args.input, args.output, min_ratio=args.min_han_ratio,
                        dedup_min=args.dedup_min, min_paragraphs=args.min_paragraphs,
                        rules=rules, rule_files=files, jobs=args.jobs,
-                       cache=cache / 'clean-v1' if cache is not None else None)
+                       cache=cache / 'clean-v1' if cache is not None else None,
+                       progress=not args.no_progress)
     except (ValueError, FileNotFoundError) as exc:
         p.error(str(exc))
     if args.manifest:

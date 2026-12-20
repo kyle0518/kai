@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import unicodedata
 
 from . import prepare_sft as audit, prep_workers
+from .data_progress import DataProgress, add_progress_option
 from .zh_tw import HAN, SIMPLIFIED
 
 SCHEMA = {'cpt': 'lai-cpt-v1', 'rl': 'lai-rlvr-v1'}
@@ -79,13 +80,14 @@ def identity(stage, payload):
     return audit.digest(audit.key(payload['text']))
 
 
-def sample(stage, path, source):
+def sample(stage, path, source, *, progress=False, label='Read input'):
     if path is None:
         rows = SEEDS[stage]
         source.update(sha256=audit.digest(rows), rows=len(rows))
-        yield from enumerate(rows, 1)
+        with DataProgress(label, len(rows), enabled=progress) as meter:
+            yield from meter.steps(enumerate(rows, 1))
     else:
-        yield from audit.read_rows(path, None, 0, source)
+        yield from audit.read_rows(path, None, 0, source, progress=progress, label=label)
 
 
 def screen(stage, reserved, item):
@@ -105,21 +107,23 @@ def screen(stage, reserved, item):
     return line, None, (payload, doc, label, uid, blocked, weight)
 
 
-def spool(stage, inputs, tmp, reserved, jobs=None):
+def spool(stage, inputs, tmp, reserved, jobs=None, *, progress=False):
     # Keep text on disk. Linked documents, aliases, duplicate prompts and declared
     # near-duplicate families cannot bridge the two splits.
     groups, seen, blocked = audit.Families(), {}, set()
     counts, sources, row_weights = Counter(), [], {}
+    paths = inputs or [None]
     with tmp.open('w', encoding='utf-8') as dest:
-        for index, path in enumerate(inputs or [None]):
+        for index, path in enumerate(paths):
             if path and path.suffix.lower() != '.jsonl':
                 raise ValueError('Expected newline-delimited .jsonl input')
             source = {'file': path.name if path else 'synthetic-smoke'}
             sources.append(source)
             work = partial(screen, stage, reserved)
             workers = prep_workers.select(jobs, path.stat().st_size) if path else 1
-            for line, reason, result in prep_workers.ordered(work, sample(stage, path, source),
-                                                           workers, size_of=audit.raw_size):
+            raw = sample(stage, path, source, progress=progress,
+                         label=f'{stage.upper()} | Reading input {index + 1}/{len(paths)}')
+            for line, reason, result in prep_workers.ordered(work, raw, workers, size_of=audit.raw_size):
                 counts['sampled'] += 1
                 if reason:
                     counts[reason] += 1
@@ -164,7 +168,7 @@ def verify_row(stage, reserved, line):
     return uid, row['family_id']
 
 
-def verify(folder, stage, *, previous_ids=(), jobs=None):
+def verify(folder, stage, *, previous_ids=(), jobs=None, progress=False):
     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
     reserved = audit.Holdout()
     if (manifest.get('schema') != SCHEMA[stage] or manifest.get('review_required') is not False
@@ -178,12 +182,14 @@ def verify(folder, stage, *, previous_ids=(), jobs=None):
         if audit.file_hash(file) != metadata['sha256']:
             raise ValueError(f'Checksum mismatch: {split}')
         families = set()
-        with file.open(encoding='utf-8') as stream:
+        with (file.open(encoding='utf-8') as stream,
+              DataProgress(f'{stage.upper()} | Verifying {split}', metadata['rows'],
+                           enabled=progress) as meter):
             n = 0
             work = partial(verify_row, stage, reserved)
             results = prep_workers.ordered(work, stream, prep_workers.select(jobs, file.stat().st_size),
                                            size_of=len)
-            for n, (uid, family) in enumerate(results, 1):
+            for n, (uid, family) in enumerate(meter.steps(results), 1):
                 if uid in ids:
                     raise ValueError('Unexpected fields, duplicate or held-out example')
                 families.add(family)
@@ -238,7 +244,8 @@ def hold_out(groups, weight, *, fraction=None, budget=None, keep=None):
     return chosen, sum(weight.get(g, 0) for g in chosen)
 
 
-def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, budget=None, jobs=None):
+def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, budget=None, jobs=None,
+            progress=False):
     if fraction is not None and not 0 < fraction < 1:
         raise ValueError('Expected 0 < validation fraction < 1')
     if fraction is None and budget is None:
@@ -253,7 +260,7 @@ def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, bu
     with TemporaryDirectory(dir=output.parent, prefix='.lai-split-') as td:
         tmp, folder = Path(td) / 'rows', Path(td) / 'ready'
         folder.mkdir()
-        kept, weight, manifest = spool(stage, inputs, tmp, reserved, jobs)
+        kept, weight, manifest = spool(stage, inputs, tmp, reserved, jobs, progress=progress)
         groups = sorted(set(kept.values()), key=lambda g: audit.digest([seed, g]))
         if len(groups) < 2:
             raise ValueError('Need at least two usable independent families: ' + str(manifest['counts']))
@@ -275,7 +282,8 @@ def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, bu
         counts = Counter()
         with (tmp.open(encoding='utf-8') as rows,
               (folder / 'train.jsonl').open('w', encoding='utf-8') as train,
-              (folder / 'validation.jsonl').open('w', encoding='utf-8') as validation):
+              (folder / 'validation.jsonl').open('w', encoding='utf-8') as validation,
+              DataProgress(f'{stage.upper()} | Writing splits', len(kept), enabled=progress) as meter):
             for line in rows:
                 row = json.loads(line)
                 if row['id'] not in kept:
@@ -284,11 +292,12 @@ def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, bu
                 name, dest = ('validation', validation) if row['family_id'] in held else ('train', train)
                 dest.write(json.dumps(row, ensure_ascii=False) + '\n')
                 counts[name] += 1
+                meter.advance()
         for name in ['train', 'validation']:
             manifest['files'][name] = dict(rows=counts[name], sha256=audit.file_hash(folder / f'{name}.jsonl'))
         (folder / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n',
                                                encoding='utf-8')
-        verify(folder, stage, previous_ids=previous_ids, jobs=jobs)
+        verify(folder, stage, previous_ids=previous_ids, jobs=jobs, progress=progress)
         folder.rename(output)
     return manifest
 
@@ -310,13 +319,15 @@ def main(argv=None):
     p.add_argument('--keep-validation', type=Path,
                    help='verified earlier split whose rows must remain in validation (also with --check)')
     prep_workers.job_count(p)
+    add_progress_option(p)
     args = p.parse_args(argv)
     prep_workers.check_jobs(p, args.jobs)
     budget = None if args.validation_fraction else args.validation_tokens
     prior = previous_validation(args.keep_validation, args.stage) if args.keep_validation else {}
-    manifest = (verify(args.output, args.stage, previous_ids=prior, jobs=args.jobs) if args.check else
+    options = dict(jobs=args.jobs, progress=not args.no_progress)
+    manifest = (verify(args.output, args.stage, previous_ids=prior, **options) if args.check else
                 prepare(args.stage, args.output, args.input, fraction=args.validation_fraction,
-                        seed=args.seed, keep=prior, budget=budget, jobs=args.jobs))
+                        seed=args.seed, keep=prior, budget=budget, **options))
     print(json.dumps({k: manifest[k] for k in ('schema', 'counts', 'files')}, ensure_ascii=False))
 
 
