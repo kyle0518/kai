@@ -14,18 +14,19 @@ With the default `--attention-backend auto`, CUDA training uses SDPA without a s
 ```
 
 <a id="delta-net"></a>
-## Gated DeltaNet: optional local FLA and causal-conv1d
+## Gated DeltaNet: required CUDA dependencies
 
-This path accelerates **linear attention and causal convolution**, not SDPA. By default, `./lai doctor` and CUDA training probe the locally available kernels. If the CUDA forward and backward checks pass, Lai enables them automatically; otherwise it prints why and falls back to the PyTorch reference path. Lai does not install or download kernels automatically. In a supported CUDA environment, keep the pinned PyTorch version and install compatible local packages. Match the causal-conv1d wheel to PyTorch, CUDA and Python. Building from source requires a matching CUDA toolkit, including `nvcc`.
+CUDA setup installs pinned `flash-linear-attention[cuda]` and `causal-conv1d` after PyTorch, without replacing the active PyTorch build. This accelerates linear attention and causal convolution, not full-attention SDPA. CPU and TPU setup do not install these CUDA packages.
 
 ```bash
-torch_backend=$(python -c 'import torch; print("cu" + torch.version.cuda.replace(".", ""))')
-uv pip install --torch-backend="$torch_backend" -r requirements.txt 'flash-linear-attention[cuda]==0.6.2'
-uv pip install setuptools wheel packaging ninja
-uv pip install --no-build-isolation 'causal-conv1d==1.7.0'
-./lai doctor --require-gdn-kernels
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-gdn
+bash training/setup-uv.sh
+source .venv/bin/activate
+./lai doctor
 ```
+
+With an existing CUDA PyTorch environment, use `./lai setup` instead. The installer uses a matching wheel when available. If it must build `causal-conv1d`, install a CUDA toolkit with `nvcc` matching the active PyTorch CUDA build and a compatible C++ compiler. For offline setup, include both packages and their dependencies in a local `--wheelhouse`; use a causal-conv1d wheel built for the same Python, PyTorch, CUDA and C++ ABI.
+
+`doctor` verifies that both packages import and probes their CUDA forward and backward passes on the actual GPUs. Training also probes them before using them. Installed packages are not proof that a device supports every kernel; if a device fails the probe, Lai reports why and uses the PyTorch reference path.
 
 If this run requires the accelerated path, add `--require-gdn-kernels` to fail when any participating GPU does not pass the probe. To compare the reference path, or after a CUDA kernel leaves the current process unable to continue, use `--gdn-kernels off` in a new process. This does not affect SDPA for full attention. DDP ranks probe their own GPUs and choose a common usable path; `--split-model` probes both GPUs. `run.json` records the path, reason and package versions per GPU. Exact resumption requires the same full-attention and GDN settings and package versions.
 

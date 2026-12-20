@@ -38,6 +38,8 @@ def setup(argv):
         try:
             subprocess.run([sys.executable, '-m', 'pip', 'install', *source, '-c', str(constraint),
                             '-r', str(REQ)], check=True)
+            offline = ['--wheelhouse', str(args.wheelhouse)] if args.wheelhouse else []
+            subprocess.run([sys.executable, str(REQ.with_name('gpu_kernels.py')), *offline], check=True)
         except (subprocess.CalledProcessError, OSError) as exc:
             p.exit(1, f'Could not install the training packages with {sys.executable}: {exc}. '
                       f'{UV_SETUP_HINT}\n')
@@ -45,7 +47,7 @@ def setup(argv):
 
 
 def doctor(argv):
-    from . import acceleration
+    from . import acceleration, gpu_kernels
     from .arguments import add_gdn_options
 
     p = argparse.ArgumentParser(prog='lai doctor', description='Check the actual training Python and visible GPUs.')
@@ -64,6 +66,10 @@ def doctor(argv):
         p.exit(1, 'Run doctor once before launching DDP workers.\n')
     if not torch.cuda.is_available():
         p.exit(1, 'CUDA unavailable. Check the NVIDIA driver, PyTorch CUDA build and device visibility.\n')
+    try:
+        gpu_kernels.check_installed()
+    except (RuntimeError, ImportError, OSError) as error:
+        p.exit(1, f'{error}. {UV_SETUP_HINT}\n')
     count = torch.cuda.device_count()
     if count > 1:
         print('Default training uses one GPU. Choose --split-model for two-way layer splitting '

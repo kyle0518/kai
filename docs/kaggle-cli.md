@@ -97,7 +97,7 @@ python3 -m training.kaggle_cli build \
 kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
 ```
 
-範例使用固定快照的 [Qwen3.5-2B 指令版](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc)。完全離線時，另掛載權重及 tokenizer 快照，指定 `--offline --model /kaggle/input/.../snapshot`，再給 `--wheelhouse /kaggle/input/.../wheels` 安裝相容依賴，或加 `--no-install` 使用已裝齊的環境。每份掛載都用對應的 `--dataset-source` 或 `--kernel-source`。要在 CUDA 訓練後一併跑配對評估，build 時加 `--evaluate`。
+範例使用固定快照的 [Qwen3.5-2B 指令版](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc)。完全離線時，另掛載權重及 tokenizer 快照，指定 `--offline --model /kaggle/input/.../snapshot`，再給 `--wheelhouse /kaggle/input/.../wheels` 安裝相容依賴，或加 `--no-install` 使用已裝齊的環境。CUDA 的離線 wheelhouse 或預裝環境也需要[一般 CUDA 必裝套件](attention.zh-TW.md)。每份掛載都用對應的 `--dataset-source` 或 `--kernel-source`。要在 CUDA 訓練後一併跑配對評估，build 時加 `--evaluate`。
 
 ### 續跑
 

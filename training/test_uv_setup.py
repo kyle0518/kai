@@ -21,6 +21,9 @@ class UVSetupTests(unittest.TestCase):
         self.bin = self.root / 'bin'
         self.bin.mkdir()
         self.trace = self.root / 'uv.log'
+        (self.root / 'training/gpu_kernels.py').write_text(
+            'import os, pathlib, sys\nwith pathlib.Path(os.environ["TRACE"]).open("a") as out:\n'
+            '    print("gpu-kernels", *sys.argv[1:], file=out)\n')
         self.fake('uv', """printf '%s\\n' "$*" >> "$TRACE"
 if [ "$1" = venv ]; then "$TEST_PYTHON" -m venv --without-pip "$4"; fi
 """)
@@ -48,7 +51,9 @@ printf '| NVIDIA-SMI 570.00  Driver Version: 570.00   CUDA Version: %s |\\n' "$C
                 result = self.run_setup(driver, *args)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('source .venv/bin/activate', result.stdout)
-                last = self.trace.read_text().splitlines()[-1]
+                calls = self.trace.read_text().splitlines()
+                last = [c for c in calls if c.startswith('pip install')][-1]
+                self.assertEqual(calls[-1], 'gpu-kernels --uv' if backend != 'cpu' else last)
                 self.assertIn(f'--python .venv/bin/python --torch-backend={backend}', last)
                 self.assertTrue(last.endswith('+' + backend))
         self.assertEqual(self.trace.read_text().count('venv --python 3.12 .venv'), 1)

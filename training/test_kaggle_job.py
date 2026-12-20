@@ -90,8 +90,13 @@ class KaggleJobTests(unittest.TestCase):
         calls = [cmd.args[0] for cmd in called.call_args_list]
         self.assertIn('--system-site-packages', calls[0])
         self.assertIn('--without-pip', calls[0], 'image pip must be reused, not bootstrapped')
-        self.assertNotIn(job.TPU_TORCH, calls[-1])
+        self.assertNotIn(job.TPU_TORCH, calls[1])
+        self.assertEqual(calls[2], [python, '-m', 'training.gpu_kernels'])
         wheelhouse = str(self.root / 'input/wheels')
+        with patch.object(job, 'execute') as called:
+            job.python_runtime(self.config(wheelhouse=wheelhouse), self.root / 'temp', {})
+        self.assertEqual(called.call_args.args[0],
+                         [python, '-m', 'training.gpu_kernels', '--wheelhouse', wheelhouse])
         with patch.object(job, 'execute') as called:
             job.python_runtime(self.config(device='tpu', method='rslora', wheelhouse=wheelhouse), self.root / 'temp', {})
         calls = [cmd.args[0] for cmd in called.call_args_list]

@@ -46,4 +46,7 @@ torch_version=$(sed -n 's/^torch==//p' requirements.txt)
 printf 'Installing PyTorch %s (%s) into .venv\n' "$torch_version" "$backend"
 # Also pin the wheel suffix so a previously installed CPU build is not kept for GPU.
 uv pip install --python .venv/bin/python --torch-backend="$backend" -r requirements.txt "torch==$torch_version+$backend"
+if [[ "$backend" != cpu ]]; then
+  .venv/bin/python training/gpu_kernels.py --uv
+fi
 printf '%s\n' 'Next in this terminal: source .venv/bin/activate'

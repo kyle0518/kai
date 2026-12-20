@@ -279,6 +279,9 @@ def python_runtime(cfg, temp, env):
         execute([*pip, *(source or ['--index-url', 'https://download.pytorch.org/whl/cpu']),
                  TPU_TORCH], env)
     execute([*pip, *source, '-r', REQ, *([] if cuda else TPU_DEPS)], env)
+    if cuda:
+        offline = ['--wheelhouse', wheelhouse] if wheelhouse else []
+        execute([python, '-m', 'training.gpu_kernels', *offline], env)
     return python
 
 
@@ -301,6 +304,8 @@ if sys.argv[1] == 'cuda':
     if not torch.cuda.is_available():
         raise RuntimeError('CUDA unavailable: choose a GPU accelerator in kernels push')
     print(f'CUDA {torch.version.cuda} / {torch.cuda.get_device_name()} / Torch {torch.__version__}')
+    from training.gpu_kernels import check_installed
+    check_installed()
     print(torch.ones(1, device='cuda').cpu())
 else:
     import torch_tpu

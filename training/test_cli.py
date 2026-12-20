@@ -207,16 +207,19 @@ class EntryTests(unittest.TestCase):
         def spy(argv, check):
             self.assertTrue(check)
             calls.append(list(argv))
-            self.assertEqual(Path(argv[argv.index('-c') + 1]).read_text(), 'torch===2.12.0+cu130\n')
+            if '-c' in argv:
+                self.assertEqual(Path(argv[argv.index('-c') + 1]).read_text(), 'torch===2.12.0+cu130\n')
         torch = SimpleNamespace(version=SimpleNamespace(cuda='13.0'))
         with (patch.dict(sys.modules, torch=torch), patch.object(runtime, 'version', return_value='2.12.0+cu130'),
               patch.object(runtime.subprocess, 'run', side_effect=spy), redirect_stdout(io.StringIO())):
             runtime.setup(['--wheelhouse', '/mnt/wheels'])
             self.assertIn('--no-index', calls[0])
+            self.assertEqual(calls[1][-2:], ['--wheelhouse', '/mnt/wheels'])
+            self.assertTrue(calls[1][1].endswith('/gpu_kernels.py'))
             torch.version.cuda = None
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 runtime.setup([])
-            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(calls), 2)
 
     @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers', 'peft')), 'requires training stack')
     def test_real_tiny_update_resume_and_stage_transfer(self):

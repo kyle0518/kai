@@ -14,18 +14,19 @@ Lai 的 Qwen3.5-2B 包含 **6 層完整注意力**和 **18 層 Gated DeltaNet**�
 ```
 
 <a id="delta-net"></a>
-## Gated DeltaNet：選用本機 FLA 與 causal-conv1d
+## Gated DeltaNet：CUDA 必裝套件
 
-這條路徑加速的是**線性注意力與因果卷積**，不是上面的 SDPA。`./lai doctor` 和 CUDA 訓練預設都會檢查本機可用核心；能通過 CUDA 前向及反向才自動啟用，否則會印出原因並使用 PyTorch 參考路徑。不會自動下載或安裝套件。要讓本機可用，可在支援的 CUDA 環境中保留 Lai 的 PyTorch 版本，再安裝相容核心。使用與 PyTorch、CUDA 和 Python 相符的 causal-conv1d wheel；若上游未提供，從原始碼編譯需要相符的 CUDA toolkit（含 `nvcc`）。
+CUDA 安裝流程在 PyTorch 裝好後，會安裝固定版本的 `flash-linear-attention[cuda]` 和 `causal-conv1d`，不會更換已選定的 PyTorch。這兩個套件加速的是線性注意力和因果卷積，不是完整注意力的 SDPA。CPU 和 TPU 不安裝這組 CUDA 套件。
 
 ```bash
-torch_backend=$(python -c 'import torch; print("cu" + torch.version.cuda.replace(".", ""))')
-uv pip install --torch-backend="$torch_backend" -r requirements.txt 'flash-linear-attention[cuda]==0.6.2'
-uv pip install setuptools wheel packaging ninja
-uv pip install --no-build-isolation 'causal-conv1d==1.7.0'
-./lai doctor --require-gdn-kernels
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-gdn
+bash training/setup-uv.sh
+source .venv/bin/activate
+./lai doctor
 ```
+
+若已有 CUDA PyTorch 環境，改用 `./lai setup`。安裝器優先用相容的 wheel；若需從原始碼編譯 `causal-conv1d`，要有與 PyTorch CUDA 版本相容的工具組（含 `nvcc`）和 C++ 編譯器。離線時用 `--wheelhouse` 提供兩個套件及相關依賴，其中 causal-conv1d 的 wheel 要符合 Python、PyTorch、CUDA 和 C++ ABI。
+
+`doctor` 會確認兩個套件能匯入，並在實際使用的 GPU 上測試前向和反向。訓練也會重新檢查；若某張卡未通過，會印原因並使用 PyTorch 參考路徑。裝好不等於這張卡就一定能用快核心。
 
 若這次必須要快路徑，可加 `--require-gdn-kernels`，任何參與的 GPU 未通過都直接報錯。若要做慢路徑對照，或遇到 CUDA 核心讓當前程序無法繼續，用 `--gdn-kernels off` 在新程序停用選用核心，不影響完整注意力的 SDPA。DDP 各 rank 檢查自己的 GPU，並採用共同可用路徑；`--split-model` 檢查兩張卡。`run.json` 記錄每張卡的路徑、理由和套件版本。完整注意力與 GDN 核心都要保持原設定和相同套件版本才適合精確續跑。
 

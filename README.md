@@ -21,7 +21,7 @@ curl -LsSf https://astral.sh/uv/0.13.15/install.sh | env UV_INSTALL_DIR="$HOME/.
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Clone Lai (or enter your existing checkout). Setup uses Python 3.12 in `.venv` and picks a PyTorch wheel supported by your NVIDIA driver. Run the last line in the same terminal so the environment stays active. Start training only after `GPU environment checks passed`.
+Clone Lai (or enter your existing checkout). Setup uses Python 3.12 in `.venv` and picks a PyTorch wheel supported by your NVIDIA driver, then installs the [required CUDA kernels](docs/attention.md). Run the last line in the same terminal so the environment stays active. Start training only after `GPU environment checks passed`.
 
 Copy the HTTPS clone URL from this repository’s **Code** menu and replace `REPO_URL` below.
 
