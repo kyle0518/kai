@@ -88,27 +88,16 @@ export WANDB_PROJECT=YOUR_PROJECT
 
 `clean --preview` 看原文清掉了什麼；`prepare --preview` 分開顯示訓練集與驗證集的樣本。重跑要覆蓋產物才加 `--overwrite`；只檢查既有產物用 `--check`。已有 JSONL 可以跳過 `clean`，格式見[資料準備指南](docs/data-formats.zh-TW.md)。
 
+<a id="常用參數"></a>
 ### 3. 規劃並執行訓練
+
+#### 先規劃再執行
+
+執行 **Recommended usage** 下方的指令。`plan` 讀取可見 GPU 的剩餘顯存，預設從固定版 Qwen3.5-2B 指令模型開始，採用 LoopRes。它不讀語料或啟動正式訓練；需要比較分卡策略時，可能用合成資料做短測。
 
 ```bash
 ./lai plan cpt --data data/cpt
 ```
-
-執行 **Recommended usage** 下方的指令。`plan` 讀取可見 GPU 的剩餘顯存，預設從固定版 Qwen3.5-2B 指令模型開始，採用 LoopRes。它不讀語料或啟動正式訓練；需要比較分卡策略時，可能用合成資料做短測。
-
-GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-training)。
-
-如果要略過規劃，直接指定訓練設定即可。請把輸出路徑換成未使用的目錄：
-
-```bash
-./lai train cpt --model Qwen/Qwen3.5-2B --architecture loopres \
-  --data data/cpt --output runs/cpt-01 --optimizer adafactor \
-  --max-length 1024 --mixed-precision auto
-```
-
-## 常用參數
-
-### 規劃：`./lai plan`
 
 | 參數 | 什麼時候用 |
 | --- | --- |
@@ -123,7 +112,17 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 | `--mixed-precision MODE` | 指定運算精度，例如 GPU 支援時可選 `bf16`。 |
 | `--parallelism MODE` | 只評估指定的多卡模式，例如 `ddp` 或 `fsdp2`。 |
 
-### 訓練：`./lai train`
+GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-training)。
+
+#### 手動指定訓練設定
+
+如果要略過規劃，直接指定訓練設定即可。請把輸出路徑換成未使用的目錄：
+
+```bash
+./lai train cpt --model Qwen/Qwen3.5-2B --architecture loopres \
+  --data data/cpt --output runs/cpt-01 --optimizer adafactor \
+  --max-length 1024 --mixed-precision auto
+```
 
 | 參數 | 什麼時候用 |
 | --- | --- |

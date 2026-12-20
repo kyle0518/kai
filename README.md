@@ -88,27 +88,16 @@ Start with UTF-8 articles or books from at least two independent sources, with o
 
 `clean --preview` shows what was removed; `prepare --preview` shows examples from both splits. Add `--overwrite` only to rebuild existing outputs, or `--check` to verify them. If you already have JSONL, skip cleaning and see the [data formats guide](docs/data-formats.md).
 
+<a id="common-options"></a>
 ### 3. Plan and start training
+
+#### Plan the run
+
+Run the command printed under **Recommended usage**. The planner checks free VRAM on the visible GPUs and defaults to the pinned Qwen3.5-2B instruction model with LoopRes. It doesn't open your corpus or launch the full run; when comparing GPU layouts, it can run a short synthetic trial.
 
 ```bash
 ./lai plan cpt --data data/cpt
 ```
-
-Run the command printed under **Recommended usage**. The planner checks free VRAM on the visible GPUs and defaults to the pinned Qwen3.5-2B instruction model with LoopRes. It doesn't open your corpus or launch the full run; when comparing GPU layouts, it can run a short synthetic trial.
-
-See the [GPU planner guide](docs/multi-gpu.md#plan-before-training) for how Lai chooses a layout.
-
-To run training without the planner, specify the settings directly. Use a new output directory:
-
-```bash
-./lai train cpt --model Qwen/Qwen3.5-2B --architecture loopres \
-  --data data/cpt --output runs/cpt-01 --optimizer adafactor \
-  --max-length 1024 --mixed-precision auto
-```
-
-## Common options
-
-### Planning: `./lai plan`
 
 | Option | When to use it |
 | --- | --- |
@@ -123,7 +112,17 @@ To run training without the planner, specify the settings directly. Use a new ou
 | `--mixed-precision MODE` | Set compute precision explicitly, for example `bf16` on a compatible GPU. |
 | `--parallelism MODE` | Evaluate only the specified multi-GPU layout, such as `ddp` or `fsdp2`. |
 
-### Training: `./lai train`
+See the [GPU planner guide](docs/multi-gpu.md#plan-before-training) for how Lai chooses a layout.
+
+#### Set training options manually
+
+To run training without the planner, specify the settings directly. Use a new output directory:
+
+```bash
+./lai train cpt --model Qwen/Qwen3.5-2B --architecture loopres \
+  --data data/cpt --output runs/cpt-01 --optimizer adafactor \
+  --max-length 1024 --mixed-precision auto
+```
 
 | Option | When to use it |
 | --- | --- |
