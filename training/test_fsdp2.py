@@ -26,12 +26,21 @@ class FSDP2Tests(unittest.TestCase):
         return result
 
     def test_two_rank_loopres_cpt_checkpoints_and_resumes(self):
+        root = self.work
+        for optimizer in ('adamw', 'adafactor', 'muon'):
+            with self.subTest(optimizer=optimizer):
+                self.work = root / optimizer
+                self.work.mkdir()
+                self.verify_two_rank_loopres_cpt(optimizer)
+
+    def verify_two_rank_loopres_cpt(self, optimizer):
         import torch
+        from .full import OPTIMIZER_IDS
 
         tiny_model(self.work / 'tiny', (('linear_attention',) * 3 + ('full_attention',)) * 6)
         self.command('prepare', 'cpt', '--smoke', '--output', 'books', '--tokenizer', 'tiny')
         root = ['train','cpt','--data','books','--device','cpu',
-                '--nproc','2','--fsdp2','--architecture','loopres','--max-length','32',
+                '--nproc','2','--fsdp2','--optimizer',optimizer,'--architecture','loopres','--max-length','32',
                 '--validation-windows','2','--gradient-accumulation','2',
                 '--data-cache-dir','unexpected-window-cache','--no-hf-upload','--no-wandb']
         first = self.command(*root, '--model','tiny','--max-steps','1','--output','one')
@@ -43,6 +52,7 @@ class FSDP2Tests(unittest.TestCase):
         def load(name):
             return torch.load(self.work/name/'checkpoint.pt', weights_only=True, map_location='cpu')
         whole, resumed = load('both'), load('resumed')
+        self.assertEqual(resumed['signature']['optimizer'], OPTIMIZER_IDS[optimizer])
         self.assertEqual(resumed['signature']['distribution'], 'fsdp2')
         self.assertEqual(resumed['signature']['world_size'], 2)
         self.assertEqual(whole['step'], resumed['step'])
@@ -61,12 +71,16 @@ class FSDP2Tests(unittest.TestCase):
         tiny_model(self.work / 'tiny')
         self.command('prepare','sft','--output','talk')
         base = ['train','sft','--model','tiny','--data','talk','--device','cpu',
-                '--nproc','2','--optimizer','adamw','--max-steps','1',
+                '--nproc','2','--max-steps','1',
                 '--gradient-accumulation','1','--no-hf-upload','--no-wandb']
-        self.command(*base,'--fsdp2','--output','shard')
-        self.command(*base,'--output','replica')
-        load = lambda name: torch.load(self.work/name/'checkpoint.pt', weights_only=True, map_location='cpu')['full']
-        shard, replica = load('shard'), load('replica')
-        self.assertEqual(set(shard), set(replica))
-        for key in shard:
-            torch.testing.assert_close(shard[key], replica[key], rtol=1e-4, atol=2e-5)
+        for optimizer in ('adamw', 'adafactor', 'muon'):
+            with self.subTest(optimizer=optimizer):
+                self.command(*base,'--optimizer',optimizer,'--fsdp2','--output','shard-'+optimizer)
+                self.command(*base,'--optimizer',optimizer,'--output','replica-'+optimizer)
+                def load(name):
+                    return torch.load(self.work/(name+'-'+optimizer)/'checkpoint.pt',
+                                      weights_only=True, map_location='cpu')['full']
+                shard, replica = load('shard'), load('replica')
+                self.assertEqual(set(shard), set(replica))
+                for key in shard:
+                    torch.testing.assert_close(shard[key], replica[key], rtol=1e-4, atol=2e-5)

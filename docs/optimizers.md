@@ -15,6 +15,8 @@ CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt -
 
 Muon is available for full CPT, SFT and QAT on CPU and CUDA GPUs with native BF16. It can train the MTP hidden projections when `--mtp` is enabled. Adapter runs still use AdamW; full TPU and RL paths keep their existing Adafactor behavior. For CUDA [layer splitting and DDP](multi-gpu.md), each GPU must fit the optimizer state for its partition or replica respectively. Lowering the context length or per-GPU batch size reduces activation memory, not optimizer-state memory.
 
+[FSDP2](multi-gpu.md#fsdp2-shard-weights-gradients-and-optimizer-state) supports all three built-in optimizers for full CPT/SFT. Adafactor combines the factored statistics across shards. Muon keeps momentum sharded but gathers one matrix at a time for orthogonalization, so its update needs extra communication and temporary VRAM. Third-party optimizers need their own DTensor support or a cross-shard update.
+
 <a id="learning-rate"></a>
 ## Learning-rate defaults
 

@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from . import cli, plan_training as plan, qwen
-from .plan_memory import Peak, Shape
+from .plan_memory import Peak, Shape, fsdp_state
 
 ENTRY = Path(__file__).resolve().parents[1] / 'lai'
 GIB = plan.GIB
@@ -50,12 +50,29 @@ class PlanTests(unittest.TestCase):
             self.assertGreaterEqual(choice.spare, 0)
         self.assertIsNone(self.select(t4, optimizer='muon'))
 
-    def test_adamw_selection_can_recommend_fsdp_without_swapping_optimizer(self):
-        b = dict(self.budget, single=(22*GIB, 2*GIB), split=((14*GIB, 2*GIB), (15*GIB, GIB // 8)))
+    def test_all_optimizers_can_recommend_fsdp_without_swapping_optimizer(self):
+        b = dict(self.budget, single=(22*GIB, 2*GIB), split=((14*GIB, 2*GIB), (15*GIB, GIB // 8)),
+                 muon_masks=(True,))
         pair = [card(0, 13), card(1, 13)]
-        self.assertIsNone(self.select(pair, budget=b))
-        self.assertEqual(self.select(pair, optimizer='adamw', budget=b).mode, 'fsdp2')
-        self.assertIsNone(self.select(pair, optimizer='adamw', budget=b, nccl=False))
+        for optimizer in ('adamw', 'adafactor', 'muon'):
+            with self.subTest(optimizer=optimizer):
+                choice = self.select(pair, optimizer=optimizer, budget=b)
+                self.assertEqual(choice.mode, 'fsdp2')
+                self.assertIsNone(self.select(pair, optimizer=optimizer, budget=b, nccl=False))
+                args = SimpleNamespace(stage='cpt', architecture='loopres', model=qwen.BASE_ID, revision=None,
+                                       optimizer=optimizer, max_length=128, batch_size=1,
+                                       data='data/cpt', output='runs/plan-fixture')
+                parts = shlex.split(plan.command(args, qwen.BASE_REVISION, choice, 2, None))
+                self.assertIn('--fsdp2', parts)
+                self.assertEqual(parts[parts.index('--optimizer') + 1], optimizer)
+
+    def test_shard_budget_distinguishes_factored_state_and_gathered_muon_update(self):
+        shapes = ((9, 5), (9,), (9, 2, 3))
+        adam = fsdp_state(shapes, 2, 'adamw')
+        factor = fsdp_state(shapes, 2, 'adafactor')
+        muon = fsdp_state(shapes, 2, 'muon', muon_masks=(True, False, False))
+        self.assertEqual((adam[0], factor[0], muon[0]), (960, 640, 860))
+        self.assertGreater(muon[1], adam[1])
 
     def test_no_command_below_peak_plus_margin_even_if_floor_passes(self):
         self.assertIsNone(self.select([card(0, 15.9)]))

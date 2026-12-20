@@ -99,9 +99,16 @@ def model_budget(args, torch):
         raise RuntimeError('Could not verify the input/output weight tie in the memory estimate')
     _, single = full.plan(model, 1, settings, args.optimizer)
     cut, split = full.plan(model, 2, settings, args.optimizer) if len(model.model.layers) > 1 else (None, ())
-    shapes = tuple(tuple(p.shape) for p in model.parameters())
+    params = tuple(model.parameters())
+    shapes = tuple(tuple(p.shape) for p in params)
+    muon_masks = None
+    if args.optimizer == 'muon':
+        from .optimizers import hidden_matrices
+
+        matrices = hidden_matrices(model)
+        muon_masks = tuple(id(p) in matrices for p in params)
     return revision, dict(single=single[0], split=tuple(split), cut=cut,
-                          shapes=shapes, shape=Shape.from_model(model, config),
+                          shapes=shapes, muon_masks=muon_masks, shape=Shape.from_model(model, config),
                           parameters=sum(p.numel() for p in model.parameters()))
 
 
@@ -130,9 +137,9 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl):
         if len(budget['split']) == 2 and all(budget['split']):
             for pair in permutations(compatible, 2):
                 yield make('split', pair, budget['split'])
-        if nccl and optimizer == 'adamw':
+        if nccl:
             for count in range(2, len(compatible) + 1):
-                state = fsdp_state(budget['shapes'], count)
+                state = fsdp_state(budget['shapes'], count, optimizer, muon_masks=budget.get('muon_masks'))
                 yield make('fsdp2', compatible[:count], (state,) * count)
 
 
@@ -253,8 +260,6 @@ def report(args, torch):
                                        'then rerun ./lai plan.')
         if len({gpu.bf16 for gpu in cards}) > 1:
             result['notes'].append('A multi-GPU layout uses devices with matching native BF16 support.')
-        if len(cards) > 1 and nccl and args.optimizer != 'adamw':
-            result['notes'].append('FSDP2 requires AdamW. Only rerun with --optimizer adamw if you want to change it.')
         if args.optimizer == 'muon' and not any(g.bf16 for g in cards):
             result['notes'].append('Muon needs native BF16 GPUs.')
         return result
@@ -263,7 +268,7 @@ def report(args, torch):
         'single': 'One GPU clears the estimated peak with safety margin; no multi-GPU communication is needed.',
         'ddp': 'Throughput requested, and every selected GPU clears the estimated peak with safety margin.',
         'split': 'Split one full model across two GPUs; both clear the estimated peak with safety margin.',
-        'fsdp2': 'Shard AdamW state, weights and gradients; every rank clears the estimated peak with safety margin.',
+        'fsdp2': 'Shard optimizer state, weights and gradients; every rank clears the estimated peak with safety margin.',
     }
     result.update(layout_report(layout), recommendation=layout.mode, reason=reasons[layout.mode],
                   reserve_bytes=max(p.margin for p in layout.peaks), roomy=True,
@@ -346,7 +351,7 @@ def main(argv=None):
     parser.add_argument('--architecture', choices=('loopres', 'dense'), default='loopres',
                         help='architecture to estimate (default: loopres)')
     parser.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon'), default='adafactor',
-                        help='optimizer for the estimate and command; FSDP2 needs AdamW (default: adafactor)')
+                        help='optimizer for the estimate and command (default: adafactor)')
     parser.add_argument('--goal', choices=('fit', 'throughput'), default='fit',
                         help='fit: check if the run fits using fewer GPUs; throughput: try to finish '
                              'sooner with DDP when at least two GPUs can each fit a replica (default: fit)')

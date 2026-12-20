@@ -48,10 +48,32 @@ class Shape:
                    elements, tuple(config.layer_types), groups, core)
 
 
-def fsdp_state(shapes, count):
+def fsdp_state(shapes, count, optimizer='adamw', *, muon_masks=None):
     # DTensor shards dimension 0; use the largest (possibly rounded-up) shard.
-    sizes = [((s[0] + count - 1) // count) * prod(s[1:]) if s else 1 for s in shapes]
-    return 16 * sum(sizes), 8 * max(sizes)
+    static, update = 0, 0
+    for index, shape in enumerate(shapes):
+        local_shape = ((shape[0] + count - 1) // count, *shape[1:]) if shape else ()
+        local = prod(local_shape)
+        if optimizer == 'adafactor':
+            if len(shape) == 2:
+                # Row factor is sharded, column factor is replicated.
+                moments = local_shape[0] + shape[1]
+                workspace = 4 * local + 12 * (shape[1] + 2)
+            elif len(shape) > 2:
+                moments = local // shape[-1] + local // shape[-2]
+                workspace = 4 * (local + moments)
+            else:
+                moments, workspace = local, 8 * local
+            static += 8 * local + 4 * moments
+            update = max(update, workspace)
+        elif optimizer == 'muon' and (muon_masks[index] if muon_masks is not None else len(shape) == 2):
+            static += 12 * local
+            # Full FP32 gathered direction plus BF16 Newton-Schulz matrices and Gram products.
+            update = max(update, 4 * local + 16 * prod(shape) + 8 * min(shape) ** 2)
+        else:
+            static += 16 * local
+            update = max(update, 8 * local)
+    return static, update
 
 
 @dataclass(frozen=True)

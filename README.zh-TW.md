@@ -104,7 +104,7 @@ export WANDB_PROJECT=lai-training  # PROJECT
 | `--model MODEL` | 固定版 `Qwen/Qwen3.5-2B-Base` | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。 |
 | `--revision REF` | 內建 Qwen 模型自動用固定 commit | 需要改指定版本時才填 Hub commit、標籤或分支。內建模型與本機權重不用填。 |
 | `--architecture {loopres,dense}` | `loopres` | 選所要估算的模型架構。 |
-| `--optimizer {adafactor,adamw,muon}` | `adafactor` | 指定估算及建議指令使用的優化器。只有選 `adamw` 才會考慮 FSDP2。 |
+| `--optimizer {adafactor,adamw,muon}` | `adafactor` | 指定估算及建議指令使用的優化器，FSDP2 也會保留你的選擇。 |
 | `--goal {fit,throughput}` | `fit` | **`fit`：** 不確定設定跑不跑得動，或想少用 GPU，先用這個。**`throughput`：** 有多張可用的卡、想縮短長訓練時用；若至少兩張相容的卡各自放得下一份完整訓練副本，就優先用 DDP。 |
 | `--max-length N` | `2048` tokens | 用此長度估算顯存。 |
 | `--batch-size N` | 每卡 `1` 筆 | 每張卡每批處理的樣本數。 |
@@ -139,7 +139,7 @@ export WANDB_PROJECT=lai-training  # PROJECT
 | `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。 |
 | `--split-model` | 關閉，預設用一張卡 | 單卡放不下時（例如 Kaggle T4 ×2），用這個旗標**取代** `--nproc 2`，把一份完整模型分到兩張卡。 |
 | `--nproc` | 不設定，不啟用 DDP | 每張卡都放得下完整模型、想提高吞吐時，加 `--nproc 2`。不能和 `--split-model` 一起用。見[多卡指南](docs/multi-gpu.zh-TW.md)。 |
-| `--fsdp2` | 關閉 | 搭配 `--nproc N` 跑 Dense／LoopRes 全量 CPT 或 SFT，使用 AdamW。加 `--fsdp-cpu-offload` 可用主機 RAM 換顯存，速度會較慢。 |
+| `--fsdp2` | 關閉 | 搭配 `--nproc N` 跑 Dense／LoopRes 全量 CPT 或 SFT，支援 AdamW（預設）、Adafactor、Muon。`--fsdp-cpu-offload` 目前只支援 AdamW。 |
 | `--hf-repo` | 用 `HF_CHECKPOINT_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
 | `--wandb-project PROJECT` | 新訓練用 `WANDB_PROJECT`；未設定則不監控 | `--wandb-project lai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
 | `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `HF_CHECKPOINT_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](docs/time-limits.zh-TW.md)。 |

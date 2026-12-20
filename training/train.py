@@ -433,6 +433,9 @@ def train(args, stack):
                 # Start with FP32 rather than silently using an unsynchronized
                 # FP16 GradScaler on pre-BF16 GPUs.
                 dtype = torch.bfloat16 if min(capabilities) >= 8 else torch.float32
+                if args.optimizer == 'muon' and dtype != torch.bfloat16:
+                    raise ValueError('Muon with FSDP2 requires every CUDA GPU to support native BF16; '
+                                     'use --optimizer adafactor or adamw on this set')
             elif min(capabilities) < 8 and max(capabilities) >= 8:
                 raise ValueError('DDP requires visible GPUs with a common mixed-precision policy')
     args.model, args.revision = lineage.training_model(args, args.stage)
@@ -565,6 +568,10 @@ def train(args, stack):
         if sharded:
             signature['fsdp_cpu_offload'] = args.fsdp_cpu_offload
             signature['source_sha256']['fsdp2.py'] = prepare_sft.file_hash(Path(fsdp2.__file__))
+            if args.optimizer != 'adamw':
+                from . import fsdp_optimizers
+
+                signature['source_sha256']['fsdp_optimizers.py'] = prepare_sft.file_hash(Path(fsdp_optimizers.__file__))
     tracking = {} if lead else None
     start = resume(args.resume, signature, model, optimizer, scaler, tracking=tracking,
                    lead=lead) if args.resume else 0
@@ -713,9 +720,9 @@ def main(argv=None, *, stage=None, prog=None):
     parallel = p.add_mutually_exclusive_group()
     parallel.add_argument('--ddp', action='store_true', help='replicate the full model per rank under torchrun')
     parallel.add_argument('--fsdp2', action='store_true',
-                          help='shard weights, gradients and AdamW state with FSDP2; use --nproc N or torchrun')
+                          help='shard weights, gradients and optimizer state; use --nproc N or torchrun (default: AdamW)')
     p.add_argument('--fsdp-cpu-offload', action='store_true',
-                   help='with --fsdp2, keep shards and optimizer state on host CPU; slower, less VRAM')
+                   help='with CUDA FSDP2 and AdamW, keep shards and state on host CPU; slower, less VRAM')
     if stage is not None:
         p.add_argument('--nproc', type=int, metavar='N',
                        help='launch N workers; DDP replicas unless --fsdp2 is selected')
@@ -758,11 +765,11 @@ def main(argv=None, *, stage=None, prog=None):
             p.error('--fsdp2 supports full Dense/LoopRes CPT and SFT on CUDA/CPU, without MTP or --dry-run')
         if args.budget:
             p.error('--fsdp2 does not support --time-limit yet; use --max-steps and --save-every')
-        if args.optimizer not in (None, 'adamw'):
-            p.error('--fsdp2 uses AdamW; omit --optimizer or select adamw')
         if getattr(args, 'nproc', None) is None and 'LOCAL_RANK' not in os.environ:
             p.error('--fsdp2 needs --nproc N (N >= 2) or an external torchrun launcher')
-        args.optimizer = 'adamw'
+        args.optimizer = args.optimizer or 'adamw'
+        if args.fsdp_cpu_offload and args.optimizer != 'adamw':
+            p.error('--fsdp-cpu-offload is currently supported with --optimizer adamw')
     args.optimizer = args.optimizer or ('adafactor' if args.method == 'full' else 'adamw')
     if args.method != 'full' and args.optimizer != 'adamw':
         p.error('Adapters require --optimizer adamw')

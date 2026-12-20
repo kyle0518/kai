@@ -211,17 +211,23 @@ def zero_grad(model, optimizer):
 def optimizer(model, lr, kind='adafactor'):
     import torch
     params = list(weights(model).values())
+    sharded = getattr(model, '_lai_fsdp2', False)
     if kind == 'muon':
         from .optimizers import MuonAdamW, hidden_matrices
         matrices = hidden_matrices(model)
         return MuonAdamW([p for p in params if id(p) in matrices],
-                        [p for p in params if id(p) not in matrices], lr=lr)
+                        [p for p in params if id(p) not in matrices], lr=lr, sharded=sharded)
     if kind == 'adamw':
         return torch.optim.AdamW(params, lr=lr, weight_decay=0., foreach=False)
     if kind != 'adafactor':
         raise ValueError(f'Unknown full-training optimizer: {kind}')
     # Use FP32 parameters and factored second moments (no parameter-sized momentum).
-    return torch.optim.Adafactor(params, lr=lr, eps=(1e-16, 1e-3), foreach=False)
+    cls = torch.optim.Adafactor
+    if sharded:
+        from .fsdp_optimizers import ShardedAdafactor
+
+        cls = ShardedAdafactor
+    return cls(params, lr=lr, eps=(1e-16, 1e-3), foreach=False)
 
 
 def signature(args):

@@ -15,6 +15,8 @@ CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt -
 
 Muon 支援 CPU 和能原生運算 BF16 的 CUDA GPU 上的全量 CPT、SFT、QAT。開啟 `--mtp` 時，也可訓練 MTP 的內部投影。Adapter 訓練仍用 AdamW；TPU 全量與 RL 路徑維持原有的 Adafactor。在 CUDA [分層或 DDP](multi-gpu.zh-TW.md) 下，每張卡仍要放得下各自分片或完整副本的優化器狀態。縮短上下文或減少每卡 batch 可降低 activation 顯存，但不會縮小優化器狀態。
 
+全量 CPT／SFT 的 [FSDP2](multi-gpu.zh-TW.md) 支援三種內建優化器。Adafactor 會跨卡整合因子統計；Muon 的動量仍分片，但正交化時一次要收齊一張矩陣，所以有額外通訊和暫存顯存。第三方優化器若不支援 DTensor 或沒有自己的跨分片更新，不能直接套用。
+
 <a id="learning-rate"></a>
 ## 學習率預設
 

@@ -30,7 +30,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 
 新開全量訓練可先跑 `./lai plan cpt --data data/cpt`。選哪個目標，取決於你想少用 GPU，還是想縮短訓練時間：
 
-- **`--goal fit`（預設）：** 不確定目前設定放不放得下，或想把其他 GPU 留給別的工作，先用這個。有餘裕就用一張，單卡放不下才考慮雙卡分層。只有明確選 AdamW 時才會考慮 FSDP2。
+- **`--goal fit`（預設）：** 不確定目前設定放不放得下，或想把其他 GPU 留給別的工作，先用這個。有餘裕就用一張，單卡放不下才考慮雙卡分層。也會用你選的優化器估算 FSDP2。
 - **`--goal throughput`：** 有多張可用的 GPU、想早一點跑完長訓練時用。至少兩張相容的 GPU 都能各自放下一份完整訓練副本，才優先推薦 DDP，讓不同 GPU 同時處理不同批次。DDP 不會把多張卡的顯存加起來；不適合 DDP 時，配置順序就跟 `fit` 一樣。這是配置建議，不是速度實測。
 
 工具看的是**當下剩餘**顯存，不是卡的標稱容量。請用實際要跑的 `--max-length` 和每張卡的 `--batch-size`。工具估算各卡的顯存峰值，納入重算時的中間張量、全長 logits 與反向傳播、最佳化器更新和多卡通訊開銷，並要求每張選用的卡都留有安全餘裕。這不是實際跑 CUDA 訓練，也不保證不會遇到顯存不足。若指定設定未通過，工具會列出最接近的配置，並在可行時建議縮短視窗或減小 batch 後重新估算；不會自行更改設定，也不會給出未通過估算的訓練指令。直接複製最上方 **Recommended usage** 的指令。加 `--details` 可查看各卡顯存與估算依據；程式則可讀 `--json` 的 `recommended_usage`。檢查訓練環境用 `./lai doctor`。
@@ -47,7 +47,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
   --nproc 2 --fsdp2 --optimizer adamw
 ```
 
-- 支援 Dense／LoopRes 全量 CPT、SFT。FSDP2 用 AdamW，不用 Adafactor 或 Muon；卡組都支援原生 BF16 才用 BF16，否則用 FP32。不能混用 `--split-model`、MTP 或 `--time-limit`；可用 `--max-steps` 與 `--save-every` 控制步數和存檔頻率。
-- 顯存仍不夠、且主機 RAM 有餘裕才加 `--fsdp-cpu-offload`。權重分片、梯度和優化器狀態會在主機與 GPU 間搬移，通常較慢。Kaggle T4 ×2 建議先用 `--split-model`。
+- 支援 Dense／LoopRes 全量 CPT、SFT。FSDP2 支援 AdamW（未指定時的預設）、Adafactor、Muon。顯卡都支援原生 BF16 時才用 BF16；不支援時 AdamW／Adafactor 用 FP32，CUDA Muon 則要求每張卡都支援原生 BF16。不能混用 `--split-model`、MTP 或 `--time-limit`；可用 `--max-steps` 與 `--save-every` 控制步數和存檔頻率。
+- 用 AdamW 時，若顯存仍不夠且主機 RAM 有餘裕，再加 `--fsdp-cpu-offload`。權重分片、梯度和優化器狀態會在主機與 GPU 間搬移，通常較慢。Kaggle T4 ×2 建議先用 `--split-model`。
 - 啟動時會顯示模式。看 `run.json` 裡的 `hardware.distribution=fsdp2` 和 `hardware.sharded_parameters_per_rank`，再看 `metrics.jsonl` 的逐卡峰值。完整訓練會產生 `summary.json` 和 `checkpoint.pt`。匯集 checkpoint 也需要主機 RAM 和磁碟。
 - 同階段續訓要保留同一版程式、優化器、模式、卡數與 offload 設定。FSDP2 完成的全量 CPT 可用 `--init-full` 交給新的 SFT，只移轉權重。Kaggle notebook 可直接執行 `./lai`；自動產生的 Kaggle 工作尚不會加入 FSDP2 旗標。

@@ -13,11 +13,16 @@ def hidden_matrices(model):
 class MuonAdamW(torch.optim.Optimizer):
     """One optimizer for GradScaler and checkpointing, two native update rules."""
 
-    def __init__(self, matrices, other, *, lr):
+    def __init__(self, matrices, other, *, lr, sharded=False):
         if not matrices or not other:
             raise ValueError('Muon requires both hidden matrices and separate AdamW parameters')
+        muon = torch.optim.Muon
+        if sharded:
+            from .fsdp_optimizers import ShardedMuon
+
+            muon = ShardedMuon
         self._children = (
-            torch.optim.Muon(matrices, lr=lr, weight_decay=0., adjust_lr_fn='match_rms_adamw'),
+            muon(matrices, lr=lr, weight_decay=0., adjust_lr_fn='match_rms_adamw'),
             torch.optim.AdamW(other, lr=lr, weight_decay=0., foreach=False),
         )
         groups = [dict(child.param_groups[0], lai_update=kind)

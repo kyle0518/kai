@@ -96,7 +96,8 @@ class EntryTests(unittest.TestCase):
         for flags, reason in [
             (('--fsdp2',), 'needs --nproc'),
             (('--fsdp2', '--nproc', '2', '--split-model'), '--split-model cannot'),
-            (('--fsdp2', '--nproc', '2', '--optimizer', 'adafactor'), 'uses AdamW'),
+            (('--fsdp2', '--nproc', '2', '--fsdp-cpu-offload', '--optimizer', 'adafactor'),
+             '--fsdp-cpu-offload is currently supported with --optimizer adamw'),
             (('--fsdp-cpu-offload',), 'requires --fsdp2'),
         ]:
             with self.subTest(flags=flags):

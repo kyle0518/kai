@@ -104,7 +104,7 @@ Run `./lai plan --help` to see the options in your terminal.
 | `--model MODEL` | Pinned `Qwen/Qwen3.5-2B-Base` | Pick a compatible Qwen3.5 Hub model or a local snapshot. |
 | `--revision REF` | Built-in Qwen models use their pinned commit | Override the pin with a Hub commit, tag, or branch. Omit for the built-in models and local snapshots. |
 | `--architecture {loopres,dense}` | `loopres` | Select the architecture to estimate. |
-| `--optimizer {adafactor,adamw,muon}` | `adafactor` | Use this optimizer in the estimate and command. FSDP2 is only considered with `adamw`. |
+| `--optimizer {adafactor,adamw,muon}` | `adafactor` | Use this optimizer in the estimate and command, including FSDP2. |
 | `--goal {fit,throughput}` | `fit` | **`fit`:** Start here if you’re not sure the run fits or want to use fewer GPUs. **`throughput`:** Use this for a long run when multiple GPUs are available and you want to finish sooner. It prefers DDP when at least two compatible GPUs can each fit a full training replica. |
 | `--max-length N` | `2048` tokens | Estimate memory at this context length. |
 | `--batch-size N` | `1` per GPU | Set examples per batch per device. |
@@ -139,7 +139,7 @@ Start with this example. Carry over the GPU selection and parallel flags from th
 | `--mtp-weight` | `0.3` when MTP is on | `--mtp --mtp-weight 0.1` reduces the auxiliary loss weight. |
 | `--split-model` | Off; training uses one GPU | For two small GPUs (for example Kaggle T4 ×2), use this **instead of** `--nproc 2` to spread one full model across both. |
 | `--nproc` | Unset (no DDP) | Add `--nproc 2` to use one complete replica per GPU for higher throughput. Do not combine with `--split-model`. See [multi-GPU options](docs/multi-gpu.md). |
-| `--fsdp2` | Off | Use with `--nproc N` for full Dense/LoopRes CPT or SFT. Uses AdamW. Optional `--fsdp-cpu-offload` trades host RAM and throughput for VRAM. |
+| `--fsdp2` | Off | Use with `--nproc N` for full Dense/LoopRes CPT or SFT, with AdamW (default), Adafactor, or Muon. `--fsdp-cpu-offload` is available with AdamW. |
 | `--hf-repo` | `HF_CHECKPOINT_REPO` if set; otherwise no uploads | `--hf-repo OWNER/PRIVATE_MODEL_REPO` enables the final backup and overrides the shell setting. |
 | `--wandb-project PROJECT` | `WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project lai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
 | `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `HF_CHECKPOINT_REPO` or `--hf-repo`. See [timed runs](docs/time-limits.md). |
