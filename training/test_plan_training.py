@@ -58,7 +58,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(result.mode, 'single')
         self.assertFalse(result.roomy)
 
-    def test_copyable_smoke_uses_existing_cuda_mapping_and_new_path_without_writes(self):
+    def test_recommended_usage_preserves_cuda_mapping_and_does_not_override_training(self):
         root = Path(self.enterContext(TemporaryDirectory(prefix='lai planner ')))
         used = root / 'already exists'
         used.mkdir()
@@ -70,10 +70,10 @@ class PlanTests(unittest.TestCase):
         self.assertIn('--split-model', tokens)
         self.assertNotIn('--nproc', tokens)
         self.assertEqual(tokens[tokens.index('--data')+1], args.data)
-        self.assertEqual(tokens[tokens.index('--max-steps')+1], '1')
         self.assertEqual(tokens[tokens.index('--output')+1], str(used)+'-1')
-        self.assertIn('--no-hf-upload', tokens)
-        self.assertIn('--no-wandb', tokens)
+        for flag in ('--max-steps', '--gradient-accumulation', '--validation-windows',
+                     '--no-hf-upload', '--no-wandb'):
+            self.assertNotIn(flag, tokens)
         self.assertEqual(list(root.iterdir()), [used])
         self.assertEqual(plan.selected_visibility((0, 1), 2, '3,5'), '3,5')
 
@@ -86,7 +86,16 @@ class PlanTests(unittest.TestCase):
         doc = json.loads(out.getvalue())
         self.assertIsNone(doc['recommendation'])
         self.assertIn('doctor', doc['reason'])
-        self.assertNotIn('smoke_command', doc)
+        self.assertNotIn('recommended_usage', doc)
+
+    def test_display_labels_the_command_recommended_usage(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            plan.print_report(dict(gpus=[], recommendation='single', selected_gpus=[0],
+                                   floor_bytes=[GIB], reason='Enough free memory', notes=[],
+                                   recommended_usage='./lai train cpt --output runs/cpt-01'))
+        self.assertIn('Recommended usage:\n./lai train cpt --output runs/cpt-01', out.getvalue())
+        self.assertNotIn('smoke', out.getvalue().lower())
 
 
 @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'requires training dependencies')

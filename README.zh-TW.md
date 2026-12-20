@@ -69,17 +69,17 @@ export WANDB_PROJECT=lai-training  # PROJECT
 
 ### 3. 先用工具看建議，再開始 LoopRes 訓練
 
-把上一步切好的資料路徑交給工具。它會讀取實際可見的 CUDA GPU 和剩餘顯存，列出一個推薦模式，再印出可直接複製的一步測試指令。預設為固定版 Qwen3.5-2B-Base、LoopRes 和 Adafactor；規劃階段不讀語料、不下載模型權重，也不啟動訓練。
+把上一步切好的資料路徑交給工具。它會讀取實際可見的 CUDA GPU 和剩餘顯存，列出一個推薦模式，再印出可直接複製的訓練指令。預設為固定版 Qwen3.5-2B-Base、LoopRes 和 Adafactor；規劃階段不讀語料、不下載模型權重，也不啟動訓練。
 
 ```bash
-./lai plan cpt --data data/cpt --max-length 128
+./lai plan cpt --data data/cpt
 ```
 
-執行它印出的指令，確認 `summary.json` 顯示 `step: 1`。若正式訓練會用不同長度，先用新長度規劃並測一步。見[建議是怎麼選的](docs/multi-gpu.zh-TW.md#plan-before-training)。
+複製 **Recommended usage** 下方的指令即可。檢查訓練環境用 `./lai doctor`。見[建議是怎麼選的](docs/multi-gpu.zh-TW.md#plan-before-training)。
 
 #### 規劃參數：`./lai plan`
 
-把你**實際要用的模型、長度、每卡批次和優化器**交給 `plan`；這些都會影響顯存估算。如果推薦雙卡分層，輸出會顯示 `Recommended: Two-GPU layer split`，測試指令便會自帶 `--split-model`。不用在 `plan` 裡先選 `--split-model`、`--nproc` 或 `--fsdp2`。
+把你**實際要用的模型、長度、每卡批次和優化器**交給 `plan`；這些都會影響顯存估算。如果推薦雙卡分層，輸出會顯示 `Recommended: Two-GPU layer split`，建議指令會自帶 `--split-model`。不用在 `plan` 裡先選 `--split-model`、`--nproc` 或 `--fsdp2`。
 
 例如，已有多張卡、想看正式的 2048-token 設定是否適合用 DDP：
 
@@ -93,20 +93,20 @@ export WANDB_PROJECT=lai-training  # PROJECT
 | --- | --- | --- |
 | `cpt` 或 `sft` | `cpt` | 選擇要新開的全量訓練階段。做 CPT 可省略。 |
 | `--data DIR` | `data/cpt` 或 `data/sft` | 把已準備好的資料路徑填進建議指令；工具不讀取該目錄。 |
-| `--output DIR` | `runs/cpt-plan-smoke` 或 `runs/sft-plan-smoke` | 指定測試用的輸出路徑。工具不建目錄，路徑已存在就加序號。 |
+| `--output DIR` | `runs/cpt-01` 或 `runs/sft-01` | 指定訓練輸出路徑。工具不建目錄，路徑已存在就加序號。 |
 | `--model MODEL` | 固定版 `Qwen/Qwen3.5-2B-Base` | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。 |
 | `--revision REF` | 預設模型的固定 commit | 指定 Hub commit、標籤或分支；本機權重不用填。 |
 | `--architecture {loopres,dense}` | `loopres` | 選所要估算的模型架構。 |
 | `--optimizer {adafactor,adamw,muon}` | `adafactor` | 指定估算及建議指令使用的優化器。只有選 `adamw` 才會考慮 FSDP2。 |
 | `--goal {fit,throughput}` | `fit` | 優先用較少的卡；選 `throughput` 才會在每張卡都放得下完整模型時考慮 DDP。 |
-| `--max-length N` | `2048` tokens | 用此長度估算。上方第一步的範例刻意縮到 `128`。 |
+| `--max-length N` | `2048` tokens | 用此長度估算顯存。 |
 | `--batch-size N` | 每卡 `1` 筆 | 每張卡每批處理的樣本數。 |
 | `--json` | 關閉 | 輸出機器可讀的 JSON，而非一般文字。 |
 | `-h`／`--help` | 關閉 | 只顯示說明，不探測 GPU。 |
 
 #### 啟動正式訓練：`./lai train`
 
-以這條指令為起點，沿用規劃工具建議的 GPU 選擇和多卡旗標。例如建議雙卡分層，就加 `--split-model`。長度、每卡批次和優化器用你測過的設定。
+以這條指令為起點，沿用規劃工具建議的 GPU 選擇和多卡旗標。例如建議雙卡分層，就加 `--split-model`。長度、每卡批次和優化器沿用你交給規劃工具的設定。
 
 ```bash
 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \

@@ -69,17 +69,17 @@ Split the cleaned corpus. Keep any source and permission records separately.
 
 ### 3. Check your GPU and start LoopRes training
 
-Run the planner against your prepared data path. It checks the CUDA GPUs that are actually visible and their free memory, then prints one recommended layout and a command for a one-update smoke test. The default is the pinned Qwen3.5-2B-Base with LoopRes and Adafactor. Planning does not open your data, download model weights, or start training.
+Run the planner against your prepared data path. It checks the CUDA GPUs that are actually visible and their free memory, then prints one recommended layout and a ready-to-copy training command. The default is the pinned Qwen3.5-2B-Base with LoopRes and Adafactor. Planning does not open your data, download model weights, or start training.
 
 ```bash
-./lai plan cpt --data data/cpt --max-length 128
+./lai plan cpt --data data/cpt
 ```
 
-Run the printed command and check that `summary.json` shows `step: 1`. If the full run uses a different context length, plan and test one update at that length first. See [how the planner picks a layout](docs/multi-gpu.md#plan-before-training).
+Copy the command under **Recommended usage**. To check the training environment, use `./lai doctor`. See [how the planner picks a layout](docs/multi-gpu.md#plan-before-training).
 
 #### Planner options: `./lai plan`
 
-Give `plan` the **model, context length, batch size per card, and optimizer you actually intend to use**. Each affects the memory estimate. For example, if it prints `Recommended: Two-GPU layer split`, the smoke command already includes `--split-model`. You do not pass `--split-model`, `--nproc`, or `--fsdp2` into the planner.
+Give `plan` the **model, context length, batch size per card, and optimizer you actually intend to use**. Each affects the memory estimate. For example, if it prints `Recommended: Two-GPU layer split`, the command already includes `--split-model`. You do not pass `--split-model`, `--nproc`, or `--fsdp2` into the planner.
 
 To check whether DDP is a good fit for a 2048-token run:
 
@@ -93,20 +93,20 @@ These are all the **`plan`** options, not the `train` options. Run `./lai plan -
 | --- | --- | --- |
 | `cpt` or `sft` | `cpt` | Choose a fresh full-weight training stage. You can omit `cpt`. |
 | `--data DIR` | `data/cpt` or `data/sft` | Puts the prepared data path in the generated command without opening it. |
-| `--output DIR` | `runs/cpt-plan-smoke` or `runs/sft-plan-smoke` | Suggests the test output path. The planner creates nothing and adds a suffix if the path is taken. |
+| `--output DIR` | `runs/cpt-01` or `runs/sft-01` | Suggests an unused training output path. The planner creates nothing. |
 | `--model MODEL` | Pinned `Qwen/Qwen3.5-2B-Base` | Pick a compatible Qwen3.5 Hub model or a local snapshot. |
 | `--revision REF` | The pinned revision for the default model | Pick a Hub commit, tag, or branch. Omit for a local snapshot. |
 | `--architecture {loopres,dense}` | `loopres` | Select the architecture to estimate. |
 | `--optimizer {adafactor,adamw,muon}` | `adafactor` | Use this optimizer in the estimate and command. FSDP2 is only considered with `adamw`. |
 | `--goal {fit,throughput}` | `fit` | Prefer fewer GPUs when they fit, or consider DDP for throughput when each selected card fits a full replica. |
-| `--max-length N` | `2048` tokens | Plan for this context length. The first test above uses `128`. |
+| `--max-length N` | `2048` tokens | Estimate memory at this context length. |
 | `--batch-size N` | `1` per GPU | Set examples per batch per device. |
 | `--json` | Off | Print machine-readable output instead of text. |
 | `-h` / `--help` | Off | Show help without probing GPUs. |
 
 #### Start the full run: `./lai train`
 
-Start with this example. Carry over the GPU selection and parallel flags from the planner (for example, add `--split-model` if it recommends layer splitting). Use the context length, batch size and optimizer you tested.
+Start with this example. Carry over the GPU selection and parallel flags from the planner (for example, add `--split-model` if it recommends layer splitting). Use the context length, batch size and optimizer you gave the planner.
 
 ```bash
 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \

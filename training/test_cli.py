@@ -88,7 +88,7 @@ class EntryTests(unittest.TestCase):
         help_text = ' '.join(result.stdout.split())
         for value in ('default: cpt', 'default: loopres', 'default: adafactor',
                       'default: fit', 'default: 2048', 'default: 1',
-                      'data/<stage>', 'runs/<stage>-plan-smoke', '--json'):
+                      'data/<stage>', 'runs/<stage>-01', '--json'):
             self.assertIn(value, help_text)
 
     def test_new_sharding_flags_fail_closed_before_loading_weights(self):

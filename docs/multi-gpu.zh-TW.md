@@ -28,9 +28,9 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 <a id="plan-before-training"></a>
 ## 開訓前先用工具看建議
 
-新開全量訓練可先跑 `./lai plan cpt --data data/cpt --max-length 128`。單卡有餘裕就優先用一張；雙卡分層比較合適才用分層；只有明確選 AdamW 時才考慮 FSDP2。加 `--goal throughput` 才會另外考慮 DDP。工具看的是**當下剩餘**顯存，不是卡的標稱容量。估算下限和預留空間不是實測的激活或通訊用量，要用正式的長度做一步驗證。沒有配置通過估算時，工具只報原因，不會印訓練指令。程式可用 `--json` 讀取。
+新開全量訓練可先跑 `./lai plan cpt --data data/cpt`。單卡有餘裕就優先用一張；雙卡分層比較合適才用分層；只有明確選 AdamW 時才考慮 FSDP2。加 `--goal throughput` 才會另外考慮 DDP。工具看的是**當下剩餘**顯存，不是卡的標稱容量。估算下限和預留空間不是實測的激活或通訊用量，請用實際要跑的長度估算。沒有配置通過估算時，工具只報原因，不會印訓練指令。複製 **Recommended usage** 下方的指令，程式則可讀 `--json` 的 `recommended_usage`。檢查訓練環境用 `./lai doctor`。
 
-預設的 [Qwen3.5-2B-Base 文字模型尺寸](https://huggingface.co/Qwen/Qwen3.5-2B-Base/blob/b1485b2fa6dfa1287294f269f5fb618e03d52d7c/config.json) 隨 Lai 提供，可離線規劃。其他相容的 Qwen3.5 可以指定版本只讀模型設定，或用本機目錄。工具只給**新開全量 CPT/SFT**的指令，不替舊 checkpoint、TPU 或 adapter 重新選模式。SFT 仍會跑驗證，初測請用較小的已準備驗證集。
+預設的 [Qwen3.5-2B-Base 文字模型尺寸](https://huggingface.co/Qwen/Qwen3.5-2B-Base/blob/b1485b2fa6dfa1287294f269f5fb618e03d52d7c/config.json) 隨 Lai 提供，可離線規劃。其他相容的 Qwen3.5 可以指定版本只讀模型設定，或用本機目錄。工具只給**新開全量 CPT/SFT**的指令，不替舊 checkpoint、TPU 或 adapter 重新選模式。訓練時仍照常執行驗證。
 
 ## FSDP2：拆權重、梯度和優化器狀態
 
@@ -39,12 +39,11 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
   --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
-  --architecture loopres --data data/cpt --output runs/fsdp2-smoke \
-  --nproc 2 --fsdp2 --max-length 128 --max-steps 1 \
-  --gradient-accumulation 1 --validation-windows 2 --no-hf-upload --no-wandb
+  --architecture loopres --data data/cpt --output runs/fsdp2-01 \
+  --nproc 2 --fsdp2 --optimizer adamw
 ```
 
 - 支援 Dense／LoopRes 全量 CPT、SFT。FSDP2 用 AdamW，不用 Adafactor 或 Muon；卡組都支援原生 BF16 才用 BF16，否則用 FP32。不能混用 `--split-model`、MTP 或 `--time-limit`；可用 `--max-steps` 與 `--save-every` 控制步數和存檔頻率。
 - 顯存仍不夠、且主機 RAM 有餘裕才加 `--fsdp-cpu-offload`。權重分片、梯度和優化器狀態會在主機與 GPU 間搬移，通常較慢。Kaggle T4 ×2 建議先用 `--split-model`。
-- 啟動時會顯示模式。看 `run.json` 裡的 `hardware.distribution=fsdp2` 和 `hardware.sharded_parameters_per_rank`，再看 `metrics.jsonl` 的逐卡峰值。先確認一更新有 `summary.json` 的 `step: 1` 和 `checkpoint.pt`。匯集 checkpoint 也需要主機 RAM 和磁碟。
+- 啟動時會顯示模式。看 `run.json` 裡的 `hardware.distribution=fsdp2` 和 `hardware.sharded_parameters_per_rank`，再看 `metrics.jsonl` 的逐卡峰值。完整訓練會產生 `summary.json` 和 `checkpoint.pt`。匯集 checkpoint 也需要主機 RAM 和磁碟。
 - 同階段續訓要保留同一版程式、優化器、模式、卡數與 offload 設定。FSDP2 完成的全量 CPT 可用 `--init-full` 交給新的 SFT，只移轉權重。Kaggle notebook 可直接執行 `./lai`；自動產生的 Kaggle 工作尚不會加入 FSDP2 旗標。

@@ -162,13 +162,13 @@ def selected_visibility(indices, count, original):
     return ','.join(mapping[i].strip() for i in indices)
 
 
-def smoke_output(requested, stage):
-    base = Path(requested or f'runs/{stage}-plan-smoke')
+def unused_output(requested, stage):
+    base = Path(requested or f'runs/{stage}-01')
     for i in range(10000):
         path = base if not i else Path(f'{base}-{i}')
         if not path.exists() and not path.is_symlink():
             return str(path)
-    raise ValueError(f'No unused smoke output name near {base}')
+    raise ValueError(f'No unused training output name near {base}')
 
 
 def command(args, revision, layout, count, original_visibility):
@@ -177,8 +177,7 @@ def command(args, revision, layout, count, original_visibility):
     flags = ['./lai', 'train', args.stage, '--device', 'cuda', '--architecture', args.architecture,
              '--model', args.model, '--optimizer', args.optimizer, '--max-length', str(args.max_length),
              '--batch-size', str(args.batch_size), '--data', args.data or f'data/{args.stage}',
-             '--output', smoke_output(args.output, args.stage), '--max-steps', '1',
-             '--gradient-accumulation', '1', '--no-hf-upload', '--no-wandb']
+             '--output', unused_output(args.output, args.stage)]
     if revision:
         flags.extend(('--revision', revision))
     if layout.mode == 'split':
@@ -187,8 +186,6 @@ def command(args, revision, layout, count, original_visibility):
         flags.extend(('--nproc', str(len(indices))))
     if layout.mode == 'fsdp2':
         flags.append('--fsdp2')
-    if args.stage == 'cpt':
-        flags.extend(('--validation-windows', '2'))
     return ('CUDA_VISIBLE_DEVICES=' + shlex.quote(visible) + ' ' if visible is not None else '') + shlex.join(flags)
 
 
@@ -229,11 +226,11 @@ def report(args, torch):
     result.update(recommendation=layout.mode, reason=reasons[layout.mode],
                   selected_gpus=[g.index for g in layout.cards], floor_bytes=layout.floor,
                   reserve_bytes=layout.reserve, roomy=layout.roomy,
-                  smoke_command=command(args, revision, layout, count, os.environ.get('CUDA_VISIBLE_DEVICES')))
+                  recommended_usage=command(args, revision, layout, count, os.environ.get('CUDA_VISIBLE_DEVICES')))
     result['notes'].append('Memory is a lower-bound estimate, not measured training VRAM. Activations, allocator '
                            'overhead and any FSDP2 all-gathers can make actual peaks higher.')
     if not layout.roomy:
-        result['notes'].append('Tight memory: try only the one-update smoke test, not a long run.')
+        result['notes'].append('Tight memory: free VRAM or lower the context length or batch size before starting.')
     if not args.data:
         result['notes'].append(f'Replace data/{args.stage} with your prepared data directory if it differs.')
     return result
@@ -256,7 +253,7 @@ def print_report(result):
     for note in result['notes']:
         print(f'- {note}')
     if mode:
-        print(f'\nOne-update smoke test:\n{result["smoke_command"]}')
+        print(f'\nRecommended usage:\n{result["recommended_usage"]}')
 
 
 def main(argv=None):
@@ -280,7 +277,7 @@ def main(argv=None):
     parser.add_argument('--data', metavar='DIR',
                         help='prepared directory; not opened (default in command: data/<stage>)')
     parser.add_argument('--output', metavar='DIR',
-                        help='test output path, not created (default in command: runs/<stage>-plan-smoke)')
+                        help='training output path, not created (default in command: runs/<stage>-01)')
     parser.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
     if args.max_length < 2 or args.batch_size < 1:

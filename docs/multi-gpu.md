@@ -28,9 +28,9 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 <a id="plan-before-training"></a>
 ## Plan before training
 
-Run `./lai plan cpt --data data/cpt --max-length 128` for a fresh full-weight run. The planner prefers one GPU when it fits comfortably, uses a two-GPU layer split when that offers more room, and may select FSDP2 with an explicitly chosen AdamW optimizer. Add `--goal throughput` to also consider DDP. It reads current free memory, not advertised card capacity. Memory floors plus a reserve are heuristics, not measured activation or communication cost; verify at the intended context length. If the estimate cannot rule in a layout, the tool reports a blocker rather than emitting a command. Use `--json` for scripts.
+Run `./lai plan cpt --data data/cpt` for a fresh full-weight run. The planner prefers one GPU when it fits comfortably, uses a two-GPU layer split when that offers more room, and may select FSDP2 with an explicitly chosen AdamW optimizer. Add `--goal throughput` to also consider DDP. It reads current free memory, not advertised card capacity. Memory floors plus a reserve are heuristics, not measured activation or communication cost; verify at the intended context length. If the estimate cannot rule in a layout, the tool reports a blocker rather than emitting a command. Copy the command under **Recommended usage**, or read `recommended_usage` from `--json`. Use `./lai doctor` to check the training environment.
 
-The default [Qwen3.5-2B-Base text dimensions](https://huggingface.co/Qwen/Qwen3.5-2B-Base/blob/b1485b2fa6dfa1287294f269f5fb618e03d52d7c/config.json) are bundled for offline planning. Other compatible Qwen3.5 IDs may download only the model config for the given revision, or use a local snapshot. The planner emits a **fresh CPT/SFT** command; it does not infer a layout for older checkpoints, TPU or adapter runs. For SFT, use a small prepared validation set for the first trial; the trainer still runs validation.
+The default [Qwen3.5-2B-Base text dimensions](https://huggingface.co/Qwen/Qwen3.5-2B-Base/blob/b1485b2fa6dfa1287294f269f5fb618e03d52d7c/config.json) are bundled for offline planning. Other compatible Qwen3.5 IDs may download only the model config for the given revision, or use a local snapshot. The planner emits a **fresh CPT/SFT** command; it does not infer a layout for older checkpoints, TPU or adapter runs. The trainer still runs normal validation.
 
 ## FSDP2: shard weights, gradients and optimizer state
 
@@ -39,12 +39,11 @@ The default [Qwen3.5-2B-Base text dimensions](https://huggingface.co/Qwen/Qwen3.
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
   --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
-  --architecture loopres --data data/cpt --output runs/fsdp2-smoke \
-  --nproc 2 --fsdp2 --max-length 128 --max-steps 1 \
-  --gradient-accumulation 1 --validation-windows 2 --no-hf-upload --no-wandb
+  --architecture loopres --data data/cpt --output runs/fsdp2-01 \
+  --nproc 2 --fsdp2 --optimizer adamw
 ```
 
 - Use full Dense/LoopRes CPT or SFT. FSDP2 uses AdamW (not Adafactor/Muon), BF16 on GPU sets where every card supports it, otherwise FP32. It cannot be combined with `--split-model`, MTP, or `--time-limit`. Use `--save-every` and `--max-steps` to bound a run instead.
 - Add `--fsdp-cpu-offload` only if GPU memory is too tight and the host has enough RAM. It moves shards, gradients and optimizer state to the host between computations; interconnect and CPU overhead can be substantial. For T4 ×2, try `--split-model` first.
-- The launcher reports the selected mode. Check `hardware.distribution=fsdp2`, `hardware.sharded_parameters_per_rank` and the measured GPU peaks in `metrics.jsonl`. A successful one-step trial has `summary.json` with `step: 1` and one `checkpoint.pt`. Checkpoint gathering also needs host RAM and disk space.
+- The launcher reports the selected mode. Check `hardware.distribution=fsdp2`, `hardware.sharded_parameters_per_rank` and the measured GPU peaks in `metrics.jsonl`. The completed run writes `summary.json` and `checkpoint.pt`. Checkpoint gathering also needs host RAM and disk space.
 - Same-stage resume requires the same code, optimizer, mode, rank count and offload setting. Completed full FSDP2 runs can supply `--init-full` to a fresh SFT phase; only the weights transfer. Use the normal `./lai` command in a Kaggle notebook; the generated Kaggle worker does not add FSDP2 flags.
