@@ -59,12 +59,6 @@ source .venv/bin/activate && ./lai doctor
 
 看到 `GPU environment checks passed` 再繼續。若要驗證 Gated DeltaNet 加速核心也能實際運作，用 `./lai doctor --require-gdn-kernels`。換終端機後只需重新啟用 `.venv`，不用重裝。
 
-**在 Kaggle Notebook 分格操作：**
-
-1. 用 `%cd /kaggle/working`，執行 `!git clone https://github.com/kyle0518/kai.git lai`，再用 `%cd lai`。已下載就直接進入原目錄。
-2. 另開一格，第一行放 `%%bash`。在這格設定上面的 `export PATH`，執行 A 或 B 的安裝指令。
-3. 另開一格跑 `!.venv/bin/python lai doctor`。不同的 `!` 行不共用 `cd` 或 `source`；後續也可以用 `!.venv/bin/python lai` 執行其他命令。
-
 ### 2. 準備資料
 
 從至少兩個不同來源的 UTF-8 文章或書籍開始，每篇一個檔名不重複的 `.txt`。把下面的路徑換成放原文的資料夾：

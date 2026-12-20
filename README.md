@@ -59,12 +59,6 @@ source .venv/bin/activate && ./lai doctor
 
 Continue after `GPU environment checks passed`. To require working Gated DeltaNet acceleration, use `./lai doctor --require-gdn-kernels`. In a new terminal, activate `.venv` again; no reinstall is needed.
 
-**Running in separate Kaggle Notebook cells:**
-
-1. Use `%cd /kaggle/working`, run `!git clone https://github.com/kyle0518/kai.git lai`, then use `%cd lai`. If you've cloned it already, just enter that directory.
-2. Start the install cell with `%%bash`. Set `PATH` using the export command above, then run install route A or B.
-3. In a new cell run `!.venv/bin/python lai doctor`. Separate `!` lines don't share `cd` or `source`. You can run other Lai commands with `!.venv/bin/python lai` too.
-
 ### 2. Prepare data
 
 Start with UTF-8 articles or books from at least two independent sources, with one uniquely named `.txt` file per document. Replace the input path with your TXT folder:
