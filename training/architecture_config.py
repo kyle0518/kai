@@ -2,19 +2,23 @@
 import json
 from pathlib import Path
 
-ARCHITECTURES = ('dense', 'loopres', 'moe')
+ARCHITECTURES = ('dense', 'dualloop', 'loopres', 'moe')
 ARCHITECTURE_FILE = 'lai_architecture.json'
 DEFAULT_MOE_LAYERS = (8, 9, 10, 11)
 LOOPRES_LAYERS = tuple(range(6, 18))
 LOOPRES_STEPS = 3
-RECURRENT = ('loopres',)
+DUAL_LOOP_CORES = (tuple(range(8, 12)), tuple(range(12, 16)))
+DUAL_LOOP_LAYERS = (*DUAL_LOOP_CORES[0], *DUAL_LOOP_CORES[1])
+DUAL_LOOP_STEPS = 2
+RECURRENT = ('loopres', 'dualloop')
 
 
 def architecture_settings(architecture='dense', layers=None, repeats=None, experts=None):
     if architecture not in ARCHITECTURES:
         raise ValueError(f'architecture must be one of {ARCHITECTURES}')
     if layers is None:
-        layers = () if architecture == 'dense' else LOOPRES_LAYERS if architecture == 'loopres' else DEFAULT_MOE_LAYERS
+        layers = {'dense': (), 'loopres': LOOPRES_LAYERS, 'dualloop': DUAL_LOOP_LAYERS,
+                  'moe': DEFAULT_MOE_LAYERS}[architecture]
     elif isinstance(layers, str):
         fields = layers.split(',')
         if not all(field.strip().isdigit() and field.strip().isascii() for field in fields):
@@ -30,13 +34,15 @@ def architecture_settings(architecture='dense', layers=None, repeats=None, exper
     if architecture != 'dense' and not layers:
         raise ValueError(f'{architecture} needs at least one selected layer')
     if repeats is None:
-        repeats = LOOPRES_STEPS if architecture == 'loopres' else 1
+        repeats = {'loopres': LOOPRES_STEPS, 'dualloop': DUAL_LOOP_STEPS}.get(architecture, 1)
     if experts is None:
         experts = 2 if architecture == 'moe' else 1
     if type(repeats) is not int or (architecture not in RECURRENT and repeats != 1):
-        raise ValueError('Only LoopRes repeats layers; other architectures use one pass')
+        raise ValueError('Only recurrent architectures repeat layers; other architectures use one pass')
     if architecture == 'loopres' and (tuple(layers) != LOOPRES_LAYERS or repeats != LOOPRES_STEPS):
         raise ValueError('LoopRes fixes layers 6–17 and three passes (paper 2B setting)')
+    if architecture == 'dualloop' and (tuple(layers), repeats) != (DUAL_LOOP_LAYERS, DUAL_LOOP_STEPS):
+        raise ValueError('DualLoop fixes two independent cores 8–11 and 12–15, with two passes each')
     if type(experts) is not int or (architecture == 'moe' and not 2 <= experts <= 4) or (
             architecture != 'moe' and experts != 1):
         raise ValueError('moe requires 2–4 experts; other architectures use one')

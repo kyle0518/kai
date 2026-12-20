@@ -2,6 +2,9 @@
 
 [首頁](../README.zh-TW.md) · [English](multi-gpu.md) · **繁體中文**
 
+[DualLoop](dual-loop.zh-TW.md) 讓每個四層核心和閘門留在同一張卡，支援專用分階段流水線。用 `lai bench-train` 在同一台機器比較序列 MP。
+
+
 Lai 預設只用第一張可見 GPU。就算環境看得到兩張或更多，也不會自動拆模型或開啟 DDP。用 `CUDA_VISIBLE_DEVICES` 挑卡，用下列參數選訓練模式。
 
 | 你的情況 | 選哪種模式 |

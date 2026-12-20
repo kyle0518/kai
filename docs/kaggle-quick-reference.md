@@ -44,7 +44,7 @@ kaggle kernels push -p runs/kaggle/loopres-smoke --accelerator NvidiaL4
 
 ## Measure Dense vs LoopRes generation speed
 
-Run `./lai bench-generate --device cuda` in a Kaggle notebook to measure first-token and decode speed. See the [copy-and-paste notebook recipe](forward-speed.zh-TW.md) for setup and how to read the speed ratio.
+Run `./lai bench-generate --architecture loopres --device cuda` in a Kaggle notebook to measure first-token and decode speed. See the [copy-and-paste notebook recipe](forward-speed.zh-TW.md) for setup and how to read the speed ratio.
 
 ## Continue a private run
 

@@ -104,7 +104,7 @@ def model_budget(args, torch):
     from transformers import AutoConfig, Qwen3_5ForCausalLM, Qwen3_5TextConfig
     from . import full
     from .architecture import apply_architecture
-    from .architecture_config import architecture_settings
+    from .architecture_config import RECURRENT, architecture_settings
 
     revision = qwen.training_revision(args.model, args.revision or default_model_revision(args.model))
     if (args.model, revision) in ((qwen.MODEL_ID, qwen.MODEL_REVISION), (qwen.BASE_ID, qwen.BASE_REVISION)):
@@ -125,8 +125,8 @@ def model_budget(args, torch):
             from .mtp import Predictor
 
             model.mtp = Predictor(model.config)
-        if args.architecture == 'loopres':
-            apply_architecture(model, 'loopres', settings['layers'], settings['repeats'])
+        if args.architecture in RECURRENT:
+            apply_architecture(model, args.architecture, settings['layers'], settings['repeats'])
     if not all(p.is_meta for p in model.parameters()):
         raise RuntimeError('The model did not support allocation-free shape inspection')
     if config.tie_word_embeddings and model.lm_head.weight is not model.model.embed_tokens.weight:
@@ -558,6 +558,17 @@ def report(args, torch, *, progress=None):
         result['mtp'] = mtp_config.signature(args.mtp_depth, args.mtp_weight)
     result.update(revision=revision, parameters=budget['parameters'], single_floor_bytes=sum(budget['single']),
                   optimizer=args.optimizer, max_length=args.max_length)
+    if args.architecture == 'dualloop':
+        counts = getattr(budget.get('shape'), 'checkpoint_groups', ())
+        result['architecture_work'] = dict(physical_layers=24, logical_layers=32,
+                                           delta_visits=24, attention_visits=8,
+                                           gate_updates=2, cores=[[8, 9, 10, 11], [12, 13, 14, 15]])
+        if budget.get('cut') is not None and counts:
+            left = sum(g[0] < budget['cut'] for g in counts)
+            result['architecture_work']['split_layer_visits'] = [left, len(counts) - left]
+            result['architecture_work']['split_before_layer'] = budget['cut']
+            result['notes'].append('DualLoop keeps each core and gate on one device. '
+                                   'Use bench-train to compare serial MP vs MP pipeline with the actual accumulation.')
     if best and requested_optimizer == 'auto':
         result['optimizer_reason'] = plan_choices.OPTIMIZER_REASONS[args.optimizer]
     if best and requested_length is None and args.max_length != plan_choices.CONTEXT_TARGET:
@@ -777,8 +788,8 @@ def main(argv=None):
     parser.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B (Instruct)')
     parser.add_argument('--revision', metavar='REF',
                         help='Hub commit, tag or branch; omit for local folders or the pinned default model')
-    parser.add_argument('--architecture', choices=('loopres', 'dense'), default='loopres',
-                        help='architecture to estimate (default: loopres)')
+    parser.add_argument('--architecture', choices=('dualloop', 'loopres', 'dense'), default='dualloop',
+                        help='architecture to estimate (default: dualloop)')
     parser.add_argument('--optimizer', choices=plan_choices.OPTIMIZERS, default='auto',
                         help='picks by stage and GPU fit (default: auto); any named optimizer is fixed')
     parser.add_argument('--goal', choices=('fit', 'throughput'), default='fit',

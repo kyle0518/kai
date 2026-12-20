@@ -34,6 +34,11 @@ def plan(model, devices, settings, optimizer_kind='adafactor'):
     """
     layers = model.model.layers
     blocks = [list(layer.parameters()) for layer in layers]
+    cores = tuple(getattr(model.model, 'cores', ()))
+    if cores:
+        # A gate follows the device of the final layer of its four-layer core.
+        for core, gate in zip(cores, model.model.loop_gates, strict=True):
+            blocks[core[-1]].extend(gate.parameters())
     inside = {id(p) for group in blocks for p in group}
     shared = [p for p in model.parameters() if id(p) not in inside]
     if devices not in (1, 2) or len(layers) < devices:
@@ -43,6 +48,8 @@ def plan(model, devices, settings, optimizer_kind='adafactor'):
     if devices == 2 and settings.get('architecture') == 'loopres':
         # Keep every recurrent visit and its cross-round residuals on one GPU.
         candidates = [i for i in candidates if not selected[0] < i <= selected[-1]]
+    if devices == 2 and cores:
+        candidates = [i for i in candidates if not any(core[0] < i <= core[-1] for core in cores)]
 
     muon_weights = set()
     if optimizer_kind == 'muon':
@@ -73,6 +80,17 @@ def plan(model, devices, settings, optimizer_kind='adafactor'):
         return max(sum(pair) for pair in layout(split)), traffic
 
     split = min(candidates, key=score)
+    if devices == 2 and cores:
+        # Memory is the first constraint. Among cuts near the minimum static
+        # peak, balance repeated decoder visits AND the GPU0 vocabulary head.
+        # Tensor elements are a workload proxy, not measured throughput.
+        ceiling = score(split)[0] * 1.08
+        visits = tuple(sum(p.numel() for p in blocks[i]) for i in model.model.schedule)
+        head = model.lm_head.weight.numel()
+        def balance(cut):
+            left = sum(n for i, n in zip(model.model.schedule, visits, strict=True) if i < cut)
+            return max(left + head, sum(visits) - left), score(cut)[0], cut
+        split = min((cut for cut in candidates if score(cut)[0] <= ceiling), key=balance)
     return split, layout(split)
 
 
@@ -93,7 +111,7 @@ def create(args, dtype, device, hardware):
     from .architecture import CachelessBackbone, apply_architecture
 
     if args.architecture_config['architecture'] == 'moe':
-        raise ValueError('Full training supports dense or LoopRes, not MoE')
+        raise ValueError('Full training supports Dense, DualLoop or LoopRes, not MoE')
     sharded = getattr(args, 'fsdp2', False)
     count = placement_count(device, getattr(args, 'split_model', False))
     model = qwen.load_model(args.model, args.revision, dtype=torch.float32,
@@ -105,9 +123,10 @@ def create(args, dtype, device, hardware):
         mtp.enable(model, args.model, args.revision, args.mtp_weight, getattr(args, 'mtp_depth', DEFAULT_DEPTH))
     model.requires_grad_(True)
     settings = args.architecture_config
-    if settings['architecture'] == 'loopres':
-        apply_architecture(model, 'loopres', settings['layers'], settings['repeats'])
-        model.model.checkpoint_blocks = True
+    if settings['architecture'] in RECURRENT:
+        apply_architecture(model, settings['architecture'], settings['layers'], settings['repeats'])
+        if settings['architecture'] == 'loopres':
+            model.model.checkpoint_blocks = True
     optimizer_kind = getattr(args, 'optimizer', None) or 'adafactor'
     split, memory = plan(model, count, settings, optimizer_kind)
     parts = []
@@ -151,6 +170,9 @@ def create(args, dtype, device, hardware):
         for i, layer in enumerate(layers):
             layer.to('cuda:0' if i < split else 'cuda:1')
         model.model.layers = layers
+        if settings['architecture'] == 'dualloop':
+            for core, gate in zip(model.model.cores, model.model.loop_gates, strict=True):
+                gate.to('cuda:0' if core[-1] < split else 'cuda:1')
         torch.cuda.empty_cache()
     elif sharded:
         # FSDP2 moves per-unit shards to the rank device after any phase transfer.
@@ -176,6 +198,13 @@ def create(args, dtype, device, hardware):
                     physical_layers=len(model.model.layers),
                     logical_layers=len(getattr(model.model, 'schedule', model.model.layers)),
                     parameter_and_optimizer_bytes=sum(pair[0] for pair in memory))
+    if settings['architecture'] == 'dualloop':
+        schedule = model.model.schedule
+        hardware.update(loop_cores=[list(core) for core in model.model.cores],
+                        loop_gate_parameters=sum(p.numel() for p in model.model.loop_gates.parameters()),
+                        logical_attention_visits=sum(model.config.layer_types[i] == 'full_attention' for i in schedule),
+                        partition_layer_visits=[sum(p['first_layer'] <= i < p['end_layer'] for i in schedule)
+                                                for p in parts])
     return model
 
 
@@ -258,12 +287,12 @@ def inspect(folder, stage, model, revision, tokenizer, snapshots):
         raise ValueError('Full run used a different model, revision or chat template')
     arch = sig['architecture']
     if arch['architecture'] == 'loop':
-        raise ValueError('Legacy Loop checkpoints require their original Lai source; this version supports Dense and LoopRes')
+        raise ValueError('Legacy Loop checkpoints require their original Lai source; this version supports Dense, DualLoop and LoopRes')
     if (arch['architecture'] not in ('dense', *RECURRENT) or
             architecture_settings(arch['architecture'], arch['layers'], arch['repeats'], arch['experts']) != arch):
         raise ValueError('Invalid full run architecture')
-    if arch['architecture'] == 'loopres' and stage not in ('cpt', 'sft', 'eval'):
-        raise ValueError('LoopRes currently supports training and unquantized evaluation only')
+    if arch['architecture'] in RECURRENT and stage not in ('cpt', 'sft', 'eval'):
+        raise ValueError(f"{arch['architecture']} supports full CPT/SFT and unquantized evaluation only; stock GGUF/QAT/RL is not supported")
     if (summary['step'] <= summary['start_step'] or
             summary['checkpoint_sha256'] != prepare_sft.file_hash(folder / 'checkpoint.pt')):
         raise ValueError('Previous full run is incomplete or its checkpoint changed')
@@ -286,17 +315,26 @@ def initialize(model, folder, parent):
     # A stage can explicitly switch MTP on/off. The text trunk must always match.
     # Stock inference/export ignores auxiliary parameters; when enabling after a
     # non-MTP stage use the official pretrained auxiliary weights already loaded.
-    if ({k for k in params if not k.startswith('mtp.')} !=
+    new_gates = ({name for name in params if name.startswith('model.loop_gates.')}
+                 if parent.get('initializes_dualloop') else set())
+    if parent.get('initializes_dualloop') and (sig['architecture']['architecture'] != 'dense'
+            or getattr(model, '_lai_architecture', {}).get('architecture') != 'dualloop'
+            or len(new_gates) != 4):
+        raise ValueError('Invalid Dense-to-DualLoop stage transfer')
+    if ({k for k in params if not k.startswith('mtp.')} - new_gates !=
             {k for k in saved if not k.startswith('mtp.')}):
         raise ValueError('Full model parameter names do not match')
     if bool(sig.get('mtp')) != any(k.startswith('mtp.') for k in saved):
         raise ValueError('MTP checkpoint metadata and tensors disagree')
     if any(k.startswith('mtp.') for k in params) and any(k.startswith('mtp.') for k in saved):
-        if params.keys() != saved.keys():
+        if params.keys() - new_gates != saved.keys():
             raise ValueError('MTP parameter names do not match')
 
     with torch.no_grad():
         for name, param in params.items():
+            if name in new_gates:
+                param.zero_()
+                continue
             if name not in saved and name.startswith('mtp.'):
                 continue
             value = saved[name]
@@ -317,8 +355,14 @@ def resolve(args, tokenizer, snapshots):
     if args.init_full:
         parent = inspect(args.init_full, args.stage, args.model, args.revision, tokenizer, snapshots)
         if args.architecture is not None and parent['architecture'] != args.architecture_config:
-            raise ValueError('Architecture mismatch with the previous full run')
-        args.architecture_config = parent['architecture']
+            if (args.stage != 'sft' or parent['architecture']['architecture'] != 'dense'
+                    or args.architecture_config['architecture'] != 'dualloop'):
+                raise ValueError('Architecture mismatch with the previous full run')
+            # Explicit SFT architecture conversion; never convert a resume or
+            # silently truncate the state of an existing LoopRes model.
+            parent['initializes_dualloop'] = True
+        else:
+            args.architecture_config = parent['architecture']
     return parent
 
 

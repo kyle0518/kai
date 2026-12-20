@@ -54,10 +54,13 @@ def setup(argv):
 
 def doctor(argv):
     from .arguments import add_gdn_options
+    from .architecture_config import RECURRENT
     from .progress_style import CommandProgress
 
     p = argparse.ArgumentParser(prog='lai doctor', description='Check the actual training Python and visible GPUs.')
     add_gdn_options(p)
+    p.add_argument('--architecture', choices=('dense', *RECURRENT), default='dense',
+                   help='also probe the DualLoop gate and report its fixed schedule')
     args = p.parse_args(argv)
     check_python(p)
     if args.require_gdn_kernels and args.gdn_kernels == 'off':
@@ -121,6 +124,15 @@ def check_environment(args, progress):
             torch.nn.functional.scaled_dot_product_attention(qkv, qkv, qkv, is_causal=True).float().mean().backward()
             if qkv.grad is None or not torch.isfinite(qkv.grad).all().item() or not qkv.grad.abs().sum().item():
                 raise RuntimeError('SDPA produced a missing, zero or non-finite gradient')
+            if getattr(args, 'architecture', 'dense') == 'dualloop':
+                from .dual_loop import PassGate
+
+                first = torch.ones((1, 2, 16), device=device, dtype=dtype, requires_grad=True)
+                gate = PassGate(16, 1e-6, device=device, dtype=torch.float32)
+                out = gate(first, first + 1)
+                out.float().mean().backward()
+                if not torch.equal(out, first) or gate.bias.grad is None or not gate.bias.grad.abs().sum().item():
+                    raise RuntimeError('DualLoop gate lost zero-init identity or gradient')
             if args.gdn_kernels != 'off':
                 progress.update(f'{label}: Testing Gated DeltaNet (may compile)', count=running)
             _, dispatch = acceleration.gdn_plan(torch, [device], dtype, mode=args.gdn_kernels,
@@ -155,6 +167,8 @@ def check_environment(args, progress):
     except (ImportError, OSError, RuntimeError) as error:
         fail('Training import failed.', f'Training import failed: {error}. {UV_SETUP_HINT}')
     progress.finish('Training packages imported.')
+    if getattr(args, 'architecture', 'dense') == 'dualloop':
+        print('DualLoop gate backward OK: L8–L11 ×2, L12–L15 ×2, 32 logical layer visits.')
     if not hasattr(torch.optim, 'Muon'):
         print('Optional Muon unavailable in this PyTorch build; Adafactor and AdamW are available.')
     print('GPU environment checks passed. Training will recheck and select local kernels automatically. '

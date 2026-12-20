@@ -4,7 +4,7 @@
 
 [English](README.md) · **繁體中文** · [快速上手](#快速上手) · [常用參數](#常用參數) · [操作指南](#詳細指南)
 
-Lai 以 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B)的文字主幹為起點。用文章做正文續訓（CPT），用審閱過的對話做微調（SFT），再和原始模型比較。主要架構是 [LoopRes](#loop)；想要不循環的對照，可用 Dense。這裡提供工具，不附 Lai 成品權重或語料。
+Lai 以 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B)的文字主幹為起點。用文章做正文續訓（CPT），用審閱過的對話做微調（SFT），再和原始模型比較。規劃器預設 [DualLoop](#loop)；Dense 是無迴圈對照，原 LoopRes 也保留。這裡提供工具，不附 Lai 成品權重或語料。
 
 ![Lai 流程：備料、訓練、評估與部署](docs/assets/lai-workflow.svg)
 
@@ -93,7 +93,7 @@ export WANDB_PROJECT=YOUR_PROJECT
 
 #### 先規劃再執行
 
-執行 **Recommended usage** 下方的指令。`plan` 讀取可見 GPU 的剩餘顯存，預設從固定版 Qwen3.5-2B 指令模型開始，採用 LoopRes。它不讀語料或啟動正式訓練；需要比較分卡策略時，可能用合成資料做短測。
+執行 **Recommended usage** 下方的指令。`plan` 讀取可見 GPU 的剩餘顯存，預設從固定版 Qwen3.5-2B 指令模型開始，採用 DualLoop。它不讀語料或啟動正式訓練；需要比較分卡策略時，可能用合成資料做短測。
 
 ```bash
 ./lai plan cpt --data data/cpt
@@ -105,7 +105,7 @@ export WANDB_PROJECT=YOUR_PROJECT
 | `--data DIR` | 設定建議指令中的備料路徑，例如 `data/cpt`。 |
 | `--output DIR` | 指定訓練輸出目錄。`plan` 不填時，會依序找未使用的目錄，例如 `runs/cpt-01`。 |
 | `--model MODEL` | 改用其他相容的 Qwen3.5 模型或本機權重。 |
-| `--architecture ARCH` | `plan` 預設用 `loopres`；需要不循環的對照時選 `dense`。 |
+| `--architecture ARCH` | `plan` 預設用 `dualloop`；需要不循環的對照時選 `dense`。 |
 | `--max-length N` | 設定每個 CPT 視窗或 SFT 對話的 token 上限；顯存不足時可以縮短。 |
 | `--batch-size N` | 設定每張 GPU 一次處理幾筆。 |
 | `--optimizer NAME` | 指定優化器，例如顯存吃緊時可選 `adafactor`。 |
@@ -119,7 +119,7 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 如果要略過規劃，直接指定訓練設定即可。請把輸出路徑換成未使用的目錄：
 
 ```bash
-./lai train cpt --model Qwen/Qwen3.5-2B --architecture loopres \
+./lai train cpt --model Qwen/Qwen3.5-2B --architecture dualloop \
   --data data/cpt --output runs/cpt-01 --optimizer adafactor \
   --max-length 1024 --mixed-precision auto
 ```
@@ -129,7 +129,7 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 | `--data DIR` | 指定 `prepare` 產生的資料目錄，例如 `data/cpt`。 |
 | `--output DIR` | 新訓練請用未使用的輸出目錄。續訓時若目錄已存在，Lai 會另建子目錄。 |
 | `--model MODEL` | 改用其他相容的 Qwen3.5 模型或本機權重。 |
-| `--architecture ARCH` | 新訓練可選 `loopres` 或 `dense`；`plan` 的建議指令已填入架構。 |
+| `--architecture ARCH` | 新訓練可選 `dualloop`、`loopres` 或 `dense`；`plan` 的建議指令已填入架構。 |
 | `--max-length N` | 設定每個 CPT 視窗或 SFT 對話的 token 上限；顯存不足時可以縮短。 |
 | `--batch-size N` | 設定每張 GPU 一次處理幾筆。 |
 | `--optimizer NAME` | 指定優化器，例如顯存吃緊時可選 `adafactor`。 |
@@ -143,11 +143,11 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 預設值和其他選項見[命令參考](docs/cli-reference.zh-TW.md)。
 
 <a id="loop"></a>
-## LoopRes
+## DualLoop
 
-LoopRes 重用中間 12 層做三輪運算，前後各 6 層只跑一次。Lai 支援全量 CPT、SFT、遞迴 MTP 和未量化評估；這個架構目前不支援原生 RL、量化匯出或 TPU。見[架構與 Dense 對照](docs/architecture-lab.zh-TW.md#loopres-design)。
+DualLoop 讓 L8–L11 和 L12–L15 各自跑兩輪，以零起點閘門寫回。共 32 次層執行，Dense 是 24 次、LoopRes 是 48 次。第二輪共享權重，但使用獨立的解碼快取。支援全量 CPT／SFT、雙卡 MP 與未量化評估；不支援標準 GGUF 匯出、RL、QAT 或 TPU。見 [DualLoop 設計和指令](docs/dual-loop.zh-TW.md)。
 
-用 `./lai bench-generate --device cuda` 量測 Dense 和 LoopRes 的首 token 與解碼速度。兩種模型都預設開啟快取；加 `--no-loopres-cache` 可和舊的 LoopRes 路徑對照。[Kaggle 測速流程](docs/forward-speed.zh-TW.md)。
+用 `./lai bench-train --device cuda` 測完整訓練更新，`./lai bench-forward`／`./lai bench-generate` 分別測前向與生成。要保留原 LoopRes 對照，加 `--architecture loopres`。層數不是速度、顯存或品質實測。
 
 <a id="操作指南"></a>
 ## 詳細指南

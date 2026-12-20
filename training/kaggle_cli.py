@@ -23,12 +23,13 @@ ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTesla
                 'tpu': ('TpuV5E8', 'TpuV6E8')}
 # Do not package .git, auth files, fixtures, notebooks, arbitrary input data, or user outputs.
 RUNTIME = (
-    'training/timebox.py', 'training/arguments.py', 'training/precision.py', 'training/progress.py', 'training/progress_style.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/gpu_kernels.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/mp_pipeline.py', 'training/plan_memory.py', 'training/fsdp_optimizers.py', 'training/mtp.py', 'training/mtp_config.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
-    'training/kaggle_job.py', 'training/architecture.py', 'training/architecture_config.py', 'training/loop_res.py', 'training/loop_cache.py',
+    'training/timebox.py', 'training/arguments.py', 'training/precision.py', 'training/progress.py', 'training/progress_style.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/gpu_kernels.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/mp_pipeline.py', 'training/mp_dual.py', 'training/plan_memory.py', 'training/fsdp_optimizers.py', 'training/mtp.py', 'training/mtp_config.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
+    'training/kaggle_job.py', 'training/architecture.py', 'training/architecture_config.py', 'training/loop_res.py', 'training/loop_cache.py', 'training/dual_loop.py',
     'training/prep_workers.py', 'training/prepared_output.py', 'training/data_cache.py', 'training/data_cache_compat.py', 'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
     'training/requirements-sft.txt', 'training/sft.py', 'training/train.py', 'training/sft_seed.json', 'training/zh_tw.py',
     'evaluation/engine.py', 'evaluation/grading.py', 'evaluation/profiles.py',
     'evaluation/report.py', 'evaluation/runner.py', 'evaluation/sft.py', 'evaluation/smoke.py',
+    'evaluation/forward_speed.py', 'evaluation/generation_speed.py', 'evaluation/training_speed.py',
     'evaluation/benchmarks/__init__.py', 'evaluation/benchmarks/chat.py',
     'evaluation/benchmarks/focus.py', 'evaluation/benchmarks/memory.py',
     'evaluation/benchmarks/sft.py', 'evaluation/benchmarks/sources.json',
@@ -272,6 +273,7 @@ def build(args):
                     gradient_accumulation=args.gradient_accumulation, batch_size=args.batch_size,
                     method=args.method, rank=args.rank, alpha=args.alpha, learning_rate=args.learning_rate,
                     save_every=args.save_every, seed=args.seed, evaluate=args.evaluate, split_model=args.split_model,
+                    parallelism=args.parallelism,
                     mixed_precision=args.mixed_precision, tf32=args.tf32,
                     mtp=args.mtp, mtp_depth=args.mtp_depth, mtp_weight=args.mtp_weight,
                     install_dependencies=not args.no_install, wheelhouse=args.wheelhouse,
@@ -451,6 +453,7 @@ def main(argv=None):
 
     mtp_config.add_options(nb)
     nb.add_argument('--split-model', action='store_true', help='explicitly split full training across two CUDA GPUs')
+    nb.add_argument('--parallelism', choices=('mp', 'mp-pipeline'), help='explicit serial or pipelined two-GPU MP')
     nb.add_argument('--accelerator', help='Kaggle machine shape matching --device')
     nb.add_argument('--stage', choices=('cpt', 'sft', 'rl', 'qat'), default='sft')
     nb.add_argument('--init-full', help='mounted previous full run (train directory)')

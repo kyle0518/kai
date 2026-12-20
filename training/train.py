@@ -11,7 +11,7 @@ import random
 from time import perf_counter
 
 from . import data_cache, full, lineage, prepare_sft, qwen, wandb_monitor
-from .architecture_config import ARCHITECTURE_FILE, ARCHITECTURES, architecture_settings
+from .architecture_config import ARCHITECTURE_FILE, ARCHITECTURES, RECURRENT, architecture_settings
 
 # Qwen3.5 has both full-attention and Gated DeltaNet blocks.
 TARGETS = ['q_proj', 'k_proj', 'v_proj', 'o_proj', 'in_proj_qkv', 'out_proj']
@@ -380,10 +380,10 @@ def train(args, stack):
     if getattr(args, 'mtp', False) and (not whole or args.device == 'tpu'):
         raise ValueError('MTP is supported for full-parameter CPT/SFT/QAT on CPU/CUDA only')
     settings = args.architecture_config
-    if settings['architecture'] == 'loopres' and not whole:
-        raise ValueError('LoopRes requires --method full')
+    if settings['architecture'] in RECURRENT and not whole:
+        raise ValueError(f"{settings['architecture']} requires --method full")
     if whole and (settings['architecture'] == 'moe' or args.init_adapter):
-        raise ValueError('Use full for Dense or LoopRes; pass --init-full instead of --init-adapter')
+        raise ValueError('Use full for Dense, DualLoop or LoopRes; pass --init-full instead of --init-adapter')
     if not whole and args.device == 'tpu' and args.stage != 'sft':
         raise ValueError('TPU adapter jobs support dense SFT only; select --method full for other stages')
     if not whole and args.init_full:
@@ -435,9 +435,9 @@ def train(args, stack):
     if whole:
         parent = full.resolve(args, tokenizer, local_files)
         settings = args.architecture_config
-    if settings['architecture'] == 'loopres' and (
+    if settings['architecture'] in RECURRENT and (
             args.stage not in ('cpt', 'sft') or args.device not in ('cpu', 'cuda', 'auto')):
-        raise ValueError('LoopRes supports full CPT/SFT on CPU or CUDA')
+        raise ValueError(f"{settings['architecture']} supports full CPT/SFT on CPU or CUDA")
     if args.init_adapter:
         parent = lineage.inspect(args.init_adapter, args.stage, args.model, args.revision,
                                  tokenizer, local_files)
@@ -517,8 +517,12 @@ def train(args, stack):
                      lr=args.learning_rate, attention_backend=hardware['attention_backend'],
                      gdn_kernel_packages=hardware.get('gdn_kernel_packages', {}))
     if getattr(model, '_lai_mp_pipeline', None) is not None:
-        signature['mp_pipeline'] = mp_pipeline.VERSION
+        signature['mp_pipeline'] = hardware['mp_pipeline']
         signature['source_sha256']['mp_pipeline.py'] = prepare_sft.file_hash(Path(mp_pipeline.__file__))
+        if settings['architecture'] == 'dualloop':
+            from . import mp_dual
+
+            signature['source_sha256']['mp_dual.py'] = prepare_sft.file_hash(Path(mp_dual.__file__))
     if device.type == 'cuda':
         from . import acceleration
         signature.update(acceleration.gdn_signature(hardware))
@@ -558,6 +562,11 @@ def train(args, stack):
         if settings['architecture'] == 'loopres':
             from . import loop_res
             signature['source_sha256']['loop_res.py'] = prepare_sft.file_hash(Path(loop_res.__file__))
+        if settings['architecture'] == 'dualloop':
+            from . import dual_loop, loop_cache
+
+            signature['source_sha256'].update(
+                {Path(f).name: prepare_sft.file_hash(Path(f)) for f in (dual_loop.__file__, loop_cache.__file__)})
         if settings['architecture'] == 'moe':
             signature['router_balance_weight'] = architecture.BALANCE_WEIGHT
     if group:
@@ -762,7 +771,7 @@ def main(argv=None, *, stage=None, prog=None):
     if args.fsdp2:
         if (args.stage not in ('cpt', 'sft') or args.method != 'full'
                 or args.device not in ('cpu', 'cuda') or args.dry_run or args.architecture == 'moe'):
-            p.error('--fsdp2 supports full Dense/LoopRes CPT and SFT on CUDA/CPU, without --dry-run')
+            p.error('--fsdp2 supports full Dense/DualLoop/LoopRes CPT and SFT on CUDA/CPU, without --dry-run')
         if args.budget:
             p.error('--fsdp2 does not support --time-limit yet; use --max-steps and --save-every')
         if getattr(args, 'nproc', None) is None and 'LOCAL_RANK' not in os.environ:

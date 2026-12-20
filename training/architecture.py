@@ -127,8 +127,12 @@ def apply_architecture(base, architecture='dense', layers=None, repeats=None, ex
     if layers[-1] >= len(decoder.layers):
         raise ValueError(f'architecture layer {layers[-1]} outside {len(decoder.layers)} decoder layers')
     if architecture in RECURRENT:
-        from .loop_res import LoopResBackbone
-        base.model = LoopResBackbone(decoder, layers, settings['repeats'])
+        if architecture == 'dualloop':
+            from .dual_loop import DualLoopBackbone
+            base.model = DualLoopBackbone(decoder)
+        else:
+            from .loop_res import LoopResBackbone
+            base.model = LoopResBackbone(decoder, layers, settings['repeats'])
         base.config.use_cache = False
         if base.generation_config is not None:
             base.generation_config.use_cache = False

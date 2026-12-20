@@ -2,6 +2,9 @@
 
 [Home](../README.md) · **English** · [繁體中文](architecture-lab.zh-TW.md) · [LoopRes training](training-stages.md#loop)
 
+**[DualLoop: current default planner architecture](dual-loop.md)**
+
+
 ### Goals and acceptance criteria
 
 LoopRes is Lai’s Loop Transformer architecture. Select it in the first stage with `--architecture loopres` and inherit it in SFT using `--init-full`. This path supports full-weight CPT/SFT and unquantized evaluation. Handoff, reloading and generation have been checked using a small CPU model; quality of the full Qwen3.5-2B run remains unverified. MoE is a separate Top-1 rsLoRA SFT experiment.

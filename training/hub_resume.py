@@ -92,6 +92,10 @@ def _defaults(path, stage, argv):
         set_if_omitted('--architecture', arch.get('architecture'))
         if arch.get('layers'):
             set_if_omitted('--architecture-layers', ','.join(map(str, arch['layers'])))
+        if arch.get('architecture') == 'dualloop' and sig.get('placement') == 'cuda-two-gpu-layer-split-v1':
+            if not any(_has(argv, flag) for flag in ('--parallelism', '--split-model',
+                                                    '--mp-pipeline', '--no-mp-pipeline')):
+                extra.extend(('--parallelism', 'mp-pipeline' if sig.get('mp_pipeline') else 'mp'))
         if arch.get('architecture') == 'moe':
             set_if_omitted('--moe-experts', arch.get('experts'))
         if sig.get('mtp'):

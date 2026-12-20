@@ -146,11 +146,40 @@ def before_loopres_inference(current):
     return dict(current, source_sha256={**sources, 'loop_res.py': old})
 
 
+# Introducing DualLoop doesn't alter the Dense, original LoopRes or MoE
+# training graphs or formats, including the original MP schedule. Bridge only
+# the exact reviewed source pairs. Every other signature field still matches.
+DUAL_LOOP_INTRO = {'architecture.py': ('b82857c44154aca405c2504b4906eeb3c8e6750e8a4bc87d6ce55b86cd898a2c',
+                     'a7af3dd8dcaf737c8820e0602cb0a6e7a473245dbe3813140416d343b52e7968'),
+ 'architecture_config.py': ('eaa1548926c7be253637c254972f56e07187fe894f9eaa5e3014bd95ab06d51e',
+                            '0d250239439282b38b9e5a3fe8e0df8f35f9a3424a9526ce83f77524e79b6abf'),
+ 'full.py': ('71f20d8bebdd5321c9e2d67750a75a5c55edab98ee3995e0e171e394f206a2f9',
+             'a392c7986b6aefbef2a32667aa7f0bc85140d9ab2dd8067c76eca98c279bf0cf'),
+ 'mp_pipeline.py': ('36fb6739aca493d4eb74153b710aa75b02085689829a75baa70b5987e1677cf1',
+                    '7a3a00bbd9ea082d54ad8e849e131194dfbd13f85db46eb6e41139a2c8ca09ae'),
+ 'train.py': ('13a06fd6a0671b4a9fa2459f0d48d75869dcd55796dc5e6062c11e4c6e239ef6',
+              '4f8dab324328c4bb7152923c752a179c6f890430207b2ac7facc53767ee6c798')}
+
+
+def before_dual_loop(current):
+    if ((current.get('architecture') or {}).get('architecture', 'dense') not in ('dense', 'loopres', 'moe')
+            or current.get('mp_pipeline') not in (None, 'two-slot-decoder-shared-head-v1')):
+        return None
+    sources = current.get('source_sha256', {})
+    seen = DUAL_LOOP_INTRO.keys() & sources.keys()
+    if 'train.py' not in seen or any(sources[key] != DUAL_LOOP_INTRO[key][1] for key in seen):
+        return None
+    return dict(current, source_sha256={**sources, **{key: DUAL_LOOP_INTRO[key][0] for key in seen}})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    original = before_dual_loop(current)
+    if original is not None and (resume_matches(previous, original) or pre_cpt_tokens_match(previous, original)):
+        return True
     uncached = before_loopres_inference(current)
     if uncached is not None and (resume_matches(previous, uncached) or pre_cpt_tokens_match(previous, uncached)):
         return True

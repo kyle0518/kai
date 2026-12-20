@@ -28,6 +28,7 @@ class Shape:
     layer_types: tuple
     checkpoint_groups: tuple
     loop_core: tuple
+    dual_cores: tuple = ()
 
     @classmethod
     def from_model(cls, model, config):
@@ -43,11 +44,18 @@ class Shape:
             size = decoder.size
             blocks = tuple(core[i:i+size] for i in range(0, len(core), size))
             groups = (*groups[:core[0]], *(blocks * decoder.steps), *groups[core[-1]+1:])
+        dual = tuple(getattr(decoder, 'cores', ()))
+        if dual:
+            # Full stock decoder layer checkpoints are reused per visit.
+            gates = tuple(sum(p.numel() for p in g.parameters()) for g in decoder.loop_gates)
+            elements = tuple(n + sum(g for c, g in zip(dual, gates, strict=True) if c[-1] == i)
+                             for i, n in enumerate(elements))
+            groups = tuple((i,) for i in decoder.schedule)
         return cls(config.hidden_size, config.intermediate_size, config.vocab_size,
                    config.num_attention_heads, config.head_dim, config.linear_num_value_heads,
                    config.linear_key_head_dim, config.linear_value_head_dim,
                    model.lm_head.weight.numel(), sum(p.numel() for p in model.parameters()) - sum(elements),
-                   elements, tuple(config.layer_types), groups, core)
+                   elements, tuple(config.layer_types), groups, core, dual)
 
 
 def fsdp_state(shapes, count, optimizer='adamw', *, muon_masks=None):
@@ -141,6 +149,8 @@ def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precisio
             # Keep cross-block residuals and allow extra FP32 stack/normalized
             # states during the deepest residual read (up to five sources).
             stash += 2 * boundary
+        # FP32 delta, RMS, tanh and their backward saves at each local gate.
+        stash += 6 * 4 * hidden * sum(start <= g[-1] < end for g in shape.dual_cores)
         def recompute(group):
             extra = 3 * 5 * 4 * hidden if len(group) > 1 else 0
             return sum(layer_work[i] for i in group) + extra

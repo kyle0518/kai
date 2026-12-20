@@ -88,7 +88,7 @@ class LoopResTests(unittest.TestCase):
         out = self.root / 'forward-speed.json'
         entry = Path(__file__).resolve().parents[1] / 'lai'
         completed = subprocess.run(
-            [sys.executable, str(entry), 'bench-forward', '--model', str(self.model),
+            [sys.executable, str(entry), 'bench-forward', '--architecture', 'loopres', '--model', str(self.model),
              '--device', 'cpu', '--cpu-threads', '1', '--lengths', '4', '7', '--batch-size', '2',
              '--logits-to-keep', '0', '--warmup', '1', '--repeats', '2', '--json', str(out)],
             capture_output=True, text=True, timeout=90,
@@ -222,7 +222,7 @@ class LoopResTests(unittest.TestCase):
         out = self.root / 'generation-speed.json'
         entry = Path(__file__).resolve().parents[1] / 'lai'
         completed = subprocess.run(
-            [sys.executable, str(entry), 'bench-generate', '--model', str(self.model),
+            [sys.executable, str(entry), 'bench-generate', '--architecture', 'loopres', '--model', str(self.model),
              '--device', 'cpu', '--cpu-threads', '1', '--lengths', '5', '--batch-size', '2',
              '--new-tokens', '3', '--warmup', '1', '--repeats', '2', '--json', str(out)],
             capture_output=True, text=True, timeout=90,
@@ -385,3 +385,11 @@ class LoopResTests(unittest.TestCase):
             result = engine.model.generate(ids, attention_mask=torch.ones_like(ids), do_sample=False,
                                            use_cache=True, max_new_tokens=3)
         self.assertEqual(result.shape, (1, 7))
+
+
+def load_tests(loader, tests, _pattern):
+    # GitHub Actions names this recurrent suite explicitly.
+    from . import test_dual_loop
+
+    tests.addTests(loader.loadTestsFromModule(test_dual_loop))
+    return tests

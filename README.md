@@ -4,7 +4,7 @@
 
 **English** · [繁體中文](README.zh-TW.md) · [Quick start](#quick-start) · [Common options](#common-options) · [Guides](#guides)
 
-Lai starts from the text backbone of the [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B). Use articles for continued pretraining (CPT), reviewed conversations for supervised fine-tuning (SFT), then compare against the original model. [LoopRes](#loop) is the main architecture; Dense is available as a non-recurrent baseline. This repository ships tools, not Lai weights or a corpus.
+Lai starts from the text backbone of the [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B). Use articles for continued pretraining (CPT), reviewed conversations for supervised fine-tuning (SFT), then compare against the original model. [DualLoop](#loop) is the default planner architecture. Dense is the non-recurrent baseline and the original LoopRes remains selectable. This repository ships tools, not Lai weights or a corpus.
 
 ![Lai workflow: prepare data, train, evaluate and deploy](docs/assets/lai-workflow.svg)
 
@@ -93,7 +93,7 @@ Start with UTF-8 articles or books from at least two independent sources, with o
 
 #### Plan the run
 
-Run the command printed under **Recommended usage**. The planner checks free VRAM on the visible GPUs and defaults to the pinned Qwen3.5-2B instruction model with LoopRes. It doesn't open your corpus or launch the full run; when comparing GPU layouts, it can run a short synthetic trial.
+Run the command printed under **Recommended usage**. The planner checks free VRAM on the visible GPUs and defaults to the pinned Qwen3.5-2B instruction model with DualLoop. It doesn't open your corpus or launch the full run; when comparing GPU layouts, it can run a short synthetic trial.
 
 ```bash
 ./lai plan cpt --data data/cpt
@@ -105,7 +105,7 @@ Run the command printed under **Recommended usage**. The planner checks free VRA
 | `--data DIR` | Set the prepared data path in the recommended command, such as `data/cpt`. |
 | `--output DIR` | Name the run directory. Leave it out of `plan` to get the first unused numbered path, such as `runs/cpt-01`. |
 | `--model MODEL` | Start from a different compatible Qwen3.5 model or a local snapshot. |
-| `--architecture ARCH` | Use `dense` for a non-recurrent baseline instead of the planner's default `loopres`. |
+| `--architecture ARCH` | Use `dense` for a non-recurrent baseline instead of the planner's default `dualloop`. |
 | `--max-length N` | Set the token limit for each CPT window or SFT conversation. Shorten it if VRAM is tight. |
 | `--batch-size N` | Set how many examples each GPU processes at once. |
 | `--optimizer NAME` | Fix the optimizer, for example `adafactor` if memory is tight. |
@@ -119,7 +119,7 @@ See the [GPU planner guide](docs/multi-gpu.md#plan-before-training) for how Lai 
 To run training without the planner, specify the settings directly. Use a new output directory:
 
 ```bash
-./lai train cpt --model Qwen/Qwen3.5-2B --architecture loopres \
+./lai train cpt --model Qwen/Qwen3.5-2B --architecture dualloop \
   --data data/cpt --output runs/cpt-01 --optimizer adafactor \
   --max-length 1024 --mixed-precision auto
 ```
@@ -129,7 +129,7 @@ To run training without the planner, specify the settings directly. Use a new ou
 | `--data DIR` | Use the directory created by `prepare`, such as `data/cpt`. |
 | `--output DIR` | Use a new output directory for a fresh run. If it exists when resuming, Lai creates a new child directory. |
 | `--model MODEL` | Start from a different compatible Qwen3.5 model or a local snapshot. |
-| `--architecture ARCH` | Choose `loopres` or `dense` for a fresh run; the planner's recommendation already includes an architecture. |
+| `--architecture ARCH` | Choose `dualloop`, `loopres` or `dense` for a fresh run; the planner's recommendation already includes an architecture. |
 | `--max-length N` | Set the token limit for each CPT window or SFT conversation. Shorten it if VRAM is tight. |
 | `--batch-size N` | Set how many examples each GPU processes at once. |
 | `--optimizer NAME` | Fix the optimizer, for example `adafactor` if memory is tight. |
@@ -143,11 +143,11 @@ To run training without the planner, specify the settings directly. Use a new ou
 See the [command reference](docs/cli-reference.md) for defaults and other options.
 
 <a id="loop"></a>
-## LoopRes
+## DualLoop
 
-LoopRes runs the middle 12 layers three times, with the first and last six layers run once. Lai supports full-weight CPT, SFT, recurrent MTP, and unquantized evaluation on this path. LoopRes does not currently support native RL, quantized export, or TPU. See the [architecture and Dense baseline guide](docs/architecture-lab.md#loopres-design).
+DualLoop repeats L8–L11 and L12–L15 separately and uses a zero-initialized gate at each boundary. It runs 32 layer visits, versus 24 for Dense and 48 for LoopRes. A repeated layer keeps its original weights and gets its own decode cache. Full CPT/SFT, MP, cached unquantized evaluation, and speed tools are supported; the standard GGUF path, RL, QAT and TPU are not. See [DualLoop: design and commands](docs/dual-loop.md).
 
-Run `./lai bench-generate --device cuda` to compare Dense and LoopRes time to first token and decoding. Caching is enabled by default for both models; use `--no-loopres-cache` to compare with uncached LoopRes. [Kaggle benchmark instructions](docs/kaggle-quick-reference.md#measure-dense-vs-loopres-generation-speed).
+Use `./lai bench-train --device cuda` for full-update timing, or `./lai bench-forward` / `./lai bench-generate` for forward and generation. Pass `--architecture loopres` for the previous comparison. Layer counts are not measured speed or quality.
 
 <a id="guides"></a>
 ## Detailed guides

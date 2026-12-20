@@ -16,7 +16,7 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--output DIR` | `runs/cpt-01` or `runs/sft-01` | If omitted, suggests the first free numbered directory. If supplied, uses that exact path and warns if it already exists. |
 | `--model MODEL` | Pinned `Qwen/Qwen3.5-2B` (Instruct) | Specify `Qwen/Qwen3.5-2B-Base` for the base model, another compatible Qwen3.5 Hub model, or a local snapshot. |
 | `--revision REF` | Built-in Qwen models use their pinned commit | Override the pin with a Hub commit, tag, or branch. Omit for the built-in models and local snapshots. |
-| `--architecture {loopres,dense}` | `loopres` | Select the architecture to estimate. |
+| `--architecture {dualloop,loopres,dense}` | `dualloop` | Select the architecture to estimate. |
 | `--optimizer {auto,adafactor,adamw,muon}` | `auto` | Prefers Muon for CPT on native BF16 or AdamW for SFT when the same layout fits; can choose Adafactor to save memory. A named optimizer is fixed. |
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | Use native BF16 when available. Otherwise prefer FP32; CPT can fall back to FP16 with a warning if needed to fit. For SFT, FP16 is opt-in. |
 | `--tf32 {auto,on,off}` | `auto` | Independently allow TF32 for eligible FP32 CUDA operations when the selected GPUs support it. |

@@ -12,11 +12,12 @@ COMMANDS = {
     'plan': 'recommend a GPU layout before starting full CPT or SFT',
     'clean': 'clean your TXT folder: clean --input TXT_DIR --output JSONL',
     'prepare': 'prepare or verify a split: prepare {cpt,sft,rl,qat} [options]',
-    'smoke': 'run one full dense SFT update using synthetic examples',
+    'smoke': 'run one full SFT update using synthetic examples',
     'train': 'train a stage: train {cpt,sft,rl,qat} --data DIR --output NEW_DIR [options]',
     'eval': 'compare a completed run against the base model',
-    'bench-forward': 'measure paired Dense vs LoopRes forward speed on the same model weights',
-    'bench-generate': 'compare actual Dense vs LoopRes generation speed, including decode',
+    'bench-forward': 'measure paired Dense vs DualLoop or LoopRes forward speed',
+    'bench-generate': 'compare actual Dense vs DualLoop or LoopRes generation speed',
+    'bench-train': 'measure full-update speed for two architecture and MP configurations',
     'upload-checkpoint': 'retry one checkpoint backup to an explicitly named private Hugging Face repo',
     'export': 'export a completed run to GGUF and test CPU decoding',
 }
@@ -24,6 +25,7 @@ COMMANDS = {
 
 def smoke(argv):
     from . import mtp_config, prepare_sft, train, qwen
+    from .architecture_config import RECURRENT
     from .arguments import (add_attention_options, add_model_split, add_parallelism_option,
                             check_attention_options, check_model_split)
     from .progress import add_options as add_log_options
@@ -37,6 +39,7 @@ def smoke(argv):
     p.add_argument('--output', type=Path, required=True, help='new directory on persistent storage')
     p.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B; or a local snapshot')
     p.add_argument('--revision')
+    p.add_argument('--architecture', choices=('dense', *RECURRENT), default='dense')
     p.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
     p.add_argument('--nproc', type=int, metavar='N', help='smoke-test N data-parallel ranks on the same synthetic split')
     mtp_config.add_options(p)
@@ -55,6 +58,7 @@ def smoke(argv):
         prepare_sft.main(['--output', str(data)])
         return train.main(['--data', str(data), '--output', str(args.output),
                            '--model', args.model, '--device', args.device, '--max-steps', '1',
+                           '--architecture', args.architecture,
                            '--gradient-accumulation', '2' if args.parallelism == 'mp-pipeline' else '1',
                            '--save-every', '1',
                            '--attention-backend', args.attention_backend, '--gdn-kernels', args.gdn_kernels,
@@ -129,6 +133,7 @@ def main(argv=None, *, started=None):
             return import_module('training.train').main(flags, stage=stage, prog=f'lai train {stage}')
     target = {'clean': 'training.clean_text', 'eval': 'evaluation.sft',
               'bench-forward': 'evaluation.forward_speed', 'bench-generate': 'evaluation.generation_speed',
+              'bench-train': 'evaluation.training_speed',
               'export': 'training.export_cpu'}
     return import_module(target[command]).main(tail)
 

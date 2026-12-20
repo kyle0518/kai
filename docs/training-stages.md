@@ -86,6 +86,8 @@ Train first, then choose the quantization recipe and deployment format. The comm
 Export the QAT and parent checkpoints using **the same quantization recipe**. See [paired evaluation and CPU acceptance](stages/04-evaluation.md) and the [llama.cpp build guide](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md). These CPU tools are not required for GPU training. The GGUF path applies to supported models, not LoopRes.
 
 <a id="loop"></a>
+**DualLoop (default planner):** See [DualLoop training, evaluation and speed](dual-loop.md).
+
 **Loop Transformer (LoopRes):** Use `--architecture loopres` in the first stage, then `--init-full` to inherit it in SFT. Layers 6–17 share weights across three passes. Train and evaluate it without quantization first. LoopRes does not currently support RL or quantized export. [LoopRes training commands](../README.md#loop) · [Architecture guide](architecture-lab.md)
 
 <a id="edit"></a>

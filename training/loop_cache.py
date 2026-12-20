@@ -1,4 +1,4 @@
-"""Request-local Qwen KV and DeltaNet histories for each logical LoopRes visit."""
+"""Request-local Qwen KV and DeltaNet histories for each logical recurrent visit."""
 from copy import copy
 
 from transformers.cache_utils import DynamicCache
@@ -7,9 +7,10 @@ from transformers.cache_utils import DynamicCache
 class LoopResCache(DynamicCache):
     def __init__(self, backbone):
         # Do not change the model's physical config or layer indices. Only the
-        # cache sees the expanded schedule (12 attention, 36 DeltaNet visits).
+        # cache sees independent slots; execution and slot order can differ.
         config = copy(backbone.config)
-        config.layer_types = [config.layer_types[index] for index in backbone.schedule]
+        schedule = getattr(backbone, 'cache_schedule', backbone.schedule)
+        config.layer_types = [config.layer_types[index] for index in schedule]
         config.num_hidden_layers = len(config.layer_types)
         super().__init__(config=config)
         self.owner = backbone._cache_owner

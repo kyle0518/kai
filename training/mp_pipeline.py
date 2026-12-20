@@ -63,9 +63,14 @@ def configure(model, args, hardware):
                                f'{free/GIB:.2f} GiB was free. Use --no-mp-pipeline or run plan again.')
         hardware['mp_pipeline'] = 'off (insufficient headroom)'
         return
-    pipeline = Pipeline(torch)
+    if getattr(model, '_lai_architecture', {}).get('architecture') == 'dualloop':
+        from . import mp_dual
+
+        pipeline, version = mp_dual.Pipeline(torch, cut), mp_dual.VERSION
+    else:
+        pipeline, version = Pipeline(torch), VERSION
     model._lai_mp_pipeline = pipeline
-    hardware['mp_pipeline'] = VERSION
+    hardware['mp_pipeline'] = version
 
 
 def decoder_batch(model, rows, pad, device):

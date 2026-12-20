@@ -85,6 +85,8 @@ D="$PWD/work"
 QAT 與父權重應用**同一量化配方**匯出並比較。詳見[建置 llama.cpp、安裝轉換器及執行 CPU 驗收](./kaggle-manual.zh-TW.md#cpu)；這些 CPU 工具不是 GPU 訓練的必要條件。
 
 <a id="loop"></a>
+**雙迴圈（規劃器預設）**：見 [DualLoop 訓練、評估與測速](dual-loop.zh-TW.md)。
+
 **Loop Transformer（LoopRes）**：第一階段加 `--architecture loopres`，後續 SFT 用 `--init-full` 繼承。中段第 6–17 層共用權重跑三次；先做未量化訓練與評估，暫不支援量化匯出。LoopRes 尚未接 RL。[LoopRes 訓練指令](../README.zh-TW.md#loop)
 
 <a id="edit"></a>

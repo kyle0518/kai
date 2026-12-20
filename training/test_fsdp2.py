@@ -65,6 +65,23 @@ class FSDP2Tests(unittest.TestCase):
         self.assertTrue(all(0 < n < hardware['total_parameters'] for n in hardware['sharded_parameters_per_rank']))
         self.assertEqual(sum(hardware['sharded_parameters_per_rank']), hardware['total_parameters'])
 
+    def test_two_rank_dualloop_checkpoint(self):
+        import torch
+
+        tiny_model(self.work / 'tiny', (('linear_attention',) * 3 + ('full_attention',)) * 6)
+        self.command('prepare', 'cpt', '--smoke', '--output', 'books', '--tokenizer', 'tiny')
+        flags = ['train','cpt','--architecture','dualloop','--device','cpu','--parallelism','fsdp2',
+                 '--model','tiny','--data','books','--max-length','32','--gradient-accumulation','2',
+                 '--validation-windows','1','--no-hf-upload','--no-wandb']
+        self.command(*flags, '--output','dual-first','--max-steps','1')
+        self.command(*flags, '--resume','dual-first/checkpoint.pt','--output','dual-resume','--max-steps','2')
+        saved = torch.load(self.work/'dual-resume/checkpoint.pt', map_location='cpu', weights_only=True)
+        self.assertEqual(saved['step'], 2)
+        self.assertEqual(saved['signature']['distribution'], 'fsdp2')
+        self.assertEqual(saved['signature']['architecture']['architecture'], 'dualloop')
+        self.assertGreater(saved['full']['model.loop_gates.0.bias'].abs().sum().item(), 0)
+        self.assertGreater(saved['full']['model.loop_gates.1.bias'].abs().sum().item(), 0)
+
     def test_two_rank_dense_sft_matches_ddp(self):
         import torch
 

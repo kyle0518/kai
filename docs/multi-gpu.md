@@ -2,6 +2,9 @@
 
 [Home](../README.md) · **English** · [繁體中文](multi-gpu.zh-TW.md)
 
+[DualLoop](dual-loop.md) keeps each four-layer core and its gate on one device and can use a dedicated stage pipeline. Compare it with serial MP using `lai bench-train` on your GPUs.
+
+
 Lai uses the first visible GPU by default. It does not split the model or turn on DDP merely because more GPUs are visible. Choose the devices with `CUDA_VISIBLE_DEVICES`, then choose a training mode:
 
 | Situation | Mode |

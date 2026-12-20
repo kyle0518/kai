@@ -2,6 +2,9 @@
 
 [首頁](../README.zh-TW.md) · [English](architecture-lab.md) · **繁體中文** · [返回主線](training-stages.zh-TW.md#loop)
 
+**[DualLoop：規劃器現在的預設架構](dual-loop.zh-TW.md)**
+
+
 ### 目標與完成條件
 
 Lai 的 Loop Transformer 架構 LoopRes 在第一段以 `--architecture loopres` 開啟，SFT 用 `--init-full` 繼承。它走全量 CPT/SFT 與未量化評估；小型 CPU 模型已驗證交接、重載與生成，正式 Qwen3.5-2B 品質仍待驗證。MoE 是另一路 Top-1 rsLoRA SFT 實驗。

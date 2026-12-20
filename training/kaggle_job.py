@@ -11,7 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 from . import full, mtp_config
-from .architecture_config import architecture_settings, read_architecture
+from .architecture_config import RECURRENT, architecture_settings, read_architecture
 from .qwen import MODEL_ID, MODEL_REVISION
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,7 +26,7 @@ STAGE_LR = full.LR
 ADAPTER_LR = {'cpt': 5e-5, 'sft': 1e-4, 'rl': 1e-6, 'qat': 5e-6}
 DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None, method='full', rank=None, alpha=None,
                 learning_rate=None, stage='sft', group_size=None, max_new_tokens=None, revision=None,
-                from_kernel=None, from_dataset=None, seed=42, evaluate=False, install_dependencies=True, split_model=False,
+                from_kernel=None, from_dataset=None, seed=42, evaluate=False, install_dependencies=True, split_model=False, parallelism=None,
                 architecture=None, architecture_layers=None, moe_experts=None, mixed_precision=None, tf32=None,
                 mtp=False, mtp_depth=None, mtp_weight=mtp_config.DEFAULT_WEIGHT,
                 **POSITIVE, **dict.fromkeys((*PATHS, *OPTIONAL_POSITIVE)))
@@ -73,10 +73,14 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         raise ValueError('mtp_weight must be finite and positive')
     if type(cfg['split_model']) is not bool:
         raise ValueError('split_model must be a boolean')
-    if cfg['split_model'] and (not whole or cfg['device'] != 'cuda'):
-        raise ValueError('--split-model requires CUDA full-parameter training')
+    if cfg['parallelism'] not in (None, 'mp', 'mp-pipeline') or (cfg['parallelism'] and cfg['split_model']):
+        raise ValueError('Choose mp or mp-pipeline without the older --split-model flag')
+    if (cfg['split_model'] or cfg['parallelism']) and (not whole or cfg['device'] != 'cuda'):
+        raise ValueError('Layer-split training requires CUDA full-parameter training')
+    if cfg['parallelism'] == 'mp-pipeline' and (stage not in ('cpt', 'sft') or cfg['mtp']):
+        raise ValueError('MP pipeline in Kaggle requires full CUDA CPT/SFT without MTP')
     if whole and cfg['architecture'] == 'moe':
-        raise ValueError('Full training supports Dense/LoopRes; MoE requires --method rslora on CUDA')
+        raise ValueError('Full training supports Dense/DualLoop/LoopRes; MoE requires --method rslora on CUDA')
     if (whole and cfg['init_adapter']) or (not whole and cfg['init_full']):
         raise ValueError('Do not mix full checkpoints with adapters')
     for key, default in [('rank', 16), ('alpha', 8)]:
@@ -132,9 +136,9 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     arch = job_architecture(cfg)
     if cfg['mode'] == 'probe' and arch['architecture'] != 'dense':
         raise ValueError('TPU probe requires Dense')
-    if arch['architecture'] == 'loopres' and (not whole or stage not in ('cpt', 'sft')
+    if arch['architecture'] in RECURRENT and (not whole or stage not in ('cpt', 'sft')
                                               or cfg['device'] != 'cuda'):
-        raise ValueError('LoopRes Kaggle jobs require full CPT/SFT on CUDA')
+        raise ValueError(f"{arch['architecture']} Kaggle jobs require full CPT/SFT on CUDA")
     if not whole and arch['architecture'] != 'dense' and (stage != 'sft' or parent):
         raise ValueError('MoE requires a stock SFT start')
     if not whole and arch['architecture'] != 'dense' and cfg['device'] == 'tpu':
@@ -189,7 +193,9 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     if cfg['max_length'] is None:
         cfg['max_length'] = 256 if mode == 'smoke' else 512
     if cfg['gradient_accumulation'] is None:
-        cfg['gradient_accumulation'] = 1 if mode == 'smoke' else 16
+        cfg['gradient_accumulation'] = (2 if cfg['parallelism'] == 'mp-pipeline' else 1) if mode == 'smoke' else 16
+    if cfg['parallelism'] == 'mp-pipeline' and cfg['gradient_accumulation'] < 2:
+        raise ValueError('MP pipeline needs two or more microbatches per update')
     if cfg['max_steps'] is None and mode == 'smoke':
         cfg['max_steps'] = 1
     if cfg['max_length'] < 2 or (stage == 'rl' and cfg['max_new_tokens'] >= cfg['max_length']):
@@ -345,7 +351,9 @@ def train_job(python, cfg, data, out, env):
         if previous['method'] != 'full':
             raise ValueError('Expected a full parent run, not an adapter')
         if cfg['architecture'] is not None and job_architecture(cfg) != previous['architecture']:
-            raise ValueError('Architecture mismatch with the parent full run')
+            if not (cfg['stage'] == 'sft' and previous['architecture']['architecture'] == 'dense'
+                    and cfg['architecture'] == 'dualloop'):
+                raise ValueError('Architecture mismatch with the parent full run')
     command = [python, '-m', 'training.progress', cfg['stage']]
     if rl:
         args = ['--data', data, '--group-size', cfg['group_size'], '--max-new-tokens', cfg['max_new_tokens']]
@@ -363,6 +371,8 @@ def train_job(python, cfg, data, out, env):
         args.extend(('--model', MODEL_ID))
     if cfg['split_model']:
         args.append('--split-model')
+    if cfg['parallelism']:
+        args.extend(('--parallelism', cfg['parallelism']))
     if cfg['mtp']:
         args.extend(('--mtp', '--mtp-depth', cfg['mtp_depth'], '--mtp-weight', cfg['mtp_weight']))
     for key in ('device', 'max_steps', 'epochs', 'learning_rate', 'save_every', 'seed', 'mixed_precision', 'tf32'):
@@ -380,7 +390,7 @@ def train_job(python, cfg, data, out, env):
     if whole:
         run = read_settings(out / 'train/run.json')
         hw = run['hardware']
-        expected = previous['architecture'] if cfg['init_full'] else arch
+        expected = previous['architecture'] if cfg['init_full'] and cfg['architecture'] is None else arch
         if (run['signature']['method'] != 'full' or run['signature']['architecture'] != expected
                 or summary.get('format') != full.FORMAT or not summary.get('checkpoint_sha256')
                 or not hw['total_parameters'] or hw['trainable_parameters'] != hw['total_parameters']):
