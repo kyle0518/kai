@@ -76,7 +76,7 @@ def lai_show_line(raw, renderer, handles):
         try:
             item = json.loads(raw[len(LAI_PROGRESS_PREFIX):])
             channel, line = item['channel'], item['line']
-            if channel not in ('prepare', 'training') or not isinstance(line, str) or len(line) > 4096:
+            if channel not in ('prepare', 'training', 'plan', 'doctor') or not isinstance(line, str) or len(line) > 4096:
                 raise ValueError('Unknown progress record')
         except (ValueError, KeyError, TypeError):
             pass

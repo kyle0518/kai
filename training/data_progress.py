@@ -4,7 +4,7 @@ from shutil import get_terminal_size
 import sys
 from time import monotonic
 
-from .progress_style import ProgressStyle, event, notebook_events
+from .progress_style import ProgressStyle, notebook_events, notebook_shell, notebook_view, progress_update
 
 
 def add_progress_option(parser):
@@ -30,8 +30,9 @@ class DataProgress:
         self.clock = clock
         self.current = 0
         self.last_update = None
-        self.notebook = notebook_events()
-        self.live = (enabled and not self.notebook and os.environ.get('TERM', '') != 'dumb'
+        self.view = notebook_view(self.stream) if enabled and not notebook_events() else None
+        self.notebook = self.view is not None or notebook_events()
+        self.live = (enabled and not self.notebook and not notebook_shell() and os.environ.get('TERM', '') != 'dumb'
                      and bool(getattr(self.stream, 'isatty', lambda: False)()))
         self.style = ProgressStyle(self.stream, color=self.live)
 
@@ -82,7 +83,7 @@ class DataProgress:
                 line += '  done'
         if self.notebook:
             try:
-                event(self.stream, 'prepare', line)
+                progress_update(self.stream, self.view, 'prepare', line)
             except (OSError, ValueError):
                 self.enabled = False
         else:

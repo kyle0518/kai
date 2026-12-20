@@ -6,10 +6,11 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+import sys
 import unittest
 from unittest.mock import patch
 
-from . import cli, kaggle_job, progress, run_output
+from . import cli, distributed, kaggle_job, progress, progress_style, run_output
 from .progress_style import NOTEBOOK_PREFIX
 
 
@@ -116,12 +117,138 @@ class ProgressTests(unittest.TestCase):
         self.assertNotIn('\r', out)
 
     def test_ddp_launcher_and_nonleading_ranks_add_no_headers(self):
-        for args, env in ((['--nproc', '2'], {}), (['--ddp'], {'RANK': '1', 'LOCAL_RANK': '1'})):
+        for args, env in ((['--nproc', '2'], {}), (['--parallelism', 'fsdp2'], {'LAI_NOTEBOOK_PROGRESS': 'events'}),
+                          (['--parallelism=ddp'], {'LAI_NOTEBOOK_PROGRESS': 'events'}),
+                          (['--ddp'], {'RANK': '1', 'LOCAL_RANK': '1'})):
             stream = io.StringIO()
             flags = ['--output', str(self.run), *args]
             with redirect_stdout(stream), patch.dict(os.environ, env, clear=True), progress.training_display('cpt', flags):
                 print('existing worker output')
             self.assertEqual(stream.getvalue(), 'existing worker output\n')
+
+    def test_notebook_shell_detected_even_with_pseudo_tty_in_fsdp_rank_zero(self):
+        self.hardware['distribution'] = 'fsdp2'
+        out = self.dispatch(FakeTerminal(), ('--fsdp2',), {'RANK': '0', 'LOCAL_RANK': '0',
+                                                           'KAGGLE_KERNEL_RUN_TYPE': 'Interactive'})
+        self.assertIn('FSDP2 x2', out)
+        self.assertNotIn('DDP x2', out)
+        self.assertIn('60/100', out)
+        self.assertIn('100/100', out)
+        self.assertNotIn('\x1b', out)
+        self.assertNotIn('\r', out)
+        self.assertNotIn(NOTEBOOK_PREFIX, out)
+
+    def test_notebook_shell_limits_only_intermediate_updates(self):
+        out = FakeTerminal()
+        with (patch.dict(os.environ, {'JPY_PARENT_PID': '123'}, clear=True),
+              patch.object(progress, 'monotonic', side_effect=[0., .01, .02, 4.])):
+            display = progress.TerminalProgress(out, 'cpt', self.run)
+            for step in (51, 52, 53, 100):
+                display.draw(self.metrics, step)
+            display.close()
+        self.assertIn('51/100', out.getvalue())
+        self.assertNotIn('52/100', out.getvalue())
+        self.assertNotIn('53/100', out.getvalue())
+        self.assertIn('100/100', out.getvalue())
+
+    def test_native_notebook_creates_one_display_and_updates_it(self):
+        values = []
+
+        def display(value, *, display_id):
+            self.assertTrue(display_id)
+            values.append(('start', value))
+            return SimpleNamespace(update=lambda line: values.append(('update', line)))
+
+        with patch.dict(sys.modules, {
+                'IPython': SimpleNamespace(get_ipython=lambda: SimpleNamespace(kernel=object())),
+                'IPython.display': SimpleNamespace(Pretty=str, display=display),
+        }):
+            out = self.dispatch(io.StringIO())
+        self.assertEqual([kind for kind, _ in values].count('start'), 1)
+        self.assertIn('Preparing data and model', values[0][1])
+        self.assertTrue(any('60/100' in line for _, line in values))
+        self.assertIn('100/100', values[-1][1])
+        self.assertIn('complete', values[-1][1])
+        self.assertIn('Complete', out)
+        self.assertNotIn(NOTEBOOK_PREFIX, out)
+
+    def test_notebook_parent_relay_uses_rank_zero_events_and_keeps_json_passthrough(self):
+        output = io.StringIO()
+        with (patch.dict(os.environ, {}, clear=True), redirect_stdout(output),
+              redirect_stderr(io.StringIO()), patch.object(progress_style, 'notebook_view', return_value='view'),
+              patch.object(progress_style, 'relay_notebook', return_value=0) as relay,
+              patch.object(distributed.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as raw):
+            distributed.launch('cpt', [], 2, 'cpu', fsdp2=True)
+            self.assertIn('--fsdp2', relay.call_args.args[0])
+            self.assertEqual(relay.call_args.args[1], 'view')
+            raw.assert_not_called()
+            relay.reset_mock()
+            distributed.launch('cpt', ['--log-format', 'json'], 2, 'cpu', fsdp2=True)
+            self.assertIn('--log-format', raw.call_args.args[0])
+            relay.assert_not_called()
+        record_env = {'LAI_NOTEBOOK_PROGRESS': 'events', 'RANK': '0', 'LOCAL_RANK': '0'}
+        stream = io.StringIO()
+        args = ['--output', str(self.run), '--fsdp2']
+        for rank in ('0','1'):
+            with (redirect_stdout(stream), patch.dict(os.environ, {**record_env, 'RANK': rank}, clear=True),
+                  progress.training_display('cpt', args)):
+                print(json.dumps(self.metrics), flush=True)
+        events = [row for row in stream.getvalue().splitlines() if row.startswith(NOTEBOOK_PREFIX)]
+        self.assertEqual(len(events), 2)  # rank zero start and one real metric; no rank one duplicate
+        self.assertEqual(json.loads(events[1][len(NOTEBOOK_PREFIX):])['channel'], 'training')
+
+    def test_notebook_launcher_preserves_reviewed_old_ddp_and_fsdp_checkpoints(self):
+        from . import data_cache_compat as compat, prepare_sft
+        old, new = compat.NOTEBOOK_LAUNCHER
+        self.assertEqual(prepare_sft.file_hash(Path(distributed.__file__)), new)
+        for mode in ('ddp', 'fsdp2'):
+            with self.subTest(mode=mode):
+                current = dict(stage='cpt', distribution=mode, world_size=2,
+                               source_sha256={'distributed.py': new, 'train.py': compat.DUAL_LOOP_INTRO['train.py'][1]})
+                before = dict(current, source_sha256={**current['source_sha256'], 'distributed.py': old})
+                self.assertTrue(compat.pre_cpt_tokens_match(before, current))
+                older = compat.before_dual_loop(before)
+                self.assertIsNotNone(older)
+                self.assertTrue(compat.pre_cpt_tokens_match(older, current))
+                self.assertFalse(compat.pre_cpt_tokens_match(dict(before, world_size=4), current))
+                unsafe = dict(current, source_sha256={**current['source_sha256'], 'distributed.py': 'unknown'})
+                self.assertFalse(compat.pre_cpt_tokens_match(before, unsafe))
+
+    def test_notebook_plan_and_doctor_use_events_without_ansi_or_marker_leak(self):
+        out = FakeTerminal()
+        values = []
+        with patch.dict(os.environ, {'JPY_SESSION_NAME': 'notebook', 'TERM': 'xterm'}, clear=True):
+            for label in ('Plan', 'Doctor'):
+                with progress_style.CommandProgress(label, 1, stream=out) as view:
+                    view.stage(1, 'Setup', 'before checking')
+                    view.finish('passed', count=(2,2,'checks'))
+        self.assertIn('Doctor [1/1] Setup', out.getvalue())
+        self.assertIn('2/2 checks', out.getvalue())
+        self.assertNotIn('\x1b', out.getvalue())
+        self.assertNotIn('\r', out.getvalue())
+        self.assertNotIn(NOTEBOOK_PREFIX, out.getvalue())
+
+        def display(value, *, display_id):
+            values.append(value)
+            return SimpleNamespace(update=lambda x: values.append(x))
+
+        relay = progress_style.NotebookView(out, str, display)
+        for line in (NOTEBOOK_PREFIX + '{"channel":"plan","line":"first"}',
+                     NOTEBOOK_PREFIX + '{"channel":"plan","line":"second"}',
+                     NOTEBOOK_PREFIX + '{"channel":"doctor","line":"third"}',
+                     'worker diagnostic'):
+            relay.relay(line)
+        self.assertEqual(values, ['first', 'second', 'third'])
+        self.assertIn('worker diagnostic', out.getvalue())
+
+    def test_notebook_display_error_falls_back_without_stopping_work(self):
+        out = io.StringIO()
+        def error(*_a, **_kw):
+            raise RuntimeError('display unavailable')
+        view = progress_style.NotebookView(out, str, error)
+        view.update('training', 'still training')
+        view.update('training', 'finished')
+        self.assertEqual(out.getvalue(), 'still training\nfinished\n')
 
     def test_ascii_terminal_fallback(self):
         out = self.dispatch(AsciiTerminal(), env={'NO_COLOR': '1'})

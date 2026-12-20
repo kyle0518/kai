@@ -172,11 +172,24 @@ def before_dual_loop(current):
     return dict(current, source_sha256={**sources, **{key: DUAL_LOOP_INTRO[key][0] for key in seen}})
 
 
+# The Notebook relay only changes how the launcher displays stdout. The
+# distributed training group, scaling and backward path are unchanged.
+NOTEBOOK_LAUNCHER = (
+    '3485fed4ea2553e5795803c94b27c5b8fa1191607c9c10307d89ef9b8301d2c3',
+    'b4ec623272afae50bef20accbc40a689a3f8e97daed26f27cdabc954d2bc65ab',
+)
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    sources = current.get('source_sha256', {})
+    if sources.get('distributed.py') == NOTEBOOK_LAUNCHER[1]:
+        prior = dict(current, source_sha256={**sources, 'distributed.py': NOTEBOOK_LAUNCHER[0]})
+        if resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior):
+            return True
     original = before_dual_loop(current)
     if original is not None and (resume_matches(previous, original) or pre_cpt_tokens_match(previous, original)):
         return True

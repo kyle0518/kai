@@ -6,8 +6,9 @@ import os
 from pathlib import Path
 from shutil import get_terminal_size
 import sys
+from time import monotonic
 
-from .progress_style import ProgressStyle, event, notebook_events
+from .progress_style import ProgressStyle, notebook_events, notebook_shell, notebook_view, progress_update
 
 
 def option(flags, name):
@@ -53,8 +54,11 @@ class TerminalProgress:
         self.run = {}
         self.buffer = ''
         self.live = False
-        self.notebook = notebook_events()
-        self.animated = not self.notebook and (
+        self.view = None if notebook_events() else notebook_view(stream)
+        self.notebook = self.view is not None or notebook_events()
+        self.notebook_child = not self.notebook and notebook_shell()
+        self.last_snapshot = None
+        self.animated = not (self.notebook or self.notebook_child) and (
             bool(getattr(stream, 'isatty', lambda: False)()) if live is None else live)
         self.mean_seconds = None
         self.last_progress = None
@@ -111,7 +115,7 @@ class TerminalProgress:
                 line = f'  {self.stage} [{bar}] {counter}{self.separator}{label}'
             else:
                 line = f'  {self.stage}{self.separator}{label}'
-            event(self.stream, 'training', line)
+            progress_update(self.stream, self.view, 'training', line)
         else:
             self.section('Status', label)
             self.stream.flush()
@@ -154,7 +158,8 @@ class TerminalProgress:
         device = clean(hardware.get('name') or hardware.get('device', 'device'))
         world = hardware.get('world_size')
         if type(world) is int and world > 1:
-            device += f' / DDP x{world}'
+            kind = 'FSDP2' if hardware.get('distribution', sig.get('distribution')) == 'fsdp2' else 'DDP'
+            device += f' / {kind} x{world}'
         if configured:
             device += ' / ' + ', '.join(configured)
         dtype = hardware.get('dtype') or sig.get('dtype')
@@ -192,7 +197,8 @@ class TerminalProgress:
         if self.notebook and self.last_progress is not None:
             old = self.separator + 'saving and validating'
             if old in self.last_progress:
-                event(self.stream, 'training', self.last_progress.replace(old, self.separator + 'complete', 1))
+                progress_update(self.stream, self.view, 'training',
+                                self.last_progress.replace(old, self.separator + 'complete', 1))
         cells = [f'{self.stage} finished at step {step:,}']
         if isinstance(row.get('validation_after'), dict):
             before = number((row.get('validation_before') or {}).get('exact'), '.1%')
@@ -304,13 +310,21 @@ class TerminalProgress:
                 rendered += item
         if self.notebook:
             self.last_progress = rendered
-            event(self.stream, 'training', rendered)
+            progress_update(self.stream, self.view, 'training', rendered)
         elif self.animated:
             self.clear()
             self.stream.write(rendered)
             self.live = True
             self.stream.flush()
         else:
+            # Kaggle/Jupyter ! commands stream plain text. Keep it readable
+            # without relying on carriage return or flooding the output cell.
+            if self.notebook_child:
+                now = monotonic()
+                if (self.last_snapshot is not None and now - self.last_snapshot < 2.
+                        and (not limit or step < limit)):
+                    return
+                self.last_snapshot = now
             self.static(rendered)
             self.stream.flush()
 
@@ -321,9 +335,12 @@ def training_display(stage, flags, *, preflight=False):
     output = option(flags, '--output')
     mode = option(flags, '--log-format') or os.environ.get('LAI_LOG_FORMAT', 'text')
     rank = os.environ.get('RANK', os.environ.get('LOCAL_RANK', '0'))
-    distributed = '--ddp' in flags or '--fsdp2' in flags or 'LOCAL_RANK' in os.environ
+    parallelism = option(flags, '--parallelism')
+    worker = 'LOCAL_RANK' in os.environ
+    distributed = '--ddp' in flags or '--fsdp2' in flags or worker
+    launcher = option(flags, '--nproc') is not None or (parallelism in ('ddp', 'fsdp2') and not worker)
     if (mode == 'json' or (not output and not preflight) or '--help' in flags or '-h' in flags
-            or ('--dry-run' in flags and not preflight) or option(flags, '--nproc') is not None
+            or ('--dry-run' in flags and not preflight) or launcher
             or (distributed and rank != '0') or isinstance(sys.stdout, TerminalProgress)):
         yield
         return

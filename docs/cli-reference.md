@@ -32,6 +32,15 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 <a id="train"></a>
 ## Train: `./lai train`
 
+In a Jupyter or Kaggle notebook, `!./lai …` automatically uses clean progress text without ANSI cursor controls. With the kernel's Python, `training.cli.main([...])` updates a single inline display. To use the checkout's separate environment and still get live inline updates, call:
+
+```python
+from training.progress_style import run_in_notebook
+run_in_notebook([".venv/bin/python", "lai", "plan", "cpt", "--data", "data/cpt"])
+```
+
+The same wrapper supports `doctor` and `train`, including FSDP2 / DDP (rank 0 supplies progress). Use `--log-format json` for raw training logs. `metrics.jsonl` is unaffected.
+
 For a fresh full-weight CPT or SFT run, copy the planner's command. If you build the command yourself, specify a model and an unused output path. When resuming or starting from an earlier stage, keep the recorded model source.
 
 | Option | Default | How to change it |

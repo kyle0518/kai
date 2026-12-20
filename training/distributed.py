@@ -22,11 +22,19 @@ def launch(stage, argv, count, device, *, fsdp2=False):
     layout = ('FSDP2: parameters, gradients and optimizer state are sharded'
               if fsdp2 else 'DDP: each rank needs a complete model and optimizer')
     print(f'Lai | {count} ranks | {layout}', file=sys.stderr, flush=True)
-    result = subprocess.run([sys.executable, '-m', 'torch.distributed.run', '--standalone',
-                             '--nnodes=1', '--local-addr=127.0.0.1', f'--nproc-per-node={count}',
-                             str(entry), 'train', stage, flag, *argv], check=False)
-    if result.returncode:
-        raise SystemExit(result.returncode)
+    cmd = [sys.executable, '-m', 'torch.distributed.run', '--standalone',
+           '--nnodes=1', '--local-addr=127.0.0.1', f'--nproc-per-node={count}',
+           str(entry), 'train', stage, flag, *argv]
+    from .progress import option
+    from .progress_style import notebook_events, notebook_view, relay_notebook
+
+    # The parent owns IPython; only rank zero produces the child events.
+    # A generated notebook already handles relay, and JSON remains untouched.
+    mode = option(argv, '--log-format') or os.environ.get('LAI_LOG_FORMAT', 'text')
+    view = notebook_view(sys.stdout) if mode != 'json' and not notebook_events() else None
+    code = relay_notebook(cmd, view) if view is not None else subprocess.run(cmd, check=False).returncode
+    if code:
+        raise SystemExit(code)
 
 
 @dataclass

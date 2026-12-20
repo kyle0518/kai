@@ -32,6 +32,15 @@
 <a id="train"></a>
 ## 訓練：`./lai train`
 
+在 Jupyter 或 Kaggle，`!./lai …` 會自動輸出乾淨的進度列，不用 ANSI 控制碼。若用 Notebook 核心的 Python，直接呼叫 `training.cli.main([...])` 會在原處更新一列。如果要沿用專案的獨立環境，也可以在 Python cell 執行：
+
+```python
+from training.progress_style import run_in_notebook
+run_in_notebook([".venv/bin/python", "lai", "plan", "cpt", "--data", "data/cpt"])
+```
+
+這也適用於 `doctor` 和 `train`；FSDP2／DDP 只由 rank 0 發送進度。用 `--log-format json` 保留原始訓練日誌，`metrics.jsonl` 不受進度顯示影響。
+
 要開始新的全量 CPT／SFT，可用 `plan` 給的指令；手動執行時請明確指定底模和未使用的輸出路徑。接上一階段或續訓時，請保留原本的模型來源。
 
 | 常用參數 | 預設值 | 怎麼改 |
