@@ -226,7 +226,9 @@ class PlanTests(unittest.TestCase):
                 (1, "DefaultCPUAllocator: cannot allocate memory", 'host_oom'),
                 (1, 'torch.OutOfMemoryError: CUDA out of memory', 'oom'),
                 (-9, '', 'terminated'),
-                (1, 'Signal 9 (SIGKILL) received by process 471', 'terminated')):
+                (1, 'Signal 9 (SIGKILL) received by process 471', 'terminated'),
+                (1, 'Warning: FP16 can overflow.\nTypeError: unexpected keyword argument', 'failed'),
+                (1, 'FloatingPointError: Persistent FP16 overflow', 'nonfinite')):
             proc = SimpleNamespace(returncode=code, communicate=lambda **_: (message, None))
             with patch.object(plan_benchmark.subprocess, 'Popen', return_value=proc):
                 result = plan_benchmark.worker_command(layout, '0,1', payload={})
@@ -266,6 +268,51 @@ class PlanTests(unittest.TestCase):
         doc = run('fsdp2', small, '--nproc', '3')
         self.assertIsNone(doc['recommendation'])
         self.assertIn('needs 3 readable CUDA GPUs', doc['reason'])
+
+    def test_wrapped_benchmark_failure_reports_the_worker_cause_and_hides_it_in_summary(self):
+        layout = plan.Layout('split', (card(0, 16), card(1, 16)), ())
+        cause = "TypeError: create_causal_mask() got an unexpected keyword argument 'cache'"
+        child = (plan_benchmark.ERROR_MARKER + json.dumps({
+            'rank': 0, 'detail': 'Running warm-up update: ' + cause
+        }) + '\nTraceback (most recent call last):\nChildFailedError: trainer did not complete\n')
+        proc = SimpleNamespace(returncode=1, communicate=lambda **_: (child, None))
+        with patch.object(plan_benchmark.subprocess, 'Popen', return_value=proc):
+            result = plan_benchmark.worker_command(layout, '0,1', payload={})
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn(cause, result['detail'])
+        self.assertNotIn('ChildFailedError', result['detail'])
+        doc = dict(gpus=[], notes=[], recommendation=None, reason='No split layout completed.',
+                   benchmark=dict(runs=[dict(mode='split', mp_pipeline=True, gpus=[0, 1],
+                                             mixed_precision='off', tf32=False, **result)]),
+                   layout_options=[dict(mode='split', mp_pipeline=True, status='trial_failed')])
+        short, verbose = io.StringIO(), io.StringIO()
+        with redirect_stdout(short):
+            plan.print_report(doc)
+        with redirect_stdout(verbose):
+            plan.print_report(doc, details=True)
+        self.assertNotIn(cause, short.getvalue())
+        self.assertIn('Use --details', short.getvalue())
+        self.assertIn('MP pipeline: CUDA devices', verbose.getvalue())
+        self.assertIn(cause, verbose.getvalue())
+        self.assertNotIn('Use --details', verbose.getvalue())
+
+    def test_worker_diagnostic_is_bounded_and_recommends_pinned_interpreter(self):
+        with patch.object(plan_benchmark, 'version', return_value='5.99.0'), \
+                patch.object(plan_benchmark, 'expected_transformers', return_value='5.27.1'):
+            error = TypeError("create_causal_mask() got an unexpected keyword argument 'cache'")
+            detail = plan_benchmark.exception_diagnostic(error, 'Running warm-up update')['detail']
+        self.assertIn("keyword argument 'cache'", detail)
+        self.assertIn('Transformers: 5.99.0 (Lai pins 5.27.1)', detail)
+        self.assertIn('.venv/bin/python lai plan', detail)
+        raw = '\x1b[31mRuntimeError: hf_abcd1234567890000000000000000\x1b[0m ' + 'A' * 4000
+        bounded = plan_benchmark.worker_detail(raw)
+        self.assertNotIn('\x1b', bounded)
+        self.assertNotIn('hf_abcd', bounded)
+        self.assertIn('[redacted]', bounded)
+        self.assertLessEqual(len(bounded), plan_benchmark.DETAIL_CHARS)
+        self.assertIn('RuntimeError: meaningful failure', plan_benchmark.worker_detail(
+            'Traceback (most recent call last):\n  File "trainer.py", line 5\n'
+            'RuntimeError: meaningful failure\nChildFailedError: generic wrapper'))
 
     def test_t4_dual_goes_to_split_not_ddp(self):
         t4 = [card(0, 13.9, False, 'Tesla T4'), card(1, 14.2, False, 'Tesla T4')]
@@ -789,6 +836,18 @@ class RealModelPlan(unittest.TestCase):
         self.assertIn('--mtp', cmd)
         self.assertEqual(cmd[cmd.index('--mtp-depth')+1], '3')
         self.assertNotIn('mp-pipeline', cmd)
+
+    def test_real_mp_benchmark_worker_reports_no_cuda_not_just_exit_one(self):
+        layout = plan.Layout('split', (card(0, 16), card(1, 16)), ())
+        payload = dict(mode='split', stage='cpt', model=qwen.MODEL_ID, architecture='dense',
+                       config=plan.pinned_text_config().to_dict(), optimizer='adafactor',
+                       mixed_precision='off', tf32=False, batch_size=1, max_length=16)
+        result = plan_benchmark.worker_command(layout, '', payload=payload, timeout=40)
+        self.assertEqual(result['status'], 'failed', result)
+        self.assertIn('Initializing the CUDA training runtime: RuntimeError:', result['detail'])
+        self.assertIn('CUDA unavailable', result['detail'])
+        self.assertIn('Worker Python:', result['detail'])
+        self.assertIn('Transformers:', result['detail'])
 
     def test_real_launcher_with_no_visible_cuda(self):
         result = subprocess.run([sys.executable, str(ENTRY), 'plan', '--json'],

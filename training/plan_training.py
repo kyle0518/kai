@@ -640,12 +640,16 @@ def print_details(result, planned, gpus):
             print(f"  {option_name(option['mode'], option['mp_pipeline'])}: cuda:{option['gpu']} "
                   f"has {gib(option['free_bytes'])} free, needs {gib(option['required_bytes'])} with margin.")
     for trial in result.get('benchmark', {}).get('runs', []):
-        print(f"  {MODES[trial['mode']]}: CUDA devices {trial['gpus']}; "
+        print(f"  {option_name(trial['mode'], trial.get('mp_pipeline', False))}: CUDA devices {trial['gpus']}; "
               f"{precision.LABELS[trial['mixed_precision']]}; TF32 {'on' if trial['tf32'] else 'off'}.")
         if trial['status'] == 'passed':
             print(f"    Synthetic trial: {trial['tokens_per_second']:,.0f} supervised tokens/s.")
-        elif error := trial.get('error'):
-            print(f'    {error}')
+        else:
+            if error := trial.get('error'):
+                print(f'    {error}')
+            if detail := trial.get('detail'):
+                for line in detail.splitlines():
+                    print(f'    {line}')
 
 
 def print_report(result, *, details=False, default_data=False):
@@ -676,8 +680,8 @@ def print_report(result, *, details=False, default_data=False):
                 print('The trial could not allocate system RAM. Free RAM, then re-run plan.')
             elif 'nonfinite' in statuses:
                 print('Try --mixed-precision off, then re-run plan.')
-            else:
-                print('Check the GPU runtime and available host RAM; use --details for trial errors.')
+            elif not details:
+                print('Use --details to see the worker errors.')
         elif planned:
             needs = dict(zip(planned['selected_gpus'], planned['required_bytes'], strict=True))
             i = min(needs, key=lambda index: gpus[index]['free'] - needs[index])
