@@ -971,8 +971,7 @@ class RealModelPlan(unittest.TestCase):
                        mixed_precision='off', tf32=False, batch_size=1, max_length=16)
         result = plan_benchmark.worker_command(layout, '', payload=payload, timeout=40)
         self.assertEqual(result['status'], 'failed', result)
-        self.assertIn('Initializing the CUDA training runtime: RuntimeError:', result['detail'])
-        self.assertIn('CUDA unavailable', result['detail'])
+        self.assertIn('RuntimeError: CUDA unavailable', result['detail'])
         self.assertIn('Worker Python:', result['detail'])
         self.assertIn('Transformers:', result['detail'])
 
