@@ -1,5 +1,5 @@
 """Read-only layout selection, pinned model metadata and public launcher."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from importlib.util import find_spec
 import io
 import json
@@ -262,6 +262,37 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(override[override.index('--revision') + 1], 'e' * 40)
         self.assertEqual(list(root.iterdir()), [used])
         self.assertEqual(plan.selected_visibility((0, 1), 2, '3,5'), '3,5')
+
+    def test_recommended_usage_advances_the_existing_run_number(self):
+        root = Path(self.enterContext(TemporaryDirectory(prefix='lai planner runs ')))
+        gpu = [card(0, 24)]
+        fake_torch = SimpleNamespace()
+
+        def recommended(stage, *opts):
+            out = io.StringIO()
+            with (chdir(root), patch.dict(sys.modules, {'torch': fake_torch}),
+                  patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0'}), redirect_stdout(out),
+                  patch.object(plan, 'detect', return_value=(gpu, 1, False, [])),
+                  patch.object(plan, 'model_budget', return_value=(
+                      qwen.BASE_REVISION, dict(self.budget, parameters=100)))):
+                cli.main(['plan', stage, '--max-length', '128', *opts])
+            lines = out.getvalue().splitlines()
+            self.assertEqual(lines[0], 'Recommended usage:')
+            command = shlex.split(lines[1])
+            return command[command.index('--output') + 1]
+
+        runs = root / 'runs'
+        self.assertEqual(recommended('cpt'), 'runs/cpt-01')
+        self.assertEqual(recommended('sft'), 'runs/sft-01')
+        self.assertFalse(runs.exists())
+        (runs / 'cpt-01').mkdir(parents=True)
+        self.assertEqual(recommended('cpt'), 'runs/cpt-02')
+        (runs / 'cpt-02').symlink_to(runs / 'nonexistent')
+        self.assertEqual(recommended('cpt'), 'runs/cpt-03')
+        (runs / 'cpt-09').touch()
+        self.assertEqual(recommended('cpt', '--output', 'runs/cpt-09'), 'runs/cpt-10')
+        self.assertEqual(recommended('sft', '--output', 'runs/my sft'), 'runs/my sft')
+        self.assertEqual({p.name for p in runs.iterdir()}, {'cpt-01', 'cpt-02', 'cpt-09'})
 
     def test_public_plan_without_gpu_reports_action_and_does_not_read_model(self):
         fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))

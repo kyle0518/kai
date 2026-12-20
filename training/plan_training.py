@@ -267,8 +267,17 @@ def selected_visibility(indices, count, original):
 
 def unused_output(requested, stage):
     base = Path(requested or f'runs/{stage}-01')
+    prefix, _, suffix = base.name.rpartition('-')
+    numbered = bool(prefix and suffix.isascii() and suffix.isdecimal())
+    if numbered:
+        start, width = int(suffix), len(suffix)
     for i in range(10000):
-        path = base if not i else Path(f'{base}-{i}')
+        if i == 0:
+            path = base
+        elif numbered:
+            path = base.with_name(f'{prefix}-{start + i:0{width}d}')
+        else:
+            path = Path(f'{base}-{i}')
         if not path.exists() and not path.is_symlink():
             return str(path)
     raise ValueError(f'No unused training output name near {base}')
@@ -518,7 +527,8 @@ def main(argv=None):
     parser.add_argument('--data', metavar='DIR',
                         help='prepared directory; not opened (default in command: data/<stage>)')
     parser.add_argument('--output', metavar='DIR',
-                        help='training output path, not created (default in command: runs/<stage>-01)')
+                        help='training output path, not created (default: first free runs/<stage>-01, '
+                             'runs/<stage>-02, etc.); occupied numeric suffixes advance')
     parser.add_argument('--no-benchmark', action='store_true',
                         help='use VRAM estimates only; skip synthetic MP vs FSDP2 training trials')
     display = parser.add_mutually_exclusive_group()

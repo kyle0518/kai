@@ -76,7 +76,7 @@ Existing outputs are protected by default. Add `--overwrite` to rebuild them at 
 
 ### 3. Check your GPU and start LoopRes training
 
-Run the planner against your prepared data path. It checks the CUDA GPUs that are actually visible and their free memory, then prints one recommended layout and a ready-to-copy training command. The default is the pinned Qwen3.5-2B-Base with LoopRes and Adafactor. Planning does not open your data, download model weights, or start training.
+Run the planner against your prepared data path. It checks the CUDA GPUs that are actually visible and their free memory, then prints one recommended layout and a ready-to-copy training command. The default is the pinned Qwen3.5-2B-Base with LoopRes and Adafactor. Planning does not open your data, download model weights, or start your training run. When both layer splitting and FSDP2 fit, it can briefly compare them on synthetic data.
 
 ```bash
 ./lai plan cpt --data data/cpt
@@ -100,7 +100,7 @@ Run `./lai plan --help` to see the options in your terminal.
 | --- | --- | --- |
 | `cpt` or `sft` | `cpt` | Choose a fresh full-weight training stage. You can omit `cpt`. |
 | `--data DIR` | `data/cpt` or `data/sft` | Puts the prepared data path in the generated command without opening it. |
-| `--output DIR` | `runs/cpt-01` or `runs/sft-01` | Suggests an unused training output path. The planner creates nothing. |
+| `--output DIR` | `runs/cpt-01` or `runs/sft-01` | Suggests an unused directory without creating it. If `runs/cpt-01` is taken, it tries `runs/cpt-02`, then `runs/cpt-03`, and so on. |
 | `--model MODEL` | Pinned `Qwen/Qwen3.5-2B-Base` | Pick a compatible Qwen3.5 Hub model or a local snapshot. |
 | `--revision REF` | Built-in Qwen models use their pinned commit | Override the pin with a Hub commit, tag, or branch. Omit for the built-in models and local snapshots. |
 | `--architecture {loopres,dense}` | `loopres` | Select the architecture to estimate. |
