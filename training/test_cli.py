@@ -269,6 +269,21 @@ class EntryTests(unittest.TestCase):
                 runtime.setup([])
             self.assertEqual(len(calls), 2)
 
+    def test_existing_cuda_setup_reuses_one_wheel_without_disabling_index(self):
+        wheel = self.work / 'prebuilt.whl'
+        wheel.touch()
+        torch = SimpleNamespace(version=SimpleNamespace(cuda='13.0'))
+        with (patch.dict(sys.modules, torch=torch), patch.object(runtime, 'version', return_value='2.12.0+cu130'),
+              patch.object(runtime.subprocess, 'run') as run, redirect_stdout(io.StringIO())):
+            runtime.setup(['--causal-wheel', str(wheel)])
+            calls = [c.args[0] for c in run.call_args_list]
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(all('--no-index' not in cmd for cmd in calls))
+            self.assertEqual(calls[1][-2:], ['--causal-wheel', str(wheel.resolve())])
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                runtime.setup(['--causal-wheel', str(wheel), '--wheelhouse', str(self.work)])
+            self.assertEqual(run.call_count, 2)
+
     @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers', 'peft')), 'requires training stack')
     def test_real_tiny_update_resume_and_stage_transfer(self):
         from .test_sft import tiny_model

@@ -20,9 +20,13 @@ def check_python(parser):
 
 def setup(argv):
     p = argparse.ArgumentParser(prog='lai setup', description=__doc__)
-    p.add_argument('--wheelhouse', type=Path, help='optional local wheels; disables the package index')
+    source = p.add_mutually_exclusive_group()
+    source.add_argument('--wheelhouse', type=Path, help='install all dependencies from local wheels only')
+    source.add_argument('--causal-wheel', type=Path, help='reuse a single prebuilt causal-conv1d wheel; keep the index for other packages')
     args = p.parse_args(argv)
     check_python(p)
+    if args.causal_wheel is not None and (args.causal_wheel.suffix != '.whl' or not args.causal_wheel.is_file()):
+        p.error(f'No .whl file at --causal-wheel path: {args.causal_wheel}')
     try:
         installed = version('torch')
         import torch
@@ -38,8 +42,10 @@ def setup(argv):
         try:
             subprocess.run([sys.executable, '-m', 'pip', 'install', *source, '-c', str(constraint),
                             '-r', str(REQ)], check=True)
-            offline = ['--wheelhouse', str(args.wheelhouse)] if args.wheelhouse else []
-            subprocess.run([sys.executable, str(REQ.with_name('gpu_kernels.py')), *offline], check=True)
+            gpu_flags = ['--wheelhouse', str(args.wheelhouse)] if args.wheelhouse else []
+            if args.causal_wheel is not None:
+                gpu_flags.extend(['--causal-wheel', str(args.causal_wheel.resolve())])
+            subprocess.run([sys.executable, str(REQ.with_name('gpu_kernels.py')), *gpu_flags], check=True)
         except (subprocess.CalledProcessError, OSError) as exc:
             p.exit(1, f'Could not install the training packages with {sys.executable}: {exc}. '
                       f'{UV_SETUP_HINT}\n')

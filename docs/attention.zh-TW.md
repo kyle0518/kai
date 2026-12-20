@@ -40,7 +40,7 @@ python -m training.build_causal_conv1d_wheel --output wheelhouse
 
 腳本會核對 PyPI 原始碼的 SHA-256，再用目前的 PyTorch 編譯。產出包括真正的 `.whl` 和一份 JSON，記錄 Python、PyTorch、CUDA、C++ ABI 及 wheel 雜湊。不會開始訓練，也不會更換 PyTorch。若已備妥固定版原始碼壓縮檔，可用 `--source-archive PATH`；用 `--jobs N` 可指定編譯並行數。
 
-不同目標環境請分開放。把 wheel 和 JSON 複製到環境相符的 Linux 訓練機，用 `uv pip install --no-deps PATH_TO_WHEEL`（或 `python -m pip install --no-deps PATH_TO_WHEEL`）先裝 wheel，再跑正常 CUDA 安裝與 `./lai doctor --require-gdn-kernels`。這支腳本只匯出 causal-conv1d；若要完全離線用 `--wheelhouse`，還要準備 FLA 和其他依賴。
+不同目標環境請分開放。把 wheel 和 JSON 複製到環境相符的 Linux 訓練機，用 `bash training/setup-uv.sh --causal-wheel PATH_TO_WHEEL` 指定 wheel。若已裝好 CUDA PyTorch，可改用 `./lai setup --causal-wheel PATH_TO_WHEEL`。安裝會確認 wheel 與目標環境相容，其他依賴照常安裝；最後跑 `./lai doctor --require-gdn-kernels`。這支腳本只匯出 causal-conv1d；若要完全離線用 `./lai setup --wheelhouse ...`，還要準備 FLA 和其他依賴。
 
 [FLA 安裝說明](https://github.com/fla-org/flash-linear-attention/blob/v0.6.2/INSTALL.md) · [causal-conv1d 專案與 wheel](https://github.com/Dao-AILab/causal-conv1d) · [Transformers 的本機核心選擇](https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/integrations/hub_kernels.py)
 

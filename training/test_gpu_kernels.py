@@ -1,7 +1,9 @@
 """Test required CUDA package installation without contacting indexes or starting CUDA."""
+from hashlib import sha256
 import io
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -94,6 +96,66 @@ class KernelInstallTests(unittest.TestCase):
                 self.assertTrue(get.call_args.args[0].full_url.endswith('/releases/tags/v1.7.0'))
         with patch.object(kernels, 'urlopen', side_effect=TimeoutError):
             self.assertIsNone(kernels.wheel_published(url))
+
+    def fixture_wheel(self, torch, installed):
+        root = Path(self.enterContext(TemporaryDirectory(prefix='lai prebuilt ')))
+        official = kernels.upstream_wheel(torch, installed).rsplit('/', 1)[-1]
+        suffix = official[official.index('-cp'):]
+        version_tag = kernels.causal_build_tag(torch, installed)
+        wheel = root / f'causal_conv1d-{kernels.CAUSAL}+{version_tag}{suffix}'
+        wheel.write_bytes(b'test wheel fixture')
+        return wheel
+
+    def test_one_exported_wheel_uses_normal_index_for_other_dependencies(self):
+        torch = SimpleNamespace(version=SimpleNamespace(cuda='13.0'),
+                                _C=SimpleNamespace(_GLIBCXX_USE_CXX11_ABI=True))
+        installed = '2.12.0+cu130'
+        wheel = self.fixture_wheel(torch, installed)
+        with (patch.object(kernels, 'version', return_value=installed),
+              patch.object(kernels, 'wheel_published') as catalog,
+              patch.object(kernels, 'check_compiler') as compiler,
+              patch.object(kernels.subprocess, 'run') as run):
+            kernels.install(torch, uv=True, causal_wheel=wheel)
+        catalog.assert_not_called()
+        compiler.assert_not_called()
+        calls = [c.args[0] for c in run.call_args_list]
+        self.assertEqual(len(calls), 3)
+        self.assertIn(str(wheel), calls[0])
+        self.assertIn('--no-deps', calls[0])
+        self.assertIn('flash-linear-attention[cuda]==0.6.2', calls[1])
+        self.assertTrue(all('--no-index' not in c and '--no-build-isolation' not in c for c in calls))
+
+    def test_prebuilt_wheel_checks_target_abi_and_optional_checksum(self):
+        torch = SimpleNamespace(version=SimpleNamespace(cuda='13.0'),
+                                _C=SimpleNamespace(_GLIBCXX_USE_CXX11_ABI=True))
+        installed = '2.12.0+cu130'
+        wheel = self.fixture_wheel(torch, installed)
+        self.assertEqual(kernels.prebuilt_wheel(wheel, torch, installed), wheel)
+        manifest = wheel.with_name(wheel.name + '.json')
+        manifest.write_text(json.dumps({'wheel': wheel.name, 'sha256': sha256(wheel.read_bytes()).hexdigest()}))
+        self.assertEqual(kernels.prebuilt_wheel(wheel, torch, installed), wheel)
+        torch._C._GLIBCXX_USE_CXX11_ABI = False
+        with self.assertRaisesRegex(ValueError, 'does not match PyTorch'):
+            kernels.prebuilt_wheel(wheel, torch, installed)
+        torch._C._GLIBCXX_USE_CXX11_ABI = True
+        wheel.write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'checksum'):
+            kernels.prebuilt_wheel(wheel, torch, installed)
+
+    def test_a_failed_explicit_wheel_install_does_not_compile(self):
+        torch = SimpleNamespace(version=SimpleNamespace(cuda='13.0'),
+                                _C=SimpleNamespace(_GLIBCXX_USE_CXX11_ABI=True))
+        installed = '2.12.0+cu130'
+        wheel = self.fixture_wheel(torch, installed)
+        with (patch.object(kernels, 'version', return_value=installed),
+              patch.object(kernels, 'wheel_published') as catalog,
+              patch.object(kernels, 'check_compiler') as compiler,
+              patch.object(kernels.subprocess, 'run', side_effect=kernels.subprocess.CalledProcessError(1, 'pip')) as run,
+              self.assertRaises(kernels.subprocess.CalledProcessError)):
+            kernels.install(torch, causal_wheel=wheel)
+        run.assert_called_once()
+        compiler.assert_not_called()
+        catalog.assert_not_called()
 
     def test_cpu_cannot_install_cuda_requirements(self):
         with (patch.object(kernels.subprocess, 'run') as run,

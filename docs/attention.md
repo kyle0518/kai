@@ -40,7 +40,7 @@ python -m training.build_causal_conv1d_wheel --output wheelhouse
 
 The script builds the checksum-verified PyPI source against the active PyTorch. It exports a compiled `.whl` and a JSON file with the exact Python, PyTorch, CUDA, C++ ABI and wheel checksum. It does not start training or replace PyTorch. Use `--source-archive PATH` to supply your own copy of the pinned source tarball, and `--jobs N` to set compiler parallelism.
 
-Keep one wheelhouse per target environment. Copy the wheel and JSON to a matching Linux environment, install the wheel with `uv pip install --no-deps PATH_TO_WHEEL` (or `python -m pip install --no-deps PATH_TO_WHEEL`), then run normal CUDA setup and `./lai doctor --require-gdn-kernels`. The exported wheel is **only** causal-conv1d; a fully offline `--wheelhouse` also needs FLA and the other dependencies.
+Keep one wheelhouse per target environment. Copy the wheel and JSON to a matching Linux environment, and pass the `.whl` path to `bash training/setup-uv.sh --causal-wheel PATH_TO_WHEEL`, or use `./lai setup --causal-wheel PATH_TO_WHEEL` when CUDA PyTorch is already installed. Setup validates the wheel against the active ABI and installs the remaining dependencies normally; finish with `./lai doctor --require-gdn-kernels`. The exported wheel is **only** causal-conv1d; a fully offline `./lai setup --wheelhouse ...` also needs FLA and the other dependencies.
 
 [FLA installation](https://github.com/fla-org/flash-linear-attention/blob/v0.6.2/INSTALL.md) · [causal-conv1d project and wheels](https://github.com/Dao-AILab/causal-conv1d) · [Transformers local kernel selection](https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/integrations/hub_kernels.py)
 

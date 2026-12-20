@@ -29,7 +29,26 @@ cd lai
 bash training/setup-uv.sh && source .venv/bin/activate && ./lai doctor
 ```
 
-**預先編譯 `causal-conv1d`：** 若沒有相容的官方 wheel，CUDA 安裝會用 `nvcc` 編譯。也可以在環境相符的 Linux 機器上先跑 `python -m training.build_causal_conv1d_wheel --output wheelhouse`，把[匯出的 wheel 裝到訓練環境](docs/attention.zh-TW.md#預先編譯與匯出-causal-conv1d-wheel)後，再重跑安裝。
+#### 先編譯 causal-conv1d，縮短安裝等待
+
+沒有相容的官方 wheel 時，CUDA 安裝會現場編譯 `causal-conv1d`，可能要等一段時間。如果 GPU 是按時間計費，可以先在環境相符的 Linux 機器上編譯，不必等到訓練機開了才做。
+
+1. 在編譯機的 Lai 目錄，啟用與訓練機相同的 Python、CUDA PyTorch 版本。確認有相容的 `nvcc` 後執行：
+
+   ```bash
+   python -m training.build_causal_conv1d_wheel --output wheelhouse
+   ```
+
+2. 把產生的 `.whl` 和同名的 `.whl.json` 一起存到不會隨工作階段消失的磁碟或儲存空間。換機時，把兩個檔案複製到訓練機的 Lai 目錄下的 `wheelhouse/`。每個目錄只放對應這台機器的一顆 wheel；JSON 記錄 Python、PyTorch、CUDA、C++ ABI 和檔案雜湊，可用來確認帶對檔案。
+3. 安裝時指定這顆 wheel，再檢查 GPU 是否真的能用加速核心：
+
+   ```bash
+   bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
+   source .venv/bin/activate
+   ./lai doctor --require-gdn-kernels
+   ```
+
+已有 CUDA PyTorch 時，也可用 `./lai setup --causal-wheel wheelhouse/causal_conv1d-*.whl`。其他依賴照常安裝；只有[全部離線安裝](docs/attention.zh-TW.md#預先編譯與匯出-causal-conv1d-wheel)才需要備齊 `--wheelhouse` 裡的所有依賴。
 
 換了終端機就回到 Lai 目錄，重新執行 `source .venv/bin/activate`，不用重裝。
 

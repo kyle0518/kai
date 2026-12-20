@@ -62,6 +62,20 @@ printf '| NVIDIA-SMI 570.00  Driver Version: 570.00   CUDA Version: %s |\\n' "$C
             cwd=self.root, env=self.env, text=True).strip()
         self.assertEqual(Path(activated), self.root / '.venv')
 
+    @unittest.skipUnless(sys.version_info[:2] == (3, 12), 'installer targets Python 3.12')
+    def test_causal_wheel_passes_one_file_without_disabling_package_indexes(self):
+        file = self.bin / 'already built.whl'
+        file.touch()
+        result = self.run_setup('13.2', '--causal-wheel', file.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.trace.read_text().endswith(f'gpu-kernels --uv --causal-wheel {file}\n'))
+        self.assertNotIn('--no-index', self.trace.read_text())
+        before = self.trace.read_text()
+        failed = self.run_setup('13.2', '--cpu', '--causal-wheel', file.name)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('not --cpu', failed.stderr)
+        self.assertEqual(self.trace.read_text(), before)
+
     def test_gpu_failures_and_broken_venv_do_not_install_anything(self):
         for driver, msg in [('12.5', 'CUDA 12.6 or newer'), ('N/A', 'did not report a CUDA version'),
                             ('fail', 'Cannot see an NVIDIA GPU')]:

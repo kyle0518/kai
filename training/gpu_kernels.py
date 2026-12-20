@@ -1,5 +1,6 @@
 """Install the required CUDA Gated DeltaNet packages without replacing PyTorch."""
 import argparse
+from hashlib import file_digest
 from importlib.metadata import PackageNotFoundError, version
 import json
 import os
@@ -44,6 +45,39 @@ def check_installed():
         raise RuntimeError('CUDA Gated DeltaNet packages did not expose their expected entry points')
 
 
+def causal_build_tag(torch, torch_release):
+    release = re.sub(r'[^a-z0-9]+', '.', torch_release.lower()).strip('.')
+    cuda = torch.version.cuda.replace('.', '')
+    abi = int(torch._C._GLIBCXX_USE_CXX11_ABI)
+    return f'cu{cuda}.torch{release}.abi{abi}'
+
+
+def prebuilt_wheel(path, torch, torch_release):
+    from packaging.tags import sys_tags
+    from packaging.utils import parse_wheel_filename
+    from packaging.version import Version
+
+    path = Path(path).absolute()
+    if not path.is_file():
+        raise ValueError(f'No prebuilt wheel found: {path}')
+    name, release, _, tags = parse_wheel_filename(path.name)
+    if name != 'causal-conv1d' or release.public != CAUSAL or tags.isdisjoint(sys_tags()):
+        raise ValueError(f'{path.name} is not a causal-conv1d {CAUSAL} wheel for this Python and platform')
+    expected = Version(f'{CAUSAL}+{causal_build_tag(torch, torch_release)}')
+    official = upstream_wheel(torch, torch_release)
+    if release != expected and (not official or path.name != official.rsplit('/', 1)[-1]):
+        raise ValueError(f'{path.name} does not match PyTorch {torch_release}, CUDA {torch.version.cuda} '
+                         'and the current C++ ABI. Use a wheel exported on a matching environment.')
+    manifest = path.with_name(path.name + '.json')
+    if manifest.is_file():
+        info = json.loads(manifest.read_text(encoding='utf-8'))
+        with path.open('rb') as wheel:
+            digest = file_digest(wheel, 'sha256').hexdigest()
+        if not isinstance(info, dict) or info.get('wheel') != path.name or info.get('sha256') != digest:
+            raise ValueError(f'Wheel does not match the checksum in {manifest.name}')
+    return path
+
+
 def upstream_wheel(torch, torch_release):
     match = re.match(r'(\d+\.\d+)', torch_release)
     machine = {'x86_64': 'x86_64', 'aarch64': 'aarch64', 'arm64': 'aarch64'}.get(platform.machine().lower())
@@ -82,7 +116,7 @@ def check_compiler(torch_cuda):
 
     if not CUDA_HOME or not (nvcc := Path(CUDA_HOME) / 'bin/nvcc').is_file():
         raise RuntimeError(f'Building causal-conv1d from source requires a CUDA toolkit '
-                           f'with nvcc matching PyTorch CUDA {torch_cuda}, or supply an ABI-matched --wheelhouse.')
+                           f'with nvcc matching PyTorch CUDA {torch_cuda}, or use --causal-wheel with a matching wheel.')
     release = subprocess.check_output([str(nvcc), '--version'], text=True)
     found = re.search(r'\brelease (\d+\.\d+)', release)
     if not found or found[1].split('.')[0] != torch_cuda.split('.')[0]:
@@ -98,10 +132,14 @@ def causal_build_env():
     return env
 
 
-def install(torch, *, uv=False, wheelhouse=None):
+def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None):
     if not torch.version.cuda:
         raise RuntimeError('CUDA-enabled PyTorch is required before installing CUDA training packages')
     installed = version('torch')
+    if causal_wheel is not None:
+        if wheelhouse is not None:
+            raise ValueError('Use --causal-wheel for one file or --wheelhouse for all offline dependencies, not both')
+        causal_wheel = prebuilt_wheel(causal_wheel, torch, installed)
     if uv:
         command = ['uv', 'pip', 'install', '--python', sys.executable]
         if wheelhouse is None:
@@ -116,11 +154,14 @@ def install(torch, *, uv=False, wheelhouse=None):
         constraint = Path(tmp) / 'torch.txt'
         constraint.write_text(f'torch==={installed}\n', encoding='utf-8')
         command.extend(['-c', str(constraint)])
-        causal_ok = (installed_release('causal-conv1d') == CAUSAL and
+        # An explicit wheel is authoritative: never fetch another or start a source build here.
+        native = [*command, *reinstall, '--no-deps']
+        if causal_wheel is not None:
+            print(f'Using prebuilt causal-conv1d wheel: {causal_wheel}', flush=True)
+            subprocess.run([*native, str(causal_wheel)], check=True)
+        elif not (installed_release('causal-conv1d') == CAUSAL and
                      subprocess.run([sys.executable, '-c', 'from causal_conv1d import causal_conv1d_fn'],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0)
-        if not causal_ok:
-            native = [*command, *reinstall, '--no-deps']
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0):
             if wheelhouse is not None:
                 subprocess.run([*native, *binary, f'causal-conv1d=={CAUSAL}'], check=True)
             else:
@@ -152,7 +193,9 @@ def install(torch, *, uv=False, wheelhouse=None):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--uv', action='store_true', help='install into the active uv environment')
-    p.add_argument('--wheelhouse', type=Path, help='install only from local wheels')
+    source = p.add_mutually_exclusive_group()
+    source.add_argument('--wheelhouse', type=Path, help='install all dependencies from local wheels only')
+    source.add_argument('--causal-wheel', type=Path, help='reuse a single compatible causal-conv1d wheel')
     p.add_argument('--check', action='store_true', help='verify packages without installing')
     p.add_argument('--expect-torch', help=argparse.SUPPRESS)
     args = p.parse_args(argv)
@@ -166,8 +209,8 @@ def main(argv=None):
         else:
             import torch
 
-            install(torch, uv=args.uv, wheelhouse=args.wheelhouse)
-    except (RuntimeError, ImportError, OSError, subprocess.CalledProcessError) as exc:
+            install(torch, uv=args.uv, wheelhouse=args.wheelhouse, causal_wheel=args.causal_wheel)
+    except (RuntimeError, ImportError, ValueError, OSError, subprocess.CalledProcessError) as exc:
         p.exit(1, f'Could not set up required CUDA Gated DeltaNet packages: {exc}\n')
     if args.check:
         print(f'CUDA packages ready: flash-linear-attention {FLA}, causal-conv1d {CAUSAL}. '

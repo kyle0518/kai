@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
-import re
 import shutil
 import subprocess
 import sys
@@ -62,8 +61,7 @@ def build(output, torch, *, archive=None, jobs=None):
     installed = version('torch')
     compiler = gpu_kernels.check_compiler(torch.version.cuda)
     abi = int(torch._C._GLIBCXX_USE_CXX11_ABI)
-    torch_tag = re.sub(r'[^a-z0-9]+', '.', installed.lower()).strip('.')
-    build_tag = f'cu{torch.version.cuda.replace(".", "")}.torch{torch_tag}.abi{abi}'
+    build_tag = gpu_kernels.causal_build_tag(torch, installed)
     expected = f'{gpu_kernels.CAUSAL}+{build_tag}'
     output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output, prefix='.lai-wheel-build-') as tmp:

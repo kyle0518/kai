@@ -1,16 +1,33 @@
 #!/usr/bin/env bash
 # Install Lai into a checkout-local Python 3.12 environment on Linux.
 set -euo pipefail
+caller=$PWD
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 die() { printf '%s\n' "$*" >&2; exit 1; }
+usage='Usage: bash training/setup-uv.sh [--cpu | --causal-wheel PATH]'
 
-case "${1:-}" in
-  -h|--help) printf '%s\n' 'Usage: bash training/setup-uv.sh [--cpu]'; exit 0 ;;
-  --cpu) backend=cpu ;;
-  '') backend='' ;;
-  *) die 'Usage: bash training/setup-uv.sh [--cpu]' ;;
-esac
-(( $# <= 1 )) || die 'Usage: bash training/setup-uv.sh [--cpu]'
+backend=''
+causal_wheel=''
+while (( $# )); do
+  case "$1" in
+    -h|--help)
+      printf '%s\n' "$usage" '  --causal-wheel PATH  Reuse this wheel; install all other packages normally.'
+      exit 0 ;;
+    --cpu) backend=cpu; shift ;;
+    --causal-wheel)
+      (( $# >= 2 )) && [[ -n "$2" ]] || die '--causal-wheel requires a path to a .whl file.'
+      [[ -z "$causal_wheel" ]] || die 'Pass --causal-wheel only once.'
+      causal_wheel=$2
+      [[ "$causal_wheel" = /* ]] || causal_wheel=$caller/$causal_wheel
+      shift 2 ;;
+    *) die "$usage" ;;
+  esac
+done
+if [[ -n "$causal_wheel" ]]; then
+  [[ "$backend" != cpu ]] || die '--causal-wheel is for CUDA setup, not --cpu.'
+  [[ "$causal_wheel" = *.whl && -f "$causal_wheel" ]] ||
+    die "No .whl file at --causal-wheel path: $causal_wheel"
+fi
 command -v uv >/dev/null || die 'uv was not found. Install it first using the README.'
 
 if [[ -z "$backend" ]]; then
@@ -47,6 +64,8 @@ printf 'Installing PyTorch %s (%s) into .venv\n' "$torch_version" "$backend"
 # Also pin the wheel suffix so a previously installed CPU build is not kept for GPU.
 uv pip install --python .venv/bin/python --torch-backend="$backend" -r requirements.txt "torch==$torch_version+$backend"
 if [[ "$backend" != cpu ]]; then
-  .venv/bin/python training/gpu_kernels.py --uv
+  gpu_flags=(--uv)
+  [[ -z "$causal_wheel" ]] || gpu_flags+=(--causal-wheel "$causal_wheel")
+  .venv/bin/python training/gpu_kernels.py "${gpu_flags[@]}"
 fi
 printf '%s\n' 'Next in this terminal: source .venv/bin/activate'
