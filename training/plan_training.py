@@ -1,13 +1,13 @@
 """Recommend one CUDA layout for a fresh full CPT/SFT run, without training."""
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from itertools import permutations
 import json
 import os
 from pathlib import Path
 import shlex
 
-from . import qwen
+from . import precision, qwen
 from .arguments import default_model_revision
 from .plan_memory import GIB, Shape, estimate, fsdp_state
 MODES = {
@@ -25,6 +25,15 @@ class GPU:
     free: int
     total: int
     bf16: bool
+    fp16: bool = True
+    tf32: bool | None = None
+
+    def __post_init__(self):
+        if self.tf32 is None:
+            object.__setattr__(self, 'tf32', self.bf16)
+
+    def capabilities(self):
+        return precision.Capabilities(self.bf16, self.fp16, self.tf32)
 
 
 @dataclass(frozen=True)
@@ -32,6 +41,8 @@ class Layout:
     mode: str
     cards: tuple
     peaks: tuple
+    mixed_precision: str = 'bf16'
+    tf32: bool = False
 
     @property
     def spare(self):
@@ -45,8 +56,9 @@ def detect(torch):
         try:
             with torch.cuda.device(index):
                 free, total = torch.cuda.mem_get_info()
+                caps = precision.capable(torch, index)
                 cards.append(GPU(index, torch.cuda.get_device_name(index), free, total,
-                                 torch.cuda.is_bf16_supported(including_emulation=False)))
+                                 caps.bf16, caps.fp16, caps.tf32))
         except (RuntimeError, OSError) as error:
             errors.append(f'cuda:{index}: unable to measure memory: {error}')
     nccl = bool(count and torch.distributed.is_available() and torch.distributed.is_nccl_available())
@@ -112,53 +124,71 @@ def model_budget(args, torch):
                           parameters=sum(p.numel() for p in model.parameters()))
 
 
-def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl):
+def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
+            stage='cpt', mixed_precision='auto', tf32='auto'):
     shape = budget['shape']
 
     def make(mode, cards, states):
-        return Layout(mode, cards, estimate(shape, states, mode=mode, cut=budget['cut'],
-                                           batch_size=batch_size, max_length=max_length,
-                                           bf16=cards[0].bf16))
+        caps = precision.merge([gpu.capabilities() for gpu in cards])
+        try:
+            enabled = precision.resolve_tf32(caps, tf32)
+        except ValueError:
+            return
+        for mixed in precision.plan_modes(caps, mixed_precision, stage, sharded=mode == 'fsdp2'):
+            yield Layout(mode, cards, estimate(shape, states, mode=mode, cut=budget['cut'],
+                                               batch_size=batch_size, max_length=max_length,
+                                               mixed_precision=mixed), mixed, enabled)
 
-    cards = sorted((g for g in cards if optimizer != 'muon' or g.bf16),
-                   key=lambda g: (-g.free, g.index))
+    def usable(card):
+        return ((optimizer != 'muon' or card.bf16)
+                and (mixed_precision != 'bf16' or card.bf16)
+                and (mixed_precision != 'fp16' or card.fp16)
+                and (tf32 != 'on' or card.tf32))
+
+    cards = tuple(sorted(filter(usable, cards), key=lambda g: (-g.free, g.index)))
     for gpu in cards:
-        yield make('single', (gpu,), (budget['single'],))
-    # A split uses one process's autocast dtype; DDP/FSDP2 use synchronized
-    # precision. Don't mix devices that select native BF16 and FP16 differently.
-    for bf16 in (True, False):
-        compatible = tuple(g for g in cards if g.bf16 == bf16)
+        yield from make('single', (gpu,), (budget['single'],))
+    # Avoid letting a non-BF16 card pull down a native BF16 group in auto mode.
+    # Explicit precision is synchronized across all cards that support it.
+    groups = ((tuple(g for g in cards if g.bf16), tuple(g for g in cards if not g.bf16))
+              if mixed_precision == 'auto' else (cards,))
+    for compatible in groups:
         if nccl and goal == 'throughput' and len(compatible) >= 2:
-            template = make('ddp', compatible, (budget['single'],) * len(compatible))
-            enough = tuple(g for g in compatible if g.free >= template.peaks[0].required)
-            # Keep the tightest group visible for diagnostics if no DDP pair fits.
-            yield (Layout('ddp', enough, template.peaks[:len(enough)]) if len(enough) >= 2
-                   else Layout('ddp', compatible[:2], template.peaks[:2]))
+            for template in make('ddp', compatible, (budget['single'],) * len(compatible)):
+                enough = tuple(g for g in compatible if g.free >= template.peaks[0].required)
+                # Keep the tightest group visible for diagnostics if no DDP pair fits.
+                selected = enough if len(enough) >= 2 else compatible[:2]
+                yield replace(template, cards=selected, peaks=template.peaks[:len(selected)])
         if len(budget['split']) == 2 and all(budget['split']):
             for pair in permutations(compatible, 2):
-                yield make('split', pair, budget['split'])
-        if nccl:
+                yield from make('split', pair, budget['split'])
+        if nccl and mixed_precision != 'fp16':
             for count in range(2, len(compatible) + 1):
                 state = fsdp_state(budget['shapes'], count, optimizer, muon_masks=budget.get('muon_masks'))
-                yield make('fsdp2', compatible[:count], (state,) * count)
+                yield from make('fsdp2', compatible[:count], (state,) * count)
 
 
 def choose(candidates, goal):
     order = ('ddp', 'single', 'split', 'fsdp2') if goal == 'throughput' else ('single', 'split', 'fsdp2')
     return min((x for x in candidates if x.spare >= 0),
-               key=lambda x: (order.index(x.mode), -len(x.cards) if x.mode == 'ddp' else len(x.cards), -x.spare),
+               key=lambda x: (x.mixed_precision == 'fp16', order.index(x.mode),
+                              -len(x.cards) if x.mode == 'ddp' else len(x.cards), -x.spare),
                default=None)
 
 
-def recommend(cards, budget, *, goal, optimizer, batch_size, max_length, nccl):
+def recommend(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
+              stage='cpt', mixed_precision='auto', tf32='auto'):
     return choose(layouts(cards, budget, goal=goal, optimizer=optimizer, batch_size=batch_size,
-                          max_length=max_length, nccl=nccl), goal)
+                          max_length=max_length, nccl=nccl, stage=stage, mixed_precision=mixed_precision,
+                          tf32=tf32), goal)
 
 
 def smaller_settings(args, cards, budget, nccl):
     def fits(length, batch):
         return recommend(cards, budget, goal=args.goal, optimizer=args.optimizer,
-                         max_length=length, batch_size=batch, nccl=nccl) is not None
+                         max_length=length, batch_size=batch, nccl=nccl,
+                         stage=getattr(args, 'stage', 'cpt'), mixed_precision=getattr(args, 'mixed_precision', 'auto'),
+                         tf32=getattr(args, 'tf32', 'auto')) is not None
 
     # Preserve sequence length first; a smaller microbatch often needs only
     # one flag change. Try a single-parameter length change before changing both.
@@ -202,7 +232,9 @@ def command(args, revision, layout, count, original_visibility):
     indices = tuple(g.index for g in layout.cards)
     visible = selected_visibility(indices, count, original_visibility)
     flags = ['./lai', 'train', args.stage, '--device', 'cuda', '--architecture', args.architecture,
-             '--model', args.model, '--optimizer', args.optimizer, '--max-length', str(args.max_length),
+             '--model', args.model, '--optimizer', args.optimizer,
+             '--mixed-precision', layout.mixed_precision, '--tf32', 'on' if layout.tf32 else 'off',
+             '--max-length', str(args.max_length),
              '--batch-size', str(args.batch_size), '--data', args.data or f'data/{args.stage}',
              '--output', unused_output(args.output, args.stage)]
     if revision and (args.revision or revision != default_model_revision(args.model)):
@@ -218,6 +250,7 @@ def command(args, revision, layout, count, original_visibility):
 
 def layout_report(layout):
     return dict(mode=layout.mode, selected_gpus=[g.index for g in layout.cards],
+                mixed_precision=layout.mixed_precision, tf32=layout.tf32,
                 floor_bytes=[p.floor for p in layout.peaks], backward_bytes=[p.backward for p in layout.peaks],
                 estimated_peak_bytes=[p.estimated for p in layout.peaks], required_bytes=[p.required for p in layout.peaks],
                 margin_bytes=[p.margin for p in layout.peaks], spare_bytes=layout.spare)
@@ -240,15 +273,34 @@ def report(args, torch):
     if args.optimizer == 'muon' and not hasattr(torch.optim, 'Muon'):
         result['reason'] = 'Muon is unavailable in this PyTorch build; run the documented environment setup.'
         return result
+    if args.mixed_precision == 'bf16' and not any(g.bf16 for g in cards):
+        result['reason'] = (precision.BF16_WARNING +
+                            ' Re-run plan with --mixed-precision auto or off; FP16 may overflow.')
+        return result
+    if args.mixed_precision == 'fp16' and not any(g.fp16 for g in cards):
+        result['reason'] = 'No visible GPU supports FP16. Re-run plan with --mixed-precision off.'
+        return result
+    if args.tf32 == 'on' or (args.tf32 == 'off' and any(g.tf32 for g in cards)):
+        try:
+            precision.resolve_tf32(precision.Capabilities(False, False, any(g.tf32 for g in cards)), args.tf32)
+        except ValueError as error:
+            result['reason'] = str(error)
+            return result
     revision, budget = model_budget(args, torch)
     result.update(revision=revision, parameters=budget['parameters'], single_floor_bytes=sum(budget['single']))
     candidates = list(layouts(cards, budget, goal=args.goal, optimizer=args.optimizer, batch_size=args.batch_size,
-                              max_length=args.max_length, nccl=nccl))
+                              max_length=args.max_length, nccl=nccl, stage=args.stage,
+                              mixed_precision=args.mixed_precision, tf32=args.tf32))
     layout = choose(candidates, args.goal)
     result['notes'].append('Shape-based VRAM estimate, not a CUDA measurement. Includes full-length training '
                            'backward (including logits/loss), optimizer update and extra safety margin. '
                            'Model/data access and runtime errors unrelated to VRAM are not checked.')
+    result['precision_warnings'] = []
+    if not any(g.bf16 for g in (layout.cards if layout else cards)):
+        result['precision_warnings'].append(precision.BF16_WARNING)
     if layout is None:
+        if args.mixed_precision == 'fp16' and nccl and len(cards) > 1:
+            result['precision_warnings'].append(precision.FSDP_FP16)
         result['reason'] = 'No supported CUDA layout has enough free memory for the estimated peak plus safety margin.'
         if candidates:
             result['closest_layout'] = layout_report(max(candidates, key=lambda x: x.spare))
@@ -273,6 +325,17 @@ def report(args, torch):
     result.update(layout_report(layout), recommendation=layout.mode, reason=reasons[layout.mode],
                   reserve_bytes=max(p.margin for p in layout.peaks), roomy=True,
                   recommended_usage=command(args, revision, layout, count, os.environ.get('CUDA_VISIBLE_DEVICES')))
+    if layout.mixed_precision == 'fp16':
+        result['precision_warnings'].append(precision.FP16_WARNING)
+    elif not all(g.bf16 for g in layout.cards) and all(g.fp16 for g in layout.cards):
+        if layout.mode == 'fsdp2':
+            result['precision_warnings'].append(precision.FSDP_FP16)
+        else:
+            result['precision_warnings'].append('FP16 is available as an opt-in. ' + precision.FP16_WARNING)
+    if not layout.tf32 and args.tf32 == 'auto':
+        reason = ('NVIDIA_TF32_OVERRIDE=0 disables TF32.' if os.environ.get('NVIDIA_TF32_OVERRIDE') == '0'
+                  else 'TF32 is not supported by every selected GPU.')
+        result['notes'].append(reason)
     if not args.data:
         result['notes'].append(f'Replace data/{args.stage} with your prepared data directory if it differs.')
     return result
@@ -295,6 +358,8 @@ def print_details(result, planned, gpus):
             estimates[i] = (peak, need)
     for i, g in gpus.items():
         line = f'  cuda:{i} ({g["name"]}): {gib(g["free"])} of {gib(g["total"])} free'
+        if 'bf16' in g and 'tf32' in g:
+            line += f'; native BF16: {"yes" if g["bf16"] else "no"}, TF32: {"yes" if g["tf32"] else "no"}'
         if i in estimates:
             peak, need = estimates[i]
             line += f'; {gib(peak)} estimated peak, {gib(need)} required with margin'
@@ -336,6 +401,12 @@ def print_report(result, *, details=False, default_data=False):
             print('Use a native BF16 GPU, or choose a different --optimizer and re-run plan.')
         else:
             print(result['reason'])
+    if planned and 'mixed_precision' in planned:
+        print(f'{"Precision" if mode else "Closest layout precision"}: '
+              f'{precision.LABELS[planned["mixed_precision"]]} | '
+              f'TF32: {"on" if planned["tf32"] else "off"}')
+    for warning in result.get('precision_warnings', ()):
+        print('Warning: ' + warning)
     if details:
         print_details(result, planned, gpus)
 
@@ -345,6 +416,7 @@ def main(argv=None):
         prog='lai plan', description='Detect visible CUDA GPUs and recommend a command for fresh full CPT/SFT.')
     parser.add_argument('stage', nargs='?', choices=('cpt', 'sft'), default='cpt',
                         help='fresh full-weight training stage (default: cpt)')
+    precision.add_options(parser, planner=True)
     parser.add_argument('--model', default=qwen.BASE_ID, help='default: pinned Qwen3.5-2B-Base')
     parser.add_argument('--revision', metavar='REF',
                         help='Hub commit, tag or branch; omit for local folders or the pinned default model')

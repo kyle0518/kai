@@ -420,24 +420,11 @@ def train(args, stack):
     if not args.dry_run:
         if args.output.exists() or args.output.is_symlink():
             raise FileExistsError('Use a new output directory; never overwrite previous runs')
-        device, dtype, hardware = configure_device(args.device, local_rank=group.local if group else None)
-        if args.split_model:
-            import torch
-            if full.placement_count(device, True) == 2 and any(
-                    torch.cuda.get_device_capability(i)[0] < 8 for i in range(2)):
-                dtype = torch.float16
-        if group and device.type == 'cuda':
-            import torch
-            capabilities = group.numbers(torch.cuda.get_device_capability(device)[0], device)
-            if sharded:
-                # Start with FP32 rather than silently using an unsynchronized
-                # FP16 GradScaler on pre-BF16 GPUs.
-                dtype = torch.bfloat16 if min(capabilities) >= 8 else torch.float32
-                if args.optimizer == 'muon' and dtype != torch.bfloat16:
-                    raise ValueError('Muon with FSDP2 requires every CUDA GPU to support native BF16; '
-                                     'use --optimizer adafactor or adamw on this set')
-            elif min(capabilities) < 8 and max(capabilities) >= 8:
-                raise ValueError('DDP requires visible GPUs with a common mixed-precision policy')
+        from . import precision
+        import torch
+
+        device, _, hardware = configure_device(args.device, local_rank=group.local if group else None)
+        dtype = precision.runtime(torch, args, device, hardware, group=group)
     args.model, args.revision = lineage.training_model(args, args.stage)
     tokenizer = qwen.load_tokenizer(args.model, args.revision)
     local_files = lineage.snapshot(args.model) if args.init_adapter or args.init_full or not args.dry_run else {}
@@ -528,6 +515,9 @@ def train(args, stack):
         from . import acceleration
         signature.update(acceleration.gdn_signature(hardware))
         signature['source_sha256']['acceleration.py'] = prepare_sft.file_hash(Path(acceleration.__file__))
+        if args.mixed_precision is not None or args.tf32 is not None:
+            signature['tf32'] = hardware['tf32']
+            signature['source_sha256']['precision.py'] = prepare_sft.file_hash(Path(precision.__file__))
     if whole:
         signature.update(full.signature(args))
         if getattr(args, 'mtp', False):
@@ -747,6 +737,9 @@ def main(argv=None, *, stage=None, prog=None):
     check_model_split(p, args, full=args.method == 'full',
                       ddp=args.ddp or args.fsdp2 or getattr(args, 'nproc', None) is not None)
     check_attention_options(p, args)
+    from .precision import check_args as check_precision_args
+
+    check_precision_args(p, args)
     if args.max_length is None:
         args.max_length = TPU_MAX_LENGTH if args.device == 'tpu' else LOCAL_MAX_LENGTH
     resolve_split(p, args)

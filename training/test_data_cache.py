@@ -284,8 +284,9 @@ class CacheTests(unittest.TestCase):
                 names.append('cpt_tokens.py')
             post = {n: prepare_sft.file_hash(Path(data_cache.__file__).with_name(n)) for n in names}
             current = dict(stage=stage, data={'train': 'abc'}, source_sha256=dict(post, **{'cpt.py': 'unchanged'}))
-            recent = dict(current, source_sha256={**{k: v for k, v in current['source_sha256'].items()
-                          if k != 'cpt_tokens.py'}, 'train.py': compat.TESTED['train.py']})
+            older_sources = {k: compat.TESTED.get(k, v) for k, v in current['source_sha256'].items()
+                             if k != 'cpt_tokens.py'}
+            recent = dict(current, source_sha256=older_sources)
             older = dict(current, source_sha256={k: compat.PRE_CACHE.get(k, v)
                                                  for k, v in recent['source_sha256'].items()
                                                  if k != 'data_cache.py'})
@@ -324,6 +325,20 @@ class CacheTests(unittest.TestCase):
                 self.assertFalse(compat.pre_cpt_tokens_match(prior, current))
                 self.assertFalse(compat.pre_cpt_tokens_match(
                     prior, dict(current, source_sha256={**post, 'fsdp_optimizers.py': 'new update'})))
+
+    def test_precision_flags_do_not_silently_change_checkpoint_math(self):
+        from . import data_cache_compat as compat
+
+        root = Path(data_cache.__file__).parent
+        names = ('train.py', 'rl.py')
+        post = {name: prepare_sft.file_hash(root / name) for name in names}
+        current = dict(stage='rl', dtype='torch.bfloat16', source_sha256=post)
+        legacy = dict(current, source_sha256={name: compat.PRECISION_DEFAULTS[name][0] for name in names})
+        self.assertTrue(compat.pre_cpt_tokens_match(legacy, current))
+        self.assertFalse(compat.pre_cpt_tokens_match(legacy, dict(current, dtype='torch.float16')))
+        self.assertFalse(compat.pre_cpt_tokens_match(legacy, dict(current, tf32={'matmul': False})))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            legacy, dict(current, source_sha256={**post, 'precision.py': 'explicit policy'})))
 
     def test_clean_cache_is_reused_by_identical_content_and_scoped_to_rules(self):
         raw = self.root / 'raw'

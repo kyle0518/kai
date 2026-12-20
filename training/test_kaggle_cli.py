@@ -84,6 +84,14 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.build()
 
+    def test_notebook_preserves_explicit_precision_settings(self):
+        self.build('--mixed-precision', 'fp16', '--tf32', 'off')
+        settings = self.read('lai-plan.json')['job']
+        self.assertEqual(settings['mixed_precision'], 'fp16')
+        self.assertEqual(settings['tf32'], 'off')
+        with self.assertRaises(SystemExit):
+            self.build('--device', 'tpu', '--tf32', 'on')
+
     def test_fresh_train_requires_explicit_hub_model(self):
         fresh = ('--mode', 'train', '--from-dataset', 'testuser/reviewed')
         with self.assertRaises(SystemExit):

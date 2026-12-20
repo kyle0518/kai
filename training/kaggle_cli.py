@@ -22,7 +22,7 @@ ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTesla
                 'tpu': ('TpuV5E8', 'TpuV6E8')}
 # Do not package .git, auth files, fixtures, notebooks, arbitrary input data, or user outputs.
 RUNTIME = (
-    'training/timebox.py', 'training/arguments.py', 'training/progress.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/fsdp_optimizers.py', 'training/mtp.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
+    'training/timebox.py', 'training/arguments.py', 'training/precision.py', 'training/progress.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/fsdp_optimizers.py', 'training/mtp.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
     'training/kaggle_job.py', 'training/architecture.py', 'training/architecture_config.py', 'training/loop_res.py',
     'training/prep_workers.py', 'training/prepared_output.py', 'training/data_cache.py', 'training/data_cache_compat.py', 'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
     'training/requirements-sft.txt', 'training/sft.py', 'training/train.py', 'training/sft_seed.json', 'training/zh_tw.py',
@@ -216,6 +216,7 @@ def build(args):
                     gradient_accumulation=args.gradient_accumulation, batch_size=args.batch_size,
                     method=args.method, rank=args.rank, alpha=args.alpha, learning_rate=args.learning_rate,
                     save_every=args.save_every, seed=args.seed, evaluate=args.evaluate, split_model=args.split_model,
+                    mixed_precision=args.mixed_precision, tf32=args.tf32,
                     install_dependencies=not args.no_install, wheelhouse=args.wheelhouse,
                     architecture=args.architecture, architecture_layers=args.architecture_layers,
                     moe_experts=args.moe_experts)
@@ -386,6 +387,9 @@ def main(argv=None):
     nb.add_argument('--output', required=True, type=Path, help='new local upload directory')
     nb.add_argument('--working-output', help='new output directory below /kaggle/working')
     nb.add_argument('--device', choices=ACCELERATORS, default='cuda')
+    from .precision import add_options as add_precision_options
+
+    add_precision_options(nb)
     nb.add_argument('--split-model', action='store_true', help='explicitly split full training across two CUDA GPUs')
     nb.add_argument('--accelerator', help='Kaggle machine shape matching --device')
     nb.add_argument('--stage', choices=('cpt', 'sft', 'rl', 'qat'), default='sft')

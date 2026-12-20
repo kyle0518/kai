@@ -185,7 +185,10 @@ def train(args, stack):
         raise FileExistsError('Choose a new run directory')
     import torch
 
-    device, dtype, hardware = sft.configure_device(args.device)
+    from . import precision
+
+    device, _, hardware = sft.configure_device(args.device)
+    dtype = precision.runtime(torch, args, device, hardware)
     torch.manual_seed(args.seed)
     from transformers import GenerationConfig
     model = sft.create_model(args, dtype, device, hardware)
@@ -214,6 +217,9 @@ def train(args, stack):
         from . import acceleration
         signature.update(acceleration.gdn_signature(hardware))
         signature['source_sha256']['acceleration.py'] = prepare_sft.file_hash(Path(acceleration.__file__))
+        if args.mixed_precision is not None or args.tf32 is not None:
+            signature['tf32'] = hardware['tf32']
+            signature['source_sha256']['precision.py'] = prepare_sft.file_hash(Path(precision.__file__))
     if whole:
         from . import architecture, architecture_config
         signature.update(full.signature(args))
@@ -362,6 +368,9 @@ def main(argv=None, *, prog=None):
     args = p.parse_args(argv)
     check_model_split(p, args, full=args.init_full is not None)
     check_attention_options(p, args)
+    from .precision import check_args as check_precision_args
+
+    check_precision_args(p, args)
     args.backup_repo, args.budget = configure(p, args, started)
     require_model_source(p, args)
     if args.learning_rate is None:

@@ -3,6 +3,7 @@ from pathlib import Path
 
 
 def add_runtime(parser):
+    from .precision import add_options as add_precision_options
     from .progress import add_options as add_log_options
     from .timebox import add_options
     from .wandb_monitor import add_options as add_wandb_options
@@ -10,6 +11,7 @@ def add_runtime(parser):
     add_options(parser)
     add_log_options(parser)
     add_wandb_options(parser)
+    add_precision_options(parser)
     add_model_split(parser)
     add_attention_options(parser)
     parser.add_argument('--output', type=Path, help='output directory; lai train --resume uses a fresh child if it already exists')

@@ -27,7 +27,7 @@ ADAPTER_LR = {'cpt': 5e-5, 'sft': 1e-4, 'rl': 1e-6, 'qat': 5e-6}
 DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None, method='full', rank=None, alpha=None,
                 learning_rate=None, stage='sft', group_size=None, max_new_tokens=None, revision=None,
                 from_kernel=None, from_dataset=None, seed=42, evaluate=False, install_dependencies=True, split_model=False,
-                architecture=None, architecture_layers=None, moe_experts=None,
+                architecture=None, architecture_layers=None, moe_experts=None, mixed_precision=None, tf32=None,
                 **POSITIVE, **dict.fromkeys((*PATHS, *OPTIONAL_POSITIVE)))
 
 
@@ -52,6 +52,11 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     if cfg['method'] not in ('full', 'rslora', 'lora'):
         raise ValueError('method must be full, rslora or lora')
     whole = cfg['method'] == 'full'
+    from .precision import MIXED, TF32, require_options
+
+    if (cfg['mixed_precision'] not in (None, *MIXED) or cfg['tf32'] not in (None, *TF32)):
+        raise ValueError('Invalid mixed_precision or tf32 setting.')
+    require_options(cfg['mixed_precision'], cfg['tf32'], device=cfg['device'])
     if type(cfg['split_model']) is not bool:
         raise ValueError('split_model must be a boolean')
     if cfg['split_model'] and (not whole or cfg['device'] != 'cuda'):
@@ -99,6 +104,8 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     if cfg['architecture'] is None and not (whole and parent):
         cfg['architecture'] = 'dense'
     if cfg['mode'] == 'probe':
+        if cfg['mixed_precision'] is not None or cfg['tf32'] is not None:
+            raise ValueError('TPU probe has a fixed precision policy.')
         if cfg['device'] != 'tpu' or stage != 'sft' or not whole or cfg['evaluate']:
             raise ValueError('probe requires --device tpu, full, and no train stage or evaluation override')
         if any(cfg[k] for k in ('data', 'model', 'resume', 'init_full', 'init_adapter', 'from_dataset', 'from_kernel')):
@@ -337,7 +344,7 @@ def train_job(python, cfg, data, out, env):
         args.extend(('--model', MODEL_ID))
     if cfg['split_model']:
         args.append('--split-model')
-    for key in ('device', 'max_steps', 'epochs', 'learning_rate', 'save_every', 'seed'):
+    for key in ('device', 'max_steps', 'epochs', 'learning_rate', 'save_every', 'seed', 'mixed_precision', 'tf32'):
         if cfg[key] is not None:
             args.extend(('--' + key.replace('_', '-'), cfg[key]))
     execute([*command, *args, '--output', out / 'train'], env)

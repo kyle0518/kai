@@ -48,11 +48,40 @@ def before_fsdp_optimizers(current):
     return dict(current, source_sha256=bridged)
 
 
+# Only training invocations with the legacy precision behavior can bridge
+# from before the flags existed. Explicit CUDA precision settings are recorded
+# with a TF32 value and precision.py digest and must match exactly.
+PRECISION_DEFAULTS = {
+    'train.py': (FSDP_OPTIMIZERS['train.py'][1],
+                 '3dd15d6efc36d01973963c7853260be34c15f0e04c7b929f97de8cb7169b43ac'),
+    'rl.py': (TESTED['rl.py'], 'bf505a142aa85ef8767358439036fa2be6f93757daec7ddc3fcf330bc052612a'),
+}
+
+
+def before_precision_flags(current):
+    sources = current.get('source_sha256', {})
+    if ('tf32' in current or 'precision.py' in sources
+            or sources.get('train.py') != PRECISION_DEFAULTS['train.py'][1]):
+        return None
+    legacy = dict(sources)
+    for name, (old, new) in PRECISION_DEFAULTS.items():
+        if name in sources:
+            if sources[name] != new:
+                return None
+            legacy[name] = old
+    return dict(current, source_sha256=legacy)
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    defaults = before_precision_flags(current)
+    if defaults is not None:
+        if previous == defaults:
+            return True
+        current = defaults
     equivalent = before_fsdp_optimizers(current)
     if equivalent is not None:
         if previous == equivalent:

@@ -37,6 +37,16 @@ The planner reads current free memory, not advertised card capacity. Pass the ac
 
 The default [Qwen3.5-2B-Base text dimensions](https://huggingface.co/Qwen/Qwen3.5-2B-Base/blob/b1485b2fa6dfa1287294f269f5fb618e03d52d7c/config.json) are bundled for offline planning. Other compatible Qwen3.5 IDs may download only the model config for the given revision, or use a local snapshot. The planner emits a **fresh CPT/SFT** command; it does not infer a layout for older checkpoints, TPU or adapter runs. The trainer still runs normal validation.
 
+### Mixed precision and TF32
+
+`./lai plan cpt` and `./lai plan sft` detect native BF16 and TF32 on the selected GPUs and include explicit flags in **Recommended usage**. BF16 is preferred for both stages. On cards without native BF16 (such as T4), plan prefers FP32; CPT can suggest FP16 if no safer layout fits, while SFT requires explicit `--mixed-precision fp16`. FP16 can overflow with a BF16-pretrained model even when GradScaler is in use. TF32 affects eligible FP32 operations and is not a smaller storage dtype. For IEEE FP32 on supported CUDA hardware:
+
+```bash
+./lai plan sft --data data/sft --mixed-precision off --tf32 off
+```
+
+Omitting the flags on `train` keeps the old defaults for existing commands. Use the same effective precision and TF32 settings when resuming a run.
+
 ## FSDP2: shard weights, gradients and optimizer state
 
 [PyTorch FSDP2](https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html) uses per-parameter shards. It all-gathers each active layer for computation and reduce-scatters the gradients. This saves persistent GPU memory but costs communication; it is not necessarily faster than DDP or the two-GPU layer split.
@@ -47,7 +57,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
   --nproc 2 --fsdp2 --optimizer adamw
 ```
 
-- Use full Dense/LoopRes CPT or SFT. FSDP2 supports AdamW (default if omitted), Adafactor, and Muon. It uses BF16 if every card supports it natively, otherwise FP32 for AdamW or Adafactor. CUDA Muon requires native BF16 on every rank. It cannot be combined with `--split-model`, MTP, or `--time-limit`. Use `--save-every` and `--max-steps` to bound a run instead.
+- Use full Dense/LoopRes CPT or SFT. FSDP2 supports AdamW (default if omitted), Adafactor, and Muon. It uses BF16 if every card supports it natively, otherwise FP32 for AdamW or Adafactor. CUDA Muon requires native BF16 on every rank. FSDP2 does not offer FP16 without a validated sharded GradScaler. It cannot be combined with `--split-model`, MTP, or `--time-limit`. Use `--save-every` and `--max-steps` to bound a run instead.
 - With AdamW, add `--fsdp-cpu-offload` only if GPU memory is too tight and the host has enough RAM. It moves shards, gradients and optimizer state to the host between computations; interconnect and CPU overhead can be substantial. For T4 ×2, try `--split-model` first.
 - The launcher reports the selected mode. Check `hardware.distribution=fsdp2`, `hardware.sharded_parameters_per_rank` and the measured GPU peaks in `metrics.jsonl`. The completed run writes `summary.json` and `checkpoint.pt`. Checkpoint gathering also needs host RAM and disk space.
 - Same-stage resume requires the same code, optimizer, mode, rank count and offload setting. Completed full FSDP2 runs can supply `--init-full` to a fresh SFT phase; only the weights transfer. Use the normal `./lai` command in a Kaggle notebook; the generated Kaggle worker does not add FSDP2 flags.

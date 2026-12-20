@@ -1,5 +1,5 @@
 """Read-only layout selection, pinned model metadata and public launcher."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from importlib.util import find_spec
 import io
 import json
@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from . import cli, plan_training as plan, qwen
+from . import cli, plan_training as plan, precision, qwen
 from .plan_memory import Peak, Shape, fsdp_state
 
 ENTRY = Path(__file__).resolve().parents[1] / 'lai'
@@ -49,6 +49,76 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(choice.mode, 'split')
             self.assertGreaterEqual(choice.spare, 0)
         self.assertIsNone(self.select(t4, optimizer='muon'))
+
+    def test_precision_plan_prefers_bf16_and_detects_tf32_independently(self):
+        args = dict(goal='fit', optimizer='adafactor', batch_size=1, max_length=128, nccl=True)
+        bf16 = plan.recommend([card(0, 23)], self.budget, **args)
+        self.assertEqual((bf16.mixed_precision, bf16.tf32), ('bf16', True))
+        strict = plan.recommend([card(0, 23)], self.budget, **args, mixed_precision='off', tf32='off')
+        self.assertEqual((strict.mixed_precision, strict.tf32), ('off', False))
+        t4 = [card(0, 23, False)]
+        choice = plan.recommend(t4, self.budget, **args, stage='sft')
+        self.assertEqual((choice.mixed_precision, choice.tf32), ('off', False))
+        self.assertIsNone(plan.recommend(t4, self.budget, **args, mixed_precision='bf16'))
+        self.assertIsNone(plan.recommend(t4, self.budget, **args, tf32='on'))
+
+    def test_fp16_fallback_is_cpt_only_and_never_suggested_for_fsdp2(self):
+        caps = precision.Capabilities(bf16=False, fp16=True, tf32=False)
+        self.assertEqual(precision.plan_modes(caps, 'auto', 'cpt', sharded=False), ('off', 'fp16'))
+        self.assertEqual(precision.plan_modes(caps, 'auto', 'sft', sharded=False), ('off',))
+        self.assertEqual(precision.plan_modes(caps, 'fp16', 'sft', sharded=False), ('fp16',))
+        self.assertEqual(precision.plan_modes(caps, 'fp16', 'sft', sharded=True), ())
+        cards = [card(0, 14, False), card(1, 14, False)]
+        base = dict(goal='fit', optimizer='adafactor', batch_size=1, max_length=128, nccl=True)
+        choices = list(plan.layouts(cards, self.budget, **base))
+        self.assertTrue(any(x.mixed_precision == 'fp16' for x in choices))
+        self.assertTrue(all(x.mixed_precision != 'fp16' for x in choices if x.mode == 'fsdp2'))
+        single = [x for x in choices if x.mode == 'single' and x.cards[0].index == 0]
+        estimate = {x.mixed_precision: x.peaks[0].backward for x in single}
+        self.assertNotEqual(estimate['fp16'], estimate['off'])
+
+    def test_tf32_honors_explicit_environment_disablement(self):
+        c = precision.Capabilities(True, True, True)
+        with patch.dict(os.environ, NVIDIA_TF32_OVERRIDE='0'):
+            self.assertFalse(precision.resolve_tf32(c, 'auto'))
+            with self.assertRaisesRegex(ValueError, 'NVIDIA_TF32_OVERRIDE'):
+                precision.resolve_tf32(c, 'on')
+        with patch.dict(os.environ, {'TORCH_ALLOW_TF32_CUBLAS_OVERRIDE': '1', 'NVIDIA_TF32_OVERRIDE': '1'}):
+            with self.assertRaisesRegex(ValueError, 'TORCH_ALLOW_TF32_CUBLAS_OVERRIDE'):
+                precision.resolve_tf32(c, 'off')
+
+    def test_runtime_toggles_amp_and_tf32_independently(self):
+        mm, conv = SimpleNamespace(fp32_precision='ieee'), SimpleNamespace(fp32_precision='ieee')
+        torch = SimpleNamespace(float32='torch.float32', bfloat16='torch.bfloat16', float16='torch.float16',
+                                backends=SimpleNamespace(cuda=SimpleNamespace(matmul=mm),
+                                                         cudnn=SimpleNamespace(conv=conv)))
+        device = SimpleNamespace(type='cuda', index=0)
+        hw = {}
+        args = SimpleNamespace(mixed_precision='off', tf32='on', stage='cpt')
+        with (patch.object(precision, 'capable', return_value=precision.Capabilities(True, True, True)),
+              patch.dict(os.environ, {'NVIDIA_TF32_OVERRIDE': '1', 'TORCH_ALLOW_TF32_CUBLAS_OVERRIDE': '0'}),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(precision.runtime(torch, args, device, hw), torch.float32)
+            self.assertEqual((mm.fp32_precision, conv.fp32_precision), ('tf32', 'tf32'))
+            self.assertEqual(hw['tf32'], dict(matmul=True, convolution=True))
+            args.mixed_precision, args.tf32 = 'bf16', 'off'
+            self.assertEqual(precision.runtime(torch, args, device, hw), torch.bfloat16)
+            self.assertEqual((mm.fp32_precision, conv.fp32_precision), ('ieee', 'ieee'))
+            self.assertEqual(hw['tf32'], dict(matmul=False, convolution=False))
+
+    def test_plan_fp16_outputs_warning_and_explicit_precision_flags(self):
+        cards = [card(0, 30, False)]
+        with (patch.object(plan, 'detect', return_value=(cards, 1, False, [])),
+              patch.object(plan, 'model_budget', return_value=(qwen.BASE_REVISION, dict(self.budget, parameters=1))),
+              patch.dict(sys.modules, {'torch': SimpleNamespace()})):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                cli.main(['plan','sft','--data','data/sft','--mixed-precision','fp16','--tf32','off'])
+        result = out.getvalue()
+        self.assertIn('--mixed-precision fp16 --tf32 off', result)
+        self.assertIn(precision.BF16_WARNING, result)
+        self.assertIn('FP16 can overflow', result)
+        self.assertIn('TF32: off', result)
 
     def test_all_optimizers_can_recommend_fsdp_without_swapping_optimizer(self):
         b = dict(self.budget, single=(22*GIB, 2*GIB), split=((14*GIB, 2*GIB), (15*GIB, GIB // 8)),

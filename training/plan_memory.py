@@ -91,7 +91,7 @@ class Peak:
         return self.estimated + self.margin
 
 
-def estimate(shape, states, *, mode, cut, batch_size, max_length, bf16):
+def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precision):
     """One allowance per position in the trainer's placement, in CUDA bytes."""
     # Bound both the padded input length and supervised positions by max_length.
     # CPT usually scores almost every token. SFT only gathers targets, but without
@@ -99,9 +99,9 @@ def estimate(shape, states, *, mode, cut, batch_size, max_length, bf16):
     n = batch_size * max_length
     tokens_squared = n * max_length
     hidden = n * shape.hidden
-    # FSDP2 uses a BF16 mixed-precision policy only on native BF16 devices; the
-    # normal trainer uses FP16 autocast on other cards and stores FP32 masters.
-    precision = 4 if mode == 'fsdp2' and not bf16 else 2
+    # Both AMP modes use 2-byte compute casts. TF32 is an FP32 operation
+    # policy, not a smaller storage dtype, so it does not change this budget.
+    precision = 4 if mixed_precision == 'off' else 2
     # AMP logits/backward cast and concurrent FP32 log-softmax / CE backward
     # buffers. This is concentrated on cuda:0 in a layer split (tied LM head).
     ce = (3 * 4 + precision) * n * shape.vocab

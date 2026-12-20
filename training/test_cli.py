@@ -91,6 +91,18 @@ class EntryTests(unittest.TestCase):
                       'data/<stage>', 'runs/<stage>-01', '--json'):
             self.assertIn(value, help_text)
 
+    def test_device_precision_controls_are_validated_before_loading_weights(self):
+        base = ('train', 'cpt', '--data', 'any', '--output', 'out', '--model', 'tiny')
+        for flags, reason in (
+            (('--device','cpu','--mixed-precision','bf16'), 'CPU training uses FP32'),
+            (('--device','cpu','--tf32','on'), 'needs supported CUDA GPUs'),
+            (('--fsdp2','--nproc','2','--mixed-precision','fp16'), 'validated sharded GradScaler'),
+        ):
+            with self.subTest(flags=flags):
+                run = self.command(*base, *flags, success=False)
+                self.assertIn(reason, run.stderr)
+                self.assertNotIn('Traceback', run.stderr)
+
     def test_new_sharding_flags_fail_closed_before_loading_weights(self):
         base = ('train', 'cpt', '--data', 'any', '--output', 'out', '--model', 'tiny')
         for flags, reason in [
