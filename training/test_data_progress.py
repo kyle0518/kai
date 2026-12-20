@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from . import prepare_stage
 from .data_progress import DataProgress
+from .data_preview import excerpt
 
 ENTRY = Path(__file__).resolve().parents[1] / 'lai'
 
@@ -51,6 +52,11 @@ class ProgressTests(unittest.TestCase):
         self.assertNotIn('\x1b', out.getvalue())
 
 
+class PreviewTextTests(unittest.TestCase):
+    def test_excerpt_limits_length_and_escapes_terminal_controls(self):
+        self.assertEqual(excerpt('甲\x1b[2J乙\n丙更多內容', 9), '甲\\x1b[2J乙\n丙更…')
+
+
 class EntryTests(unittest.TestCase):
     def setUp(self):
         self.work = Path(self.enterContext(TemporaryDirectory(prefix='lai-data-progress ')))
@@ -78,15 +84,30 @@ class EntryTests(unittest.TestCase):
         checked = self.command('prepare','cpt','--check','--output','shown')
         self.assertIn('Verifying validation', checked.stderr)
         self.assertEqual(checked.stdout, shown.stdout)
+        previewed = self.command(*opts, '--output','previewed','--no-progress','--preview','1')
+        self.assertEqual(previewed.stdout, shown.stdout)
+        for part in ('train','validation'):
+            expected = json.loads((self.work/'shown'/f'{part}.jsonl').read_text().splitlines()[0])['text']
+            self.assertIn(f'Preview | {part}.jsonl', previewed.stderr)
+            self.assertIn(expected, previewed.stderr)
+        self.assertEqual(previewed.stderr.count('  [1]'), 2)
+        self.assertNotIn('  [2]', previewed.stderr)
+        self.assertNotIn('Preview |', shown.stderr)
+        for name in ('train.jsonl','validation.jsonl','manifest.json'):
+            self.assertEqual((self.work/'shown'/name).read_bytes(), (self.work/'previewed'/name).read_bytes())
 
     def test_rl_sft_and_qat_show_prepare_progress(self):
         for stage in ('rl','sft','qat'):
             with self.subTest(stage=stage):
                 opts = ('--smoke',) if stage == 'rl' else ()
-                result = self.command('prepare',stage,'--output',stage,*opts)
+                result = self.command('prepare',stage,'--output',stage,'--preview',*opts)
                 self.assertIn('Writing', result.stderr)
                 self.assertIn('Verifying', result.stderr)
                 self.assertIn('files', json.loads(result.stdout))
+                self.assertIn('Preview | train.jsonl', result.stderr)
+                self.assertIn('Preview | validation.jsonl', result.stderr)
+                for label in (('Prompt:', 'Expected answer:') if stage == 'rl' else ('user:', 'assistant:')):
+                    self.assertIn(label, result.stderr)
 
     def test_clean_progress_counts_files(self):
         raw = self.work / 'raw'
@@ -103,3 +124,28 @@ class EntryTests(unittest.TestCase):
         check = self.command('clean','--check','--output','corpus.jsonl','--no-progress')
         self.assertEqual(check.stderr, '')
         self.assertEqual(json.loads(check.stdout)['documents'], 2)
+        previewed = self.command('clean','--check','--output','corpus.jsonl','--no-progress','--preview')
+        self.assertEqual(previewed.stdout, check.stdout)
+        self.assertIn('Preview | corpus.jsonl', previewed.stderr)
+        self.assertIn('Source: 甲.txt', previewed.stderr)
+        self.assertIn('Source: 乙.txt', previewed.stderr)
+        self.assertIn(prose.splitlines()[0], previewed.stderr)
+        self.assertEqual(previewed.stderr.count('  Text:'), 2)
+        self.assertNotIn('Preview |', result.stderr)
+
+    def test_preview_sft_candidates_not_mislabeled_as_training_data(self):
+        seed = ENTRY.parent / 'training' / 'sft_seed.json'
+        prepared = self.command('prepare','sft','--input',str(seed),'--output','review','--preview','1')
+        self.assertIn('Review candidates.jsonl', prepared.stdout)
+        self.assertIn('Preview | candidates.jsonl', prepared.stderr)
+        self.assertIn('assistant:', prepared.stderr)
+        self.assertNotIn('Preview | train.jsonl', prepared.stderr)
+        checked = self.command('prepare','sft','--check','--output','review','--no-progress','--preview','1')
+        self.assertIn('Preview | candidates.jsonl', checked.stderr)
+        self.assertEqual(json.loads(checked.stdout.splitlines()[0]), json.loads(prepared.stdout.splitlines()[0]))
+
+    def test_preview_checks_count_before_reading_inputs(self):
+        bad = subprocess.run([sys.executable, str(ENTRY), 'clean', '--preview', '11'],
+                             cwd=self.work, text=True, capture_output=True, check=False, timeout=25)
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn('expected a number from 1 to 10', bad.stderr)

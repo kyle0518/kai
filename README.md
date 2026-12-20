@@ -58,16 +58,16 @@ Replace `lai-training` with your private project name.
 Put at least two independent UTF-8 books or articles in a folder of your choice, one `.txt` file each. Replace `--input` below with that folder’s actual path. Lai does not choose an input folder automatically. It searches subfolders but skips environment and cache directories such as `.venv` and `.git`. If TXT filenames clash, Lai lists their full paths.
 
 ```bash
-./lai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl
+./lai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl --preview
 ```
 
 Split the cleaned corpus. Keep any source and permission records separately.
 
 ```bash
-./lai prepare cpt --input data/corpus.jsonl --output data/cpt
+./lai prepare cpt --input data/corpus.jsonl --output data/cpt --preview
 ```
 
-Data preparation shows progress in the terminal. Use `--no-progress` with `./lai clean` or `./lai prepare` to hide it.
+Data preparation shows progress in the terminal. Use `--no-progress` with `./lai clean` or `./lai prepare` to hide it. Add `--preview` to see the first two examples from each output file as short excerpts when the command finishes, or `--preview 1` to see one. To preview an existing output, use `--check --output PATH --preview`.
 
 ### 3. Check your GPU and start LoopRes training
 

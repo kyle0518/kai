@@ -15,6 +15,7 @@ import unicodedata
 
 from . import prep_workers
 from .data_progress import DataProgress, add_progress_option
+from .data_preview import add_preview_option, show_previews
 from .prepare_sft import CONTROL, PRIVATE, digest, file_hash
 from .zh_tw import HAN, SIMPLIFIED
 
@@ -308,6 +309,7 @@ def main(argv=None):
     data_cache.add_options(p)
     prep_workers.job_count(p)
     add_progress_option(p)
+    add_preview_option(p)
     args = p.parse_args(argv)
     prep_workers.check_jobs(p, args.jobs)
     if not args.check and args.input is None:
@@ -325,6 +327,7 @@ def main(argv=None):
             result = verify(args.output, min_ratio=args.min_han_ratio, rules=rules,
                             jobs=args.jobs, progress=not args.no_progress)
             print(json.dumps(result, ensure_ascii=False))
+            show_previews([args.output], args.preview)
             return result
         if not args.output:
             p.error('--output is required')
@@ -344,6 +347,7 @@ def main(argv=None):
         print(f"dropped {len(report['dropped'])} files:")
         for item in report['dropped']:
             print(f"  {item['file']}: {item['reason']}")
+    show_previews([args.output], args.preview)
     return report
 
 

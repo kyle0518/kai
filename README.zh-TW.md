@@ -58,16 +58,16 @@ export WANDB_PROJECT=lai-training  # PROJECT
 把至少兩份不同來源的 UTF-8 書籍或文章放進你選的資料夾，一本或一篇一個 `.txt` 檔。把下方 `--input` 換成該資料夾的實際路徑；Lai 不會自動選擇資料夾。掃描會進入子資料夾，但會跳過 `.venv`、`.git` 等環境與快取目錄。若 TXT 檔名重複，會列出所有衝突檔的完整路徑。
 
 ```bash
-./lai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl
+./lai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl --preview
 ```
 
 切分清理後的語料。資料來源與使用許可請自行另外記錄。
 
 ```bash
-./lai prepare cpt --input data/corpus.jsonl --output data/cpt
+./lai prepare cpt --input data/corpus.jsonl --output data/cpt --preview
 ```
 
-清理和切分資料時會顯示處理進度。想關掉時，在 `./lai clean` 或 `./lai prepare` 加 `--no-progress`。
+清理和切分資料時會顯示處理進度。想關掉時，在 `./lai clean` 或 `./lai prepare` 加 `--no-progress`。加 `--preview` 可在完成後預覽每個輸出檔的前兩筆節錄；想只看一筆就用 `--preview 1`。已經產出資料的話，可用 `--check --output PATH --preview` 重看。
 
 ### 3. 先用工具看建議，再開始 LoopRes 訓練
 
