@@ -2,7 +2,7 @@
 
 **Adapt a language model to Taiwanese Traditional Chinese with your own data.**
 
-**English** · [繁體中文](README.zh-TW.md) · [Quick start](#quick-start) · [Guides](#guides)
+**English** · [繁體中文](README.zh-TW.md) · [Quick start](#quick-start) · [Common options](#common-options) · [Guides](#guides)
 
 Lai starts from the text backbone of the [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B). Use articles for continued pretraining (CPT), reviewed conversations for supervised fine-tuning (SFT), then compare against the original model. [LoopRes](#loop) is the main architecture; Dense is available as a non-recurrent baseline. This repository ships tools, not Lai weights or a corpus.
 
@@ -78,13 +78,28 @@ Start with UTF-8 articles or books from at least two independent sources, with o
 
 Run the command printed under **Recommended usage**. The planner checks free VRAM on the visible GPUs and defaults to the pinned Qwen3.5-2B instruction model with LoopRes. It doesn't open your corpus or launch the full run; when comparing GPU layouts, it can run a short synthetic trial.
 
-The default goal, `fit`, favors using fewer GPUs. Choose `--goal throughput` when several GPUs are available and you want to finish sooner. The planner prefers DDP only when at least two compatible GPUs can each fit a full training replica. See the [GPU planner guide](docs/multi-gpu.md#plan-before-training) and [command reference](docs/cli-reference.md).
+See the [GPU planner guide](docs/multi-gpu.md#plan-before-training) for how Lai chooses a layout.
 
-## Next steps
+## Common options
 
-- **Resume the same stage:** pass a checkpoint or private Hugging Face repo to `--resume`. Keep the data, code revision, and training settings. [Backups and resume](docs/time-limits.md)
-- **Start SFT after CPT:** prepare the dialogue data and pass the completed CPT run directory to `--init-full`. SFT inherits the weights and architecture and starts a fresh optimizer. [SFT commands and data](docs/training-stages.md#sft)
-- **Evaluate and deploy:** compare against the original model on the same examples. Use the supported Dense path for quantized export. [Evaluation and CPU deployment](docs/training-stages.md#cpu)
+| Option | Command | When to use it |
+| --- | --- | --- |
+| `--goal fit` / `--goal throughput` | `plan` | Use `fit` (default) to see what runs with fewer GPUs. Use `throughput` when several GPUs are free and you want a shorter run; it prefers DDP if at least two compatible GPUs can each hold a full training replica. |
+| `--data DIR` | `plan`, `train` | Use the directory created by `prepare`, such as `data/cpt`. |
+| `--output DIR` | `plan`, `train` | Name the run directory. Leave it out of `plan` to get the first unused numbered path, such as `runs/cpt-01`. |
+| `--model MODEL` | `plan`, `train` | Start from a different compatible Qwen3.5 model or a local snapshot. |
+| `--architecture ARCH` | `plan`, `train` | Use `dense` for a non-recurrent baseline instead of the planner's default `loopres`. |
+| `--max-length N` | `plan`, `train` | Set the token limit for each CPT window or SFT conversation. Shorten it if VRAM is tight. |
+| `--batch-size N` | `plan`, `train` | Set how many examples each GPU processes at once. |
+| `--optimizer NAME` | `plan`, `train` | Fix the optimizer, for example `adafactor` if memory is tight. |
+| `--mixed-precision MODE` | `plan`, `train` | Set compute precision explicitly, for example `bf16` on a compatible GPU. |
+| `--parallelism MODE` | `plan`, `train` | Choose a specific multi-GPU layout, such as `ddp` or `fsdp2`. |
+| `--gradient-accumulation N` | `train` | Combine more batches per optimizer update without increasing the per-GPU batch size. |
+| `--epochs N` / `--max-steps N` | `train` | Set full passes through the data and, optionally, a cap on total optimizer updates. |
+| `--resume CHECKPOINT_OR_REPO` | `train` | Continue the same stage from a local checkpoint or private Hugging Face repo, keeping optimizer state. [Resume guide](docs/time-limits.md) |
+| `--init-full RUN_DIR` | `train` | Start [SFT from a completed CPT run](docs/training-stages.md#sft), keeping the weights and architecture but starting a fresh optimizer. |
+
+See the [command reference](docs/cli-reference.md) for defaults and other options.
 
 <a id="loop"></a>
 ## LoopRes
@@ -98,6 +113,7 @@ Run `./lai bench-generate --device cuda` to compare Dense and LoopRes time to fi
 
 - **Environment:** [Linux GPU setup](docs/environment.md) · [Kaggle](docs/kaggle-quick-reference.md) · [CUDA kernels and wheels](docs/attention.md)
 - **Training:** [Data formats](docs/data-formats.md) · [CPT, SFT, RL and QAT](docs/training-stages.md) · [Commands and flags](docs/cli-reference.md)
+- **Evaluation and deployment:** [Compare with the original model](docs/stages/04-evaluation.md) · [Dense quantized export and CPU deployment](docs/training-stages.md#cpu)
 - **Performance:** [Multi-GPU and precision](docs/multi-gpu.md) · [Optimizers and learning rates](docs/optimizers.md) · [MTP](docs/mtp.md)
 - **Long runs:** [Private backups, time limits and resume](docs/time-limits.md) · [Weights & Biases](docs/wandb.md)
 - **Project:** [Roadmap](ROADMAP.en.md)

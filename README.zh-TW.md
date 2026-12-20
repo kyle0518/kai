@@ -2,7 +2,7 @@
 
 **用你自己的資料，把語言模型調成台灣繁體中文。**
 
-[English](README.md) · **繁體中文** · [快速上手](#快速上手) · [操作指南](#詳細指南)
+[English](README.md) · **繁體中文** · [快速上手](#快速上手) · [常用參數](#常用參數) · [操作指南](#詳細指南)
 
 Lai 以 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B)的文字主幹為起點。用文章做正文續訓（CPT），用審閱過的對話做微調（SFT），再和原始模型比較。主要架構是 [LoopRes](#loop)；想要不循環的對照，可用 Dense。這裡提供工具，不附 Lai 成品權重或語料。
 
@@ -78,13 +78,28 @@ source .venv/bin/activate && ./lai doctor
 
 執行 **Recommended usage** 下方的指令。`plan` 讀取可見 GPU 的剩餘顯存，預設從固定版 Qwen3.5-2B 指令模型開始，採用 LoopRes。它不讀語料或啟動正式訓練；需要比較分卡策略時，可能用合成資料做短測。
 
-預設 `fit` 優先用較少的卡。手上有多張空閒 GPU、想縮短訓練時間時用 `--goal throughput`；至少兩張相容的卡各自放得下完整副本，才優先考慮 DDP。見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-training)和[命令參考](docs/cli-reference.zh-TW.md)。
+GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-training)。
 
-## 接著做什麼
+## 常用參數
 
-- **同一階段續跑：**用 `--resume` 指定 checkpoint 或私人 Hugging Face repo，沿用原資料、程式版本和訓練設定。[備份與續訓](docs/time-limits.zh-TW.md)
-- **CPT 完成後做 SFT：**先備好對話資料，再用 `--init-full` 指向完整的 CPT 輸出目錄。SFT 沿用權重和架構，重新建立優化器。[SFT 指令與資料格式](docs/training-stages.zh-TW.md#sft)
-- **評估與部署：**先用同一組題目和未微調的模型比較；要匯出量化模型，請走支援匯出的 Dense 路線。[評估](docs/stages/04-evaluation.zh-TW.md) · [量化與 CPU 驗收](docs/training-stages.zh-TW.md#cpu)
+| 參數 | 指令 | 什麼時候用 |
+| --- | --- | --- |
+| `--goal fit`／`--goal throughput` | `plan` | 不確定跑不跑得動，或想少用 GPU，選 `fit`（預設）。有多張空閒的卡、想縮短訓練時間時，選 `throughput`；至少兩張相容的卡各自放得下完整訓練副本，才優先用 DDP。 |
+| `--data DIR` | `plan`、`train` | 指定 `prepare` 產生的資料目錄，例如 `data/cpt`。 |
+| `--output DIR` | `plan`、`train` | 指定訓練輸出目錄。`plan` 不填時，會依序找未使用的目錄，例如 `runs/cpt-01`。 |
+| `--model MODEL` | `plan`、`train` | 改用其他相容的 Qwen3.5 模型或本機權重。 |
+| `--architecture ARCH` | `plan`、`train` | `plan` 預設用 `loopres`；需要不循環的對照時選 `dense`。 |
+| `--max-length N` | `plan`、`train` | 設定每個 CPT 視窗或 SFT 對話的 token 上限；顯存不足時可以縮短。 |
+| `--batch-size N` | `plan`、`train` | 設定每張 GPU 一次處理幾筆。 |
+| `--optimizer NAME` | `plan`、`train` | 指定優化器，例如顯存吃緊時可選 `adafactor`。 |
+| `--mixed-precision MODE` | `plan`、`train` | 指定運算精度，例如 GPU 支援時可選 `bf16`。 |
+| `--parallelism MODE` | `plan`、`train` | 指定多卡模式，例如 `ddp` 或 `fsdp2`。 |
+| `--gradient-accumulation N` | `train` | 增加每次權重更新累積的批次數，不必加大每卡 batch。 |
+| `--epochs N`／`--max-steps N` | `train` | 設定資料要跑幾輪，也可限制累計權重更新次數。 |
+| `--resume CHECKPOINT_OR_REPO` | `train` | 從本機 checkpoint 或私人 Hugging Face repo 續跑同一階段，保留優化器狀態。[續訓指南](docs/time-limits.zh-TW.md) |
+| `--init-full RUN_DIR` | `train` | [接續已完成的 CPT 做 SFT](docs/training-stages.zh-TW.md#sft)，沿用權重和架構，重新建立優化器。 |
+
+預設值和其他選項見[命令參考](docs/cli-reference.zh-TW.md)。
 
 <a id="loop"></a>
 ## LoopRes
@@ -98,6 +113,7 @@ LoopRes 重用中間 12 層做三輪運算，前後各 6 層只跑一次。Lai �
 
 - **環境：**[Linux GPU](docs/environment.zh-TW.md) · [Kaggle 實跑](docs/kaggle-manual.zh-TW.md) · [CUDA 核心與 wheel](docs/attention.zh-TW.md)
 - **訓練：**[資料格式](docs/data-formats.zh-TW.md) · [CPT／SFT／RL／QAT](docs/training-stages.zh-TW.md) · [命令與參數](docs/cli-reference.zh-TW.md)
+- **評估與部署：**[與原始模型比較](docs/stages/04-evaluation.zh-TW.md) · [Dense 量化匯出與 CPU 驗收](docs/training-stages.zh-TW.md#cpu)
 - **效能：**[多卡與精度](docs/multi-gpu.zh-TW.md) · [優化器與學習率](docs/optimizers.zh-TW.md) · [MTP](docs/mtp.zh-TW.md)
 - **長跑：**[私有備份、限時與續跑](docs/time-limits.zh-TW.md) · [Weights & Biases](docs/wandb.zh-TW.md)
 - **專案：**[開發路線圖](ROADMAP.md)
