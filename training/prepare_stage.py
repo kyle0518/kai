@@ -245,7 +245,9 @@ def hold_out(groups, weight, *, fraction=None, budget=None, keep=None):
 
 
 def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, budget=None, jobs=None,
-            progress=False):
+            tokenizer=None, revision=None, progress=False):
+    if (tokenizer is not None and stage != 'cpt') or (revision is not None and tokenizer is None):
+        raise ValueError('CPT --tokenizer is required to prepare token IDs or use --revision')
     if fraction is not None and not 0 < fraction < 1:
         raise ValueError('Expected 0 < validation fraction < 1')
     if fraction is None and budget is None:
@@ -298,6 +300,10 @@ def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, bu
         (folder / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n',
                                                encoding='utf-8')
         verify(folder, stage, previous_ids=previous_ids, jobs=jobs, progress=progress)
+        if tokenizer is not None:
+            from . import cpt_tokens
+
+            cpt_tokens.build(folder, tokenizer, revision, verified=manifest, progress=progress)
         folder.rename(output)
     return manifest
 
@@ -310,6 +316,10 @@ def main(argv=None):
     mode.add_argument('--input', type=Path, nargs='+')
     mode.add_argument('--smoke', action='store_true', help='use tiny synthetic data for plumbing only')
     mode.add_argument('--check', action='store_true')
+    mode.add_argument('--tokenize-existing', action='store_true',
+                      help='CPT only: append whole-document tokens to an audited split')
+    p.add_argument('--tokenizer', help='CPT only: local tokenizer snapshot or Hugging Face model ID')
+    p.add_argument('--revision', help='immutable tokenizer revision, for Hugging Face snapshots')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--validation-fraction', type=float,
                    help='hold out this share of families instead of a token budget')
@@ -322,13 +332,44 @@ def main(argv=None):
     add_progress_option(p)
     args = p.parse_args(argv)
     prep_workers.check_jobs(p, args.jobs)
+    if args.stage != 'cpt' and (args.tokenizer or args.revision or args.tokenize_existing):
+        p.error('Portable tokenizer preparation is only for CPT')
+    if (args.revision or args.tokenize_existing) and not args.tokenizer:
+        p.error('--revision and --tokenize-existing require --tokenizer')
+    if args.check and args.tokenizer:
+        p.error('--check validates the saved tokenizer identity without loading a tokenizer')
     budget = None if args.validation_fraction else args.validation_tokens
     prior = previous_validation(args.keep_validation, args.stage) if args.keep_validation else {}
-    options = dict(jobs=args.jobs, progress=not args.no_progress)
-    manifest = (verify(args.output, args.stage, previous_ids=prior, **options) if args.check else
-                prepare(args.stage, args.output, args.input, fraction=args.validation_fraction,
-                        seed=args.seed, keep=prior, budget=budget, **options))
-    print(json.dumps({k: manifest[k] for k in ('schema', 'counts', 'files')}, ensure_ascii=False))
+    tokenization = None
+    progress = not args.no_progress
+    try:
+        if args.tokenize_existing:
+            from . import cpt_tokens
+
+            manifest = verify(args.output, 'cpt', previous_ids=prior, jobs=args.jobs, progress=progress)
+            tokenization = cpt_tokens.build(args.output, args.tokenizer, args.revision, verified=manifest, progress=progress)
+        elif args.check:
+            manifest = verify(args.output, args.stage, previous_ids=prior, jobs=args.jobs, progress=progress)
+            if args.stage == 'cpt':
+                from . import cpt_tokens
+
+                prepared = cpt_tokens.inspect(args.output)
+                tokenization = prepared[1] if prepared is not None else None
+        else:
+            manifest = prepare(args.stage, args.output, args.input, fraction=args.validation_fraction,
+                               seed=args.seed, keep=prior, budget=budget, jobs=args.jobs,
+                               tokenizer=args.tokenizer, revision=args.revision, progress=progress)
+            if args.tokenizer:
+                from . import cpt_tokens
+
+                tokenization = cpt_tokens.inspect(args.output, verify_payload=False)[1]
+    except (ValueError, OSError) as exc:
+        p.error(str(exc))
+    result = {k: manifest[k] for k in ('schema', 'counts', 'files')}
+    if tokenization is not None:
+        result['tokenization'] = {k: tokenization[k] for k in ('model', 'revision', 'splits')}
+    print(json.dumps(result, ensure_ascii=False))
+
 
 
 if __name__ == '__main__':

@@ -335,7 +335,10 @@ def resume(path, signature, model, optimizer, scaler, *, extra=None, tracking=No
     import torch
 
     state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
-    if not data_cache.resume_matches(state['signature'], signature):
+    from .data_cache_compat import pre_cpt_tokens_match
+
+    if not (data_cache.resume_matches(state['signature'], signature)
+            or pre_cpt_tokens_match(state['signature'], signature)):
         raise ValueError('Resume mismatch: model, data or training settings changed')
     if signature.get('distribution') == 'fsdp2':
         from .fsdp2 import restore_state
@@ -389,7 +392,7 @@ def train(args, stack):
     if args.stage == 'qat' and not (args.init_full or args.init_adapter):
         raise ValueError('QAT needs an SFT or RL --init-full or --init-adapter')
     if args.stage == 'cpt':
-        from . import cpt, prepare_stage
+        from . import cpt, cpt_tokens, prepare_stage
         if args.init_adapter or args.init_full:
             raise ValueError('Start CPT from a fresh backbone')
         if args.train.name != 'train.jsonl' or args.validation != args.train.parent / 'validation.jsonl':
@@ -450,8 +453,11 @@ def train(args, stack):
                 args.rank, args.alpha, args.method, sorted(TARGETS)):
             raise ValueError('Use the same rank, alpha, method and targets as the parent adapter')
     kind = 'cpt' if args.stage == 'cpt' else 'sft'
-    cached = data_cache.load(args, stack, args.train.parent, kind, tokenizer, verify_data,
-                             cap=args.validation_windows if kind == 'cpt' else None, group=group)
+    cached = (cpt_tokens.load(args, stack, args.train.parent, tokenizer,
+                              cap=args.validation_windows, group=group) if kind == 'cpt' else None)
+    if cached is None:
+        cached = data_cache.load(args, stack, args.train.parent, kind, tokenizer, verify_data,
+                                 cap=args.validation_windows if kind == 'cpt' else None, group=group)
     if cached is not None:
         manifest, train, valid = cached
     else:
@@ -540,6 +546,7 @@ def train(args, stack):
     if args.stage == 'cpt':
         signature['max_length'] = args.max_length
         signature['source_sha256']['cpt.py'] = prepare_sft.file_hash(Path(cpt.__file__))
+        signature['source_sha256']['cpt_tokens.py'] = prepare_sft.file_hash(Path(cpt_tokens.__file__))
     if whole or settings['architecture'] != 'dense':
         from . import architecture, architecture_config
 

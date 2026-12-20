@@ -29,13 +29,15 @@ class FSDP2Tests(unittest.TestCase):
         import torch
 
         tiny_model(self.work / 'tiny', (('linear_attention',) * 3 + ('full_attention',)) * 6)
-        self.command('prepare', 'cpt', '--smoke', '--output', 'books')
+        self.command('prepare', 'cpt', '--smoke', '--output', 'books', '--tokenizer', 'tiny')
         root = ['train','cpt','--data','books','--device','cpu',
                 '--nproc','2','--fsdp2','--architecture','loopres','--max-length','32',
                 '--validation-windows','2','--gradient-accumulation','2',
-                '--no-hf-upload','--no-wandb']
+                '--data-cache-dir','unexpected-window-cache','--no-hf-upload','--no-wandb']
         first = self.command(*root, '--model','tiny','--max-steps','1','--output','one')
         self.assertIn('FSDP2: parameters, gradients and optimizer state are sharded', first.stderr)
+        self.assertTrue((self.work/'books/cpt-tokens/manifest.json').is_file())
+        self.assertFalse((self.work/'unexpected-window-cache').exists())
         self.command(*root, '--model','tiny','--max-steps','2','--output','both')
         self.command(*root, '--resume','one/checkpoint.pt','--max-steps','2','--output','resumed')
         def load(name):

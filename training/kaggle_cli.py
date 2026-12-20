@@ -22,7 +22,7 @@ ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTesla
                 'tpu': ('TpuV5E8', 'TpuV6E8')}
 # Do not package .git, auth files, fixtures, notebooks, arbitrary input data, or user outputs.
 RUNTIME = (
-    'training/timebox.py', 'training/arguments.py', 'training/progress.py', 'training/data_progress.py', 'training/acceleration.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/mtp.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/rl.py', 'training/qat.py',
+    'training/timebox.py', 'training/arguments.py', 'training/progress.py', 'training/data_progress.py', 'training/acceleration.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/mtp.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
     'training/kaggle_job.py', 'training/architecture.py', 'training/architecture_config.py', 'training/loop_res.py',
     'training/prep_workers.py', 'training/data_cache.py', 'training/data_cache_compat.py', 'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
     'training/requirements-sft.txt', 'training/sft.py', 'training/train.py', 'training/sft_seed.json', 'training/zh_tw.py',
@@ -345,9 +345,14 @@ def stage_data(args):
         from . import data_cache
 
         kind = 'sft' if args.stage == 'qat' else args.stage
-        cache_files = data_cache.portable_files(args.prepared, kind)
+        if kind == 'cpt':
+            from . import cpt_tokens
+
+            cache_files = cpt_tokens.portable_files(args.prepared)
         if not cache_files:
-            raise ValueError('No matching token cache; first run lai train --dry-run with --data-cache-dir PREPARED/token-cache')
+            cache_files = data_cache.portable_files(args.prepared, kind)
+        if not cache_files:
+            raise ValueError('No matching token files; prepare CPT with --tokenizer or build a portable token cache')
         if args.output.exists() or args.output.is_symlink():
             raise FileExistsError('Stage the portable token cache into a fresh output directory')
 
@@ -358,6 +363,8 @@ def stage_data(args):
             shutil.copyfile(source, folder / filename)
         # Check the copied data, not only the source, before creating the upload metadata.
         verify(folder)
+        if cache_files and args.stage == 'cpt':
+            cpt_tokens.inspect(folder)
         write_json(folder / 'dataset-metadata.json', dict(
             id=args.dataset, title=args.dataset.split('/')[1].replace('-', ' '),
             licenses=[dict(name=args.license)], description=args.license_description))

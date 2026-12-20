@@ -43,6 +43,19 @@ For local SFT and QAT, the default 2,048-token limit covers the entire formatted
 ./lai prepare rl --input private/tasks.jsonl --output data/rl
 ```
 
+### Prepare whole-document tokens for CPT
+
+With a pinned tokenizer, CPT can tokenize on a CPU before you start a paid GPU job:
+
+```bash
+./lai prepare cpt --input data/books.jsonl --output data/cpt \
+  --tokenizer Qwen/Qwen3.5-2B-Base --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c
+```
+
+If you already have an audited split, use `./lai prepare cpt --tokenize-existing --output data/cpt --tokenizer ... --revision ...`. This adds `cpt-tokens/` without rewriting JSONL or its manifest. A local tokenizer snapshot is also accepted; omit `--revision` for a local path. Without `--tokenizer`, the original JSONL-only route still works.
+
+The portable files hold complete documents and their boundaries without truncation or padding. Train with the same tokenizer and any supported `--max-length`; changing the window size or validation-window limit does not tokenize the corpus again. This does not change which options an existing checkpoint allows on resume. The trainer validates the split, tokenizer, and file digests. If you intentionally want to ignore prepared bytes and read JSONL, use `--no-data-cache`. For Kaggle, `stage-data --include-token-cache` copies these CPT files into a new local staging directory for a private dataset. Treat these files as privately as the source text.
+
 ### Parallel preparation and reusable tokens
 
 `clean` and `prepare {cpt,sft,rl,qat}` automatically use the available CPU cores for larger inputs, taking container quotas into account. Use `--jobs N` to set the worker count, or `--jobs 1` to compare with a single CPU. Jobs keep the original output order and the same train/validation family split. Fast Qwen tokenizers also batch work across CPU threads; `RAYON_NUM_THREADS` can override the default.
@@ -54,7 +67,7 @@ For repeated Kaggle jobs or a move to another machine, optionally seed a portabl
 ```bash
 ./lai train cpt --dry-run --data data/cpt --model Qwen/Qwen3.5-2B-Base \
   --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c --max-length 2048 \
-  --no-hf-upload --no-hf-upload --data-cache-dir data/cpt/token-cache
+  --no-hf-upload --data-cache-dir data/cpt/token-cache
 ```
 
 Use the same tokenizer, processing code, and window size when you train. If you mount this prepared dataset, Lai can read its `token-cache/` even when it is read-only. When staging a private Kaggle dataset with `stage-data`, add `--include-token-cache` and use a new staging directory to include the cache. A missing or nonmatching portable cache is rebuilt in a writable local cache, not on the mounted dataset. The cache can be deleted and rebuilt; it contains your text or token IDs and should stay as private as the corpus. It is not included in Hugging Face checkpoint backups.

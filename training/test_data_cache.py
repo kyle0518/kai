@@ -274,20 +274,28 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(*results)
 
     def test_legacy_resume_allowlist_only_changes_verified_cache_code(self):
-        from . import data_cache_compat
+        from . import data_cache_compat as compat
+
         for stage in ('cpt', 'sft', 'rl'):
-            post = {n: prepare_sft.file_hash(Path(data_cache.__file__).with_name(n))
-                    for n in ('train.py', 'data_cache.py', 'rl.py')
-                    if n != 'rl.py' or stage == 'rl'}
+            names = ['train.py', 'data_cache.py']
+            if stage == 'rl':
+                names.append('rl.py')
+            if stage == 'cpt':
+                names.append('cpt_tokens.py')
+            post = {n: prepare_sft.file_hash(Path(data_cache.__file__).with_name(n)) for n in names}
             current = dict(stage=stage, data={'train': 'abc'}, source_sha256=dict(post, **{'cpt.py': 'unchanged'}))
-            previous = dict(current, source_sha256={k: data_cache_compat.PRE_CACHE.get(k, v)
-                                                    for k, v in current['source_sha256'].items()
-                                                    if k != 'data_cache.py'})
-            self.assertTrue(data_cache.resume_matches(previous, current))
-            self.assertFalse(data_cache.resume_matches(dict(previous, data={'train': 'different'}), current))
-            for name in ('cpt.py', 'train.py', 'data_cache.py'):
-                tampered = dict(current, source_sha256={**current['source_sha256'], name: 'unreviewed'})
-                self.assertFalse(data_cache.resume_matches(previous, tampered))
+            recent = dict(current, source_sha256={**{k: v for k, v in current['source_sha256'].items()
+                          if k != 'cpt_tokens.py'}, 'train.py': compat.TESTED['train.py']})
+            older = dict(current, source_sha256={k: compat.PRE_CACHE.get(k, v)
+                                                 for k, v in recent['source_sha256'].items()
+                                                 if k != 'data_cache.py'})
+            for previous in (recent, older):
+                with self.subTest(stage=stage, keys=list(previous['source_sha256'])):
+                    self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+                    self.assertFalse(compat.pre_cpt_tokens_match(dict(previous, data={'train': 'different'}), current))
+                    for name in (*names, 'cpt.py'):
+                        tampered = dict(current, source_sha256={**current['source_sha256'], name: 'unreviewed'})
+                        self.assertFalse(compat.pre_cpt_tokens_match(previous, tampered))
 
     def test_clean_cache_is_reused_by_identical_content_and_scoped_to_rules(self):
         raw = self.root / 'raw'
