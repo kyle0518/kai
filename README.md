@@ -95,7 +95,7 @@ CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
 | `--save-every` | `50` optimizer updates | `--save-every 100` writes the rolling checkpoint every 100 updates. The run still saves at the end. |
 | `--mtp` / `--no-mtp` | Off (`--no-mtp`) | Add `--mtp` to also predict the token two positions ahead, or `--no-mtp` to explicitly keep it off. [MTP settings](docs/mtp.md). |
 | `--mtp-weight` | `0.3` when MTP is on | `--mtp --mtp-weight 0.1` reduces the auxiliary loss weight. |
-| `--split-model` | Off; training uses one GPU | Add `--split-model` to spread one full model over the first two visible GPUs when it does not fit on one. |
+| `--split-model` | Off; training uses one GPU | For two small GPUs (for example Kaggle T4 ×2), use this **instead of** `--nproc 2` to spread one full model across both. |
 | `--nproc` | Unset (no DDP) | Add `--nproc 2` to use one complete replica per GPU for higher throughput. Do not combine with `--split-model`. See [multi-GPU options](docs/multi-gpu.md). |
 | `--hf-repo` | `HF_CHECKPOINT_REPO` if set; otherwise no uploads | `--hf-repo OWNER/PRIVATE_MODEL_REPO` enables the final backup and overrides the shell setting. |
 | `--wandb-project PROJECT` | `WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project lai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
@@ -133,7 +133,7 @@ SFT inherits the CPT weights and architecture but starts with a new optimizer an
 <a id="loop"></a>
 ## Loop Transformer: LoopRes
 
-LoopRes is Lai’s main architecture. It supports full-weight CPT, SFT and unquantized evaluation on CPU/CUDA, but not RL, quantized export, TPU, MTP or two-device layer splitting. For the layer schedule and residual connections, see the [LoopRes architecture guide](docs/architecture-lab.md#loopres-design).
+LoopRes is Lai’s main architecture. It supports full-weight CPT, SFT and unquantized evaluation on CPU/CUDA, with optional two-GPU layer splitting for CUDA training. It does not support RL, quantized export, TPU or MTP. For the layer schedule and residual connections, see the [LoopRes architecture guide](docs/architecture-lab.md#loopres-design).
 
 <a id="guides"></a>
 ## Detailed guides

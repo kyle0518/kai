@@ -71,6 +71,8 @@ class KaggleJobTests(unittest.TestCase):
         self.assertEqual(job.architecture_args(baseline), [])
         loopres = self.config(architecture='loopres')
         self.assertEqual(self.config(**loopres), loopres)
+        split = self.config(architecture='loopres', split_model=True)
+        self.assertTrue(split['split_model'])
         self.assertEqual(job.architecture_args(loopres),
                          ['--architecture', 'loopres', '--architecture-layers', ','.join(map(str, range(6, 18)))])
         moe = self.config(method='rslora', architecture='moe', architecture_layers=[11], moe_experts=2)

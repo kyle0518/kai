@@ -17,6 +17,9 @@ def windows(tokens, limit):
 class Corpus:
     """Index compact token blocks in a scratch file, not Python ints for the whole corpus."""
     def __init__(self, path, tokenizer, limit, *, cap=None):
+        model_limit = getattr(tokenizer, 'model_max_length', limit)
+        if limit > model_limit:
+            raise ValueError(f'CPT window --max-length {limit} exceeds the tokenizer limit {model_limit}')
         self._data = TemporaryFile()
         self._offsets = array('Q', [0])
         self.supervised = self.longest = 0
@@ -26,7 +29,9 @@ class Corpus:
         with path.open(encoding='utf-8') as source:
             for line in source:
                 text = json.loads(line)['text']
-                tokens = tokenizer.encode(text, add_special_tokens=False)
+                # A raw document can exceed the model context. The model only
+                # sees the windows below; do not truncate the document or warn here.
+                tokens = tokenizer.encode(text, add_special_tokens=False, truncation=False, verbose=False)
                 if not tokens or eod in tokens:
                     raise ValueError('Empty document or unexpected document separator')
                 # Start each independent passage in a fresh sequence, not a chat template.

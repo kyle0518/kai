@@ -40,6 +40,9 @@ def plan(model, devices, settings, optimizer_kind='adafactor'):
         raise ValueError('Use one or two devices with at least one decoder layer each')
     candidates = [len(layers)] if devices == 1 else range(1, len(layers))
     selected = settings['layers']
+    if devices == 2 and settings.get('architecture') == 'loopres':
+        # Keep every recurrent visit and its cross-round residuals on one GPU.
+        candidates = [i for i in candidates if not selected[0] < i <= selected[-1]]
 
     muon_weights = set()
     if optimizer_kind == 'muon':
@@ -119,12 +122,18 @@ def create(args, dtype, device, hardware):
             free, total = torch.cuda.mem_get_info(gpu)
             part.update(device=f'cuda:{gpu}', free_bytes=free, total_bytes=total)
             if static + temporary >= free:
-                raise RuntimeError(f'cuda:{gpu} cannot hold the FP32 full-training state and largest '
-                                   f'{optimizer_kind} update. Use a larger GPU or explicitly choose '
-                                   '--split-model without DDP; no LoRA fallback.')
+                advice = (
+                    'DDP puts a full copy on each GPU; replace --nproc/--ddp with --split-model '
+                    'to divide one model, or use a larger GPU.' if device.index is not None
+                    else 'Reduce other GPU usage or use a larger GPU.' if count == 2
+                    else 'Use a larger GPU or explicitly choose --split-model on two GPUs.')
+                raise RuntimeError(
+                    f'cuda:{gpu}: {free / 2**30:.2f} GiB free, need at least '
+                    f'{(static + temporary) / 2**30:.2f} GiB for the FP32 full-training state and '
+                    f'largest {optimizer_kind} update, before activations. {advice}')
         parts.append(part)
-    if count == 2:
-        # Use an explicit, cache-free forward to cross devices with autograd.
+    if count == 2 and settings['architecture'] == 'dense':
+        # LoopRes already has a cache-free forward; wrapping it here would discard its recurrence.
         model.model = CachelessBackbone(model.model)
     model.config.use_cache = False
     model._lai_no_cache = count == 2 or settings['architecture'] in RECURRENT

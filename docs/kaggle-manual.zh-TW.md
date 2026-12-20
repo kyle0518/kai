@@ -14,7 +14,7 @@ Lai 是一套可重現的研究訓練流程，目標是改善小型語言模型�
 
 **本頁主線：** [Kaggle 雙 T4 單步](#start) → [繁中 CPT](#cpt) → [SFT](#sft) → [RL](#rl) → [QAT](#qat) → [量化部署](#cpu)
 
-[LoopRes](#loop) 另走單卡 CUDA 的全量 CPT/SFT 與未量化評估，不接本手冊的 Dense TPU、RL、QAT 或量化部署範例。
+[LoopRes](#loop) 另走 CUDA 的全量 CPT/SFT 與未量化評估，不接本手冊的 Dense TPU、RL、QAT 或量化部署範例。
 
 | 要改善什麼 | 準備什麼 | 通過才往下走 |
 |---|---|---|
@@ -295,7 +295,7 @@ kaggle datasets create -p runs/upload-sft -t
 kaggle datasets status "$U/lai-sft-dialogues"
 ```
 
-**資料集就緒後送訓。** 以下是與上段 Dense CPT 相接的 SFT。LoopRes 單卡 CUDA 設定見 [LoopRes 章節](#loop)。
+**資料集就緒後送訓。** 以下是與上段 Dense CPT 相接的 SFT。LoopRes CUDA 設定見 [LoopRes 章節](#loop)。
 
 ```bash
 python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/lai-sft" --split-model \
@@ -489,9 +489,9 @@ python3 -m evaluation.runner --gguf "runs/cpu-$JOB/lai-q4_0.gguf" \
 <a id="loop"></a>
 ## LoopRes：跨輪殘差注意力
 
-`--architecture loopres` 使用前 6／中 12／後 6；中間第 6–17 層共用權重跑三次，每輪讀取前段及上一輪數值。用 [Kaggle CLI 單卡 CUDA 範例](./kaggle-cli.md#4-loopres-和-moe) 打包。若先做 CPT，後續 SFT 用 `--from-kernel` 繼承相同架構；直接做 SFT 則選 `--architecture loopres`，使用固定版 Qwen3.5-2B-Base。
+`--architecture loopres` 使用前 6／中 12／後 6；中間第 6–17 層共用權重跑三次，每輪讀取前段及上一輪數值。用 [Kaggle CLI 的單卡與雙卡分層範例](./kaggle-cli.md#4-loopres-和-moe) 打包。若先做 CPT，後續 SFT 用 `--from-kernel` 繼承相同架構；直接做 SFT 則選 `--architecture loopres`，使用固定版 Qwen3.5-2B-Base。
 
-先驗證 `checkpoint.pt` 可重載、生成能正常結束，並評估未見繁中多輪問題。LoopRes 目前只接 CPT、SFT 和未量化評估，未接 TPU、雙卡分層、RL、QAT 或量化匯出。
+先驗證 `checkpoint.pt` 可重載、生成能正常結束，並評估未見繁中多輪問題。LoopRes 目前只接 CPT、SFT 和未量化評估，CUDA 支援雙卡分層，但不支援 TPU、RL、QAT 或量化匯出。
 
 > **舊版對照**：`--method rslora` 或 `--method lora` 才走 adapter；Top-1 MoE 和下方局部編輯只支援對應的 adapter 實驗，不能接在全量主線上。TPU 全量路徑與舊版 rsLoRA SFT 是不同模式，詳見 [TPU 教學](./kaggle-cli.md#tpu)。
 

@@ -20,6 +20,6 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
   --nproc 2 --gradient-accumulation 8
 ```
 
-- 分層與 DDP 不能同時用。LoopRes 不支援雙卡分層。分層支援全量 CPT、SFT、RL、QAT；DDP 支援 CPT、SFT、QAT，不支援 RL 和實驗性 MoE。有自己的 launcher 時可用 `torchrun --standalone --nproc-per-node=2 ./lai train cpt --model Qwen/Qwen3.5-2B --ddp …`，不要再加 `--nproc`。直接用 `torchrun` 時，若需另填 `--revision`，請給完整 commit SHA；`--nproc` 可在啟動各程序前統一解析標籤或分支。
+- 分層與 DDP 不能同時用。LoopRes 的 CUDA 全量 CPT/SFT 也可雙卡分層；反覆執行的 12 層保持在同一張卡，切分點只在迴圈之外。分層支援全量 CPT、SFT、RL、QAT；DDP 支援 CPT、SFT、QAT，不支援 RL 和實驗性 MoE。有自己的 launcher 時可用 `torchrun --standalone --nproc-per-node=2 ./lai train cpt --model Qwen/Qwen3.5-2B --ddp …`，不要再加 `--nproc`。直接用 `torchrun` 時，若需另填 `--revision`，請給完整 commit SHA；`--nproc` 可在啟動各程序前統一解析標籤或分支。
 - DDP 的每次更新批次是卡數 × 每卡 batch × 累積步數。上面用 2 卡各累積 8 次，對齊單卡累積 16 次。
 - 在 `run.json` 中，分層記錄為 `signature.placement=cuda-two-gpu-layer-split-v1`；DDP 記錄 `hardware.backend=nccl` 和 `signature.world_size`。`metrics.jsonl` 有每卡峰值；只有 rank 0 存 checkpoint。要精確續跑，保留原本的訓練模式和卡數。

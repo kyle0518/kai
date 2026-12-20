@@ -113,7 +113,7 @@ kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
 
 ## 4. LoopRes 和 MoE
 
-第一段預設 Dense。要用 [LoopRes](training-stages.zh-TW.md#loop)，在 CPT 或直接 SFT 選 `--architecture loopres`，只用單卡 CUDA，不加 `--split-model`。SFT 可透過 `--from-kernel` 讀取 LoopRes CPT；RL、QAT、量化匯出暫不支援。MoE 是另一路 adapter SFT。
+第一段預設 Dense。要用 [LoopRes](training-stages.zh-TW.md#loop)，在 CPT 或直接 SFT 選 `--architecture loopres`，CUDA 可用一張卡；Kaggle T4 ×2 用 `--split-model` 把一份模型分在兩卡，不要用 `--nproc 2`。SFT 可透過 `--from-kernel` 讀取 LoopRes CPT；RL、QAT、量化匯出暫不支援。MoE 是另一路 adapter SFT。
 
 ```bash
 owner=YOUR_KAGGLE_USERNAME
@@ -123,6 +123,14 @@ python3 -m training.kaggle_cli build \
   --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
   --output runs/kaggle/loopres-smoke
 kaggle kernels push -p runs/kaggle/loopres-smoke --accelerator NvidiaL4
+
+# 若只有 T4 ×2，將 build 和 push 的硬體都改為 NvidiaTeslaT4，build 加 --split-model。
+python3 -m training.kaggle_cli build --mode smoke --stage cpt --method full \
+  --kernel "$owner/lai-loopres-t4-smoke" --device cuda --accelerator NvidiaTeslaT4 \
+  --architecture loopres --split-model --model Qwen/Qwen3.5-2B-Base \
+  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
+  --output runs/kaggle/loopres-t4-smoke
+kaggle kernels push -p runs/kaggle/loopres-t4-smoke --accelerator NvidiaTeslaT4
 
 python3 -m training.kaggle_cli build \
   --kernel "$owner/lai-moe-smoke" --device cuda \

@@ -397,6 +397,11 @@ def train(args, stack):
         if args.output.exists() or args.output.is_symlink():
             raise FileExistsError('Use a new output directory; never overwrite previous runs')
         device, dtype, hardware = configure_device(args.device, local_rank=group.local if group else None)
+        if args.split_model:
+            import torch
+            if full.placement_count(device, True) == 2 and any(
+                    torch.cuda.get_device_capability(i)[0] < 8 for i in range(2)):
+                dtype = torch.float16
     args.model, args.revision = lineage.training_model(args, args.stage)
     tokenizer = qwen.load_tokenizer(args.model, args.revision)
     local_files = lineage.snapshot(args.model) if args.init_adapter or args.init_full or not args.dry_run else {}
@@ -406,8 +411,8 @@ def train(args, stack):
         settings = args.architecture_config
     if settings['architecture'] == 'loopres' and (
             args.stage not in ('cpt', 'sft') or args.device not in ('cpu', 'cuda', 'auto')
-            or args.split_model or args.mtp):
-        raise ValueError('LoopRes supports full CPT/SFT on CPU or CUDA without --split-model or MTP')
+            or args.mtp):
+        raise ValueError('LoopRes supports full CPT/SFT on CPU or CUDA without MTP')
     if args.init_adapter:
         parent = lineage.inspect(args.init_adapter, args.stage, args.model, args.revision,
                                  tokenizer, local_files)

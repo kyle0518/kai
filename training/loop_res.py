@@ -50,24 +50,27 @@ class LoopResBackbone(CachelessBackbone):
         self.readout_queries = nn.Parameter(torch.zeros(2, h, **options))
         self.readout_norm = nn.Parameter(torch.ones(h, **options))
 
-    def _stock(self, x, first, end, rotary, masks, positions, kwargs):
+    def _stock(self, x, first, end, context, kwargs):
         for slot in range(first, end):
-            x = self.layers[slot](x, position_embeddings=rotary,
-                                  attention_mask=masks[self.config.layer_types[slot]],
-                                  position_ids=positions, cache=None, use_cache=False, **kwargs)
+            layer = self.layers[slot]
+            target = layer.input_layernorm.weight.device
+            rotary, masks, positions = context(target)
+            x = layer(x.to(target), position_embeddings=rotary,
+                      attention_mask=masks[self.config.layer_types[slot]],
+                      position_ids=positions, cache=None, use_cache=False, **kwargs)
         return x
 
-    def _block(self, step, block, sources, rotary, masks, positions, kwargs):
+    def _block(self, step, block, sources, rotary, masks, positions, kwargs,
+               queries, content_norm, update_key):
         total = None
-        update_key = self.update_keys[step, block]
         start = block * self.size
         for i in range(start, start + self.size):
             slot = self.core[i]
             layer = self.layers[slot]
             mask = masks[self.config.layer_types[slot]]
             active = sources if total is None else (*sources, (total, update_key))
-            q_loop, q_content = self.queries[step, i, 0]
-            h = residual_read(active, q_loop, q_content, self.content_norm[i, 0], self.eps)
+            q_loop, q_content = queries[step, i, 0]
+            h = residual_read(active, q_loop, q_content, content_norm[i, 0], self.eps)
             h = layer.input_layernorm(h)
             if layer.block_type == 'linear_attention':
                 attention = layer.linear_attn(hidden_states=h, attention_mask=mask, cache=None, **kwargs)
@@ -75,26 +78,47 @@ class LoopResBackbone(CachelessBackbone):
                 attention, _ = layer.self_attn(hidden_states=h, attention_mask=mask, position_ids=positions,
                                                position_embeddings=rotary, cache=None, **kwargs)
             total = attention if total is None else total + attention
-            q_loop, q_content = self.queries[step, i, 1]
-            h = residual_read((*sources, (total, update_key)), q_loop, q_content, self.content_norm[i, 1], self.eps)
+            q_loop, q_content = queries[step, i, 1]
+            h = residual_read((*sources, (total, update_key)), q_loop, q_content, content_norm[i, 1], self.eps)
             total = total + layer.mlp(layer.post_attention_layernorm(h))
         return total
 
     def _run(self, x, rotary, masks, positions, kwargs):
-        x = self._stock(x, 0, self.core[0], rotary, masks, positions, kwargs)
-        prefix = ((x, self.prefix_key),)
+        placements = {x.device: (rotary, masks, positions)}
+
+        def context(device):
+            if device not in placements:
+                placements[device] = (
+                    tuple(t.to(device) for t in rotary),
+                    {key: t.to(device) if t is not None else None for key, t in masks.items()},
+                    positions.to(device) if positions is not None else None,
+                )
+            return placements[device]
+
+        x = self._stock(x, 0, self.core[0], context, kwargs)
+        device = self.layers[self.core[0]].input_layernorm.weight.device
+        # The placement planner keeps all twelve core layers together. Keep the
+        # input/output tie and optimizer ownership on GPU 0; these small copies
+        # are differentiable, and only one copy per forward is needed.
+        queries, content_norm, block_keys, update_keys = (
+            param.to(device) for param in (self.queries, self.content_norm, self.block_keys, self.update_keys)
+        )
+        core_rotary, core_masks, core_positions = context(device)
+        prefix = ((x.to(device), self.prefix_key.to(device)),)
         previous = ()
         for step in range(self.steps):
             current = ()
             for block in range(2):
                 sources = prefix + previous + current
-                args = (step, block, sources, rotary, masks, positions, kwargs)
+                args = (step, block, sources, core_rotary, core_masks, core_positions, kwargs,
+                        queries, content_norm, update_keys[step, block])
                 result = (checkpoint(self._block, *args, use_reentrant=False)
                           if self.training and self.checkpoint_blocks and torch.is_grad_enabled()
                           else self._block(*args))
-                current += ((result, self.block_keys[step, block]),)
+                current += ((result, block_keys[step, block]),)
             if step + 1 < self.steps:
                 previous = current
-        q_loop, q_content = self.readout_queries
-        x = residual_read(prefix + previous + current, q_loop, q_content, self.readout_norm, self.eps)
-        return self._stock(x, self.core[-1] + 1, len(self.layers), rotary, masks, positions, kwargs)
+        q_loop, q_content = self.readout_queries.to(device)
+        x = residual_read(prefix + previous + current, q_loop, q_content,
+                          self.readout_norm.to(device), self.eps)
+        return self._stock(x, self.core[-1] + 1, len(self.layers), context, kwargs)

@@ -13,6 +13,36 @@ from .architecture_config import architecture_settings
 
 
 class LoopResConfigTests(unittest.TestCase):
+    def test_overlong_doc_is_tokenized_without_truncation_then_windowed(self):
+        import json
+
+        from .cpt import Corpus
+
+        class Tokenizer:
+            model_max_length = 8
+
+            def convert_tokens_to_ids(self, text):
+                return 1
+
+            def convert_ids_to_tokens(self, ids):
+                return '<|endoftext|>'
+
+            def encode(self, text, *, add_special_tokens, truncation, verbose):
+                assert not (add_special_tokens or truncation or verbose)
+                return list(range(2, 13))
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'train.jsonl'
+            path.write_text(json.dumps({'text': 'raw document'}) + '\n', encoding='utf-8')
+            corpus = Corpus(path, Tokenizer(), 4)
+            self.addCleanup(corpus.close)
+            self.assertEqual(corpus.longest, 4)
+            self.assertEqual(corpus.supervised, 12)
+            self.assertEqual([token for example in corpus for token in example.target],
+                             [*range(2, 13), 1])
+            with self.assertRaisesRegex(ValueError, 'window --max-length 9'):
+                Corpus(path, Tokenizer(), 9)
+
     def test_fixed_2b_schedule(self):
         c = architecture_settings('loopres')
         self.assertEqual(c['layers'], list(range(6, 18)))
@@ -124,6 +154,43 @@ class LoopResTests(unittest.TestCase):
         torch.testing.assert_close(out[:, :-1], changed[:, :-1])
         with self.assertRaisesRegex(ValueError, 'use_cache=False'):
             core(ids, use_cache=True)
+
+    def test_split_planner_never_cuts_the_recurrent_core(self):
+        import torch
+
+        from . import full, qwen
+        from .architecture import apply_architecture
+
+        model = qwen.load_model(str(self.model), dtype=torch.float32)
+        settings = architecture_settings('loopres')
+        apply_architecture(model, 'loopres')
+        split, memory = full.plan(model, 2, settings)
+        self.assertTrue(split <= 6 or split >= 18)
+        self.assertEqual(len(memory), 2)
+        self.assertEqual(sum(static for static, _ in memory),
+                         sum(full.cost(p) for p in model.parameters()))
+
+    def test_public_two_cuda_gpu_loopres_update(self):
+        import json
+        import torch
+
+        from . import cli
+
+        if torch.cuda.device_count() < 2:
+            self.skipTest('requires two physical CUDA GPUs')
+        out = self.root / 'split-cpt'
+        with redirect_stdout(io.StringIO()):
+            cli.main(['train', 'cpt', '--model', str(self.model), '--architecture', 'loopres',
+                      '--data', str(self.root / 'cpt'), '--output', str(out), '--validation-windows', '1',
+                      '--device', 'cuda', '--split-model', '--gdn-kernels', 'off',
+                      '--max-steps', '1', '--batch-size', '1', '--gradient-accumulation', '1',
+                      '--max-length', '32', '--no-hf-upload'])
+        hardware = json.loads((out / 'run.json').read_text())['hardware']
+        self.assertEqual(hardware['logical_layers'], 48)
+        self.assertEqual([part['device'] for part in hardware['partitions']], ['cuda:0', 'cuda:1'])
+        state = torch.load(out / 'checkpoint.pt', map_location='cpu', weights_only=True)
+        self.assertEqual(state['step'], 1)
+        self.assertGreater(state['full']['model.queries'].abs().sum().item(), 0)
 
     def test_public_training_transfer_and_unquantized_eval(self):
         import torch

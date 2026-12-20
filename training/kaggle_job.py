@@ -112,8 +112,8 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     if cfg['mode'] == 'probe' and arch['architecture'] != 'dense':
         raise ValueError('TPU probe requires Dense')
     if arch['architecture'] == 'loopres' and (not whole or stage not in ('cpt', 'sft')
-                                              or cfg['device'] != 'cuda' or cfg['split_model']):
-        raise ValueError('LoopRes Kaggle jobs require full CPT/SFT on a single CUDA device')
+                                              or cfg['device'] != 'cuda'):
+        raise ValueError('LoopRes Kaggle jobs require full CPT/SFT on CUDA')
     if not whole and arch['architecture'] != 'dense' and (stage != 'sft' or parent):
         raise ValueError('MoE requires a stock SFT start')
     if not whole and arch['architecture'] != 'dense' and cfg['device'] == 'tpu':
