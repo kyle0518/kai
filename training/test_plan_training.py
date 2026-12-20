@@ -88,6 +88,17 @@ class PlanTests(unittest.TestCase):
         self.assertIn('doctor', doc['reason'])
         self.assertNotIn('recommended_usage', doc)
 
+    def test_public_plan_without_gpu_explains_why_there_is_no_command(self):
+        fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
+        out = io.StringIO()
+        with (patch.dict(sys.modules, {'torch': fake_torch}), redirect_stdout(out),
+              patch.object(plan, 'model_budget', side_effect=AssertionError('model was read'))):
+            cli.main(['plan'])
+        self.assertIn('No training command available for this setup.', out.getvalue())
+        self.assertIn('Could not read free memory on any CUDA GPU.', out.getvalue())
+        self.assertIn('./lai doctor', out.getvalue())
+        self.assertNotIn('Recommended usage:', out.getvalue())
+
     def test_display_labels_the_command_recommended_usage(self):
         out = io.StringIO()
         with redirect_stdout(out):

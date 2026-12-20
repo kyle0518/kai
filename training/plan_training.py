@@ -197,8 +197,8 @@ def report(args, torch):
                   max_length=args.max_length, batch_size=args.batch_size, goal=args.goal, gpus=[asdict(g) for g in cards],
                   notes=errors, recommendation=None)
     if not cards:
-        result['reason'] = ('No CUDA GPU with readable free memory. Check the GPU runtime and ./lai doctor; '
-                            'the planner will not fall back to CPU.')
+        result['reason'] = ('Could not read free memory on any CUDA GPU. Check that CUDA GPUs are visible, '
+                            'then run ./lai doctor to diagnose the environment.')
         if torch_version and cuda_build is None:
             result['notes'].append('This PyTorch build has no CUDA support. Use the README GPU environment setup.')
         return result
@@ -210,7 +210,9 @@ def report(args, torch):
     layout = recommend(cards, budget, goal=args.goal, optimizer=args.optimizer, batch_size=args.batch_size,
                        max_length=args.max_length, nccl=nccl)
     if layout is None:
-        result['reason'] = 'No compatible CUDA layout cleared the estimated memory floor.'
+        result['reason'] = 'No supported CUDA layout fits the selected settings and available GPU memory.'
+        result['notes'].append('Free GPU memory, use a GPU with more VRAM, or choose a smaller model, '
+                               'then rerun ./lai plan.')
         if len(cards) > 1 and nccl and args.optimizer != 'adamw':
             result['notes'].append('FSDP2 requires AdamW. Only rerun with --optimizer adamw if you want to change it.')
         if args.optimizer == 'muon' and not any(g.bf16 for g in cards):
@@ -248,7 +250,7 @@ def print_report(result):
         layout = ', '.join(f'cuda:{i} {gib(v)}' for i, v in zip(result['selected_gpus'], result['floor_bytes']))
         print(f'Estimated minimum per GPU: {layout}')
     else:
-        print('Recommended: do not start training yet')
+        print('No training command available for this setup.')
     print(result['reason'])
     for note in result['notes']:
         print(f'- {note}')
@@ -258,7 +260,7 @@ def print_report(result):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        prog='lai plan', description='Recommend a CUDA layout for fresh full CPT/SFT; never start training.')
+        prog='lai plan', description='Detect visible CUDA GPUs and recommend a command for fresh full CPT/SFT.')
     parser.add_argument('stage', nargs='?', choices=('cpt', 'sft'), default='cpt',
                         help='fresh full-weight training stage (default: cpt)')
     parser.add_argument('--model', default=qwen.BASE_ID, help='default: pinned Qwen3.5-2B-Base')
@@ -291,7 +293,7 @@ def main(argv=None):
     try:
         result = report(args, torch)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
-        parser.exit(1, f'Could not estimate training memory: {error}. No training was started.\n')
+        parser.exit(1, f'Could not estimate training memory: {error}\n')
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:
