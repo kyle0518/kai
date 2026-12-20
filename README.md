@@ -94,7 +94,7 @@ To check whether DDP is a good fit for a 2048-token run:
 ./lai plan cpt --data data/cpt --max-length 2048 --goal throughput
 ```
 
-These are all the **`plan`** options, not the `train` options. Run `./lai plan --help` to see them in your terminal.
+Run `./lai plan --help` to see the options in your terminal.
 
 | Option | Default | What it controls |
 | --- | --- | --- |

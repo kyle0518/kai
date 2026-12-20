@@ -94,7 +94,7 @@ export WANDB_PROJECT=lai-training  # PROJECT
 ./lai plan cpt --data data/cpt --max-length 2048 --goal throughput
 ```
 
-下面是 **`plan`** 收的完整選項，不是 `train`。終端機也可直接跑 `./lai plan --help`。
+也可用 `./lai plan --help` 查看參數。
 
 | 參數 | 預設值 | 用途 |
 | --- | --- | --- |
