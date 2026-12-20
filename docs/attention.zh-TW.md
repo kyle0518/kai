@@ -30,6 +30,18 @@ source .venv/bin/activate
 
 若這次必須要快路徑，可加 `--require-gdn-kernels`，任何參與的 GPU 未通過都直接報錯。若要做慢路徑對照，或遇到 CUDA 核心讓當前程序無法繼續，用 `--gdn-kernels off` 在新程序停用選用核心，不影響完整注意力的 SDPA。DDP 各 rank 檢查自己的 GPU，並採用共同可用路徑；`--split-model` 檢查兩張卡。`run.json` 記錄每張卡的路徑、理由和套件版本。完整注意力與 GDN 核心都要保持原設定和相同套件版本才適合精確續跑。
 
+### 預先編譯與匯出 causal-conv1d wheel
+
+在有 CUDA PyTorch 和相容編譯工具的 Linux 機器上，啟用與目標訓練機相符的 Python 環境。可以在開訓前先編譯一次：
+
+```bash
+python -m training.build_causal_conv1d_wheel --output wheelhouse
+```
+
+腳本會核對 PyPI 原始碼的 SHA-256，再用目前的 PyTorch 編譯。產出包括真正的 `.whl` 和一份 JSON，記錄 Python、PyTorch、CUDA、C++ ABI 及 wheel 雜湊。不會開始訓練，也不會更換 PyTorch。若已備妥固定版原始碼壓縮檔，可用 `--source-archive PATH`；用 `--jobs N` 可指定編譯並行數。
+
+不同目標環境請分開放。把 wheel 和 JSON 複製到環境相符的 Linux 訓練機，用 `uv pip install --no-deps PATH_TO_WHEEL`（或 `python -m pip install --no-deps PATH_TO_WHEEL`）先裝 wheel，再跑正常 CUDA 安裝與 `./lai doctor --require-gdn-kernels`。這支腳本只匯出 causal-conv1d；若要完全離線用 `--wheelhouse`，還要準備 FLA 和其他依賴。
+
 [FLA 安裝說明](https://github.com/fla-org/flash-linear-attention/blob/v0.6.2/INSTALL.md) · [causal-conv1d 專案與 wheel](https://github.com/Dao-AILab/causal-conv1d) · [Transformers 的本機核心選擇](https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/integrations/hub_kernels.py)
 
 ## 看加速有沒有用

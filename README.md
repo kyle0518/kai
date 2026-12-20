@@ -31,6 +31,8 @@ cd lai
 bash training/setup-uv.sh && source .venv/bin/activate && ./lai doctor
 ```
 
+**Prebuilding `causal-conv1d`:** If there is no matching upstream wheel, CUDA setup compiles it with `nvcc`. To build once on a compatible Linux machine, run `python -m training.build_causal_conv1d_wheel --output wheelhouse`. [Install the exported wheel](docs/attention.md#prebuild-and-export-the-causal-conv1d-wheel) in the training environment before rerunning setup.
+
 In a new terminal, return to the Lai directory and run `source .venv/bin/activate` again; there is no need to reinstall.
 
 **Optional: back up to Hugging Face.** Create a private model repo, authenticate with write access, then set the destination once per shell:

@@ -30,6 +30,18 @@ With an existing CUDA PyTorch environment, use `./lai setup` instead. The instal
 
 If this run requires the accelerated path, add `--require-gdn-kernels` to fail when any participating GPU does not pass the probe. To compare the reference path, or after a CUDA kernel leaves the current process unable to continue, use `--gdn-kernels off` in a new process. This does not affect SDPA for full attention. DDP ranks probe their own GPUs and choose a common usable path; `--split-model` probes both GPUs. `run.json` records the path, reason and package versions per GPU. Exact resumption requires the same full-attention and GDN settings and package versions.
 
+### Prebuild and export the causal-conv1d wheel
+
+On a Linux machine with CUDA PyTorch and a matching compiler already available, activate the same Python environment you intend to use for training. Build once before starting a GPU job:
+
+```bash
+python -m training.build_causal_conv1d_wheel --output wheelhouse
+```
+
+The script builds the checksum-verified PyPI source against the active PyTorch. It exports a compiled `.whl` and a JSON file with the exact Python, PyTorch, CUDA, C++ ABI and wheel checksum. It does not start training or replace PyTorch. Use `--source-archive PATH` to supply your own copy of the pinned source tarball, and `--jobs N` to set compiler parallelism.
+
+Keep one wheelhouse per target environment. Copy the wheel and JSON to a matching Linux environment, install the wheel with `uv pip install --no-deps PATH_TO_WHEEL` (or `python -m pip install --no-deps PATH_TO_WHEEL`), then run normal CUDA setup and `./lai doctor --require-gdn-kernels`. The exported wheel is **only** causal-conv1d; a fully offline `--wheelhouse` also needs FLA and the other dependencies.
+
 [FLA installation](https://github.com/fla-org/flash-linear-attention/blob/v0.6.2/INSTALL.md) · [causal-conv1d project and wheels](https://github.com/Dao-AILab/causal-conv1d) · [Transformers local kernel selection](https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/integrations/hub_kernels.py)
 
 ## Measure the effect

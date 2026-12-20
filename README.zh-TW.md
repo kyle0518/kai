@@ -31,6 +31,8 @@ cd lai
 bash training/setup-uv.sh && source .venv/bin/activate && ./lai doctor
 ```
 
+**預先編譯 `causal-conv1d`：** 若沒有相容的官方 wheel，CUDA 安裝會用 `nvcc` 編譯。也可以在環境相符的 Linux 機器上先跑 `python -m training.build_causal_conv1d_wheel --output wheelhouse`，把[匯出的 wheel 裝到訓練環境](docs/attention.zh-TW.md#預先編譯與匯出-causal-conv1d-wheel)後，再重跑安裝。
+
 換了終端機就回到 Lai 目錄，重新執行 `source .venv/bin/activate`，不用重裝。
 
 **選用：自動備份到 Hugging Face。** 先建立私人模型 repo，用有寫入權限的帳號／token 登入，再在同一個 shell 設一次目的地：

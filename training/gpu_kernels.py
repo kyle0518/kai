@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 FLA = '0.6.2'
 CAUSAL = '1.7.0'
 PACKAGES = {'flash-linear-attention': FLA, 'causal-conv1d': CAUSAL}
+CAUSAL_BUILD_TOOLS = ('setuptools>=77.0.3', 'wheel', 'packaging', 'ninja')
 RELEASES = 'https://github.com/Dao-AILab/causal-conv1d/releases/download'
 RELEASE_API = 'https://api.github.com/repos/Dao-AILab/causal-conv1d/releases/tags'
 
@@ -83,10 +84,18 @@ def check_compiler(torch_cuda):
         raise RuntimeError(f'Building causal-conv1d from source requires a CUDA toolkit '
                            f'with nvcc matching PyTorch CUDA {torch_cuda}, or supply an ABI-matched --wheelhouse.')
     release = subprocess.check_output([str(nvcc), '--version'], text=True)
-    found = re.search(r'\brelease (\d+)\.\d+', release)
-    if not found or found[1] != torch_cuda.split('.')[0]:
+    found = re.search(r'\brelease (\d+\.\d+)', release)
+    if not found or found[1].split('.')[0] != torch_cuda.split('.')[0]:
         raise RuntimeError(f'CUDA compiler {nvcc} does not match PyTorch CUDA {torch_cuda}; '
                            'set CUDA_HOME to the matching toolkit before rerunning setup.')
+    return found[1]
+
+
+def causal_build_env():
+    env = dict(os.environ, CAUSAL_CONV1D_FORCE_BUILD='TRUE', CAUSAL_CONV1D_SKIP_CUDA_BUILD='FALSE',
+               CAUSAL_CONV1D_FORCE_CXX11_ABI='FALSE')
+    env.setdefault('MAX_JOBS', '2')
+    return env
 
 
 def install(torch, *, uv=False, wheelhouse=None):
@@ -129,13 +138,12 @@ def install(torch, *, uv=False, wheelhouse=None):
                 if build_causal:
                     print(f'causal-conv1d {CAUSAL}: {reason} Building from pinned source using local nvcc.',
                           flush=True)
+                    print('To build on a compatible machine first, run this in a Lai checkout: '
+                          'python -m training.build_causal_conv1d_wheel --output wheelhouse', flush=True)
                     check_compiler(torch.version.cuda)
-                    subprocess.run([*command, 'setuptools>=77.0.3', 'wheel', 'packaging', 'ninja'], check=True)
-                    build_env = dict(os.environ, CAUSAL_CONV1D_FORCE_BUILD='TRUE', CAUSAL_CONV1D_SKIP_CUDA_BUILD='FALSE',
-                                     CAUSAL_CONV1D_FORCE_CXX11_ABI='FALSE')
-                    build_env.setdefault('MAX_JOBS', '2')
+                    subprocess.run([*command, *CAUSAL_BUILD_TOOLS], check=True)
                     subprocess.run([*native, *no_cache, '--no-build-isolation', f'causal-conv1d=={CAUSAL}'],
-                                   env=build_env, check=True)
+                                   env=causal_build_env(), check=True)
         subprocess.run([*command, *(binary if wheelhouse is not None else ()),
                         f'flash-linear-attention[cuda]=={FLA}'], check=True)
     subprocess.run([sys.executable, __file__, '--check', '--expect-torch', installed], check=True)
