@@ -23,10 +23,8 @@ export PATH="$HOME/.local/bin:$PATH"
 
 Clone Lai (or enter your existing checkout). Setup uses Python 3.12 in `.venv` and picks a PyTorch wheel supported by your NVIDIA driver, then installs the [required CUDA kernels](docs/attention.md). Run the last line in the same terminal so the environment stays active. Start training only after `GPU environment checks passed`.
 
-Copy the HTTPS clone URL from this repository’s **Code** menu and replace `REPO_URL` below.
-
 ```bash
-git clone REPO_URL lai
+git clone https://github.com/kyle0518/kai.git lai
 cd lai
 bash training/setup-uv.sh && source .venv/bin/activate && ./lai doctor
 ```

@@ -23,10 +23,8 @@ export PATH="$HOME/.local/bin:$PATH"
 
 下載 Lai（已下載就直接進入原本的 Lai 目錄）。腳本會在 `.venv` 建立 Python 3.12 環境，並選擇 NVIDIA 驅動支援的 PyTorch 版本，接著安裝[必裝的 CUDA 核心](docs/attention.zh-TW.md)。最後一行請在同一個終端機執行，看到 `GPU environment checks passed` 再開始訓練。
 
-在 GitHub 的 **Code** 選單複製 HTTPS 網址，換掉下方的 `REPO_URL`。
-
 ```bash
-git clone REPO_URL lai
+git clone https://github.com/kyle0518/kai.git lai
 cd lai
 bash training/setup-uv.sh && source .venv/bin/activate && ./lai doctor
 ```
