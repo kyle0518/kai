@@ -297,6 +297,34 @@ class CacheTests(unittest.TestCase):
                         tampered = dict(current, source_sha256={**current['source_sha256'], name: 'unreviewed'})
                         self.assertFalse(compat.pre_cpt_tokens_match(previous, tampered))
 
+    def test_fsdp_optimizer_addition_only_bridges_unchanged_updates(self):
+        from . import data_cache_compat as compat
+
+        base = Path(data_cache.__file__).parent
+        for distribution, optimizer, names in (
+            ('ddp', 'torch-muon-adamw-rms-fp32-v1', ('train.py', 'full.py', 'optimizers.py')),
+            ('fsdp2', 'torch-adamw-fp32-v1', ('train.py', 'full.py')),
+        ):
+            with self.subTest(distribution=distribution, optimizer=optimizer):
+                post = {n: prepare_sft.file_hash(base / n) for n in names}
+                current = dict(stage='cpt', distribution=distribution, optimizer=optimizer,
+                               world_size=2, data={'train': 'abc'}, source_sha256=post)
+                prior = dict(current, source_sha256={n: compat.FSDP_OPTIMIZERS[n][0] for n in names})
+                self.assertTrue(compat.pre_cpt_tokens_match(prior, current))
+                self.assertFalse(compat.pre_cpt_tokens_match(dict(prior, world_size=1), current))
+                self.assertFalse(compat.pre_cpt_tokens_match(dict(prior, optimizer='different'), current))
+                for name in names:
+                    changed = dict(current, source_sha256={**post, name: 'unreviewed'})
+                    self.assertFalse(compat.pre_cpt_tokens_match(prior, changed))
+        for optimizer in ('torch-adafactor-fp32-v1', 'torch-muon-adamw-rms-fp32-v1'):
+            with self.subTest(new_fsdp_optimizer=optimizer):
+                post = {n: prepare_sft.file_hash(base / n) for n in ('train.py', 'full.py')}
+                current = dict(stage='cpt', distribution='fsdp2', optimizer=optimizer, source_sha256=post)
+                prior = dict(current, source_sha256={n: compat.FSDP_OPTIMIZERS[n][0] for n in post})
+                self.assertFalse(compat.pre_cpt_tokens_match(prior, current))
+                self.assertFalse(compat.pre_cpt_tokens_match(
+                    prior, dict(current, source_sha256={**post, 'fsdp_optimizers.py': 'new update'})))
+
     def test_clean_cache_is_reused_by_identical_content_and_scoped_to_rules(self):
         raw = self.root / 'raw'
         raw.mkdir()

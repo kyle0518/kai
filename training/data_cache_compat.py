@@ -1,8 +1,7 @@
-"""Explicit data-only migration allowlists for checkpoints from 6415fe5 and ebe59e7.
+"""Explicit checkpoint migration allowlists for reviewed equivalent paths.
 
-Only these reviewed post-migration training sources may accept the corresponding
-older source fingerprints; changes to the loss, optimizer, model or any other
-signature fields still require a normal matched checkpoint.
+Only these reviewed training sources can accept the listed older fingerprints.
+Optimizer, loss, model and other signature fields must still agree.
 """
 PRE_CACHE = {
     'train.py': 'faa909a7fb17771495dc15cd879729c5ad6cc24d53f2d0904045fd2c1625bd9a',
@@ -21,11 +20,44 @@ CPT_PREPARED = {
 }
 
 
+# FSDP2's new optimizer kernels do not change existing AdamW FSDP2 or the
+# ordinary single/DDP optimizer paths. Only those unchanged paths can bridge
+# these exact source pairs; a distributed Adafactor/Muon checkpoint never can.
+FSDP_OPTIMIZERS = {
+    'train.py': (CPT_PREPARED['train.py'],
+                 '4abca7def4612d610e841a8ab6640ea15e1770b44c6b2d656b956c62ce2dd8b3'),
+    'full.py': ('81c524dff368bac539d0fee10ab3ea5df2a06553248706fe009dae9e9565450a',
+                '3aecb48875ca4ddf2de9a1ceb82c717b40ac90a1a05f54a861dd33d3195280f2'),
+    'optimizers.py': ('014e1d054ef74020a4084a6635f36e3d9e23fa994fdb1d159018d7784f02b17f',
+                      '2f01c7ed3129099b0bfe3e8a95df212c29a102bde92ef7b543f1b58eb25d3ca2'),
+}
+
+
+def before_fsdp_optimizers(current):
+    sources = current.get('source_sha256', {})
+    if (sources.get('train.py') != FSDP_OPTIMIZERS['train.py'][1]
+            or 'fsdp_optimizers.py' in sources
+            or (current.get('distribution') == 'fsdp2' and current.get('optimizer') != 'torch-adamw-fp32-v1')):
+        return None
+    bridged = dict(sources)
+    for name, (old, new) in FSDP_OPTIMIZERS.items():
+        if name in sources:
+            if sources[name] != new:
+                return None
+            bridged[name] = old
+    return dict(current, source_sha256=bridged)
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    equivalent = before_fsdp_optimizers(current)
+    if equivalent is not None:
+        if previous == equivalent:
+            return True
+        current = equivalent
     sources = current.get('source_sha256', {})
     used = ('train.py', 'cpt_tokens.py') if current.get('stage') == 'cpt' else ('train.py',)
     if (any(sources.get(name) != CPT_PREPARED[name] for name in used)
