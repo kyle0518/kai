@@ -801,6 +801,81 @@ class RealModelPlan(unittest.TestCase):
         self.assertTrue(all(needed <= gpu.free for needed, gpu in zip(accepted['required_bytes'], cards)))
         self.assertEqual(run(1024, 2)['alternative_settings'], dict(max_length=1024, batch_size=1))
 
+    def test_unpinned_hub_model_plans_latest_sha_and_passes_same_pin_to_train(self):
+        from transformers import AutoConfig
+        from . import distributed, train
+
+        repo = 'Qwen/Qwen3.5-0.8B'
+        sha = 'a' * 40
+        config = plan.pinned_text_config()
+        config.hidden_size, config.intermediate_size = 1024, 3584
+        cards = [card(i, 64) for i in range(2)]
+        with (patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0,1'}),
+              patch.object(plan, 'detect', return_value=(cards, 2, True, [])),
+              patch.object(AutoConfig, 'from_pretrained', return_value=config) as read_config,
+              patch('huggingface_hub.HfApi') as api,
+              patch.object(qwen, 'load_model', side_effect=AssertionError('planner read model weights')),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+            lookup = api.return_value.model_info
+            lookup.return_value.sha = sha.upper()
+            result = cli.main(['plan', 'cpt', '--data', 'data/cpt', '--model', repo,
+                               '--max-length', '2048', '--goal', 'throughput',
+                               '--architecture', 'dualloop', '--no-benchmark', '--json'])
+            lookup.assert_called_once_with(repo, timeout=15)
+            read_config.assert_called_once_with(repo, revision=sha, trust_remote_code=False)
+            self.assertEqual(result['revision'], sha)
+            command = shlex.split(result['recommended_usage'])
+            self.assertEqual(command[command.index('--revision') + 1], sha)
+            self.assertEqual(command[command.index('--model') + 1], repo)
+            # The generated command carries the exact pin even if upstream has
+            # since advanced. Parse through train, but do not start training.
+            with (patch.object(train, 'run', side_effect=lambda args: args),
+                  patch.object(distributed, 'launch', side_effect=lambda stage, flags, *_a, **_kw: flags)):
+                applied = cli.main(command[command.index('./lai') + 1:])
+            if isinstance(applied, list):
+                self.assertEqual(applied[applied.index('--revision') + 1], sha)
+            else:
+                self.assertEqual(applied.revision, sha)
+            lookup.assert_called_once()
+
+    def test_latest_revision_does_not_replace_local_builtin_or_explicit_pins(self):
+        model = 'fixture/other'
+        commit = '2' * 40
+        root = Path(self.enterContext(TemporaryDirectory()))
+        with patch('huggingface_hub.HfApi') as api:
+            self.assertIsNone(plan.model_revision(root, None))
+            with self.assertRaisesRegex(ValueError, 'local snapshot directory OR'):
+                plan.model_revision(root, commit)
+            self.assertEqual(plan.model_revision(qwen.MODEL_ID, None), qwen.MODEL_REVISION)
+            self.assertEqual(plan.model_revision(qwen.BASE_ID, None), qwen.BASE_REVISION)
+            self.assertEqual(plan.model_revision(model, commit), commit)
+            api.assert_not_called()
+            api.return_value.model_info.return_value.sha = commit
+            self.assertEqual(plan.model_revision(model, 'training-tag'), commit)
+            api.return_value.model_info.assert_called_once_with(model, revision='training-tag', timeout=15)
+
+    def test_latest_revision_errors_are_actionable_and_do_not_use_an_unpinned_config(self):
+        from huggingface_hub.errors import OfflineModeIsEnabled
+        from transformers import AutoConfig
+
+        repo = 'fixture/other'
+        gpu = [card(0, 64)]
+        flags = ['plan', '--model', repo, '--no-benchmark']
+        with (patch.object(plan, 'detect', return_value=(gpu, 1, False, [])),
+              patch.object(AutoConfig, 'from_pretrained') as read_config,
+              patch('huggingface_hub.HfApi') as api):
+            lookup = api.return_value.model_info
+            for bad, diagnostic in [(OfflineModeIsEnabled('offline'), 'pass --revision'),
+                                    (None, 'Hub did not return a commit SHA')]:
+                lookup.side_effect = bad
+                lookup.return_value.sha = 'main'
+                with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as failed:
+                    cli.main(flags)
+                self.assertEqual(failed.exception.code, 1)
+                self.assertIn(diagnostic, stderr.getvalue())
+                self.assertNotIn('Traceback', stderr.getvalue())
+            read_config.assert_not_called()
+
     def test_synthetic_probe_model_runs_real_loss_backward_and_optimizer(self):
         import torch
         from training import full, train

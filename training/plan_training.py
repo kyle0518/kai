@@ -100,13 +100,32 @@ def pinned_text_config():
     )
 
 
+def model_revision(model, requested):
+    """Resolve the Hub default head for an unpinned model, then keep that SHA."""
+    revision = requested or default_model_revision(model)
+    if revision or Path(model).is_dir():
+        return qwen.training_revision(model, revision)
+
+    from huggingface_hub import HfApi
+    from huggingface_hub.errors import HTTPError
+
+    try:
+        commit = HfApi().model_info(str(model), timeout=15).sha
+    except (HTTPError, OSError) as exc:
+        raise ValueError(f'Cannot resolve the latest commit for {model}. Check Hub access, '
+                         'pass --revision with a commit SHA, or use a local snapshot.') from exc
+    if not qwen.is_revision_commit(commit):
+        raise ValueError(f'Cannot pin {model}: Hub did not return a commit SHA')
+    return commit.lower()
+
+
 def model_budget(args, torch):
     from transformers import AutoConfig, Qwen3_5ForCausalLM, Qwen3_5TextConfig
     from . import full
     from .architecture import apply_architecture
     from .architecture_config import RECURRENT, architecture_settings
 
-    revision = qwen.training_revision(args.model, args.revision or default_model_revision(args.model))
+    revision = model_revision(args.model, args.revision)
     if (args.model, revision) in ((qwen.MODEL_ID, qwen.MODEL_REVISION), (qwen.BASE_ID, qwen.BASE_REVISION)):
         config = pinned_text_config()
     else:
@@ -787,7 +806,8 @@ def main(argv=None):
                         help='fix the number of GPUs for --parallelism ddp or fsdp2')
     parser.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B (Instruct)')
     parser.add_argument('--revision', metavar='REF',
-                        help='Hub commit, tag or branch; omit for local folders or the pinned default model')
+                        help='Hub commit, tag or branch; omitted: pinned built-ins, latest for other Hub models, '
+                             'no revision for local folders')
     parser.add_argument('--architecture', choices=('dualloop', 'loopres', 'dense'), default='dualloop',
                         help='architecture to estimate (default: dualloop)')
     parser.add_argument('--optimizer', choices=plan_choices.OPTIMIZERS, default='auto',

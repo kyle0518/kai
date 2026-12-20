@@ -44,7 +44,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 
 讀取**當下剩餘**顯存前，工具會執行 Python 垃圾回收，並釋出本程序未使用的 PyTorch CUDA 快取。它不會清除仍在用的張量或其他程序的快取；Kaggle 的 `!./lai plan` 子程序也無法清理 Notebook 父 kernel 的 CUDA 快取。未指定視窗從 2048 tokens 開始估，必要時再縮短。你指定的 `--max-length` 和每卡 `--batch-size` 都不會改。工具估算各卡的顯存峰值，納入重算時的中間張量、全長 logits 與反向傳播、最佳化器更新和多卡通訊開銷，並要求每張選用的卡都留有安全餘裕。顯存估算與合成試跑都不保證正式訓練一定成功。試跑不讀你的語料、不下載模型權重、不寫 checkpoint，每個配置分開計時：初始化與暖身預設上限 300 秒，暖身完成後的計時上限 120 秒。可用 `--benchmark-startup-timeout 秒數` 或 `--benchmark-timeout 秒數` 調整。短測會即時顯示階段，進度條只計算完成的更新，不猜編譯進度。要互相比較的配置通過顯存估算就開始短測，不另設主機 RAM 門檻；若實跑回報系統記憶體配置失敗，會與 CUDA 顯存不足分開呈現。加 `--no-benchmark` 可只用顯存估算和規則，不做短測。若指定設定未通過，工具會列出最接近的配置，並在可行時建議縮短視窗或減小 batch 後重新估算；不會自行更改設定，也不會給出未通過估算的訓練指令。直接複製最上方 **Recommended usage** 的指令。加 `--details` 可查看各卡顯存與估算依據；若短測失敗，也會顯示原始錯誤摘要及 Python／Transformers 環境；程式則可讀 `--json` 的 `recommended_usage`。檢查訓練環境用 `./lai doctor`。
 
-預設從固定版 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc) 出發。Lai 內建其文字模型尺寸，可離線規劃；固定版 Base 的尺寸相同，也可離線規劃。其他相容的 Qwen3.5 可以指定版本只讀模型設定，或用本機目錄。工具只給**新開全量 CPT/SFT**的指令，不替舊 checkpoint、TPU 或 adapter 重新選模式。訓練時仍照常執行驗證。
+預設從固定版 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc) 出發。Lai 內建其文字模型尺寸，可離線規劃；固定版 Base 的尺寸相同，也可離線規劃。其他相容的 Qwen3.5 Hub 模型若沒指定 `--revision`，規劃工具會查預設分支的最新 commit，只讀該版本的模型設定，並把完整 SHA 帶進建議指令。本機目錄不用填版本。工具只給**新開全量 CPT/SFT**的指令，不替舊 checkpoint、TPU 或 adapter 重新選模式。訓練時仍照常執行驗證。
 
 ### 優化器怎麼選
 
