@@ -54,7 +54,7 @@ def setup(argv):
 
 def doctor(argv):
     from . import acceleration, gpu_kernels
-    from .arguments import add_gdn_options
+    from .arguments import PARALLELISMS, add_gdn_options
 
     p = argparse.ArgumentParser(prog='lai doctor', description='Check the actual training Python and visible GPUs.')
     add_gdn_options(p)
@@ -78,8 +78,8 @@ def doctor(argv):
         p.exit(1, f'{error}. {UV_SETUP_HINT}\n')
     count = torch.cuda.device_count()
     if count > 1:
-        print('Default training uses one GPU. Choose --split-model for two-way layer splitting '
-              'or --nproc N for data-parallel training.')
+        modes = ', '.join(PARALLELISMS)
+        print(f'Default training uses one GPU. For multi-GPU training, set --parallelism to {modes}.')
     for i in range(count):
         free, total = torch.cuda.mem_get_info(i)
         x = torch.ones((16, 16), device=f'cuda:{i}', requires_grad=True)
