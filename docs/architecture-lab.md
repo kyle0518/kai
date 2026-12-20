@@ -58,7 +58,7 @@ Paired LoopRes evaluation reloads the full checkpoint and uses the same examples
 
 **How do the residual connections work?** Each sublayer reads a learned mixture of the prelude, A/B from the prior pass, completed blocks from the current pass and the current block's partial sum. For example, block B in pass 2 reads the prelude, A/B from pass 1 and A from pass 2. Its own partial sum becomes available after that block's first attention sublayer. Pass 3 has no direct connection to pass 1 (`W=1`). The final readout combines the prelude and both blocks from passes 2 and 3 before the coda; it is not a fourth pass. See [LoopRes §2.4](https://arxiv.org/html/2611.31094v3#S2.SS4).
 
-Current training and generation use `use_cache=False`. CPU/CUDA full CPT/SFT are supported, including CUDA layer splitting outside the recurrent core. TPU, MTP, RL and quantized export are not. Measure quality on unseen Traditional Chinese, multi-condition reasoning and cross-turn corrections.
+Current training and generation use `use_cache=False`. CPU/CUDA full CPT/SFT are supported, including CUDA layer splitting outside the recurrent core. [Recurrent MTP](mtp.md) is optional in CPT/SFT. TPU, RL and quantized export are not supported. Measure quality on unseen Traditional Chinese, multi-condition reasoning and cross-turn corrections.
 
 ### 05B MoE: validate task specialization before replacing FFNs
 

@@ -10,7 +10,7 @@ from pathlib import Path
 import shlex
 import sys
 
-from . import mp_pipeline, plan_choices, precision, qwen
+from . import mp_pipeline, mtp_config, plan_choices, precision, qwen
 from .arguments import (LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS, add_parallelism_option,
                         default_model_revision)
 from .plan_memory import GIB, Shape, estimate, fsdp_state
@@ -94,6 +94,7 @@ def pinned_text_config():
         linear_conv_kernel_dim=4, linear_key_head_dim=128, linear_value_head_dim=128,
         linear_num_key_heads=16, linear_num_value_heads=16, tie_word_embeddings=True,
         max_position_embeddings=262144, attn_output_gate=True, rms_norm_eps=1e-6,
+        mtp_num_hidden_layers=1, mtp_use_dedicated_embeddings=False,
         rope_parameters={'rope_type': 'default', 'rope_theta': 1e7, 'partial_rotary_factor': .25,
                          'mrope_interleaved': True, 'mrope_section': [11, 11, 10]},
     )
@@ -120,6 +121,10 @@ def model_budget(args, torch):
     with torch.device('meta'):
         model = Qwen3_5ForCausalLM(config)
         model.tie_weights()
+        if getattr(args, 'mtp', False):
+            from .mtp import Predictor
+
+            model.mtp = Predictor(model.config)
         if args.architecture == 'loopres':
             apply_architecture(model, 'loopres', settings['layers'], settings['repeats'])
     if not all(p.is_meta for p in model.parameters()):
@@ -143,7 +148,8 @@ def model_budget(args, torch):
         by_optimizer[kind] = dict(single=single[0], split=tuple(split), cut=cut,
                                   shapes=shapes, muon_masks=muon_masks, shape=shape,
                                   config=config.to_dict(), parameters=sum(p.numel() for p in params),
-                                  context_limit=config.max_position_embeddings)
+                                  context_limit=config.max_position_embeddings,
+                                  mtp_depth=args.mtp_depth if getattr(args, 'mtp', False) else 0)
     return revision, dict(by_optimizer[choices[0]], by_optimizer=by_optimizer)
 
 
@@ -151,6 +157,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             stage='cpt', mixed_precision='auto', tf32='auto', pipeline=None, parallelism=None, nproc=None):
     shape = budget['shape']
     requested = PARALLEL_LAYOUTS.get(parallelism)
+    mtp_depth = budget.get('mtp_depth', 0)
 
     def make(mode, cards, states):
         if (requested is not None and requested[0] != mode) or (pipeline is True and mode != 'split'):
@@ -164,9 +171,11 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             split_variants = ((requested[1],) if requested is not None and mode == 'split' else
                               (False, True) if pipeline is None else (pipeline,))
             for pipelined in (split_variants if mode == 'split' else (False,)):
+                if pipelined and mtp_depth:
+                    continue
                 yield Layout(mode, cards, estimate(shape, states, mode=mode, cut=budget['cut'],
                                                    batch_size=batch_size, max_length=max_length,
-                                                   mixed_precision=mixed, mp_pipeline=pipelined),
+                                                   mixed_precision=mixed, mp_pipeline=pipelined, mtp_depth=mtp_depth),
                              mixed, enabled, pipelined)
 
     def usable(card):
@@ -250,6 +259,8 @@ def compare_split_modes(args, selected, candidates, budget, count):
                        architecture=args.architecture, optimizer=args.optimizer, max_length=args.max_length,
                        batch_size=args.batch_size, mode=layout.mode, mixed_precision=layout.mixed_precision,
                        tf32=layout.tf32, mp_pipeline=layout.mp_pipeline)
+        if getattr(args, 'mtp', False):
+            payload.update(mtp_depth=args.mtp_depth, mtp_weight=args.mtp_weight)
         timing = plan_benchmark.worker_command(layout, visible, payload=payload)
         reports.append(dict(mode=layout.mode, mixed_precision=layout.mixed_precision, tf32=layout.tf32,
                             gpus=list(indices), mp_pipeline=layout.mp_pipeline, **timing))
@@ -348,6 +359,8 @@ def command(args, revision, layout, count, original_visibility):
              '--max-length', str(args.max_length),
              '--batch-size', str(args.batch_size), '--data', args.data if args.data is not None else f'data/{args.stage}',
              '--output', unused_output(args.output, args.stage)]
+    if getattr(args, 'mtp', False):
+        flags.extend(('--mtp', '--mtp-depth', str(args.mtp_depth), '--mtp-weight', str(args.mtp_weight)))
     if revision and (args.revision or revision != default_model_revision(args.model)):
         flags.extend(('--revision', revision))
     mode = LAYOUT_PARALLELISMS.get((layout.mode, layout.mp_pipeline))
@@ -396,6 +409,8 @@ def layout_options(args, candidates, selected, comparison, *, nccl, cards):
             row.update(status='unavailable', reason='NCCL unavailable')
         elif mode == 'fsdp2' and args.mixed_precision == 'fp16':
             row.update(status='unavailable', reason='FSDP2 does not use FP16')
+        elif mode == 'split' and pipeline and getattr(args, 'mtp', False):
+            row.update(status='not_requested', reason='MTP uses serial layer splitting')
         elif mode == 'split' and (args.mp_pipeline is not None and args.mp_pipeline != pipeline):
             row.update(status='not_requested', reason='disabled by the pipeline flag')
         else:
@@ -503,6 +518,8 @@ def report(args, torch):
     budget = budgets[args.optimizer]
     candidates = [item.layout for item in decision.candidates if item.optimizer == args.optimizer]
     layout = best.layout if best else None
+    if getattr(args, 'mtp', False):
+        result['mtp'] = mtp_config.signature(args.mtp_depth, args.mtp_weight)
     result.update(revision=revision, parameters=budget['parameters'], single_floor_bytes=sum(budget['single']),
                   optimizer=args.optimizer, max_length=args.max_length)
     if best and requested_optimizer == 'auto':
@@ -701,6 +718,7 @@ def main(argv=None):
     precision.add_options(parser, planner=True)
     add_parallelism_option(parser, planner=True)
     mp_pipeline.add_option(parser, argparse)
+    mtp_config.add_options(parser)
     parser.add_argument('--nproc', type=int, metavar='N',
                         help='fix the number of GPUs for --parallelism ddp or fsdp2')
     parser.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B (Instruct)')
@@ -727,6 +745,9 @@ def main(argv=None):
     display.add_argument('--details', action='store_true', help='show per-GPU estimates and notes after the summary')
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
+    mtp_config.check_args(parser, args)
+    if args.mtp and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):
+        parser.error('MTP can use serial MP, DDP or FSDP2, not --parallelism mp-pipeline')
     if args.parallelism is not None and args.mp_pipeline is not None:
         parser.error('--parallelism cannot be combined with the old --[no-]mp-pipeline flags')
     if args.nproc is not None and (args.parallelism not in ('ddp', 'fsdp2') or args.nproc < 2):

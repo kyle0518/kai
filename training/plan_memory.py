@@ -7,6 +7,8 @@ All coefficients below are budgeting allowances, not measured CUDA allocations.
 from dataclasses import dataclass
 from math import prod
 
+from .mtp_config import LOGIT_CHUNK
+
 GIB = 2**30
 
 
@@ -91,7 +93,7 @@ class Peak:
         return self.estimated + self.margin
 
 
-def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precision, mp_pipeline=False):
+def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precision, mp_pipeline=False, mtp_depth=0):
     """One allowance per position in the trainer's placement, in CUDA bytes."""
     # Bound both the padded input length and supervised positions by max_length.
     # CPT usually scores almost every token. SFT only gathers targets, but without
@@ -104,7 +106,8 @@ def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precisio
     precision = 4 if mixed_precision == 'off' else 2
     # AMP logits/backward cast and concurrent FP32 log-softmax / CE backward
     # buffers. This is concentrated on cuda:0 in a layer split (tied LM head).
-    ce = (3 * 4 + precision) * n * shape.vocab
+    logit_rows = min(n, LOGIT_CHUNK) if mtp_depth else n
+    ce = (3 * 4 + precision) * logit_rows * shape.vocab
     # Allow the tied weight's autocast copy and the low-precision GEMM
     # gradient as the loss is backpropagated through the projection.
     head_backward = ce + (2 * precision * shape.head_elements if precision < 4 and mode != 'fsdp2' else 0)
@@ -144,6 +147,11 @@ def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precisio
         work = max(map(recompute, groups), default=0)
         if mode != 'split' or part == 0:
             work = max(work, head_backward)
+            if mtp_depth:
+                # MTP keeps a hidden boundary per hop but recomputes one
+                # full-attention draft block and one vocabulary chunk at a time.
+                stash += (mtp_depth + 1) * boundary
+                work = max(work, base_layer + mha + head_backward)
         backward = static + stash + work
         if mode == 'split' and mp_pipeline:
             # One lookahead decoder retains another set of checkpoint boundaries.

@@ -104,11 +104,40 @@ def before_parallelism_cli(current):
     return dict(current, source_sha256={**sources, **{name: PARALLELISM_CLI[name][0] for name in used}})
 
 
+# Recurrent MTP changes the loss only if enabled. The ordinary text
+# objective retains its prior checkpoint contract on the exact reviewed pair.
+RECURRENT_MTP_OFF = {
+    'train.py': (PARALLELISM_CLI['train.py'][1],
+                 '13a06fd6a0671b4a9fa2459f0d48d75869dcd55796dc5e6062c11e4c6e239ef6'),
+    'full.py': (FSDP_OPTIMIZERS['full.py'][1],
+                '71f20d8bebdd5321c9e2d67750a75a5c55edab98ee3995e0e171e394f206a2f9'),
+}
+
+
+def before_recurrent_mtp(current):
+    sources = current.get('source_sha256', {})
+    if (current.get('mtp') or 'mtp.py' in sources
+            or sources.get('train.py') != RECURRENT_MTP_OFF['train.py'][1]):
+        return None
+    old = dict(sources)
+    for name, (before, after) in RECURRENT_MTP_OFF.items():
+        if name in sources:
+            if sources[name] != after:
+                return None
+            old[name] = before
+    return dict(current, source_sha256=old)
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    ordinary = before_recurrent_mtp(current)
+    if ordinary is not None:
+        if resume_matches(previous, ordinary):
+            return True
+        current = ordinary
     legacy_cli = before_parallelism_cli(current)
     if legacy_cli is not None:
         if resume_matches(previous, legacy_cli):

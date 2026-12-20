@@ -133,7 +133,8 @@ export WANDB_PROJECT=lai-training  # PROJECT
 | `--mixed-precision`、`--tf32` | 省略時保留原行為 | 照抄 `plan` 給的設定。要使用 FP32 且不用 TF32，就同時加 `--mixed-precision off --tf32 off`。 |
 | `--learning-rate` | 全量 CPT：Adafactor 相對步長上限 `3e-4`；Muon／AdamW `2e-5` | 例如 `--optimizer adamw --learning-rate 1e-5`。見[各階段預設](docs/optimizers.zh-TW.md#learning-rate)。 |
 | `--save-every` | 每 `50` 次權重更新 | `--save-every 100` 改為每 100 次更新存一次。訓練結束仍會存。 |
-| `--mtp`／`--no-mtp` | 關閉（`--no-mtp`） | 加 `--mtp` 開啟輔助預測；要明確關閉就加 `--no-mtp`。見 [MTP 開關](docs/mtp.zh-TW.md)。 |
+| `--mtp`／`--no-mtp` | 關閉 | 重用原廠 Qwen3.5 MTP block 做多步輔助預測。見 [MTP 設定](docs/mtp.zh-TW.md)。 |
+| `--mtp-depth` | 額外 `2` 步 | 開啟 MTP 後可選 `1–3` 步；預設除下一個 token，還算第 2、第 3 個 token。 |
 | `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。 |
 | `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | 不指定，用單張卡 | 選 DDP、FSDP2、串行 MP 或流水線 MP。見[多卡指南](docs/multi-gpu.zh-TW.md)。 |
 | `--nproc N` | DDP／FSDP2 預設 2 | 指定 DDP 或 FSDP2 的本機程序數量。MP 以一個程序用兩張卡。 |
@@ -175,7 +176,7 @@ SFT 會沿用 CPT 的權重和架構，但重新建立優化器；有開 W&B 時
 <a id="loop"></a>
 ## Loop Transformer：LoopRes
 
-LoopRes 是 Lai 的主要架構。目前支援全量 CPT、SFT 和未量化評估；CPU／CUDA 可用；CUDA 訓練可用雙卡分層，暫不支援原生 RL、量化匯出、TPU 或 MTP。技術細節見[架構指南：LoopRes 跨輪殘差](docs/architecture-lab.zh-TW.md#loopres-design)。
+LoopRes 是 Lai 的主要架構。目前支援全量 CPT、SFT 和未量化評估；CPU／CUDA 可用；CUDA 訓練可用雙卡分層，CPT/SFT 可啟用[遞迴 MTP](docs/mtp.zh-TW.md)，暫不支援原生 RL、量化匯出或 TPU。技術細節見[架構指南：LoopRes 跨輪殘差](docs/architecture-lab.zh-TW.md#loopres-design)。
 
 要量測實際生成速度差（包括首 token 與逐 token 解碼），執行 `./lai bench-generate --device cuda`；可直接使用 [Kaggle 測速步驟](docs/forward-speed.zh-TW.md)。
 

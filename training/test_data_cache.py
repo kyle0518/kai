@@ -370,6 +370,20 @@ class CacheTests(unittest.TestCase):
         self.assertFalse(compat.pre_cpt_tokens_match(
             legacy, dict(current, source_sha256={**post, 'precision.py': 'explicit policy'})))
 
+    def test_recurrent_mtp_migration_only_matches_the_unmodified_text_loss(self):
+        from . import data_cache_compat as compat
+
+        names = ('train.py', 'full.py')
+        here = Path(data_cache.__file__).parent
+        post = {n: prepare_sft.file_hash(here / n) for n in names}
+        current = dict(stage='cpt', optimizer='optimizer', source_sha256=post)
+        previous = dict(current, source_sha256={n: compat.RECURRENT_MTP_OFF[n][0] for n in names})
+        self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+        self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, mtp={'depth': 2})))
+        self.assertFalse(compat.pre_cpt_tokens_match(dict(previous, mtp={'depth': 1}), current))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            previous, dict(current, source_sha256={**post, 'full.py': 'unknown'})))
+
     def test_clean_cache_is_reused_by_identical_content_and_scoped_to_rules(self):
         raw = self.root / 'raw'
         raw.mkdir()

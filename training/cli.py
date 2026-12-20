@@ -23,7 +23,7 @@ COMMANDS = {
 
 
 def smoke(argv):
-    from . import prepare_sft, train, qwen
+    from . import mtp_config, prepare_sft, train, qwen
     from .arguments import (add_attention_options, add_model_split, add_parallelism_option,
                             check_attention_options, check_model_split)
     from .progress import add_options as add_log_options
@@ -39,10 +39,9 @@ def smoke(argv):
     p.add_argument('--revision')
     p.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
     p.add_argument('--nproc', type=int, metavar='N', help='smoke-test N data-parallel ranks on the same synthetic split')
-    p.add_argument('--mtp', action=argparse.BooleanOptionalAction, default=False,
-                   help='exercise the optional official MTP auxiliary loss')
-    p.add_argument('--mtp-weight', type=float, default=0.3)
+    mtp_config.add_options(p)
     args = p.parse_args(argv)
+    mtp_config.check_args(p, args)
     check_model_split(p, args, full=True, ddp=args.nproc is not None)
     if args.parallelism is not None and args.split_model:
         p.error('--parallelism cannot be combined with --split-model')
@@ -62,7 +61,8 @@ def smoke(argv):
                            *(['--require-gdn-kernels'] if args.require_gdn_kernels else []),
                            *[part for key in ('time_limit', 'upload_buffer', 'hf_repo') if getattr(args, key) is not None
                              for part in ('--'+key.replace('_','-'), str(getattr(args, key)))],
-                           *(['--mtp', '--mtp-weight', str(args.mtp_weight)] if args.mtp else []),
+                           *(['--mtp', '--mtp-depth', str(args.mtp_depth), '--mtp-weight', str(args.mtp_weight)]
+                             if args.mtp else []),
                            *(['--no-hf-upload'] if args.no_hf_upload or args.hf_repo is None else []),
                            *(['--parallelism', args.parallelism] if args.parallelism else []),
                            *(['--split-model'] if args.split_model else []),

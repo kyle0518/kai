@@ -102,7 +102,7 @@ def train_trial(payload):
     import torch
     from transformers import Qwen3_5TextConfig
 
-    from . import distributed, fsdp2, full, mp_pipeline, precision, qwen, train
+    from . import distributed, fsdp2, full, mp_pipeline, mtp, precision, qwen, train
     from .architecture_config import architecture_settings
 
     is_fsdp = payload['mode'] == 'fsdp2'
@@ -118,7 +118,11 @@ def train_trial(payload):
     def random_backbone(*_, dtype, attention_backend, **__):
         # The real trainer's FP32 master layout, checkpointing and GDN routing are
         # used below; only the weights and inputs are synthetic.
-        return random_model(config, dtype, attention_backend)
+        model = random_model(config, dtype, attention_backend)
+        if depth := payload.get('mtp_depth'):
+            # Synthetic trials never open original model or MTP weights.
+            mtp.attach(model, mtp.Predictor(model.config).to(dtype=dtype), payload['mtp_weight'], depth)
+        return model
 
     with ExitStack() as stack:
         group = distributed.Group.open('cuda', stack) if is_fsdp else None
@@ -134,6 +138,7 @@ def train_trial(payload):
         torch.manual_seed(319)
         with patch.object(qwen, 'load_model', random_backbone):
             model = train.create_model(args, dtype, device, hw)
+        args.mtp = bool(payload.get('mtp_depth'))
         mp_pipeline.configure(model, args, hw)
         parallel = None
         if group:

@@ -112,11 +112,10 @@ def loss_sum(model, batch, pad, device):
         if weight is None or not base.training:
             return cross_entropy_sum(model(**inputs).logits, labels)
         from .mtp import positions_and_labels
-        positions, targets = positions_and_labels(inputs, labels)
-        logits, auxiliary = model(**inputs, mtp_positions=positions)
-        # Weight the auxiliary sum by the same global NTP count as the primary
-        # objective; exact data-parallel accumulation needs only one denominator.
-        return cross_entropy_sum(logits, labels) + weight * cross_entropy_sum(auxiliary, targets)
+        positions, targets = positions_and_labels(inputs, labels, base._lai_mtp_depth)
+        # The model projects and checkpoints small chunks of vocabulary logits.
+        # Both objectives still use the same global NTP denominator in update().
+        return model(**inputs, mtp_positions=positions, mtp_targets=targets, mtp_main_labels=labels)
 
 
 def moe_terms(model, batch, pad, device):
@@ -437,9 +436,8 @@ def train(args, stack):
         parent = full.resolve(args, tokenizer, local_files)
         settings = args.architecture_config
     if settings['architecture'] == 'loopres' and (
-            args.stage not in ('cpt', 'sft') or args.device not in ('cpu', 'cuda', 'auto')
-            or args.mtp):
-        raise ValueError('LoopRes supports full CPT/SFT on CPU or CUDA without MTP')
+            args.stage not in ('cpt', 'sft') or args.device not in ('cpu', 'cuda', 'auto')):
+        raise ValueError('LoopRes supports full CPT/SFT on CPU or CUDA')
     if args.init_adapter:
         parent = lineage.inspect(args.init_adapter, args.stage, args.model, args.revision,
                                  tokenizer, local_files)
@@ -730,9 +728,9 @@ def main(argv=None, *, stage=None, prog=None):
     p.add_argument('--architecture-layers', help='ascending, zero-indexed layer IDs, e.g. 8,9,10,11')
     p.add_argument('--moe-experts', type=int, help='experts per selected MoE layer (default: 2)')
     p.add_argument('--method', choices=('full', 'rslora', 'lora'), default='full')
-    p.add_argument('--mtp', action=argparse.BooleanOptionalAction, default=False,
-                   help='jointly train the pretrained Qwen3.5 next-two-token predictor (default: off)')
-    p.add_argument('--mtp-weight', type=float, default=0.3, help='auxiliary loss coefficient (default: 0.3)')
+    from . import mtp_config
+
+    mtp_config.add_options(p)
     p.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon'),
                    help='default: Adafactor for full training, AdamW for adapters; Muon requires full CPU/CUDA')
     p.add_argument('--learning-rate', type=float)
@@ -758,17 +756,13 @@ def main(argv=None, *, stage=None, prog=None):
     resolve_split(p, args)
     args.backup_repo, args.budget = configure(p, args, started)
     require_model_source(p, args)
-    if not math.isfinite(args.mtp_weight) or args.mtp_weight <= 0:
-        p.error('--mtp-weight must be finite and positive')
-    if args.mtp and (args.method != 'full' or args.device == 'tpu'):
-        p.error('--mtp requires --method full and CPU/CUDA')
+    mtp_config.check_args(p, args, supported=args.method == 'full' and args.device != 'tpu')
     if args.fsdp_cpu_offload and (not args.fsdp2 or args.device != 'cuda'):
         p.error('--fsdp-cpu-offload requires --fsdp2 on CUDA')
     if args.fsdp2:
         if (args.stage not in ('cpt', 'sft') or args.method != 'full'
-                or args.device not in ('cpu', 'cuda') or args.mtp or args.dry_run
-                or args.architecture == 'moe'):
-            p.error('--fsdp2 supports full Dense/LoopRes CPT and SFT on CUDA/CPU, without MTP or --dry-run')
+                or args.device not in ('cpu', 'cuda') or args.dry_run or args.architecture == 'moe'):
+            p.error('--fsdp2 supports full Dense/LoopRes CPT and SFT on CUDA/CPU, without --dry-run')
         if args.budget:
             p.error('--fsdp2 does not support --time-limit yet; use --max-steps and --save-every')
         if getattr(args, 'nproc', None) is None and 'LOCAL_RANK' not in os.environ:

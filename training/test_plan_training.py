@@ -762,6 +762,34 @@ class RealModelPlan(unittest.TestCase):
         self.assertEqual(argv[argv.index('--model') + 1], qwen.BASE_ID)
         self.assertNotIn('--revision', argv)
 
+    def test_mtp_plan_counts_one_shared_head_and_emits_resolved_depth(self):
+        import torch
+        from . import mtp_config
+
+        args = SimpleNamespace(model=qwen.MODEL_ID, revision=None, max_length=128,
+                               architecture='loopres', optimizer='adafactor', mtp=False)
+        _, base = plan.model_budget(args, torch)
+        args.mtp, args.mtp_depth = True, 2
+        _, first = plan.model_budget(args, torch)
+        args.mtp_depth = 3
+        _, third = plan.model_budget(args, torch)
+        self.assertGreater(first['parameters'], base['parameters'])
+        self.assertEqual(third['parameters'], first['parameters'])
+        self.assertEqual(third['mtp_depth'], 3)
+        self.assertEqual(third['config']['mtp_num_hidden_layers'], 1)
+
+        out = io.StringIO()
+        cards = [plan.GPU(i, 'Tesla T4', int(14.46*GIB), int(14.56*GIB), False) for i in range(2)]
+        with (patch.object(plan, 'detect', return_value=(cards, 2, True, [])),
+              patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0,1'}), redirect_stdout(out)):
+            result = cli.main(['plan','cpt','--mtp','--mtp-depth','3','--max-length','128',
+                               '--parallelism','mp','--no-benchmark','--json'])
+        cmd = shlex.split(result['recommended_usage'])
+        self.assertEqual(result['mtp'], mtp_config.signature(3, .3))
+        self.assertIn('--mtp', cmd)
+        self.assertEqual(cmd[cmd.index('--mtp-depth')+1], '3')
+        self.assertNotIn('mp-pipeline', cmd)
+
     def test_real_launcher_with_no_visible_cuda(self):
         result = subprocess.run([sys.executable, str(ENTRY), 'plan', '--json'],
                                 env={**os.environ, 'CUDA_VISIBLE_DEVICES': '', 'HF_HUB_OFFLINE': '1'},

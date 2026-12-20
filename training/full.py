@@ -100,7 +100,9 @@ def create(args, dtype, device, hardware):
                             attention_backend=getattr(args, 'attention_backend', 'eager'))
     if getattr(args, 'mtp', False):
         from . import mtp
-        mtp.enable(model, args.model, args.revision, args.mtp_weight)
+        from .mtp_config import DEFAULT_DEPTH
+
+        mtp.enable(model, args.model, args.revision, args.mtp_weight, getattr(args, 'mtp_depth', DEFAULT_DEPTH))
     model.requires_grad_(True)
     settings = args.architecture_config
     if settings['architecture'] == 'loopres':
@@ -231,12 +233,14 @@ def optimizer(model, lr, kind='adafactor'):
 
 
 def signature(args):
+    from . import mtp_config
+
     kind = getattr(args, 'optimizer', None) or 'adafactor'
     return dict(optimizer=OPTIMIZER_IDS[kind], storage_dtype='float32', architecture=args.architecture_config,
                 **({'placement': 'bf16-replica-fp32-host-v1'} if args.device == 'tpu' else {}),
                 **({'placement': 'cuda-two-gpu-layer-split-v1'} if getattr(args, 'split_model', False) else {}),
-                **({'mtp': {'scheme': 'qwen35-next-two-v1', 'weight': args.mtp_weight}}
-                   if getattr(args, 'mtp', False) else {}),
+                **({'mtp': mtp_config.signature(getattr(args, 'mtp_depth', mtp_config.DEFAULT_DEPTH),
+                                                 args.mtp_weight)} if getattr(args, 'mtp', False) else {}),
                 loop_init=None, targets=['all_text_parameters'])
 
 

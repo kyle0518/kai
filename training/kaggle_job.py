@@ -10,7 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from . import full
+from . import full, mtp_config
 from .architecture_config import architecture_settings, read_architecture
 from .qwen import MODEL_ID, MODEL_REVISION
 
@@ -28,6 +28,7 @@ DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None, method='ful
                 learning_rate=None, stage='sft', group_size=None, max_new_tokens=None, revision=None,
                 from_kernel=None, from_dataset=None, seed=42, evaluate=False, install_dependencies=True, split_model=False,
                 architecture=None, architecture_layers=None, moe_experts=None, mixed_precision=None, tf32=None,
+                mtp=False, mtp_depth=None, mtp_weight=mtp_config.DEFAULT_WEIGHT,
                 **POSITIVE, **dict.fromkeys((*PATHS, *OPTIONAL_POSITIVE)))
 
 
@@ -57,6 +58,19 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     if (cfg['mixed_precision'] not in (None, *MIXED) or cfg['tf32'] not in (None, *TF32)):
         raise ValueError('Invalid mixed_precision or tf32 setting.')
     require_options(cfg['mixed_precision'], cfg['tf32'], device=cfg['device'])
+    if type(cfg['mtp']) is not bool:
+        raise ValueError('mtp must be a boolean')
+    if cfg['mtp']:
+        if cfg['device'] != 'cuda' or not whole or stage not in ('cpt', 'sft', 'qat'):
+            raise ValueError('MTP requires full CPT/SFT or Dense QAT on CUDA')
+        if cfg['mtp_depth'] is None:
+            cfg['mtp_depth'] = mtp_config.DEFAULT_DEPTH
+        if type(cfg['mtp_depth']) is not int or not 1 <= cfg['mtp_depth'] <= mtp_config.MAX_DEPTH:
+            raise ValueError('Invalid MTP depth')
+    elif cfg['mtp_depth'] is not None:
+        raise ValueError('mtp_depth requires mtp')
+    if type(cfg['mtp_weight']) not in (int, float) or not math.isfinite(cfg['mtp_weight']) or cfg['mtp_weight'] <= 0:
+        raise ValueError('mtp_weight must be finite and positive')
     if type(cfg['split_model']) is not bool:
         raise ValueError('split_model must be a boolean')
     if cfg['split_model'] and (not whole or cfg['device'] != 'cuda'):
@@ -349,6 +363,8 @@ def train_job(python, cfg, data, out, env):
         args.extend(('--model', MODEL_ID))
     if cfg['split_model']:
         args.append('--split-model')
+    if cfg['mtp']:
+        args.extend(('--mtp', '--mtp-depth', cfg['mtp_depth'], '--mtp-weight', cfg['mtp_weight']))
     for key in ('device', 'max_steps', 'epochs', 'learning_rate', 'save_every', 'seed', 'mixed_precision', 'tf32'):
         if cfg[key] is not None:
             args.extend(('--' + key.replace('_', '-'), cfg[key]))

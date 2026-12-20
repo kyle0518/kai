@@ -133,7 +133,8 @@ Start with this example. Carry over the GPU selection and parallel flags from th
 | `--mixed-precision`, `--tf32` | Existing behavior when omitted | Copy the planner's explicit settings. For FP32 without TF32, pass `--mixed-precision off --tf32 off`. |
 | `--learning-rate` | CPT: `3e-4` Adafactor relative cap, `2e-5` Muon/AdamW | `--optimizer adamw --learning-rate 1e-5` overrides the AdamW rate. See [defaults by stage](docs/optimizers.md#learning-rate). |
 | `--save-every` | `50` optimizer updates | `--save-every 100` writes the rolling checkpoint every 100 updates. The run still saves at the end. |
-| `--mtp` / `--no-mtp` | Off (`--no-mtp`) | Add `--mtp` to also predict the token two positions ahead, or `--no-mtp` to explicitly keep it off. [MTP settings](docs/mtp.md). |
+| `--mtp` / `--no-mtp` | Off | Reuse the pretrained Qwen3.5 MTP block for sequential future-token losses. [MTP settings](docs/mtp.md). |
+| `--mtp-depth` | `2` extra steps | With MTP enabled, choose `1–3` extra steps. Default scores `t+2` and `t+3` in addition to the main next token. |
 | `--mtp-weight` | `0.3` when MTP is on | `--mtp --mtp-weight 0.1` reduces the auxiliary loss weight. |
 | `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | Unset (one device) | Choose replicated DDP, sharded FSDP2, serial MP, or pipelined MP. See [multi-GPU options](docs/multi-gpu.md). |
 | `--nproc N` | 2 with DDP/FSDP2 | Set local worker count for DDP or FSDP2. MP uses one process on two GPUs. |
@@ -175,7 +176,7 @@ SFT inherits the CPT weights and architecture but starts with a new optimizer an
 <a id="loop"></a>
 ## Loop Transformer: LoopRes
 
-LoopRes is Lai’s main architecture. It supports full-weight CPT, SFT and unquantized evaluation on CPU/CUDA, with optional two-GPU layer splitting for CUDA training. It does not support RL, quantized export, TPU or MTP. For the layer schedule and residual connections, see the [LoopRes architecture guide](docs/architecture-lab.md#loopres-design).
+LoopRes is Lai’s main architecture. It supports full-weight CPT, SFT and unquantized evaluation on CPU/CUDA, with optional two-GPU layer splitting for CUDA training. CPT/SFT can enable [recurrent MTP](docs/mtp.md). It does not support RL, quantized export or TPU. For the layer schedule and residual connections, see the [LoopRes architecture guide](docs/architecture-lab.md#loopres-design).
 
 Compare real Dense and LoopRes generation with `./lai bench-generate --device cuda` (TTFT and decode included). See the [Kaggle benchmark recipe](docs/forward-speed.zh-TW.md).
 

@@ -1,4 +1,4 @@
-"""Optional Qwen3.5 one-layer MTP auxiliary objective with official checkpoint tensors."""
+"""Qwen-native recurrent MTP with one shared pretrained decoder block."""
 from copy import deepcopy
 from pathlib import Path
 from types import MethodType
@@ -6,10 +6,11 @@ from types import MethodType
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
+
+from .mtp_config import DEFAULT_DEPTH, LOGIT_CHUNK
 
 PREFIX = 'mtp.'
-SCHEME = 'qwen35-next-two-v1'
-DEFAULT_WEIGHT = 0.3
 
 
 class Predictor(nn.Module):
@@ -34,14 +35,15 @@ class Predictor(nn.Module):
         self.pre_fc_norm_hidden = Qwen3_5RMSNorm(hidden, eps=config.rms_norm_eps)
         self.pre_fc_norm_embedding = Qwen3_5RMSNorm(hidden, eps=config.rms_norm_eps)
 
-    def forward(self, hidden, embedding, attention_mask, rotary):
+    def forward(self, hidden, embedding, attention_mask, rotary, hop):
         from transformers.masking_utils import create_causal_mask
 
-        # h_t plus the teacher-forced embedding e_{t+1} predicts x_{t+2}.
+        # State after hop-1 plus the teacher-forced embedding e_{t+hop}
+        # predicts x_{t+hop+1}; no input can see its own target.
         x = self.fc(torch.cat([self.pre_fc_norm_embedding(embedding),
                               self.pre_fc_norm_hidden(hidden)], dim=-1))
         seq = x.size(1)
-        pos = torch.arange(1, seq + 1, device=x.device).view(1, 1, -1).expand(4, x.size(0), -1)
+        pos = torch.arange(hop, hop + seq, device=x.device).view(1, 1, -1).expand(4, x.size(0), -1)
         text_pos, rope_pos = pos[0], pos[1:]
         mask = create_causal_mask(config=self.config, inputs_embeds=x,
                                   attention_mask=attention_mask, cache=None, position_ids=text_pos)
@@ -84,50 +86,91 @@ def load_weights(module, model, revision, dtype):
     module.load_state_dict(tensors, strict=True)
 
 
-def enable(base, model, revision, weight):
-    base.mtp = Predictor(base.config)
-    load_weights(base.mtp, model, revision, next(base.parameters()).dtype)
+def attach(base, predictor, weight, depth):
+    base.mtp = predictor
     base._lai_mtp_weight = weight
-    # The switch is confined to training's explicit objective. Normal generate/evaluate
-    # calls still use the stock CausalLM forward and never allocate MTP logits.
+    base._lai_mtp_depth = depth
+    # Only Lai's explicit training objective calls the branch. Normal generation
+    # and evaluation keep the original next-token forward path.
     base._lai_stock_forward = base.forward
     base.forward = MethodType(training_forward, base)
     return base
 
 
-def training_forward(base, *args, mtp_positions=None, **kwargs):
+def enable(base, model, revision, weight, depth=DEFAULT_DEPTH, *, load=load_weights):
+    predictor = Predictor(base.config)
+    load(predictor, model, revision, next(base.parameters()).dtype)
+    return attach(base, predictor, weight, depth)
+
+
+def projected_cross_entropy(head, hidden, labels):
+    """Recompute at most LOGIT_CHUNK rows of vocabulary logits during backward."""
+    def project(rows, targets):
+        return F.cross_entropy(head(rows).float(), targets, reduction='sum')
+
+    loss = 0.
+    parts = zip(hidden.flatten(0, 1).split(LOGIT_CHUNK),
+                labels.flatten().split(LOGIT_CHUNK), strict=True)
+    for rows, targets in parts:
+        loss = loss + checkpoint(project, rows, targets, use_reentrant=False, preserve_rng_state=False)
+    return loss
+
+
+def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main_labels=None, **kwargs):
     if mtp_positions is None:
         return base._lai_stock_forward(*args, **kwargs)
     if args or kwargs.get('use_cache') is not False:
         raise ValueError('MTP training requires an explicit cache-free batch')
-    ids = kwargs['input_ids']
-    mask = kwargs['attention_mask']
-    positions = kwargs['logits_to_keep']
+    depth = base._lai_mtp_depth
+    if len(mtp_positions) != depth or (mtp_main_labels is not None and
+                                       (mtp_targets is None or len(mtp_targets) != depth)):
+        raise ValueError('MTP inputs must cover the configured auxiliary horizons')
+    ids, mask = kwargs['input_ids'], kwargs['attention_mask']
     hidden = base.model(input_ids=ids, attention_mask=mask, use_cache=False).last_hidden_state
-    batch = torch.arange(ids.size(0), device=ids.device)[:, None]
-    logits = base.lm_head(hidden[batch, positions])
-    # For singleton examples append a dummy column so every DDP rank follows an
-    # identical graph, even when the auxiliary labels are all ignored.
-    if ids.size(1) < 2:
-        ids = F.pad(ids, (0, 1))
-        mask = F.pad(mask, (0, 1))
-        hidden = F.pad(hidden, (0, 0, 0, 1))
-    auxiliary = base.mtp(hidden[:, :-1], base.model.embed_tokens(ids[:, 1:]),
-                         mask[:, 1:], base.model.rotary_emb)
-    return logits, base.lm_head(auxiliary[batch, mtp_positions])
+    batch = torch.arange(ids.size(0), device=hidden.device)[:, None]
+    main = hidden[batch, kwargs['logits_to_keep']]
+    head = base.lm_head
+    training_loss = mtp_main_labels is not None
+    primary = projected_cross_entropy(head, main, mtp_main_labels) if training_loss else head(main)
+    auxiliary, logits = 0., []
+
+    # Every rank executes every hop even if its examples have no valid targets
+    # there. One valid dummy key avoids an all-masked attention row for short
+    # sequences; its target is still ignored and its gradient remains zero.
+    pad = max(0, depth + 1 - ids.size(1))
+    if pad:
+        ids, mask = F.pad(ids, (0, pad)), F.pad(mask, (0, pad))
+        hidden = F.pad(hidden, (0, 0, 0, pad))
+    embedding = base.model.embed_tokens(ids)
+    rotary = base.model.rotary_emb
+    for hop, positions in enumerate(mtp_positions, 1):
+        step_mask = mask[:, hop:].clone()
+        step_mask[:, 0] = 1
+        step_args = (hidden[:, :-1], embedding[:, hop:], step_mask, rotary, hop)
+        hidden = checkpoint(base.mtp, *step_args, use_reentrant=False) if training_loss else base.mtp(*step_args)
+        selected = hidden[batch, positions]
+        if training_loss:
+            auxiliary = auxiliary + projected_cross_entropy(head, selected, mtp_targets[hop - 1])
+        else:
+            logits.append(head(selected))
+    if training_loss:
+        return primary + (base._lai_mtp_weight / depth) * auxiliary
+    return primary, tuple(logits)
 
 
-def positions_and_labels(inputs, labels):
-    """For an answer label at t+2, use the preceding target's NTP position t.
-
-    The first answer token has no auxiliary loss; EOS does, unless it is the
-    only supervised token. No prompt/history/padding token is ever a target.
-    """
-    positions = inputs['logits_to_keep'][:, :-1].clamp_max(max(0, inputs['input_ids'].size(1) - 2))
-    target = labels[:, 1:]
-    if target.size(1) == 0:
-        positions = inputs['logits_to_keep'][:, :1].clone().zero_()
-        target = labels[:, :1].clone().fill_(-100)
-    # A padded final example can have an otherwise legal position for an ignored
-    # label. Projection at that point is harmless since CE uses ignore_index.
-    return positions, target
+def positions_and_labels(inputs, labels, depth):
+    """Build aligned targets for each hop inside the supervised contiguous span."""
+    ntp = inputs['logits_to_keep']
+    positions, targets = [], []
+    for hop in range(1, depth + 1):
+        if labels.size(1) <= hop:
+            positions.append(torch.zeros_like(ntp[:, :1]))
+            targets.append(torch.full_like(labels[:, :1], -100))
+            continue
+        anchor = ntp[:, :-hop]
+        target = labels[:, hop:]
+        valid = ((labels[:, :-hop] != -100) & (target != -100) &
+                 (ntp[:, hop:] - anchor == hop))
+        positions.append(anchor.masked_fill(~valid, 0).clamp_max(max(0, inputs['input_ids'].size(1) - hop - 1)))
+        targets.append(target.masked_fill(~valid, -100))
+    return tuple(positions), tuple(targets)

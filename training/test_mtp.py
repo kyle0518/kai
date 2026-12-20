@@ -13,6 +13,7 @@ class MTPTests(unittest.TestCase):
         import subprocess
         import sys
         import torch
+        from unittest.mock import patch
         from safetensors.torch import load_file, save_file
         from training import qwen, mtp, train
         from training.test_sft import tiny_model
@@ -37,16 +38,24 @@ class MTPTests(unittest.TestCase):
             initial.eval()
             e1 = train.Example([1, 8], [10, 13, 11, 2])
             e2 = train.Example([1, 8], [10, 20, 11, 2])
-            inputs, labels = train.collate([e1, e2], 0, torch.device('cpu'))
-            pos, aux_labels = mtp.positions_and_labels(inputs, labels)
-            self.assertEqual(aux_labels.tolist(), [[13, 11, 2], [20, 11, 2]])
-            a, b = initial(**inputs, mtp_positions=pos)
+            e3 = train.Example([1, 8], [10, 13, 22, 2])
+            inputs, labels = train.collate([e1, e2, e3], 0, torch.device('cpu'))
+            pos, aux_labels = mtp.positions_and_labels(inputs, labels, 2)
+            self.assertEqual(aux_labels[0].tolist(), [[13, 11, 2], [20, 11, 2], [13, 22, 2]])
+            self.assertEqual(aux_labels[1].tolist(), [[11, 2], [11, 2], [22, 2]])
+            a, (b, c) = initial(**inputs, mtp_positions=pos)
             torch.testing.assert_close(b[0, 0], b[1, 0])
+            torch.testing.assert_close(c[0, 0], c[2, 0])
             self.assertFalse(torch.equal(b[0, 1], b[1, 1]))
+            self.assertFalse(torch.equal(c[0, 0], c[1, 0]))
             torch.testing.assert_close(a, initial(**inputs).logits, atol=0, rtol=0)
             initial.train()
-            loss = train.loss_sum(initial, [e1, e2], 0, torch.device('cpu'))
-            loss.backward()
+            expected = train.cross_entropy_sum(a, labels) + .15 * (
+                train.cross_entropy_sum(b, aux_labels[0]) + train.cross_entropy_sum(c, aux_labels[1]))
+            with patch.object(mtp, 'LOGIT_CHUNK', 2):
+                loss = train.loss_sum(initial, [e1, e2, e3], 0, torch.device('cpu'))
+                torch.testing.assert_close(loss, expected)
+                loss.backward()
             self.assertTrue(all(p.grad is not None for p in initial.mtp.parameters()))
             self.assertGreater(initial.mtp.fc.weight.grad.abs().sum().item(), 0.)
             initial.zero_grad()
@@ -74,6 +83,8 @@ class MTPTests(unittest.TestCase):
                     '--mtp', '--resume', 'one/checkpoint.pt', '--max-steps', '2', *base)
             command('train', 'sft', '--data', 'dialogs', '--init-full', 'cpt', '--output', 'bad',
                     '--no-mtp', '--resume', 'one/checkpoint.pt', '--max-steps', '2', *base, success=False)
+            command('train', 'sft', '--data', 'dialogs', '--init-full', 'cpt', '--output', 'bad-depth',
+                    '--mtp', '--mtp-depth','1','--resume','one/checkpoint.pt','--max-steps','2', *base, success=False)
             command('train', 'sft', '--data', 'dialogs', '--init-full', 'cpt', '--output', 'off',
                     '--no-mtp', '--max-steps', '1', *base)
             command('train', 'qat', '--data', 'dialogs', '--init-full', 'off', '--output', 'qat',
@@ -84,6 +95,7 @@ class MTPTests(unittest.TestCase):
 
             one = ckpt('one')
             self.assertEqual(one['signature']['mtp']['weight'], .3)
+            self.assertEqual(one['signature']['mtp']['depth'], 2)
             self.assertTrue(all(k in one['full'] for k in params))
             self.assertFalse(torch.equal(one['full']['mtp.fc.weight'], params['mtp.fc.weight']))
             torch.testing.assert_close(ckpt('two')['full'], ckpt('resume')['full'], atol=0, rtol=0)
@@ -98,7 +110,7 @@ class MTPTests(unittest.TestCase):
                 # The hosted CI runner has Gloo sockets, unlike the restricted Dot.
                 # Exercise MTP through the real distributed wrapper on two ranks.
                 command('train', 'sft', '--data', 'dialogs', '--init-full', 'cpt',
-                        '--output', 'ddp', '--mtp', '--nproc', '2', '--max-steps', '1', *base)
+                        '--output', 'ddp', '--mtp', '--parallelism', 'ddp', '--nproc', '2', '--max-steps', '1', *base)
                 command('train', 'sft', '--data', 'dialogs', '--init-full', 'cpt',
                         '--output', 'serial', '--mtp', '--max-steps', '1',
                         *base[:-1], '2')
@@ -115,3 +127,55 @@ class MTPTests(unittest.TestCase):
             full.initialize(stock, root/'one', parent)
             for key, value in full.weights(stock).items():
                 torch.testing.assert_close(value, one['full'][key], atol=0, rtol=0)
+
+
+    def test_loopres_trains_and_fsdp2_can_resume_recurrent_mtp(self):
+        import json
+        import subprocess
+        import sys
+
+        import torch
+        from safetensors.torch import load_file, save_file
+        from . import mtp, qwen
+        from .test_sft import tiny_model
+
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 'tiny'
+            tiny_model(src, (('linear_attention',) * 3 + ('full_attention',)) * 6)
+            config_path = src / 'config.json'
+            cfg = json.loads(config_path.read_text())
+            cfg['text_config'].update(mtp_num_hidden_layers=1, mtp_use_dedicated_embeddings=False)
+            config_path.write_text(json.dumps(cfg))
+            native = mtp.Predictor(qwen.load_model(str(src), dtype=torch.float32).config)
+            tensors = {f'mtp.{k}': v.contiguous() for k, v in native.state_dict().items()}
+            shard = next(src.glob('*.safetensors'))
+            save_file({**load_file(shard), **tensors}, shard, metadata={'format': 'pt'})
+            launch = [sys.executable, str(Path(__file__).resolve().parents[1] / 'lai')]
+
+            def command(*args):
+                completed = subprocess.run([*launch, *args], cwd=root,
+                    env={**os.environ, 'HF_HUB_OFFLINE': '1', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'},
+                    text=True, capture_output=True, timeout=135)
+                self.assertEqual(completed.returncode, 0, (completed.stdout + completed.stderr)[-7500:])
+
+            command('prepare', 'cpt', '--smoke', '--output', 'books')
+            base = ['train','cpt','--model','tiny','--device','cpu','--data','books','--architecture','loopres',
+                    '--max-length','24','--validation-windows','2','--gradient-accumulation','1',
+                    '--mtp','--mtp-depth','3','--no-hf-upload','--no-wandb']
+
+            def read(run):
+                return torch.load(root / run / 'checkpoint.pt', weights_only=True, map_location='cpu')
+
+            command(*base, '--max-steps','1','--output','loop')
+            serial = read('loop')
+            self.assertEqual(serial['signature']['mtp']['depth'], 3)
+            self.assertEqual(serial['signature']['architecture']['architecture'], 'loopres')
+            self.assertFalse(torch.equal(serial['full']['mtp.fc.weight'], tensors['mtp.fc.weight']))
+            if os.getenv('GITHUB_ACTIONS') == 'true' or os.getenv('LAI_TEST_MTP_DDP') == '1':
+                fsdp = [*base, '--parallelism','fsdp2','--nproc','2','--optimizer','adafactor']
+                command(*fsdp, '--max-steps','1','--output','fsdp-one')
+                command(*fsdp, '--max-steps','2','--output','fsdp-two')
+                command(*fsdp, '--max-steps','2','--output','fsdp-resumed','--resume','fsdp-one/checkpoint.pt')
+                self.assertEqual(read('fsdp-two')['signature']['distribution'], 'fsdp2')
+                torch.testing.assert_close(read('fsdp-two')['full'], read('fsdp-resumed')['full'], atol=0, rtol=0)

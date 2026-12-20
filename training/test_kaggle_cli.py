@@ -167,6 +167,13 @@ class BuildTests(unittest.TestCase):
         self.assertNotIn(NOTEBOOK_PREFIX, out.getvalue())
         self.assertFalse(captured[0].parent.exists())
 
+    def test_kaggle_notebook_preserves_mtp_depth_and_weight(self):
+        self.build('--mtp', '--mtp-depth', '3', '--mtp-weight', '.15')
+        job = self.read('lai-plan.json')['job']
+        self.assertEqual((job['mtp'], job['mtp_depth'], job['mtp_weight']), (True, 3, .15))
+        with self.assertRaises(SystemExit):
+            self.build('--mtp', '--device', 'tpu')
+
     def test_fresh_train_requires_explicit_hub_model(self):
         fresh = ('--mode', 'train', '--from-dataset', 'testuser/reviewed')
         with self.assertRaises(SystemExit):

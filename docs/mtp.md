@@ -1,23 +1,27 @@
-# Multi-token prediction (MTP)
+# Recurrent multi-token prediction (MTP)
 
-[Home](../README.md) · **English** · [繁體中文](mtp.zh-TW.md) · [Training stages](training-stages.md)
+Lai previously used its native Qwen3.5 MTP block once, to predict the token at `t+2`. The [Qwen3.5-2B model card](https://huggingface.co/Qwen/Qwen3.5-2B) describes multi-step MTP, and its [config](https://huggingface.co/Qwen/Qwen3.5-2B/blob/main/config.json) provides one physical MTP layer. [vLLM's Qwen3.5 implementation](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/qwen3_5_mtp.py) selects the block by draft step modulo block count. Lai now trains the same block recurrently rather than allocating a second set of weights. [DeepSeek-V3](https://arxiv.org/html/2412.19437v2#S4.SS2) used one extra training prediction; a short horizon is a valid design, not a limit of MTP.
 
-The default remains text-only next-token training. Enable the pretrained auxiliary predictor explicitly on a full-parameter CPT, SFT, or QAT run:
-
-```bash
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-mtp --mtp --mtp-weight 0.3
-./lai train sft --data data/sft --output runs/sft-mtp --init-full runs/cpt-mtp --mtp
-./lai smoke --mtp --output runs/mtp-smoke
+```text
+Text backbone h[t]  ── tied LM head ──> x[t+1] (primary loss)
+h[t] + embedding(x[t+1]) ── shared MTP ──> s1 ── tied LM head ──> x[t+2]
+s1   + embedding(x[t+2]) ── same MTP ────> s2 ── tied LM head ──> x[t+3]
 ```
 
-`--mtp` and `--no-mtp` are the two settings of the same switch. Omitting both leaves it off. `--no-mtp` makes that choice explicit in a script or experiment configuration. A new stage can choose differently; exact checkpoint resume requires the same setting and, when enabled, the same `--mtp-weight`. With MTP enabled the checkpoint contains the trained branch. A new enabled stage whose parent omitted MTP initializes the branch from the **official pretrained weights**, not random parameters. When disabled, only the main text weights are loaded and trained.
+Each step sees only its prefix and the previous true token. The target token is never an input at that prediction position. CPT never crosses a document/window boundary; SFT only scores the final supervised answer and its terminator. Lai takes the mean of the auxiliary loss sums at the chosen depths, multiplies it by `--mtp-weight`, and adds the primary loss, using the same global primary token count. The block and vocabulary loss are recomputed during backward; the tied head projects at most 128 target rows at a time. Extra steps cost compute, not extra block weights.
 
-The pinned 2B checkpoint has 15 BF16 `mtp.*` tensors (60,828,160 parameters, excluding the shared embeddings and output head). Their names and shapes were checked against the published safetensors header. The implementation loads these official auxiliary weights, shares the original token embedding and LM head, and uses the one additional full-attention layer. For the token at t, MTP combines the trunk hidden state at t and the teacher-forced embedding at t+1 to predict t+2. It uses causal attention at shifted positions. CPT and answer-only SFT use the existing target mask; the first supervised target is excluded from the auxiliary loss, and neither prompt/history nor padding contributes. The joint training objective is
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--mtp` / `--no-mtp` | Off | Train the pretrained branch, or train just the text backbone. |
+| `--mtp-depth` | `2` when enabled | Number of extra steps, not the number of layers. `1` adds `t+2`, `2` adds through `t+3`, and `3` adds through `t+4`. |
+| `--mtp-weight` | `0.3` | Weight for the mean auxiliary loss. This is a Lai starting value, not an optimum established for your dataset. |
 
-`(sum(NTP cross-entropy) + mtp_weight × sum(MTP cross-entropy)) / NTP supervised tokens`.
+```bash
+./lai plan cpt --data data/cpt --mtp --mtp-depth 2
+```
 
-The denominator is identical across microbatches and DDP ranks; the reported training loss includes the auxiliary loss; validation loss remains ordinary next-token cross-entropy for direct comparison. The coefficient 0.3 is a configurable starting point, not a claimed optimal or official Qwen value.
+Supports Dense and LoopRes full CPT/SFT on CPU/CUDA, including DDP, serial CUDA model splitting and FSDP2. Dense full QAT can still use MTP. MP pipeline, TPU, adapters and RL do not use this path. Without MTP, ordinary training is unchanged.
 
-CPU/CUDA full-parameter CPT/SFT/QAT are supported. MTP is not implemented for adapter-only optimization, TPU, or RL policy updates. In QAT the auxiliary branch is not fake-quantized since ordinary GGUF export omits it. Evaluation and GGUF CPU export use only the updated text trunk: training MTP does not automatically enable speculative decoding. Training with MTP requires extra compute and memory.
+The checkpoint stores the trained MTP tensors. A new stage can enable MTP, disable it, or change depth with `--init-full`; enabling it after a stage without MTP starts from the official branch weights. Exact `--resume` requires the same MTP scheme, flag, depth, and weight. To resume a previous one-step Lai checkpoint, use the source revision that wrote it; an eligible stage transfer can reuse the weights under the new objective.
 
-References: [Qwen3.5-2B config and weight index](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc), [vLLM Qwen3.5 predictor structure](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/qwen3_5_mtp.py), [DeepSeek-V3 multi-token prediction objective](https://arxiv.org/abs/2412.19437).
+Lai's ordinary generation and quantized export still use the main head only. This change is not speculative decoding, and no speed or quality gains have been measured on the real 2B run.

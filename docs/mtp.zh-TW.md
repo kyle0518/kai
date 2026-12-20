@@ -1,38 +1,27 @@
-# 多 token 預測（MTP）
+# 遞迴多 token 預測（MTP）
 
-[首頁](../README.zh-TW.md) · [English](mtp.md) · **繁體中文** · [訓練指南](training-stages.zh-TW.md)
+Lai 原本只使用 Qwen3.5 的 MTP block 一次，所以真的只多算 **第 2 個未來 token** 的 loss。但 [Qwen3.5-2B 官方模型卡](https://huggingface.co/Qwen/Qwen3.5-2B) 說 MTP 做過多步訓練，而[模型設定](https://huggingface.co/Qwen/Qwen3.5-2B/blob/main/config.json)只附一個實體 MTP 層。[vLLM 的 Qwen3.5 實作](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/qwen3_5_mtp.py)會按草稿步數循環選層。新版 Lai 改成**重用同一個原廠 block**，不為每一步複製權重。[DeepSeek-V3](https://arxiv.org/html/2412.19437v2#S4.SS2)的正式訓練也是只多預測一步；短不是做錯，而是原本只選了這個深度。
 
-一般正文／對話訓練會預測下一個 token。開啟 MTP 時，Lai 仍照常訓練文字主幹，多訓練 Qwen3.5 的一個輔助分支，讓它也學著預測**下下個 token**。這是額外的訓練目標，不是改成只做 MTP。
-
-## 開關和權重怎麼選
-
-| 參數 | 預設值 | 怎麼改 |
-| --- | --- | --- |
-| `--mtp`／`--no-mtp` | 關閉，只訓練文字主幹 | 用 `--mtp` 載入並共同訓練 Qwen3.5 的輔助分支；用 `--no-mtp` 在腳本或實驗設定中明確指定關閉。 |
-| `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。權重須是正數；`0.3` 是 Lai 的預設起點，不是 Qwen 公布的最佳值。 |
-
-下面是用同一份語料跑兩種設定的例子。選其中一條即可；若要比較，請用不同的輸出目錄。
-
-```bash
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt --no-mtp
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-mtp --mtp --mtp-weight 0.3
+```text
+主幹 h[t]   ─── 共用 LM head ──> x[t+1]（主 loss）
+h[t] + x[t+1] 的 embedding ── 共用 MTP ──> s1 ── LM head ──> x[t+2]
+s1   + x[t+2] 的 embedding ── 同一個 MTP ─> s2 ── LM head ──> x[t+3]
 ```
 
-建議第一輪先用預設關閉，除非你有明確理由要保留這個輔助目標。MTP 會多用一些運算與記憶體，Lai 尚未用繁中資料證明開啟後對話品質會更好。
+每跳只給當時已知的前綴與上一個真實 token，不會把答案本身餵給該預測。CPT 不跨文件或視窗；SFT 只對最後一則受監督回答與結束 token 算 loss。各跳的輔助 loss 加總後取平均，再乘上 `--mtp-weight` 加到主 loss，以相同的全域主目標 token 數正規化。反向重算 MTP block 和詞表 loss；共享 LM head 每批最多投影 128 個目標位置。多一跳會多算，但不多存一套 block 權重。
 
-## 續跑或換訓練階段
+| 參數 | 預設 | 作用 |
+| --- | --- | --- |
+| `--mtp`／`--no-mtp` | 關閉 | 訓練原廠 MTP 分支，或只訓練文字主幹。 |
+| `--mtp-depth` | 開啟時 `2` | 額外預測的步數，不是層數。`1` 只加第 2 個；`2` 預測到第 3 個；`3` 到第 4 個。 |
+| `--mtp-weight` | `0.3` | 輔助 loss 平均的權重。是 Lai 的起點，不是針對你的資料實測的最佳值。 |
 
-- **用 `--resume` 續跑同一階段**：保持開關一致；原本開啟時，`--mtp-weight` 也要一致。
-- **用 `--init-full` 進入下一階段**：可以重新選擇。兩階段都開就接續已訓練的 MTP；前一階段關閉、這一階段開啟時，從 Qwen 官方權重載入分支，不會隨機初始化；這一階段關閉時只載入文字主幹。
+```bash
+./lai plan cpt --data data/cpt --mtp --mtp-depth 2
+```
 
-## Lai 怎麼算 MTP
+支援 CPU／CUDA 的 Dense、LoopRes 全量 CPT/SFT，CUDA／CPU 可用 DDP、FSDP2，CUDA 雙卡分層請用串行 MP。Dense 全量 QAT 仍可用。MP pipeline、TPU、adapter、RL 不走這個分支。不開 MTP 時，既有訓練方式不變。
 
-Qwen3.5-2B 原始 checkpoint 裡有一層額外的完整注意力，以及與文字主幹共用的詞嵌入與輸出頭。MTP 用主幹在位置 `t` 的表示，加上訓練資料中位置 `t+1` 的真實 token 嵌入，預測位置 `t+2`。Lai 載入原始 checkpoint 中 15 個 `mtp.*` 張量，新增 60,828,160 個分支參數（不計共用參數）。
+Checkpoint 會存訓練後的分支。跨階段用 `--init-full` 可切換開關或深度；前一階段沒用 MTP 時，從原廠權重載入分支。同階段 `--resume` 必須維持 MTP 版本、開關、深度、權重一致。若要精確接上 Lai 舊版單步 MTP，請用原本寫出 checkpoint 的程式版本；符合條件的跨階段移轉仍可用舊分支權重。
 
-訓練把「所有下一 token 的損失」加上「所有 MTP token 的損失乘以權重」，最後除以本次更新中有監督的下一 token 數。CPT 不跨文件視窗建立輔助目標；SFT／QAT 不把提示詞、歷史回答或 padding 當成 MTP 答案。每段的第一個監督 token 只計原本的下一 token 損失。訓練 loss 會包含啟用的 MTP 損失；驗證 loss 則仍只算下一 token，方便對照。
-
-## 能用在哪裡
-
-支援 CPU／CUDA 全量 CPT、SFT 和 QAT。不支援 LoRA／rsLoRA、TPU 或 RL。做 QAT 時，輔助分支不做假量化。Lai 的一般評估和 GGUF 匯出只用文字主幹，**開啟 MTP 不會自動加快 CPU 推論**，也不會在一般 GGUF 裡保留 MTP 分支。
-
-參考：[Qwen3.5-2B 官方權重](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc) · [vLLM 的 Qwen3.5 MTP 實作](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/qwen3_5_mtp.py) · [DeepSeek-V3 的 MTP 訓練目標](https://arxiv.org/abs/2412.19437)
+目前一般生成和量化匯出仍只用主頭，這一版沒有接 speculative decoding；還沒有在正式 2B 訓練量到品質提升或速度。
