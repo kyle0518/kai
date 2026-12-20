@@ -2,7 +2,7 @@
 
 [Home](../README.md) · **English** · [繁體中文](environment.zh-TW.md)
 
-Install [uv as shown in the README](../README.md#1-set-up-the-environment), then run this from the Lai checkout in Bash. The host needs a visible NVIDIA GPU; a preinstalled Python, CUDA toolkit, or Docker is not required.
+Install [uv as shown in the README](../README.md#1-set-up-the-environment), then run this from the Lai checkout in Bash. The host needs a visible NVIDIA GPU. Setup installs Python if needed. If no compatible causal-conv1d wheel is published, use a matching prebuilt wheel or install a CUDA toolkit with `nvcc` for the source build.
 
 ```bash
 bash training/setup-uv.sh && source .venv/bin/activate && ./lai doctor
@@ -12,9 +12,9 @@ The script creates a local Python 3.12 environment and uses a published PyTorch 
 
 - **Wrong Python:** `./lai doctor` prints the interpreter path. After activation it should be in `.venv/bin` and report Python 3.12. In a new shell, run `source .venv/bin/activate` again. If your notebook runs each command in its own shell, use `.venv/bin/python lai doctor` directly.
 - **Old or broken `.venv`:** move it aside with `mv .venv .venv-old`, then rerun setup. Setup leaves the system Python and PyTorch alone.
-- **Already have a separate CUDA environment?** Activate that environment and run `python -m training.cli setup` from the checkout to install the training libraries without replacing its PyTorch. This alternative requires Python 3.11 or newer and working pip; it is not an extra step after the standard uv setup.
+- **Already have a separate CUDA environment?** Activate that environment and run `./lai setup` from the checkout to install the training libraries without replacing its PyTorch. This alternative requires Python 3.11 or newer and working pip; it is not an extra step after the standard uv setup.
 - **CPU-only development:** run `bash training/setup-uv.sh --cpu`, activate `.venv`, and use `./lai --help` or the offline tests. `./lai doctor` still requires a GPU.
 
-GPU training uses native PyTorch SDPA for full attention. See [CUDA training acceleration](attention.md) for optional Gated DeltaNet kernels. The checkout is the command-line application; no editable package install is needed.
+GPU training uses native PyTorch SDPA for full attention. See [CUDA training acceleration](attention.md) for the required Gated DeltaNet packages and how to reuse a prebuilt wheel. The checkout is the command-line application; no editable package install is needed.
 
 Use `./lai` for new runs. Previously prepared datasets and checkpoints stay on disk; use the original checkout for them or prepare a new dataset and start a new run.

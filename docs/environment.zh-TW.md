@@ -2,7 +2,7 @@
 
 [首頁](../README.zh-TW.md) · [English](environment.md) · **繁體中文**
 
-先照 [README 安裝 uv](../README.zh-TW.md#1-安裝環境)，再到 Lai 目錄的 Bash 終端機執行下列指令。主機要能看見 NVIDIA GPU；不必事先安裝 Python、CUDA toolkit 或 Docker。
+先照 [README 安裝 uv](../README.zh-TW.md#1-安裝環境)，再到 Lai 目錄的 Bash 終端機執行下列指令。主機要能看見 NVIDIA GPU；安裝時可自動備妥 Python。若沒有相容的 causal-conv1d 官方 wheel，可使用相符的預編譯 wheel；如要從原始碼編譯，需要含 `nvcc` 的 CUDA 工具組。
 
 ```bash
 bash training/setup-uv.sh && source .venv/bin/activate && ./lai doctor
@@ -12,9 +12,9 @@ bash training/setup-uv.sh && source .venv/bin/activate && ./lai doctor
 
 - **用了錯的 Python：** `./lai doctor` 會印出 Python 路徑。啟用後應指向 `.venv/bin`，版本為 3.12。開新終端機就再跑 `source .venv/bin/activate`。若筆記本每行指令都另開 shell，可直接執行 `.venv/bin/python lai doctor`。
 - **舊或已損壞的 `.venv`：** 用 `mv .venv .venv-old` 保留舊目錄，再重新安裝。不會替換系統的 Python 或 PyTorch。
-- **另外已有可用的 CUDA 環境：** 啟用該環境後，在 Lai 專案內用 `python -m training.cli setup` 安裝訓練套件，不替換已有的 PyTorch。這個替代方式需要 Python 3.11 以上與可用的 pip；使用標準 uv 流程後不需要再執行。
+- **另外已有可用的 CUDA 環境：** 啟用該環境後，在 Lai 專案內用 `./lai setup` 安裝訓練套件，不替換已有的 PyTorch。這個替代方式需要 Python 3.11 以上與可用的 pip；使用標準 uv 流程後不需要再執行。
 - **只在 CPU 開發：** 使用 `bash training/setup-uv.sh --cpu`，啟用 `.venv` 後可跑 `./lai --help` 或離線測試；`./lai doctor` 仍會要求 GPU。
 
-GPU 訓練的完整注意力使用 PyTorch 內建的 SDPA。選用的 Gated DeltaNet 核心請見 [CUDA 訓練加速](attention.zh-TW.md)。這份 checkout 本身就是命令列工具，不必額外安裝成 Python 套件。
+GPU 訓練的完整注意力使用 PyTorch 內建的 SDPA。Gated DeltaNet 必裝套件及預編譯方式，見 [CUDA 訓練加速](attention.zh-TW.md)。這份 checkout 本身就是命令列工具，不必額外安裝成 Python 套件。
 
 新訓練使用 `./lai`。原有資料與 checkpoint 不會被修改；若要使用舊檔，請用產生它們的 Git 版本，或重新準備資料並開新的訓練。

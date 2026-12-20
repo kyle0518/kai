@@ -1,0 +1,68 @@
+# Lai 命令參考
+
+[首頁](../README.zh-TW.md) · [English](cli-reference.md) · **繁體中文**
+
+下表整理常用選項。完整旗標與當前預設值可用 `./lai --help`、`./lai plan --help` 或 `./lai train cpt --help` 查看。
+
+<a id="plan"></a>
+## 規劃：`./lai plan`
+
+規劃工具會按目前 GPU 選擇配置；有明確指定的優化器、精度、視窗或多卡模式就保留。見[單卡、多卡與短測](multi-gpu.zh-TW.md#plan-before-training)。
+
+| 參數 | 預設值 | 用途 |
+| --- | --- | --- |
+| `cpt` 或 `sft` | `cpt` | 選擇要新開的全量訓練階段。做 CPT 可省略。 |
+| `--data DIR` | `data/cpt` 或 `data/sft` | 把已準備好的資料路徑填進建議指令；工具不讀取該目錄。 |
+| `--output DIR` | `runs/cpt-01` 或 `runs/sft-01` | 未指定時依序找未使用的編號。有指定就保留該路徑；若已存在，會請你換一個。 |
+| `--model MODEL` | 固定版 `Qwen/Qwen3.5-2B`（指令版） | 要從 Base 起跑可指定 `Qwen/Qwen3.5-2B-Base`，也可選其他相容的 Qwen3.5 Hub 模型或本機權重。 |
+| `--revision REF` | 內建 Qwen 模型自動用固定 commit | 需要改指定版本時才填 Hub commit、標籤或分支。內建模型與本機權重不用填。 |
+| `--architecture {loopres,dense}` | `loopres` | 選所要估算的模型架構。 |
+| `--optimizer {auto,adafactor,adamw,muon}` | `auto` | 同一配置放得下時，CPT 在原生 BF16 卡上偏好 Muon，SFT 偏好 AdamW；顯存吃緊時可選 Adafactor。指定名稱就固定。 |
+| `--mixed-precision {auto,bf16,fp16,off}` | `auto` | 有原生 BF16 優先使用。沒有就先估 FP32；CPT 只有在較穩健的配置都放不下時才建議 FP16 並警告。SFT 要手動選 FP16。 |
+| `--tf32 {auto,on,off}` | `auto` | 選用的顯卡支援時，預設允許適用的 FP32 運算用 TF32；與混合精度獨立。 |
+| `--goal {fit,throughput}` | `fit` | **`fit`：** 不確定設定跑不跑得動，或想少用 GPU，先用這個。**`throughput`：** 有多張可用的卡、想縮短長訓練時用；若至少兩張相容的卡各自放得下一份完整訓練副本，就優先用 DDP。 |
+| `--parallelism MODE` | 不設定則自動選擇 | 指定後只評估 `ddp`、`fsdp2`、`mp` 或 `mp-pipeline` 中選的那個。 |
+| `--max-length N` | 先試 `2048` tokens | 只有沒指定時才會嘗試縮短。 |
+| `--batch-size N` | 每卡 `1` 筆 | 每張卡每批處理的樣本數。 |
+| `--no-benchmark` | 關閉 | 只估算顯存，不做 MP／FSDP2 合成短測。 |
+| `--details` | 關閉 | 顯示顯存估算、各候選配置與測試診斷。 |
+| `--json` | 關閉 | 輸出機器可讀的 JSON，而非一般文字。 |
+| `-h`／`--help` | 關閉 | 只顯示說明，不探測 GPU。 |
+
+<a id="train"></a>
+## 訓練：`./lai train`
+
+要開始新的全量 CPT／SFT，可用 `plan` 給的指令；手動執行時請明確指定底模和未使用的輸出路徑。接上一階段或續訓時，請保留原本的模型來源。
+
+| 常用參數 | 預設值 | 怎麼改 |
+| --- | --- | --- |
+| `--model MODEL` | 無；新訓練必填 | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。從 checkpoint 或上一階段接續時不必填。 |
+| `--revision REF` | 內建 Qwen 模型自動用固定 commit | `Qwen/Qwen3.5-2B-Base`、`Qwen/Qwen3.5-2B` 和本機權重不用填。要改用別的版本或另選 Hub 模型時再填。續訓沿用已記錄的版本。 |
+| `--resume CHECKPOINT_OR_REPO` | 不設定 | `--resume runs/cpt-01/checkpoint.pt` 或 `--resume OWNER/PRIVATE_MODEL_REPO` 用已記錄的模型版本接續**同一階段**和優化器狀態。沿用原設定。若 `--output` 已存在，這次續跑會寫入新的 `resume-NNNN/` 子目錄。 |
+| `--init-full RUN_DIR` | 不設定 | `./lai train sft … --init-full runs/cpt-01` 用 CPT 權重和原底模版本開始**新階段**，優化器重新初始化。 |
+| `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |
+| `--max-steps` | 不設定，沒有步數上限 | `--max-steps 2000` 最多累計更新 2,000 次；輪數先跑完就先停。 |
+| `--max-length` | `2048` tokens | `--max-length 1024` 可縮短視窗。[SFT／QAT](training-stages.zh-TW.md#sft) 的上限包含對話歷史和最後回答。 |
+| `--attention-backend` | `auto`（CUDA 用 SDPA） | 用 `--attention-backend eager` 切回一般實作；DeltaNet 會檢查[CUDA 核心](attention.zh-TW.md#delta-net)是否可用。 |
+| `--batch-size` | 每卡 `1` 筆 | `--batch-size 2` 每卡一次處理兩筆。 |
+| `--gradient-accumulation` | 累積 `16` 批 | `--gradient-accumulation 32` 會把每次更新累積的批次加倍，不必增加每卡 batch。 |
+| `--optimizer` | 全量用 `adafactor` | 可改 `--optimizer muon` 或 `--optimizer adamw`。見[優化器怎麼選](optimizers.zh-TW.md)。 |
+| `--mixed-precision`、`--tf32` | 省略時保留原行為 | 照抄 `plan` 給的設定。要使用 FP32 且不用 TF32，就同時加 `--mixed-precision off --tf32 off`。 |
+| `--learning-rate` | 全量 CPT：Adafactor 相對步長上限 `3e-4`；Muon／AdamW `2e-5` | 例如 `--optimizer adamw --learning-rate 1e-5`。見[各階段預設](optimizers.zh-TW.md#learning-rate)。 |
+| `--save-every` | 每 `50` 次權重更新 | `--save-every 100` 改為每 100 次更新存一次。訓練結束仍會存。 |
+| `--mtp`／`--no-mtp` | 關閉 | 重用原廠 Qwen3.5 MTP block 做多步輔助預測。見 [MTP 設定](mtp.zh-TW.md)。 |
+| `--mtp-depth` | 額外 `2` 步 | 開啟 MTP 後可選 `1–3` 步；預設除下一個 token，還算第 2、第 3 個 token。 |
+| `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。 |
+| `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | 不指定，用單張卡 | 選 DDP、FSDP2、串行 MP 或流水線 MP。見[多卡指南](multi-gpu.zh-TW.md)。 |
+| `--nproc N` | DDP／FSDP2 預設 2 | 指定 DDP 或 FSDP2 的本機程序數量。MP 以一個程序用兩張卡。 |
+| `--hf-repo` | 用 `HF_CHECKPOINT_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
+| `--wandb-project PROJECT` | 新訓練用 `WANDB_PROJECT`；未設定則不監控 | `--wandb-project lai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
+| `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `HF_CHECKPOINT_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](time-limits.zh-TW.md)。 |
+| `--upload-buffer` | 有設限時時，取 `15m` 和總時間 `20%` 中較短者 | `--upload-buffer 20m` 會預留最後 20 分鐘存檔與上傳。 |
+
+## 訓練記錄與續跑
+
+- 每個更新的指標在輸出資料夾的 `metrics.jsonl`，結束時的驗證比較在 `summary.json`。若腳本需要機器可讀的主控台輸出，用 `--log-format json` 或 `LAI_LOG_FORMAT=json`。
+- 若 CPT 設為 2,048 tokens、每卡 1 筆、累積 16 批，視窗填滿時每張卡約處理 32K tokens／更新；以 `metrics.jsonl` 的實際數量為準。
+- [備份與續跑](time-limits.zh-TW.md#重試或續跑)說明同階段續跑、資料指紋與 Hugging Face 備份。切換到 SFT 則用 [`--init-full`](training-stages.zh-TW.md#sft)，不是 `--resume`。
+- 若要記錄曲線，見 [Weights & Biases](wandb.zh-TW.md)；測試本機環境則見 [GPU 安裝指南](environment.zh-TW.md)。

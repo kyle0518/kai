@@ -1,0 +1,68 @@
+# Lai command reference
+
+[Home](../README.md) · **English** · [繁體中文](cli-reference.zh-TW.md)
+
+These tables cover commonly used options. Use `./lai --help`, `./lai plan --help`, or `./lai train cpt --help` for the full list and current defaults.
+
+<a id="plan"></a>
+## Plan: `./lai plan`
+
+The planner picks a layout for the available GPUs and respects an explicit optimizer, precision, context length, or parallelism mode. See [single-GPU, multi-GPU, and synthetic trials](multi-gpu.md#plan-before-training).
+
+| Option | Default | What it controls |
+| --- | --- | --- |
+| `cpt` or `sft` | `cpt` | Choose a fresh full-weight training stage. You can omit `cpt`. |
+| `--data DIR` | `data/cpt` or `data/sft` | Puts the prepared data path in the generated command without opening it. |
+| `--output DIR` | `runs/cpt-01` or `runs/sft-01` | If omitted, suggests the first free numbered directory. If supplied, uses that exact path and warns if it already exists. |
+| `--model MODEL` | Pinned `Qwen/Qwen3.5-2B` (Instruct) | Specify `Qwen/Qwen3.5-2B-Base` for the base model, another compatible Qwen3.5 Hub model, or a local snapshot. |
+| `--revision REF` | Built-in Qwen models use their pinned commit | Override the pin with a Hub commit, tag, or branch. Omit for the built-in models and local snapshots. |
+| `--architecture {loopres,dense}` | `loopres` | Select the architecture to estimate. |
+| `--optimizer {auto,adafactor,adamw,muon}` | `auto` | Prefers Muon for CPT on native BF16 or AdamW for SFT when the same layout fits; can choose Adafactor to save memory. A named optimizer is fixed. |
+| `--mixed-precision {auto,bf16,fp16,off}` | `auto` | Use native BF16 when available. Otherwise prefer FP32; CPT can fall back to FP16 with a warning if needed to fit. For SFT, FP16 is opt-in. |
+| `--tf32 {auto,on,off}` | `auto` | Independently allow TF32 for eligible FP32 CUDA operations when the selected GPUs support it. |
+| `--goal {fit,throughput}` | `fit` | **`fit`:** Start here if you’re not sure the run fits or want to use fewer GPUs. **`throughput`:** Use this for a long run when multiple GPUs are available and you want to finish sooner. It prefers DDP when at least two compatible GPUs can each fit a full training replica. |
+| `--parallelism MODE` | Unset (automatic) | Only consider `ddp`, `fsdp2`, `mp`, or `mp-pipeline` when explicitly chosen. |
+| `--max-length N` | Start at `2048` tokens | Try shorter windows only if no length was specified. |
+| `--batch-size N` | `1` per GPU | Set examples per batch per device. |
+| `--no-benchmark` | Off | Estimate memory without running the synthetic MP/FSDP2 trial. |
+| `--details` | Off | Show memory estimates, candidate layouts, and trial diagnostics. |
+| `--json` | Off | Print machine-readable output instead of text. |
+| `-h` / `--help` | Off | Show help without probing GPUs. |
+
+<a id="train"></a>
+## Train: `./lai train`
+
+For a fresh full-weight CPT or SFT run, copy the planner's command. If you build the command yourself, specify a model and an unused output path. When resuming or starting from an earlier stage, keep the recorded model source.
+
+| Option | Default | How to change it |
+| --- | --- | --- |
+| `--model MODEL` | None; required for a fresh run | Pick a compatible Qwen3.5 Hub model or a local snapshot directory. Omit when continuing from a Lai checkpoint or a parent run. |
+| `--revision REF` | Built-in Qwen models use their pinned commit | Omit for `Qwen/Qwen3.5-2B-Base`, `Qwen/Qwen3.5-2B`, and local snapshots. Use it to override a pin or select a revision of another Hub model. Continuing runs inherit their pin. |
+| `--resume CHECKPOINT_OR_REPO` | Unset | `--resume runs/cpt-01/checkpoint.pt` or `--resume OWNER/PRIVATE_MODEL_REPO` resumes the **same stage and optimizer state** with the recorded model version. Use the original settings. An existing `--output` directory gets a new `resume-NNNN/` child. |
+| `--init-full RUN_DIR` | Unset | `./lai train sft … --init-full runs/cpt-01` starts a **new stage** with the prior weights and recorded base revision, but a fresh optimizer. |
+| `--epochs` | `1` full pass | `--epochs 2` runs two passes. |
+| `--max-steps` | Unset (no step cap) | `--max-steps 2000` stops at 2,000 total optimizer updates or the epoch limit, whichever comes first. |
+| `--max-length` | `2048` tokens | `--max-length 1024` uses shorter windows. For [SFT/QAT](training-stages.md#sft), the limit includes the dialogue history and final answer. |
+| `--attention-backend` | `auto` (SDPA on CUDA) | `--attention-backend eager` uses the reference full-attention path. See [CUDA training kernels](attention.md) for DeltaNet kernel checks. |
+| `--batch-size` | `1` per GPU | `--batch-size 2` processes two windows at a time per GPU. |
+| `--gradient-accumulation` | `16` batches | `--gradient-accumulation 32` doubles the number of batches per update without raising `--batch-size`. |
+| `--optimizer` | `adafactor` for full training | `--optimizer muon` or `--optimizer adamw`. See [optimizer settings](optimizers.md). |
+| `--mixed-precision`, `--tf32` | Existing behavior when omitted | Copy the planner's explicit settings. For FP32 without TF32, pass `--mixed-precision off --tf32 off`. |
+| `--learning-rate` | CPT: `3e-4` Adafactor relative cap, `2e-5` Muon/AdamW | `--optimizer adamw --learning-rate 1e-5` overrides the AdamW rate. See [defaults by stage](optimizers.md#learning-rate). |
+| `--save-every` | `50` optimizer updates | `--save-every 100` writes the rolling checkpoint every 100 updates. The run still saves at the end. |
+| `--mtp` / `--no-mtp` | Off | Reuse the pretrained Qwen3.5 MTP block for sequential future-token losses. [MTP settings](mtp.md). |
+| `--mtp-depth` | `2` extra steps | With MTP enabled, choose `1–3` extra steps. Default scores `t+2` and `t+3` in addition to the main next token. |
+| `--mtp-weight` | `0.3` when MTP is on | `--mtp --mtp-weight 0.1` reduces the auxiliary loss weight. |
+| `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | Unset (one device) | Choose replicated DDP, sharded FSDP2, serial MP, or pipelined MP. See [multi-GPU options](multi-gpu.md). |
+| `--nproc N` | 2 with DDP/FSDP2 | Set local worker count for DDP or FSDP2. MP uses one process on two GPUs. |
+| `--hf-repo` | `HF_CHECKPOINT_REPO` if set; otherwise no uploads | `--hf-repo OWNER/PRIVATE_MODEL_REPO` enables the final backup and overrides the shell setting. |
+| `--wandb-project PROJECT` | `WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project lai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
+| `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `HF_CHECKPOINT_REPO` or `--hf-repo`. See [timed runs](time-limits.md). |
+| `--upload-buffer` | With a timer, the smaller of 15 minutes and 20% of the time limit | `--upload-buffer 20m` reserves 20 minutes for saving and uploading. |
+
+## Training records and resumption
+
+- The output directory contains per-update `metrics.jsonl` and final validation results in `summary.json`. For machine-readable console output, use `--log-format json` or `LAI_LOG_FORMAT=json`.
+- With full 2,048-token CPT windows, batch size 1, and 16 accumulated batches, each GPU processes about 32K tokens per update. Check `metrics.jsonl` for the actual counts.
+- [Backups and resume](time-limits.md#retry-or-resume) covers same-stage resume, data checks, and Hugging Face backups. To start SFT from CPT, use [`--init-full`](training-stages.md#sft), not `--resume`.
+- For curves, see [Weights & Biases](wandb.md); for a local runtime check, see [GPU setup](environment.md).

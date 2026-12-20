@@ -19,7 +19,7 @@ D="$PWD/work"
   --epochs 1
 ```
 
-`clean` removes non-prose such as page numbers. Spot-check the rejection reasons. If you already have JSONL with `doc_id` and `text` on each line, skip cleaning. Assign chapters from the same book the same `family_id` so they cannot leak into validation. On GPU Linux, CPT defaults to 2,048-token windows; the example trains one full pass. Long documents are split into successive windows, and context does not carry across windows. See [training options](../README.md#3-train-on-your-data) for sequence length, batch size, learning rate and GPU settings.
+`clean` removes non-prose such as page numbers. Spot-check the rejection reasons. If you already have JSONL with `doc_id` and `text` on each line, skip cleaning. Assign chapters from the same book the same `family_id` so they cannot leak into validation. On GPU Linux, CPT defaults to 2,048-token windows; the example trains one full pass. Long documents are split into successive windows, and context does not carry across windows. See [training options](cli-reference.md#train) for sequence length, batch size, learning rate and GPU settings.
 
 <a id="sft"></a>
 ## 02 · Supervised fine-tuning (SFT): demonstrate good replies
