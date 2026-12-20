@@ -4,7 +4,7 @@
 
 ### 目標與完成條件
 
-Kai 的 Loop Transformer 架構 LoopRes 在第一段以 `--architecture loopres` 開啟，SFT 用 `--init-full` 繼承。它走全量 CPT/SFT 與未量化評估；小型 CPU 模型已驗證交接、重載與生成，正式 Qwen3.5-2B 品質仍待驗證。MoE 是另一路 Top-1 rsLoRA SFT 實驗。
+Lai 的 Loop Transformer 架構 LoopRes 在第一段以 `--architecture loopres` 開啟，SFT 用 `--init-full` 繼承。它走全量 CPT/SFT 與未量化評估；小型 CPU 模型已驗證交接、重載與生成，正式 Qwen3.5-2B 品質仍待驗證。MoE 是另一路 Top-1 rsLoRA SFT 實驗。
 
 | 先看到的現象 | 下一步 | 不值得做的情況 |
 |---|---|---|
@@ -15,10 +15,10 @@ Kai 的 Loop Transformer 架構 LoopRes 在第一段以 `--architecture loopres`
 <a id="dense"></a>
 ### Dense 基線（選用）
 
-只在需要非循環基線時，用同一份正文與固定版 Qwen3.5-2B-Base 跑下面的指令。這不是 Kai 快速上手的主線。
+只在需要非循環基線時，用同一份正文與固定版 Qwen3.5-2B-Base 跑下面的指令。這不是 Lai 快速上手的主線。
 
 ```bash
-./kai train cpt --model Qwen/Qwen3.5-2B-Base \
+./lai train cpt --model Qwen/Qwen3.5-2B-Base \
   --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
   --architecture dense --data data/cpt --output runs/cpt-dense --epochs 1
 ```

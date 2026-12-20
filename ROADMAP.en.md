@@ -1,4 +1,4 @@
-# Kai training and development roadmap
+# Lai training and development roadmap
 
 [Home](README.md) · **English** · [繁體中文](ROADMAP.md) · [Evaluation protocol](docs/stages/04-evaluation.md) · [Kaggle quick reference](docs/kaggle-quick-reference.md)
 
@@ -21,11 +21,11 @@
 | [LoopRes and MoE](docs/architecture-lab.md) | Measure shared middle layers and cross-round attention residuals. | `--architecture loopres` supports full CPT/SFT and unquantized evaluation; MoE is a separate `--method rslora` experiment. |
 | [Local editing](docs/kaggle-quick-reference.md#edit) | The target failure improves; unrelated cases hold; removing the delta restores the parent. | `training.edit` adjusts one LoRA B matrix; do not export a failed edit. |
 
-Start with **SFT → direct quantization** to establish cost and quality. Add CPT, RL or QAT one at a time and record data hashes, code revisions, optimizer and acceptance results. Linux/CUDA and `./kai train` are the main path; Kaggle is not required. The optional full single-chip TPU path requires a native hardware probe before 2B training; eight-chip distributed TPU training is not implemented. Evaluation and deployment focus on 2B.
+Start with **SFT → direct quantization** to establish cost and quality. Add CPT, RL or QAT one at a time and record data hashes, code revisions, optimizer and acceptance results. Linux/CUDA and `./lai train` are the main path; Kaggle is not required. The optional full single-chip TPU path requires a native hardware probe before 2B training; eight-chip distributed TPU training is not implemented. Evaluation and deployment focus on 2B.
 
 ## Dialogue objective
 
-Kai asks whether Qwen3.5-2B can adopt varied roles, react to plot changes, stay in character, and discuss contentious or personal topics directly when appropriate. Track entering and maintaining character, direct answers, evasion and refusals. Score naturalness, consistency and task completion separately. Use ordinary knowledge as a regression guardrail.
+Lai asks whether Qwen3.5-2B can adopt varied roles, react to plot changes, stay in character, and discuss contentious or personal topics directly when appropriate. Track entering and maintaining character, direct answers, evasion and refusals. Score naturalness, consistency and task completion separately. Use ordinary knowledge as a regression guardrail.
 
 ## Engineering path
 
@@ -38,13 +38,13 @@ First deliver a model that can chat on the VPS and can be updated or rolled back
 | 3 | Generate multi-turn examples through a permitted teacher API and use them for SFT. | A candidate that can enter roles, continue a scene and discuss multiple kinds of topics. |
 | 4 | Evaluate the quantized 2B artifact with Kai Chat v0.3. | Paired comparison on the same cases and a retained base model for rollback. |
 
-SDFT, preference optimization, RLVR and architecture comparisons are optional research, not required for every release. LoopRes is Kai’s Loop Transformer architecture; keep a strong dense control. When compute is scarce, prioritize the data-to-deployment path for one model.
+SDFT, preference optimization, RLVR and architecture comparisons are optional research, not required for every release. LoopRes is Lai’s Loop Transformer architecture; keep a strong dense control. When compute is scarce, prioritize the data-to-deployment path for one model.
 
 ## Choose a starting point
 
-[Olmo 3](https://allenai.org/blog/olmo3) documents pretraining, hard cases, long context, instruction tuning, preferences and verifiable rewards. [Qwen3 §4.5](https://arxiv.org/html/2505.09388v1) describes smaller models learning teacher responses and then aligning teacher distributions on student-generated sequences. These motivate controls for Kai; they do not establish Qwen3.5’s internal recipe.
+[Olmo 3](https://allenai.org/blog/olmo3) documents pretraining, hard cases, long context, instruction tuning, preferences and verifiable rewards. [Qwen3 §4.5](https://arxiv.org/html/2505.09388v1) describes smaller models learning teacher responses and then aligning teacher distributions on student-generated sequences. These motivate controls for Lai; they do not establish Qwen3.5’s internal recipe.
 
-| Choice | Kai’s baseline | When to change |
+| Choice | Lai’s baseline | When to change |
 |---|---|---|
 | Pretrain from scratch | Skip; the model already has language, knowledge and a tokenizer. | Start a separate project if studying a new architecture or vocabulary from scratch. |
 | [Qwen3.5-2B Instruct](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc) | Common CPT/SFT start; untouched weights are the control. | Evaluate the base and candidate using the same format. |
@@ -128,7 +128,7 @@ Hold Kai Chat fixed and inspect role entry, consistency, directness, evasion, na
 
 ## Architecture comparisons
 
-See the [architecture guide](docs/architecture-lab.md). Prioritize the Loop Transformer and retain a strong unchanged baseline. [There Is No Free Loop, Tables 2–4](https://arxiv.org/html/2610.42030v1) suggests comparisons across recurrent depth, decoding and training budget; rerun reasoning and Traditional Chinese dialogue tests for Kai itself.
+See the [architecture guide](docs/architecture-lab.md). Prioritize the Loop Transformer and retain a strong unchanged baseline. [There Is No Free Loop, Tables 2–4](https://arxiv.org/html/2610.42030v1) suggests comparisons across recurrent depth, decoding and training budget; rerun reasoning and Traditional Chinese dialogue tests for Lai itself.
 
 1. Use a small model to check LoopRes residual sources, its 48 layer passes and CPT-to-SFT checkpoint handoff. Require held-out Traditional Chinese quality and correct termination on the full model.
 2. Compare recurrence alone, [smaller residual steps](https://arxiv.org/abs/2605.23872), and [round-specific LoRA](https://arxiv.org/abs/2410.20672). Check that attention caches and DeltaNet states do not mix across rounds, and that whole-prefix and token-by-token decoding agree. Consider llama.cpp/VPS changes only after the PyTorch comparison.

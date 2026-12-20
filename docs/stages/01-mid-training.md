@@ -18,7 +18,7 @@
 
 ## 選配：外接 2B-Base 續訓後交接到 SFT
 
-以下是外接正文續訓的舊流程，和 Kai 內建的 [LoopRes 訓練](../../README.zh-TW.md#loop) 分開。內建流程可讀取文中這個固定 revision 的 Base；會使用原模板的回合 EOS，而 CPT 仍用正文 EOS 切分。若要跑外接研究組 B1/B2，請在 GPU 環境以 [Transformers Causal LM／Trainer](https://huggingface.co/docs/transformers/en/tasks/language_modeling) 為入口，另外準備正文訓練腳本和分組資料：
+以下是外接正文續訓的舊流程，和 Lai 內建的 [LoopRes 訓練](../../README.zh-TW.md#loop) 分開。內建流程可讀取文中這個固定 revision 的 Base；會使用原模板的回合 EOS，而 CPT 仍用正文 EOS 切分。若要跑外接研究組 B1/B2，請在 GPU 環境以 [Transformers Causal LM／Trainer](https://huggingface.co/docs/transformers/en/tasks/language_modeling) 為入口，另外準備正文訓練腳本和分組資料：
 
 1. 使用 [Qwen3.5-2B-Base 固定快照](https://huggingface.co/Qwen/Qwen3.5-2B-Base/tree/b1485b2fa6dfa1287294f269f5fb618e03d52d7c)。正文 loader 可沿用本 repo 的 `training.qwen.load_model(model, revision, dtype=...)` 取文字權重；分詞用 `AutoTokenizer.from_pretrained(model, revision=..., trust_remote_code=False)`，不是 SFT 的 `load_tokenizer`。Base 的[原始 tokenizer 設定](https://huggingface.co/Qwen/Qwen3.5-2B-Base/blob/b1485b2fa6dfa1287294f269f5fb618e03d52d7c/tokenizer_config.json)以 `<|endoftext|>` 結束正文，SFT 以 `<|im_end|>` 結束助理回合，兩者不能混用。
 2. 用已審核、分割的正文重新分詞，先以單篇切片準備 `input_ids`、`attention_mask` 和 `labels`。在 padding 位置用 `-100`，不要把真實文件末尾的 EOS 一起遮掉；若 PAD 和 EOS 共用 ID，要按 attention mask 判斷。Trainer 的首次驗證設定 `max_steps=1`，核對 next-token loss 有限、存檔重載可復現，再開始下方 0.25M token 小實驗。不要把對話 SFT 的末輪遮罩套到正文。
@@ -32,7 +32,7 @@ python3 -m training.train --model /path/to/2b-midtrain-chat-snapshot \
   --max-length 512 --dry-run
 ```
 
-已用固定版的官方 Base tokenizer 驗證：正文 EOS 是 248044；副本切成 248046 後，Kai 模板檢查和一筆助理回合的編碼能通過。上方預檢只載入 tokenizer、檢查資料與監督 token，不會驗證模型權重。成功後去掉 `--dry-run`，按 [02](02-sft.md) 加上裝置及新輸出目錄做一次更新。不要用 `--resume` 讀取正文訓練的 optimizer。
+已用固定版的官方 Base tokenizer 驗證：正文 EOS 是 248044；副本切成 248046 後，Lai 模板檢查和一筆助理回合的編碼能通過。上方預檢只載入 tokenizer、檢查資料與監督 token，不會驗證模型權重。成功後去掉 `--dry-run`，按 [02](02-sft.md) 加上裝置及新輸出目錄做一次更新。不要用 `--resume` 讀取正文訓練的 optimizer。
 
 ## 1. 做能歸因的比較
 
@@ -76,6 +76,6 @@ python3 -m training.audit --v2 --count 3000
 
 ## 研究依據與邊界
 
-- [PRISM（2026）](https://arxiv.org/abs/2603.17074) 研究模型在 mid-training 中的資料組成與能力保留。其模型尺寸、資料量及推理任務均不同於本案，不能外推成 Kai 的預期分數。
+- [PRISM（2026）](https://arxiv.org/abs/2603.17074) 研究模型在 mid-training 中的資料組成與能力保留。其模型尺寸、資料量及推理任務均不同於本案，不能外推成 Lai 的預期分數。
 - [Data Schedules and Learning Rate Schedules Should Be Designed Together（2026）](https://arxiv.org/abs/2610.29348) 顯示改變 LR 排程可逆轉資料排程的排序，因此比較時要控制兩者。
 - [Continual Pre-training（2024）](https://arxiv.org/abs/2403.08763) 提供回放與重新暖身／降溫的參考。這裡的一般語域回放是代理資料，不是 Qwen 原始預訓練集；80:20 只是假設。

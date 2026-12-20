@@ -1,4 +1,4 @@
-# Kai 架構研究計畫
+# Lai 架構研究計畫
 
 [回到訓練路線圖](../ROADMAP.md) · [ARM 效能基準](baseline.md)
 
@@ -22,7 +22,7 @@ LoopRes 已接到 Qwen3.5-2B 全量 CPT、SFT、未量化評估與 CUDA Kaggle �
 
 研究主線先採用 [LoopRes 的 Qwen3.5-2B-Base 設計](https://arxiv.org/html/2611.31094#A1)作為參考，不自行搜尋循環位置。原文表 7 採 **6／12／6**：第 0–5 層只跑一次，第 6–17 層跑三次，第 18–23 層只跑一次（層號從 0 起算）。循環核心分成兩個六層區塊，殘差注意力可讀上一輪的區塊表示（`W=1`），並用可訓練的 loop-aware key 辨識輪次與區塊。四層混合注意力週期與 A／B 六層區塊是不同概念。
 
-同骨幹在論文表 12 的七項數學／程式評測平均由 52.1 升到 64.1；循環版每 token 做 48 次層運算，原版為 24 次。這是論文的 SFT 結果，不是 Kai 繁中對話的結果。[社群重現權重](https://huggingface.co/hommy98/loop-transformer-qwen3.5-2B-repro) 報告同組評測平均 63.9，可用來先評估現成結果，毋須重跑作者的訓練。Kai 的 `--architecture loopres` 採用這個固定設定，並以原始權重開始新的全量訓練。見 [LoopRes 訓練指令](../README.zh-TW.md#loop)。目前先看未量化權重的訓練、存載與品質；量化部署在訓練完成後再處理。
+同骨幹在論文表 12 的七項數學／程式評測平均由 52.1 升到 64.1；循環版每 token 做 48 次層運算，原版為 24 次。這是論文的 SFT 結果，不是 Lai 繁中對話的結果。[社群重現權重](https://huggingface.co/hommy98/loop-transformer-qwen3.5-2B-repro) 報告同組評測平均 63.9，可用來先評估現成結果，毋須重跑作者的訓練。Lai 的 `--architecture loopres` 採用這個固定設定，並以原始權重開始新的全量訓練。見 [LoopRes 訓練指令](../README.zh-TW.md#loop)。目前先看未量化權重的訓練、存載與品質；量化部署在訓練完成後再處理。
 
 ## A0　共用實驗規格
 

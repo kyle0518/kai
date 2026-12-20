@@ -1,20 +1,8 @@
 #!/usr/bin/env python3
-"""Run Kai from a checkout without installing the project or changing directories."""
-import os
+"""Keep the pre-rename checkout command working for existing scripts."""
 from pathlib import Path
-import sys
-from time import monotonic
+from runpy import run_path
 
-started = monotonic()
 
 if __name__ == '__main__':
-    checkout = Path(__file__).resolve()
-    python = checkout.parent / '.venv' / 'bin' / 'python'
-    # New shells often start with system Python; preserve a deliberately active env.
-    if (sys.prefix == sys.base_prefix and not os.environ.get('CONDA_PREFIX')
-            and (python.parent.parent / 'pyvenv.cfg').is_file() and python.is_file()
-            and Path(sys.executable).absolute() != python):
-        os.execv(python, [str(python), str(checkout), *sys.argv[1:]])
-
-    from training.cli import main
-    main(started=started)
+    run_path(str(Path(__file__).resolve().with_name('lai')), run_name='__main__')

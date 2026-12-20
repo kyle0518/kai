@@ -1,14 +1,14 @@
-# Kai
+# Lai
 
-**Kai 是一套繁體中文語言模型訓練工具，專注於台灣用語與對話。**
+**Lai 是一套繁體中文語言模型訓練工具，專注於台灣用語與對話。**
 
 [![訓練測試](https://github.com/kyle0518/kai/actions/workflows/training.yml/badge.svg?branch=main)](https://github.com/kyle0518/kai/actions/workflows/training.yml)　[English](README.md) · **繁體中文**
 
 [快速上手](#快速上手) · [Loop Transformer](#loop) · [詳細指南](#詳細指南)
 
-Kai 採用 **[LoopRes](#loop)** 作為主要的 Loop Transformer 架構，沿用 **[Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹**。你可以用自己的文章讓模型熟悉特定文體，也可以用審閱過的對話教它怎麼回答。訓練後，先跟原始模型在同一組題目上比較。量化部署保留到訓練完成後處理。這個專案提供工具，不附 Kai 成品權重或語料。
+Lai 採用 **[LoopRes](#loop)** 作為主要的 Loop Transformer 架構，沿用 **[Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹**。你可以用自己的文章讓模型熟悉特定文體，也可以用審閱過的對話教它怎麼回答。訓練後，先跟原始模型在同一組題目上比較。量化部署保留到訓練完成後處理。這個專案提供工具，不附 Lai 成品權重或語料。
 
-![Kai 流程：準備 TXT 或 JSONL，訓練 Qwen3.5-2B，準備在 CPU 上量化部署](docs/assets/kai-workflow.svg)
+![Lai 流程：準備 TXT 或 JSONL，訓練 Qwen3.5-2B，準備在 CPU 上量化部署](docs/assets/kai-workflow.svg)
 
 ## 快速上手
 
@@ -21,15 +21,15 @@ curl -LsSf https://astral.sh/uv/0.13.15/install.sh | env UV_INSTALL_DIR="$HOME/.
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-下載 Kai（已下載就直接進入原本的 Kai 目錄）。腳本會在 `.venv` 建立 Python 3.12 環境，並選擇 NVIDIA 驅動支援的 PyTorch 版本。最後一行請在同一個終端機執行，看到 `GPU environment checks passed` 再開始訓練。
+下載 Lai（已下載就直接進入原本的 Lai 目錄）。腳本會在 `.venv` 建立 Python 3.12 環境，並選擇 NVIDIA 驅動支援的 PyTorch 版本。最後一行請在同一個終端機執行，看到 `GPU environment checks passed` 再開始訓練。
 
 ```bash
-git clone https://github.com/kyle0518/kai.git
-cd kai
-bash training/setup-uv.sh && source .venv/bin/activate && ./kai doctor
+git clone https://github.com/kyle0518/kai.git lai
+cd lai
+bash training/setup-uv.sh && source .venv/bin/activate && ./lai doctor
 ```
 
-換了終端機就回到 Kai 目錄，重新執行 `source .venv/bin/activate`，不用重裝。
+換了終端機就回到 Lai 目錄，重新執行 `source .venv/bin/activate`，不用重裝。
 
 **選用：自動備份到 Hugging Face。** 先建立私人模型 repo，用有寫入權限的帳號／token 登入，再在同一個 shell 設一次目的地：
 
@@ -45,33 +45,33 @@ export HF_CHECKPOINT_REPO=OWNER/PRIVATE_MODEL_REPO
 ```bash
 uv pip install -r training/requirements-wandb.txt
 wandb login
-export WANDB_PROJECT=kai-training  # PROJECT
+export WANDB_PROJECT=lai-training  # PROJECT
 # export WANDB_ENTITY=YOUR_TEAM
 ```
 
-把 `kai-training` 換成你的私人專案名稱。
+把 `lai-training` 換成你的私人專案名稱。
 
 ### 2. 準備資料
 
-把至少兩份不同來源的 UTF-8 書籍或文章放進你選的資料夾，一本或一篇一個 `.txt` 檔。把下方 `--input` 換成該資料夾的實際路徑；Kai 不會自動選擇資料夾。掃描會進入子資料夾，但會跳過 `.venv`、`.git` 等環境與快取目錄。若 TXT 檔名重複，會列出所有衝突檔的完整路徑。
+把至少兩份不同來源的 UTF-8 書籍或文章放進你選的資料夾，一本或一篇一個 `.txt` 檔。把下方 `--input` 換成該資料夾的實際路徑；Lai 不會自動選擇資料夾。掃描會進入子資料夾，但會跳過 `.venv`、`.git` 等環境與快取目錄。若 TXT 檔名重複，會列出所有衝突檔的完整路徑。
 
 ```bash
-./kai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl
+./lai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl
 ```
 
 切分清理後的語料。請將 `--license` 的範例文字換成實際的資料來源、版本與訓練許可。
 
 ```bash
-./kai prepare cpt --input data/corpus.jsonl --output data/cpt \
+./lai prepare cpt --input data/corpus.jsonl --output data/cpt \
   --license '換成你的資料來源、版本和訓練許可'
 ```
 
 ### 3. 啟動訓練：LoopRes
 
-用固定版本的 Qwen3.5-2B-Base 啟動 Kai 的全量正文續訓（CPT）。下面用單卡跑一輪；若上面已設好 `HF_CHECKPOINT_REPO`，完訓後會自動備份 checkpoint。
+用固定版本的 Qwen3.5-2B-Base 啟動 Lai 的全量正文續訓（CPT）。下面用單卡跑一輪；若上面已設好 `HF_CHECKPOINT_REPO`，完訓後會自動備份 checkpoint。
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B-Base \
+CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
   --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
   --architecture loopres --data data/cpt --output runs/cpt-01 --epochs 1
 ```
@@ -79,9 +79,9 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B-Base \
 | 常用參數 | 預設值 | 怎麼改 |
 | --- | --- | --- |
 | `--model MODEL` | 無；新訓練必填 | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。從 checkpoint 或上一階段接續時不必填。 |
-| `--revision REF` | 上方例子固定 Base commit | 其他 Hub 模型須指定 commit、標籤或分支，Kai 會記錄實際的 commit；本機權重不用填。 |
+| `--revision REF` | 上方例子固定 Base commit | 其他 Hub 模型須指定 commit、標籤或分支，Lai 會記錄實際的 commit；本機權重不用填。 |
 | `--resume CHECKPOINT_OR_REPO` | 不設定 | `--resume runs/cpt-01/checkpoint.pt` 或 `--resume OWNER/PRIVATE_MODEL_REPO` 用已記錄的模型版本接續**同一階段**和優化器狀態。沿用原設定，換新的 `--output`。 |
-| `--init-full RUN_DIR` | 不設定 | `./kai train sft … --init-full runs/cpt-01` 用 CPT 權重和原底模版本開始**新階段**，優化器重新初始化。 |
+| `--init-full RUN_DIR` | 不設定 | `./lai train sft … --init-full runs/cpt-01` 用 CPT 權重和原底模版本開始**新階段**，優化器重新初始化。 |
 | `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |
 | `--max-steps` | 不設定，沒有步數上限 | `--max-steps 2000` 最多累計更新 2,000 次；輪數先跑完就先停。 |
 | `--max-length` | `2048` tokens | `--max-length 1024` 可縮短視窗。[SFT／QAT](docs/training-stages.zh-TW.md#sft) 的上限包含對話歷史和最後回答。 |
@@ -96,7 +96,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B-Base \
 | `--split-model` | 關閉，預設用一張卡 | 單卡放不下完整模型時，加 `--split-model` 把一份模型分到前兩張可見 GPU。 |
 | `--nproc` | 不設定，不啟用 DDP | 每張卡都放得下完整模型、想提高吞吐時，加 `--nproc 2`。不能和 `--split-model` 一起用。見[多卡指南](docs/multi-gpu.zh-TW.md)。 |
 | `--hf-repo` | 用 `HF_CHECKPOINT_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
-| `--wandb-project PROJECT` | 新訓練用 `WANDB_PROJECT`；未設定則不監控 | `--wandb-project kai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
+| `--wandb-project PROJECT` | 新訓練用 `WANDB_PROJECT`；未設定則不監控 | `--wandb-project lai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
 | `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `HF_CHECKPOINT_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](docs/time-limits.zh-TW.md)。 |
 | `--upload-buffer` | 有設限時時，取 `15m` 和總時間 `20%` 中較短者 | `--upload-buffer 20m` 會預留最後 20 分鐘存檔與上傳。 |
 
@@ -106,14 +106,14 @@ CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再
 
 #### 從自己的 Hugging Face repo 續訓
 
-第一次用 `--model` 指定原始 Qwen，另用 `--hf-repo OWNER/PRIVATE_MODEL_REPO` 指定備份位置。換機後先 `hf auth login`，回到相同的 Kai Git 版本，用同一份資料直接續訓：
+第一次用 `--model` 指定原始 Qwen，另用 `--hf-repo OWNER/PRIVATE_MODEL_REPO` 指定備份位置。換機後先 `hf auth login`，回到相同的 Lai Git 版本，用同一份資料直接續訓：
 
 ```bash
-./kai train cpt --resume OWNER/PRIVATE_MODEL_REPO \
+./lai train cpt --resume OWNER/PRIVATE_MODEL_REPO \
   --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
 ```
 
-不用另下 `hf download`，也不用重填底模。Kai 會讀取該私人 repo 的 CPT 最新 checkpoint，沿用其中記錄的架構、優化器和步數；正常結束或限時暫停時，更新同一 repo 的 `kai-checkpoints/cpt/latest/cpt-checkpoint.pt`。舊版仍可用備份收據的 commit 取回。**只上傳 checkpoint；資料自行備份、程式由 Git 管理。** 步數是累計上限。若原本接上一階段，仍要傳相同的 `--init-full` 或 `--init-adapter`。若 checkpoint 在第 100 步，這條指令是接著跑到累計第 200 步，不是再加 200 步。[舊版 checkpoint 回復](docs/time-limits.zh-TW.md#重試或續跑)
+不用另下 `hf download`，也不用重填底模。Lai 會讀取該私人 repo 的 CPT 最新 checkpoint，沿用其中記錄的架構、優化器和步數；正常結束或限時暫停時，更新同一 repo 的 `kai-checkpoints/cpt/latest/cpt-checkpoint.pt`。舊版仍可用備份收據的 commit 取回。**只上傳 checkpoint；資料自行備份、程式由 Git 管理。** 步數是累計上限。若原本接上一階段，仍要傳相同的 `--init-full` 或 `--init-adapter`。若 checkpoint 在第 100 步，這條指令是接著跑到累計第 200 步，不是再加 200 步。[舊版 checkpoint 回復](docs/time-limits.zh-TW.md#重試或續跑)
 
 **一起接回 W&B 曲線。** 如果上一輪有開 W&B，上面同一條 `--resume` 指令也會接回原來的專案和 run ID，已上傳的點不會重寫。換機先裝好 W&B 套件並登入有權限的帳號，不用再填 run ID。若從本機接續，把 `OWNER/PRIVATE_MODEL_REPO` 換成 `runs/cpt-01/checkpoint.pt`。
 
@@ -122,7 +122,7 @@ CPT 視窗填滿時，預設單卡每次更新約訓練 32K tokens；用 DDP 再
 如果不是繼續原來的 CPT，而是要開始 SFT，準備好 `data/sft` 後，將 `--init-full` 指向完整的 CPT 輸出目錄：
 
 ```bash
-./kai train sft --data data/sft --init-full runs/cpt-02 \
+./lai train sft --data data/sft --init-full runs/cpt-02 \
   --output runs/sft-01 --epochs 1
 ```
 
@@ -131,7 +131,7 @@ SFT 會沿用 CPT 的權重和架構，但重新建立優化器；有開 W&B 時
 <a id="loop"></a>
 ## Loop Transformer：LoopRes
 
-LoopRes 是 Kai 的主要架構。目前支援全量 CPT、SFT 和未量化評估；CPU／CUDA 可用，暫不支援原生 RL、量化匯出、TPU、MTP 或雙卡分層。技術細節見[架構指南：LoopRes 跨輪殘差](docs/architecture-lab.zh-TW.md#loopres-design)。
+LoopRes 是 Lai 的主要架構。目前支援全量 CPT、SFT 和未量化評估；CPU／CUDA 可用，暫不支援原生 RL、量化匯出、TPU、MTP 或雙卡分層。技術細節見[架構指南：LoopRes 跨輪殘差](docs/architecture-lab.zh-TW.md#loopres-design)。
 
 <a id="操作指南"></a>
 ## 詳細指南
@@ -150,6 +150,6 @@ LoopRes 是 Kai 的主要架構。目前支援全量 CPT、SFT 和未量化評�
 | 訓練監控 | [Weights & Biases 設定與續接](docs/wandb.zh-TW.md) |
 | 評估與部署 | [如何和底模比較](docs/stages/04-evaluation.zh-TW.md) · [量化部署與 CPU 驗收](docs/training-stages.zh-TW.md#cpu) |
 
-用 `./kai --help` 查看全部入口，或用 `./kai train sft --help` 查看單一階段的參數。後續規劃見[開發路線圖](ROADMAP.md)。
+用 `./lai --help` 查看全部入口，或用 `./lai train sft --help` 查看單一階段的參數。後續規劃見[開發路線圖](ROADMAP.md)。
 
 **授權：**請使用有訓練許可的資料。第三方模型與工具各自適用原授權，本專案目前未附整體授權條款。

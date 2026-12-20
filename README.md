@@ -1,14 +1,14 @@
-# Kai
+# Lai
 
-**Kai is a toolkit for adapting language models to Traditional Chinese as it is used in Taiwan.**
+**Lai is a toolkit for adapting language models to Traditional Chinese as it is used in Taiwan.**
 
 [![Training tests](https://github.com/kyle0518/kai/actions/workflows/training.yml/badge.svg?branch=main)](https://github.com/kyle0518/kai/actions/workflows/training.yml)　**English** · [繁體中文](README.zh-TW.md)
 
 [Quick start](#quick-start) · [Loop Transformer](#loop) · [Detailed guides](#detailed-guides)
 
-Kai’s primary model architecture is [LoopRes](#loop), a Loop Transformer built on the **text backbone of [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)**. Use your own books to adapt the model to a writing style, or reviewed conversations to teach it how to answer. Compare the result against the unchanged base model. Quantized deployment comes after the training work. This repository contains the tooling, not a pretrained Kai checkpoint or corpus.
+Lai’s primary model architecture is [LoopRes](#loop), a Loop Transformer built on the **text backbone of [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)**. Use your own books to adapt the model to a writing style, or reviewed conversations to teach it how to answer. Compare the result against the unchanged base model. Quantized deployment comes after the training work. This repository contains the tooling, not a pretrained Lai checkpoint or corpus.
 
-![Kai workflow: prepare TXT or JSONL, train Qwen3.5-2B, then prepare it for quantized CPU deployment](docs/assets/kai-workflow.svg)
+![Lai workflow: prepare TXT or JSONL, train Qwen3.5-2B, then prepare it for quantized CPU deployment](docs/assets/kai-workflow.svg)
 
 ## Quick start
 
@@ -21,15 +21,15 @@ curl -LsSf https://astral.sh/uv/0.13.15/install.sh | env UV_INSTALL_DIR="$HOME/.
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Clone Kai (or enter your existing checkout). Setup uses Python 3.12 in `.venv` and picks a PyTorch wheel supported by your NVIDIA driver. Run the last line in the same terminal so the environment stays active. Start training only after `GPU environment checks passed`.
+Clone Lai (or enter your existing checkout). Setup uses Python 3.12 in `.venv` and picks a PyTorch wheel supported by your NVIDIA driver. Run the last line in the same terminal so the environment stays active. Start training only after `GPU environment checks passed`.
 
 ```bash
-git clone https://github.com/kyle0518/kai.git
-cd kai
-bash training/setup-uv.sh && source .venv/bin/activate && ./kai doctor
+git clone https://github.com/kyle0518/kai.git lai
+cd lai
+bash training/setup-uv.sh && source .venv/bin/activate && ./lai doctor
 ```
 
-In a new terminal, return to the Kai directory and run `source .venv/bin/activate` again; there is no need to reinstall.
+In a new terminal, return to the Lai directory and run `source .venv/bin/activate` again; there is no need to reinstall.
 
 **Optional: back up to Hugging Face.** Create a private model repo, authenticate with write access, then set the destination once per shell:
 
@@ -45,43 +45,43 @@ Completed CPT, SFT, RL and QAT runs back up their checkpoints to separate Hub fo
 ```bash
 uv pip install -r training/requirements-wandb.txt
 wandb login
-export WANDB_PROJECT=kai-training  # PROJECT
+export WANDB_PROJECT=lai-training  # PROJECT
 # export WANDB_ENTITY=YOUR_TEAM
 ```
 
-Replace `kai-training` with your private project name.
+Replace `lai-training` with your private project name.
 
 ### 2. Prepare your data
 
-Put at least two independent UTF-8 books or articles in a folder of your choice, one `.txt` file each. Replace `--input` below with that folder’s actual path. Kai does not choose an input folder automatically. It searches subfolders but skips environment and cache directories such as `.venv` and `.git`. If TXT filenames clash, Kai lists their full paths.
+Put at least two independent UTF-8 books or articles in a folder of your choice, one `.txt` file each. Replace `--input` below with that folder’s actual path. Lai does not choose an input folder automatically. It searches subfolders but skips environment and cache directories such as `.venv` and `.git`. If TXT filenames clash, Lai lists their full paths.
 
 ```bash
-./kai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl
+./lai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl
 ```
 
 Split the cleaned corpus. Replace the `--license` example with your data’s actual source, version, and training permission.
 
 ```bash
-./kai prepare cpt --input data/corpus.jsonl --output data/cpt \
+./lai prepare cpt --input data/corpus.jsonl --output data/cpt \
   --license 'replace with your source, version and training permission'
 ```
 
 ### 3. Start training with LoopRes
 
-Start Kai’s full-weight continued pretraining (CPT) from the pinned Qwen3.5-2B-Base. This runs one epoch on a single GPU. If you set `HF_CHECKPOINT_REPO` above, Kai will back up the checkpoint when training finishes.
+Start Lai’s full-weight continued pretraining (CPT) from the pinned Qwen3.5-2B-Base. This runs one epoch on a single GPU. If you set `HF_CHECKPOINT_REPO` above, Lai will back up the checkpoint when training finishes.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B-Base \
+CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
   --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
   --architecture loopres --data data/cpt --output runs/cpt-01 --epochs 1
 ```
 
 | Option | Default | How to change it |
 | --- | --- | --- |
-| `--model MODEL` | None; required for a fresh run | Pick a compatible Qwen3.5 Hub model or a local snapshot directory. Omit when continuing from a Kai checkpoint or a parent run. |
-| `--revision REF` | The example above pins the Base commit | For another Hub model, pass a commit, tag or branch. Kai records the exact commit. Omit for a local snapshot. |
+| `--model MODEL` | None; required for a fresh run | Pick a compatible Qwen3.5 Hub model or a local snapshot directory. Omit when continuing from a Lai checkpoint or a parent run. |
+| `--revision REF` | The example above pins the Base commit | For another Hub model, pass a commit, tag or branch. Lai records the exact commit. Omit for a local snapshot. |
 | `--resume CHECKPOINT_OR_REPO` | Unset | `--resume runs/cpt-01/checkpoint.pt` or `--resume OWNER/PRIVATE_MODEL_REPO` resumes the **same stage and optimizer state** with the recorded model version. Use the original settings and a new `--output` directory. |
-| `--init-full RUN_DIR` | Unset | `./kai train sft … --init-full runs/cpt-01` starts a **new stage** with the prior weights and recorded base revision, but a fresh optimizer. |
+| `--init-full RUN_DIR` | Unset | `./lai train sft … --init-full runs/cpt-01` starts a **new stage** with the prior weights and recorded base revision, but a fresh optimizer. |
 | `--epochs` | `1` full pass | `--epochs 2` runs two passes. |
 | `--max-steps` | Unset (no step cap) | `--max-steps 2000` stops at 2,000 total optimizer updates or the epoch limit, whichever comes first. |
 | `--max-length` | `2048` tokens | `--max-length 1024` uses shorter windows. For [SFT/QAT](docs/training-stages.md#sft), the limit includes the dialogue history and final answer. |
@@ -96,7 +96,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B-Base \
 | `--split-model` | Off; training uses one GPU | Add `--split-model` to spread one full model over the first two visible GPUs when it does not fit on one. |
 | `--nproc` | Unset (no DDP) | Add `--nproc 2` to use one complete replica per GPU for higher throughput. Do not combine with `--split-model`. See [multi-GPU options](docs/multi-gpu.md). |
 | `--hf-repo` | `HF_CHECKPOINT_REPO` if set; otherwise no uploads | `--hf-repo OWNER/PRIVATE_MODEL_REPO` enables the final backup and overrides the shell setting. |
-| `--wandb-project PROJECT` | `WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project kai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
+| `--wandb-project PROJECT` | `WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project lai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
 | `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `HF_CHECKPOINT_REPO` or `--hf-repo`. See [timed runs](docs/time-limits.md). |
 | `--upload-buffer` | With a timer, the smaller of 15 minutes and 20% of the time limit | `--upload-buffer 20m` reserves 20 minutes for saving and uploading. |
 
@@ -106,14 +106,14 @@ In an interactive terminal, single-process training shows a live progress bar wi
 
 #### Resume from your Hugging Face repo
 
-On the first run, pass `--model` for the original Qwen weights and `--hf-repo OWNER/PRIVATE_MODEL_REPO` for backups. On another machine, check out the same Kai Git revision, supply the same data and run `hf auth login`:
+On the first run, pass `--model` for the original Qwen weights and `--hf-repo OWNER/PRIVATE_MODEL_REPO` for backups. On another machine, check out the same Lai Git revision, supply the same data and run `hf auth login`:
 
 ```bash
-./kai train cpt --resume OWNER/PRIVATE_MODEL_REPO \
+./lai train cpt --resume OWNER/PRIVATE_MODEL_REPO \
   --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
 ```
 
-Kai downloads the latest checkpoint for this stage, restores the saved architecture, optimizer and step, and updates `kai-checkpoints/cpt/latest/cpt-checkpoint.pt` in the same private repo on completion or a timed pause. Old versions remain accessible by the commit from the backup receipt. Only checkpoints are uploaded; manage data and code separately. An optimizer-step limit is cumulative. Reuse the same `--init-full` or `--init-adapter` if the run had a parent. If the checkpoint stopped at step 100, this example continues to step 200, not for 200 additional steps. [Restore older checkpoints](docs/time-limits.md#retry-or-resume)
+Lai downloads the latest checkpoint for this stage, restores the saved architecture, optimizer and step, and updates `kai-checkpoints/cpt/latest/cpt-checkpoint.pt` in the same private repo on completion or a timed pause. Old versions remain accessible by the commit from the backup receipt. Only checkpoints are uploaded; manage data and code separately. An optimizer-step limit is cumulative. Reuse the same `--init-full` or `--init-adapter` if the run had a parent. If the checkpoint stopped at step 100, this example continues to step 200, not for 200 additional steps. [Restore older checkpoints](docs/time-limits.md#retry-or-resume)
 
 **Continue the same W&B chart.** If the previous run used W&B, the same `--resume` command reuses its project and run ID without rewriting points already logged. On another machine, install W&B and sign in to an authorized account. To resume locally, replace `OWNER/PRIVATE_MODEL_REPO` with `runs/cpt-01/checkpoint.pt`.
 
@@ -122,7 +122,7 @@ Kai downloads the latest checkpoint for this stage, restores the saved architect
 If CPT is complete and you want to start SFT rather than resume CPT, prepare `data/sft` and pass the completed CPT output directory to `--init-full`:
 
 ```bash
-./kai train sft --data data/sft --init-full runs/cpt-02 \
+./lai train sft --data data/sft --init-full runs/cpt-02 \
   --output runs/sft-01 --epochs 1
 ```
 
@@ -131,7 +131,7 @@ SFT inherits the CPT weights and architecture but starts with a new optimizer an
 <a id="loop"></a>
 ## Loop Transformer: LoopRes
 
-LoopRes is Kai’s main architecture. It supports full-weight CPT, SFT and unquantized evaluation on CPU/CUDA, but not RL, quantized export, TPU, MTP or two-device layer splitting. For the layer schedule and residual connections, see the [LoopRes architecture guide](docs/architecture-lab.md#loopres-design).
+LoopRes is Lai’s main architecture. It supports full-weight CPT, SFT and unquantized evaluation on CPU/CUDA, but not RL, quantized export, TPU, MTP or two-device layer splitting. For the layer schedule and residual connections, see the [LoopRes architecture guide](docs/architecture-lab.md#loopres-design).
 
 <a id="guides"></a>
 ## Detailed guides
@@ -150,6 +150,6 @@ LoopRes is Kai’s main architecture. It supports full-weight CPT, SFT and unqua
 | Training monitoring | [Weights & Biases setup and resuming a run](docs/wandb.md) |
 | Evaluation and deployment | [Evaluation protocol](docs/stages/04-evaluation.md) · [Quantized deployment and CPU validation](docs/training-stages.md#cpu) |
 
-For a command's exact options, run `./kai --help` or `./kai train sft --help`. See the [roadmap](ROADMAP.en.md) for planned work.
+For a command's exact options, run `./lai --help` or `./lai train sft --help`. See the [roadmap](ROADMAP.en.md) for planned work.
 
 **Licensing:** Use data you have permission to train on. Upstream models and tools retain their own licenses; this repository currently has no project-wide license grant.

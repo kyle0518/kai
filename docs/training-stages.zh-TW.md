@@ -14,9 +14,9 @@
 ```bash
 D="$PWD/work"
 RIGHTS='改成你的資料來源、版本與訓練許可'
-./kai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
-./kai prepare cpt --input data/books.jsonl --license "$RIGHTS" --output data/cpt
-./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output "$D/runs/cpt" \
+./lai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
+./lai prepare cpt --input data/books.jsonl --license "$RIGHTS" --output data/cpt
+./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output "$D/runs/cpt" \
   --epochs 1
 ```
 
@@ -32,9 +32,9 @@ RIGHTS='改成你的資料來源、版本與訓練許可'
 
 ```bash
 D="$PWD/work"
-./kai prepare sft --input "$D/private/dialogues.jsonl" --reviewed \
+./lai prepare sft --input "$D/private/dialogues.jsonl" --reviewed \
   --license '改成實際來源、版本、許可' --output "$D/data/sft"
-./kai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft" \
+./lai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft" \
   --max-length 2048 --epochs 1
 ```
 
@@ -45,7 +45,7 @@ D="$PWD/work"
 **同階段續跑不是換階段**：用同一版程式、相同底模、切分、架構、超參數和父模型，改用新輸出目錄；傳上一輪的 `checkpoint.pt`，不是整個目錄。步數是**絕對上限**。如果已用完 1 個 epoch，也要提高 `--epochs`。例如接續上面的 SFT：
 
 ```bash
-./kai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft-resumed" \
+./lai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft-resumed" \
   --resume "$D/runs/sft/checkpoint.pt" --max-length 2048 --epochs 2
 ```
 
@@ -57,8 +57,8 @@ D="$PWD/work"
 每行使用 `prompt`、`answer`，相關題型共用 `family_id`。從已完成的 SFT 權重開始：
 
 ```bash
-./kai prepare rl --input "$D/private/rl.jsonl" --license '實際來源及許可' --output "$D/data/rl"
-./kai train rl --data "$D/data/rl" --init-full "$D/runs/sft" --output "$D/runs/rl" --max-steps 20
+./lai prepare rl --input "$D/private/rl.jsonl" --license '實際來源及許可' --output "$D/data/rl"
+./lai train rl --data "$D/data/rl" --init-full "$D/runs/sft" --output "$D/runs/rl" --max-steps 20
 ```
 
 一組抽樣全對或全錯不會更新；`no_signal` 不算完成訓練。看未見題是否優於 SFT，而不是只看訓練獎勵。
@@ -69,7 +69,7 @@ D="$PWD/work"
 沿用已審核的 SFT 對話切分與相同的 2,048-token 上限。下例接 SFT；要接 RL 就換成它的完整 run 目錄：
 
 ```bash
-./kai train qat --data "$D/data/sft" --init-full "$D/runs/sft" --output "$D/runs/qat" \
+./lai train qat --data "$D/data/sft" --init-full "$D/runs/sft" --output "$D/runs/qat" \
   --max-length 2048 --epochs 1
 ```
 
@@ -79,9 +79,9 @@ D="$PWD/work"
 先完成訓練，再決定量化配方與部署格式。下例是目前的 GGUF／llama.cpp 路徑，不是啟動訓練的必要條件。
 
 ```bash
-./kai eval --device cuda --full-run "$D/runs/sft" --output "$D/runs/eval-sft"
+./lai eval --device cuda --full-run "$D/runs/sft" --output "$D/runs/eval-sft"
 # 在備妥指定版本 llama.cpp、轉換所需 Python 套件與 CPU 工具的環境中：
-./kai export --full-run "$D/runs/sft" --llama-dir /path/to/llama.cpp --output "$D/runs/gguf" --bench
+./lai export --full-run "$D/runs/sft" --llama-dir /path/to/llama.cpp --output "$D/runs/gguf" --bench
 ```
 
 QAT 與父權重應用**同一量化配方**匯出並比較。詳見[建置 llama.cpp、安裝轉換器及執行 CPU 驗收](./kaggle-manual.zh-TW.md#cpu)；這些 CPU 工具不是 GPU 訓練的必要條件。

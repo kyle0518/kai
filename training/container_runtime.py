@@ -8,7 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 REQ = Path(__file__).with_name('requirements-sft.txt')
-UV_SETUP_HINT = 'From the Kai checkout, run bash training/setup-uv.sh, then source .venv/bin/activate.'
+UV_SETUP_HINT = 'From the Lai checkout, run bash training/setup-uv.sh, then source .venv/bin/activate.'
 
 
 def check_python(parser):
@@ -19,7 +19,7 @@ def check_python(parser):
 
 
 def setup(argv):
-    p = argparse.ArgumentParser(prog='kai setup', description=__doc__)
+    p = argparse.ArgumentParser(prog='lai setup', description=__doc__)
     p.add_argument('--wheelhouse', type=Path, help='optional local wheels; disables the package index')
     args = p.parse_args(argv)
     check_python(p)
@@ -41,14 +41,14 @@ def setup(argv):
         except (subprocess.CalledProcessError, OSError) as exc:
             p.exit(1, f'Could not install the training packages with {sys.executable}: {exc}. '
                       f'{UV_SETUP_HINT}\n')
-    print(f'Installed training dependencies; kept torch {installed}. Next: ./kai doctor')
+    print(f'Installed training dependencies; kept torch {installed}. Next: ./lai doctor')
 
 
 def doctor(argv):
     from . import acceleration
     from .arguments import add_gdn_options
 
-    p = argparse.ArgumentParser(prog='kai doctor', description='Check the actual training Python and visible GPUs.')
+    p = argparse.ArgumentParser(prog='lai doctor', description='Check the actual training Python and visible GPUs.')
     add_gdn_options(p)
     args = p.parse_args(argv)
     check_python(p)

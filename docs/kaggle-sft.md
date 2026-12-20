@@ -1,4 +1,4 @@
-# Kai：Qwen3.5-2B 對話微調
+# Lai：Qwen3.5-2B 對話微調
 
 [階段計畫與參數](stages/02-sft.md) · [資料及評估](sft-data-eval.md) · [訓練入口](../training/train.py)
 

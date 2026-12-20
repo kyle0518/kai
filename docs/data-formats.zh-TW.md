@@ -6,7 +6,7 @@
 
 | 階段 | 輸入 |
 |---|---|
-| CPT | 可用 `./kai clean` 處理 UTF-8 TXT 書籍，或提供含 `text` 和不重複 `doc_id` 的 JSONL。一本書分成數章時，用相同的 `family_id`。 |
+| CPT | 可用 `./lai clean` 處理 UTF-8 TXT 書籍，或提供含 `text` 和不重複 `doc_id` 的 JSONL。一本書分成數章時，用相同的 `family_id`。 |
 | SFT／QAT | 每行一段審閱過的 JSONL 對話，包含 `messages` 陣列。只監督最後一個助理回覆。 |
 | RL | 每行一組能驗證的 `prompt` 與精確 `answer`。相關變體用同一個 `family_id`。 |
 
@@ -14,11 +14,11 @@
 
 每本書或每篇文章用一個檔案，放進你選的資料夾，再用 `--input` 指定實際路徑。檔名不能重複，至少準備兩個獨立家族，不要把多本書合成一個檔案。
 
-Kai 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、`venv`、`.conda`、`.tox`、`.nox`、`node_modules`、`__pycache__`、`.cache`、`.pytest_cache`、`.mypy_cache`、`.ruff_cache` 這些目錄。檔名去掉副檔名後會成為 `doc_id` 和 `family_id`，所以即使檔案位於不同子資料夾，檔名也不能重複。若有衝突，Kai 會先列出完整路徑，不會寫出結果。
+Lai 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、`venv`、`.conda`、`.tox`、`.nox`、`node_modules`、`__pycache__`、`.cache`、`.pytest_cache`、`.mypy_cache`、`.ruff_cache` 這些目錄。檔名去掉副檔名後會成為 `doc_id` 和 `family_id`，所以即使檔案位於不同子資料夾，檔名也不能重複。若有衝突，Lai 會先列出完整路徑，不會寫出結果。
 
 ```bash
-./kai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
-./kai prepare cpt --input data/books.jsonl --license 'source/version/training permission' --output data/cpt
+./lai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
+./lai prepare cpt --input data/books.jsonl --license 'source/version/training permission' --output data/cpt
 ```
 
 ### SFT：對話
@@ -30,7 +30,7 @@ Kai 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、
 ```
 
 ```bash
-./kai prepare sft --input private/dialogues.jsonl --reviewed --license 'source/version/training permission' --output data/sft
+./lai prepare sft --input private/dialogues.jsonl --reviewed --license 'source/version/training permission' --output data/sft
 ```
 
 ### RL：精確答案
@@ -40,7 +40,7 @@ Kai 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、
 ```
 
 ```bash
-./kai prepare rl --input private/tasks.jsonl --license 'source/version/training permission' --output data/rl
+./lai prepare rl --input private/tasks.jsonl --license 'source/version/training permission' --output data/rl
 ```
 
 [訓練階段指令與驗收方式](training-stages.zh-TW.md)

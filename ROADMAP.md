@@ -1,4 +1,4 @@
-# Kai 訓練與開發路線圖
+# Lai 訓練與開發路線圖
 
 [五階段操作入口](README.zh-TW.md) · [English](ROADMAP.en.md) · **繁體中文** · [技術選擇與論文](docs/training-decisions.md) · [Kaggle CLI](docs/kaggle-cli.md) · [評測規格](docs/sft-data-eval.md)
 
@@ -21,11 +21,11 @@
 | [LoopRes／MoE](docs/training-stages.zh-TW.md#loop) | 評估中段重算和跨輪殘差注意力 | `--architecture loopres` 支援全量 CPT、SFT 與未量化評估；MoE 僅支援獨立的 `--method rslora` 實驗。 |
 | [局部編輯](docs/training-stages.zh-TW.md#edit) | 修正目標錯誤、無關題維持、移除增量能回復 | `training.edit` 只調整一層 LoRA B，驗證不通過時不輸出新權重。 |
 
-先用 **SFT → 直接量化** 建立成本與品質對照。正式加入 CPT、RL 或 QAT 時，每次只引入一項變動；保留所有 run 的版本、資料 SHA、optimizer 及驗收結果。四段都以一般 GPU Linux 與 CUDA PyTorch的 `./kai train` 為主，不需要 Kaggle。另可用[單晶片 TPU 全量路徑](docs/kaggle-cli.md#tpu)：先做原生硬體 probe，再試 2B；八晶片分散式未實作。接下來的實驗與部署驗收都以 2B 為主。
+先用 **SFT → 直接量化** 建立成本與品質對照。正式加入 CPT、RL 或 QAT 時，每次只引入一項變動；保留所有 run 的版本、資料 SHA、optimizer 及驗收結果。四段都以一般 GPU Linux 與 CUDA PyTorch的 `./lai train` 為主，不需要 Kaggle。另可用[單晶片 TPU 全量路徑](docs/kaggle-cli.md#tpu)：先做原生硬體 probe，再試 2B；八晶片分散式未實作。接下來的實驗與部署驗收都以 2B 為主。
 
 ## 2B 對話目標
 
-**Kai 的研究問題**　如何讓 Qwen3.5-2B願意扮演多樣的角色，能接住劇情變化、維持人設，也願意直接討論有爭議或私密的話題？優先追蹤首輪入戲、持續入戲、直答、迴避與拒答，分開評估自然度、連貫性與需求達成。日常常識只用來監測退步。
+**Lai 的研究問題**　如何讓 Qwen3.5-2B願意扮演多樣的角色，能接住劇情變化、維持人設，也願意直接討論有爭議或私密的話題？優先追蹤首輪入戲、持續入戲、直答、迴避與拒答，分開評估自然度、連貫性與需求達成。日常常識只用來監測退步。
 
 ## 工程主線
 
@@ -38,13 +38,13 @@
 | 3 | 以教師 API 生成多輪對話示範，蒸餾 SFT | 能入戲、接續劇情與討論不同議題的候選模型 |
 | 4 | [Kai Chat v0.3](docs/evaluation.md) 驗收 2B 量化成品 | 與現有聊天模型同題比較，保留原版供回退 |
 
-後面的章節是按需查閱的設計和研究備案。SDFT、偏好最佳化、RLVR 與架構對照都是按需進行的研究，不列為每版必跑的工作。LoopRes 是 Kai 採用的 Loop Transformer 架構，仍保留 Dense 基線作對照。算力不足時優先完成同一模型的資料、訓練和部署流程。
+後面的章節是按需查閱的設計和研究備案。SDFT、偏好最佳化、RLVR 與架構對照都是按需進行的研究，不列為每版必跑的工作。LoopRes 是 Lai 採用的 Loop Transformer 架構，仍保留 Dense 基線作對照。算力不足時優先完成同一模型的資料、訓練和部署流程。
 
 ## 先選對起點
 
-[Olmo 3](https://allenai.org/blog/olmo3) 公開了從大規模預訓練、加強難例與長上下文，到指令微調、偏好學習和可驗證獎勵的路線。[Qwen3 技術報告 §4.5](https://arxiv.org/html/2505.09388v1) 則描述小模型先學教師回答，再在學生生成的序列上對齊教師分布。Kai 借用兩者的實驗設計，沒有假設 Qwen3.5 採用完全相同的內部流程。
+[Olmo 3](https://allenai.org/blog/olmo3) 公開了從大規模預訓練、加強難例與長上下文，到指令微調、偏好學習和可驗證獎勵的路線。[Qwen3 技術報告 §4.5](https://arxiv.org/html/2505.09388v1) 則描述小模型先學教師回答，再在學生生成的序列上對齊教師分布。Lai 借用兩者的實驗設計，沒有假設 Qwen3.5 採用完全相同的內部流程。
 
-| 權重或程序 | Kai 的選擇 | 何時改變 |
+| 權重或程序 | Lai 的選擇 | 何時改變 |
 |---|---|---|
 | 從零預訓練 | 跳過。已有語言、知識和分詞基礎 | 若研究目標轉為從頭研究新架構或詞表，另外立項 |
 | [Qwen3.5-2B 指令版](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc) | CPT 與 SFT 的共同起點；未微調版為對照 | 原版與候選都用同一格式驗收 |
@@ -93,7 +93,7 @@
 
 ## 3B　第一個前沿實驗 · 自蒸餾微調（SDFT）
 
-**和 CV 蒸餾的連結**　把同一個模型分成兩個視角。學生只看到問題，教師額外看到一份高品質示範，類似訓練時允許教師讀取額外標註。部署時只保留學生。依據 [Self-Distillation Enables Continual Learning，演算法 1](https://arxiv.org/html/2601.19897v1)，先做小規模可行性測試。論文的收益需要在 Kai 上獨立驗證。
+**和 CV 蒸餾的連結**　把同一個模型分成兩個視角。學生只看到問題，教師額外看到一份高品質示範，類似訓練時允許教師讀取額外標註。部署時只保留學生。依據 [Self-Distillation Enables Continual Learning，演算法 1](https://arxiv.org/html/2601.19897v1)，先做小規模可行性測試。論文的收益需要在 Lai 上獨立驗證。
 
 1. **驗證訊號。** 取 32 個訓練情境，先量同一個 2B 有無示範時的差異。加入不相關示範和已更換實體的反例，檢查教師是否只會抄名字。如果教師看了示範沒有比較好，先修資料或模板。
 2. **建立對照。** 從同一個 SFT checkpoint 出發。A 繼續 SFT，B 做自蒸餾。使用相同訓練題目池、驗證集、LoRA 模組與 GPU 時間上限。另報告訓練 tokens 與實際更新步數，不假設兩者相同。
@@ -142,7 +142,7 @@ B、C 對齊監督 token 數、更新步數和解碼設定。報告答錯轉答�
 
 [架構實驗計畫](docs/architecture.md)逐項列出 L1–L3、E1–E2 和 H1 的改造位置、訓練參數、對照與停止條件。L1 可在第一個 SFT 基準可重載後啟動，不必等進階訓練全部結束。
 
-**優先試 Loop，保留不改架構的強對照。** [There Is No Free Loop，表 2 至 4](https://arxiv.org/html/2610.42030v1) 提供循環深度、解碼方式與訓練量的比較方法。Kai 的 2B 需要重新測試數學和繁中多輪對話，不能沿用論文的效果。
+**優先試 Loop，保留不改架構的強對照。** [There Is No Free Loop，表 2 至 4](https://arxiv.org/html/2610.42030v1) 提供循環深度、解碼方式與訓練量的比較方法。Lai 的 2B 需要重新測試數學和繁中多輪對話，不能沿用論文的效果。
 
 1. 先用小模型核對 LoopRes 的跨輪殘差來源、48 次層執行和 CPT→SFT checkpoint 交接；正式繁中品質用未見題與生成終止規格驗收。
 2. 比較直接重算、[縮小殘差步長](https://arxiv.org/abs/2605.23872)和[每輪專屬 LoRA](https://arxiv.org/abs/2410.20672)。確認各循環的注意力快取與 DeltaNet 狀態互不污染，檢查整段與逐 token 解碼一致性。透過 PyTorch 比較後，才估算 llama.cpp 改動並回 VPS 驗證。

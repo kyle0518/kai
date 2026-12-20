@@ -79,10 +79,10 @@ def atomic_json(path, obj):
 
 def upload(checkpoint, repo, path_in_repo):
     if checkpoint.is_symlink() or not checkpoint.is_file() or checkpoint.name != 'checkpoint.pt':
-        raise ValueError('Select a local Kai checkpoint.pt, not a directory or symlink')
+        raise ValueError('Select a local Lai checkpoint.pt, not a directory or symlink')
     api = private_api(repo)  # Recheck access/visibility at delivery, not only at startup.
     commit = api.upload_file(path_or_fileobj=checkpoint, path_in_repo=path_in_repo, repo_id=repo,
-                             repo_type='model', commit_message='Save resumable Kai training checkpoint')
+                             repo_type='model', commit_message='Save resumable Lai training checkpoint')
     files = api.get_paths_info(repo, [path_in_repo], revision=commit.oid, repo_type='model')
     if len(files) != 1 or files[0].path != path_in_repo or files[0].size != checkpoint.stat().st_size:
         raise RuntimeError('Hub did not verify the committed checkpoint path and file size')
@@ -179,7 +179,7 @@ class Budget:
 
 
 def retry(argv):
-    p = argparse.ArgumentParser(prog='kai upload-checkpoint', description='Retry one private Hub checkpoint backup.')
+    p = argparse.ArgumentParser(prog='lai upload-checkpoint', description='Retry one private Hub checkpoint backup.')
     p.add_argument('--checkpoint', type=Path, required=True)
     p.add_argument('--hf-repo', required=True)
     p.add_argument('--stage', choices=CHECKPOINT_STAGES,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install Kai into a checkout-local Python 3.12 environment on Linux.
+# Install Lai into a checkout-local Python 3.12 environment on Linux.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 die() { printf '%s\n' "$*" >&2; exit 1; }
@@ -29,7 +29,7 @@ if [[ -z "$backend" ]]; then
   elif (( major == 12 && minor >= 6 )); then
     backend=cu126
   else
-    die "nvidia-smi reports CUDA $major.$minor. Kai's pinned PyTorch needs a driver reporting CUDA 12.6 or newer."
+    die "nvidia-smi reports CUDA $major.$minor. Lai's pinned PyTorch needs a driver reporting CUDA 12.6 or newer."
   fi
 fi
 

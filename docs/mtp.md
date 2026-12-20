@@ -5,9 +5,9 @@
 The default remains text-only next-token training. Enable the pretrained auxiliary predictor explicitly on a full-parameter CPT, SFT, or QAT run:
 
 ```bash
-./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-mtp --mtp --mtp-weight 0.3
-./kai train sft --data data/sft --output runs/sft-mtp --init-full runs/cpt-mtp --mtp
-./kai smoke --mtp --output runs/mtp-smoke
+./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-mtp --mtp --mtp-weight 0.3
+./lai train sft --data data/sft --output runs/sft-mtp --init-full runs/cpt-mtp --mtp
+./lai smoke --mtp --output runs/mtp-smoke
 ```
 
 `--mtp` and `--no-mtp` are the two settings of the same switch. Omitting both leaves it off. `--no-mtp` makes that choice explicit in a script or experiment configuration. A new stage can choose differently; exact checkpoint resume requires the same setting and, when enabled, the same `--mtp-weight`. With MTP enabled the checkpoint contains the trained branch. A new enabled stage whose parent omitted MTP initializes the branch from the **official pretrained weights**, not random parameters. When disabled, only the main text weights are loaded and trained.

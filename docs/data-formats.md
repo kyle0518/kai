@@ -6,7 +6,7 @@ All inputs below are your own local files. No dataset upload is required. Each s
 
 | Stage | Input |
 |---|---|
-| CPT | UTF-8 TXT books via `./kai clean`, or JSONL with `text` and a unique `doc_id`. Use the same `family_id` for chapters of one book. |
+| CPT | UTF-8 TXT books via `./lai clean`, or JSONL with `text` and a unique `doc_id`. Use the same `family_id` for chapters of one book. |
 | SFT / QAT | Reviewed conversations as JSONL, with a `messages` array. Only the last assistant answer is supervised. |
 | RL | One verifiable `prompt` and exact `answer` per line. Group related variants with `family_id`. |
 
@@ -14,11 +14,11 @@ All inputs below are your own local files. No dataset upload is required. Each s
 
 Put one book or article per file in a folder of your choice, with unique filenames. Pass the actual folder path as `--input`. Use at least two independent families; do not concatenate books into one file.
 
-Kai scans subfolders recursively, skipping directories named `.git`, `.hg`, `.svn`, `.venv`, `venv`, `.conda`, `.tox`, `.nox`, `node_modules`, `__pycache__`, `.cache`, `.pytest_cache`, `.mypy_cache`, and `.ruff_cache`. TXT filenames must be unique across the scanned folders because the filename stem becomes `doc_id` and `family_id`. If names clash, Kai prints the full paths before writing any output.
+Lai scans subfolders recursively, skipping directories named `.git`, `.hg`, `.svn`, `.venv`, `venv`, `.conda`, `.tox`, `.nox`, `node_modules`, `__pycache__`, `.cache`, `.pytest_cache`, `.mypy_cache`, and `.ruff_cache`. TXT filenames must be unique across the scanned folders because the filename stem becomes `doc_id` and `family_id`. If names clash, Lai prints the full paths before writing any output.
 
 ```bash
-./kai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
-./kai prepare cpt --input data/books.jsonl --license 'source/version/training permission' --output data/cpt
+./lai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
+./lai prepare cpt --input data/books.jsonl --license 'source/version/training permission' --output data/cpt
 ```
 
 ### SFT: conversations
@@ -30,7 +30,7 @@ For local SFT and QAT, the default 2,048-token limit covers the entire formatted
 ```
 
 ```bash
-./kai prepare sft --input private/dialogues.jsonl --reviewed --license 'source/version/training permission' --output data/sft
+./lai prepare sft --input private/dialogues.jsonl --reviewed --license 'source/version/training permission' --output data/sft
 ```
 
 ### RL: exact answers
@@ -40,7 +40,7 @@ For local SFT and QAT, the default 2,048-token limit covers the entire formatted
 ```
 
 ```bash
-./kai prepare rl --input private/tasks.jsonl --license 'source/version/training permission' --output data/rl
+./lai prepare rl --input private/tasks.jsonl --license 'source/version/training permission' --output data/rl
 ```
 
 [Stage commands and acceptance criteria](training-stages.md)

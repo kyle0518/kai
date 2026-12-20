@@ -74,7 +74,7 @@ python3 -m evaluation.sft --model "$model" --adapter "$run/adapter" \
 
 ### 進階入口（上游 TRL，尚未整合）
 
-上游連結是實作入口，不是 Kai 的一鍵命令。需另建與 [SFT](02-sft.md) 隔離的環境、固定 TRL 版本和實驗依賴，先在 GPU 以小資料驗證載入、模板、梯度與存檔。絕不把 02 的 `checkpoint.pt` 當下列 trainer 的 checkpoint，也不把乾跑或 API 可匯入當作已完成訓練。
+上游連結是實作入口，不是 Lai 的一鍵命令。需另建與 [SFT](02-sft.md) 隔離的環境、固定 TRL 版本和實驗依賴，先在 GPU 以小資料驗證載入、模板、梯度與存檔。絕不把 02 的 `checkpoint.pt` 當下列 trainer 的 checkpoint，也不把乾跑或 API 可匯入當作已完成訓練。
 
 | 方法 | 上游入口 | 送入前需準備 |
 |---|---|---|

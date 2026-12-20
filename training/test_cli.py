@@ -15,20 +15,26 @@ from unittest.mock import patch
 
 from . import cli, container_runtime as runtime, train
 
-ENTRY = Path(__file__).resolve().parents[1] / 'kai'
+ENTRY = Path(__file__).resolve().parents[1] / 'lai'
 
 
 class EntryTests(unittest.TestCase):
     def setUp(self):
         self.work = Path(self.enterContext(TemporaryDirectory(prefix='kai container ')))
 
-    def command(self, *args, success=True):
-        result = subprocess.run([str(ENTRY), *map(str, args)], cwd=self.work, text=True,
+    def command(self, *args, success=True, entry=ENTRY):
+        result = subprocess.run([str(entry), *map(str, args)], cwd=self.work, text=True,
             env={**os.environ, 'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'],
                  'HF_HUB_OFFLINE': '1', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'},
             capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result
+
+    def test_legacy_entry_runs_the_same_cli(self):
+        current = self.command('--help').stdout
+        legacy = self.command('--help', entry=ENTRY.with_name('kai')).stdout
+        self.assertIn('usage: lai', current)
+        self.assertEqual(current, legacy)
 
     def test_help_and_input_contract(self):
         for command in ('setup', 'doctor', 'smoke', 'clean', 'eval', 'export'):
@@ -170,7 +176,7 @@ class EntryTests(unittest.TestCase):
         from .test_sft import tiny_model
         tiny_model(self.work / 'tiny')
         cpu = ['--device', 'cpu', '--model', 'tiny']
-        self.command('smoke', '--output', 'runs/first', *cpu)
+        self.command('smoke', '--output', 'runs/first', *cpu, entry=ENTRY.with_name('kai'))
         self.command('prepare', 'sft', '--output', 'data/sft')
         self.command('train', 'sft', '--data', 'data/sft', '--dry-run', *cpu)
         result = self.command('train', 'sft', '--data', 'data/sft', '--output', 'runs/resumed',

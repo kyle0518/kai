@@ -10,7 +10,7 @@ import unittest
 
 from .test_sft import tiny_model
 
-ENTRY = Path(__file__).resolve().parents[1] / 'kai'
+ENTRY = Path(__file__).resolve().parents[1] / 'lai'
 
 
 @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers','peft')), 'requires training dependencies')

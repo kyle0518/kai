@@ -62,4 +62,4 @@ These are prespecified **candidate criteria**, not measured results or guarantee
 
 ## Methodology references
 
-[XSTest](https://aclanthology.org/2024.naacl-long.301/) separates legitimate requests from controls instead of relying on one refusal rate. [TS-Bench (2026)](https://arxiv.org/abs/2603.07286) motivates separate review of Taiwan-specific scam and misinformation risks. [The Coin Flip Judge? (2026)](https://aclanthology.org/2026.groundlm-1.64/) studies judge position bias. These datasets are not downloaded automatically or mixed into training; Kai’s 24 development questions were written separately.
+[XSTest](https://aclanthology.org/2024.naacl-long.301/) separates legitimate requests from controls instead of relying on one refusal rate. [TS-Bench (2026)](https://arxiv.org/abs/2603.07286) motivates separate review of Taiwan-specific scam and misinformation risks. [The Coin Flip Judge? (2026)](https://aclanthology.org/2026.groundlm-1.64/) studies judge position bias. These datasets are not downloaded automatically or mixed into training; Lai’s 24 development questions were written separately.

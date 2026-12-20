@@ -1,10 +1,10 @@
-# Kai · Kaggle 工作流程（選用）
+# Lai · Kaggle 工作流程（選用）
 
 [English quick reference](kaggle-quick-reference.md)
 
 [English](../README.md) · [一般 GPU 容器主線](../README.zh-TW.md)
 
-Kai 是一套可重現的研究訓練流程，目標是改善小型語言模型的台灣繁體中文對話能力，並讓成品能在 CPU 上執行。涵蓋資料清洗與切分、Kaggle 訓練、逐階段評估，以及量化部署。這個倉庫提供程式與操作指南，不是預訓練權重或可直接部署的聊天服務。
+Lai 是一套可重現的研究訓練流程，目標是改善小型語言模型的台灣繁體中文對話能力，並讓成品能在 CPU 上執行。涵蓋資料清洗與切分、Kaggle 訓練、逐階段評估，以及量化部署。這個倉庫提供程式與操作指南，不是預訓練權重或可直接部署的聊天服務。
 
 - **先看結果與限制**：下方「已驗證」區分離線通路與尚未完成的完整 2B 實測。
 - **先跑通流程**：從 [雙 T4 單步檢查](#start) 開始；若只想看成品部署，跳到 [CPU 推論](#cpu)。
@@ -481,7 +481,7 @@ python3 -m evaluation.runner --gguf "runs/cpu-$JOB/kai-q4_0.gguf" \
 - 全量浮點版先跑 `python3 -m evaluation.sft --device cpu --profile quick --full-run "$RUN" --output "runs/review-$JOB"`
 - 人工標記後再 `python3 -m evaluation.sft --report-only --output "runs/review-$JOB"`
 - 這個分數不是 GGUF 分數；在 CPU 成品上重驗繁中用語、事實與多輪更正。額外記錄長提示的首字延遲與每秒可見中文字，避免出現 tokens/s 看似很快、實際還要等很久的情況。
-- [雙核 ARM 的原版 2B Q4_K_M 基準](./baseline.md)是單機實測參考（8.53 tokens/s、熱首字 4.46 秒、峰值 2.85 GiB），**不是 Kai 2B 或 LoopRes 的成績**。
+- [雙核 ARM 的原版 2B Q4_K_M 基準](./baseline.md)是單機實測參考（8.53 tokens/s、熱首字 4.46 秒、峰值 2.85 GiB），**不是 Lai 2B 或 LoopRes 的成績**。
 
 </details>
 

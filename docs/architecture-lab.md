@@ -4,7 +4,7 @@
 
 ### Goals and acceptance criteria
 
-LoopRes is Kai’s Loop Transformer architecture. Select it in the first stage with `--architecture loopres` and inherit it in SFT using `--init-full`. This path supports full-weight CPT/SFT and unquantized evaluation. Handoff, reloading and generation have been checked using a small CPU model; quality of the full Qwen3.5-2B run remains unverified. MoE is a separate Top-1 rsLoRA SFT experiment.
+LoopRes is Lai’s Loop Transformer architecture. Select it in the first stage with `--architecture loopres` and inherit it in SFT using `--init-full`. This path supports full-weight CPT/SFT and unquantized evaluation. Handoff, reloading and generation have been checked using a small CPU model; quality of the full Qwen3.5-2B run remains unverified. MoE is a separate Top-1 rsLoRA SFT experiment.
 
 | Observation | Next step | When to stop |
 |---|---|---|
@@ -17,7 +17,7 @@ LoopRes is Kai’s Loop Transformer architecture. Select it in the first stage w
 Use this only if you need a non-recurrent baseline, with the same prepared corpus and pinned Qwen3.5-2B-Base as the LoopRes quick start.
 
 ```bash
-./kai train cpt --model Qwen/Qwen3.5-2B-Base \
+./lai train cpt --model Qwen/Qwen3.5-2B-Base \
   --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
   --architecture dense --data data/cpt --output runs/cpt-dense --epochs 1
 ```

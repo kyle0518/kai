@@ -1,4 +1,4 @@
-"""Train and evaluate Kai on GPU Linux, without a notebook or cloud account."""
+"""Train and evaluate Lai on GPU Linux, without a notebook or cloud account."""
 import argparse
 from importlib import import_module
 from pathlib import Path
@@ -23,7 +23,7 @@ def smoke(argv):
     from . import prepare_sft, train, qwen
     from .arguments import add_attention_options, add_model_split, check_attention_options, check_model_split
     from .timebox import add_options
-    p = argparse.ArgumentParser(prog='kai smoke', description=COMMANDS['smoke'])
+    p = argparse.ArgumentParser(prog='lai smoke', description=COMMANDS['smoke'])
     add_options(p)
     add_model_split(p)
     add_attention_options(p)
@@ -57,7 +57,7 @@ def smoke(argv):
                            *(['--split-model'] if args.split_model else []),
                            *(['--nproc', str(args.nproc)] if args.nproc is not None else []),
                            *(['--revision', args.revision] if args.revision else [])],
-                          stage='sft', prog='kai smoke')
+                          stage='sft', prog='lai smoke')
 
 
 def main(argv=None, *, started=None):
@@ -69,8 +69,8 @@ def main(argv=None, *, started=None):
     if 'LOCAL_RANK' not in os.environ or ORIGIN not in os.environ:
         os.environ[ORIGIN] = str(monotonic() if started is None else started)
     args = list(sys.argv[1:] if argv is None else argv)
-    parser = argparse.ArgumentParser(prog='kai', description=__doc__,
-        epilog='Pass --help to a command or stage, e.g. kai train cpt --help.')
+    parser = argparse.ArgumentParser(prog='lai', description=__doc__,
+        epilog='Pass --help to a command or stage, e.g. lai train cpt --help.')
     commands = parser.add_subparsers(dest='command', required=True)
     for name, desc in COMMANDS.items():
         commands.add_parser(name, help=desc, add_help=False)
@@ -90,7 +90,7 @@ def main(argv=None, *, started=None):
         with training_display('sft', tail):
             return smoke(tail)
     if command in ('prepare', 'train'):
-        stage_parser = argparse.ArgumentParser(prog=f'kai {command}', description=COMMANDS[command])
+        stage_parser = argparse.ArgumentParser(prog=f'lai {command}', description=COMMANDS[command])
         stage_parser.add_argument('stage', choices=STAGES)
         stage = stage_parser.parse_args(tail[:1]).stage
         flags = tail[1:]
@@ -106,8 +106,8 @@ def main(argv=None, *, started=None):
             except (ValueError, OSError) as error:
                 stage_parser.error(str(error))
             if stage == 'rl':
-                return import_module('training.rl').main(flags, prog='kai train rl')
-            return import_module('training.train').main(flags, stage=stage, prog=f'kai train {stage}')
+                return import_module('training.rl').main(flags, prog='lai train rl')
+            return import_module('training.train').main(flags, stage=stage, prog=f'lai train {stage}')
     target = {'clean': 'training.clean_text', 'eval': 'evaluation.sft', 'export': 'training.export_cpu'}
     return import_module(target[command]).main(tail)
 
