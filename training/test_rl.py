@@ -57,7 +57,7 @@ class RLTests(unittest.TestCase):
         source, train, tasks = self.root / 'raw.jsonl', self.root / 'sft', self.root / 'rl'
         source.write_text(''.join(json.dumps(dict(prompt=q, answer='7')) + '\n'
                                   for q in ('一週幾天？', '七是幾？', '五加二？', '四加三？')))
-        prepare_stage.prepare('rl', tasks, [source], 'test')
+        prepare_stage.prepare('rl', tasks, [source])
         prepare_sft.main(['--output', str(train)])
         common = ['--model', str(self.snapshot), '--device', 'cpu']
         parent = sft.main([*common, '--method', 'rslora', '--train', str(train / 'train.jsonl'), '--validation',

@@ -72,7 +72,7 @@ class PrepareTests(unittest.TestCase):
         bad = [pair(prompt, family_id='blocked'), pair('另寫版本', family_id='blocked'),
                pair('前面加上說明。' + prompt + '請依原格式作答。')]
         path = self.source(good + bad + [good[0]])
-        rows, meta = prep.collect([path], None, 42, 'test')
+        rows, meta = prep.collect([path], None, 42)
         self.assertEqual(meta['counts'], dict(sampled=8, accepted=4, held_out=2,
                                               held_out_family=1, duplicate=1))
         self.assertEqual(len({r['family_id'] for r in rows if r['row'] < 4}), 1)
@@ -86,14 +86,21 @@ class PrepareTests(unittest.TestCase):
         with path.open('a', encoding='utf-8') as stream:
             stream.write('malformed\n')
         with self.assertRaises(SystemExit):
-            self.cli('blocked', '--input', str(path))
-        rights = ['--license', 'test fixture']
-        folder = self.cli('review', '--input', str(path), *rights)
-        self.assertTrue(prep.verify(folder)['review_required'])
-        self.assertEqual(prep.verify(folder)['counts']['invalid_json'], 1)
+            self.cli('blocked', '--input', str(path), '--license', 'retired flag')
+        folder = self.cli('review', '--input', str(path))
+        verified = prep.verify(folder)
+        self.assertTrue(verified['review_required'])
+        self.assertNotIn('license', verified['sources'][0])
+        self.assertEqual(verified['counts']['invalid_json'], 1)
         self.assertFalse((folder / 'train.jsonl').exists())
-        splits = self.cli('clean', '--input', str(folder / 'candidates.jsonl'), *rights, '--reviewed')
-        self.assertFalse(prep.verify(splits)['review_required'])
+        splits = self.cli('clean', '--input', str(folder / 'candidates.jsonl'), '--reviewed')
+        checked = prep.verify(splits)
+        self.assertFalse(checked['review_required'])
+
+        # Existing prepared data may still have the legacy field.
+        checked['sources'][0]['license'] = 'legacy note'
+        (splits / 'manifest.json').write_text(json.dumps(checked), encoding='utf-8')
+        self.assertEqual(prep.verify(splits)['files'], checked['files'])
         first = json.loads((splits / 'train.jsonl').read_text(encoding='utf-8').splitlines()[0])
         self.assertEqual(first['origin']['id'], first['id'])
         with self.assertRaises(SystemExit):
@@ -104,12 +111,12 @@ class PrepareTests(unittest.TestCase):
 
     def test_seeded_sample_and_over_budget_filter(self):
         path = self.source([pair(f'第{i}題') for i in range(100)])
-        first = prep.collect([path], 10, 77, 'test')
-        self.assertEqual(first, prep.collect([path], 10, 77, 'test'))
-        self.assertNotEqual(first[0], prep.collect([path], 10, 42, 'test')[0])
+        first = prep.collect([path], 10, 77)
+        self.assertEqual(first, prep.collect([path], 10, 77))
+        self.assertNotEqual(first[0], prep.collect([path], 10, 42)[0])
         self.assertEqual(first[1]['sources'][0]['rows'], 100)
         self.assertEqual(first[1]['sources'][0]['sha256'], prep.file_hash(path))
-        rows, meta = prep.collect([path], None, 42, 'test', length_check=lambda t: len(t[0]['content']) < 4)
+        rows, meta = prep.collect([path], None, 42, length_check=lambda t: len(t[0]['content']) < 4)
         self.assertEqual((len(rows), meta['counts']['over_budget']), (10, 90))
 
 

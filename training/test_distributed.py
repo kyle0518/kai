@@ -28,7 +28,7 @@ class DDPTests(unittest.TestCase):
             ('你好', '你好！'), ('早安', '早安，祝你有美好的一天！'), ('明天見', '再見。'),
             ('今天？', '今天！'), ('晚安！', '晚安，明天見。'), ('我想問你', '你好。')]]
         (root/'dialogs.json').write_text(json.dumps(rows), encoding='utf-8')
-        command('prepare','sft','--input','dialogs.json','--reviewed','--output','split','--license','test')
+        command('prepare','sft','--input','dialogs.json','--reviewed','--output','split')
         inherited = ['train','sft','--data','split','--device','cpu','--batch-size','1']
         base = [*inherited, '--model','tiny']
         ddp = ['--nproc','2','--gradient-accumulation','2']

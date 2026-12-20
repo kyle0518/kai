@@ -61,11 +61,10 @@ Put at least two independent UTF-8 books or articles in a folder of your choice,
 ./lai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl
 ```
 
-Split the cleaned corpus. Replace the `--license` example with your data’s actual source, version, and training permission.
+Split the cleaned corpus. Keep any source and permission records separately.
 
 ```bash
-./lai prepare cpt --input data/corpus.jsonl --output data/cpt \
-  --license 'replace with your source, version and training permission'
+./lai prepare cpt --input data/corpus.jsonl --output data/cpt
 ```
 
 ### 3. Check your GPU and start LoopRes training

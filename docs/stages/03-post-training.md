@@ -61,7 +61,6 @@ data=/kaggle/working/lai-stage03-a1-data
 model=/kaggle/working/lai-stage03-start
 run=/kaggle/working/lai-stage03-a1-smoke
 python3 -m training.prepare_sft --input /kaggle/working/a1-reviewed.jsonl \
-  --license '自有或可供微調使用的資料；換成實際授權紀錄' \
   --reviewed --output "$data"
 python3 -m training.train --method rslora --model "$model" --train "$data/train.jsonl" \
   --validation "$data/validation.jsonl" --output "$run" --device cuda \

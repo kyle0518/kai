@@ -9,13 +9,12 @@ The first run needs `--model`. Hub weights are pinned to an exact commit. For lo
 <a id="cpt"></a>
 ## 01 · Continued pretraining (CPT): Taiwan Traditional Chinese text
 
-**Data:** Use one UTF-8 TXT file per book or article, at least two independent source families, and unique filenames. Keep files you have permission to train on in a folder of your choice and pass its actual path as `--input`. Record the real source, version and training permission:
+**Data:** Use one UTF-8 TXT file per book or article, at least two independent source families, and unique filenames. Keep files you have permission to train on in a folder of your choice and pass its actual path as `--input`. Keep source, version, and permission records separately.
 
 ```bash
 D="$PWD/work"
-RIGHTS='replace with actual source, version and training permission'
 ./lai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
-./lai prepare cpt --input data/books.jsonl --license "$RIGHTS" --output data/cpt
+./lai prepare cpt --input data/books.jsonl --output data/cpt
 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output "$D/runs/cpt" \
   --epochs 1
 ```
@@ -33,8 +32,7 @@ RIGHTS='replace with actual source, version and training permission'
 
 ```bash
 D="$PWD/work"
-./lai prepare sft --input "$D/private/dialogues.jsonl" --reviewed \
-  --license 'actual source, version and permission' --output "$D/data/sft"
+./lai prepare sft --input "$D/private/dialogues.jsonl" --reviewed --output "$D/data/sft"
 ./lai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft" \
   --max-length 2048 --epochs 1
 ```
@@ -58,7 +56,7 @@ Keep `run.json`, `summary.json`, `metrics.jsonl` and `checkpoint.pt`. A checkpoi
 Use `prompt` and `answer` on each line, and group related questions by `family_id`. Start from a finished SFT run:
 
 ```bash
-./lai prepare rl --input "$D/private/rl.jsonl" --license 'actual source and permission' --output "$D/data/rl"
+./lai prepare rl --input "$D/private/rl.jsonl" --output "$D/data/rl"
 ./lai train rl --data "$D/data/rl" --init-full "$D/runs/sft" --output "$D/runs/rl" --max-steps 20
 ```
 

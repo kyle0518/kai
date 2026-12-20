@@ -9,13 +9,12 @@
 <a id="cpt"></a>
 ## 01 · CPT：讓模型熟悉台灣繁中正文
 
-**資料**：每個 UTF-8 TXT 放一本書或一篇文章，不用合併；不同來源至少兩組。每個檔名需唯一。把你有訓練許可的檔案放進自己選的資料夾，用 `--input` 指定實際路徑，再填入來源／版本／授權：
+**資料**：每個 UTF-8 TXT 放一本書或一篇文章，不用合併；不同來源至少兩組。每個檔名需唯一。把你有訓練許可的檔案放進自己選的資料夾，用 `--input` 指定實際路徑。資料來源、版本與使用許可請自行另外記錄。
 
 ```bash
 D="$PWD/work"
-RIGHTS='改成你的資料來源、版本與訓練許可'
 ./lai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
-./lai prepare cpt --input data/books.jsonl --license "$RIGHTS" --output data/cpt
+./lai prepare cpt --input data/books.jsonl --output data/cpt
 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output "$D/runs/cpt" \
   --epochs 1
 ```
@@ -32,8 +31,7 @@ RIGHTS='改成你的資料來源、版本與訓練許可'
 
 ```bash
 D="$PWD/work"
-./lai prepare sft --input "$D/private/dialogues.jsonl" --reviewed \
-  --license '改成實際來源、版本、許可' --output "$D/data/sft"
+./lai prepare sft --input "$D/private/dialogues.jsonl" --reviewed --output "$D/data/sft"
 ./lai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft" \
   --max-length 2048 --epochs 1
 ```
@@ -57,7 +55,7 @@ D="$PWD/work"
 每行使用 `prompt`、`answer`，相關題型共用 `family_id`。從已完成的 SFT 權重開始：
 
 ```bash
-./lai prepare rl --input "$D/private/rl.jsonl" --license '實際來源及許可' --output "$D/data/rl"
+./lai prepare rl --input "$D/private/rl.jsonl" --output "$D/data/rl"
 ./lai train rl --data "$D/data/rl" --init-full "$D/runs/sft" --output "$D/runs/rl" --max-steps 20
 ```
 

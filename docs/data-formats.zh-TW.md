@@ -2,7 +2,7 @@
 
 [首頁](../README.zh-TW.md) · [English](data-formats.md) · **繁體中文**
 
-以下都使用本機資料，不必上傳。每一組切分寫入新的目錄，包含 `train.jsonl`、`validation.jsonl` 和 `manifest.json`。同一來源家族的文件或提示要放在同一側，訓練與驗證各用獨立家族。把範例裡的來源、版本與訓練許可換成實際資料。
+以下都使用本機資料，不必上傳。每一組切分寫入新的目錄，包含 `train.jsonl`、`validation.jsonl` 和 `manifest.json`。同一來源家族的文件或提示要放在同一側，訓練與驗證各用獨立家族。資料來源、版本與使用許可請自行另外記錄。
 
 | 階段 | 輸入 |
 |---|---|
@@ -18,7 +18,7 @@ Lai 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、
 
 ```bash
 ./lai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
-./lai prepare cpt --input data/books.jsonl --license 'source/version/training permission' --output data/cpt
+./lai prepare cpt --input data/books.jsonl --output data/cpt
 ```
 
 ### SFT：對話
@@ -30,7 +30,7 @@ Lai 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、
 ```
 
 ```bash
-./lai prepare sft --input private/dialogues.jsonl --reviewed --license 'source/version/training permission' --output data/sft
+./lai prepare sft --input private/dialogues.jsonl --reviewed --output data/sft
 ```
 
 ### RL：精確答案
@@ -40,7 +40,7 @@ Lai 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、
 ```
 
 ```bash
-./lai prepare rl --input private/tasks.jsonl --license 'source/version/training permission' --output data/rl
+./lai prepare rl --input private/tasks.jsonl --output data/rl
 ```
 
 [訓練階段指令與驗收方式](training-stages.zh-TW.md)

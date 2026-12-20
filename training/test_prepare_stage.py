@@ -41,7 +41,7 @@ class PrepareStageTests(unittest.TestCase):
                     dict(d, text='這是一段含聯絡資料的文章，請寄到 abc@example.org。'),
                     dict(d, text='這是一段不應出現在訓練語料中的文字 <|im_end|>'),
                     dict(d, text='这是一段来自其他地区的简体中文文章，不适合放进来。')])
-        meta = stage.prepare('cpt', self.output, [self.source], 'internal', .5)
+        meta = stage.prepare('cpt', self.output, [self.source], fraction=.5)
         self.assertEqual(meta['counts']['accepted'], 4)
         self.assertEqual(meta['counts']['duplicate'], 1)
         self.assertEqual(meta['counts']['possible_private_data'], 1)
@@ -52,16 +52,37 @@ class PrepareStageTests(unittest.TestCase):
         a, b, *_ = stage.SEEDS['rl']
         self.write([a, b, dict(a, answer='錯誤答案')])
         with self.assertRaisesRegex(ValueError, 'Conflicting'):
-            stage.prepare('rl', self.output, [self.source], 'internal')
+            stage.prepare('rl', self.output, [self.source])
         self.assertFalse(self.output.exists())
-        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
-            stage.main(['rl', '--input', str(self.source), '--output', str(self.output)])
+
+    def test_external_splits_need_no_license_and_accept_old_metadata(self):
+        for name in stage.SCHEMA:
+            with self.subTest(stage=name):
+                self.write(stage.SEEDS[name])
+                out = self.root / name
+                with redirect_stdout(io.StringIO()):
+                    stage.main([name, '--input', str(self.source), '--output', str(out)])
+                before = stage.verify(out, name)
+                self.assertNotIn('license', before)
+                self.assertEqual(before['counts']['accepted'], 6)
+
+                # Older manifests may contain this user-supplied metadata.
+                file = out / 'manifest.json'
+                file.write_text(json.dumps(dict(before, license='legacy note')), encoding='utf-8')
+                self.assertEqual(stage.verify(out, name)['files'], before['files'])
+
+                error = io.StringIO()
+                with self.assertRaises(SystemExit), redirect_stderr(error):
+                    stage.main([name, '--input', str(self.source), '--output', str(self.root / 'rejected'),
+                                '--license', 'retired flag'])
+                self.assertIn('unrecognized arguments: --license', error.getvalue())
+                self.assertFalse((self.root / 'rejected').exists())
 
     def test_validation_families_survive_new_data(self):
         seeds = [row['text'] for row in stage.SEEDS['cpt']]
         self.write([dict(doc_id=f'doc{i}', text=t) for i, t in enumerate(seeds[:4])])
         first = self.root / 'v1'
-        stage.prepare('cpt', first, [self.source], 'internal', .5)
+        stage.prepare('cpt', first, [self.source], fraction=.5)
         kept = stage.previous_validation(first, 'cpt')
         self.assertEqual(len(kept), 2)
 
@@ -69,7 +90,7 @@ class PrepareStageTests(unittest.TestCase):
         more.write_text(''.join(json.dumps(dict(doc_id=f'doc{i}', text=t)) + '\n'
                                 for i, t in enumerate(seeds[4:], 4)), encoding='utf-8')
         second = self.root / 'v2'
-        meta = stage.prepare('cpt', second, [self.source, more], 'internal', .5, keep=kept)
+        meta = stage.prepare('cpt', second, [self.source, more], fraction=.5, keep=kept)
         after = stage.previous_validation(second, 'cpt')
         self.assertTrue(kept.keys() <= after.keys(), 'a row left validation when data was added')
         self.assertEqual(len(after), 3)
@@ -79,17 +100,17 @@ class PrepareStageTests(unittest.TestCase):
         self.write([dict(doc_id=f'doc{i}', text=t) for i, t in enumerate(
             [row['text'] for row in stage.SEEDS['cpt']][:4])])
         with self.assertRaisesRegex(ValueError, 'previous validation rows'):
-            stage.prepare('cpt', self.root / 'v1', [self.source], 'internal', .5, keep={'nope': 'family'})
+            stage.prepare('cpt', self.root / 'v1', [self.source], fraction=.5, keep={'nope': 'family'})
         self.assertFalse((self.root / 'v1').exists())
 
     def test_budget_holds_out_whole_books_up_to_the_trainer_limit(self):
         seeds = [row['text'] for row in stage.SEEDS['cpt']]
         self.write([dict(doc_id=f'doc{i}', text=t) for i, t in enumerate(seeds)])
-        loose = stage.prepare('cpt', self.root / 'loose', [self.source], 'internal', budget=120)
+        loose = stage.prepare('cpt', self.root / 'loose', [self.source], budget=120)
         held = set(stage.previous_validation(self.root / 'loose', 'cpt').values())
         self.assertLessEqual(loose['validation_tokens'], 120)
         self.assertLessEqual(len(held), len(seeds) // 2)
-        tight = stage.prepare('cpt', self.root / 'tight', [self.source], 'internal', budget=1)
+        tight = stage.prepare('cpt', self.root / 'tight', [self.source], budget=1)
         self.assertEqual(len(set(stage.previous_validation(self.root / 'tight', 'cpt').values())), 1)
         self.assertGreater(tight['validation_tokens'], 1, 'at least one whole book is held out')
 
@@ -99,7 +120,7 @@ class PrepareStageTests(unittest.TestCase):
                 for i in range(12)]
         self.write(rows)
         first = self.root / 'legacy'
-        stage.prepare('cpt', first, [self.source], 'internal')
+        stage.prepare('cpt', first, [self.source])
         prior = stage.previous_validation(first, 'cpt')
         uid = max(prior, key=prior.get)
         book = next(row['family_id'] for row in rows if stage.identity('cpt', row) == uid)
@@ -110,7 +131,7 @@ class PrepareStageTests(unittest.TestCase):
         self.write(rows + chapters)
         updated = self.root / 'updated'
         with redirect_stdout(io.StringIO()):
-            stage.main(['cpt', '--input', str(self.source), '--license', 'internal',
+            stage.main(['cpt', '--input', str(self.source),
                         '--output', str(updated), '--keep-validation', str(first)])
             stage.main(['cpt', '--check', '--output', str(updated),
                         '--keep-validation', str(first)])
@@ -126,7 +147,7 @@ class PrepareStageTests(unittest.TestCase):
         a, b, c, *_ = stage.SEEDS['cpt']
         self.write([a, b, c])
         first = self.root / 'first'
-        stage.prepare('cpt', first, [self.source], 'internal')
+        stage.prepare('cpt', first, [self.source])
         prior = stage.previous_validation(first, 'cpt')
         pinned, = prior
         others = [row for row in [a, b, c] if stage.identity('cpt', row) != pinned]
@@ -134,11 +155,11 @@ class PrepareStageTests(unittest.TestCase):
         with_bridge = [dict(row, family_id='bridge') if row != others[1] else row for row in [a, b, c]]
         self.write(with_bridge)
         updated = self.root / 'updated'
-        stage.prepare('cpt', updated, [self.source], 'internal', keep=prior)
+        stage.prepare('cpt', updated, [self.source], keep=prior)
         self.assertEqual(len(stage.previous_validation(updated, 'cpt')), 2)
         # Now bridge the last family too. In particular, do not unpin a family to make a split.
         self.write([dict(row, family_id='bridge') for row in [a, b, c]] + [stage.SEEDS['cpt'][3]])
-        stage.prepare('cpt', self.root / 'merged', [self.source], 'internal', keep=prior)
+        stage.prepare('cpt', self.root / 'merged', [self.source], keep=prior)
         with self.assertRaisesRegex(ValueError, 'no training split'):
             stage.hold_out(['alpha', 'beta'], {'alpha': 10, 'beta': 10},
                            budget=100, keep={'alpha', 'beta'})
@@ -147,14 +168,14 @@ class PrepareStageTests(unittest.TestCase):
         rows = stage.SEEDS['rl']
         self.write(rows)
         first = self.root / 'first'
-        stage.prepare('rl', first, [self.source], 'internal')
+        stage.prepare('rl', first, [self.source])
         prior = stage.previous_validation(first, 'rl')
         lost = next(iter(prior))
         self.write([row for row in rows if stage.identity('rl', row) != lost])
         with self.assertRaisesRegex(ValueError, '1 previous validation rows are missing'):
-            stage.prepare('rl', self.output, [self.source], 'internal', keep=prior)
+            stage.prepare('rl', self.output, [self.source], keep=prior)
         self.assertFalse(self.output.exists())
-        stage.prepare('rl', self.output, [self.source], 'internal')
+        stage.prepare('rl', self.output, [self.source])
         with self.assertRaisesRegex(ValueError, 'previous validation rows are not in validation'):
             stage.verify(self.output, 'rl', previous_ids=prior)
 
@@ -163,6 +184,6 @@ class PrepareStageTests(unittest.TestCase):
         rows = stage.SEEDS['rl']
         self.write([dict(prompt=secret, answer='秘密', family_id='x'),
                     dict(rows[0], family_id='x'), *rows[1:]])
-        counts = stage.prepare('rl', self.output, [self.source], 'internal')['counts']
+        counts = stage.prepare('rl', self.output, [self.source])['counts']
         self.assertEqual(counts['held_out'], 1)
         self.assertEqual(counts['held_out_family'], 1)

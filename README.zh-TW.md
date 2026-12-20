@@ -61,11 +61,10 @@ export WANDB_PROJECT=lai-training  # PROJECT
 ./lai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl
 ```
 
-切分清理後的語料。請將 `--license` 的範例文字換成實際的資料來源、版本與訓練許可。
+切分清理後的語料。資料來源與使用許可請自行另外記錄。
 
 ```bash
-./lai prepare cpt --input data/corpus.jsonl --output data/cpt \
-  --license '換成你的資料來源、版本和訓練許可'
+./lai prepare cpt --input data/corpus.jsonl --output data/cpt
 ```
 
 ### 3. 先用工具看建議，再開始 LoopRes 訓練

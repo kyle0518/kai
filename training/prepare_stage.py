@@ -217,10 +217,7 @@ def hold_out(groups, weight, *, fraction=None, budget=None, keep=None):
     return chosen, sum(weight.get(g, 0) for g in chosen)
 
 
-def prepare(stage, output, inputs=None, license_name=None, fraction=None, seed=42, keep=None,
-            budget=None):
-    if inputs and not (license_name or '').strip():
-        raise ValueError('Record the source, version and license')
+def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, budget=None):
     if fraction is not None and not 0 < fraction < 1:
         raise ValueError('Expected 0 < validation fraction < 1')
     if fraction is None and budget is None:
@@ -252,7 +249,6 @@ def prepare(stage, output, inputs=None, license_name=None, fraction=None, seed=4
         manifest.update(schema=SCHEMA[stage], seed=seed, validation_fraction=fraction,
                         validation_budget=budget, validation_tokens=held_tokens,
                         kept_from_previous=len(pinned), kept_from_previous_rows=len(previous_ids),
-                        license=license_name or 'Lai synthetic smoke examples',
                         held_out_sha256=reserved.sha256, review_required=False, files={},
                         pipeline_sha256=audit.file_hash(Path(__file__)))
         counts = Counter()
@@ -284,7 +280,6 @@ def main(argv=None):
     mode.add_argument('--input', type=Path, nargs='+')
     mode.add_argument('--smoke', action='store_true', help='use tiny synthetic data for plumbing only')
     mode.add_argument('--check', action='store_true')
-    p.add_argument('--license', help='source, version and license or permission')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--validation-fraction', type=float,
                    help='hold out this share of families instead of a token budget')
@@ -294,15 +289,11 @@ def main(argv=None):
     p.add_argument('--keep-validation', type=Path,
                    help='verified earlier split whose rows must remain in validation (also with --check)')
     args = p.parse_args(argv)
-    if args.input and not (args.license or '').strip():
-        p.error('--input requires --license')
-    if not args.input and args.license:
-        p.error('--license applies only to --input')
     budget = None if args.validation_fraction else args.validation_tokens
     prior = previous_validation(args.keep_validation, args.stage) if args.keep_validation else {}
     manifest = (verify(args.output, args.stage, previous_ids=prior) if args.check else
-                prepare(args.stage, args.output, args.input, args.license, args.validation_fraction,
-                        args.seed, prior, budget))
+                prepare(args.stage, args.output, args.input, fraction=args.validation_fraction,
+                        seed=args.seed, keep=prior, budget=budget))
     print(json.dumps({k: manifest[k] for k in ('schema', 'counts', 'files')}, ensure_ascii=False))
 
 

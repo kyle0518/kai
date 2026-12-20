@@ -222,7 +222,7 @@ class EntryTests(unittest.TestCase):
             (raw / f'{name}.txt').write_text(content, encoding='utf-8')
         self.command('clean', '--input', str(raw), '--output', 'data/corpus.jsonl')
         self.command('prepare', 'cpt', '--input', 'data/corpus.jsonl',
-                     '--output', 'data/cpt', '--license', 'synthetic test fixtures')
+                     '--output', 'data/cpt')
         base = ['train', 'cpt', '--data', 'data/cpt', '--device', 'cpu', '--model', 'tiny',
                 '--optimizer', 'muon', '--gradient-accumulation', '1', '--epochs', '2']
         self.command(*base, '--output', 'one', '--max-steps', '1')
@@ -279,7 +279,7 @@ class EntryTests(unittest.TestCase):
                                              encoding='utf-8')
         self.command('clean', '--input', str(raw), '--output', 'data/corpus.jsonl')
         self.command('prepare', 'cpt', '--input', 'data/corpus.jsonl',
-                     '--output', 'data/cpt', '--license', 'synthetic test fixtures')
+                     '--output', 'data/cpt')
         tok = qwen.load_tokenizer(str(self.work / 'tiny'))
         rows = (self.work / 'data/cpt/train.jsonl').read_text().splitlines()
         count = sum(len(tok.encode(json.loads(row)['text'], add_special_tokens=False)) + 1
@@ -323,7 +323,7 @@ class EntryTests(unittest.TestCase):
         data = self.work / 'dialogue.jsonl'
         data.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows), encoding='utf-8')
         self.command('prepare', 'sft', '--input', 'dialogue.jsonl', '--reviewed',
-                     '--license', 'synthetic test fixtures', '--output', 'data/sft')
+                     '--output', 'data/sft')
 
         opts = ['--data', 'data/sft', '--model', 'tiny', '--device', 'cpu']
         legacy = self.command('train', 'sft', *opts, '--max-length', '512', '--dry-run', success=False)

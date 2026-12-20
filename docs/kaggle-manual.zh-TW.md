@@ -194,7 +194,7 @@ LICENSE=other
 
 ```bash
 python3 -m training.prepare_stage cpt \
-  --input "$OUT" --license "$RIGHTS" --output data/cpt
+  --input "$OUT" --output data/cpt
 ```
 
 **2. 打包。** 在副本上再驗一次 manifest，寫好 `dataset-metadata.json`，不上傳。
@@ -214,7 +214,7 @@ kaggle datasets status "$U/lai-cpt-corpus"
 
 新增資料後，可用 `python3 -m training.prepare_stage cpt --check --output data/cpt-v2 --keep-validation data/cpt` 確認新版完整保留舊驗證資料。
 
-- `--license` 必填；`--output` 不能是已存在的目錄。被硬殺（`kill -9`、斷電）會在輸出目錄旁留下 `.lai-split-*` 暫存目錄，直接刪掉即可。
+- `--output` 不能是已存在的目錄。被硬殺（`kill -9`、斷電）會在輸出目錄旁留下 `.lai-split-*` 暫存目錄，直接刪掉即可。
 - 訓練與驗證要能按來源分開，輸入至少要有兩個獨立 family。
 - 之後加資料時，帶 `--keep-validation data/cpt` 並指定新的 `--output`。程式會核對舊切分，再把每筆舊驗證資料所在的新 family 整組留在驗證；只要有任何舊驗證資料缺失或被清洗排除，就中止，不會默默把舊題移進訓練。新 family 可能新增內容；需要直接比較兩次 loss 時，另外固定同一份驗證檔。
 - `--validation-tokens`（預設 10 萬）是**估算**預算，按切分後的完整 family 累計；太大的新 family 會跳過。舊驗證 family 不受預算縮減影響；若沒有任何 family 塞得下，至少仍保留一組。訓練實際限制是 `--validation-windows`，所以被分到驗證不保證每個視窗都會計分。要按 family 比例抽才用 `--validation-fraction`。
@@ -283,7 +283,7 @@ LICENSE=other
 
 # 1. 切分：人工確認後才加 --reviewed
 python3 -m training.prepare_sft --input "$OUT" \
-  --license "$RIGHTS" --reviewed --output data/sft
+  --reviewed --output data/sft
 
 # 2. 打包：本機驗證已審閱的切分
 python3 -m training.kaggle_cli stage-data --stage sft --prepared data/sft \
@@ -340,8 +340,7 @@ RIGHTS='填入題庫的實際來源、版本與使用許可'
 LICENSE=other
 
 # 1. 切分：驗證格式、去重，按題組留驗證集
-python3 -m training.prepare_stage rl --input "$OUT" \
-  --license "$RIGHTS" --output data/rl
+python3 -m training.prepare_stage rl --input "$OUT" --output data/rl
 
 # 2. 打包：上傳前在本機驗證
 python3 -m training.kaggle_cli stage-data --stage rl --prepared data/rl \
@@ -511,7 +510,7 @@ python3 -m evaluation.runner --gguf "runs/cpu-$JOB/lai-q4_0.gguf" \
 
 ```bash
 for d in fixes retain; do
-  python3 -m training.prepare_sft --input "private/$d.jsonl" --license "$RIGHTS" \
+  python3 -m training.prepare_sft --input "private/$d.jsonl" \
     --reviewed --validation-fraction 0.25 --output "data/$d"
 done
 python3 -m training.edit --init-adapter runs/sft/adapter --layer 15 \

@@ -2,7 +2,7 @@
 
 [Home](../README.md) · **English** · [繁體中文](data-formats.zh-TW.md)
 
-All inputs below are your own local files. No dataset upload is required. Each split is a new directory with `train.jsonl`, `validation.jsonl` and `manifest.json`. Keep independent sources on opposite sides; documents or prompts from the same family belong together. Record the actual source/version/training permission in place of the examples.
+All inputs below are your own local files. No dataset upload is required. Each split is a new directory with `train.jsonl`, `validation.jsonl` and `manifest.json`. Keep independent sources on opposite sides; documents or prompts from the same family belong together. Keep source, version, and permission records separately.
 
 | Stage | Input |
 |---|---|
@@ -18,7 +18,7 @@ Lai scans subfolders recursively, skipping directories named `.git`, `.hg`, `.sv
 
 ```bash
 ./lai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
-./lai prepare cpt --input data/books.jsonl --license 'source/version/training permission' --output data/cpt
+./lai prepare cpt --input data/books.jsonl --output data/cpt
 ```
 
 ### SFT: conversations
@@ -30,7 +30,7 @@ For local SFT and QAT, the default 2,048-token limit covers the entire formatted
 ```
 
 ```bash
-./lai prepare sft --input private/dialogues.jsonl --reviewed --license 'source/version/training permission' --output data/sft
+./lai prepare sft --input private/dialogues.jsonl --reviewed --output data/sft
 ```
 
 ### RL: exact answers
@@ -40,7 +40,7 @@ For local SFT and QAT, the default 2,048-token limit covers the entire formatted
 ```
 
 ```bash
-./lai prepare rl --input private/tasks.jsonl --license 'source/version/training permission' --output data/rl
+./lai prepare rl --input private/tasks.jsonl --output data/rl
 ```
 
 [Stage commands and acceptance criteria](training-stages.md)

@@ -40,11 +40,11 @@ python3 -m evaluation.sft --dry-run --profile quick
 
 `family_id` 可套用三種格式。以同一事件或模板改寫的樣本請共用 ID，不同來源最好加上來源前綴。可以有一則開頭的 `system`，之後必須是交替的 `user / assistant` 並以助理回答結尾。**只有最後一則回答和結束符受監督**。若要學習同一對話的每一輪，另做以各輪正確答案為結尾的前綴，全部保留同一 `family_id`。
 
-確認權限後先送審。下面的 `--license` 只是格式範例，請填入真實來源、版本與授權依據；不要放電話、金鑰或私人連結。
+確認資料可用後先送審。來源、版本與使用許可請自行另外記錄，不要在訓練資料混入電話、金鑰或私人連結。
 
 ```bash
 python3 -m training.prepare_sft \
-  --input data/authorized.jsonl --license "自有對話 v1，已取得訓練授權" \
+  --input data/authorized.jsonl \
   --sample-size 2000 --output data/review-v1
 ```
 
@@ -52,7 +52,7 @@ python3 -m training.prepare_sft \
 
 ```bash
 python3 -m training.prepare_sft \
-  --input data/approved-v1.jsonl --license "自有對話 v1，已取得訓練授權" \
+  --input data/approved-v1.jsonl \
   --reviewed --max-length 1024 --output data/sft-v2
 python3 -m training.prepare_sft --check --output data/sft-v2
 ```
@@ -71,7 +71,7 @@ python3 -m training.prepare_sft \
   --accept-cc-by-nc-sa-4.0 --output data/review-tw
 ```
 
-會讀完整個約 1.16 GB 的 JSONL、驗證 [固定 SHA-256](../training/prepare_sft.py)，但只對抽到的列做篩選。審核時不要把教師生成內容當成已查證事實。`--tw-instruct` 一律只產候選，不直接開訓。審完另存新檔，再照自有資料步驟用 `--input`，`--license` 改填原作者、資料集、revision、實際適用條款及所做變更。自行保留原始來源與審核紀錄。
+會讀完整個約 1.16 GB 的 JSONL、驗證 [固定 SHA-256](../training/prepare_sft.py)，但只對抽到的列做篩選。審核時不要把教師生成內容當成已查證事實。`--tw-instruct` 一律只產候選，不直接開訓。審完另存新檔，再照自有資料步驟用 `--input`。自行保留原作者、資料集、revision、實際適用條款、變更內容與審核紀錄。
 
 ### 清理與防洩漏
 

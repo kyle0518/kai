@@ -168,12 +168,12 @@ class Families:
         self.parent[y] = x
 
 
-def collect(paths, limit, seed, license_name, tw=False, length_check=None):
+def collect(paths, limit, seed, *, tw=False, length_check=None):
     sources, kept, counts = [], {}, Counter()
     reserved = Holdout()
     families, blocked = Families(), set()
     for index, path in enumerate(paths):
-        source = dict(file=path.name, license=license_name)
+        source = dict(file=path.name)
         sources.append(source)
         for line, raw in read_rows(path, limit, seed, source):
             counts['sampled'] += 1
@@ -294,7 +294,7 @@ def prepare(args):
         def length_check(turns):
             return encode(tok, turns).length <= args.max_length
 
-    rows, manifest = collect(paths, args.sample_size, args.seed, args.license or 'Lai synthetic seed',
+    rows, manifest = collect(paths, args.sample_size, args.seed,
                              tw=bool(args.tw_instruct), length_check=length_check)
     if args.max_length:
         manifest['token_budget'] = dict(tokenizer=args.tokenizer, max_length=args.max_length,
@@ -329,7 +329,6 @@ def main(argv=None):
     mode.add_argument('--tw-instruct', type=Path, help='pinned sample_500k.jsonl, candidate review only')
     mode.add_argument('--check', action='store_true', help='verify an existing output')
     p.add_argument('--output', type=Path, default=DEFAULT_OUTPUT)
-    p.add_argument('--license', help='source and license/permission record for --input')
     p.add_argument('--accept-cc-by-nc-sa-4.0', dest='accept_tw', action='store_true')
     p.add_argument('--reviewed', action='store_true', help='--input rows were reviewed for safety and quality')
     p.add_argument('--sample-size', type=int, help='sample this many raw rows per file before filtering')
@@ -344,12 +343,10 @@ def main(argv=None):
         p.error('--sample-size must be positive')
     if args.max_length is not None and args.max_length < 2:
         p.error('--max-length must be at least two')
-    if args.input and not (args.license or '').strip():
-        p.error('--input requires --license')
     if args.tw_instruct and not (args.accept_tw and args.sample_size):
         p.error('--tw-instruct requires --sample-size and --accept-cc-by-nc-sa-4.0')
-    if (args.reviewed or args.license) and not args.input:
-        p.error('--reviewed and --license apply only to --input')
+    if args.reviewed and not args.input:
+        p.error('--reviewed applies only to --input')
     manifest = verify(args.output) if args.check else prepare(args)
     print(json.dumps(dict(counts=manifest['counts'], files=manifest['files']), ensure_ascii=False))
     if manifest['review_required']:
