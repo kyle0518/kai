@@ -93,7 +93,7 @@ Start with UTF-8 articles or books from at least two independent sources, with o
 
 #### Plan the run
 
-Run the command printed under **Recommended usage**. The planner checks free VRAM on the visible GPUs and defaults to the pinned Qwen3.5-2B instruction model with DualLoop. It doesn't open your corpus or launch the full run; when comparing GPU layouts, it can run a short synthetic trial.
+Run the command printed under **Recommended usage**. The planner checks free VRAM on the visible GPUs and defaults to the pinned Qwen3.5-2B instruction model with DualLoop. It does not start a persistent training run. It uses short synthetic trials for throughput and, when prepared data is available, counts the real training tokens to estimate time for each timed layout.
 
 ```bash
 ./lai plan cpt --data data/cpt

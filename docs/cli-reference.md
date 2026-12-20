@@ -12,7 +12,7 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | Option | Default | What it controls |
 | --- | --- | --- |
 | `cpt` or `sft` | `cpt` | Choose a fresh full-weight training stage. You can omit `cpt`. |
-| `--data DIR` | `data/cpt` or `data/sft` | Puts the prepared data path in the generated command without opening it. |
+| `--data DIR` | `data/cpt` or `data/sft` | Set the prepared data path. For each successful timed trial, count the supervised tokens here and estimate training-update time. |
 | `--output DIR` | `runs/cpt-01` or `runs/sft-01` | If omitted, suggests the first free numbered directory. If supplied, uses that exact path and warns if it already exists. |
 | `--model MODEL` | Pinned `Qwen/Qwen3.5-2B` (Instruct) | Specify `Qwen/Qwen3.5-2B-Base` for the base model, another compatible Qwen3.5 Hub model, or a local snapshot. |
 | `--revision REF` | Built-ins stay pinned; other Hub models use their latest default-branch commit | A Hub commit, tag, or branch can override this. The planner prints the resolved SHA for training. Omit for local snapshots. |
@@ -24,6 +24,10 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--parallelism MODE` | Unset (automatic) | Only consider `ddp`, `fsdp2`, `mp`, or `mp-pipeline` when explicitly chosen. |
 | `--max-length N` | Start at `2048` tokens | Try shorter windows only if no length was specified. |
 | `--batch-size N` | `1` per GPU | Set examples per batch per device. |
+| `--epochs N` | `1` | Estimate these full passes and include the setting in the suggested command. |
+| `--max-steps N` | Unset | Cap optimizer updates. Layouts can process different token counts for the same cap. |
+| `--gradient-accumulation N` | `2` for the trial; `16` for training | Use the same accumulation in the trial, estimate and training command. Larger values take longer to test. |
+| `--seed N` | `42` | Match the training shuffle when estimating a capped, partial epoch. |
 | `--no-benchmark` | Off | Estimate memory without running synthetic training on DDP, MP or FSDP2. |
 | `--details` | Off | Show memory estimates, candidate layouts, and trial diagnostics. |
 | `--json` | Off | Print machine-readable output instead of text. |

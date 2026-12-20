@@ -93,7 +93,7 @@ export WANDB_PROJECT=YOUR_PROJECT
 
 #### 先規劃再執行
 
-執行 **Recommended usage** 下方的指令。`plan` 讀取可見 GPU 的剩餘顯存，預設從固定版 Qwen3.5-2B 指令模型開始，採用 DualLoop。它不讀語料或啟動正式訓練；需要比較分卡策略時，可能用合成資料做短測。
+執行 **Recommended usage** 下方的指令。`plan` 讀取可見 GPU 的剩餘顯存，預設從固定版 Qwen3.5-2B 指令模型開始，採用 DualLoop。它不啟動正式訓練；比較顯卡配置時會用合成資料做短測。若有已備好的訓練資料，會按實際監督 token 數，估算各已通過短測配置的訓練時間。
 
 ```bash
 ./lai plan cpt --data data/cpt

@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import shlex
 
-from . import mp_pipeline, mtp_config, plan_choices, precision, qwen
+from . import mp_pipeline, mtp_config, plan_choices, plan_eta, precision, qwen
 from .arguments import (LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS, add_parallelism_option,
                         default_model_revision)
 from .plan_memory import GIB, Shape, estimate, fsdp_state
@@ -246,7 +246,8 @@ def choose(candidates, goal):
 
 def compare_layouts(args, selected, candidates, budget, count, *, progress=None):
     """Verify DDP and time eligible multi-GPU layouts with real optimizer updates."""
-    if getattr(args, 'no_benchmark', False) or selected is None or selected.mode == 'single':
+    eta = plan_eta.has_training_file(args) if hasattr(args, 'data') else False
+    if (getattr(args, 'no_benchmark', False) or selected is None or (selected.mode == 'single' and not eta)):
         return selected, None
     goal = 'throughput' if getattr(args, 'parallelism', None) == 'ddp' else args.goal
     # Compare the same precision and TF32 mode. A DDP replica uses the same
@@ -255,7 +256,8 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
     for mode, pipelined in (('ddp', False), ('split', False), ('split', True), ('fsdp2', False)):
         if (mode, pipelined) in options:
             continue
-        if goal != 'throughput' and (mode == 'ddp' or (mode == 'split' and selected.mode == 'split') or pipelined):
+        if goal != 'throughput' and (selected.mode == 'single' or mode == 'ddp'
+                                     or (mode == 'split' and selected.mode == 'split') or pipelined):
             continue
         options.append((mode, pipelined))
     profiles = [choose([x for x in candidates if (x.mode, x.mp_pipeline) == option
@@ -263,19 +265,22 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
                 for option in options]
     profiles = [x for x in profiles if x is not None and (goal == 'throughput' or len(x.cards) == len(selected.cards))]
     # Even if DDP is the only requested/fitting layout, verify that it works.
-    if not profiles or (len(profiles) < 2 and selected.mode != 'ddp'):
+    if not profiles or (len(profiles) < 2 and selected.mode != 'ddp' and not eta):
         return selected, None
-    order = {'ddp': 0, 'split': 1, 'fsdp2': 2}
+    order = {'ddp': 0, 'single': 1, 'split': 2, 'fsdp2': 3}
     profiles.sort(key=lambda x: (order[x.mode], x.mp_pipeline))
     from . import plan_benchmark
 
     if progress is not None:
-        action = 'Comparing eligible layouts' if len(profiles) > 1 else 'Verifying DDP'
+        action = ('Comparing eligible layouts' if len(profiles) > 1
+                  else f'Verifying {option_name(selected.mode, selected.mp_pipeline)}')
         progress.stage(4, 'Layout trials', f'{action} with synthetic training')
     reports = []
     passing = []
     startup_timeout = getattr(args, 'benchmark_startup_timeout', plan_benchmark.STARTUP_TIMEOUT)
-    measurement_timeout = getattr(args, 'benchmark_timeout', plan_benchmark.TIMEOUT)
+    microbatches = getattr(args, 'gradient_accumulation', None) or plan_benchmark.MICROBATCHES
+    default_timeout = plan_benchmark.TIMEOUT * max(1., microbatches / plan_benchmark.MICROBATCHES)
+    measurement_timeout = getattr(args, 'benchmark_timeout', None) or default_timeout
     for position, layout in enumerate(profiles, 1):
         indices = tuple(g.index for g in layout.cards)
         visible = selected_visibility(indices, count, os.environ.get('CUDA_VISIBLE_DEVICES'))
@@ -286,7 +291,8 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
         payload = dict(stage=args.stage, model=args.model, config=budget['config'], parameters=budget['parameters'],
                        architecture=args.architecture, optimizer=args.optimizer, max_length=args.max_length,
                        batch_size=args.batch_size, mode=layout.mode, mixed_precision=layout.mixed_precision,
-                       tf32=layout.tf32, mp_pipeline=layout.mp_pipeline, startup_timeout=startup_timeout,
+                       tf32=layout.tf32, mp_pipeline=layout.mp_pipeline, microbatches=microbatches,
+                       startup_timeout=startup_timeout,
                        measurement_timeout=measurement_timeout)
         if getattr(args, 'mtp', False):
             payload.update(mtp_depth=args.mtp_depth, mtp_weight=args.mtp_weight)
@@ -310,7 +316,7 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
         if timing['status'] == 'passed':
             passing.append((layout, timing['tokens_per_second']))
     comparison = dict(runs=reports, warmup_steps=plan_benchmark.WARMUP, timed_steps=plan_benchmark.SAMPLES,
-                      microbatches_per_step=plan_benchmark.MICROBATCHES, startup_timeout=startup_timeout,
+                      microbatches_per_step=microbatches, startup_timeout=startup_timeout,
                       measurement_timeout=measurement_timeout, per_layout_timeout=startup_timeout + measurement_timeout)
     if not passing:
         return None, dict(comparison, decision='failed')
@@ -405,6 +411,11 @@ def command(args, revision, layout, count, original_visibility):
              '--max-length', str(args.max_length),
              '--batch-size', str(args.batch_size), '--data', args.data if args.data is not None else f'data/{args.stage}',
              '--output', unused_output(args.output, args.stage)]
+    for name, default in (('epochs', 1), ('max_steps', None), ('gradient_accumulation', None),
+                          ('seed', plan_eta.TRAIN_SEED)):
+        value = getattr(args, name, default)
+        if value != default:
+            flags.extend(('--' + name.replace('_', '-'), str(value)))
     if getattr(args, 'mtp', False):
         flags.extend(('--mtp', '--mtp-depth', str(args.mtp_depth), '--mtp-weight', str(args.mtp_weight)))
     if revision and (args.revision or revision != default_model_revision(args.model)):
@@ -458,6 +469,8 @@ def layout_options(args, candidates, selected, comparison, *, nccl, cards):
             row.update(status='unavailable', reason='NCCL unavailable')
         elif mode == 'fsdp2' and args.mixed_precision == 'fp16':
             row.update(status='unavailable', reason='FSDP2 does not use FP16')
+        elif mode == 'split' and pipeline and getattr(args, 'gradient_accumulation', None) == 1:
+            row.update(status='not_requested', reason='pipeline needs at least two microbatches')
         elif mode == 'split' and pipeline and getattr(args, 'mtp', False):
             row.update(status='not_requested', reason='MTP uses serial layer splitting')
         elif mode == 'split' and (args.mp_pipeline is not None and args.mp_pipeline != pipeline):
@@ -566,7 +579,8 @@ def report(args, torch, *, progress=None):
                                   max_length=length, nccl=nccl, stage=args.stage,
                                   mixed_precision=args.mixed_precision, tf32=args.tf32, pipeline=args.mp_pipeline,
                                   parallelism=args.parallelism, nproc=args.nproc):
-                yield plan_choices.Candidate(kind, layout)
+                if not layout.mp_pipeline or getattr(args, 'gradient_accumulation', None) != 1:
+                    yield plan_choices.Candidate(kind, layout)
 
     lengths = plan_choices.context_lengths(args.max_length, metadata.get('context_limit', plan_choices.CONTEXT_TARGET))
     decision = plan_choices.select_windows(lengths, candidates_at, goal=planning_goal, preference=allowed,
@@ -615,6 +629,20 @@ def report(args, torch, *, progress=None):
             result['benchmark'] = comparison
             if layout is None:
                 result['reason'] = 'None of the tested layouts completed the synthetic training trial.'
+    eta_stage = (5, 'Training time')
+    if comparison is not None:
+        if progress is not None and progress.stages >= 5:
+            progress.stage(*eta_stage, 'Counting the prepared training tokens')
+        result['training_time'] = plan_eta.report(args, revision, comparison)
+        if progress is not None and progress.stages >= 5:
+            estimated = result['training_time']['status'] == 'estimated'
+            progress.finish('Estimated time from measured throughput.' if estimated else 'No time estimate available.',
+                            status='OK' if estimated else 'SKIP')
+    elif plan_eta.has_training_file(args):
+        result['training_time'] = dict(status='unavailable', reason='No layout was timed.',
+                                       data_supplied=args.data is not None)
+        if progress is not None and progress.stages >= 5:
+            progress.finish('No layout was timed.', status='SKIP', stage=eta_stage)
     result['layout_options'] = layout_options(args, candidates, layout, comparison, nccl=nccl, cards=cards)
     if comparison and layout is None:
         return result
@@ -677,7 +705,7 @@ def gib(value):
 
 def option_name(mode, pipeline=False):
     return ('MP pipeline' if pipeline else 'MP serial') if mode == 'split' else {
-        'ddp': 'DDP', 'fsdp2': 'FSDP2'}[mode]
+        'ddp': 'DDP', 'fsdp2': 'FSDP2', 'single': 'Single GPU'}[mode]
 
 
 def print_other_options(result):
@@ -739,6 +767,33 @@ def print_details(result, planned, gpus):
                     print(f'    {line}')
 
 
+def print_training_time(report, *, details=False):
+    if report['status'] != 'estimated':
+        if details or report.get('data_supplied'):
+            print(f"Estimated training time: unavailable. {report['reason']}")
+        return
+    from .progress import duration
+
+    cap = f", cap {report['max_steps']:,} updates" if report['max_steps'] is not None else ''
+    print(f"Estimated training time ({report['epochs']} epochs{cap}, training updates only):")
+    for row in report['layouts']:
+        name = option_name(row['mode'], row['mp_pipeline'])
+        if 'estimated_training_seconds' not in row:
+            print(f"  {name}: unavailable ({row['trial_status']})")
+            continue
+        seconds = row['estimated_training_seconds']
+        time = '<1s' if seconds < 1 else duration(seconds)
+        print(f"  {name}: ~{time} ({row['updates']:,} updates, {row['supervised_tokens']:,} supervised tokens "
+              f"at {row['tokens_per_second']:,.0f} tok/s)")
+    print('  Based on synthetic trials; excludes data preparation, validation, checkpoints and uploads.')
+    if report.get('stage') == 'sft':
+        print('  SFT timing can differ when real prompts are long or answers are short.')
+    if report['trial_microbatches'] != report['gradient_accumulation']:
+        print(f"  Trial uses {report['trial_microbatches']} microbatches/update; "
+              f"training uses {report['gradient_accumulation']}. "
+              'For a closer trial, set --gradient-accumulation explicitly.')
+
+
 def print_report(result, *, details=False, default_data=False):
     mode = result['recommendation']
     gpus = {g['index']: g for g in result['gpus']}
@@ -791,6 +846,8 @@ def print_report(result, *, details=False, default_data=False):
         else:
             print(result['reason'])
     print_other_options(result)
+    if estimate := result.get('training_time'):
+        print_training_time(estimate, details=details)
     if planned and 'mixed_precision' in planned:
         print(f'{"Precision" if mode else "Closest layout precision"}: '
               f'{precision.LABELS[planned["mixed_precision"]]} | '
@@ -828,7 +885,13 @@ def main(argv=None):
     parser.add_argument('--batch-size', type=int, default=1, metavar='N',
                         help='examples per batch per device (default: 1)')
     parser.add_argument('--data', metavar='DIR',
-                        help='prepared directory; not opened (default in command: data/<stage>)')
+                        help='prepared directory for trainee command and time estimate (default: data/<stage>)')
+    parser.add_argument('--epochs', type=int, default=1, metavar='N', help='full passes in the estimate (default: 1)')
+    parser.add_argument('--max-steps', type=int, metavar='N', help='cap optimizer updates in the estimate and command')
+    parser.add_argument('--gradient-accumulation', type=int, metavar='N',
+                        help='trial and training microbatches per update; omit for a short trial and the train default')
+    parser.add_argument('--seed', type=int, default=plan_eta.TRAIN_SEED, metavar='N',
+                        help='training shuffle seed (default: 42)')
     parser.add_argument('--output', metavar='DIR',
                         help='exact output path, must not exist; omit for first free runs/<stage>-01, -02, etc.')
     parser.add_argument('--no-benchmark', action='store_true',
@@ -836,15 +899,19 @@ def main(argv=None):
     from .plan_benchmark import STARTUP_TIMEOUT, TIMEOUT
     parser.add_argument('--benchmark-startup-timeout', type=int, default=STARTUP_TIMEOUT, metavar='SECONDS',
                         help=f'per-layout setup and warm-up limit (default: {STARTUP_TIMEOUT}s)')
-    parser.add_argument('--benchmark-timeout', type=int, default=TIMEOUT, metavar='SECONDS',
-                        help=f'per-layout timed updates limit, after warm-up (default: {TIMEOUT}s)')
+    parser.add_argument('--benchmark-timeout', type=int, metavar='SECONDS',
+                        help=f'per-layout timed updates limit (default: {TIMEOUT}s, scaled for explicit accumulation)')
     display = parser.add_mutually_exclusive_group()
     display.add_argument('--details', action='store_true', help='show per-GPU estimates and notes after the summary')
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
     mtp_config.check_args(parser, args)
-    if args.benchmark_startup_timeout < 1 or args.benchmark_timeout < 1:
+    if args.benchmark_startup_timeout < 1 or (args.benchmark_timeout is not None and args.benchmark_timeout < 1):
         parser.error('benchmark timeout settings must be at least one second')
+    if any(x is not None and x < 1 for x in (args.epochs, args.max_steps, args.gradient_accumulation)):
+        parser.error('--epochs, --max-steps and --gradient-accumulation must be positive')
+    if args.gradient_accumulation == 1 and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):
+        parser.error('MP pipeline requires at least two microbatches per update')
     if args.mtp and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):
         parser.error('MTP can use serial MP, DDP or FSDP2, not --parallelism mp-pipeline')
     if args.parallelism is not None and args.mp_pipeline is not None:
@@ -853,7 +920,8 @@ def main(argv=None):
         parser.error('--nproc needs --parallelism ddp or fsdp2 and a value of at least 2')
     if (args.max_length is not None and args.max_length < 2) or args.batch_size < 1:
         parser.error('--max-length must be at least 2 and --batch-size must be positive')
-    with CommandProgress('Plan', 4, enabled=not args.json) as progress:
+    stages = 5 if not args.no_benchmark and plan_eta.has_training_file(args) else 4
+    with CommandProgress('Plan', stages, enabled=not args.json) as progress:
         progress.stage(1, 'Python & CUDA', 'Importing PyTorch')
         try:
             import torch

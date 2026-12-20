@@ -318,13 +318,14 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     phase('Reading model configuration')
     mode = payload['mode']
     is_fsdp = mode == 'fsdp2'
+    microbatches = payload.get('microbatches', MICROBATCHES)
     args = SimpleNamespace(stage=payload['stage'], model=payload['model'], revision=None, device='cuda',
                            method='full', architecture_config=architecture_settings(payload['architecture']),
                            attention_backend='sdpa', split_model=mode == 'split', fsdp2=is_fsdp,
                            mixed_precision=payload['mixed_precision'], tf32='on' if payload['tf32'] else 'off',
                            optimizer=payload['optimizer'], mp_pipeline=payload.get('mp_pipeline', False),
                            batch_size=payload['batch_size'], max_length=payload['max_length'],
-                           gradient_accumulation=MICROBATCHES)
+                           gradient_accumulation=microbatches)
     config = Qwen3_5TextConfig.from_dict(payload['config'])
 
     def random_backbone(*_, dtype, attention_backend, **__):
@@ -345,9 +346,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         count = payload['batch_size']
         length = payload['max_length']
         examples = [train.Example([1], [rng.randrange(1, config.vocab_size) for _ in range(length - 1)])
-                    for _ in range(count * MICROBATCHES)]
+                    for _ in range(count * microbatches)]
         world = group.size if group else 1
-        tokens = count * world * (length - 1) * MICROBATCHES
+        tokens = count * world * (length - 1) * microbatches
         torch.manual_seed(319)
         phase('Building synthetic model and checking kernels')
         with patch.object(qwen, 'load_model', random_backbone):
@@ -367,6 +368,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         optimizer = full.optimizer(model, lr, args.optimizer)
         scaler = torch.amp.GradScaler('cuda', enabled=(dtype == torch.float16))
         times = []
+        local_devices = (0, 1) if mode == 'split' else (device,)
         for step in range(WARMUP + SAMPLES):
             if step < WARMUP:
                 phase('Warming up (may compile kernels)', completed=step)
@@ -374,8 +376,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 torch.cuda.synchronize(device)
                 torch.distributed.barrier(device_ids=[group.local])
             else:
-                for i in range(2):
-                    torch.cuda.synchronize(i)
+                for local_device in local_devices:
+                    torch.cuda.synchronize(local_device)
             if step >= WARMUP:
                 phase('Measuring', completed=step, timing=step == WARMUP)
             start = perf_counter()
@@ -385,8 +387,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 torch.cuda.synchronize(device)
                 elapsed = max(group.numbers(round((perf_counter() - start) * 1e6), device)) / 1e6
             else:
-                for i in range(2):
-                    torch.cuda.synchronize(i)
+                for local_device in local_devices:
+                    torch.cuda.synchronize(local_device)
                 elapsed = perf_counter() - start
             if step >= WARMUP:
                 times.append(elapsed)

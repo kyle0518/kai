@@ -1014,6 +1014,126 @@ class RealModelPlan(unittest.TestCase):
         self.assertEqual(measured['tokens_per_step'], 2 * (16 - 1) * plan_benchmark.MICROBATCHES)
         self.assertGreater(measured['tokens_per_second'], 0)
 
+    def test_cpt_training_time_uses_real_windows_and_each_layout_workload(self):
+        import random
+        from . import cpt, cpt_tokens, plan_eta, prepare_stage, train
+        from .test_sft import tiny_model
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        model, data, destination = root / 'tiny', root / 'cpt', root / 'train'
+        self.enterContext(patch.dict(os.environ, {'HF_HUB_OFFLINE': '1', 'CUDA_VISIBLE_DEVICES': '0,1'}))
+        tiny_model(model)
+        prepare_stage.prepare('cpt', data)
+        tok = qwen.load_tokenizer(str(model))
+        corpus = cpt.Corpus(data / 'train.jsonl', tok, 32)
+        self.addCleanup(corpus.close)
+        def actual_batches(size):
+            for epoch in range(2):
+                order = list(range(len(corpus)))
+                random.Random(19 + epoch).shuffle(order)
+                yield from train.batches(order, size)
+
+        flags = ['--model', str(model), '--data', str(data), '--max-length', '32', '--architecture', 'dense',
+                 '--optimizer','adafactor', '--batch-size','1', '--gradient-accumulation','3',
+                 '--epochs','2', '--max-steps','3', '--seed','19', '--output', str(destination)]
+        cards = [card(0,64), card(1,64)]
+        rates = {('ddp', False):160, ('split', False):100, ('split', True):120}
+
+        def measure(layout, _, *, payload, **__):
+            self.assertEqual(payload['microbatches'], 3)
+            rate = rates.get((layout.mode, layout.mp_pipeline))
+            return (dict(status='passed', tokens_per_second=rate) if rate else
+                    dict(status='timeout', error='test injected timeout'))
+
+        def run():
+            with (patch.object(plan, 'detect', return_value=(cards, 2, True, [])),
+                  patch.object(plan_benchmark, 'worker_command', side_effect=measure),
+                  patch.object(qwen, 'load_model', side_effect=AssertionError('ETA loaded weights')),
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+                return cli.main(['plan','cpt','--goal','throughput','--json',*flags])
+
+        first = run()
+        self.assertFalse(destination.exists())
+        cpt_tokens.build(data, str(model))
+        self.assertEqual(first['training_time'], run()['training_time'])
+        eta = first['training_time']
+        self.assertEqual((eta['status'], eta['supervised_tokens_per_epoch'], eta['examples']),
+                         ('estimated', train.token_count(corpus), len(corpus)))
+        for row in eta['layouts']:
+            with self.subTest(mode=row['mode'], pipeline=row['mp_pipeline']):
+                if row['mode']=='fsdp2':
+                    self.assertEqual(row['trial_status'], 'timeout')
+                    self.assertNotIn('estimated_training_seconds', row)
+                    continue
+                group = 6 if row['mode'] == 'ddp' else 3
+                from itertools import islice
+                used = islice(actual_batches(group), 3)
+                expected = sum(len(corpus[i].target) for batch in used for i in batch)
+                self.assertEqual(row['supervised_tokens'], expected)
+                self.assertEqual(row['updates'], 3)
+                self.assertAlmostEqual(row['estimated_training_seconds'], expected / row['tokens_per_second'])
+        command = shlex.split(first['recommended_usage'])
+        for flag, value in (('--epochs','2'),('--max-steps','3'),('--gradient-accumulation','3'),('--seed','19')):
+            self.assertEqual(command[command.index(flag)+1], value)
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            cli.main(['train','cpt','--device','cpu','--validation-windows','1','--no-wandb','--no-hf-upload',*flags])
+        seen = sum(json.loads(x)['supervised_tokens'] for x in (destination/'metrics.jsonl').read_text().splitlines())
+        serial = next(x for x in eta['layouts'] if x['mode']=='split' and not x['mp_pipeline'])
+        self.assertEqual(seen, serial['supervised_tokens'])
+        text = io.StringIO()
+        with redirect_stdout(text):
+            plan.print_training_time(eta)
+        self.assertIn('FSDP2: unavailable (timeout)',text.getvalue())
+        self.assertIn('excludes data preparation, validation, checkpoints and uploads',text.getvalue())
+
+    def test_sft_training_time_counts_answer_tokens_and_single_gpu(self):
+        from . import prepare_sft, train
+        from .test_sft import tiny_model
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        model = root / 'tiny'
+        self.enterContext(patch.dict(os.environ, HF_HUB_OFFLINE='1', CUDA_VISIBLE_DEVICES='0'))
+        tiny_model(model)
+        data = root / 'sft'
+        with redirect_stderr(io.StringIO()):
+            prepare_sft.main(['--output', str(data)])
+        tok = qwen.load_tokenizer(str(model))
+        examples = train.read_split(data/'train.jsonl', tok, 1024)
+        self.assertGreater(sum(e.length for e in examples), train.token_count(examples))
+        cards = [card(0,64)]
+        flags = ['--model', str(model), '--data', str(data), '--max-length','1024',
+                 '--architecture','dense','--optimizer','adafactor','--epochs','2']
+        with (patch.object(plan, 'detect', return_value=(cards, 1, False, [])),
+              patch.object(plan_benchmark, 'worker_command',
+                           return_value=dict(status='passed', tokens_per_second=250)) as worker,
+              redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO())):
+            doc = cli.main(['plan','sft','--json',*flags])
+            estimate_only = cli.main(['plan','sft','--json','--no-benchmark',*flags])
+        self.assertEqual(estimate_only['training_time']['status'], 'unavailable')
+        worker.assert_called_once()
+        self.assertEqual(worker.call_args.args[0].mode,'single')
+        self.assertEqual(worker.call_args.kwargs['payload']['microbatches'],2)
+        eta = doc['training_time']
+        item = eta['layouts'][0]
+        self.assertEqual(item['supervised_tokens'],2 * train.token_count(examples))
+        self.assertEqual(item['estimated_training_seconds'],item['supervised_tokens']/250)
+        self.assertEqual((eta['gradient_accumulation'],eta['trial_microbatches']), (16,2))
+        with (patch.object(train, 'run', side_effect=lambda args: args), redirect_stderr(io.StringIO()),
+              redirect_stdout(io.StringIO())):
+            train_args = cli.main(['train','sft','--device','cpu','--output',str(root/'unused'),*flags])
+        self.assertEqual(eta['gradient_accumulation'], train_args.gradient_accumulation)
+
+    def test_eta_missing_data_does_not_open_tokenizer_or_block_a_tested_plan(self):
+        from . import plan_eta
+
+        args = SimpleNamespace(data=str(Path(self.enterContext(TemporaryDirectory()))/'nothing'), stage='cpt')
+        benchmark = dict(microbatches_per_step=2, runs=[dict(status='passed')])
+        with patch.object(plan_eta, 'prepared_targets', side_effect=AssertionError('unexpected tokenizer read')):
+            report = plan_eta.report(args, None, benchmark)
+        self.assertEqual(report['status'], 'unavailable')
+        self.assertIn('train.jsonl', report['reason'])
+
     def test_synthetic_probe_model_runs_real_loss_backward_and_optimizer(self):
         import torch
         from training import full, train
