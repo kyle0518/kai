@@ -104,8 +104,8 @@ def _defaults(path, stage, argv):
             valid = sig.get('data', {}).get('validation', {})
             set_if_omitted('--validation-windows', valid.get('used_windows'))
     if sig.get('distribution') == 'fsdp2':
-        if not _has(argv, '--fsdp2'):
-            extra.append('--fsdp2')
+        if not (_has(argv, '--fsdp2') or _has(argv, '--parallelism')):
+            extra.extend(('--parallelism', 'fsdp2'))
         if sig.get('fsdp_cpu_offload') and not _has(argv, '--fsdp-cpu-offload'):
             extra.append('--fsdp-cpu-offload')
         # An external torchrun must not recursively start more worker processes.

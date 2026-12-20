@@ -1,4 +1,6 @@
 """Shared arguments for local and hosted trainers. No accelerator imports at CLI startup."""
+import argparse
+import os
 from pathlib import Path
 
 
@@ -13,6 +15,7 @@ def add_runtime(parser):
     add_wandb_options(parser)
     add_precision_options(parser)
     add_model_split(parser)
+    add_parallelism_option(parser)
     add_attention_options(parser)
     parser.add_argument('--output', type=Path, help='output directory; lai train --resume uses a fresh child if it already exists')
     parser.add_argument('--model', help='required for a fresh run; inherited from a checkpoint or parent stage')
@@ -44,8 +47,51 @@ def require_model_source(parser, args):
 
 
 def add_model_split(parser):
-    parser.add_argument('--split-model', action='store_true',
-                        help='split full training across the first two visible CUDA GPUs (not DDP)')
+    parser.add_argument('--split-model', action='store_true', help=argparse.SUPPRESS)
+
+
+PARALLELISMS = ('ddp', 'fsdp2', 'mp', 'mp-pipeline')
+PARALLEL_LAYOUTS = {'ddp': ('ddp', False), 'fsdp2': ('fsdp2', False),
+                    'mp': ('split', False), 'mp-pipeline': ('split', True)}
+LAYOUT_PARALLELISMS = {layout: name for name, layout in PARALLEL_LAYOUTS.items()}
+
+
+def add_parallelism_option(parser, *, planner=False):
+    default = 'omit to let plan choose' if planner else 'omit for single-device training'
+    parser.add_argument('--parallelism', choices=PARALLELISMS,
+                        help=f'data parallel, sharded, serial layer split, or pipelined layer split; {default}')
+
+
+def apply_training_parallelism(parser, args, *, stage):
+    """Translate the public mode into the established launcher and model settings."""
+    mode = args.parallelism
+    if mode is None:
+        return  # Legacy flags still mean exactly what they used to.
+    if (any(getattr(args, flag, False) for flag in ('ddp', 'fsdp2', 'split_model'))
+            or getattr(args, 'mp_pipeline', None) is not None):
+        parser.error('--parallelism cannot be combined with the old --ddp, --fsdp2, --split-model '
+                     'or --[no-]mp-pipeline flags')
+    nproc = getattr(args, 'nproc', None)
+    if mode in ('mp', 'mp-pipeline'):
+        if nproc is not None or 'LOCAL_RANK' in os.environ:
+            parser.error('MP uses one process and two GPUs; do not use --nproc or torchrun')
+        if args.device != 'cuda':
+            parser.error(f'--parallelism {mode} requires CUDA')
+        if mode == 'mp-pipeline' and stage not in ('cpt', 'sft'):
+            parser.error('--parallelism mp-pipeline supports CPT and SFT only')
+        args.split_model = True
+        args.mp_pipeline = mode == 'mp-pipeline'
+        return
+    if stage not in (('cpt', 'sft') if mode == 'fsdp2' else ('cpt', 'sft', 'qat')):
+        parser.error(f'--parallelism {mode} is not supported for {stage.upper()}')
+    if args.device not in ('cpu', 'cuda'):
+        parser.error(f'--parallelism {mode} requires CUDA or CPU')
+    external = 'LOCAL_RANK' in os.environ
+    if external and nproc is not None:
+        parser.error('Do not pass --nproc inside torchrun')
+    args.nproc = None if external else (nproc if nproc is not None else 2)
+    args.ddp = mode == 'ddp' and external
+    args.fsdp2 = mode == 'fsdp2'
 
 
 def check_model_split(parser, args, *, full, ddp=False):

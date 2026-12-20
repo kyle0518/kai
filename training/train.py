@@ -701,8 +701,8 @@ def train(args, stack):
 
 
 def main(argv=None, *, stage=None, prog=None):
-    from .arguments import (add_runtime, add_split, check_attention_options, check_model_split,
-                            require_model_source, resolve_split)
+    from .arguments import (add_runtime, add_split, apply_training_parallelism,
+                            check_attention_options, check_model_split, require_model_source, resolve_split)
     from .timebox import configure, origin
     started = origin(perf_counter())
 
@@ -720,14 +720,12 @@ def main(argv=None, *, stage=None, prog=None):
     mp_pipeline.add_option(p, argparse)
     data_cache.add_options(p)
     parallel = p.add_mutually_exclusive_group()
-    parallel.add_argument('--ddp', action='store_true', help='replicate the full model per rank under torchrun')
-    parallel.add_argument('--fsdp2', action='store_true',
-                          help='shard weights, gradients and optimizer state; use --nproc N or torchrun (default: AdamW)')
+    parallel.add_argument('--ddp', action='store_true', help=argparse.SUPPRESS)
+    parallel.add_argument('--fsdp2', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--fsdp-cpu-offload', action='store_true',
-                   help='with CUDA FSDP2 and AdamW, keep shards and state on host CPU; slower, less VRAM')
-    if stage is not None:
-        p.add_argument('--nproc', type=int, metavar='N',
-                       help='launch N workers; DDP replicas unless --fsdp2 is selected')
+                   help='with --parallelism fsdp2 on CUDA and AdamW, keep shards on host CPU')
+    p.add_argument('--nproc', type=int, metavar='N',
+                   help='local workers with --parallelism ddp or fsdp2 (default: 2)')
     p.add_argument('--architecture', choices=ARCHITECTURES)
     p.add_argument('--architecture-layers', help='ascending, zero-indexed layer IDs, e.g. 8,9,10,11')
     p.add_argument('--moe-experts', type=int, help='experts per selected MoE layer (default: 2)')
@@ -746,6 +744,7 @@ def main(argv=None, *, stage=None, prog=None):
                           ('save-every', 50)]:
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
+    apply_training_parallelism(p, args, stage=args.stage)
     if args.mp_pipeline and not mp_pipeline.compatible(args):
         p.error('--mp-pipeline requires CUDA full CPT or SFT with --split-model and without MTP.')
     check_model_split(p, args, full=args.method == 'full',
@@ -795,17 +794,19 @@ def main(argv=None, *, stage=None, prog=None):
         # Strip the launcher-only option. The ordinary parser has already validated the values.
         normalized = []
         it = iter(flags)
+        parent_flags = ('--nproc', '--model', '--revision', '--stage', '--parallelism')
+        parent_prefixes = tuple(f'{flag}=' for flag in parent_flags)
         for flag in it:
-            if flag in ('--nproc', '--model', '--revision'):
+            if flag in parent_flags:
                 next(it)
-            elif flag != '--fsdp2' and not flag.startswith(('--nproc=', '--model=', '--revision=')):
+            elif flag != '--fsdp2' and not flag.startswith(parent_prefixes):
                 normalized.append(flag)
         # Pin symbolic Hub refs once before starting ranks, so they cannot resolve different commits.
         model, revision = lineage.training_model(args, args.stage)
         normalized.extend(('--model', model))
         if revision is not None:
             normalized.extend(('--revision', revision))
-        return launch(stage, normalized, args.nproc, args.device, fsdp2=args.fsdp2)
+        return launch(args.stage, normalized, args.nproc, args.device, fsdp2=args.fsdp2)
     if args.method == 'full' and (args.rank is not None or args.alpha is not None):
         p.error('Full training does not use --rank or --alpha. For adapters choose --method rslora or lora.')
     if args.method != 'full':

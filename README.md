@@ -102,6 +102,7 @@ Run `./lai plan --help` to see the options in your terminal.
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | Use native BF16 when available. Otherwise prefer FP32; CPT can fall back to FP16 with a warning if needed to fit. For SFT, FP16 is opt-in. |
 | `--tf32 {auto,on,off}` | `auto` | Independently allow TF32 for eligible FP32 CUDA operations when the selected GPUs support it. |
 | `--goal {fit,throughput}` | `fit` | **`fit`:** Start here if you’re not sure the run fits or want to use fewer GPUs. **`throughput`:** Use this for a long run when multiple GPUs are available and you want to finish sooner. It prefers DDP when at least two compatible GPUs can each fit a full training replica. |
+| `--parallelism MODE` | Unset (automatic) | Only consider `ddp`, `fsdp2`, `mp`, or `mp-pipeline` when explicitly chosen. |
 | `--max-length N` | Start at `2048` tokens | Try shorter windows only if no length was specified. |
 | `--batch-size N` | `1` per GPU | Set examples per batch per device. |
 | `--json` | Off | Print machine-readable output instead of text. |
@@ -109,7 +110,7 @@ Run `./lai plan --help` to see the options in your terminal.
 
 #### Start the full run: `./lai train`
 
-Start with this example. Carry over the GPU selection and parallel flags from the planner (for example, add `--split-model` if it recommends layer splitting). Use the context length, batch size and optimizer you gave the planner.
+Start with this example. Carry over the GPU selection and parallel flags from the planner (for example, add `--parallelism mp` if it recommends layer splitting). Use the context length, batch size and optimizer you gave the planner.
 
 ```bash
 ./lai train cpt --model Qwen/Qwen3.5-2B \
@@ -134,9 +135,8 @@ Start with this example. Carry over the GPU selection and parallel flags from th
 | `--save-every` | `50` optimizer updates | `--save-every 100` writes the rolling checkpoint every 100 updates. The run still saves at the end. |
 | `--mtp` / `--no-mtp` | Off (`--no-mtp`) | Add `--mtp` to also predict the token two positions ahead, or `--no-mtp` to explicitly keep it off. [MTP settings](docs/mtp.md). |
 | `--mtp-weight` | `0.3` when MTP is on | `--mtp --mtp-weight 0.1` reduces the auxiliary loss weight. |
-| `--split-model` | Off; training uses one GPU | For two small GPUs (for example Kaggle T4 ×2), use this **instead of** `--nproc 2` to spread one full model across both. |
-| `--nproc` | Unset (no DDP) | Add `--nproc 2` to use one complete replica per GPU for higher throughput. Do not combine with `--split-model`. See [multi-GPU options](docs/multi-gpu.md). |
-| `--fsdp2` | Off | Use with `--nproc N` for full Dense/LoopRes CPT or SFT, with AdamW (default), Adafactor, or Muon. `--fsdp-cpu-offload` is available with AdamW. |
+| `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | Unset (one device) | Choose replicated DDP, sharded FSDP2, serial MP, or pipelined MP. See [multi-GPU options](docs/multi-gpu.md). |
+| `--nproc N` | 2 with DDP/FSDP2 | Set local worker count for DDP or FSDP2. MP uses one process on two GPUs. |
 | `--hf-repo` | `HF_CHECKPOINT_REPO` if set; otherwise no uploads | `--hf-repo OWNER/PRIVATE_MODEL_REPO` enables the final backup and overrides the shell setting. |
 | `--wandb-project PROJECT` | `WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project lai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
 | `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `HF_CHECKPOINT_REPO` or `--hf-repo`. See [timed runs](docs/time-limits.md). |

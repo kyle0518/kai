@@ -13,7 +13,7 @@ VERSION = 'two-slot-decoder-shared-head-v1'
 
 def add_option(parser, argparse):
     parser.add_argument('--mp-pipeline', action=argparse.BooleanOptionalAction, default=None,
-                        help='two in-flight decoder microbatches on a CUDA layer split; default: auto when it fits')
+                        help=argparse.SUPPRESS)
 
 
 def compatible(args):

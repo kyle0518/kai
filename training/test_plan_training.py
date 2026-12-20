@@ -232,6 +232,41 @@ class PlanTests(unittest.TestCase):
                 result = plan_benchmark.worker_command(layout, '0,1', payload={})
             self.assertEqual(result['status'], expected)
 
+    def test_explicit_plan_modes_only_emit_the_new_request_or_no_command(self):
+        def run(mode, devices, *tail):
+            out = io.StringIO()
+            fixture = SimpleNamespace(optim=SimpleNamespace())
+            with (patch.dict(sys.modules, {'torch': fixture}),
+                  patch.object(plan, 'detect', return_value=(devices, len(devices), True, [])),
+                  patch.object(plan, 'model_budget', return_value=(
+                      qwen.MODEL_REVISION, dict(self.budget, parameters=100))),
+                  patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': ','.join(str(i) for i in range(len(devices)))}),
+                  redirect_stdout(out)):
+                cli.main(['plan', 'cpt', '--parallelism', mode, '--optimizer', 'adafactor',
+                          '--max-length', '128', '--json', *tail])
+            return json.loads(out.getvalue())
+        devices = [card(i, 32) for i in range(4)]
+        for mode in ('ddp', 'fsdp2', 'mp', 'mp-pipeline'):
+            with self.subTest(mode=mode):
+                tail = ('--nproc', '3') if mode in ('ddp', 'fsdp2') else ()
+                doc = run(mode, devices, *tail)
+                tokens = shlex.split(doc['recommended_usage'])
+                self.assertEqual(doc['requested_parallelism'], mode)
+                self.assertEqual(tokens[tokens.index('--parallelism') + 1], mode)
+                self.assertTrue(set(tokens).isdisjoint({'--fsdp2','--ddp','--split-model',
+                                                        '--mp-pipeline','--no-mp-pipeline'}))
+                if tail:
+                    self.assertEqual(tokens[tokens.index('--nproc') + 1], '3')
+                    self.assertEqual(len(doc['selected_gpus']), 3)
+        small = [card(i, 13) for i in range(2)]
+        doc = run('ddp', small)
+        self.assertIsNone(doc['recommendation'])
+        self.assertEqual(doc['closest_layout']['mode'], 'ddp')
+        self.assertNotIn('recommended_usage', doc)
+        doc = run('fsdp2', small, '--nproc', '3')
+        self.assertIsNone(doc['recommendation'])
+        self.assertIn('needs 3 readable CUDA GPUs', doc['reason'])
+
     def test_t4_dual_goes_to_split_not_ddp(self):
         t4 = [card(0, 13.9, False, 'Tesla T4'), card(1, 14.2, False, 'Tesla T4')]
         for goal in ('fit', 'throughput'):
@@ -323,7 +358,8 @@ class PlanTests(unittest.TestCase):
                                        optimizer=optimizer, max_length=128, batch_size=1,
                                        data='data/cpt', output='runs/plan-fixture')
                 parts = shlex.split(plan.command(args, qwen.BASE_REVISION, choice, 2, None))
-                self.assertIn('--fsdp2', parts)
+                self.assertEqual(parts[parts.index('--parallelism') + 1], 'fsdp2')
+                self.assertNotIn('--fsdp2', parts)
                 self.assertEqual(parts[parts.index('--optimizer') + 1], optimizer)
 
     def test_shard_budget_distinguishes_factored_state_and_gathered_muon_update(self):
@@ -389,7 +425,9 @@ class PlanTests(unittest.TestCase):
         choice = plan.Layout('split', (card(1, 15), card(0, 14)), (Peak(8*GIB, 9*GIB, GIB),) * 2)
         tokens = shlex.split(plan.command(args, qwen.BASE_REVISION, choice, 2, '3,5'))
         self.assertEqual(tokens[0], 'CUDA_VISIBLE_DEVICES=5,3')
-        self.assertIn('--split-model', tokens)
+        self.assertIn(tokens[tokens.index('--parallelism') + 1], ('mp', 'mp-pipeline'))
+        self.assertNotIn('--split-model', tokens)
+        self.assertNotIn('--no-mp-pipeline', tokens)
         self.assertNotIn('--nproc', tokens)
         self.assertNotIn('--revision', tokens)
         self.assertEqual(tokens[tokens.index('--data')+1], args.data)
@@ -581,7 +619,9 @@ class RealModelPlan(unittest.TestCase):
         self.assertEqual(accepted['recommendation'], 'split')
         self.assertTrue(run(1024, json_output=False).startswith('Recommended usage:\n'))
         tokens = shlex.split(accepted['recommended_usage'])
-        self.assertIn('--split-model', tokens)
+        self.assertIn(tokens[tokens.index('--parallelism') + 1], ('mp', 'mp-pipeline'))
+        self.assertNotIn('--split-model', tokens)
+        self.assertNotIn('--no-mp-pipeline', tokens)
         self.assertEqual(tokens[tokens.index('--max-length') + 1], '1024')
         self.assertEqual(tokens[tokens.index('--batch-size') + 1], '1')
         self.assertTrue(all(needed <= gpu.free for needed, gpu in zip(accepted['required_bytes'], cards)))
@@ -706,7 +746,8 @@ class RealModelPlan(unittest.TestCase):
         argv = shlex.split(doc['recommended_usage'])
         self.assertEqual(argv[argv.index('--model') + 1], qwen.MODEL_ID)
         self.assertNotIn('--revision', argv)
-        self.assertIn('--mp-pipeline', argv)
+        self.assertEqual(argv[argv.index('--parallelism') + 1], 'mp-pipeline')
+        self.assertNotIn('--mp-pipeline', argv)
 
     def test_public_plan_still_accepts_explicit_base(self):
         cards = [card(0, 30)]

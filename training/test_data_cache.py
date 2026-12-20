@@ -344,6 +344,18 @@ class CacheTests(unittest.TestCase):
             self.assertFalse(mp_pipeline.serial_resume(previous, changed, lambda a,b: a == b))
         self.assertFalse(compat.pre_cpt_tokens_match(dict(previous, mp_pipeline=mp_pipeline.VERSION), current))
 
+    def test_unified_cli_keeps_exact_checkpoint_semantics(self):
+        from . import data_cache_compat as compat
+
+        fields = ('train.py', 'mp_pipeline.py')
+        current = dict(stage='cpt', mp_pipeline='two-slot-decoder-shared-head-v1',
+                       source_sha256={name: compat.PARALLELISM_CLI[name][1] for name in fields})
+        previous = dict(current, source_sha256={name: compat.PARALLELISM_CLI[name][0] for name in fields})
+        self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+        self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, optimizer='unrelated')))
+        self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, mp_pipeline='different')))
+        self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, source_sha256={'train.py': 'unreviewed'})))
+
     def test_precision_flags_do_not_silently_change_checkpoint_math(self):
         from . import data_cache_compat as compat
 

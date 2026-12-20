@@ -11,7 +11,8 @@ import shlex
 import sys
 
 from . import mp_pipeline, plan_choices, precision, qwen
-from .arguments import default_model_revision
+from .arguments import (LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS, add_parallelism_option,
+                        default_model_revision)
 from .plan_memory import GIB, Shape, estimate, fsdp_state
 MODES = {
     'single': 'Single GPU',
@@ -147,11 +148,12 @@ def model_budget(args, torch):
 
 
 def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
-            stage='cpt', mixed_precision='auto', tf32='auto', pipeline=None):
+            stage='cpt', mixed_precision='auto', tf32='auto', pipeline=None, parallelism=None, nproc=None):
     shape = budget['shape']
+    requested = PARALLEL_LAYOUTS.get(parallelism)
 
     def make(mode, cards, states):
-        if pipeline is True and mode != 'split':
+        if (requested is not None and requested[0] != mode) or (pipeline is True and mode != 'split'):
             return
         caps = precision.merge([gpu.capabilities() for gpu in cards])
         try:
@@ -159,7 +161,8 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
         except ValueError:
             return
         for mixed in precision.plan_modes(caps, mixed_precision, stage, sharded=mode == 'fsdp2'):
-            split_variants = (False, True) if pipeline is None else (pipeline,)
+            split_variants = ((requested[1],) if requested is not None and mode == 'split' else
+                              (False, True) if pipeline is None else (pipeline,))
             for pipelined in (split_variants if mode == 'split' else (False,)):
                 yield Layout(mode, cards, estimate(shape, states, mode=mode, cut=budget['cut'],
                                                    batch_size=batch_size, max_length=max_length,
@@ -180,17 +183,21 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
     groups = ((tuple(g for g in cards if g.bf16), tuple(g for g in cards if not g.bf16))
               if mixed_precision == 'auto' else (cards,))
     for compatible in groups:
-        if nccl and goal == 'throughput' and len(compatible) >= 2:
-            for template in make('ddp', compatible, (budget['single'],) * len(compatible)):
-                enough = tuple(g for g in compatible if g.free >= template.peaks[0].required)
-                # Keep the tightest group visible for diagnostics if no DDP pair fits.
-                selected = enough if len(enough) >= 2 else compatible[:2]
+        if nccl and (goal == 'throughput' or parallelism == 'ddp') and len(compatible) >= (nproc or 2):
+            replicas = compatible[:nproc] if nproc is not None else compatible
+            for template in make('ddp', replicas, (budget['single'],) * len(replicas)):
+                enough = tuple(g for g in replicas if g.free >= template.peaks[0].required)
+                # An explicit world size is fixed even when one replica fails.
+                selected = replicas if nproc is not None else (enough if len(enough) >= 2 else replicas[:2])
                 yield replace(template, cards=selected, peaks=template.peaks[:len(selected)])
         if len(budget['split']) == 2 and all(budget['split']):
             for pair in permutations(compatible, 2):
                 yield from make('split', pair, budget['split'])
         if nccl and mixed_precision != 'fp16':
-            for count in range(2, len(compatible) + 1):
+            counts = (nproc,) if nproc is not None else range(2, len(compatible) + 1)
+            for count in counts:
+                if count > len(compatible):
+                    continue
                 state = fsdp_state(budget['shapes'], count, optimizer, muon_masks=budget.get('muon_masks'))
                 yield from make('fsdp2', compatible[:count], (state,) * count)
 
@@ -263,10 +270,11 @@ def compare_split_modes(args, selected, candidates, budget, count):
 
 
 def recommend(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
-              stage='cpt', mixed_precision='auto', tf32='auto', pipeline=None):
+              stage='cpt', mixed_precision='auto', tf32='auto', pipeline=None, parallelism=None, nproc=None):
+    goal = 'throughput' if parallelism == 'ddp' else goal
     return choose(layouts(cards, budget, goal=goal, optimizer=optimizer, batch_size=batch_size,
                           max_length=max_length, nccl=nccl, stage=stage, mixed_precision=mixed_precision,
-                          tf32=tf32, pipeline=pipeline), goal)
+                          tf32=tf32, pipeline=pipeline, parallelism=parallelism, nproc=nproc), goal)
 
 
 def smaller_settings(args, cards, budget, nccl, *, candidates_at=None):
@@ -276,7 +284,8 @@ def smaller_settings(args, cards, budget, nccl, *, candidates_at=None):
         return recommend(cards, budget, goal=args.goal, optimizer=args.optimizer,
                          max_length=length, batch_size=batch, nccl=nccl,
                          stage=getattr(args, 'stage', 'cpt'), mixed_precision=getattr(args, 'mixed_precision', 'auto'),
-                         tf32=getattr(args, 'tf32', 'auto'), pipeline=getattr(args, 'mp_pipeline', None)) is not None
+                         tf32=getattr(args, 'tf32', 'auto'), pipeline=getattr(args, 'mp_pipeline', None),
+                         parallelism=getattr(args, 'parallelism', None), nproc=getattr(args, 'nproc', None)) is not None
 
     # Preserve sequence length first; a smaller microbatch often needs only
     # one flag change. Try a single-parameter length change before changing both.
@@ -341,19 +350,17 @@ def command(args, revision, layout, count, original_visibility):
              '--output', unused_output(args.output, args.stage)]
     if revision and (args.revision or revision != default_model_revision(args.model)):
         flags.extend(('--revision', revision))
-    if layout.mode == 'split':
-        flags.extend(('--split-model', '--mp-pipeline' if layout.mp_pipeline else '--no-mp-pipeline'))
-    elif getattr(args, 'mp_pipeline', None) is False:
-        flags.append('--no-mp-pipeline')
+    mode = LAYOUT_PARALLELISMS.get((layout.mode, layout.mp_pipeline))
+    if mode:
+        flags.extend(('--parallelism', mode))
     if layout.mode in ('ddp', 'fsdp2'):
         flags.extend(('--nproc', str(len(indices))))
-    if layout.mode == 'fsdp2':
-        flags.append('--fsdp2')
     return ('CUDA_VISIBLE_DEVICES=' + shlex.quote(visible) + ' ' if visible is not None else '') + shlex.join(flags)
 
 
 def layout_report(layout):
-    return dict(mode=layout.mode, selected_gpus=[g.index for g in layout.cards],
+    return dict(mode=layout.mode, parallelism=LAYOUT_PARALLELISMS.get((layout.mode, layout.mp_pipeline)),
+                selected_gpus=[g.index for g in layout.cards],
                 mixed_precision=layout.mixed_precision, tf32=layout.tf32, mp_pipeline=layout.mp_pipeline,
                 floor_bytes=[p.floor for p in layout.peaks], backward_bytes=[p.backward for p in layout.peaks],
                 estimated_peak_bytes=[p.estimated for p in layout.peaks], required_bytes=[p.required for p in layout.peaks],
@@ -379,9 +386,11 @@ def layout_options(args, candidates, selected, comparison, *, nccl, cards):
                     row.update(status='near_tie', reason='within 5%; preferred the simpler layout')
                 else:
                     row.update(status='slower', reason='lower measured throughput')
+        elif getattr(args, 'parallelism', None) and key != PARALLEL_LAYOUTS[args.parallelism]:
+            row.update(status='not_requested', reason='a different --parallelism mode was requested')
         elif args.mp_pipeline is True and mode != 'split':
             row.update(status='not_requested', reason='--mp-pipeline requires layer splitting')
-        elif mode == 'ddp' and args.goal != 'throughput':
+        elif mode == 'ddp' and args.goal != 'throughput' and getattr(args, 'parallelism', None) != 'ddp':
             row.update(status='not_requested', reason='only considered for throughput')
         elif mode in ('ddp', 'fsdp2') and not nccl:
             row.update(status='unavailable', reason='NCCL unavailable')
@@ -419,6 +428,7 @@ def report(args, torch):
     result = dict(torch_version=str(torch_version) if torch_version else None, cuda_build=cuda_build,
                   stage=args.stage, model=args.model, architecture=args.architecture, optimizer=args.optimizer,
                   requested_optimizer=args.optimizer, requested_max_length=args.max_length,
+                  requested_parallelism=args.parallelism, requested_nproc=args.nproc,
                   max_length=args.max_length, batch_size=args.batch_size, goal=args.goal, gpus=[asdict(g) for g in cards],
                   notes=list(errors), recommendation=None)
     if args.output is not None:
@@ -433,6 +443,17 @@ def report(args, torch):
         if torch_version and cuda_build is None:
             result['notes'].append('This PyTorch build has no CUDA support. Use the README GPU environment setup.')
         return result
+    if args.parallelism is not None:
+        required = args.nproc or 2
+        if len(cards) < required:
+            result['reason'] = f'--parallelism {args.parallelism} needs {required} readable CUDA GPUs; found {len(cards)}.'
+            return result
+        if args.parallelism in ('ddp', 'fsdp2') and not nccl:
+            result['reason'] = f'--parallelism {args.parallelism} requires NCCL for CUDA.'
+            return result
+        if args.parallelism == 'fsdp2' and args.mixed_precision == 'fp16':
+            result['reason'] = precision.FSDP_FP16
+            return result
     muon_available = hasattr(getattr(torch, 'optim', None), 'Muon')
     if args.optimizer == 'muon' and not muon_available:
         result['reason'] = 'Muon is unavailable in this PyTorch build; run the documented environment setup.'
@@ -457,17 +478,20 @@ def report(args, torch):
     revision, metadata = model_budget(model_args, torch)
     budgets = metadata.get('by_optimizer', {allowed[0]: metadata})
 
+    planning_goal = 'throughput' if args.parallelism == 'ddp' else args.goal
+
     def candidates_at(length, batch=args.batch_size):
         for kind in allowed:
             if kind not in budgets:
                 continue
-            for layout in layouts(cards, budgets[kind], goal=args.goal, optimizer=kind, batch_size=batch,
+            for layout in layouts(cards, budgets[kind], goal=planning_goal, optimizer=kind, batch_size=batch,
                                   max_length=length, nccl=nccl, stage=args.stage,
-                                  mixed_precision=args.mixed_precision, tf32=args.tf32, pipeline=args.mp_pipeline):
+                                  mixed_precision=args.mixed_precision, tf32=args.tf32, pipeline=args.mp_pipeline,
+                                  parallelism=args.parallelism, nproc=args.nproc):
                 yield plan_choices.Candidate(kind, layout)
 
     lengths = plan_choices.context_lengths(args.max_length, metadata.get('context_limit', plan_choices.CONTEXT_TARGET))
-    decision = plan_choices.select_windows(lengths, candidates_at, goal=args.goal, preference=allowed,
+    decision = plan_choices.select_windows(lengths, candidates_at, goal=planning_goal, preference=allowed,
                                            automatic_precision=args.mixed_precision == 'auto')
     best = decision.choice
     closest = max(decision.candidates, key=lambda x: x.layout.spare, default=None)
@@ -504,7 +528,9 @@ def report(args, torch):
     if layout is None:
         if args.mixed_precision == 'fp16' and nccl and len(cards) > 1:
             result['precision_warnings'].append(precision.FSDP_FP16)
-        result['reason'] = 'No supported CUDA layout has enough free memory for the estimated peak plus safety margin.'
+        result['reason'] = (f'No compatible GPU set can run the requested --parallelism {args.parallelism}.'
+                            if args.parallelism and not candidates else
+                            'No supported CUDA layout has enough free memory for the estimated peak plus safety margin.')
         if candidates:
             result['closest_layout'] = layout_report(max(candidates, key=lambda x: x.spare))
             if alternative := smaller_settings(args, cards, budget, nccl, candidates_at=candidates_at):
@@ -673,7 +699,10 @@ def main(argv=None):
     parser.add_argument('stage', nargs='?', choices=('cpt', 'sft'), default='cpt',
                         help='fresh full-weight training stage (default: cpt)')
     precision.add_options(parser, planner=True)
+    add_parallelism_option(parser, planner=True)
     mp_pipeline.add_option(parser, argparse)
+    parser.add_argument('--nproc', type=int, metavar='N',
+                        help='fix the number of GPUs for --parallelism ddp or fsdp2')
     parser.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B (Instruct)')
     parser.add_argument('--revision', metavar='REF',
                         help='Hub commit, tag or branch; omit for local folders or the pinned default model')
@@ -698,6 +727,10 @@ def main(argv=None):
     display.add_argument('--details', action='store_true', help='show per-GPU estimates and notes after the summary')
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
+    if args.parallelism is not None and args.mp_pipeline is not None:
+        parser.error('--parallelism cannot be combined with the old --[no-]mp-pipeline flags')
+    if args.nproc is not None and (args.parallelism not in ('ddp', 'fsdp2') or args.nproc < 2):
+        parser.error('--nproc needs --parallelism ddp or fsdp2 and a value of at least 2')
     if (args.max_length is not None and args.max_length < 2) or args.batch_size < 1:
         parser.error('--max-length must be at least 2 and --batch-size must be positive')
     try:

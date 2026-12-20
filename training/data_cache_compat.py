@@ -86,10 +86,35 @@ def before_mp_pipeline(current):
     return dict(current, source_sha256={**sources, 'train.py': old})
 
 
+# The unified public flags normalize to the same runtime settings. The
+# pipeline helper's only change here is hiding the legacy help option.
+PARALLELISM_CLI = {
+    'train.py': (PIPELINE_SERIAL[1], 'ff9c7f0c2f7df484afedeee1757409641f78bcca8dcde3b5cc64d8d119e21acb'),
+    'rl.py': (PRECISION_DEFAULTS['rl.py'][1], 'a638529da50689c5f7647b69153ff6df0464616bdd700bd27d127bd8919d3660'),
+    'mp_pipeline.py': ('d91ac98e4ef1f1bceba3143450614ad7330187e52bdb7026755e5f13376ab751',
+                       '36fb6739aca493d4eb74153b710aa75b02085689829a75baa70b5987e1677cf1'),
+}
+
+
+def before_parallelism_cli(current):
+    sources = current.get('source_sha256', {})
+    used = sources.keys() & PARALLELISM_CLI.keys()
+    if not used or any(sources[name] != PARALLELISM_CLI[name][1] for name in used):
+        return None
+    return dict(current, source_sha256={**sources, **{name: PARALLELISM_CLI[name][0] for name in used}})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
-    if (not isinstance(previous, dict) or previous.get('mp_pipeline') or current.get('mp_pipeline')
+    if not isinstance(previous, dict):
+        return False
+    legacy_cli = before_parallelism_cli(current)
+    if legacy_cli is not None:
+        if resume_matches(previous, legacy_cli):
+            return True
+        current = legacy_cli
+    if (previous.get('mp_pipeline') or current.get('mp_pipeline')
             or 'mp_pipeline.py' in previous.get('source_sha256', {})
             or 'mp_pipeline.py' in current.get('source_sha256', {})):
         return False

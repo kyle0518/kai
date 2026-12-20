@@ -24,13 +24,15 @@ COMMANDS = {
 
 def smoke(argv):
     from . import prepare_sft, train, qwen
-    from .arguments import add_attention_options, add_model_split, check_attention_options, check_model_split
+    from .arguments import (add_attention_options, add_model_split, add_parallelism_option,
+                            check_attention_options, check_model_split)
     from .progress import add_options as add_log_options
     from .timebox import add_options
     p = argparse.ArgumentParser(prog='lai smoke', description=COMMANDS['smoke'])
     add_options(p)
     add_log_options(p)
     add_model_split(p)
+    add_parallelism_option(p)
     add_attention_options(p)
     p.add_argument('--output', type=Path, required=True, help='new directory on persistent storage')
     p.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B; or a local snapshot')
@@ -42,6 +44,8 @@ def smoke(argv):
     p.add_argument('--mtp-weight', type=float, default=0.3)
     args = p.parse_args(argv)
     check_model_split(p, args, full=True, ddp=args.nproc is not None)
+    if args.parallelism is not None and args.split_model:
+        p.error('--parallelism cannot be combined with --split-model')
     check_attention_options(p, args)
     if args.nproc is not None and args.nproc < 2:
         p.error('--nproc must be at least two; omit it for a single process')
@@ -52,13 +56,15 @@ def smoke(argv):
         prepare_sft.main(['--output', str(data)])
         return train.main(['--data', str(data), '--output', str(args.output),
                            '--model', args.model, '--device', args.device, '--max-steps', '1',
-                           '--gradient-accumulation', '1', '--save-every', '1',
+                           '--gradient-accumulation', '2' if args.parallelism == 'mp-pipeline' else '1',
+                           '--save-every', '1',
                            '--attention-backend', args.attention_backend, '--gdn-kernels', args.gdn_kernels,
                            *(['--require-gdn-kernels'] if args.require_gdn_kernels else []),
                            *[part for key in ('time_limit', 'upload_buffer', 'hf_repo') if getattr(args, key) is not None
                              for part in ('--'+key.replace('_','-'), str(getattr(args, key)))],
                            *(['--mtp', '--mtp-weight', str(args.mtp_weight)] if args.mtp else []),
                            *(['--no-hf-upload'] if args.no_hf_upload or args.hf_repo is None else []),
+                           *(['--parallelism', args.parallelism] if args.parallelism else []),
                            *(['--split-model'] if args.split_model else []),
                            *(['--log-format', args.log_format] if args.log_format else []),
                            *(['--nproc', str(args.nproc)] if args.nproc is not None else []),

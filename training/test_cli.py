@@ -48,7 +48,9 @@ class EntryTests(unittest.TestCase):
 
         for stage in cli.STAGES:
             with self.subTest(stage=stage):
-                self.assertIn('--split-model', self.command('train', stage, '--help').stdout)
+                help_text = self.command('train', stage, '--help').stdout
+                self.assertIn('--parallelism {ddp,fsdp2,mp,mp-pipeline}', help_text)
+                self.assertNotIn('--split-model', help_text)
                 stage_opts = (['--init-full', 'parent'] if stage in ('qat', 'rl')
                               else ['--model', 'Qwen/Qwen3.5-2B'])
                 command = ['train', stage, '--data', 'unused', '--output', 'new-run', *stage_opts]
@@ -56,6 +58,52 @@ class EntryTests(unittest.TestCase):
                 with patch.object(runner, 'run', side_effect=lambda args: args):
                     self.assertFalse(cli.main(command).split_model)
                     self.assertTrue(cli.main([*command, '--split-model']).split_model)
+
+    def test_unified_parallelism_normalizes_to_the_established_training_paths(self):
+        from . import cli, train
+
+        base = ['train', 'cpt', '--data', 'unused', '--output', 'new-run', '--model', 'not-a-real-model']
+        with patch.object(train, 'run', side_effect=lambda args: args):
+            one = cli.main(base)
+            self.assertFalse(one.split_model or one.ddp or one.fsdp2)
+            self.assertIsNone(one.nproc)
+            for mode, pipelined in (('mp', False), ('mp-pipeline', True)):
+                args = cli.main([*base, '--parallelism', mode])
+                self.assertTrue(args.split_model)
+                self.assertIs(args.mp_pipeline, pipelined)
+                self.assertIsNone(args.nproc)
+            # Legacy split commands remain valid, and legacy no flag auto-pipelines
+            # under the same conditions as before.
+            args = cli.main([*base, '--split-model'])
+            self.assertTrue(args.split_model)
+            self.assertIsNone(args.mp_pipeline)
+        for mode in ('ddp', 'fsdp2'):
+            with (patch('training.distributed.launch') as launch,
+                  patch.object(train.lineage, 'training_model', return_value=('fixture', 'a'*40))):
+                cli.main([*base, f'--parallelism={mode}', '--nproc', '3'])
+                stage, worker, ranks, device = launch.call_args.args
+                self.assertEqual((stage, ranks, device), ('cpt', 3, 'cuda'))
+                self.assertFalse(any(x.startswith('--parallelism') for x in worker))
+                self.assertEqual(launch.call_args.kwargs['fsdp2'], mode == 'fsdp2')
+                cli.main([*base, '--parallelism', mode])
+                self.assertEqual(launch.call_args.args[2], 2)
+            with patch.dict(os.environ, {'LOCAL_RANK': '0'}), patch.object(train, 'run', side_effect=lambda args: args):
+                args = cli.main([*base, '--parallelism', mode])
+                self.assertIsNone(args.nproc)
+                self.assertIs(args.ddp, mode == 'ddp')
+                self.assertIs(args.fsdp2, mode == 'fsdp2')
+
+    def test_parallelism_rejects_conflicts_before_model_load(self):
+        for opts, message in (
+            (('--parallelism','mp','--nproc','2'), 'one process and two GPUs'),
+            (('--parallelism','mp-pipeline','--split-model'), 'cannot be combined'),
+            (('--parallelism','ddp','--no-mp-pipeline'), 'cannot be combined'),
+            (('--parallelism','mp','--device','cpu'), 'requires CUDA'),
+        ):
+            result = self.command('train', 'cpt', '--data','unused', '--output','new-run',
+                                  *opts, success=False)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(message, result.stderr)
 
     def test_layer_split_rejects_incompatible_device_and_parallel_modes_up_front(self):
         for stage in cli.STAGES:

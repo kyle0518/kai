@@ -349,7 +349,8 @@ def train(args, stack):
 
 
 def main(argv=None, *, prog=None):
-    from .arguments import add_runtime, check_attention_options, check_model_split, require_model_source
+    from .arguments import (add_runtime, apply_training_parallelism, check_attention_options,
+                            check_model_split, require_model_source)
     from .timebox import configure, origin
     started = origin(perf_counter())
 
@@ -366,6 +367,7 @@ def main(argv=None, *, prog=None):
                           ('validation-prompts', 32)]:
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
+    apply_training_parallelism(p, args, stage='rl')
     check_model_split(p, args, full=args.init_full is not None)
     check_attention_options(p, args)
     from .precision import check_args as check_precision_args

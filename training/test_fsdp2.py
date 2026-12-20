@@ -75,8 +75,8 @@ class FSDP2Tests(unittest.TestCase):
                 '--gradient-accumulation','1','--no-hf-upload','--no-wandb']
         for optimizer in ('adamw', 'adafactor', 'muon'):
             with self.subTest(optimizer=optimizer):
-                self.command(*base,'--optimizer',optimizer,'--fsdp2','--output','shard-'+optimizer)
-                self.command(*base,'--optimizer',optimizer,'--output','replica-'+optimizer)
+                self.command(*base,'--optimizer',optimizer,'--parallelism','fsdp2','--output','shard-'+optimizer)
+                self.command(*base,'--optimizer',optimizer,'--parallelism','ddp','--output','replica-'+optimizer)
                 def load(name):
                     return torch.load(self.work/(name+'-'+optimizer)/'checkpoint.pt',
                                       weights_only=True, map_location='cpu')['full']

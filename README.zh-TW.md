@@ -102,6 +102,7 @@ export WANDB_PROJECT=lai-training  # PROJECT
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | 有原生 BF16 優先使用。沒有就先估 FP32；CPT 只有在較穩健的配置都放不下時才建議 FP16 並警告。SFT 要手動選 FP16。 |
 | `--tf32 {auto,on,off}` | `auto` | 選用的顯卡支援時，預設允許適用的 FP32 運算用 TF32；與混合精度獨立。 |
 | `--goal {fit,throughput}` | `fit` | **`fit`：** 不確定設定跑不跑得動，或想少用 GPU，先用這個。**`throughput`：** 有多張可用的卡、想縮短長訓練時用；若至少兩張相容的卡各自放得下一份完整訓練副本，就優先用 DDP。 |
+| `--parallelism MODE` | 不設定則自動選擇 | 指定後只評估 `ddp`、`fsdp2`、`mp` 或 `mp-pipeline` 中選的那個。 |
 | `--max-length N` | 先試 `2048` tokens | 只有沒指定時才會嘗試縮短。 |
 | `--batch-size N` | 每卡 `1` 筆 | 每張卡每批處理的樣本數。 |
 | `--json` | 關閉 | 輸出機器可讀的 JSON，而非一般文字。 |
@@ -109,7 +110,7 @@ export WANDB_PROJECT=lai-training  # PROJECT
 
 #### 啟動正式訓練：`./lai train`
 
-以這條指令為起點，沿用規劃工具建議的 GPU 選擇和多卡旗標。例如建議雙卡分層，就加 `--split-model`。長度、每卡批次和優化器沿用你交給規劃工具的設定。
+以這條指令為起點，沿用規劃工具建議的 GPU 選擇和多卡旗標。例如建議雙卡分層，就加 `--parallelism mp`。長度、每卡批次和優化器沿用你交給規劃工具的設定。
 
 ```bash
 ./lai train cpt --model Qwen/Qwen3.5-2B \
@@ -134,9 +135,8 @@ export WANDB_PROJECT=lai-training  # PROJECT
 | `--save-every` | 每 `50` 次權重更新 | `--save-every 100` 改為每 100 次更新存一次。訓練結束仍會存。 |
 | `--mtp`／`--no-mtp` | 關閉（`--no-mtp`） | 加 `--mtp` 開啟輔助預測；要明確關閉就加 `--no-mtp`。見 [MTP 開關](docs/mtp.zh-TW.md)。 |
 | `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。 |
-| `--split-model` | 關閉，預設用一張卡 | 單卡放不下時（例如 Kaggle T4 ×2），用這個旗標**取代** `--nproc 2`，把一份完整模型分到兩張卡。 |
-| `--nproc` | 不設定，不啟用 DDP | 每張卡都放得下完整模型、想提高吞吐時，加 `--nproc 2`。不能和 `--split-model` 一起用。見[多卡指南](docs/multi-gpu.zh-TW.md)。 |
-| `--fsdp2` | 關閉 | 搭配 `--nproc N` 跑 Dense／LoopRes 全量 CPT 或 SFT，支援 AdamW（預設）、Adafactor、Muon。`--fsdp-cpu-offload` 目前只支援 AdamW。 |
+| `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | 不指定，用單張卡 | 選 DDP、FSDP2、串行 MP 或流水線 MP。見[多卡指南](docs/multi-gpu.zh-TW.md)。 |
+| `--nproc N` | DDP／FSDP2 預設 2 | 指定 DDP 或 FSDP2 的本機程序數量。MP 以一個程序用兩張卡。 |
 | `--hf-repo` | 用 `HF_CHECKPOINT_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
 | `--wandb-project PROJECT` | 新訓練用 `WANDB_PROJECT`；未設定則不監控 | `--wandb-project lai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
 | `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `HF_CHECKPOINT_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](docs/time-limits.zh-TW.md)。 |
