@@ -49,6 +49,8 @@ bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 python -m training.build_causal_conv1d_wheel --output wheelhouse
 ```
 
+加 `--jobs N` 可限制同時編譯的程序數，例如 `--jobs 4`；記憶體不足時可用 `--jobs 1`。沒指定時沿用 `MAX_JOBS`，沒設定則用 2。
+
 把匯出的 `.whl` 和 `.whl.json` 一起存到持久磁碟或其他不會隨工作階段清除的儲存空間。JSON 有 Python、PyTorch、CUDA、C++ ABI 和檔案雜湊，可用來核對環境及檔案。把兩個檔案複製到訓練機的 `wheelhouse/`，再執行上面的 `--causal-wheel` 安裝指令。
 
 #### B. 沒有 wheel，直接安裝

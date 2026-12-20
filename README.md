@@ -49,6 +49,8 @@ On a Linux build machine, enter the Lai checkout and activate a Python and CUDA 
 python -m training.build_causal_conv1d_wheel --output wheelhouse
 ```
 
+Use `--jobs N` to limit the number of parallel compiler processes, for example `--jobs 4`. If the build runs low on RAM, use `--jobs 1`. If you omit the flag, the script uses `MAX_JOBS` when set and 2 otherwise.
+
 Save the `.whl` and `.whl.json` together on storage that survives the session. The JSON records the Python, PyTorch, CUDA, C++ ABI, and wheel checksum. Copy both files to the training checkout's `wheelhouse/` folder, then run the `--causal-wheel` install command above.
 
 #### B. Install without a prebuilt wheel
