@@ -153,15 +153,23 @@ def smaller_settings(args, cards, budget, nccl):
         return recommend(cards, budget, goal=args.goal, optimizer=args.optimizer,
                          max_length=length, batch_size=batch, nccl=nccl) is not None
 
-    if args.batch_size > 1 and fits(args.max_length, 1):
-        return dict(max_length=args.max_length, batch_size=1)
-    # A conventional smaller window is more useful than the highest number
-    # this heuristic barely clears. Never emit a command for altered settings.
-    length = 1 << max(0, (args.max_length - 1).bit_length() - 1)
-    while length >= 64:
-        if fits(length, args.batch_size):
-            return dict(max_length=length, batch_size=args.batch_size)
-        length //= 2
+    # Preserve sequence length first; a smaller microbatch often needs only
+    # one flag change. Try a single-parameter length change before changing both.
+    batch = args.batch_size
+    while batch > 1:
+        batch //= 2
+        if fits(args.max_length, batch):
+            return dict(max_length=args.max_length, batch_size=batch)
+
+    # Prefer a conventional smaller window rather than the highest number this
+    # heuristic barely clears. Never emit training commands for altered settings.
+    first = 1 << max(0, (args.max_length - 1).bit_length() - 1)
+    for batch in dict.fromkeys((args.batch_size, 1)):
+        length = first
+        while length >= 64:
+            if fits(length, batch):
+                return dict(max_length=length, batch_size=batch)
+            length //= 2
     return None
 
 
@@ -239,9 +247,7 @@ def report(args, torch):
             result['closest_layout'] = layout_report(max(candidates, key=lambda x: x.spare))
             if alternative := smaller_settings(args, cards, budget, nccl):
                 result['alternative_settings'] = alternative
-                result['notes'].append(
-                    f"Rerun plan with --max-length {alternative['max_length']} --batch-size {alternative['batch_size']} "
-                    'if that suits your data. The requested settings were not changed.')
+                result['notes'].append('A smaller setting cleared the estimate. The requested settings were not changed.')
             else:
                 result['notes'].append('Free GPU memory, use a GPU with more VRAM, or choose a smaller model, '
                                        'then rerun ./lai plan.')
@@ -267,31 +273,66 @@ def report(args, torch):
     return result
 
 
-def print_report(result):
-    gib = lambda v: f'{v / GIB:.2f} GiB'
-    for gpu in result['gpus']:
-        print(f'cuda:{gpu["index"]}: {gpu["name"]}: {gib(gpu["free"])}/{gib(gpu["total"])} free')
+def gib(value):
+    return f'{value / GIB:.2f} GiB'
+
+
+def print_details(result, planned, gpus):
+    print('\nVRAM details:')
     if 'single_floor_bytes' in result:
-        print(f'Full-replica state and optimizer floor: {gib(result["single_floor_bytes"])}')
-        print(f'Estimating max length {result["max_length"]:,}, batch size {result["batch_size"]} per device')
-    mode = result['recommendation']
-    if mode:
-        print(f'Recommended: {MODES[mode]}')
-    else:
-        print('No training command available for this setup.')
-    if planned := (result if mode else result.get('closest_layout')):
-        if not mode:
-            print(f'Closest layout (not recommended): {MODES[planned["mode"]]}')
-        free = {g['index']: g['free'] for g in result['gpus']}
-        for i, peak, need in zip(planned['selected_gpus'], planned['estimated_peak_bytes'], planned['required_bytes'],
-                                 strict=True):
-            print(f'  cuda:{i}: {gib(peak)} estimated peak; {gib(need)} required with safety margin '
-                  f'({gib(free[i])} free)')
-    print(result['reason'])
+        print(f'  Full-replica state and optimizer floor: {gib(result["single_floor_bytes"])}')
+    if planned and not result['recommendation']:
+        print(f'  Closest layout: {MODES[planned["mode"]]}')
+    estimates = {}
+    if planned:
+        for i, peak, need in zip(planned['selected_gpus'], planned['estimated_peak_bytes'],
+                                 planned['required_bytes'], strict=True):
+            estimates[i] = (peak, need)
+    for i, g in gpus.items():
+        line = f'  cuda:{i} ({g["name"]}): {gib(g["free"])} of {gib(g["total"])} free'
+        if i in estimates:
+            peak, need = estimates[i]
+            line += f'; {gib(peak)} estimated peak, {gib(need)} required with margin'
+        print(line)
     for note in result['notes']:
-        print(f'- {note}')
+        print(f'  - {note}')
+
+
+def print_report(result, *, details=False, default_data=False):
+    mode = result['recommendation']
+    gpus = {g['index']: g for g in result['gpus']}
+    planned = result if mode else result.get('closest_layout')
     if mode:
-        print(f'\nRecommended usage:\n{result["recommended_usage"]}')
+        print(f'Recommended usage:\n{result["recommended_usage"]}')
+        print(f'\n{MODES[mode]}: {gib(result["spare_bytes"])} spare on the tightest GPU '
+              'after the estimated peak and safety margin.')
+        if default_data and not details:
+            print(f'Replace data/{result["stage"]} if your prepared data is elsewhere.')
+    else:
+        print('No recommended training command.')
+        if planned:
+            needs = dict(zip(planned['selected_gpus'], planned['required_bytes'], strict=True))
+            i = min(needs, key=lambda index: gpus[index]['free'] - needs[index])
+            length, batch = result['max_length'], result['batch_size']
+            print(f'At {length:,} tokens and batch size {batch}, the closest layout '
+                  f'({MODES[planned["mode"]]}) needs {gib(needs[i])} on cuda:{i} ({gpus[i]["name"]}) '
+                  f'with safety margin; only {gib(gpus[i]["free"])} is free.')
+            if alt := result.get('alternative_settings'):
+                changes = []
+                for flag, key in (('--max-length', 'max_length'), ('--batch-size', 'batch_size')):
+                    if alt[key] != result[key]:
+                        changes.append(flag)
+                print(f"Try lowering {' and '.join(changes)}, then re-run plan.")
+            else:
+                print('No smaller window or batch checked here fits. Free VRAM or try a smaller '
+                      'compatible model with --model and --architecture dense, then re-run plan.')
+        elif result['optimizer'] == 'muon' and gpus and not any(g['bf16'] for g in gpus.values()):
+            print('Muon needs a GPU with native BF16 support.')
+            print('Use a native BF16 GPU, or choose a different --optimizer and re-run plan.')
+        else:
+            print(result['reason'])
+    if details:
+        print_details(result, planned, gpus)
 
 
 def main(argv=None):
@@ -316,7 +357,9 @@ def main(argv=None):
                         help='prepared directory; not opened (default in command: data/<stage>)')
     parser.add_argument('--output', metavar='DIR',
                         help='training output path, not created (default in command: runs/<stage>-01)')
-    parser.add_argument('--json', action='store_true', help='print a machine-readable plan')
+    display = parser.add_mutually_exclusive_group()
+    display.add_argument('--details', action='store_true', help='show per-GPU estimates and notes after the summary')
+    display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
     if args.max_length < 2 or args.batch_size < 1:
         parser.error('--max-length must be at least 2 and --batch-size must be positive')
@@ -331,5 +374,5 @@ def main(argv=None):
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:
-        print_report(result)
+        print_report(result, details=args.details, default_data=not args.data)
     return result

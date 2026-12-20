@@ -79,6 +79,21 @@ class PlanTests(unittest.TestCase):
         self.assertGreater(c.peaks[0].backward - b.peaks[0].backward,
                            c.peaks[1].backward - b.peaks[1].backward)
 
+    def test_suggestions_prefer_one_parameter_but_can_change_both(self):
+        args = SimpleNamespace(goal='fit', optimizer='adafactor', batch_size=8, max_length=2048)
+        def alternative(predicate):
+            def fits(_cards, _budget, **opts):
+                return object() if predicate(opts['max_length'], opts['batch_size']) else None
+            with patch.object(plan, 'recommend', side_effect=fits):
+                return plan.smaller_settings(args, (), self.budget, True)
+        self.assertEqual(alternative(lambda l, b: b <= 4),
+                         dict(max_length=2048, batch_size=4))
+        self.assertEqual(alternative(lambda l, b: l <= 512),
+                         dict(max_length=512, batch_size=8))
+        self.assertEqual(alternative(lambda l, b: l <= 1024 and b == 1),
+                         dict(max_length=1024, batch_size=1))
+        self.assertIsNone(alternative(lambda l, b: False))
+
     def test_uneven_split_assigns_head_to_card_with_more_room(self):
         cards = [card(0, 11, False), card(1, 16, False)]
         choice = plan.recommend(cards, self.budget, goal='fit', optimizer='adafactor',
@@ -121,15 +136,49 @@ class PlanTests(unittest.TestCase):
         self.assertIn('doctor', doc['reason'])
         self.assertNotIn('recommended_usage', doc)
 
-    def test_display_labels_the_command_recommended_usage(self):
+    def test_default_display_leads_with_the_command_and_details_are_optional(self):
+        doc = dict(gpus=[dict(index=0, name='test', free=3*GIB, total=4*GIB)], recommendation='single',
+                   selected_gpus=[0], estimated_peak_bytes=[GIB], required_bytes=[2*GIB], spare_bytes=GIB,
+                   reason='Enough free memory', notes=['Full VRAM note'], stage='cpt',
+                   recommended_usage='./lai train cpt --output runs/cpt-01')
         out = io.StringIO()
         with redirect_stdout(out):
-            plan.print_report(dict(gpus=[dict(index=0, name='test', free=2*GIB, total=2*GIB)],
-                                   recommendation='single', selected_gpus=[0], estimated_peak_bytes=[GIB],
-                                   required_bytes=[2*GIB], reason='Enough free memory', notes=[],
-                                   recommended_usage='./lai train cpt --output runs/cpt-01'))
-        self.assertIn('Recommended usage:\n./lai train cpt --output runs/cpt-01', out.getvalue())
-        self.assertNotIn('smoke', out.getvalue().lower())
+            plan.print_report(doc)
+        self.assertTrue(out.getvalue().startswith('Recommended usage:\n./lai train cpt --output runs/cpt-01\n'))
+        self.assertIn('1.00 GiB spare on the tightest GPU', out.getvalue())
+        self.assertNotIn('VRAM details:', out.getvalue())
+        self.assertNotIn('Full VRAM note', out.getvalue())
+        out = io.StringIO()
+        with redirect_stdout(out):
+            plan.print_report(doc, details=True)
+        self.assertTrue(out.getvalue().startswith('Recommended usage:\n./lai train cpt --output runs/cpt-01\n'))
+        self.assertIn('VRAM details:', out.getvalue())
+        self.assertIn('cuda:0 (test): 3.00 GiB of 4.00 GiB free', out.getvalue())
+        self.assertIn('Full VRAM note', out.getvalue())
+
+    def test_default_rejection_explains_actual_bottleneck_not_just_first_gpu(self):
+        doc = dict(gpus=[dict(index=0, name='fixture A', free=9*GIB), dict(index=1, name='fixture B', free=8*GIB)],
+                   recommendation=None, max_length=2048, batch_size=1,
+                   closest_layout=dict(mode='split', selected_gpus=[0, 1], required_bytes=[9*GIB, 10*GIB]),
+                   alternative_settings=dict(max_length=1024, batch_size=1))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            plan.print_report(doc)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(lines[0], 'No recommended training command.')
+        self.assertIn('cuda:1 (fixture B)', lines[1])
+        self.assertIn('10.00 GiB', lines[1])
+        self.assertIn('only 8.00 GiB is free', lines[1])
+        self.assertIn('Try lowering --max-length, then re-run plan.', lines[2])
+        self.assertNotIn('1024', lines[2])
+        self.assertNotIn('--batch-size', lines[2])
+        self.assertEqual(len(lines), 3)
+        del doc['alternative_settings']
+        out = io.StringIO()
+        with redirect_stdout(out):
+            plan.print_report(doc)
+        self.assertIn('No smaller window or batch checked here fits.', out.getvalue())
+        self.assertIn('--model and --architecture dense', out.getvalue())
 
 
 @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'requires training dependencies')
@@ -157,7 +206,8 @@ class RealModelPlan(unittest.TestCase):
             out = io.StringIO()
             flags = ['plan', 'cpt', '--data', 'data/cpt', '--goal', 'throughput',
                      '--optimizer', 'adafactor', '--max-length', str(length), '--batch-size', str(batch)]
-            with patch.object(plan, 'detect', return_value=(cards, 2, True, [])), redirect_stdout(out):
+            with (patch.object(plan, 'detect', return_value=(cards, 2, True, [])),
+                  patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0,1'}), redirect_stdout(out)):
                 cli.main([*flags, *(['--json'] if json_output else [])])
             return json.loads(out.getvalue()) if json_output else out.getvalue()
 
@@ -170,10 +220,17 @@ class RealModelPlan(unittest.TestCase):
         self.assertEqual(near['mode'], 'split')
         self.assertGreater(near['required_bytes'][0], 15.03*GIB)
         self.assertGreater(near['required_bytes'][0], cards[0].free)
-        self.assertNotIn('Recommended usage:', run(2048, json_output=False))
+        rejected_text = run(2048, json_output=False)
+        self.assertTrue(rejected_text.startswith('No recommended training command.\n'))
+        self.assertIn('only 14.46 GiB is free', rejected_text)
+        self.assertIn('Try lowering --max-length, then re-run plan.', rejected_text)
+        self.assertNotIn('1024', rejected_text)
+        self.assertNotIn('Recommended usage:', rejected_text)
+        self.assertNotIn('VRAM details:', rejected_text)
 
         accepted = run(1024)
         self.assertEqual(accepted['recommendation'], 'split')
+        self.assertTrue(run(1024, json_output=False).startswith('Recommended usage:\n'))
         tokens = shlex.split(accepted['recommended_usage'])
         self.assertIn('--split-model', tokens)
         self.assertEqual(tokens[tokens.index('--max-length') + 1], '1024')
