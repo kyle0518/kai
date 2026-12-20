@@ -566,6 +566,26 @@ class RealModelPlan(unittest.TestCase):
             for p, q in zip(a.parameters(), b.parameters(), strict=True):
                 torch.testing.assert_close(p, q, rtol=1e-4, atol=1e-6)
 
+    def test_public_plan_builds_a_real_model_config_for_the_trials(self):
+        cards = [plan.GPU(i, 'Tesla T4', int(14.46*GIB), int(14.56*GIB), False) for i in range(2)]
+        out = io.StringIO()
+        rates = {('split', False): 130, ('split', True): 180, ('fsdp2', False): 110}
+        def simulate(layout, visibility, *, payload):
+            self.assertEqual(payload['config']['vocab_size'], 248320)
+            self.assertEqual(payload['config']['num_hidden_layers'], 24)
+            self.assertEqual(payload['max_length'], 128)
+            return dict(status='passed', tokens_per_second=rates[(layout.mode, layout.mp_pipeline)])
+        with (patch.object(plan, 'detect', return_value=(cards, 2, True, [])),
+              patch.object(plan_benchmark, 'worker_command', side_effect=simulate) as worker,
+              patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0,1'}),
+              redirect_stdout(out), redirect_stderr(io.StringIO())):
+            cli.main(['plan', 'cpt', '--goal', 'throughput', '--max-length', '128', '--json'])
+        doc = json.loads(out.getvalue())
+        self.assertGreaterEqual(worker.call_count, 2)
+        self.assertEqual(doc['recommendation'], 'split')
+        self.assertTrue(doc['mp_pipeline'])
+        self.assertIn('--mp-pipeline', shlex.split(doc['recommended_usage']))
+
     def test_real_launcher_with_no_visible_cuda(self):
         result = subprocess.run([sys.executable, str(ENTRY), 'plan', '--json'],
                                 env={**os.environ, 'CUDA_VISIBLE_DEVICES': '', 'HF_HUB_OFFLINE': '1'},

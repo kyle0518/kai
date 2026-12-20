@@ -123,7 +123,7 @@ def model_budget(args, torch):
         muon_masks = tuple(id(p) in matrices for p in params)
     return revision, dict(single=single[0], split=tuple(split), cut=cut,
                           shapes=shapes, muon_masks=muon_masks, shape=Shape.from_model(model, config),
-                          parameters=sum(p.numel() for p in model.parameters()))
+                          config=config.to_dict(), parameters=sum(p.numel() for p in model.parameters()))
 
 
 def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
