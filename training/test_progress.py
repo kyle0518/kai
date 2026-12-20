@@ -32,11 +32,11 @@ class AsciiTerminal(FakeTerminal):
 class ProgressTests(unittest.TestCase):
     def setUp(self):
         self.run = Path(self.enterContext(TemporaryDirectory(prefix='lai progress ')))
-        (self.run / 'run.json').write_text(json.dumps(dict(
+        self.run_info = json.dumps(dict(
             start_step=50, stop_step=100,
             signature=dict(model='Qwen/test', dtype='torch.bfloat16', method='full', lr=.0003,
-                           architecture=dict(architecture='loopres')))), encoding='utf-8')
-        self.flags = ['train', 'cpt', '--output', str(self.run)]
+                           architecture=dict(architecture='loopres'))))
+        (self.run / 'run.json').write_text(self.run_info, encoding='utf-8')
         self.split = {k: dict(rows=2, supervised_tokens=10, used_windows=3) for k in ('train', 'validation')}
         self.hardware = dict(name='NVIDIA RTX 3090', free_bytes=20 * 2**30, total_bytes=24 * 2**30,
                              attention_backend='sdpa', optimizer='adafactor', world_size=2)
@@ -48,14 +48,18 @@ class ProgressTests(unittest.TestCase):
                      {**self.metrics, 'step': 100}, self.summary)
 
     def dispatch(self, stream, flags=(), env=None):
-        args = [*self.flags, *flags]
+        parent = Path(self.enterContext(TemporaryDirectory(dir=self.run)))
+        output = parent / 'run'
+        args = ['train', 'cpt', '--output', str(output), *flags]
 
         def train(received, *, stage, prog):
             self.assertEqual(received, args[2:])
             self.assertEqual(stage, 'cpt')
+            output.mkdir()
+            (output / 'run.json').write_text(self.run_info, encoding='utf-8')
             for item in self.rows:
                 print(json.dumps(item), flush=True)
-            (self.run / 'metrics.jsonl').write_text(json.dumps(self.metrics) + '\n', encoding='utf-8')
+            (output / 'metrics.jsonl').write_text(json.dumps(self.metrics) + '\n', encoding='utf-8')
             return self.summary
 
         def runner(name):
@@ -66,7 +70,7 @@ class ProgressTests(unittest.TestCase):
               patch.object(cli, 'import_module', side_effect=runner),
               patch.object(progress, 'get_terminal_size', return_value=os.terminal_size((120, 24)))):
             self.assertEqual(cli.main(args), self.summary)
-        self.assertEqual(json.loads((self.run / 'metrics.jsonl').read_text()), self.metrics)
+        self.assertEqual(json.loads((output / 'metrics.jsonl').read_text()), self.metrics)
         return stream.getvalue()
 
     def test_public_cli_uses_live_progress_in_a_terminal(self):
@@ -359,12 +363,16 @@ class ResumeOutputTests(unittest.TestCase):
         self.assertTrue((self.root / 'resume-0001').is_symlink())
         self.assertEqual((self.root / '.resume-0002.pending').read_text(), 'existing')
 
-    def test_fresh_paths_dry_runs_and_non_resume_are_unchanged(self):
+    def test_fresh_and_read_only_paths_are_unchanged(self):
         new = self.root / 'new'
-        for flags in (['--output', str(self.root)], [*self.flags, '--dry-run'],
+        for flags in (['--output', str(new)], [*self.flags, '--dry-run'],
+                      ['--output', str(self.root), '--help'],
                       [*self.flags[:2], '--output', str(new)]):
-            with patch.dict(os.environ, {}, clear=True), run_output.resume_output(flags) as output:
+            with patch.dict(os.environ, {}, clear=True), run_output.training_output(flags) as output:
                 self.assertEqual(output, flags)
+        with (self.assertRaisesRegex(ValueError, 'Output already exists:'),
+              run_output.training_output(['--output', str(self.root)])):
+            self.fail('existing directory was accepted for a fresh run')
         self.assertFalse(new.exists())
         self.assertFalse(list(self.root.glob('resume-*')))
 
@@ -375,7 +383,7 @@ class ResumeOutputTests(unittest.TestCase):
                                    (self.root, '--nproc', {'LOCAL_RANK': '1'})):
             with (self.subTest(path=path, env=env), patch.dict(os.environ, env, clear=True),
                   self.assertRaisesRegex(ValueError, pattern),
-                  run_output.resume_output([*self.flags[:2], '--output', str(path)])):
+                  run_output.training_output([*self.flags[:2], '--output', str(path)])):
                 self.fail('unsupported output path was accepted')
 
 

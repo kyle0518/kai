@@ -43,6 +43,52 @@ class EntryTests(unittest.TestCase):
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             train.main(['--data', 'one', '--train', 'two/train.jsonl', '--dry-run'])
 
+    def test_train_reports_existing_output_without_overwriting_or_loading_model(self):
+        used = self.work / 'old run'
+        used.mkdir()
+        checkpoint = used / 'checkpoint.pt'
+        checkpoint.write_bytes(b'old-checkpoint')
+        metrics = used / 'metrics.jsonl'
+        metrics.write_text('old metrics\n', encoding='utf-8')
+        broken = self.work / 'existing-link'
+        broken.symlink_to('missing')
+        for stage, output in (('cpt', used), ('sft', broken), ('rl', checkpoint), ('qat', used)):
+            with self.subTest(stage=stage):
+                stage_opts = (('--init-full', 'missing-parent') if stage in ('rl', 'qat')
+                              else ('--model', 'unavailable-model'))
+                path = str(output.relative_to(self.work))
+                output_flags = (f'--output={path}',) if stage == 'sft' else ('--output', path)
+                result = self.command('train', stage, '--data', 'missing-data', *stage_opts,
+                                      *output_flags, success=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(f'Output already exists: {output.relative_to(self.work)}', result.stderr)
+                self.assertIn('Choose a new --output', result.stderr)
+                self.assertIn('--resume', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+                self.assertNotIn('FileExistsError', result.stderr)
+        self.assertEqual(checkpoint.read_bytes(), b'old-checkpoint')
+        self.assertEqual(metrics.read_text(encoding='utf-8'), 'old metrics\n')
+        self.assertEqual(set(used.iterdir()), {checkpoint, metrics})
+        self.assertTrue(broken.is_symlink())
+        self.assertFalse((self.work / 'missing').exists())
+
+    def test_train_reports_output_created_after_preflight(self):
+        out = self.work / 'new'
+
+        def race(args):
+            out.mkdir()
+            (out / 'owner.txt').write_text('other run', encoding='utf-8')
+            args.output.mkdir()
+
+        error = io.StringIO()
+        with (patch.object(train, 'run', side_effect=race), redirect_stderr(error),
+              self.assertRaises(SystemExit) as stopped):
+            cli.main(['train', 'cpt', '--data', 'unused', '--model', 'fixture', '--output', str(out)])
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertIn(str(out), error.getvalue())
+        self.assertNotIn('Traceback', error.getvalue())
+        self.assertEqual((out / 'owner.txt').read_text(encoding='utf-8'), 'other run')
+
     def test_layer_splitting_is_explicit_for_all_training_stages(self):
         from . import rl
 
@@ -386,14 +432,18 @@ class EntryTests(unittest.TestCase):
         cpu = ['--device', 'cpu', '--model', 'tiny']
         self.command('smoke', '--output', 'runs/first', *cpu)
         self.command('prepare', 'sft', '--output', 'data/sft')
-        self.command('train', 'sft', '--data', 'data/sft', '--dry-run', *cpu)
-        result = self.command('train', 'sft', '--data', 'data/sft', '--output', 'runs/resumed',
+        checkpoint = self.work / 'runs/first/checkpoint.pt'
+        first_bytes = checkpoint.read_bytes()
+        self.command('train', 'sft', '--data', 'data/sft', '--output', 'runs/first', '--dry-run', *cpu)
+        result = self.command('train', 'sft', '--data', 'data/sft', '--output', 'runs/first',
                               '--resume', 'runs/first/checkpoint.pt', '--max-steps', '2',
                               '--gradient-accumulation', '1', *cpu)
         summary = json.loads(result.stdout.splitlines()[-1])
         self.assertEqual((summary['start_step'], summary['step']), (1, 2))
         self.assertTrue(summary['supervised_tokens_this_run'] > 0 and math.isfinite(summary['validation_loss_after']))
-        self.command('train', 'qat', '--data', 'data/sft', '--init-full', 'runs/resumed',
+        self.assertEqual(checkpoint.read_bytes(), first_bytes)
+        self.assertIn('Lai resume output: runs/first/resume-0001', result.stderr)
+        self.command('train', 'qat', '--data', 'data/sft', '--init-full', 'runs/first/resume-0001',
                      '--output', 'runs/qat', '--max-steps', '1', '--gradient-accumulation', '1', *cpu)
         info = json.loads((self.work / 'runs/qat/run.json').read_text())
         self.assertEqual(info['signature']['parent']['checkpoint_sha256'], summary['checkpoint_sha256'])

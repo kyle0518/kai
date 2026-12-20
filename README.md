@@ -127,7 +127,7 @@ To run training without the planner, specify the settings directly. Use a new ou
 | Option | When to use it |
 | --- | --- |
 | `--data DIR` | Use the directory created by `prepare`, such as `data/cpt`. |
-| `--output DIR` | Use a new output directory for a fresh run. If it exists when resuming, Lai creates a new child directory. |
+| `--output DIR` | Use an unused path for a fresh run. Lai reports collisions without overwriting previous runs. On `--resume`, an existing directory gets a new `resume-NNNN/` child. |
 | `--model MODEL` | Start from a different compatible Qwen3.5 model or a local snapshot. |
 | `--architecture ARCH` | Choose `dualloop`, `loopres` or `dense` for a fresh run; the planner's recommendation already includes an architecture. |
 | `--max-length N` | Set the token limit for each CPT window or SFT conversation. Shorten it if VRAM is tight. |

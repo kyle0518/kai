@@ -127,7 +127,7 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 | 參數 | 什麼時候用 |
 | --- | --- |
 | `--data DIR` | 指定 `prepare` 產生的資料目錄，例如 `data/cpt`。 |
-| `--output DIR` | 新訓練請用未使用的輸出目錄。續訓時若目錄已存在，Lai 會另建子目錄。 |
+| `--output DIR` | 新訓練請用未使用的路徑；若已存在，Lai 會提示換路徑，不覆蓋舊結果。用 `--resume` 續訓時，若目錄已存在，則另建 `resume-NNNN/` 子目錄。 |
 | `--model MODEL` | 改用其他相容的 Qwen3.5 模型或本機權重。 |
 | `--architecture ARCH` | 新訓練可選 `dualloop`、`loopres` 或 `dense`；`plan` 的建議指令已填入架構。 |
 | `--max-length N` | 設定每個 CPT 視窗或 SFT 對話的 token 上限；顯存不足時可以縮短。 |

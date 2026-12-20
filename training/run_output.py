@@ -1,4 +1,4 @@
-"""Select a fresh child directory when the user reuses --output during resume."""
+"""Protect training outputs and select a fresh child directory for resumed runs."""
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -59,14 +59,19 @@ def claim_child(root):
 
 
 @contextmanager
-def resume_output(flags):
-    """For lai train: preserve exact paths for new runs and dry-runs."""
+def training_output(flags):
+    """Refuse occupied fresh-run paths; never replace an earlier run."""
     name = option(flags, '--output')
-    if ('--dry-run' in flags or '--help' in flags or '-h' in flags or not name
-            or not option(flags, '--resume')):
+    if '--dry-run' in flags or '--help' in flags or '-h' in flags or not name:
         yield flags
         return
     root = Path(name)
+    if not option(flags, '--resume'):
+        if root.is_symlink() or root.exists():
+            raise ValueError(f'Output already exists: {root}. Choose a new --output for a fresh run. '
+                             'To continue the same run, pass --resume with its checkpoint.')
+        yield flags
+        return
     if root.is_symlink():
         raise ValueError('--output must not be a symlink')
     if not root.exists():

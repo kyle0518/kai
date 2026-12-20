@@ -120,17 +120,21 @@ def main(argv=None, *, started=None):
         from contextlib import ExitStack
         from .hub_resume import prepare_cli
         from .progress import training_display
-        from .run_output import resume_output
+        from .run_output import training_output
         with ExitStack() as contexts:
             try:
-                flags = contexts.enter_context(resume_output(flags))
+                flags = contexts.enter_context(training_output(flags))
                 flags = prepare_cli(stage, flags)
             except (ValueError, OSError) as error:
                 stage_parser.error(str(error))
             contexts.enter_context(training_display(stage, flags))
-            if stage == 'rl':
-                return import_module('training.rl').main(flags, prog='lai train rl')
-            return import_module('training.train').main(flags, stage=stage, prog=f'lai train {stage}')
+            try:
+                if stage == 'rl':
+                    return import_module('training.rl').main(flags, prog='lai train rl')
+                return import_module('training.train').main(flags, stage=stage, prog=f'lai train {stage}')
+            except FileExistsError as error:
+                # The exclusive mkdir remains necessary in case a concurrent run wins after preflight.
+                stage_parser.error(str(error))
     target = {'clean': 'training.clean_text', 'eval': 'evaluation.sft',
               'bench-forward': 'evaluation.forward_speed', 'bench-generate': 'evaluation.generation_speed',
               'bench-train': 'evaluation.training_speed',
