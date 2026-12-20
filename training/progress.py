@@ -294,7 +294,7 @@ def training_display(stage, flags, *, preflight=False):
     output = option(flags, '--output')
     mode = option(flags, '--log-format') or os.environ.get('LAI_LOG_FORMAT', 'text')
     rank = os.environ.get('RANK', os.environ.get('LOCAL_RANK', '0'))
-    distributed = '--ddp' in flags or 'LOCAL_RANK' in os.environ
+    distributed = '--ddp' in flags or '--fsdp2' in flags or 'LOCAL_RANK' in os.environ
     if (mode == 'json' or (not output and not preflight) or '--help' in flags or '-h' in flags
             or ('--dry-run' in flags and not preflight) or option(flags, '--nproc') is not None
             or (distributed and rank != '0') or isinstance(sys.stdout, TerminalProgress)):

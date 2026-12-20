@@ -25,7 +25,7 @@ class EntryTests(unittest.TestCase):
     def command(self, *args, success=True):
         result = subprocess.run([str(ENTRY), *map(str, args)], cwd=self.work, text=True,
             env={**os.environ, 'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'],
-                 'HF_HUB_OFFLINE': '1', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'},
+                 'HF_HUB_OFFLINE': '1', 'LAI_LOG_FORMAT': 'json', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'},
             capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result
@@ -81,6 +81,19 @@ class EntryTests(unittest.TestCase):
             with self.subTest(adapter_stage=stage):
                 result = self.command(*args, success=False)
                 self.assertIn('--split-model', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+
+    def test_new_sharding_flags_fail_closed_before_loading_weights(self):
+        base = ('train', 'cpt', '--data', 'any', '--output', 'out', '--model', 'tiny')
+        for flags, reason in [
+            (('--fsdp2',), 'needs --nproc'),
+            (('--fsdp2', '--nproc', '2', '--split-model'), '--split-model cannot'),
+            (('--fsdp2', '--nproc', '2', '--optimizer', 'adafactor'), 'uses AdamW'),
+            (('--fsdp-cpu-offload',), 'requires --fsdp2'),
+        ]:
+            with self.subTest(flags=flags):
+                result = self.command(*base, *flags, success=False)
+                self.assertIn(reason, result.stderr)
                 self.assertNotIn('Traceback', result.stderr)
 
     def test_prepare_only_uses_caller_paths_and_never_overwrites(self):

@@ -1,0 +1,70 @@
+"""Test the real rank launcher, portable checkpoint and full-state optimizer resume."""
+from importlib.util import find_spec
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+from .test_sft import tiny_model
+
+ENTRY = Path(__file__).resolve().parents[1] / 'lai'
+
+
+@unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers','peft')), 'requires training dependencies')
+class FSDP2Tests(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(TemporaryDirectory()))
+
+    def command(self, *flags):
+        result = subprocess.run([sys.executable, str(ENTRY), *flags], cwd=self.work, text=True,
+            env={**os.environ, 'HF_HUB_OFFLINE': '1', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'},
+            capture_output=True, timeout=150)
+        self.assertEqual(result.returncode, 0, (result.stdout + result.stderr)[-8500:])
+        return result
+
+    def test_two_rank_loopres_cpt_checkpoints_and_resumes(self):
+        import torch
+
+        tiny_model(self.work / 'tiny', (('linear_attention',) * 3 + ('full_attention',)) * 6)
+        self.command('prepare', 'cpt', '--smoke', '--output', 'books')
+        root = ['train','cpt','--data','books','--device','cpu',
+                '--nproc','2','--fsdp2','--architecture','loopres','--max-length','32',
+                '--validation-windows','2','--gradient-accumulation','2',
+                '--no-hf-upload','--no-wandb']
+        first = self.command(*root, '--model','tiny','--max-steps','1','--output','one')
+        self.assertIn('FSDP2: parameters, gradients and optimizer state are sharded', first.stderr)
+        self.command(*root, '--model','tiny','--max-steps','2','--output','both')
+        self.command(*root, '--resume','one/checkpoint.pt','--max-steps','2','--output','resumed')
+        def load(name):
+            return torch.load(self.work/name/'checkpoint.pt', weights_only=True, map_location='cpu')
+        whole, resumed = load('both'), load('resumed')
+        self.assertEqual(resumed['signature']['distribution'], 'fsdp2')
+        self.assertEqual(resumed['signature']['world_size'], 2)
+        self.assertEqual(whole['step'], resumed['step'])
+        self.assertEqual(set(whole['full']), set(resumed['full']))
+        self.assertGreater(whole['full']['model.queries'].abs().sum().item(), 0)
+        for key in whole['full']:
+            torch.testing.assert_close(whole['full'][key], resumed['full'][key], rtol=0, atol=0)
+        hardware = json.loads((self.work/'both/run.json').read_text())['hardware']
+        self.assertEqual(hardware['logical_layers'], 48)
+        self.assertTrue(all(0 < n < hardware['total_parameters'] for n in hardware['sharded_parameters_per_rank']))
+        self.assertEqual(sum(hardware['sharded_parameters_per_rank']), hardware['total_parameters'])
+
+    def test_two_rank_dense_sft_matches_ddp(self):
+        import torch
+
+        tiny_model(self.work / 'tiny')
+        self.command('prepare','sft','--output','talk')
+        base = ['train','sft','--model','tiny','--data','talk','--device','cpu',
+                '--nproc','2','--optimizer','adamw','--max-steps','1',
+                '--gradient-accumulation','1','--no-hf-upload','--no-wandb']
+        self.command(*base,'--fsdp2','--output','shard')
+        self.command(*base,'--output','replica')
+        load = lambda name: torch.load(self.work/name/'checkpoint.pt', weights_only=True, map_location='cpu')['full']
+        shard, replica = load('shard'), load('replica')
+        self.assertEqual(set(shard), set(replica))
+        for key in shard:
+            torch.testing.assert_close(shard[key], replica[key], rtol=1e-4, atol=2e-5)

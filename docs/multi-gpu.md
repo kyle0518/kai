@@ -1,4 +1,4 @@
-# Single-GPU, layer-split and DDP training
+# Single-GPU, layer splitting, DDP, and FSDP2
 
 [Home](../README.md) · **English** · [繁體中文](multi-gpu.zh-TW.md)
 
@@ -23,3 +23,20 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 - Layer splitting and DDP are mutually exclusive. Layer splitting supports full-weight CPT, SFT, RL and QAT. DDP supports CPT, SFT and QAT, but not RL or the experimental MoE path. LoopRes supports CUDA layer-split CPT/SFT with all 12 recurrent layers kept on the same GPU; only the boundaries outside the loop can cross GPUs. With your own launcher, use `torchrun --standalone --nproc-per-node=2 ./lai train cpt --model Qwen/Qwen3.5-2B --ddp …` without `--nproc`. For `torchrun`, pass an exact commit SHA if specifying `--revision`; `--nproc` can resolve a shared tag or branch before the workers launch.
 - The DDP batch per update is GPUs × per-GPU batch × accumulation steps. The example uses two GPUs with eight accumulation steps each to match one GPU with 16.
 - In `run.json`, layer splitting records `signature.placement=cuda-two-gpu-layer-split-v1`. DDP records `hardware.backend=nccl` and `signature.world_size`; `metrics.jsonl` also reports per-GPU peaks. Only rank 0 saves checkpoints. For an exact resume, keep the same mode and number of GPUs.
+
+## FSDP2: shard weights, gradients and optimizer state
+
+[PyTorch FSDP2](https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html) uses per-parameter shards. It all-gathers each active layer for computation and reduce-scatters the gradients. This saves persistent GPU memory but costs communication; it is not necessarily faster than DDP or the two-GPU layer split.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
+  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
+  --architecture loopres --data data/cpt --output runs/fsdp2-smoke \
+  --nproc 2 --fsdp2 --max-length 128 --max-steps 1 \
+  --gradient-accumulation 1 --validation-windows 2 --no-hf-upload --no-wandb
+```
+
+- Use full Dense/LoopRes CPT or SFT. FSDP2 uses AdamW (not Adafactor/Muon), BF16 on GPU sets where every card supports it, otherwise FP32. It cannot be combined with `--split-model`, MTP, or `--time-limit`. Use `--save-every` and `--max-steps` to bound a run instead.
+- Add `--fsdp-cpu-offload` only if GPU memory is too tight and the host has enough RAM. It moves shards, gradients and optimizer state to the host between computations; interconnect and CPU overhead can be substantial. For T4 ×2, try `--split-model` first.
+- The launcher reports the selected mode. Check `hardware.distribution=fsdp2`, `hardware.sharded_parameters_per_rank` and the measured GPU peaks in `metrics.jsonl`. A successful one-step trial has `summary.json` with `step: 1` and one `checkpoint.pt`. Checkpoint gathering also needs host RAM and disk space.
+- Same-stage resume requires the same code, optimizer, mode, rank count and offload setting. Completed full FSDP2 runs can supply `--init-full` to a fresh SFT phase; only the weights transfer. Use the normal `./lai` command in a Kaggle notebook; the generated Kaggle worker does not add FSDP2 flags.

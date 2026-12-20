@@ -36,7 +36,7 @@ def check_model_split(parser, args, *, full, ddp=False):
     if not args.split_model:
         return
     if ddp:
-        parser.error('--split-model cannot be combined with --ddp or --nproc')
+        parser.error('--split-model cannot be combined with --ddp, --fsdp2 or --nproc')
     if not full or args.device != 'cuda':
         parser.error('--split-model requires CUDA full-parameter training')
 

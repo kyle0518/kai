@@ -300,42 +300,53 @@ def adapter_state(model):
     return {k: p.detach().cpu() for k, p in model.named_parameters() if p.requires_grad}
 
 
-def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None, wandb=None):
+def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None, wandb=None, lead=True):
     import torch
 
-    state = optimizer.state_dict()
-    state['state'] = {
-        key: {k: v.cpu() if torch.is_tensor(v) else v for k, v in values.items()}
-        for key, values in state['state'].items()}
-    tmp = path.with_suffix('.tmp')
-    if signature.get('method') == 'full':
-        # One model copy on disk, even with tied embeddings and repeated layers.
-        weights = {'full': {k: p.detach() for k, p in full.weights(model).items()}}
+    if signature.get('distribution') == 'fsdp2':
+        from .fsdp2 import portable_state
+        weights, state = portable_state(model, optimizer, lead)
+        if not lead:
+            return
+        weights = {'full': weights}
     else:
-        weights = {'adapter': adapter_state(model)}
+        state = optimizer.state_dict()
+        state['state'] = {
+            key: {k: v.cpu() if torch.is_tensor(v) else v for k, v in values.items()}
+            for key, values in state['state'].items()}
+        if signature.get('method') == 'full':
+            # One model copy on disk, even with tied embeddings and repeated layers.
+            weights = {'full': {k: p.detach() for k, p in full.weights(model).items()}}
+        else:
+            weights = {'adapter': adapter_state(model)}
+    tmp = path.with_suffix('.tmp')
     torch.save(dict(signature=signature, step=step, **weights,
                     optimizer=state, scaler=scaler.state_dict(), extra=extra,
                     **({'wandb': wandb} if wandb is not None else {})), tmp)
     tmp.replace(path)
 
 
-def resume(path, signature, model, optimizer, scaler, *, extra=None, tracking=None):
+def resume(path, signature, model, optimizer, scaler, *, extra=None, tracking=None, lead=True):
     import torch
 
     state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
     if state['signature'] != signature:
         raise ValueError('Resume mismatch: model, data or training settings changed')
-    params = {k: p for k, p in full.weights(model).items() if p.requires_grad}
-    weights = state['full' if signature.get('method') == 'full' else 'adapter']
-    if params.keys() != weights.keys():
-        raise ValueError('Resume parameters do not match')
-    with torch.no_grad():
-        for k, p in params.items():
-            if p.shape != weights[k].shape or p.dtype != weights[k].dtype:
-                raise ValueError(f'Resume parameter mismatch: {k}')
-            p.copy_(weights[k])
-    full.refreshed(model)
-    optimizer.load_state_dict(state['optimizer'])
+    if signature.get('distribution') == 'fsdp2':
+        from .fsdp2 import restore_state
+        restore_state(model, optimizer, state, lead)
+    else:
+        params = {k: p for k, p in full.weights(model).items() if p.requires_grad}
+        weights = state['full' if signature.get('method') == 'full' else 'adapter']
+        if params.keys() != weights.keys():
+            raise ValueError('Resume parameters do not match')
+        with torch.no_grad():
+            for k, p in params.items():
+                if p.shape != weights[k].shape or p.dtype != weights[k].dtype:
+                    raise ValueError(f'Resume parameter mismatch: {k}')
+                p.copy_(weights[k])
+        full.refreshed(model)
+        optimizer.load_state_dict(state['optimizer'])
     scaler.load_state_dict(state['scaler'])
     if extra is not None:
         extra.update(state.get('extra') or {})
@@ -382,10 +393,11 @@ def train(args, stack):
     else:
         manifest = verify_inputs(args.train, args.validation)
     group = None
-    if getattr(args, 'ddp', False):
+    sharded = getattr(args, 'fsdp2', False)
+    if getattr(args, 'ddp', False) or sharded:
         from . import distributed
         if settings['architecture'] == 'moe' or args.dry_run:
-            raise ValueError('DDP does not support experimental MoE; use one process for --dry-run')
+            raise ValueError('Distributed training does not support experimental MoE or --dry-run')
         group = distributed.Group.open(args.device, stack)
     lead = group is None or group.rank == 0
     budget = getattr(args, 'budget', None)
@@ -402,6 +414,15 @@ def train(args, stack):
             if full.placement_count(device, True) == 2 and any(
                     torch.cuda.get_device_capability(i)[0] < 8 for i in range(2)):
                 dtype = torch.float16
+        if group and device.type == 'cuda':
+            import torch
+            capabilities = group.numbers(torch.cuda.get_device_capability(device)[0], device)
+            if sharded:
+                # Start with FP32 rather than silently using an unsynchronized
+                # FP16 GradScaler on pre-BF16 GPUs.
+                dtype = torch.bfloat16 if min(capabilities) >= 8 else torch.float32
+            elif min(capabilities) < 8 and max(capabilities) >= 8:
+                raise ValueError('DDP requires visible GPUs with a common mixed-precision policy')
     args.model, args.revision = lineage.training_model(args, args.stage)
     tokenizer = qwen.load_tokenizer(args.model, args.revision)
     local_files = lineage.snapshot(args.model) if args.init_adapter or args.init_full or not args.dry_run else {}
@@ -445,6 +466,12 @@ def train(args, stack):
         full.initialize(model, args.init_full, parent)
     elif parent:
         lineage.initialize(model, args.init_adapter, parent)
+    if sharded:
+        from . import fsdp2
+        fsdp2.wrap(model, device, group, dtype, args.fsdp_cpu_offload)
+        hardware.update(
+            sharded_parameters_per_rank=group.numbers(fsdp2.local_elements(model), device),
+            fsdp_cpu_offload=args.fsdp_cpu_offload, compute_dtype=str(dtype).removeprefix('torch.'))
     if args.stage == 'qat':
         from . import qat
         scheme = qat.enable_full(model) if whole else qat.enable(model)
@@ -454,13 +481,9 @@ def train(args, stack):
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
     pad = tokenizer.pad_token_id
     world = group.size if group else 1
+    distribution = 'fsdp2' if sharded else 'ddp'
     if group:
-        # Mixed architectures must use one dtype/scaler on every rank.
-        if device.type == 'cuda':
-            capabilities = group.numbers(torch.cuda.get_device_capability(device)[0], device)
-            if min(capabilities) < 8 and max(capabilities) >= 8:
-                raise ValueError('DDP requires visible GPUs with a common mixed-precision policy')
-        hardware.update(distribution='ddp', backend=group.backend, world_size=world)
+        hardware.update(distribution=distribution, backend=group.backend, world_size=world)
     group_size = world * args.batch_size * args.gradient_accumulation
     steps_per_epoch = math.ceil(len(train) / group_size)
     stop = min(args.epochs * steps_per_epoch, args.max_steps or math.inf)
@@ -512,11 +535,15 @@ def train(args, stack):
         if settings['architecture'] == 'moe':
             signature['router_balance_weight'] = architecture.BALANCE_WEIGHT
     if group:
-        signature.update(distribution='ddp', world_size=world)
+        signature.update(distribution=distribution, world_size=world)
         signature['source_sha256']['distributed.py'] = prepare_sft.file_hash(Path(distributed.__file__))
+        if sharded:
+            signature['fsdp_cpu_offload'] = args.fsdp_cpu_offload
+            signature['source_sha256']['fsdp2.py'] = prepare_sft.file_hash(Path(fsdp2.__file__))
     tracking = {} if lead else None
-    start = resume(args.resume, signature, model, optimizer, scaler, tracking=tracking) if args.resume else 0
-    wrapper = group.wrap(model, device) if group else None
+    start = resume(args.resume, signature, model, optimizer, scaler, tracking=tracking,
+                   lead=lead) if args.resume else 0
+    wrapper = model if sharded else group.wrap(model, device) if group else None
     if start >= stop:
         raise ValueError('Nothing to resume: increase --epochs or --max-steps (absolute step cap)')
     out = args.output
@@ -536,8 +563,8 @@ def train(args, stack):
     if lead:
         write_json(out / 'run.json', info)
         print(json.dumps(hardware), flush=True)
-    # Validation uses the unwrapped model (no collectives); nonleaders may enter the
-    # next training step early and wait for rank 0 at the first synchronization.
+    # DDP validates only on the unwrapped rank-0 replica. FSDP2 validation
+    # requires every rank to enter the same collectives and forward batches.
     step, tokens, longest_update, saved = start, 0, 0., None
 
     def pause_if_due(estimate=0.):
@@ -551,7 +578,7 @@ def train(args, stack):
 
     if pause_if_due():
         return
-    before = validate(model, valid, args.batch_size, pad, device, budget=budget) if lead else None
+    before = validate(model, valid, args.batch_size, pad, device, budget=budget) if lead or sharded else None
     if pause_if_due():
         return
     if lead:
@@ -607,9 +634,9 @@ def train(args, stack):
                 if lead:
                     print(json.dumps(row), flush=True)
                     monitor.log(row)
-                if lead and (step % args.save_every == 0 or step == stop):
+                if (lead or sharded) and (step % args.save_every == 0 or step == stop):
                     checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer, scaler,
-                               wandb=monitor.identity)
+                               wandb=monitor.identity, lead=lead)
                     saved = step
                 if pause_if_due():
                     return
@@ -618,7 +645,7 @@ def train(args, stack):
             if step == stop:
                 break
     full.zero_grad(model, optimizer)
-    after = validate(model, valid, args.batch_size, pad, device, budget=budget) if lead else None
+    after = validate(model, valid, args.batch_size, pad, device, budget=budget) if lead or sharded else None
     if pause_if_due() or not lead:
         return
     if whole:
@@ -657,9 +684,15 @@ def main(argv=None, *, stage=None, prog=None):
     p.add_argument('--validation-windows', type=int, default=128, help='bounded CPT validation sample')
     add_split(p, directory_only=stage is not None)
     add_runtime(p)
-    p.add_argument('--ddp', action='store_true', help='one replica per rank; use under torchrun or use --nproc N')
+    parallel = p.add_mutually_exclusive_group()
+    parallel.add_argument('--ddp', action='store_true', help='replicate the full model per rank under torchrun')
+    parallel.add_argument('--fsdp2', action='store_true',
+                          help='shard weights, gradients and AdamW state with FSDP2; use --nproc N or torchrun')
+    p.add_argument('--fsdp-cpu-offload', action='store_true',
+                   help='with --fsdp2, keep shards and optimizer state on host CPU; slower, less VRAM')
     if stage is not None:
-        p.add_argument('--nproc', type=int, metavar='N', help='launch N single-node DDP workers (one per visible GPU)')
+        p.add_argument('--nproc', type=int, metavar='N',
+                       help='launch N workers; DDP replicas unless --fsdp2 is selected')
     p.add_argument('--architecture', choices=ARCHITECTURES)
     p.add_argument('--architecture-layers', help='ascending, zero-indexed layer IDs, e.g. 8,9,10,11')
     p.add_argument('--moe-experts', type=int, help='experts per selected MoE layer (default: 2)')
@@ -679,7 +712,7 @@ def main(argv=None, *, stage=None, prog=None):
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
     check_model_split(p, args, full=args.method == 'full',
-                      ddp=args.ddp or getattr(args, 'nproc', None) is not None)
+                      ddp=args.ddp or args.fsdp2 or getattr(args, 'nproc', None) is not None)
     check_attention_options(p, args)
     if args.max_length is None:
         args.max_length = TPU_MAX_LENGTH if args.device == 'tpu' else LOCAL_MAX_LENGTH
@@ -690,6 +723,20 @@ def main(argv=None, *, stage=None, prog=None):
         p.error('--mtp-weight must be finite and positive')
     if args.mtp and (args.method != 'full' or args.device == 'tpu'):
         p.error('--mtp requires --method full and CPU/CUDA')
+    if args.fsdp_cpu_offload and (not args.fsdp2 or args.device != 'cuda'):
+        p.error('--fsdp-cpu-offload requires --fsdp2 on CUDA')
+    if args.fsdp2:
+        if (args.stage not in ('cpt', 'sft') or args.method != 'full'
+                or args.device not in ('cpu', 'cuda') or args.mtp or args.dry_run
+                or args.architecture == 'moe'):
+            p.error('--fsdp2 supports full Dense/LoopRes CPT and SFT on CUDA/CPU, without MTP or --dry-run')
+        if args.budget:
+            p.error('--fsdp2 does not support --time-limit yet; use --max-steps and --save-every')
+        if args.optimizer not in (None, 'adamw'):
+            p.error('--fsdp2 uses AdamW; omit --optimizer or select adamw')
+        if getattr(args, 'nproc', None) is None and 'LOCAL_RANK' not in os.environ:
+            p.error('--fsdp2 needs --nproc N (N >= 2) or an external torchrun launcher')
+        args.optimizer = 'adamw'
     args.optimizer = args.optimizer or ('adafactor' if args.method == 'full' else 'adamw')
     if args.method != 'full' and args.optimizer != 'adamw':
         p.error('Adapters require --optimizer adamw')
@@ -711,14 +758,14 @@ def main(argv=None, *, stage=None, prog=None):
         for flag in it:
             if flag in ('--nproc', '--model', '--revision'):
                 next(it)
-            elif not flag.startswith(('--nproc=', '--model=', '--revision=')):
+            elif flag != '--fsdp2' and not flag.startswith(('--nproc=', '--model=', '--revision=')):
                 normalized.append(flag)
         # Pin symbolic Hub refs once before starting ranks, so they cannot resolve different commits.
         model, revision = lineage.training_model(args, args.stage)
         normalized.extend(('--model', model))
         if revision is not None:
             normalized.extend(('--revision', revision))
-        return launch(stage, normalized, args.nproc, args.device)
+        return launch(stage, normalized, args.nproc, args.device, fsdp2=args.fsdp2)
     if args.method == 'full' and (args.rank is not None or args.alpha is not None):
         p.error('Full training does not use --rank or --alpha. For adapters choose --method rslora or lora.')
     if args.method != 'full':

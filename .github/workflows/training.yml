@@ -33,7 +33,7 @@ jobs:
       - name: Test through the public entry point
         run: |
           ./lai --help
-          python -m unittest -v training.test_loop_res training.test_acceleration
+          python -m unittest -v training.test_loop_res training.test_acceleration training.test_fsdp2
       - name: Check the other training entry points
         if: ${{ !startsWith(github.ref, 'refs/heads/loopres/') }}
         run: |

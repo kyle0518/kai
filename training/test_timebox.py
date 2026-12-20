@@ -200,7 +200,7 @@ class BudgetTests(unittest.TestCase):
             root = Path(td)
             tiny_model(root / 'tiny')
             console = stack.enter_context(redirect_stdout(io.StringIO()))
-            stack.enter_context(patch.dict(os.environ, HF_HUB_OFFLINE='1'))
+            stack.enter_context(patch.dict(os.environ, HF_HUB_OFFLINE='1', LAI_LOG_FORMAT='json'))
             os.environ.pop('HF_CHECKPOINT_REPO', None)
             cli.main(['prepare','sft','--output',str(root/'split')])
             base = ['train', 'sft', '--device', 'cpu', '--model', str(root/'tiny'),

@@ -78,6 +78,8 @@ CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
   --architecture loopres --data data/cpt --output runs/cpt-01 --epochs 1
 ```
 
+先選對多卡模式：Kaggle T4 ×2 這類單卡放不下的情況，優先用 `--split-model`；每張卡都放得下一份完整模型，再用 `--nproc 2` 開 DDP。要切權重、梯度和優化器狀態，改用 `--nproc 2 --fsdp2`。[指令與取捨](docs/multi-gpu.zh-TW.md)。
+
 | 常用參數 | 預設值 | 怎麼改 |
 | --- | --- | --- |
 | `--model MODEL` | 無；新訓練必填 | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。從 checkpoint 或上一階段接續時不必填。 |
@@ -97,6 +99,7 @@ CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
 | `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。 |
 | `--split-model` | 關閉，預設用一張卡 | 單卡放不下時（例如 Kaggle T4 ×2），用這個旗標**取代** `--nproc 2`，把一份完整模型分到兩張卡。 |
 | `--nproc` | 不設定，不啟用 DDP | 每張卡都放得下完整模型、想提高吞吐時，加 `--nproc 2`。不能和 `--split-model` 一起用。見[多卡指南](docs/multi-gpu.zh-TW.md)。 |
+| `--fsdp2` | 關閉 | 搭配 `--nproc N` 跑 Dense／LoopRes 全量 CPT 或 SFT，使用 AdamW。加 `--fsdp-cpu-offload` 可用主機 RAM 換顯存，速度會較慢。 |
 | `--hf-repo` | 用 `HF_CHECKPOINT_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
 | `--wandb-project PROJECT` | 新訓練用 `WANDB_PROJECT`；未設定則不監控 | `--wandb-project lai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
 | `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `HF_CHECKPOINT_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](docs/time-limits.zh-TW.md)。 |

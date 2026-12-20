@@ -94,6 +94,7 @@ def create(args, dtype, device, hardware):
 
     if args.architecture_config['architecture'] == 'moe':
         raise ValueError('Full training supports dense or LoopRes, not MoE')
+    sharded = getattr(args, 'fsdp2', False)
     count = placement_count(device, getattr(args, 'split_model', False))
     model = qwen.load_model(args.model, args.revision, dtype=torch.float32,
                             attention_backend=getattr(args, 'attention_backend', 'eager'))
@@ -112,7 +113,7 @@ def create(args, dtype, device, hardware):
         part = dict(first_layer=0 if not i else split,
                     end_layer=split if not i else len(model.model.layers),
                     parameters_gradients_state_bytes=static, largest_update_bytes=temporary)
-        if device.type == 'cuda':
+        if device.type == 'cuda' and not sharded:
             gpu = device.index if device.index is not None else i
             if optimizer_kind == 'muon':
                 with torch.cuda.device(gpu):
@@ -138,7 +139,7 @@ def create(args, dtype, device, hardware):
     model.config.use_cache = False
     model._lai_no_cache = count == 2 or settings['architecture'] in RECURRENT
     model._lai_full = True
-    model._lai_amp = dtype if device.type == 'cuda' else None
+    model._lai_amp = dtype if device.type == 'cuda' and dtype != torch.float32 else None
     model.activation_checkpointing_enable(activation_checkpointing_kwargs={'use_reentrant': False})
     if count == 2:
         # Do not first move the whole model to a single device.
@@ -149,6 +150,10 @@ def create(args, dtype, device, hardware):
             layer.to('cuda:0' if i < split else 'cuda:1')
         model.model.layers = layers
         torch.cuda.empty_cache()
+    elif sharded:
+        # FSDP2 moves per-unit shards to the rank device after any phase transfer.
+        # Never materialize a full replica on CUDA even for a moment.
+        parts = []
     elif args.device == 'tpu':
         from . import tpu_full
         tpu_full.place(model, device, hardware)

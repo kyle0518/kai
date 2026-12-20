@@ -77,7 +77,7 @@ def resume_output(flags):
     # With --nproc, the parent reserves a child and forwards its explicit path.
     # Independent torchrun workers must not reserve different directories.
     if 'LOCAL_RANK' in os.environ:
-        raise ValueError('To reuse an existing --output with DDP, launch with lai train ... --nproc N, '
+        raise ValueError('To reuse an existing --output with DDP or FSDP2, launch with lai train ... --nproc N, '
                          'or pass a fresh --output path to torchrun.')
     with claim_child(root) as path:
         print(f'Lai resume output: {path}', file=sys.stderr, flush=True)

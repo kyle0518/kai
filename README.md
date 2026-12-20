@@ -78,6 +78,8 @@ CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
   --architecture loopres --data data/cpt --output runs/cpt-01 --epochs 1
 ```
 
+Choose the GPU mode before a long run. Use `--split-model` for two GPUs that cannot hold a copy each (such as Kaggle T4 ×2); use `--nproc 2` for standard DDP when each GPU can hold a full copy. For native weight, gradient and optimizer sharding, use `--nproc 2 --fsdp2`. [Commands and tradeoffs](docs/multi-gpu.md).
+
 | Option | Default | How to change it |
 | --- | --- | --- |
 | `--model MODEL` | None; required for a fresh run | Pick a compatible Qwen3.5 Hub model or a local snapshot directory. Omit when continuing from a Lai checkpoint or a parent run. |
@@ -97,6 +99,7 @@ CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
 | `--mtp-weight` | `0.3` when MTP is on | `--mtp --mtp-weight 0.1` reduces the auxiliary loss weight. |
 | `--split-model` | Off; training uses one GPU | For two small GPUs (for example Kaggle T4 ×2), use this **instead of** `--nproc 2` to spread one full model across both. |
 | `--nproc` | Unset (no DDP) | Add `--nproc 2` to use one complete replica per GPU for higher throughput. Do not combine with `--split-model`. See [multi-GPU options](docs/multi-gpu.md). |
+| `--fsdp2` | Off | Use with `--nproc N` for full Dense/LoopRes CPT or SFT. Uses AdamW. Optional `--fsdp-cpu-offload` trades host RAM and throughput for VRAM. |
 | `--hf-repo` | `HF_CHECKPOINT_REPO` if set; otherwise no uploads | `--hf-repo OWNER/PRIVATE_MODEL_REPO` enables the final backup and overrides the shell setting. |
 | `--wandb-project PROJECT` | `WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project lai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
 | `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `HF_CHECKPOINT_REPO` or `--hf-repo`. See [timed runs](docs/time-limits.md). |

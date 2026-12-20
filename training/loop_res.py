@@ -53,7 +53,7 @@ class LoopResBackbone(CachelessBackbone):
     def _stock(self, x, first, end, context, kwargs):
         for slot in range(first, end):
             layer = self.layers[slot]
-            target = layer.input_layernorm.weight.device
+            target = getattr(self, '_lai_fsdp_device', layer.input_layernorm.weight.device)
             rotary, masks, positions = context(target)
             x = layer(x.to(target), position_embeddings=rotary,
                       attention_mask=masks[self.config.layer_types[slot]],
@@ -96,7 +96,7 @@ class LoopResBackbone(CachelessBackbone):
             return placements[device]
 
         x = self._stock(x, 0, self.core[0], context, kwargs)
-        device = self.layers[self.core[0]].input_layernorm.weight.device
+        device = getattr(self, '_lai_fsdp_device', self.layers[self.core[0]].input_layernorm.weight.device)
         # The placement planner keeps all twelve core layers together. Keep the
         # input/output tie and optimizer ownership on GPU 0; these small copies
         # are differentiable, and only one copy per forward is needed.

@@ -103,6 +103,15 @@ def _defaults(path, stage, argv):
             # original signature even when the original cap was reached exactly.
             valid = sig.get('data', {}).get('validation', {})
             set_if_omitted('--validation-windows', valid.get('used_windows'))
+    if sig.get('distribution') == 'fsdp2':
+        if not _has(argv, '--fsdp2'):
+            extra.append('--fsdp2')
+        if sig.get('fsdp_cpu_offload') and not _has(argv, '--fsdp-cpu-offload'):
+            extra.append('--fsdp-cpu-offload')
+        # An external torchrun must not recursively start more worker processes.
+        import os
+        if 'LOCAL_RANK' not in os.environ:
+            set_if_omitted('--nproc', sig.get('world_size'))
     if sig.get('parent') and not (_has(argv, '--init-full') or _has(argv, '--init-adapter')):
         raise ValueError('This checkpoint inherited a previous stage. Supply the same '
                          '--init-full or --init-adapter parent as the original training.')

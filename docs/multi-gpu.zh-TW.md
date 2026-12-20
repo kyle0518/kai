@@ -1,4 +1,4 @@
-# 單卡、雙卡分層與 DDP
+# 單卡、雙卡分層、DDP 與 FSDP2
 
 [首頁](../README.zh-TW.md) · [English](multi-gpu.md) · **繁體中文**
 
@@ -23,3 +23,20 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 - 分層與 DDP 不能同時用。LoopRes 的 CUDA 全量 CPT/SFT 也可雙卡分層；反覆執行的 12 層保持在同一張卡，切分點只在迴圈之外。分層支援全量 CPT、SFT、RL、QAT；DDP 支援 CPT、SFT、QAT，不支援 RL 和實驗性 MoE。有自己的 launcher 時可用 `torchrun --standalone --nproc-per-node=2 ./lai train cpt --model Qwen/Qwen3.5-2B --ddp …`，不要再加 `--nproc`。直接用 `torchrun` 時，若需另填 `--revision`，請給完整 commit SHA；`--nproc` 可在啟動各程序前統一解析標籤或分支。
 - DDP 的每次更新批次是卡數 × 每卡 batch × 累積步數。上面用 2 卡各累積 8 次，對齊單卡累積 16 次。
 - 在 `run.json` 中，分層記錄為 `signature.placement=cuda-two-gpu-layer-split-v1`；DDP 記錄 `hardware.backend=nccl` 和 `signature.world_size`。`metrics.jsonl` 有每卡峰值；只有 rank 0 存 checkpoint。要精確續跑，保留原本的訓練模式和卡數。
+
+## FSDP2：拆權重、梯度和優化器狀態
+
+[PyTorch FSDP2](https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html) 會在需要某一層時才聚合該層權重，反傳後把梯度還原成各卡的分片。平時每張卡只保留自己的分片，換來較低的常駐顯存；逐層通訊有成本，不一定比 DDP 或雙卡分層快。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
+  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
+  --architecture loopres --data data/cpt --output runs/fsdp2-smoke \
+  --nproc 2 --fsdp2 --max-length 128 --max-steps 1 \
+  --gradient-accumulation 1 --validation-windows 2 --no-hf-upload --no-wandb
+```
+
+- 支援 Dense／LoopRes 全量 CPT、SFT。FSDP2 用 AdamW，不用 Adafactor 或 Muon；卡組都支援原生 BF16 才用 BF16，否則用 FP32。不能混用 `--split-model`、MTP 或 `--time-limit`；可用 `--max-steps` 與 `--save-every` 控制步數和存檔頻率。
+- 顯存仍不夠、且主機 RAM 有餘裕才加 `--fsdp-cpu-offload`。權重分片、梯度和優化器狀態會在主機與 GPU 間搬移，通常較慢。Kaggle T4 ×2 建議先用 `--split-model`。
+- 啟動時會顯示模式。看 `run.json` 裡的 `hardware.distribution=fsdp2` 和 `hardware.sharded_parameters_per_rank`，再看 `metrics.jsonl` 的逐卡峰值。先確認一更新有 `summary.json` 的 `step: 1` 和 `checkpoint.pt`。匯集 checkpoint 也需要主機 RAM 和磁碟。
+- 同階段續訓要保留同一版程式、優化器、模式、卡數與 offload 設定。FSDP2 完成的全量 CPT 可用 `--init-full` 交給新的 SFT，只移轉權重。Kaggle notebook 可直接執行 `./lai`；自動產生的 Kaggle 工作尚不會加入 FSDP2 旗標。

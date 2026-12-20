@@ -1,4 +1,4 @@
-"""Single-node data parallelism. One complete model and optimizer per rank, never layer splitting."""
+"""Single-node launch and token-weighted reduction shared by DDP and FSDP2."""
 from contextlib import nullcontext
 from dataclasses import dataclass
 import os
@@ -7,19 +7,26 @@ import subprocess
 import sys
 
 
-def launch(stage, argv, count, device):
+def launch(stage, argv, count, device, *, fsdp2=False):
     import torch
     if count < 2:
         raise ValueError('--nproc requires at least two processes; omit it for ordinary training')
     if 'LOCAL_RANK' in os.environ:
-        raise ValueError('Do not nest --nproc inside torchrun; use --ddp inside torchrun instead')
+        raise ValueError('Do not nest --nproc inside torchrun; use --ddp or --fsdp2 there')
     if stage == 'rl' or device not in ('cuda', 'cpu'):
         raise ValueError('DDP supports CPT, SFT and QAT on CUDA (or CPU for integration tests)')
     if device == 'cuda' and count > torch.cuda.device_count():
         raise ValueError(f'Requested {count} DDP ranks but only {torch.cuda.device_count()} GPUs are visible')
     entry = Path(__file__).resolve().parents[1] / 'lai'
-    subprocess.run([sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nnodes=1', '--local-addr=127.0.0.1',
-                    f'--nproc-per-node={count}', str(entry), 'train', stage, '--ddp', *argv], check=True)
+    flag = '--fsdp2' if fsdp2 else '--ddp'
+    layout = ('FSDP2: parameters, gradients and optimizer state are sharded'
+              if fsdp2 else 'DDP: each rank needs a complete model and optimizer')
+    print(f'Lai | {count} ranks | {layout}', file=sys.stderr, flush=True)
+    result = subprocess.run([sys.executable, '-m', 'torch.distributed.run', '--standalone',
+                             '--nnodes=1', '--local-addr=127.0.0.1', f'--nproc-per-node={count}',
+                             str(entry), 'train', stage, flag, *argv], check=False)
+    if result.returncode:
+        raise SystemExit(result.returncode)
 
 
 @dataclass
@@ -74,7 +81,10 @@ def backward(wrapper, local_batches, fallback, group, global_tokens, scaler, pad
     total = None
     for index, batch in enumerate(local_batches):
         # DDP requires that all ranks participate, including a partially empty final global batch.
-        sync = nullcontext() if index + 1 == len(local_batches) else wrapper.no_sync()
+        # FSDP2 synchronizes each microbatch so unsharded gradients never
+        # accumulate between backwards. DDP still reduces only the last one.
+        sync = (nullcontext() if getattr(wrapper, '_lai_fsdp2', False) or index + 1 == len(local_batches)
+                else wrapper.no_sync())
         with sync:
             ce = loss_sum(wrapper, batch or [fallback], pad, device)
             value = ce * (group.size / global_tokens if batch else 0.0)
