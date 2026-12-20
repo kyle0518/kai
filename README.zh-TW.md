@@ -76,7 +76,7 @@ export WANDB_PROJECT=lai-training  # PROJECT
 
 ### 3. 先用工具看建議，再開始 LoopRes 訓練
 
-把上一步切好的資料路徑交給工具。它會讀取實際可見的 CUDA GPU 和剩餘顯存，列出一個推薦模式，再印出可直接複製的訓練指令。預設為固定版 Qwen3.5-2B-Base、LoopRes 和 Adafactor；規劃階段不讀語料、不下載模型權重，也不啟動正式訓練。若分層和 FSDP2 都放得下，可能會用合成資料短跑比較。
+把上一步切好的資料路徑交給工具。它會讀取實際可見的 CUDA GPU 和剩餘顯存，列出一個推薦模式，再印出可直接複製的訓練指令。預設使用固定版 Qwen3.5-2B-Base 和 LoopRes，優化器與精度由工具選擇；規劃階段不讀語料、不下載模型權重，也不啟動正式訓練。若分層和 FSDP2 都放得下，可能會用合成資料短跑比較。
 
 ```bash
 ./lai plan cpt --data data/cpt
@@ -86,7 +86,7 @@ export WANDB_PROJECT=lai-training  # PROJECT
 
 #### 規劃參數：`./lai plan`
 
-把你**實際要用的模型、長度、每卡批次和優化器**交給 `plan`；這些都會影響顯存估算。如果推薦雙卡分層，輸出會顯示 `Recommended: Two-GPU layer split`，建議指令會自帶 `--split-model`。不用在 `plan` 裡先選 `--split-model`、`--nproc` 或 `--fsdp2`。
+優化器、混合精度、TF32 和視窗長度可留給 `plan` 選。**有指定的值就固定**，只有填 `auto` 才交給工具。資料和輸出路徑則只補預設值；有指定就用原路徑。建議指令會自帶所選的多卡參數。
 
 也可用 `./lai plan --help` 查看參數。
 
@@ -94,15 +94,15 @@ export WANDB_PROJECT=lai-training  # PROJECT
 | --- | --- | --- |
 | `cpt` 或 `sft` | `cpt` | 選擇要新開的全量訓練階段。做 CPT 可省略。 |
 | `--data DIR` | `data/cpt` 或 `data/sft` | 把已準備好的資料路徑填進建議指令；工具不讀取該目錄。 |
-| `--output DIR` | `runs/cpt-01` 或 `runs/sft-01` | 建議未使用的輸出路徑，不建立目錄。若 `runs/cpt-01` 已存在，就依序找 `runs/cpt-02`、`runs/cpt-03`。 |
+| `--output DIR` | `runs/cpt-01` 或 `runs/sft-01` | 未指定時依序找未使用的編號。有指定就保留該路徑；若已存在，會請你換一個。 |
 | `--model MODEL` | 固定版 `Qwen/Qwen3.5-2B-Base` | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。 |
 | `--revision REF` | 內建 Qwen 模型自動用固定 commit | 需要改指定版本時才填 Hub commit、標籤或分支。內建模型與本機權重不用填。 |
 | `--architecture {loopres,dense}` | `loopres` | 選所要估算的模型架構。 |
-| `--optimizer {adafactor,adamw,muon}` | `adafactor` | 指定估算及建議指令使用的優化器，FSDP2 也會保留你的選擇。 |
+| `--optimizer {auto,adafactor,adamw,muon}` | `auto` | 同一配置放得下時，CPT 在原生 BF16 卡上偏好 Muon，SFT 偏好 AdamW；顯存吃緊時可選 Adafactor。指定名稱就固定。 |
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | 有原生 BF16 優先使用。沒有就先估 FP32；CPT 只有在較穩健的配置都放不下時才建議 FP16 並警告。SFT 要手動選 FP16。 |
 | `--tf32 {auto,on,off}` | `auto` | 選用的顯卡支援時，預設允許適用的 FP32 運算用 TF32；與混合精度獨立。 |
 | `--goal {fit,throughput}` | `fit` | **`fit`：** 不確定設定跑不跑得動，或想少用 GPU，先用這個。**`throughput`：** 有多張可用的卡、想縮短長訓練時用；若至少兩張相容的卡各自放得下一份完整訓練副本，就優先用 DDP。 |
-| `--max-length N` | `2048` tokens | 用此長度估算顯存。 |
+| `--max-length N` | 先試 `2048` tokens | 只有沒指定時才會嘗試縮短。 |
 | `--batch-size N` | 每卡 `1` 筆 | 每張卡每批處理的樣本數。 |
 | `--json` | 關閉 | 輸出機器可讀的 JSON，而非一般文字。 |
 | `-h`／`--help` | 關閉 | 只顯示說明，不探測 GPU。 |

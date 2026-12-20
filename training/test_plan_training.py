@@ -35,6 +35,71 @@ class PlanTests(unittest.TestCase):
         return plan.recommend(cards, budget or self.budget, goal=goal, optimizer=optimizer,
                               batch_size=1, max_length=128, nccl=nccl)
 
+    def test_auto_optimizer_is_stage_sensitive_and_keeps_user_values(self):
+        gpu = [card(0, 45)]
+        fake_torch = SimpleNamespace(optim=SimpleNamespace(Muon=object()))
+        base = dict(self.budget, parameters=100)
+        budgets = dict(base, by_optimizer={k: base for k in ('muon','adamw','adafactor')})
+
+        def raw(stage, *flags):
+            argv = ['plan', stage, '--no-benchmark', '--json', *flags]
+            with (patch.dict(sys.modules, {'torch': fake_torch}),
+                  patch.object(plan, 'detect', return_value=(gpu, 1, False, [])),
+                  patch.object(plan, 'model_budget', return_value=(qwen.BASE_REVISION, budgets)),
+                  redirect_stdout(io.StringIO())):
+                return cli.main(argv)
+
+        with TemporaryDirectory() as tmp:
+            custom = str(Path(tmp) / 'run choice')
+            cpt = raw('cpt')
+            self.assertEqual((cpt['optimizer'], cpt['mixed_precision'], cpt['tf32']), ('muon','bf16',True))
+            self.assertEqual((cpt['requested_optimizer'], cpt['requested_max_length']), ('auto',None))
+            sft = raw('sft', '--optimizer','adafactor','--mixed-precision','off','--tf32','off',
+                      '--batch-size','2','--max-length','128','--data','my data','--output',custom)
+            cmd = shlex.split(sft['recommended_usage'])
+            for key, value in (('optimizer','adafactor'),('mixed-precision','off'),('tf32','off'),('max-length','128'),
+                               ('batch-size','2'),('data','my data'),('output',custom)):
+                self.assertEqual(cmd[cmd.index('--'+key)+1], value)
+            self.assertEqual(raw('sft', '--max-length','128')['optimizer'], 'adamw')
+            Path(custom).mkdir()
+            denied = raw('cpt', '--output',custom)
+            self.assertNotIn('recommended_usage', denied)
+            self.assertIn('Output already exists:', denied['reason'])
+            self.assertTrue(Path(custom).is_dir())
+
+    def test_only_unspecified_context_can_be_shortened(self):
+        gpu = [card(0, 23)]
+        configs_trace = []
+        def synthetic(_cards, _budget, **kw):
+            configs_trace.append((kw['max_length'], kw['batch_size'], kw['optimizer']))
+            good = kw['max_length'] <= 512
+            peak = Peak(8*GIB, (12 if good else 28)*GIB, GIB)
+            yield plan.Layout('single', tuple(gpu), (peak,), 'bf16', True)
+
+        def raw(*flags):
+            with (patch.dict(sys.modules, {'torch': SimpleNamespace()}),
+                  patch.object(plan, 'detect', return_value=(gpu, 1, False, [])),
+                  patch.object(plan, 'model_budget', return_value=(
+                      qwen.BASE_REVISION, dict(self.budget, parameters=100))),
+                  patch.object(plan, 'layouts', side_effect=synthetic),
+                  redirect_stdout(io.StringIO())):
+                return cli.main(['plan','cpt','--no-benchmark','--batch-size','2',*flags])
+
+        adjusted = raw()
+        self.assertEqual((adjusted['max_length'], adjusted['batch_size']), (512,2))
+        self.assertEqual(configs_trace, [(2048,2,'adafactor'), (1024,2,'adafactor'), (512,2,'adafactor')])
+        explicit = raw('--max-length','2048')
+        self.assertEqual(explicit['requested_max_length'],2048)
+        self.assertNotIn('recommended_usage', explicit)
+        self.assertEqual(explicit['alternative_settings'], dict(max_length=512,batch_size=2))
+
+    def test_explicit_pipeline_never_returns_non_mp_layout(self):
+        pair = (card(0, 64),card(1, 64))
+        choices = list(plan.layouts(pair, self.budget, goal='throughput', optimizer='adafactor',
+                                    batch_size=1, max_length=128, nccl=True, pipeline=True))
+        self.assertTrue(choices)
+        self.assertTrue(all(c.mode == 'split' and c.mp_pipeline for c in choices))
+
     def test_single_by_default_and_ddp_for_throughput(self):
         cards = [card(0, 22), card(1, 23)]
         self.assertEqual(self.select(cards).mode, 'single')
@@ -305,9 +370,10 @@ class PlanTests(unittest.TestCase):
         root = Path(self.enterContext(TemporaryDirectory(prefix='lai planner ')))
         used = root / 'already exists'
         used.mkdir()
+        destination = str(root / 'chosen path')
         args = SimpleNamespace(stage='cpt', architecture='loopres', model=qwen.BASE_ID, revision=None,
                                optimizer='adafactor', max_length=128, batch_size=1,
-                               data=str(root / 'my 資料'), output=str(used))
+                               data=str(root / 'my 資料'), output=destination)
         choice = plan.Layout('split', (card(1, 15), card(0, 14)), (Peak(8*GIB, 9*GIB, GIB),) * 2)
         tokens = shlex.split(plan.command(args, qwen.BASE_REVISION, choice, 2, '3,5'))
         self.assertEqual(tokens[0], 'CUDA_VISIBLE_DEVICES=5,3')
@@ -315,7 +381,9 @@ class PlanTests(unittest.TestCase):
         self.assertNotIn('--nproc', tokens)
         self.assertNotIn('--revision', tokens)
         self.assertEqual(tokens[tokens.index('--data')+1], args.data)
-        self.assertEqual(tokens[tokens.index('--output')+1], str(used)+'-1')
+        self.assertEqual(tokens[tokens.index('--output')+1], destination)
+        with self.assertRaisesRegex(ValueError, 'Output already exists'):
+            plan.unused_output(str(used), 'cpt')
         for flag in ('--max-steps', '--gradient-accumulation', '--validation-windows',
                      '--no-hf-upload', '--no-wandb'):
             self.assertNotIn(flag, tokens)
@@ -351,8 +419,10 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(recommended('cpt'), 'runs/cpt-02')
         (runs / 'cpt-02').symlink_to(runs / 'nonexistent')
         self.assertEqual(recommended('cpt'), 'runs/cpt-03')
+        self.assertEqual(recommended('cpt', '--output', 'runs/cpt-09'), 'runs/cpt-09')
         (runs / 'cpt-09').touch()
-        self.assertEqual(recommended('cpt', '--output', 'runs/cpt-09'), 'runs/cpt-10')
+        with chdir(root), self.assertRaisesRegex(ValueError, 'Output already exists'):
+            plan.unused_output('runs/cpt-09', 'cpt')
         self.assertEqual(recommended('sft', '--output', 'runs/my sft'), 'runs/my sft')
         self.assertEqual({p.name for p in runs.iterdir()}, {'cpt-01', 'cpt-02', 'cpt-09'})
 

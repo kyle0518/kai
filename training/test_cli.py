@@ -86,8 +86,8 @@ class EntryTests(unittest.TestCase):
     def test_plan_help_lists_option_defaults(self):
         result = self.command('plan', '--help')
         help_text = ' '.join(result.stdout.split())
-        for value in ('default: cpt', 'default: loopres', 'default: adafactor',
-                      'default: fit', 'default: 2048', 'default: 1',
+        for value in ('default: cpt', 'default: loopres', 'default: auto',
+                      'default: fit', 'try 2048', 'default: 1',
                       'data/<stage>', 'runs/<stage>-01', '--json'):
             self.assertIn(value, help_text)
 

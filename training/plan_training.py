@@ -1,5 +1,6 @@
 """Recommend one CUDA layout for a fresh full CPT/SFT run."""
 import argparse
+from copy import copy
 from dataclasses import asdict, dataclass, replace
 from itertools import permutations
 import json
@@ -8,7 +9,7 @@ from pathlib import Path
 import shlex
 import sys
 
-from . import mp_pipeline, precision, qwen
+from . import mp_pipeline, plan_choices, precision, qwen
 from .arguments import default_model_revision
 from .plan_memory import GIB, Shape, estimate, fsdp_state
 MODES = {
@@ -98,7 +99,7 @@ def model_budget(args, torch):
         config = config.get_text_config()
     if not isinstance(config, Qwen3_5TextConfig):
         raise ValueError('The planner supports the Qwen3.5 text backbone only')
-    if args.max_length > config.max_position_embeddings:
+    if args.max_length is not None and args.max_length > config.max_position_embeddings:
         raise ValueError(f'--max-length exceeds the model context ({config.max_position_embeddings:,})')
     settings = architecture_settings(args.architecture)
     # Meta tensors provide shapes only. Never read safetensors or allocate model weights.
@@ -111,19 +112,25 @@ def model_budget(args, torch):
         raise RuntimeError('The model did not support allocation-free shape inspection')
     if config.tie_word_embeddings and model.lm_head.weight is not model.model.embed_tokens.weight:
         raise RuntimeError('Could not verify the input/output weight tie in the memory estimate')
-    _, single = full.plan(model, 1, settings, args.optimizer)
-    cut, split = full.plan(model, 2, settings, args.optimizer) if len(model.model.layers) > 1 else (None, ())
     params = tuple(model.parameters())
+    shape = Shape.from_model(model, config)
     shapes = tuple(tuple(p.shape) for p in params)
-    muon_masks = None
-    if args.optimizer == 'muon':
+    choices = getattr(args, 'optimizer_candidates', (args.optimizer,))
+    matrices = set()
+    if 'muon' in choices:
         from .optimizers import hidden_matrices
 
         matrices = hidden_matrices(model)
-        muon_masks = tuple(id(p) in matrices for p in params)
-    return revision, dict(single=single[0], split=tuple(split), cut=cut,
-                          shapes=shapes, muon_masks=muon_masks, shape=Shape.from_model(model, config),
-                          config=config.to_dict(), parameters=sum(p.numel() for p in model.parameters()))
+    by_optimizer = {}
+    for kind in choices:
+        _, single = full.plan(model, 1, settings, kind)
+        cut, split = full.plan(model, 2, settings, kind) if len(model.model.layers) > 1 else (None, ())
+        muon_masks = tuple(id(p) in matrices for p in params) if kind == 'muon' else None
+        by_optimizer[kind] = dict(single=single[0], split=tuple(split), cut=cut,
+                                  shapes=shapes, muon_masks=muon_masks, shape=shape,
+                                  config=config.to_dict(), parameters=sum(p.numel() for p in params),
+                                  context_limit=config.max_position_embeddings)
+    return revision, dict(by_optimizer[choices[0]], by_optimizer=by_optimizer)
 
 
 def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
@@ -131,6 +138,8 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
     shape = budget['shape']
 
     def make(mode, cards, states):
+        if pipeline is True and mode != 'split':
+            return
         caps = precision.merge([gpu.capabilities() for gpu in cards])
         try:
             enabled = precision.resolve_tf32(caps, tf32)
@@ -200,7 +209,8 @@ def compare_split_modes(args, selected, candidates, budget, count):
         if args.goal != 'throughput' and ((mode == 'split' and selected.mode == 'split') or pipelined):
             continue
         options.append((mode, pipelined))
-    profiles = [choose([x for x in candidates if (x.mode, x.mp_pipeline) == option], args.goal)
+    profiles = [choose([x for x in candidates if (x.mode, x.mp_pipeline) == option
+                        and x.mixed_precision == selected.mixed_precision and x.tf32 == selected.tf32], args.goal)
                 for option in options]
     profiles = [x for x in profiles if x is not None and (args.goal == 'throughput'
                                                          or len(x.cards) == len(selected.cards))]
@@ -246,8 +256,10 @@ def recommend(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                           tf32=tf32, pipeline=pipeline), goal)
 
 
-def smaller_settings(args, cards, budget, nccl):
+def smaller_settings(args, cards, budget, nccl, *, candidates_at=None):
     def fits(length, batch):
+        if candidates_at is not None:
+            return any(x.layout.spare >= 0 for x in candidates_at(length, batch))
         return recommend(cards, budget, goal=args.goal, optimizer=args.optimizer,
                          max_length=length, batch_size=batch, nccl=nccl,
                          stage=getattr(args, 'stage', 'cpt'), mixed_precision=getattr(args, 'mixed_precision', 'auto'),
@@ -283,7 +295,12 @@ def selected_visibility(indices, count, original):
 
 
 def unused_output(requested, stage):
-    base = Path(requested or f'runs/{stage}-01')
+    if requested is not None:
+        path = Path(requested)
+        if path.exists() or path.is_symlink():
+            raise ValueError(f'Output already exists: {requested}. Choose a new --output path.')
+        return requested
+    base = Path(f'runs/{stage}-01')
     prefix, _, suffix = base.name.rpartition('-')
     numbered = bool(prefix and suffix.isascii() and suffix.isdecimal())
     if numbered:
@@ -307,12 +324,14 @@ def command(args, revision, layout, count, original_visibility):
              '--model', args.model, '--optimizer', args.optimizer,
              '--mixed-precision', layout.mixed_precision, '--tf32', 'on' if layout.tf32 else 'off',
              '--max-length', str(args.max_length),
-             '--batch-size', str(args.batch_size), '--data', args.data or f'data/{args.stage}',
+             '--batch-size', str(args.batch_size), '--data', args.data if args.data is not None else f'data/{args.stage}',
              '--output', unused_output(args.output, args.stage)]
     if revision and (args.revision or revision != default_model_revision(args.model)):
         flags.extend(('--revision', revision))
     if layout.mode == 'split':
         flags.extend(('--split-model', '--mp-pipeline' if layout.mp_pipeline else '--no-mp-pipeline'))
+    elif getattr(args, 'mp_pipeline', None) is False:
+        flags.append('--no-mp-pipeline')
     if layout.mode in ('ddp', 'fsdp2'):
         flags.extend(('--nproc', str(len(indices))))
     if layout.mode == 'fsdp2':
@@ -347,6 +366,8 @@ def layout_options(args, candidates, selected, comparison, *, nccl, cards):
                     row.update(status='near_tie', reason='within 5%; preferred the simpler layout')
                 else:
                     row.update(status='slower', reason='lower measured throughput')
+        elif args.mp_pipeline is True and mode != 'split':
+            row.update(status='not_requested', reason='--mp-pipeline requires layer splitting')
         elif mode == 'ddp' and args.goal != 'throughput':
             row.update(status='not_requested', reason='only considered for throughput')
         elif mode in ('ddp', 'fsdp2') and not nccl:
@@ -384,15 +405,23 @@ def report(args, torch):
     cuda_build = getattr(getattr(torch, 'version', None), 'cuda', None)
     result = dict(torch_version=str(torch_version) if torch_version else None, cuda_build=cuda_build,
                   stage=args.stage, model=args.model, architecture=args.architecture, optimizer=args.optimizer,
+                  requested_optimizer=args.optimizer, requested_max_length=args.max_length,
                   max_length=args.max_length, batch_size=args.batch_size, goal=args.goal, gpus=[asdict(g) for g in cards],
                   notes=list(errors), recommendation=None)
+    if args.output is not None:
+        try:
+            unused_output(args.output, args.stage)
+        except ValueError as error:
+            result['reason'] = str(error)
+            return result
     if not cards:
         result['reason'] = ('Could not read free memory on any CUDA GPU. Check that CUDA GPUs are visible, '
                             'then run ./lai doctor to diagnose the environment.')
         if torch_version and cuda_build is None:
             result['notes'].append('This PyTorch build has no CUDA support. Use the README GPU environment setup.')
         return result
-    if args.optimizer == 'muon' and not hasattr(torch.optim, 'Muon'):
+    muon_available = hasattr(getattr(torch, 'optim', None), 'Muon')
+    if args.optimizer == 'muon' and not muon_available:
         result['reason'] = 'Muon is unavailable in this PyTorch build; run the documented environment setup.'
         return result
     if args.mixed_precision == 'bf16' and not any(g.bf16 for g in cards):
@@ -408,12 +437,41 @@ def report(args, torch):
         except ValueError as error:
             result['reason'] = str(error)
             return result
-    revision, budget = model_budget(args, torch)
-    result.update(revision=revision, parameters=budget['parameters'], single_floor_bytes=sum(budget['single']))
-    candidates = list(layouts(cards, budget, goal=args.goal, optimizer=args.optimizer, batch_size=args.batch_size,
-                              max_length=args.max_length, nccl=nccl, stage=args.stage,
-                              mixed_precision=args.mixed_precision, tf32=args.tf32, pipeline=args.mp_pipeline))
-    layout = choose(candidates, args.goal)
+    allowed = plan_choices.optimizer_order(args.stage, args.optimizer, muon_available=muon_available,
+                                           native_bf16=any(g.bf16 for g in cards))
+    model_args = copy(args)
+    model_args.optimizer, model_args.optimizer_candidates = allowed[0], allowed
+    revision, metadata = model_budget(model_args, torch)
+    budgets = metadata.get('by_optimizer', {allowed[0]: metadata})
+
+    def candidates_at(length, batch=args.batch_size):
+        for kind in allowed:
+            if kind not in budgets:
+                continue
+            for layout in layouts(cards, budgets[kind], goal=args.goal, optimizer=kind, batch_size=batch,
+                                  max_length=length, nccl=nccl, stage=args.stage,
+                                  mixed_precision=args.mixed_precision, tf32=args.tf32, pipeline=args.mp_pipeline):
+                yield plan_choices.Candidate(kind, layout)
+
+    lengths = plan_choices.context_lengths(args.max_length, metadata.get('context_limit', plan_choices.CONTEXT_TARGET))
+    decision = plan_choices.select_windows(lengths, candidates_at, goal=args.goal, preference=allowed,
+                                           automatic_precision=args.mixed_precision == 'auto')
+    best = decision.choice
+    closest = max(decision.candidates, key=lambda x: x.layout.spare, default=None)
+    winner_or_closest = best or closest
+    requested_optimizer, requested_length = args.optimizer, args.max_length
+    args = copy(args)
+    args.optimizer = winner_or_closest.optimizer if winner_or_closest is not None else allowed[0]
+    args.max_length = decision.max_length
+    budget = budgets[args.optimizer]
+    candidates = [item.layout for item in decision.candidates if item.optimizer == args.optimizer]
+    layout = best.layout if best else None
+    result.update(revision=revision, parameters=budget['parameters'], single_floor_bytes=sum(budget['single']),
+                  optimizer=args.optimizer, max_length=args.max_length)
+    if best and requested_optimizer == 'auto':
+        result['optimizer_reason'] = plan_choices.OPTIMIZER_REASONS[args.optimizer]
+    if best and requested_length is None and args.max_length != plan_choices.CONTEXT_TARGET:
+        result['automatic_context_target'] = plan_choices.CONTEXT_TARGET
     result['notes'].append('Shape-based VRAM estimate, not a CUDA measurement. Includes full-length training '
                            'backward (including logits/loss), optimizer update and extra safety margin. '
                            'Model/data access and runtime errors unrelated to VRAM are not checked.')
@@ -436,7 +494,7 @@ def report(args, torch):
         result['reason'] = 'No supported CUDA layout has enough free memory for the estimated peak plus safety margin.'
         if candidates:
             result['closest_layout'] = layout_report(max(candidates, key=lambda x: x.spare))
-            if alternative := smaller_settings(args, cards, budget, nccl):
+            if alternative := smaller_settings(args, cards, budget, nccl, candidates_at=candidates_at):
                 result['alternative_settings'] = alternative
                 result['notes'].append('A smaller setting cleared the estimate. The requested settings were not changed.')
             else:
@@ -468,7 +526,7 @@ def report(args, torch):
         reason = ('NVIDIA_TF32_OVERRIDE=0 disables TF32.' if os.environ.get('NVIDIA_TF32_OVERRIDE') == '0'
                   else 'TF32 is not supported by every selected GPU.')
         result['notes'].append(reason)
-    if not args.data:
+    if args.data is None:
         result['notes'].append(f'Replace data/{args.stage} with your prepared data directory if it differs.')
     return result
 
@@ -542,6 +600,12 @@ def print_report(result, *, details=False, default_data=False):
         label = MODES[mode] + (' with pipeline' if result.get('mp_pipeline') else '')
         print(f'\n{label}: {gib(result["spare_bytes"])} spare on the tightest GPU '
               'after the estimated peak and safety margin.')
+        if reason := result.get('optimizer_reason'):
+            print(f'Optimizer: {plan_choices.OPTIMIZER_LABELS[result["optimizer"]]} (auto: {reason}).')
+        if target := result.get('automatic_context_target'):
+            print(f'Context: {result["max_length"]:,} tokens (auto; target {target:,}).')
+            if result['stage'] == 'sft' and result['max_length'] < target:
+                print('Check that your prepared conversations fit this shorter context.')
         if default_data and not details:
             print(f'Replace data/{result["stage"]} if your prepared data is elsewhere.')
     else:
@@ -599,27 +663,26 @@ def main(argv=None):
                         help='Hub commit, tag or branch; omit for local folders or the pinned default model')
     parser.add_argument('--architecture', choices=('loopres', 'dense'), default='loopres',
                         help='architecture to estimate (default: loopres)')
-    parser.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon'), default='adafactor',
-                        help='optimizer for the estimate and command (default: adafactor)')
+    parser.add_argument('--optimizer', choices=plan_choices.OPTIMIZERS, default='auto',
+                        help='picks by stage and GPU fit (default: auto); any named optimizer is fixed')
     parser.add_argument('--goal', choices=('fit', 'throughput'), default='fit',
                         help='fit: check if the run fits using fewer GPUs; throughput: try to finish '
                              'sooner with DDP when at least two GPUs can each fit a replica (default: fit)')
-    parser.add_argument('--max-length', type=int, default=2048, metavar='N',
-                        help='context length in tokens (default: 2048)')
+    parser.add_argument('--max-length', type=int, metavar='N',
+                        help='fixed context length; omit to try 2048 and shorter windows as needed')
     parser.add_argument('--batch-size', type=int, default=1, metavar='N',
                         help='examples per batch per device (default: 1)')
     parser.add_argument('--data', metavar='DIR',
                         help='prepared directory; not opened (default in command: data/<stage>)')
     parser.add_argument('--output', metavar='DIR',
-                        help='training output path, not created (default: first free runs/<stage>-01, '
-                             'runs/<stage>-02, etc.); occupied numeric suffixes advance')
+                        help='exact output path, must not exist; omit for first free runs/<stage>-01, -02, etc.')
     parser.add_argument('--no-benchmark', action='store_true',
                         help='use VRAM estimates only; skip synthetic split-layout trials')
     display = parser.add_mutually_exclusive_group()
     display.add_argument('--details', action='store_true', help='show per-GPU estimates and notes after the summary')
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
-    if args.max_length < 2 or args.batch_size < 1:
+    if (args.max_length is not None and args.max_length < 2) or args.batch_size < 1:
         parser.error('--max-length must be at least 2 and --batch-size must be positive')
     try:
         import torch
@@ -632,5 +695,5 @@ def main(argv=None):
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:
-        print_report(result, details=args.details, default_data=not args.data)
+        print_report(result, details=args.details, default_data=args.data is None)
     return result

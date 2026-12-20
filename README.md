@@ -76,7 +76,7 @@ Existing outputs are protected by default. Add `--overwrite` to rebuild them at 
 
 ### 3. Check your GPU and start LoopRes training
 
-Run the planner against your prepared data path. It checks the CUDA GPUs that are actually visible and their free memory, then prints one recommended layout and a ready-to-copy training command. The default is the pinned Qwen3.5-2B-Base with LoopRes and Adafactor. Planning does not open your data, download model weights, or start your training run. When both layer splitting and FSDP2 fit, it can briefly compare them on synthetic data.
+Run the planner against your prepared data path. It checks the CUDA GPUs that are actually visible and their free memory, then prints one recommended layout and a ready-to-copy training command. It defaults to the pinned Qwen3.5-2B-Base with LoopRes and chooses the optimizer and precision. Planning does not open your data, download model weights, or start your training run. When both layer splitting and FSDP2 fit, it can briefly compare them on synthetic data.
 
 ```bash
 ./lai plan cpt --data data/cpt
@@ -86,7 +86,7 @@ Copy the command under **Recommended usage**. To check the training environment,
 
 #### Planner options: `./lai plan`
 
-Give `plan` the **model, context length, batch size per card, and optimizer you actually intend to use**. Each affects the memory estimate. For example, if it prints `Recommended: Two-GPU layer split`, the command already includes `--split-model`. You do not pass `--split-model`, `--nproc`, or `--fsdp2` into the planner.
+Omit options you want `plan` to choose: optimizer, mixed precision, TF32, and context length. **Any setting you give is held fixed**, except explicit `auto` asks it to choose. Paths are just defaults: if you give a data or output path, the tool keeps it. The command includes the chosen GPU layout flags.
 
 Run `./lai plan --help` to see the options in your terminal.
 
@@ -94,15 +94,15 @@ Run `./lai plan --help` to see the options in your terminal.
 | --- | --- | --- |
 | `cpt` or `sft` | `cpt` | Choose a fresh full-weight training stage. You can omit `cpt`. |
 | `--data DIR` | `data/cpt` or `data/sft` | Puts the prepared data path in the generated command without opening it. |
-| `--output DIR` | `runs/cpt-01` or `runs/sft-01` | Suggests an unused directory without creating it. If `runs/cpt-01` is taken, it tries `runs/cpt-02`, then `runs/cpt-03`, and so on. |
+| `--output DIR` | `runs/cpt-01` or `runs/sft-01` | If omitted, suggests the first free numbered directory. If supplied, uses that exact path and warns if it already exists. |
 | `--model MODEL` | Pinned `Qwen/Qwen3.5-2B-Base` | Pick a compatible Qwen3.5 Hub model or a local snapshot. |
 | `--revision REF` | Built-in Qwen models use their pinned commit | Override the pin with a Hub commit, tag, or branch. Omit for the built-in models and local snapshots. |
 | `--architecture {loopres,dense}` | `loopres` | Select the architecture to estimate. |
-| `--optimizer {adafactor,adamw,muon}` | `adafactor` | Use this optimizer in the estimate and command, including FSDP2. |
+| `--optimizer {auto,adafactor,adamw,muon}` | `auto` | Prefers Muon for CPT on native BF16 or AdamW for SFT when the same layout fits; can choose Adafactor to save memory. A named optimizer is fixed. |
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | Use native BF16 when available. Otherwise prefer FP32; CPT can fall back to FP16 with a warning if needed to fit. For SFT, FP16 is opt-in. |
 | `--tf32 {auto,on,off}` | `auto` | Independently allow TF32 for eligible FP32 CUDA operations when the selected GPUs support it. |
 | `--goal {fit,throughput}` | `fit` | **`fit`:** Start here if you’re not sure the run fits or want to use fewer GPUs. **`throughput`:** Use this for a long run when multiple GPUs are available and you want to finish sooner. It prefers DDP when at least two compatible GPUs can each fit a full training replica. |
-| `--max-length N` | `2048` tokens | Estimate memory at this context length. |
+| `--max-length N` | Start at `2048` tokens | Try shorter windows only if no length was specified. |
 | `--batch-size N` | `1` per GPU | Set examples per batch per device. |
 | `--json` | Off | Print machine-readable output instead of text. |
 | `-h` / `--help` | Off | Show help without probing GPUs. |
