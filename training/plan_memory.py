@@ -91,7 +91,7 @@ class Peak:
         return self.estimated + self.margin
 
 
-def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precision):
+def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precision, mp_pipeline=False):
     """One allowance per position in the trainer's placement, in CUDA bytes."""
     # Bound both the padded input length and supervised positions by max_length.
     # CPT usually scores almost every token. SFT only gathers targets, but without
@@ -145,6 +145,11 @@ def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precisio
         if mode != 'split' or part == 0:
             work = max(work, head_backward)
         backward = static + stash + work
+        if mode == 'split' and mp_pipeline:
+            # One lookahead decoder retains another set of checkpoint boundaries.
+            # Its forward may overlap one rematerialized layer or the single LM
+            # head, but there is never a second live vocabulary-sized CE graph.
+            backward += stash + max(layer_work[start:end], default=0) + GIB // 4
         comms = 0
         if mode == 'ddp':
             # Before gradient_as_bucket_view aliases are established, a gradient

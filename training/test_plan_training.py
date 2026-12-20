@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from . import cli, plan_benchmark, plan_training as plan, precision, qwen
+from . import cli, mp_pipeline, plan_benchmark, plan_training as plan, precision, qwen
 from .plan_memory import Peak, Shape, fsdp_state
 
 ENTRY = Path(__file__).resolve().parents[1] / 'lai'
@@ -76,6 +76,68 @@ class PlanTests(unittest.TestCase):
                 with patch.object(plan_benchmark, 'worker_command', side_effect=responses):
                     actual, report = plan.compare_split_modes(args, mp, [mp, fsdp], budget, 2)
                 self.assertEqual((actual, report['decision']), (expected, decision))
+
+    def test_pipeline_has_a_memory_gate_and_unselected_reasons(self):
+        cards = (card(0, 13), card(1, 13))
+        opts = dict(goal='throughput', optimizer='adafactor', batch_size=1, max_length=768, nccl=True)
+        layouts = list(plan.layouts(cards, self.budget, **opts))
+        mp = next(x for x in layouts if x.mode == 'split' and x.cards == cards and not x.mp_pipeline)
+        pipeline = next(x for x in layouts if x.mode == 'split' and x.cards == cards and x.mp_pipeline)
+        self.assertTrue(all(a.required < b.required for a,b in zip(mp.peaks,pipeline.peaks,strict=True)))
+        args = SimpleNamespace(goal='throughput', mixed_precision='auto', mp_pipeline=None, no_benchmark=False)
+        fsdp = plan.Layout('fsdp2', cards, mp.peaks)
+        ddp = plan.Layout('ddp', cards, (Peak(17*GIB, 19*GIB, GIB),) * 2)
+        comparison = dict(runs=[
+            dict(mode='split', mp_pipeline=True, status='passed', tokens_per_second=250),
+            dict(mode='split', mp_pipeline=False, status='passed', tokens_per_second=200),
+            dict(mode='fsdp2', mp_pipeline=False, status='oom', error='CUDA out of memory'),
+        ])
+        options = plan.layout_options(args, [mp,pipeline,fsdp,ddp], pipeline, comparison, nccl=True, cards=cards)
+        self.assertEqual([option['status'] for option in options],
+                         ['insufficient_vram','selected','slower','trial_failed'])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            plan.print_other_options(dict(layout_options=options))
+        self.assertEqual(out.getvalue(), 'Not chosen: DDP (VRAM); MP serial (slower); FSDP2 (trial OOM).\n')
+
+    def test_pipeline_benchmarks_serial_baseline_and_does_not_promise_its_win(self):
+        cards = (card(0, 16), card(1, 16))
+        peaks = (Peak(6*GIB, 8*GIB, GIB),) * 2
+        serial = plan.Layout('split', cards, peaks)
+        pipeline = plan.Layout('split', cards, peaks, mp_pipeline=True)
+        args = SimpleNamespace(goal='throughput', stage='cpt', model=qwen.BASE_ID, architecture='loopres',
+                               optimizer='adafactor', max_length=1024, batch_size=1)
+        with (patch.object(plan_benchmark, 'worker_command', side_effect=[
+               dict(status='passed', tokens_per_second=400),
+               dict(status='passed', tokens_per_second=350)]) as worker, redirect_stderr(io.StringIO())):
+            choice, comparison = plan.compare_split_modes(args, pipeline, [serial, pipeline],
+                                                         dict(config={}, parameters=1000), 2)
+        self.assertIs(choice, serial)
+        self.assertEqual(comparison['decision'], 'faster')
+        self.assertEqual([c.kwargs['payload']['mp_pipeline'] for c in worker.call_args_list], [False, True])
+
+    def test_pipeline_scheduler_bounds_lookahead_preserves_order(self):
+        trace = []
+        def launch(slot, items):
+            trace.append(('decode', slot, items))
+            return items
+        def finish(slot, items):
+            trace.append(('backward', slot, items))
+        mp_pipeline.schedule(range(5), launch, finish)
+        self.assertEqual(trace, [
+            ('decode', 0, 0), ('decode', 1, 1),
+            ('backward', 0, 0), ('decode', 0, 2),
+            ('backward', 1, 1), ('decode', 1, 3),
+            ('backward', 0, 2), ('decode', 0, 4),
+            ('backward', 1, 3), ('backward', 0, 4),
+        ])
+        # A final single-item or empty queue also drains correctly.
+        trace.clear()
+        mp_pipeline.schedule([0], launch, finish)
+        self.assertEqual(trace, [('decode',0,0),('backward',0,0)])
+        trace.clear()
+        mp_pipeline.schedule([], launch, finish)
+        self.assertEqual(trace, [])
 
     def test_probes_are_isolated_and_compare_tokens_not_step_time(self):
         gpus = (card(0, 16), card(1, 16))
@@ -434,6 +496,75 @@ class RealModelPlan(unittest.TestCase):
         self.assertGreater(loss, 0)
         self.assertFalse(torch.equal(tensor, before))
         self.assertIs(tensor, model.model.embed_tokens.weight)
+
+    def test_deferred_head_matches_real_uneven_and_full_cpt_batches(self):
+        import copy
+        import torch
+        from training import train
+        from transformers import Qwen3_5TextConfig
+
+        config = Qwen3_5TextConfig(vocab_size=128, hidden_size=32, intermediate_size=64,
+                                   num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1,
+                                   head_dim=16, linear_key_head_dim=8, linear_value_head_dim=8,
+                                   linear_num_key_heads=2, linear_num_value_heads=2,
+                                   layer_types=['linear_attention','full_attention'], tie_word_embeddings=True,
+                                   rope_parameters=dict(rope_type='default', rope_theta=10000000,
+                                                        mrope_section=[1, 1, 0], partial_rotary_factor=.25))
+        for same in (False, True):
+            a = plan_benchmark.random_model(config, torch.float32, 'sdpa')
+            b = copy.deepcopy(a)
+            rows = [train.Example([1,2], [3,4]), train.Example([1], [5,6,7] if same else [5,6])]
+            device = torch.device('cpu')
+            s = train.loss_sum(a, rows, 0, device)
+            p = mp_pipeline.projection_loss(b, mp_pipeline.decoder_batch(b, rows, 0, device))
+            torch.testing.assert_close(s, p)
+            s.backward()
+            p.backward()
+            for x, y in zip(a.parameters(), b.parameters(), strict=True):
+                torch.testing.assert_close(x.grad, y.grad, atol=1e-6, rtol=1e-5)
+
+    def test_two_cuda_devices_pipeline_matches_serial_updates(self):
+        import torch
+        from training import full, train
+        from training.architecture_config import architecture_settings
+        from transformers import Qwen3_5TextConfig
+
+        if torch.cuda.device_count() < 2:
+            self.skipTest('requires two physical CUDA GPUs')
+        cfg = Qwen3_5TextConfig(vocab_size=128, hidden_size=32, intermediate_size=64,
+                               num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1,
+                               head_dim=16, linear_key_head_dim=8, linear_value_head_dim=8,
+                               linear_num_key_heads=2, linear_num_value_heads=2,
+                               layer_types=['linear_attention','full_attention'] * 2,
+                               tie_word_embeddings=True,
+                               rope_parameters=dict(rope_type='default', rope_theta=10000000,
+                                                    mrope_section=[1, 1, 0], partial_rotary_factor=.25))
+        device = torch.device('cuda')
+        torch.cuda.set_device(0)
+        args = SimpleNamespace(method='full', stage='cpt', device='cuda', split_model=True, mp_pipeline=True,
+                               model='unused', revision=None, optimizer='adafactor', max_length=16, batch_size=1,
+                               architecture_config=architecture_settings('dense'), attention_backend='sdpa',
+                               gdn_kernels='off', gradient_accumulation=4)
+        def build():
+            torch.manual_seed(1)
+            hw = dict(mixed_precision='off')
+            with patch.object(qwen, 'load_model', side_effect=lambda *a, dtype, attention_backend:
+                              plan_benchmark.random_model(cfg, dtype, attention_backend)):
+                model = train.create_model(args, torch.float32, device, hw)
+            return model, hw
+        a, _ = build()
+        b, hw = build()
+        mp_pipeline.configure(b, args, hw)
+        self.assertEqual(hw['mp_pipeline'], mp_pipeline.VERSION)
+        aopt, bopt = (full.optimizer(m, 3e-4) for m in (a,b))
+        rows = [train.Example([1], [2,3,4,5]), train.Example([1,3], [3,4]),
+                train.Example([1,2], [4,5,6]), train.Example([1], [5,6,7])]
+        for _ in range(2):
+            x = train.update(a, aopt, torch.amp.GradScaler('cuda', enabled=False), rows, 1, 0, device)
+            y = train.update(b, bopt, torch.amp.GradScaler('cuda', enabled=False), rows, 1, 0, device)
+            torch.testing.assert_close(torch.tensor(x), torch.tensor(y), rtol=1e-4, atol=1e-5)
+            for p, q in zip(a.parameters(), b.parameters(), strict=True):
+                torch.testing.assert_close(p, q, rtol=1e-4, atol=1e-6)
 
     def test_real_launcher_with_no_visible_cuda(self):
         result = subprocess.run([sys.executable, str(ENTRY), 'plan', '--json'],

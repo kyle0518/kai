@@ -8,7 +8,7 @@ from pathlib import Path
 import shlex
 import sys
 
-from . import precision, qwen
+from . import mp_pipeline, precision, qwen
 from .arguments import default_model_revision
 from .plan_memory import GIB, Shape, estimate, fsdp_state
 MODES = {
@@ -44,6 +44,7 @@ class Layout:
     peaks: tuple
     mixed_precision: str = 'bf16'
     tf32: bool = False
+    mp_pipeline: bool = False
 
     @property
     def spare(self):
@@ -126,7 +127,7 @@ def model_budget(args, torch):
 
 
 def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
-            stage='cpt', mixed_precision='auto', tf32='auto'):
+            stage='cpt', mixed_precision='auto', tf32='auto', pipeline=None):
     shape = budget['shape']
 
     def make(mode, cards, states):
@@ -136,9 +137,12 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
         except ValueError:
             return
         for mixed in precision.plan_modes(caps, mixed_precision, stage, sharded=mode == 'fsdp2'):
-            yield Layout(mode, cards, estimate(shape, states, mode=mode, cut=budget['cut'],
-                                               batch_size=batch_size, max_length=max_length,
-                                               mixed_precision=mixed), mixed, enabled)
+            split_variants = (False, True) if pipeline is None else (pipeline,)
+            for pipelined in (split_variants if mode == 'split' else (False,)):
+                yield Layout(mode, cards, estimate(shape, states, mode=mode, cut=budget['cut'],
+                                                   batch_size=batch_size, max_length=max_length,
+                                                   mixed_precision=mixed, mp_pipeline=pipelined),
+                             mixed, enabled, pipelined)
 
     def usable(card):
         return ((optimizer != 'muon' or card.bf16)
@@ -177,23 +181,36 @@ def choose(candidates, goal):
             return min(ddp, key=lambda x: (x.mixed_precision == 'fp16', -len(x.cards), -x.spare))
     order = ('single', 'split', 'fsdp2')
     return min((x for x in fits if x.mode != 'ddp'),
-               key=lambda x: (x.mixed_precision == 'fp16', order.index(x.mode), len(x.cards), -x.spare),
+               key=lambda x: (x.mixed_precision == 'fp16', order.index(x.mode), len(x.cards),
+                              (not x.mp_pipeline) if goal == 'throughput' and x.mode == 'split' else x.mp_pipeline,
+                              -x.spare),
                default=None)
 
 
 def compare_split_modes(args, selected, candidates, budget, count):
-    """Time actual MP/FSDP2 workers only when both pass the memory gate."""
+    """Time real training kernels only for layouts that pass the memory gate."""
     if getattr(args, 'no_benchmark', False) or selected is None or selected.mode not in ('split', 'fsdp2'):
         return selected, None
-    profiles = [choose([x for x in candidates if x.mode == mode], 'fit') for mode in ('split', 'fsdp2')]
-    if any(x is None for x in profiles):
+    # For throughput, benchmark serial MP too when there is a viable pipeline;
+    # pipeline overlap doesn't automatically win on every interconnect.
+    options = [(selected.mode, selected.mp_pipeline)]
+    for mode, pipelined in (('split', False), ('split', True), ('fsdp2', False)):
+        if (mode, pipelined) in options:
+            continue
+        if args.goal != 'throughput' and ((mode == 'split' and selected.mode == 'split') or pipelined):
+            continue
+        options.append((mode, pipelined))
+    profiles = [choose([x for x in candidates if (x.mode, x.mp_pipeline) == option], args.goal)
+                for option in options]
+    profiles = [x for x in profiles if x is not None and (args.goal == 'throughput'
+                                                         or len(x.cards) == len(selected.cards))]
+    if len(profiles) < 2:
         return selected, None
-    if args.goal == 'fit' and len(profiles[0].cards) != len(profiles[1].cards):
-        # Measured speed isn't a reason to spend more cards in fit mode.
-        return selected, None
+    # Keep the familiar MP/FSDP order independent of which static candidate led.
+    profiles.sort(key=lambda x: (x.mode != 'split', x.mp_pipeline))
     from . import plan_benchmark
 
-    print('Comparing MP and FSDP2 with short synthetic training trials...', file=sys.stderr, flush=True)
+    print('Comparing supported split layouts with short synthetic training trials...', file=sys.stderr, flush=True)
     reports = []
     passing = []
     for layout in profiles:
@@ -202,10 +219,10 @@ def compare_split_modes(args, selected, candidates, budget, count):
         payload = dict(stage=args.stage, model=args.model, config=budget['config'], parameters=budget['parameters'],
                        architecture=args.architecture, optimizer=args.optimizer, max_length=args.max_length,
                        batch_size=args.batch_size, mode=layout.mode, mixed_precision=layout.mixed_precision,
-                       tf32=layout.tf32)
+                       tf32=layout.tf32, mp_pipeline=layout.mp_pipeline)
         timing = plan_benchmark.worker_command(layout, visible, payload=payload)
         reports.append(dict(mode=layout.mode, mixed_precision=layout.mixed_precision, tf32=layout.tf32,
-                            gpus=list(indices), **timing))
+                            gpus=list(indices), mp_pipeline=layout.mp_pipeline, **timing))
         if timing['status'] == 'passed':
             passing.append((layout, timing['tokens_per_second']))
     comparison = dict(runs=reports, warmup_steps=plan_benchmark.WARMUP, timed_steps=plan_benchmark.SAMPLES,
@@ -214,19 +231,19 @@ def compare_split_modes(args, selected, candidates, budget, count):
         return None, dict(comparison, decision='failed')
     if len(passing) == 1:
         return passing[0][0], dict(comparison, decision='only_completed')
-    descending = sorted(passing, key=lambda item: item[1], reverse=True)
-    fast, slow = descending
-    if slow[1] >= .95 * fast[1]:
-        # A few synthetic steps aren't precise enough to call a small gap.
-        return selected, dict(comparison, decision='near_tie')
+    fast = max(passing, key=lambda item: item[1])
+    close = [x for x, rate in passing if rate >= .95 * fast[1]]
+    if len(close) > 1:
+        # Don't pay for an extra in-flight decoder when its measured gain is noise.
+        return choose(close, 'fit'), dict(comparison, decision='near_tie')
     return fast[0], dict(comparison, decision='faster')
 
 
 def recommend(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
-              stage='cpt', mixed_precision='auto', tf32='auto'):
+              stage='cpt', mixed_precision='auto', tf32='auto', pipeline=None):
     return choose(layouts(cards, budget, goal=goal, optimizer=optimizer, batch_size=batch_size,
                           max_length=max_length, nccl=nccl, stage=stage, mixed_precision=mixed_precision,
-                          tf32=tf32), goal)
+                          tf32=tf32, pipeline=pipeline), goal)
 
 
 def smaller_settings(args, cards, budget, nccl):
@@ -234,7 +251,7 @@ def smaller_settings(args, cards, budget, nccl):
         return recommend(cards, budget, goal=args.goal, optimizer=args.optimizer,
                          max_length=length, batch_size=batch, nccl=nccl,
                          stage=getattr(args, 'stage', 'cpt'), mixed_precision=getattr(args, 'mixed_precision', 'auto'),
-                         tf32=getattr(args, 'tf32', 'auto')) is not None
+                         tf32=getattr(args, 'tf32', 'auto'), pipeline=getattr(args, 'mp_pipeline', None)) is not None
 
     # Preserve sequence length first; a smaller microbatch often needs only
     # one flag change. Try a single-parameter length change before changing both.
@@ -295,7 +312,7 @@ def command(args, revision, layout, count, original_visibility):
     if revision and (args.revision or revision != default_model_revision(args.model)):
         flags.extend(('--revision', revision))
     if layout.mode == 'split':
-        flags.append('--split-model')
+        flags.extend(('--split-model', '--mp-pipeline' if layout.mp_pipeline else '--no-mp-pipeline'))
     if layout.mode in ('ddp', 'fsdp2'):
         flags.extend(('--nproc', str(len(indices))))
     if layout.mode == 'fsdp2':
@@ -305,10 +322,60 @@ def command(args, revision, layout, count, original_visibility):
 
 def layout_report(layout):
     return dict(mode=layout.mode, selected_gpus=[g.index for g in layout.cards],
-                mixed_precision=layout.mixed_precision, tf32=layout.tf32,
+                mixed_precision=layout.mixed_precision, tf32=layout.tf32, mp_pipeline=layout.mp_pipeline,
                 floor_bytes=[p.floor for p in layout.peaks], backward_bytes=[p.backward for p in layout.peaks],
                 estimated_peak_bytes=[p.estimated for p in layout.peaks], required_bytes=[p.required for p in layout.peaks],
                 margin_bytes=[p.margin for p in layout.peaks], spare_bytes=layout.spare)
+
+
+def layout_options(args, candidates, selected, comparison, *, nccl, cards):
+    """Explain unselected paths independently of the display and measured scores."""
+    options = []
+    tested = {(run['mode'], run.get('mp_pipeline', False)): run for run in (comparison or {}).get('runs', [])}
+    for mode, pipeline in (('ddp', False), ('split', True), ('split', False), ('fsdp2', False)):
+        key = (mode, pipeline)
+        row = dict(mode=mode, mp_pipeline=pipeline)
+        if selected is not None and key == (selected.mode, selected.mp_pipeline):
+            row.update(status='selected')
+        elif key in tested:
+            trial = tested[key]
+            if trial['status'] != 'passed':
+                row.update(status='trial_failed', trial_status=trial['status'], reason=trial.get('error', trial['status']))
+            else:
+                winner = tested.get((selected.mode, selected.mp_pipeline)) if selected else None
+                if winner and trial['tokens_per_second'] >= .95 * winner['tokens_per_second']:
+                    row.update(status='near_tie', reason='within 5%; preferred the simpler layout')
+                else:
+                    row.update(status='slower', reason='lower measured throughput')
+        elif mode == 'ddp' and args.goal != 'throughput':
+            row.update(status='not_requested', reason='only considered for throughput')
+        elif mode in ('ddp', 'fsdp2') and not nccl:
+            row.update(status='unavailable', reason='NCCL unavailable')
+        elif mode == 'fsdp2' and args.mixed_precision == 'fp16':
+            row.update(status='unavailable', reason='FSDP2 does not use FP16')
+        elif mode == 'split' and (args.mp_pipeline is not None and args.mp_pipeline != pipeline):
+            row.update(status='not_requested', reason='disabled by the pipeline flag')
+        else:
+            same = [x for x in candidates if (x.mode, x.mp_pipeline) == key]
+            best = max(same, key=lambda x: x.spare, default=None)
+            if best is None:
+                row.update(status='unavailable', reason='needs two compatible GPUs')
+            elif best.spare < 0:
+                gpu, need = min(zip(best.cards, best.peaks, strict=True), key=lambda pair: pair[0].free - pair[1].required)
+                row.update(status='insufficient_vram', reason='not enough VRAM', gpu=gpu.index,
+                           free_bytes=gpu.free, required_bytes=need.required)
+            elif selected and selected.mode == 'ddp':
+                row.update(status='not_tested', reason='DDP fit and had priority')
+            elif selected and selected.mode == 'single':
+                row.update(status='not_tested', reason='one GPU was enough')
+            elif args.no_benchmark:
+                row.update(status='not_tested', reason='benchmark disabled')
+            elif selected and args.goal == 'fit' and len(best.cards) > len(selected.cards):
+                row.update(status='not_tested', reason='needs more GPUs')
+            else:
+                row.update(status='not_tested', reason='not preferred under the selected goal')
+        options.append(row)
+    return options if len(cards) > 1 else []
 
 
 def report(args, torch):
@@ -345,18 +412,21 @@ def report(args, torch):
     result.update(revision=revision, parameters=budget['parameters'], single_floor_bytes=sum(budget['single']))
     candidates = list(layouts(cards, budget, goal=args.goal, optimizer=args.optimizer, batch_size=args.batch_size,
                               max_length=args.max_length, nccl=nccl, stage=args.stage,
-                              mixed_precision=args.mixed_precision, tf32=args.tf32))
+                              mixed_precision=args.mixed_precision, tf32=args.tf32, pipeline=args.mp_pipeline))
     layout = choose(candidates, args.goal)
     result['notes'].append('Shape-based VRAM estimate, not a CUDA measurement. Includes full-length training '
                            'backward (including logits/loss), optimizer update and extra safety margin. '
                            'Model/data access and runtime errors unrelated to VRAM are not checked.')
+    comparison = None
     if layout is not None:
         layout, comparison = compare_split_modes(args, layout, candidates, budget, count)
         if comparison is not None:
             result['benchmark'] = comparison
             if layout is None:
-                result['reason'] = 'Neither MP nor FSDP2 completed the synthetic training trial.'
-                return result
+                result['reason'] = 'None of the tested split layouts completed the synthetic training trial.'
+    result['layout_options'] = layout_options(args, candidates, layout, comparison, nccl=nccl, cards=cards)
+    if comparison and layout is None:
+        return result
     result['precision_warnings'] = []
     if not any(g.bf16 for g in (layout.cards if layout else cards)):
         result['precision_warnings'].append(precision.BF16_WARNING)
@@ -407,18 +477,26 @@ def gib(value):
     return f'{value / GIB:.2f} GiB'
 
 
-def print_comparison(comparison):
-    labels = {'split': 'MP', 'fsdp2': 'FSDP2'}
-    trial = []
-    for run in comparison['runs']:
-        label = labels[run['mode']]
-        if run['status'] == 'passed':
-            trial.append(f"{label} {run['tokens_per_second']:,.0f} tokens/s")
+def option_name(mode, pipeline=False):
+    return ('MP pipeline' if pipeline else 'MP serial') if mode == 'split' else {
+        'ddp': 'DDP', 'fsdp2': 'FSDP2'}[mode]
+
+
+def print_other_options(result):
+    groups = {}
+    statuses = {'insufficient_vram': 'VRAM', 'slower': 'slower', 'near_tie': 'within 5%'}
+    for option in result.get('layout_options', ()):
+        status = option['status']
+        if status in ('selected', 'not_requested'):
+            continue
+        if status == 'trial_failed':
+            why = {'oom': 'trial OOM', 'timeout': 'trial timed out', 'nonfinite': 'non-finite trial',
+                   'skipped': 'trial skipped'}.get(option.get('trial_status'), 'trial failed')
         else:
-            trial.append(f"{label}: {run['status']}")
-    print('Synthetic trial: ' + '; '.join(trial) + '.')
-    if comparison['decision'] == 'near_tie':
-        print('Speeds were within 5%; kept the default layout.')
+            why = statuses.get(status, option['reason'])
+        groups.setdefault(why, []).append(option_name(option['mode'], option['mp_pipeline']))
+    if groups:
+        print('Not chosen: ' + '; '.join(f"{', '.join(names)} ({why})" for why, names in groups.items()) + '.')
 
 
 def print_details(result, planned, gpus):
@@ -442,10 +520,16 @@ def print_details(result, planned, gpus):
         print(line)
     for note in result['notes']:
         print(f'  - {note}')
+    for option in result.get('layout_options', ()):
+        if option['status'] == 'insufficient_vram':
+            print(f"  {option_name(option['mode'], option['mp_pipeline'])}: cuda:{option['gpu']} "
+                  f"has {gib(option['free_bytes'])} free, needs {gib(option['required_bytes'])} with margin.")
     for trial in result.get('benchmark', {}).get('runs', []):
         print(f"  {MODES[trial['mode']]}: CUDA devices {trial['gpus']}; "
               f"{precision.LABELS[trial['mixed_precision']]}; TF32 {'on' if trial['tf32'] else 'off'}.")
-        if error := trial.get('error'):
+        if trial['status'] == 'passed':
+            print(f"    Synthetic trial: {trial['tokens_per_second']:,.0f} supervised tokens/s.")
+        elif error := trial.get('error'):
             print(f'    {error}')
 
 
@@ -455,17 +539,15 @@ def print_report(result, *, details=False, default_data=False):
     planned = result if mode else result.get('closest_layout')
     if mode:
         print(f'Recommended usage:\n{result["recommended_usage"]}')
-        print(f'\n{MODES[mode]}: {gib(result["spare_bytes"])} spare on the tightest GPU '
+        label = MODES[mode] + (' with pipeline' if result.get('mp_pipeline') else '')
+        print(f'\n{label}: {gib(result["spare_bytes"])} spare on the tightest GPU '
               'after the estimated peak and safety margin.')
-        if comparison := result.get('benchmark'):
-            print_comparison(comparison)
         if default_data and not details:
             print(f'Replace data/{result["stage"]} if your prepared data is elsewhere.')
     else:
         print('No recommended training command.')
         if comparison := result.get('benchmark'):
             print(result['reason'])
-            print_comparison(comparison)
             statuses = {r['status'] for r in comparison['runs']}
             if 'oom' in statuses:
                 print('Try lowering --max-length or --batch-size, then re-run plan.')
@@ -494,6 +576,7 @@ def print_report(result, *, details=False, default_data=False):
             print('Use a native BF16 GPU, or choose a different --optimizer and re-run plan.')
         else:
             print(result['reason'])
+    print_other_options(result)
     if planned and 'mixed_precision' in planned:
         print(f'{"Precision" if mode else "Closest layout precision"}: '
               f'{precision.LABELS[planned["mixed_precision"]]} | '
@@ -510,6 +593,7 @@ def main(argv=None):
     parser.add_argument('stage', nargs='?', choices=('cpt', 'sft'), default='cpt',
                         help='fresh full-weight training stage (default: cpt)')
     precision.add_options(parser, planner=True)
+    mp_pipeline.add_option(parser, argparse)
     parser.add_argument('--model', default=qwen.BASE_ID, help='default: pinned Qwen3.5-2B-Base')
     parser.add_argument('--revision', metavar='REF',
                         help='Hub commit, tag or branch; omit for local folders or the pinned default model')
@@ -530,7 +614,7 @@ def main(argv=None):
                         help='training output path, not created (default: first free runs/<stage>-01, '
                              'runs/<stage>-02, etc.); occupied numeric suffixes advance')
     parser.add_argument('--no-benchmark', action='store_true',
-                        help='use VRAM estimates only; skip synthetic MP vs FSDP2 training trials')
+                        help='use VRAM estimates only; skip synthetic split-layout trials')
     display = parser.add_mutually_exclusive_group()
     display.add_argument('--details', action='store_true', help='show per-GPU estimates and notes after the summary')
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')

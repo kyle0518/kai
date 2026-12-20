@@ -15,6 +15,10 @@ Lai 預設只用第一張可見 GPU。就算環境看得到兩張或更多，也
 CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-split \
   --split-model
 
+### 雙卡分層的流水線
+
+全量 CUDA CPT/SFT 可用 `--split-model --mp-pipeline`：兩組 CUDA stream 最多多保留一個 decoder 微批，仍共用單一 tied LM head，並以原順序累積梯度。只剩一個微批時照串行執行。需設定 `--gradient-accumulation` 至少為 2，也要有額外顯存。`plan` 會納入這筆成本；顯存不足時可推薦串行版，或用 `--mp-pipeline`／`--no-mp-pipeline` 限定想評估的分層版本。
+
 # 用兩份模型分攤資料，提高吞吐
 CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-ddp \
   --nproc 2 --gradient-accumulation 8
@@ -31,7 +35,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 新開全量訓練可先跑 `./lai plan cpt --data data/cpt`。選哪個目標，取決於你想少用 GPU，還是想縮短訓練時間：
 
 - **`--goal fit`（預設）：** 不確定目前設定放不放得下，或想把其他 GPU 留給別的工作，先用這個。有餘裕就用一張，單卡放不下才考慮雙卡分層。也會用你選的優化器估算 FSDP2。
-- **`--goal throughput`：** 至少兩張相容 GPU 各自放得下完整訓練副本，就優先用 DDP。若 DDP 放不下、需要拆模型，而且 MP 和 FSDP2 都通過顯存估算，工具會用正式訓練的運算路徑和最佳化器，以隨機權重與等長合成資料短測。暖身一步後計時兩步，比較每秒監督 token 數；差距不到約 5% 時保留預設選擇。試跑失敗的配置不會被推薦。
+- **`--goal throughput`：** 若相容 GPU 各自都放得下一份模型，就優先選 DDP。需要拆模型時，短測通過顯存估算的配置：串行 MP、流水線 MP 和 FSDP2。暖身一步、計時兩步，以每秒監督 token 數比較，差距在 5% 內偏向較簡單的配置。預設摘要會顯示未選原因，`--details` 可看速度、顯存和失敗細節。
 
 工具看的是**當下剩餘**顯存，不是卡的標稱容量。請用實際要跑的 `--max-length` 和每張卡的 `--batch-size`。工具估算各卡的顯存峰值，納入重算時的中間張量、全長 logits 與反向傳播、最佳化器更新和多卡通訊開銷，並要求每張選用的卡都留有安全餘裕。顯存估算與合成試跑都不保證正式訓練一定成功。試跑不讀你的語料、不下載模型權重、不寫 checkpoint，每個配置最多 120 秒。加 `--no-benchmark` 可只用顯存估算和規則，不做短測。若指定設定未通過，工具會列出最接近的配置，並在可行時建議縮短視窗或減小 batch 後重新估算；不會自行更改設定，也不會給出未通過估算的訓練指令。直接複製最上方 **Recommended usage** 的指令。加 `--details` 可查看各卡顯存與估算依據；程式則可讀 `--json` 的 `recommended_usage`。檢查訓練環境用 `./lai doctor`。
 

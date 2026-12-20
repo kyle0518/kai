@@ -266,6 +266,8 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, routi
         if parallel:
             from .distributed import backward
             total = backward(wrapper, examples, fallback, group, global_tokens, scaler, pad, device)
+        elif routing is None and getattr(model, '_lai_mp_pipeline', None) is not None and len(examples) > batch_size:
+            total = model._lai_mp_pipeline.backward(model, batches(examples, batch_size), pad, count, scaler)
         else:
             for group in batches(examples, batch_size):
                 if routing is None:
@@ -337,8 +339,10 @@ def resume(path, signature, model, optimizer, scaler, *, extra=None, tracking=No
     state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
     from .data_cache_compat import pre_cpt_tokens_match
 
+    from .mp_pipeline import serial_resume
     if not (data_cache.resume_matches(state['signature'], signature)
-            or pre_cpt_tokens_match(state['signature'], signature)):
+            or pre_cpt_tokens_match(state['signature'], signature)
+            or serial_resume(state['signature'], signature, data_cache.resume_matches)):
         raise ValueError('Resume mismatch: model, data or training settings changed')
     if signature.get('distribution') == 'fsdp2':
         from .fsdp2 import restore_state
@@ -476,6 +480,9 @@ def train(args, stack):
     import torch
     torch.manual_seed(args.seed)
     model = create_model(args, dtype, device, hardware)
+    from . import mp_pipeline
+
+    mp_pipeline.configure(model, args, hardware)
     if parent and whole:
         full.initialize(model, args.init_full, parent)
     elif parent:
@@ -511,6 +518,9 @@ def train(args, stack):
                      gradient_accumulation=args.gradient_accumulation, method=args.method,
                      lr=args.learning_rate, attention_backend=hardware['attention_backend'],
                      gdn_kernel_packages=hardware.get('gdn_kernel_packages', {}))
+    if getattr(model, '_lai_mp_pipeline', None) is not None:
+        signature['mp_pipeline'] = mp_pipeline.VERSION
+        signature['source_sha256']['mp_pipeline.py'] = prepare_sft.file_hash(Path(mp_pipeline.__file__))
     if device.type == 'cuda':
         from . import acceleration
         signature.update(acceleration.gdn_signature(hardware))
@@ -706,6 +716,8 @@ def main(argv=None, *, stage=None, prog=None):
     p.add_argument('--validation-windows', type=int, default=128, help='bounded CPT validation sample')
     add_split(p, directory_only=stage is not None)
     add_runtime(p)
+    from . import mp_pipeline
+    mp_pipeline.add_option(p, argparse)
     data_cache.add_options(p)
     parallel = p.add_mutually_exclusive_group()
     parallel.add_argument('--ddp', action='store_true', help='replicate the full model per rank under torchrun')
@@ -734,6 +746,8 @@ def main(argv=None, *, stage=None, prog=None):
                           ('save-every', 50)]:
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
+    if args.mp_pipeline and not mp_pipeline.compatible(args):
+        p.error('--mp-pipeline requires CUDA full CPT or SFT with --split-model and without MTP.')
     check_model_split(p, args, full=args.method == 'full',
                       ddp=args.ddp or args.fsdp2 or getattr(args, 'nproc', None) is not None)
     check_attention_options(p, args)

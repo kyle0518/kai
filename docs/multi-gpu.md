@@ -15,6 +15,10 @@ Lai uses the first visible GPU by default. It does not split the model or turn o
 CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-split \
   --split-model
 
+### Pipeline a two-GPU layer split
+
+On full CUDA CPT/SFT, `--split-model --mp-pipeline` queues at most one additional decoder microbatch on separate streams, then uses one tied LM head and accumulates gradients in the original order. A single microbatch still uses the serial path. Keep `--gradient-accumulation` at two or more, and allow memory for the additional decoder work. The planner accounts for that extra memory and may recommend serial MP instead; control the split candidates with `--mp-pipeline` or `--no-mp-pipeline`.
+
 # Use two replicas for higher throughput
 CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-ddp \
   --nproc 2 --gradient-accumulation 8
@@ -31,7 +35,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 Run `./lai plan cpt --data data/cpt` for a fresh full-weight run. Choose the goal based on whether you want to use fewer GPUs or finish sooner:
 
 - **`--goal fit` (default):** Start here if you’re not sure the run fits or you want to keep other GPUs free. It tries one GPU first, then a two-GPU layer split if needed. It also estimates FSDP2 with your selected optimizer.
-- **`--goal throughput`:** Use this for a longer run when you have multiple GPUs available. It prefers DDP only if at least two compatible GPUs can each hold a full training replica. DDP lets them process different batches in parallel; it doesn’t combine their memory. If DDP does not fit and the model needs to be split, the planner runs a short MP vs FSDP2 benchmark when both pass the memory estimate. It uses the actual training kernels and optimizer, with synthetic full-length batches and random weights. It times two updates after one warm-up, compares supervised tokens per second, and keeps the default layout when results are within 5%. A layout that fails the trial is not recommended.
+- **`--goal throughput`:** Prefer DDP if compatible GPUs can each fit a complete replica. If the model needs to be split, `plan` times the viable alternatives: serial MP, pipelined MP, and FSDP2. It compares supervised tokens per second in two steps after one warm-up. Within 5%, it prefers the simpler layout. The summary gives the reason a layout was not chosen; `--details` includes rates, GPU memory and trial errors.
 
 The planner reads current free memory, not advertised card capacity. Pass the actual `--max-length` and per-device `--batch-size`. The planner estimates the per-GPU VRAM peak from the checkpointed decoder, full-length logits and backward pass, optimizer update, and distributed overhead; it requires extra headroom on every selected GPU. The VRAM check and synthetic trials are not guarantees that your data and pretrained weights will train without issues. The trials do not read your data, download model weights, or write checkpoints, and are limited to 120 seconds per layout. Pass `--no-benchmark` to use only the VRAM estimate and layout rules. If the requested settings do not clear the estimate, it reports the closest layout and may suggest re-planning with a smaller length or batch. It never silently changes the requested settings or prints a training command that does not clear the estimate. Copy the command at the top under **Recommended usage**. Use `--details` to see per-GPU memory and assumptions, or `--json` for machine-readable output (`recommended_usage` contains the command). Use `./lai doctor` to check the training environment.
 

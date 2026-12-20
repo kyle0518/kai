@@ -105,7 +105,7 @@ def train_trial(payload):
     import torch
     from transformers import Qwen3_5TextConfig
 
-    from . import distributed, fsdp2, full, precision, qwen, train
+    from . import distributed, fsdp2, full, mp_pipeline, precision, qwen, train
     from .architecture_config import architecture_settings
 
     is_fsdp = payload['mode'] == 'fsdp2'
@@ -113,7 +113,9 @@ def train_trial(payload):
                            method='full', architecture_config=architecture_settings(payload['architecture']),
                            attention_backend='sdpa', split_model=not is_fsdp, fsdp2=is_fsdp,
                            mixed_precision=payload['mixed_precision'], tf32='on' if payload['tf32'] else 'off',
-                           optimizer=payload['optimizer'])
+                           optimizer=payload['optimizer'], mp_pipeline=payload.get('mp_pipeline', False),
+                           batch_size=payload['batch_size'], max_length=payload['max_length'],
+                           gradient_accumulation=MICROBATCHES)
     config = Qwen3_5TextConfig.from_dict(payload['config'])
 
     def random_backbone(*_, dtype, attention_backend, **__):
@@ -135,6 +137,7 @@ def train_trial(payload):
         torch.manual_seed(319)
         with patch.object(qwen, 'load_model', random_backbone):
             model = train.create_model(args, dtype, device, hw)
+        mp_pipeline.configure(model, args, hw)
         parallel = None
         if group:
             fsdp2.wrap(model, device, group, dtype, False)
