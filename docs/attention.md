@@ -24,7 +24,7 @@ source .venv/bin/activate
 ./lai doctor
 ```
 
-With an existing CUDA PyTorch environment, use `./lai setup` instead. The installer uses a matching wheel when available. If it must build `causal-conv1d`, install a CUDA toolkit with `nvcc` matching the active PyTorch CUDA build and a compatible C++ compiler. For offline setup, include both packages and their dependencies in a local `--wheelhouse`; use a causal-conv1d wheel built for the same Python, PyTorch, CUDA and C++ ABI.
+With an existing CUDA PyTorch environment, use `./lai setup` instead. The installer checks the official release catalog first and uses a matching wheel if one is published. If no wheel matches, setup moves straight to the pinned source build. If it must build `causal-conv1d`, install a CUDA toolkit with `nvcc` matching the active PyTorch CUDA build and a compatible C++ compiler. For offline setup, include both packages and their dependencies in a local `--wheelhouse`; use a causal-conv1d wheel built for the same Python, PyTorch, CUDA and C++ ABI.
 
 `doctor` verifies that both packages import and probes their CUDA forward and backward passes on the actual GPUs. Training also probes them before using them. Installed packages are not proof that a device supports every kernel; if a device fails the probe, Lai reports why and uses the PyTorch reference path.
 

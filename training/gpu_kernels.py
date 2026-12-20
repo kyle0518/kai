@@ -1,6 +1,7 @@
 """Install the required CUDA Gated DeltaNet packages without replacing PyTorch."""
 import argparse
 from importlib.metadata import PackageNotFoundError, version
+import json
 import os
 from pathlib import Path
 import platform
@@ -8,12 +9,14 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from urllib.request import Request, urlopen
 
 
 FLA = '0.6.2'
 CAUSAL = '1.7.0'
 PACKAGES = {'flash-linear-attention': FLA, 'causal-conv1d': CAUSAL}
 RELEASES = 'https://github.com/Dao-AILab/causal-conv1d/releases/download'
+RELEASE_API = 'https://api.github.com/repos/Dao-AILab/causal-conv1d/releases/tags'
 
 
 def installed_release(name):
@@ -53,11 +56,31 @@ def upstream_wheel(torch, torch_release):
     return f'{RELEASES}/v{CAUSAL}/{wheel}-{cpython}-{cpython}-linux_{machine}.whl'
 
 
+def wheel_published(wheel):
+    """True/False for a known release asset; None when the catalog is unavailable."""
+    request = Request(f'{RELEASE_API}/v{CAUSAL}',
+                      headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'lai-cuda-setup'})
+    try:
+        with urlopen(request, timeout=5) as response:
+            catalog = json.loads(response.read(512 * 1024 + 1))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(catalog, dict) or catalog.get('tag_name') != f'v{CAUSAL}':
+        return None
+    assets = catalog.get('assets')
+    if not isinstance(assets, list):
+        return None
+    # Compare only asset names; use the fixed official release URL, not URLs from metadata.
+    name = wheel.rsplit('/', 1)[-1]
+    return any(isinstance(a, dict) and a.get('name') == name and a.get('state') == 'uploaded'
+               for a in assets)
+
+
 def check_compiler(torch_cuda):
     from torch.utils.cpp_extension import CUDA_HOME
 
     if not CUDA_HOME or not (nvcc := Path(CUDA_HOME) / 'bin/nvcc').is_file():
-        raise RuntimeError(f'No compatible causal-conv1d wheel was found for this PyTorch. Install a CUDA toolkit '
+        raise RuntimeError(f'Building causal-conv1d from source requires a CUDA toolkit '
                            f'with nvcc matching PyTorch CUDA {torch_cuda}, or supply an ABI-matched --wheelhouse.')
     release = subprocess.check_output([str(nvcc), '--version'], text=True)
     found = re.search(r'\brelease (\d+)\.\d+', release)
@@ -93,9 +116,19 @@ def install(torch, *, uv=False, wheelhouse=None):
                 subprocess.run([*native, *binary, f'causal-conv1d=={CAUSAL}'], check=True)
             else:
                 wheel = upstream_wheel(torch, installed)
-                download_env = dict(os.environ, PIP_RETRIES='0', PIP_DEFAULT_TIMEOUT='8',
-                                    UV_HTTP_RETRIES='0', UV_HTTP_TIMEOUT='8')
-                if not wheel or subprocess.run([*native, wheel], env=download_env).returncode:
+                status = wheel_published(wheel) if wheel else False
+                if status is True:
+                    download_env = dict(os.environ, PIP_RETRIES='0', PIP_DEFAULT_TIMEOUT='8',
+                                        UV_HTTP_RETRIES='0', UV_HTTP_TIMEOUT='8')
+                    build_causal = subprocess.run([*native, wheel], env=download_env).returncode != 0
+                    reason = 'The published wheel could not be installed.'
+                else:
+                    build_causal = True
+                    reason = ('Cannot verify the official wheel catalog.' if status is None else
+                              f'No published wheel matches PyTorch {installed} on CUDA {torch.version.cuda}.')
+                if build_causal:
+                    print(f'causal-conv1d {CAUSAL}: {reason} Building from pinned source using local nvcc.',
+                          flush=True)
                     check_compiler(torch.version.cuda)
                     subprocess.run([*command, 'setuptools>=77.0.3', 'wheel', 'packaging', 'ninja'], check=True)
                     build_env = dict(os.environ, CAUSAL_CONV1D_FORCE_BUILD='TRUE', CAUSAL_CONV1D_SKIP_CUDA_BUILD='FALSE',

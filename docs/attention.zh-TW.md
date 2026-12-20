@@ -24,7 +24,7 @@ source .venv/bin/activate
 ./lai doctor
 ```
 
-若已有 CUDA PyTorch 環境，改用 `./lai setup`。安裝器優先用相容的 wheel；若需從原始碼編譯 `causal-conv1d`，要有與 PyTorch CUDA 版本相容的工具組（含 `nvcc`）和 C++ 編譯器。離線時用 `--wheelhouse` 提供兩個套件及相關依賴，其中 causal-conv1d 的 wheel 要符合 Python、PyTorch、CUDA 和 C++ ABI。
+若已有 CUDA PyTorch 環境，改用 `./lai setup`。安裝器會先核對官方發行清單，有相容的 wheel 才下載；若沒有，就直接編譯固定版原始碼。若需從原始碼編譯 `causal-conv1d`，要有與 PyTorch CUDA 版本相容的工具組（含 `nvcc`）和 C++ 編譯器。離線時用 `--wheelhouse` 提供兩個套件及相關依賴，其中 causal-conv1d 的 wheel 要符合 Python、PyTorch、CUDA 和 C++ ABI。
 
 `doctor` 會確認兩個套件能匯入，並在實際使用的 GPU 上測試前向和反向。訓練也會重新檢查；若某張卡未通過，會印原因並使用 PyTorch 參考路徑。裝好不等於這張卡就一定能用快核心。
 
