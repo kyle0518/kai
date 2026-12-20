@@ -2,6 +2,7 @@
 import argparse
 from copy import copy
 from dataclasses import asdict, dataclass, replace
+import gc
 from itertools import permutations
 import json
 import os
@@ -52,9 +53,21 @@ class Layout:
         return min(g.free - m.required for g, m in zip(self.cards, self.peaks, strict=True))
 
 
+def reclaim_unused_memory(torch, cuda_available):
+    """Release only memory this process no longer uses, before taking the snapshot."""
+    gc.collect()
+    if cuda_available:
+        torch.cuda.empty_cache()
+
+
 def detect(torch):
     cards, errors = [], []
-    count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    cuda_available = torch.cuda.is_available()
+    try:
+        reclaim_unused_memory(torch, cuda_available)
+    except (RuntimeError, OSError) as error:
+        errors.append(f'Could not release unused memory in this process: {error}')
+    count = torch.cuda.device_count() if cuda_available else 0
     for index in range(count):
         try:
             with torch.cuda.device(index):

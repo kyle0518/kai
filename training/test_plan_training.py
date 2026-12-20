@@ -1,5 +1,5 @@
 """Read-only layout selection, pinned model metadata and public launcher."""
-from contextlib import chdir, redirect_stderr, redirect_stdout
+from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 from importlib.util import find_spec
 import io
 import json
@@ -437,6 +437,40 @@ class PlanTests(unittest.TestCase):
             plan.unused_output('runs/cpt-09', 'cpt')
         self.assertEqual(recommended('sft', '--output', 'runs/my sft'), 'runs/my sft')
         self.assertEqual({p.name for p in runs.iterdir()}, {'cpt-01', 'cpt-02', 'cpt-09'})
+
+    def test_detection_reclaims_before_the_first_vram_snapshot(self):
+        calls = []
+        def read():
+            calls.append('read GPU memory')
+            return 12 * GIB, 16 * GIB
+        fake_cuda = SimpleNamespace(is_available=lambda: True, device_count=lambda: 2,
+                                    device=lambda _i: nullcontext(), mem_get_info=read,
+                                    empty_cache=lambda: calls.append('clear unused CUDA cache'),
+                                    get_device_name=lambda _i: 'fixture')
+        torch = SimpleNamespace(cuda=fake_cuda, distributed=SimpleNamespace(is_available=lambda: False))
+        caps = precision.Capabilities(bf16=False, fp16=True, tf32=False)
+        with (patch.object(plan.gc, 'collect', side_effect=lambda: calls.append('collect Python objects')),
+              patch.object(precision, 'capable', return_value=caps)):
+            cards, count, _nccl, notes = plan.detect(torch)
+        self.assertEqual(calls, ['collect Python objects', 'clear unused CUDA cache',
+                                 'read GPU memory', 'read GPU memory'])
+        self.assertEqual((len(cards), count, notes), (2, 2, []))
+
+    def test_detection_collects_on_cpu_and_survives_cuda_cleanup_failure(self):
+        fake = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
+        with patch.object(plan.gc, 'collect') as collect:
+            self.assertEqual(plan.detect(fake), ([], 0, False, []))
+        collect.assert_called_once()
+        def bad_cleanup():
+            raise RuntimeError('fixture: allocator error')
+        fake.cuda = SimpleNamespace(is_available=lambda: True, empty_cache=bad_cleanup,
+                                    device_count=lambda: 1, device=lambda _i: nullcontext(),
+                                    mem_get_info=lambda: (12 * GIB, 16 * GIB), get_device_name=lambda _i: 'fixture')
+        fake.distributed = SimpleNamespace(is_available=lambda: False)
+        with patch.object(precision, 'capable', return_value=precision.Capabilities(False, True, False)):
+            cards, count, _nccl, notes = plan.detect(fake)
+        self.assertEqual((len(cards), count), (1, 1))
+        self.assertIn('Could not release unused memory in this process', notes[0])
 
     def test_public_plan_without_gpu_reports_action_and_does_not_read_model(self):
         fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
