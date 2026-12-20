@@ -3,15 +3,13 @@ import argparse
 from dataclasses import asdict, dataclass
 from itertools import permutations
 import json
-from math import prod
 import os
 from pathlib import Path
 import shlex
 
 from . import qwen
 from .arguments import default_model_revision
-
-GIB = 2**30
+from .plan_memory import GIB, Shape, estimate, fsdp_state
 MODES = {
     'single': 'Single GPU',
     'ddp': 'DDP (full replica per GPU)',
@@ -33,16 +31,11 @@ class GPU:
 class Layout:
     mode: str
     cards: tuple
-    floor: tuple
-    reserve: int
+    peaks: tuple
 
     @property
     def spare(self):
-        return min(g.free - need for g, need in zip(self.cards, self.floor, strict=True))
-
-    @property
-    def roomy(self):
-        return self.spare >= self.reserve
+        return min(g.free - m.required for g, m in zip(self.cards, self.peaks, strict=True))
 
 
 def detect(torch):
@@ -107,51 +100,69 @@ def model_budget(args, torch):
     _, single = full.plan(model, 1, settings, args.optimizer)
     cut, split = full.plan(model, 2, settings, args.optimizer) if len(model.model.layers) > 1 else (None, ())
     shapes = tuple(tuple(p.shape) for p in model.parameters())
-    return revision, dict(single=sum(single[0]), split=tuple(map(sum, split)), cut=cut,
-                          shapes=shapes, vocab=config.vocab_size,
-                          parameters=sum(prod(shape) for shape in shapes))
+    return revision, dict(single=single[0], split=tuple(split), cut=cut,
+                          shapes=shapes, shape=Shape.from_model(model, config),
+                          parameters=sum(p.numel() for p in model.parameters()))
 
 
-def fsdp_floor(shapes, count):
-    # FSDP2 shards along dimension 0. Use the largest local partition per
-    # parameter, FP32 weight/grad/two AdamW moments and one local optimizer update.
-    # This deliberately does not count all-gathers, activations or the CUDA allocator.
-    sizes = [((s[0] + count - 1) // count) * prod(s[1:]) if s else 1 for s in shapes]
-    return 16 * sum(sizes) + 8 * max(sizes)
+def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl):
+    shape = budget['shape']
 
+    def make(mode, cards, states):
+        return Layout(mode, cards, estimate(shape, states, mode=mode, cut=budget['cut'],
+                                           batch_size=batch_size, max_length=max_length,
+                                           bf16=cards[0].bf16))
 
-def recommend(cards, budget, *, goal, optimizer, batch_size, max_length, nccl):
-    """One conservative heuristic; never turn an estimate into a fit guarantee."""
-    candidates = []
-    reserve = max(2 * GIB, 4 * batch_size * max_length * budget['vocab'])
     cards = sorted((g for g in cards if optimizer != 'muon' or g.bf16),
                    key=lambda g: (-g.free, g.index))
     for gpu in cards:
-        candidates.append(Layout('single', (gpu,), (budget['single'],), reserve))
-    if nccl and goal == 'throughput':
-        for bf16 in (True, False):
-            replicas = tuple(g for g in cards if g.bf16 == bf16
-                             and g.free >= budget['single'] + reserve)
-            if len(replicas) > 1:
-                candidates.append(Layout('ddp', replicas, (budget['single'],) * len(replicas), reserve))
-    if len(budget['split']) == 2 and len(cards) > 1:
-        for pair in permutations(cards, 2):
-            candidates.append(Layout('split', pair, budget['split'], reserve))
-    if nccl and optimizer == 'adamw':
-        # Prefer the fewest cards that make a sharded layout viable; no CPU offload
-        # or optimizer change is inferred from a limited memory snapshot.
-        gather_reserve = max(reserve, 4 * max(map(prod, budget['shapes'])))
-        for count in range(2, len(cards) + 1):
-            floor = fsdp_floor(budget['shapes'], count)
-            candidates.append(Layout('fsdp2', tuple(cards[:count]), (floor,) * count, gather_reserve))
+        yield make('single', (gpu,), (budget['single'],))
+    # A split uses one process's autocast dtype; DDP/FSDP2 use synchronized
+    # precision. Don't mix devices that select native BF16 and FP16 differently.
+    for bf16 in (True, False):
+        compatible = tuple(g for g in cards if g.bf16 == bf16)
+        if nccl and goal == 'throughput' and len(compatible) >= 2:
+            template = make('ddp', compatible, (budget['single'],) * len(compatible))
+            enough = tuple(g for g in compatible if g.free >= template.peaks[0].required)
+            # Keep the tightest group visible for diagnostics if no DDP pair fits.
+            yield (Layout('ddp', enough, template.peaks[:len(enough)]) if len(enough) >= 2
+                   else Layout('ddp', compatible[:2], template.peaks[:2]))
+        if len(budget['split']) == 2 and all(budget['split']):
+            for pair in permutations(compatible, 2):
+                yield make('split', pair, budget['split'])
+        if nccl and optimizer == 'adamw':
+            for count in range(2, len(compatible) + 1):
+                state = fsdp_state(budget['shapes'], count)
+                yield make('fsdp2', compatible[:count], (state,) * count)
 
-    order = ('ddp', 'single', 'split', 'fsdp2') if goal == 'throughput' else ('single','split','fsdp2')
-    roomy = [layout for layout in candidates if layout.roomy]
-    if roomy:
-        return min(roomy, key=lambda x: (order.index(x.mode),
-                                         -len(x.cards) if x.mode == 'ddp' else len(x.cards), -x.spare))
-    feasible = [layout for layout in candidates if layout.spare > 0]
-    return max(feasible, key=lambda x: (x.spare, -len(x.cards)), default=None)
+
+def choose(candidates, goal):
+    order = ('ddp', 'single', 'split', 'fsdp2') if goal == 'throughput' else ('single', 'split', 'fsdp2')
+    return min((x for x in candidates if x.spare >= 0),
+               key=lambda x: (order.index(x.mode), -len(x.cards) if x.mode == 'ddp' else len(x.cards), -x.spare),
+               default=None)
+
+
+def recommend(cards, budget, *, goal, optimizer, batch_size, max_length, nccl):
+    return choose(layouts(cards, budget, goal=goal, optimizer=optimizer, batch_size=batch_size,
+                          max_length=max_length, nccl=nccl), goal)
+
+
+def smaller_settings(args, cards, budget, nccl):
+    def fits(length, batch):
+        return recommend(cards, budget, goal=args.goal, optimizer=args.optimizer,
+                         max_length=length, batch_size=batch, nccl=nccl) is not None
+
+    if args.batch_size > 1 and fits(args.max_length, 1):
+        return dict(max_length=args.max_length, batch_size=1)
+    # A conventional smaller window is more useful than the highest number
+    # this heuristic barely clears. Never emit a command for altered settings.
+    length = 1 << max(0, (args.max_length - 1).bit_length() - 1)
+    while length >= 64:
+        if fits(length, args.batch_size):
+            return dict(max_length=length, batch_size=args.batch_size)
+        length //= 2
+    return None
 
 
 def selected_visibility(indices, count, original):
@@ -190,16 +201,24 @@ def command(args, revision, layout, count, original_visibility):
     return ('CUDA_VISIBLE_DEVICES=' + shlex.quote(visible) + ' ' if visible is not None else '') + shlex.join(flags)
 
 
+def layout_report(layout):
+    return dict(mode=layout.mode, selected_gpus=[g.index for g in layout.cards],
+                floor_bytes=[p.floor for p in layout.peaks], backward_bytes=[p.backward for p in layout.peaks],
+                estimated_peak_bytes=[p.estimated for p in layout.peaks], required_bytes=[p.required for p in layout.peaks],
+                margin_bytes=[p.margin for p in layout.peaks], spare_bytes=layout.spare)
+
+
 def report(args, torch):
     cards, count, nccl, errors = detect(torch)
     torch_version = getattr(torch, '__version__', None)
     cuda_build = getattr(getattr(torch, 'version', None), 'cuda', None)
-    result = dict(torch_version=str(torch_version) if torch_version else None, cuda_build=cuda_build, stage=args.stage, model=args.model, architecture=args.architecture, optimizer=args.optimizer,
+    result = dict(torch_version=str(torch_version) if torch_version else None, cuda_build=cuda_build,
+                  stage=args.stage, model=args.model, architecture=args.architecture, optimizer=args.optimizer,
                   max_length=args.max_length, batch_size=args.batch_size, goal=args.goal, gpus=[asdict(g) for g in cards],
                   notes=errors, recommendation=None)
     if not cards:
-        result['reason'] = ('No CUDA GPU with readable free memory. Check the GPU runtime and ./lai doctor; '
-                            'the planner will not fall back to CPU.')
+        result['reason'] = ('Could not read free memory on any CUDA GPU. Check that CUDA GPUs are visible, '
+                            'then run ./lai doctor to diagnose the environment.')
         if torch_version and cuda_build is None:
             result['notes'].append('This PyTorch build has no CUDA support. Use the README GPU environment setup.')
         return result
@@ -207,11 +226,27 @@ def report(args, torch):
         result['reason'] = 'Muon is unavailable in this PyTorch build; run the documented environment setup.'
         return result
     revision, budget = model_budget(args, torch)
-    result.update(revision=revision, parameters=budget['parameters'], single_floor_bytes=budget['single'])
-    layout = recommend(cards, budget, goal=args.goal, optimizer=args.optimizer, batch_size=args.batch_size,
-                       max_length=args.max_length, nccl=nccl)
+    result.update(revision=revision, parameters=budget['parameters'], single_floor_bytes=sum(budget['single']))
+    candidates = list(layouts(cards, budget, goal=args.goal, optimizer=args.optimizer, batch_size=args.batch_size,
+                              max_length=args.max_length, nccl=nccl))
+    layout = choose(candidates, args.goal)
+    result['notes'].append('Shape-based VRAM estimate, not a CUDA measurement. Includes full-length training '
+                           'backward (including logits/loss), optimizer update and extra safety margin. '
+                           'Model/data access and runtime errors unrelated to VRAM are not checked.')
     if layout is None:
-        result['reason'] = 'No compatible CUDA layout cleared the estimated memory floor.'
+        result['reason'] = 'No supported CUDA layout has enough free memory for the estimated peak plus safety margin.'
+        if candidates:
+            result['closest_layout'] = layout_report(max(candidates, key=lambda x: x.spare))
+            if alternative := smaller_settings(args, cards, budget, nccl):
+                result['alternative_settings'] = alternative
+                result['notes'].append(
+                    f"Rerun plan with --max-length {alternative['max_length']} --batch-size {alternative['batch_size']} "
+                    'if that suits your data. The requested settings were not changed.')
+            else:
+                result['notes'].append('Free GPU memory, use a GPU with more VRAM, or choose a smaller model, '
+                                       'then rerun ./lai plan.')
+        if len({gpu.bf16 for gpu in cards}) > 1:
+            result['notes'].append('A multi-GPU layout uses devices with matching native BF16 support.')
         if len(cards) > 1 and nccl and args.optimizer != 'adamw':
             result['notes'].append('FSDP2 requires AdamW. Only rerun with --optimizer adamw if you want to change it.')
         if args.optimizer == 'muon' and not any(g.bf16 for g in cards):
@@ -219,19 +254,14 @@ def report(args, torch):
         return result
 
     reasons = {
-        'single': 'One GPU clears the estimated memory floor; no multi-GPU communication is needed.',
-        'ddp': 'Throughput requested, and every selected GPU has room for a complete replica.',
-        'split': 'Split one full model across two GPUs instead of storing a replica on each.',
-        'fsdp2': 'Shard AdamW state, weights and gradients across the selected ranks, without changing optimizer.',
+        'single': 'One GPU clears the estimated peak with safety margin; no multi-GPU communication is needed.',
+        'ddp': 'Throughput requested, and every selected GPU clears the estimated peak with safety margin.',
+        'split': 'Split one full model across two GPUs; both clear the estimated peak with safety margin.',
+        'fsdp2': 'Shard AdamW state, weights and gradients; every rank clears the estimated peak with safety margin.',
     }
-    result.update(recommendation=layout.mode, reason=reasons[layout.mode],
-                  selected_gpus=[g.index for g in layout.cards], floor_bytes=layout.floor,
-                  reserve_bytes=layout.reserve, roomy=layout.roomy,
+    result.update(layout_report(layout), recommendation=layout.mode, reason=reasons[layout.mode],
+                  reserve_bytes=max(p.margin for p in layout.peaks), roomy=True,
                   recommended_usage=command(args, revision, layout, count, os.environ.get('CUDA_VISIBLE_DEVICES')))
-    result['notes'].append('Memory is a lower-bound estimate, not measured training VRAM. Activations, allocator '
-                           'overhead and any FSDP2 all-gathers can make actual peaks higher.')
-    if not layout.roomy:
-        result['notes'].append('Tight memory: free VRAM or lower the context length or batch size before starting.')
     if not args.data:
         result['notes'].append(f'Replace data/{args.stage} with your prepared data directory if it differs.')
     return result
@@ -241,15 +271,22 @@ def print_report(result):
     gib = lambda v: f'{v / GIB:.2f} GiB'
     for gpu in result['gpus']:
         print(f'cuda:{gpu["index"]}: {gpu["name"]}: {gib(gpu["free"])}/{gib(gpu["total"])} free')
-    mode = result['recommendation']
     if 'single_floor_bytes' in result:
-        print(f'Estimated minimum for a full replica: {gib(result["single_floor_bytes"])}')
+        print(f'Full-replica state and optimizer floor: {gib(result["single_floor_bytes"])}')
+        print(f'Estimating max length {result["max_length"]:,}, batch size {result["batch_size"]} per device')
+    mode = result['recommendation']
     if mode:
         print(f'Recommended: {MODES[mode]}')
-        layout = ', '.join(f'cuda:{i} {gib(v)}' for i, v in zip(result['selected_gpus'], result['floor_bytes']))
-        print(f'Estimated minimum per GPU: {layout}')
     else:
-        print('Recommended: do not start training yet')
+        print('No training command available for this setup.')
+    if planned := (result if mode else result.get('closest_layout')):
+        if not mode:
+            print(f'Closest layout (not recommended): {MODES[planned["mode"]]}')
+        free = {g['index']: g['free'] for g in result['gpus']}
+        for i, peak, need in zip(planned['selected_gpus'], planned['estimated_peak_bytes'], planned['required_bytes'],
+                                 strict=True):
+            print(f'  cuda:{i}: {gib(peak)} estimated peak; {gib(need)} required with safety margin '
+                  f'({gib(free[i])} free)')
     print(result['reason'])
     for note in result['notes']:
         print(f'- {note}')
@@ -259,12 +296,12 @@ def print_report(result):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        prog='lai plan', description='Recommend a CUDA layout for fresh full CPT/SFT; never start training.')
+        prog='lai plan', description='Detect visible CUDA GPUs and recommend a command for fresh full CPT/SFT.')
     parser.add_argument('stage', nargs='?', choices=('cpt', 'sft'), default='cpt',
                         help='fresh full-weight training stage (default: cpt)')
     parser.add_argument('--model', default=qwen.BASE_ID, help='default: pinned Qwen3.5-2B-Base')
     parser.add_argument('--revision', metavar='REF',
-                        help='Hub commit, tag or branch override; omit for built-in Qwen models and local folders')
+                        help='Hub commit, tag or branch; omit for local folders or the pinned default model')
     parser.add_argument('--architecture', choices=('loopres', 'dense'), default='loopres',
                         help='architecture to estimate (default: loopres)')
     parser.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon'), default='adafactor',
@@ -290,7 +327,7 @@ def main(argv=None):
     try:
         result = report(args, torch)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
-        parser.exit(1, f'Could not estimate training memory: {error}. No training was started.\n')
+        parser.exit(1, f'Could not estimate training memory: {error}\n')
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:
