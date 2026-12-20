@@ -314,6 +314,96 @@ class PlanTests(unittest.TestCase):
             'Traceback (most recent call last):\n  File "trainer.py", line 5\n'
             'RuntimeError: meaningful failure\nChildFailedError: generic wrapper'))
 
+    def test_split_trial_deadlines_start_measurement_only_after_warmup(self):
+        def phase(name, *, at, completed=None, timing=False):
+            return plan_benchmark.PHASE_MARKER + json.dumps(
+                dict(name=name, at=at, completed=completed, timing=timing)) + '\n'
+
+        def simulate(events, *, finish=None, startup=9, timeout=3):
+            clock = [0.]
+            class Worker:
+                def communicate(self, timeout):
+                    target = clock[0] + timeout
+                    if finish is not None:
+                        target = min(finish, target)
+                    clock[0] = target
+                    out = ''.join(line for at, line in events if at <= target)
+                    if finish is not None and target == finish:
+                        return out, None
+                    raise subprocess.TimeoutExpired('synthetic fixture', timeout, output=out.encode())
+
+            def kill():
+                stopped.append(clock[0])
+                return ''.join(line for at, line in events if at <= clock[0])
+
+            stopped, display = [], io.StringIO()
+            with patch.object(plan_benchmark, 'perf_counter', side_effect=lambda: clock[0]), redirect_stderr(display):
+                output, failure = plan_benchmark.wait_for_trial(
+                    Worker(), kill, started=0, startup_timeout=startup, timeout=timeout, label='Trial 1/2 MP serial')
+            return output, failure, stopped, display.getvalue()
+
+        setup = phase('Creating the synthetic model and checking kernels', at=1)
+        warm = phase('Running warm-up', at=4, completed=0)
+        ready = phase('Measuring update 1/2', at=8, completed=1, timing=True)
+        complete = phase('Finished trial', at=10, completed=3)
+        output, failure, stopped, display = simulate([(1,setup),(4,warm),(8,ready),(10,complete)], finish=10)
+        self.assertIsNone(failure)
+        self.assertFalse(stopped)
+        self.assertIn('Finished trial', output)
+        self.assertIn('Plan | Trial 1/2 MP serial: Running warm-up', display)
+        self.assertIn('0/3 updates', display)
+        self.assertIn('3/3 updates', display)
+
+        _, failure, stopped, display = simulate([(1,setup),(4,warm),(8,ready)])
+        self.assertEqual(stopped, [11])
+        self.assertEqual(failure['timeout_phase'], 'measurement')
+        self.assertEqual(failure['last_stage'], 'Measuring update 1/2')
+        self.assertNotIn('100%', display)
+
+        _, failure, stopped, display = simulate([(1,setup),(4,warm)])
+        self.assertEqual(stopped, [9])
+        self.assertEqual(failure['timeout_phase'], 'startup')
+        self.assertIn('startup/warm-up limit', failure['error'])
+        self.assertNotIn('100%', display)
+
+    def test_real_subprocess_phase_marker_survives_timeout_polling(self):
+        code = """
+import json, sys, time
+def phase(name, **kw):
+    print(sys.argv[1] + json.dumps(dict(name=name, at=time.perf_counter(), **kw)), flush=True)
+phase('Preparing test worker')
+time.sleep(1.0)
+phase('Measuring test update', timing=True, completed=1)
+time.sleep(0.05)
+phase('Done', completed=3)
+print('result-marker', flush=True)
+"""
+        from time import perf_counter
+        started = perf_counter()
+        proc = subprocess.Popen([sys.executable, '-c', code, plan_benchmark.PHASE_MARKER],
+                                stdout=subprocess.PIPE, text=True)
+        buf = io.StringIO()
+        try:
+            with patch.object(plan_benchmark, 'POLL_SECONDS', .1), redirect_stderr(buf):
+                output, failure = plan_benchmark.wait_for_trial(
+                    proc, lambda: (proc.kill(), proc.communicate()[0])[1],
+                    started=started, startup_timeout=5, timeout=.75, label='Trial fixture')
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+        self.assertIsNone(failure)
+        self.assertIn('result-marker', output)
+        self.assertIn('Preparing test worker', buf.getvalue())
+        self.assertIn('3/3 updates', buf.getvalue())
+
+    def test_plan_bounds_benchmark_deadlines(self):
+        for flag in ('--benchmark-startup-timeout', '--benchmark-timeout'):
+            err = io.StringIO()
+            with self.subTest(flag=flag), redirect_stderr(err), self.assertRaises(SystemExit):
+                cli.main(['plan', flag, '0'])
+            self.assertIn('at least one second', err.getvalue())
+
     def test_t4_dual_goes_to_split_not_ddp(self):
         t4 = [card(0, 13.9, False, 'Tesla T4'), card(1, 14.2, False, 'Tesla T4')]
         for goal in ('fit', 'throughput'):

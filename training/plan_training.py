@@ -252,13 +252,17 @@ def compare_split_modes(args, selected, candidates, budget, count):
     print('Comparing supported split layouts with short synthetic training trials...', file=sys.stderr, flush=True)
     reports = []
     passing = []
-    for layout in profiles:
+    startup_timeout = getattr(args, 'benchmark_startup_timeout', plan_benchmark.STARTUP_TIMEOUT)
+    measurement_timeout = getattr(args, 'benchmark_timeout', plan_benchmark.TIMEOUT)
+    for position, layout in enumerate(profiles, 1):
         indices = tuple(g.index for g in layout.cards)
         visible = selected_visibility(indices, count, os.environ.get('CUDA_VISIBLE_DEVICES'))
         payload = dict(stage=args.stage, model=args.model, config=budget['config'], parameters=budget['parameters'],
                        architecture=args.architecture, optimizer=args.optimizer, max_length=args.max_length,
                        batch_size=args.batch_size, mode=layout.mode, mixed_precision=layout.mixed_precision,
-                       tf32=layout.tf32, mp_pipeline=layout.mp_pipeline)
+                       tf32=layout.tf32, mp_pipeline=layout.mp_pipeline, startup_timeout=startup_timeout,
+                       measurement_timeout=measurement_timeout,
+                       trial_label=f'Trial {position}/{len(profiles)} {option_name(layout.mode, layout.mp_pipeline)}')
         if getattr(args, 'mtp', False):
             payload.update(mtp_depth=args.mtp_depth, mtp_weight=args.mtp_weight)
         timing = plan_benchmark.worker_command(layout, visible, payload=payload)
@@ -267,7 +271,8 @@ def compare_split_modes(args, selected, candidates, budget, count):
         if timing['status'] == 'passed':
             passing.append((layout, timing['tokens_per_second']))
     comparison = dict(runs=reports, warmup_steps=plan_benchmark.WARMUP, timed_steps=plan_benchmark.SAMPLES,
-                      microbatches_per_step=plan_benchmark.MICROBATCHES, per_layout_timeout=plan_benchmark.TIMEOUT)
+                      microbatches_per_step=plan_benchmark.MICROBATCHES, startup_timeout=startup_timeout,
+                      measurement_timeout=measurement_timeout, per_layout_timeout=startup_timeout + measurement_timeout)
     if not passing:
         return None, dict(comparison, decision='failed')
     if len(passing) == 1:
@@ -392,7 +397,8 @@ def layout_options(args, candidates, selected, comparison, *, nccl, cards):
         elif key in tested:
             trial = tested[key]
             if trial['status'] != 'passed':
-                row.update(status='trial_failed', trial_status=trial['status'], reason=trial.get('error', trial['status']))
+                row.update(status='trial_failed', trial_status=trial['status'], timeout_phase=trial.get('timeout_phase'),
+                           reason=trial.get('error', trial['status']))
             else:
                 winner = tested.get((selected.mode, selected.mp_pipeline)) if selected else None
                 if winner and trial['tokens_per_second'] >= .95 * winner['tokens_per_second']:
@@ -607,6 +613,9 @@ def print_other_options(result):
             why = {'oom': 'trial VRAM OOM', 'host_oom': 'trial RAM OOM', 'timeout': 'trial timed out',
                    'nonfinite': 'non-finite trial', 'terminated': 'worker killed',
                    'skipped': 'trial skipped'}.get(option.get('trial_status'), 'trial failed')
+            if option.get('trial_status') == 'timeout':
+                why = {'startup': 'setup/warm-up timed out', 'measurement': 'measurement timed out'}.get(
+                    option.get('timeout_phase'), why)
         else:
             why = statuses.get(status, option['reason'])
         groups.setdefault(why, []).append(option_name(option['mode'], option['mp_pipeline']))
@@ -745,11 +754,18 @@ def main(argv=None):
                         help='exact output path, must not exist; omit for first free runs/<stage>-01, -02, etc.')
     parser.add_argument('--no-benchmark', action='store_true',
                         help='use VRAM estimates only; skip synthetic split-layout trials')
+    from .plan_benchmark import STARTUP_TIMEOUT, TIMEOUT
+    parser.add_argument('--benchmark-startup-timeout', type=int, default=STARTUP_TIMEOUT, metavar='SECONDS',
+                        help=f'per-layout setup and warm-up limit (default: {STARTUP_TIMEOUT}s)')
+    parser.add_argument('--benchmark-timeout', type=int, default=TIMEOUT, metavar='SECONDS',
+                        help=f'per-layout timed updates limit, after warm-up (default: {TIMEOUT}s)')
     display = parser.add_mutually_exclusive_group()
     display.add_argument('--details', action='store_true', help='show per-GPU estimates and notes after the summary')
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
     mtp_config.check_args(parser, args)
+    if args.benchmark_startup_timeout < 1 or args.benchmark_timeout < 1:
+        parser.error('benchmark timeout settings must be at least one second')
     if args.mtp and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):
         parser.error('MTP can use serial MP, DDP or FSDP2, not --parallelism mp-pipeline')
     if args.parallelism is not None and args.mp_pipeline is not None:

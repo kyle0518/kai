@@ -17,14 +17,20 @@ import traceback
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from .progress_style import ProgressStyle
+
 MARKER = 'LAI_PLAN_BENCHMARK '
 ERROR_MARKER = 'LAI_PLAN_BENCHMARK_ERROR '
+PHASE_MARKER = 'LAI_PLAN_BENCHMARK_PHASE '
 DETAIL_LINES = 6
 DETAIL_CHARS = 1280
 ANSI = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))')
 TOKEN = re.compile(r'\b(?:hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,})\b')
 PYTHON_ERROR = re.compile(r'\b(?:[\w.]*Error|[\w.]*Exception|SystemExit):')
+STARTUP_TIMEOUT = 300
 TIMEOUT = 120
+POLL_SECONDS = 2
+HEARTBEAT_SECONDS = 30
 WARMUP = 1
 SAMPLES = 2
 MICROBATCHES = 2
@@ -104,7 +110,7 @@ def worker_detail(output):
         return ''
     diagnostics = []
     seen = set()
-    lines = output.splitlines()
+    lines = [line for line in output.splitlines() if PHASE_MARKER not in line]
     for line in lines:
         if ERROR_MARKER not in line:
             continue
@@ -136,7 +142,99 @@ def failed_trial(status, error, output=''):
     return result
 
 
-def worker_command(layout, visible, *, payload, timeout=TIMEOUT):
+def worker_phases(output):
+    if isinstance(output, bytes):
+        output = output.decode(errors='replace')
+    for line in (output or '').splitlines():
+        _, marker, data = line.partition(PHASE_MARKER)
+        if not marker:
+            continue
+        try:
+            item = json.loads(data)
+        except ValueError:
+            continue
+        if not isinstance(item, dict) or not isinstance(item.get('name'), str):
+            continue
+        yield item
+
+
+def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, label=None):
+    # Popen.communicate can be retried after TimeoutExpired without losing the
+    # captured output. The worker and parent share the system monotonic clock.
+    startup_deadline = started + startup_timeout
+    deadline = startup_deadline
+    measuring = False
+    current = None
+    last_printed = None
+    last_notice = started
+    style = ProgressStyle(sys.stderr) if label else None
+
+    def progress(now, *, final=False):
+        nonlocal last_notice, last_printed
+        name = bounded_detail(current['name']) if current else 'Waiting for the worker to start'
+        done = current.get('completed') if current else None
+        key = name, done
+        if not label or (final and done != WARMUP + SAMPLES):
+            return
+        if key == last_printed and (final or now - last_notice < HEARTBEAT_SECONDS):
+            return
+        total = WARMUP + SAMPLES
+        suffix = ''
+        if type(done) is int and 0 <= done <= total:
+            _, bar = style.bar(done / total)
+            suffix = f' [{bar}] {style.counter(done / total, done, total, "updates")}'
+        if key == last_printed:
+            at = current.get('at') if current else None
+            since = at if type(at) in (int, float) and started <= at <= now else started
+            suffix += f' ({int(now - since)}s in this stage)'
+        print(f'Plan | {label}: {name}{suffix}', file=sys.stderr, flush=True)
+        last_printed = key
+        last_notice = now
+
+    while True:
+        try:
+            output, _ = worker.communicate(timeout=max(0, min(POLL_SECONDS, deadline - perf_counter())))
+        except subprocess.TimeoutExpired as error:
+            now = perf_counter()
+            for item in worker_phases(error.output):
+                current = item
+                stamp = item.get('at')
+                if (not measuring and item.get('timing') is True and type(stamp) in (int, float)
+                        and started <= stamp <= min(now, startup_deadline)):
+                    measuring = True
+                    deadline = stamp + timeout
+            if now >= deadline:
+                output = stop_worker() or error.output
+                # stdout may have advanced during cleanup; timeout_phase still
+                # names the deadline in force when the stop decision was made.
+                final = list(worker_phases(output))
+                if final:
+                    current = final[-1]
+                name = bounded_detail(current['name']) if current else None
+                which = 'measurement' if measuring else 'startup/warm-up'
+                seconds = timeout if measuring else startup_timeout
+                message = f'Exceeded the {seconds:g}s {which} limit.'
+                if name:
+                    message += f' Last reported stage: {name}.'
+                return None, dict(failed_trial('timeout', message, output),
+                                  timeout_phase='measurement' if measuring else 'startup',
+                                  last_stage=name)
+            progress(now)
+        except BaseException:
+            # A cancelled plan must not leave orphan torchrun ranks using the GPUs.
+            stop_worker()
+            raise
+        else:
+            final = list(worker_phases(output))
+            if final:
+                current = final[-1]
+                progress(perf_counter(), final=True)
+            return output, None
+
+
+def worker_command(layout, visible, *, payload, timeout=None, startup_timeout=None):
+    timeout = payload.get('measurement_timeout', TIMEOUT) if timeout is None else timeout
+    startup_timeout = payload.get('startup_timeout', STARTUP_TIMEOUT) if startup_timeout is None else startup_timeout
     ranks = len(layout.cards) if layout.mode == 'fsdp2' else 1
     # The planner has already gated this layout on VRAM. Linux free-page counts
     # omit reclaimable memory and are not a reliable reason to skip a CUDA trial.
@@ -154,6 +252,7 @@ def worker_command(layout, visible, *, payload, timeout=TIMEOUT):
     else:
         child += ['-m']
     child += ['training.plan_benchmark', json.dumps(payload, separators=(',', ':'))]
+    started = perf_counter()
     try:
         worker = subprocess.Popen(child, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, start_new_session=True)
@@ -166,17 +265,15 @@ def worker_command(layout, visible, *, payload, timeout=TIMEOUT):
             os.killpg(worker.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        return worker.communicate()[0]
+        try:
+            return worker.communicate(timeout=5)[0]
+        except subprocess.TimeoutExpired as error:
+            return error.output
 
-    try:
-        output, _ = worker.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as error:
-        output = stop_worker() or error.output
-        return failed_trial('timeout', f'Exceeded the {timeout}s per-layout trial limit.', output)
-    except BaseException:
-        # A cancelled plan must not leave orphan torchrun ranks using the GPUs.
-        stop_worker()
-        raise
+    output, failure = wait_for_trial(worker, stop_worker, started=started, startup_timeout=startup_timeout,
+                                     timeout=timeout, label=payload.get('trial_label'))
+    if failure is not None:
+        return failure
     for line in reversed(output.splitlines()):
         if worker.returncode == 0 and line.startswith(MARKER):
             try:
@@ -214,7 +311,7 @@ def random_model(config, dtype, attention_backend):
     return model
 
 
-def train_trial(payload, *, phase=lambda _name: None):
+def train_trial(payload, *, phase=lambda _name, **_state: None):
     phase('Importing the worker dependencies')
     import torch
     from transformers import Qwen3_5TextConfig
@@ -270,13 +367,16 @@ def train_trial(payload, *, phase=lambda _name: None):
         scaler = torch.amp.GradScaler('cuda', enabled=(dtype == torch.float16))
         times = []
         for step in range(WARMUP + SAMPLES):
-            phase('Running warm-up update' if step < WARMUP else f'Measuring update {step - WARMUP + 1}')
+            if step < WARMUP:
+                phase('Running warm-up; the first run may compile kernels', completed=step)
             if group:
                 torch.cuda.synchronize(device)
                 torch.distributed.barrier(device_ids=[group.local])
             else:
                 for i in range(2):
                     torch.cuda.synchronize(i)
+            if step >= WARMUP:
+                phase(f'Measuring update {step - WARMUP + 1}/{SAMPLES}', completed=step, timing=step == WARMUP)
             start = perf_counter()
             rows = list(train.batches(examples, count)) if group else examples
             train.update(model, optimizer, scaler, rows, count, 0, device, parallel=parallel)
@@ -290,17 +390,22 @@ def train_trial(payload, *, phase=lambda _name: None):
             if step >= WARMUP:
                 times.append(elapsed)
         if group is None or group.rank == 0:
+            phase('Finished trial', completed=WARMUP + SAMPLES)
             print(MARKER + json.dumps(dict(step_seconds=times, tokens_per_step=tokens)), flush=True)
 
 
 def worker_main(raw):
     current_phase = 'Parsing worker arguments'
 
-    def phase(name):
+    def phase(name, *, completed=None, timing=False):
         nonlocal current_phase
         current_phase = name
+        if os.environ.get('RANK', '0') == '0':
+            print(PHASE_MARKER + json.dumps(dict(name=name, completed=completed, timing=timing,
+                                                 at=perf_counter())), flush=True)
 
     try:
+        phase(current_phase)
         train_trial(json.loads(raw), phase=phase)
     except Exception as error:
         try:
