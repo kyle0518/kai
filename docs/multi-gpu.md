@@ -24,6 +24,14 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 - The DDP batch per update is GPUs × per-GPU batch × accumulation steps. The example uses two GPUs with eight accumulation steps each to match one GPU with 16.
 - In `run.json`, layer splitting records `signature.placement=cuda-two-gpu-layer-split-v1`. DDP records `hardware.backend=nccl` and `signature.world_size`; `metrics.jsonl` also reports per-GPU peaks. Only rank 0 saves checkpoints. For an exact resume, keep the same mode and number of GPUs.
 
+
+<a id="plan-before-training"></a>
+## Plan before training
+
+Run `./lai plan cpt --data data/cpt --max-length 128` for a fresh full-weight run. The planner prefers one GPU when it fits comfortably, uses a two-GPU layer split when that offers more room, and may select FSDP2 with an explicitly chosen AdamW optimizer. Add `--goal throughput` to also consider DDP. It reads current free memory, not advertised card capacity. Memory floors plus a reserve are heuristics, not measured activation or communication cost; verify at the intended context length. If the estimate cannot rule in a layout, the tool reports a blocker rather than emitting a command. Use `--json` for scripts.
+
+The default [Qwen3.5-2B-Base text dimensions](https://huggingface.co/Qwen/Qwen3.5-2B-Base/blob/b1485b2fa6dfa1287294f269f5fb618e03d52d7c/config.json) are bundled for offline planning. Other compatible Qwen3.5 IDs may download only the model config for the given revision, or use a local snapshot. The planner emits a **fresh CPT/SFT** command; it does not infer a layout for older checkpoints, TPU or adapter runs. For SFT, use a small prepared validation set for the first trial; the trainer still runs validation.
+
 ## FSDP2: shard weights, gradients and optimizer state
 
 [PyTorch FSDP2](https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html) uses per-parameter shards. It all-gathers each active layer for computation and reduce-scatters the gradients. This saves persistent GPU memory but costs communication; it is not necessarily faster than DDP or the two-GPU layer split.

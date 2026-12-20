@@ -68,17 +68,17 @@ export WANDB_PROJECT=lai-training  # PROJECT
   --license '換成你的資料來源、版本和訓練許可'
 ```
 
-### 3. 啟動訓練：LoopRes
+### 3. 先用工具看建議，再開始 LoopRes 訓練
 
-用固定版本的 Qwen3.5-2B-Base 啟動 Lai 的全量正文續訓（CPT）。下面用單卡跑一輪；若上面已設好 `HF_CHECKPOINT_REPO`，完訓後會自動備份 checkpoint。
+把上一步切好的資料路徑交給工具。它會讀取實際可見的 CUDA GPU 和剩餘顯存，列出一個推薦模式，再印出可直接複製的一步測試指令。預設為固定版 Qwen3.5-2B-Base、LoopRes 和 Adafactor；規劃階段不讀語料、不下載模型權重，也不啟動訓練。
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
-  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
-  --architecture loopres --data data/cpt --output runs/cpt-01 --epochs 1
+./lai plan cpt --data data/cpt --max-length 128
 ```
 
-先選對多卡模式：Kaggle T4 ×2 這類單卡放不下的情況，優先用 `--split-model`；每張卡都放得下一份完整模型，再用 `--nproc 2` 開 DDP。要切權重、梯度和優化器狀態，改用 `--nproc 2 --fsdp2`。[指令與取捨](docs/multi-gpu.zh-TW.md)。
+先原樣執行它印出的指令。這一步用新目錄存檔，不上傳 Hugging Face，也不開 W&B。看到 `summary.json` 的 `step: 1` 後，**用正式要跑的長度再規劃、再測一步**（預設 2048）。正式跑時換一個新的 `--output`，拿掉 `--max-steps 1`、`--gradient-accumulation 1` 和 `--validation-windows 2` 即恢復預設。要啟用備份或監控，再各自拿掉測試用的停用旗標。
+
+若每卡都放得下模型、目標是加速，可加 `--goal throughput` 讓工具考慮 DDP。工具不會偷偷換優化器，也不會自動開 CPU offload。見[建議是怎麼選的](docs/multi-gpu.zh-TW.md#plan-before-training)。
 
 | 常用參數 | 預設值 | 怎麼改 |
 | --- | --- | --- |

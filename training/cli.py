@@ -9,6 +9,7 @@ STAGES = ('cpt', 'sft', 'rl', 'qat')
 COMMANDS = {
     'setup': 'install pinned training dependencies without replacing the installed PyTorch',
     'doctor': 'check imports, CUDA visibility, memory and a small backward pass',
+    'plan': 'recommend a GPU layout before starting full CPT or SFT',
     'clean': 'clean your TXT folder: clean --input TXT_DIR --output JSONL',
     'prepare': 'prepare or verify a split: prepare {cpt,sft,rl,qat} [options]',
     'smoke': 'run one full dense SFT update using synthetic examples',
@@ -85,6 +86,9 @@ def main(argv=None, *, started=None):
     if command in ('setup', 'doctor'):
         from . import container_runtime
         return getattr(container_runtime, command)(tail)
+    if command == 'plan':
+        from . import plan_training
+        return plan_training.main(tail)
     if command == 'upload-checkpoint':
         from .timebox import retry
         return retry(tail)

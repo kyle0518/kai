@@ -68,17 +68,17 @@ Split the cleaned corpus. Replace the `--license` example with your data’s act
   --license 'replace with your source, version and training permission'
 ```
 
-### 3. Start training with LoopRes
+### 3. Check your GPU and start LoopRes training
 
-Start Lai’s full-weight continued pretraining (CPT) from the pinned Qwen3.5-2B-Base. This runs one epoch on a single GPU. If you set `HF_CHECKPOINT_REPO` above, Lai will back up the checkpoint when training finishes.
+Run the planner against your prepared data path. It checks the CUDA GPUs that are actually visible and their free memory, then prints one recommended layout and a command for a one-update smoke test. The default is the pinned Qwen3.5-2B-Base with LoopRes and Adafactor. Planning does not open your data, download model weights, or start training.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B-Base \
-  --revision b1485b2fa6dfa1287294f269f5fb618e03d52d7c \
-  --architecture loopres --data data/cpt --output runs/cpt-01 --epochs 1
+./lai plan cpt --data data/cpt --max-length 128
 ```
 
-Choose the GPU mode before a long run. Use `--split-model` for two GPUs that cannot hold a copy each (such as Kaggle T4 ×2); use `--nproc 2` for standard DDP when each GPU can hold a full copy. For native weight, gradient and optimizer sharding, use `--nproc 2 --fsdp2`. [Commands and tradeoffs](docs/multi-gpu.md).
+Run the printed command as-is for the first trial. It uses a new output directory and disables Hugging Face uploads and W&B. Once `summary.json` shows `step: 1`, set the context length you intend to use and **run the planner again at that length** (the default is 2048). Try the new smoke command before a long run. For the full run, choose a new `--output` and remove `--max-steps 1`, `--gradient-accumulation 1`, and `--validation-windows 2` to restore the normal defaults. Remove the upload or monitoring opt-outs only if you want those services enabled.
+
+Add `--goal throughput` to have the planner consider DDP when each GPU can hold a full replica. It does not change your optimizer or select CPU offload. See [how the planner picks a layout](docs/multi-gpu.md#plan-before-training).
 
 | Option | Default | How to change it |
 | --- | --- | --- |

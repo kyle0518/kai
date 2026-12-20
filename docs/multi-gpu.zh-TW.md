@@ -24,6 +24,14 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 - DDP 的每次更新批次是卡數 × 每卡 batch × 累積步數。上面用 2 卡各累積 8 次，對齊單卡累積 16 次。
 - 在 `run.json` 中，分層記錄為 `signature.placement=cuda-two-gpu-layer-split-v1`；DDP 記錄 `hardware.backend=nccl` 和 `signature.world_size`。`metrics.jsonl` 有每卡峰值；只有 rank 0 存 checkpoint。要精確續跑，保留原本的訓練模式和卡數。
 
+
+<a id="plan-before-training"></a>
+## 開訓前先用工具看建議
+
+新開全量訓練可先跑 `./lai plan cpt --data data/cpt --max-length 128`。單卡有餘裕就優先用一張；雙卡分層比較合適才用分層；只有明確選 AdamW 時才考慮 FSDP2。加 `--goal throughput` 才會另外考慮 DDP。工具看的是**當下剩餘**顯存，不是卡的標稱容量。估算下限和預留空間不是實測的激活或通訊用量，要用正式的長度做一步驗證。沒有配置通過估算時，工具只報原因，不會印訓練指令。程式可用 `--json` 讀取。
+
+預設的 [Qwen3.5-2B-Base 文字模型尺寸](https://huggingface.co/Qwen/Qwen3.5-2B-Base/blob/b1485b2fa6dfa1287294f269f5fb618e03d52d7c/config.json) 隨 Lai 提供，可離線規劃。其他相容的 Qwen3.5 可以指定版本只讀模型設定，或用本機目錄。工具只給**新開全量 CPT/SFT**的指令，不替舊 checkpoint、TPU 或 adapter 重新選模式。SFT 仍會跑驗證，初測請用較小的已準備驗證集。
+
 ## FSDP2：拆權重、梯度和優化器狀態
 
 [PyTorch FSDP2](https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html) 會在需要某一層時才聚合該層權重，反傳後把梯度還原成各卡的分片。平時每張卡只保留自己的分片，換來較低的常駐顯存；逐層通訊有成本，不一定比 DDP 或雙卡分層快。

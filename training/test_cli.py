@@ -31,7 +31,7 @@ class EntryTests(unittest.TestCase):
         return result
 
     def test_help_and_input_contract(self):
-        for command in ('setup', 'doctor', 'smoke', 'clean', 'eval', 'export'):
+        for command in ('setup', 'doctor', 'plan', 'smoke', 'clean', 'eval', 'export'):
             self.command(command, '--help')
         for stage in cli.STAGES:
             self.assertIn('--data', self.command('train', stage, '--help').stdout)
