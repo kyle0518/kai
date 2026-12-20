@@ -59,6 +59,24 @@ source .venv/bin/activate && ./lai doctor
 
 看到 `GPU environment checks passed` 再繼續。若要驗證 Gated DeltaNet 加速核心也能實際運作，用 `./lai doctor --require-gdn-kernels`。換終端機後只需重新啟用 `.venv`，不用重裝。
 
+#### 選用：備份訓練進度與記錄指標
+
+**Hugging Face 備份。** 先建立私人模型 repo，在要執行訓練的終端機用有寫入權限的 token 登入，再指定備份位置：
+
+```bash
+hf auth login
+export HF_CHECKPOINT_REPO=YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO
+```
+
+**Weights & Biases 訓練指標。** 啟用 `.venv` 後，安裝選用套件、登入，並指定要接收訓練指標的專案：
+
+```bash
+uv pip install -r training/requirements-wandb.txt
+wandb login
+export WANDB_PROJECT=YOUR_PROJECT
+# 團隊專案可加：export WANDB_ENTITY=YOUR_TEAM
+```
+
 ### 2. 準備資料
 
 從至少兩個不同來源的 UTF-8 文章或書籍開始，每篇一個檔名不重複的 `.txt`。把下面的路徑換成放原文的資料夾：

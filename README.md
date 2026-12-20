@@ -59,6 +59,24 @@ source .venv/bin/activate && ./lai doctor
 
 Continue after `GPU environment checks passed`. To require working Gated DeltaNet acceleration, use `./lai doctor --require-gdn-kernels`. In a new terminal, activate `.venv` again; no reinstall is needed.
 
+#### Optional: checkpoint backups and training metrics
+
+**Hugging Face backups.** Create a private model repo. In the same terminal you use for training, sign in with a token that has write access and set the repo as the backup destination:
+
+```bash
+hf auth login
+export HF_CHECKPOINT_REPO=YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO
+```
+
+**Weights & Biases metrics.** With `.venv` active, install the optional dependency, sign in, and set the project that should receive your training metrics:
+
+```bash
+uv pip install -r training/requirements-wandb.txt
+wandb login
+export WANDB_PROJECT=YOUR_PROJECT
+# For a team project, optionally set: export WANDB_ENTITY=YOUR_TEAM
+```
+
 ### 2. Prepare data
 
 Start with UTF-8 articles or books from at least two independent sources, with one uniquely named `.txt` file per document. Replace the input path with your TXT folder:
