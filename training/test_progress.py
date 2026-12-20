@@ -149,10 +149,10 @@ class ProgressTests(unittest.TestCase):
             with patch.object(kaggle_job, 'execute', side_effect=lambda argv, env: calls.append(argv)):
                 with self.assertRaisesRegex(RuntimeError, 'expected outputs'):
                     kaggle_job.train_job('/usr/bin/python3', cfg, self.run / 'data', self.run, {})
-            self.assertEqual([cmd[1:4] for cmd in calls],
-                             [['-m', 'training.progress', stage], ['-m', 'training.progress', stage]])
-            self.assertIn('--dry-run', calls[0])
-            self.assertEqual(calls[1][-2:], ['--output', self.run / 'train'])
+            # Hosted runs validate data in the real trainer rather than scanning and tokenizing it twice.
+            self.assertEqual([cmd[1:4] for cmd in calls], [['-m', 'training.progress', stage]])
+            self.assertNotIn('--dry-run', calls[0])
+            self.assertEqual(calls[0][-2:], ['--output', self.run / 'train'])
 
     def test_miscellaneous_stdout_passes_through_in_order(self):
         out = FakeTerminal()
