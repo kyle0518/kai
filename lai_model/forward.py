@@ -18,15 +18,17 @@ from torch import nn
 
 
 class CachelessBackbone(nn.Module):
-    """Run stock layers across placement boundaries, with optional PLE."""
+    """Run custom visits; only single-device PLE opts in to Dense caching."""
 
     def __init__(self, dense):
         super().__init__()
         self.config = dense.config
+        self.training = dense.training
         self.embed_tokens = dense.embed_tokens
         self.layers = dense.layers
         self.norm = dense.norm
         self.rotary_emb = dense.rotary_emb
+        self._cache_owner = object()
 
     def forward(self, input_ids=None, attention_mask=None, position_ids=None,
                 cache=None, inputs_embeds=None, use_cache=None, **kwargs):
@@ -37,7 +39,7 @@ class CachelessBackbone(nn.Module):
             raise ValueError(self.hidden_dump_error)
         hidden, rotary, masks, positions = self.prepare_decoder(
             input_ids, attention_mask, position_ids, inputs_embeds, cache)
-        values = self._ple_values(input_ids, attention_mask, positions)
+        values = self._ple_values(input_ids, attention_mask, positions, cache)
         hidden = self.run_decoder(hidden, (rotary, masks, positions), kwargs, cache, values)
         hidden = self.norm(hidden.to(self.norm.weight.device))
         return BaseModelOutputWithPast(last_hidden_state=hidden, cache=cache)
@@ -46,8 +48,33 @@ class CachelessBackbone(nn.Module):
 
     def decode_cache(self, cache, legacy, use_cache):
         if cache is not None or legacy is not None or use_cache:
-            raise ValueError('Cacheless backbone requires use_cache=False; cached decoding is not implemented')
+            if not hasattr(self, 'lai_ple'):
+                raise ValueError('Layer-split backbone requires use_cache=False')
+            from .loop_cache import LaiCache
+
+            return self._request_cache(cache, legacy, use_cache, LaiCache)
         return None
+
+    def _request_cache(self, cache, legacy, use_cache, cache_type):
+        from transformers.cache_utils import DynamicCache
+
+        if legacy is not None:
+            if cache is not None:
+                raise ValueError('Specify only one generation cache')
+            cache = legacy
+        if cache is None and not use_cache:
+            return None
+        if self.training or torch.is_grad_enabled() or use_cache is False:
+            raise ValueError('Cached Lai decoding requires eval mode, use_cache=True, and gradients disabled')
+        if cache is None or (type(cache) is DynamicCache and not cache.offloading
+                             and not getattr(cache, '_is_user_defined', False)
+                             and not any(getattr(layer, 'is_initialized', False)
+                                         or any(getattr(layer, 'has_previous_state', {}).values())
+                                         for layer in cache.layers)):
+            return cache_type(self)
+        if not isinstance(cache, cache_type) or cache.owner is not self._cache_owner:
+            raise ValueError('Lai requires a request-local cache from this model')
+        return cache
 
     def prepare_decoder(self, input_ids=None, attention_mask=None, position_ids=None,
                         inputs_embeds=None, cache=None):
@@ -81,9 +108,9 @@ class CachelessBackbone(nn.Module):
         visit = LayerVisits(self, state, kwargs, ple_values)
         return visit(hidden, 0, len(self.layers), cache)
 
-    def _ple_values(self, input_ids, attention_mask, positions):
+    def _ple_values(self, input_ids, attention_mask, positions, cache=None):
         memory = getattr(self, 'lai_ple', None)
-        return memory(input_ids, attention_mask, positions) if memory is not None else None
+        return memory(input_ids, attention_mask, positions, cache=cache) if memory is not None else None
 
     def _ple_after(self, hidden, layer, values):
         if values is not None and str(layer) in self.lai_ple.readers:

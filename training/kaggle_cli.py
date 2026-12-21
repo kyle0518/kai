@@ -26,7 +26,7 @@ ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTesla
 RUNTIME = (
     'training/timebox.py', 'training/arguments.py', 'training/precision.py', 'training/progress.py', 'training/progress_style.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/gpu_kernels.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/mp_pipeline.py', 'training/mp_dual.py', 'training/plan_memory.py', 'training/fsdp_optimizers.py', 'lai_model/mtp.py', 'lai_model/mtp_config.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
     'training/kaggle_job.py', 'training/model_flags.py', 'lai_model/architecture.py', 'lai_model/architecture_config.py', 'lai_model/loop_cache.py', 'lai_model/dual_loop.py', 'lai_model/gated_residual.py',
-    'lai_model/__init__.py', 'lai_model/forward.py', 'lai_model/ple_config.py', 'lai_model/ple.py',
+    'lai_model/__init__.py', 'lai_model/inference_ops.py', 'lai_model/_triton_gates.py', 'lai_model/generation.py', 'lai_model/forward.py', 'lai_model/ple_config.py', 'lai_model/ple.py',
     'training/prep_workers.py', 'training/prepared_output.py', 'training/data_cache.py', 'training/data_cache_compat.py', 'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
     'training/requirements-sft.txt', 'training/sft.py', 'training/train.py', 'training/sft_seed.json', 'training/zh_tw.py',
     'evaluation/engine.py', 'evaluation/grading.py', 'evaluation/profiles.py',

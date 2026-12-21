@@ -46,27 +46,35 @@ class Memory(nn.Module):
             valid = valid & (table[ids] == keys)
         return embedding(ids).masked_fill(~valid.unsqueeze(-1), 0)
 
-    def forward(self, input_ids, attention_mask=None, positions=None):
+    def forward(self, input_ids, attention_mask=None, positions=None, *, cache=None):
         if input_ids is None:
             raise ValueError('PLE requires input_ids for exact N-gram lookup')
         symbols = input_ids.to(self.keys_bigram.device)
-        valid = ~torch.isin(symbols, self.keys_excluded)
+        length = symbols.size(1)
+        valid = (~torch.isin(symbols, self.keys_excluded) if self.keys_excluded.numel()
+                 else torch.ones_like(symbols, dtype=torch.bool))
         if attention_mask is not None:
-            if not torch.is_tensor(attention_mask) or attention_mask.shape != input_ids.shape:
-                raise ValueError('PLE requires an ordinary input-shaped padding mask')
-            valid &= attention_mask.to(device=symbols.device, dtype=torch.bool)
+            if (not torch.is_tensor(attention_mask) or attention_mask.ndim != 2
+                    or attention_mask.size(0) != symbols.size(0)
+                    or (attention_mask.size(1) < length if cache is not None else attention_mask.size(1) != length)):
+                raise ValueError('PLE requires a 2D padding mask covering the current input')
+            valid &= attention_mask[:, -length:].to(device=symbols.device, dtype=torch.bool)
+        if positions is not None:
+            positions = positions.to(symbols.device)
+        if cache is not None:
+            symbols, valid, positions = cache.update_ple(symbols, valid, positions)
         prior = F.pad(symbols, (2, 0))
         ahead = F.pad(valid, (2, 0), value=False)
         joined = valid & ahead[:, 1:-1]
         if positions is not None:
-            positions = positions.to(symbols.device)
             increment = positions - F.pad(positions, (1, 0))[:, :-1]
             joined &= increment == 1
         third = joined & F.pad(joined, (1, 0), value=False)[:, :-1]
         key2 = (prior[:, 1:-1] << settings.TOKEN_BITS) | symbols
         key3 = (prior[:, :-2] << (2 * settings.TOKEN_BITS)) | key2
-        return torch.cat((self._rows(self.keys_bigram, key2, joined, self.bigram),
-                          self._rows(self.keys_trigram, key3, third, self.trigram)), dim=-1)
+        keep = slice(-length, None)
+        return torch.cat((self._rows(self.keys_bigram, key2[:, keep], joined[:, keep], self.bigram),
+                          self._rows(self.keys_trigram, key3[:, keep], third[:, keep], self.trigram)), dim=-1)
 
 
 def attach(model, index):
@@ -81,7 +89,8 @@ def attach(model, index):
     if not isinstance(decoder, CachelessBackbone):
         decoder = model.model = CachelessBackbone(decoder)
     weight = decoder.embed_tokens.weight
-    decoder.lai_ple = Memory(decoder.config.hidden_size, index, device=weight.device, dtype=weight.dtype)
+    decoder.lai_ple = Memory(decoder.config.hidden_size, index, device=weight.device,
+                             dtype=weight.dtype).train(decoder.training)
     model.config.use_cache = False
     if model.generation_config is not None:
         model.generation_config.use_cache = False

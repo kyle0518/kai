@@ -307,7 +307,7 @@ def inspect(folder, stage, model, revision, tokenizer, snapshots):
     if arch['architecture'] in RECURRENT and stage not in ('cpt', 'sft', 'eval'):
         raise ValueError('Loop supports full CPT/SFT and unquantized evaluation only; stock GGUF/QAT/RL is not supported')
     if sig.get('ple') and (stage not in ('cpt', 'sft', 'eval') or arch['architecture'] not in ('dense', 'dualloop')):
-        raise ValueError('PLE supports full Dense/Loop CPT/SFT and cache-free evaluation, not GGUF/QAT/RL')
+        raise ValueError('PLE supports full Dense/Loop CPT/SFT and unquantized evaluation, not GGUF/QAT/RL')
     if (summary['step'] <= summary['start_step'] or
             summary['checkpoint_sha256'] != prepare_sft.file_hash(folder / 'checkpoint.pt')):
         raise ValueError('Previous full run is incomplete or its checkpoint changed')

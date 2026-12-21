@@ -36,19 +36,24 @@ class Predictor(nn.Module):
         self.pre_fc_norm_embedding = Qwen3_5RMSNorm(hidden, eps=config.rms_norm_eps)
 
     def forward(self, hidden, embedding, attention_mask, rotary, hop):
+        # State after hop-1 and e_{t+hop} predict x_{t+hop+1}.
+        return self._predict(hidden, embedding, attention_mask, rotary, start=hop)
+
+    def draft(self, hidden, embedding, rotary, cache):
+        """Use the first pretrained MTP horizon with a request-local KV cache."""
+        return self._predict(hidden, embedding, None, rotary, start=cache.get_seq_length() + 1, cache=cache)
+
+    def _predict(self, hidden, embedding, attention_mask, rotary, *, start, cache=None):
         from transformers.masking_utils import create_causal_mask
 
-        # State after hop-1 plus the teacher-forced embedding e_{t+hop}
-        # predicts x_{t+hop+1}; no input can see its own target.
         x = self.fc(torch.cat([self.pre_fc_norm_embedding(embedding),
                               self.pre_fc_norm_hidden(hidden)], dim=-1))
-        seq = x.size(1)
-        pos = torch.arange(hop, hop + seq, device=x.device).view(1, 1, -1).expand(4, x.size(0), -1)
+        pos = torch.arange(start, start + x.size(1), device=x.device).view(1, 1, -1).expand(4, x.size(0), -1)
         text_pos, rope_pos = pos[0], pos[1:]
         mask = create_causal_mask(config=self.config, inputs_embeds=x,
-                                  attention_mask=attention_mask, cache=None, position_ids=text_pos)
+                                  attention_mask=attention_mask, cache=cache, position_ids=text_pos)
         x = self.layers[0](x, position_embeddings=rotary(x, rope_pos),
-                           attention_mask=mask, position_ids=text_pos, cache=None, use_cache=False)
+                           attention_mask=mask, position_ids=text_pos, cache=cache, use_cache=cache is not None)
         return self.norm(x)
 
 
@@ -90,8 +95,8 @@ def attach(base, predictor, weight, depth):
     base.mtp = predictor
     base._lai_mtp_weight = weight
     base._lai_mtp_depth = depth
-    # Only Lai's explicit training objective calls the branch. Normal generation
-    # and evaluation keep the original next-token forward path.
+    # Keep ordinary next-token forward unchanged. Training invokes the extra
+    # loss explicitly; the optional speculative decoder uses Predictor.draft.
     base._lai_stock_forward = base.forward
     base.forward = MethodType(training_forward, base)
     return base

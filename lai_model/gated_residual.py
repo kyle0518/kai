@@ -4,6 +4,8 @@ from torch import nn
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer
 from transformers.utils.deprecation import deprecate_kwarg
 
+from . import inference_ops
+
 
 class ResidualGate(nn.Module):
     def __init__(self, reference):
@@ -12,6 +14,10 @@ class ResidualGate(nn.Module):
         self.bias = nn.Parameter(torch.zeros_like(reference, dtype=torch.float32))
 
     def forward(self, residual, normalized, update):
+        if not self.training:
+            fused = inference_ops.residual_gate(residual, normalized, update, self.gain, self.bias)
+            if fused is not None:
+                return fused
         # Score and write back in FP32; preserve the stock addition's result dtype.
         # Avoid rounding scale to BF16/FP16 before applying small learned updates.
         score = torch.addcmul(self.bias.float(), normalized.float(), self.gain.float())
@@ -43,8 +49,8 @@ def enable(decoder):
         raise ValueError('--gated-residual requires 24 stock Qwen3.5 decoder layers')
     for layer in layers:
         layer.__class__ = GatedQwen3_5DecoderLayer
-        layer.lai_attn_residual = ResidualGate(layer.input_layernorm.weight)
-        layer.lai_mlp_residual = ResidualGate(layer.post_attention_layernorm.weight)
+        layer.lai_attn_residual = ResidualGate(layer.input_layernorm.weight).train(layer.training)
+        layer.lai_mlp_residual = ResidualGate(layer.post_attention_layernorm.weight).train(layer.training)
 
 
 def parameter_names(params):

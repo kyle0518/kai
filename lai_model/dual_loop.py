@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from . import inference_ops
 from .forward import CachelessBackbone, LayerVisits
 from .architecture_config import DUAL_LOOP_CORES
 
@@ -20,6 +21,10 @@ class PassGate(nn.Module):
         self.eps = eps
 
     def forward(self, first, second):
+        if not self.training:
+            fused = inference_ops.loop_gate(first, second, self.gain, self.bias, self.eps)
+            if fused is not None:
+                return fused
         # FP32 subtraction and normalization, even under training autocast.
         # At initialization only the gates learn directly from the second pass;
         # both visits still use the same model parameters.
@@ -44,34 +49,14 @@ class DualLoopBackbone(CachelessBackbone):
         # Cache uses a different order than execution. Existing physical indices
         # are preserved for first visits; A2 is 24..27 and B2 is 28..31.
         self.cache_schedule = (*range(24), *self.cores[0], *self.cores[1])
-        self._cache_owner = object()
         w = self.embed_tokens.weight
         self.loop_gates = nn.ModuleList(PassGate(self.config.hidden_size, self.config.rms_norm_eps,
-                                                device=w.device, dtype=w.dtype) for _ in self.cores)
+                                                device=w.device, dtype=w.dtype) for _ in self.cores).train(self.training)
 
     def decode_cache(self, cache, legacy, use_cache):
-        if legacy is not None:
-            if cache is not None:
-                raise ValueError('Specify only one Loop cache')
-            cache = legacy
-        if cache is None and not use_cache:
-            return None
-        if hasattr(self, 'lai_ple'):
-            raise ValueError('Loop with PLE requires use_cache=False')
-        from transformers.cache_utils import DynamicCache
         from .loop_cache import DualLoopCache
 
-        if self.training or torch.is_grad_enabled() or use_cache is False:
-            raise ValueError('Loop cached decoding requires eval mode and gradients disabled')
-        if cache is None or (type(cache) is DynamicCache and not cache.offloading
-                             and not getattr(cache, '_is_user_defined', False)
-                             and not any(getattr(layer, 'is_initialized', False)
-                                         or any(getattr(layer, 'has_previous_state', {}).values())
-                                         for layer in cache.layers)):
-            return DualLoopCache(self)
-        if not isinstance(cache, DualLoopCache) or cache.owner is not self._cache_owner:
-            raise ValueError('Loop requires a request-local cache from this model')
-        return cache
+        return self._request_cache(cache, legacy, use_cache, DualLoopCache)
 
     def run_decoder(self, x, state, kwargs, cache, ple_values):
         return self._run_range(x, 0, len(self.layers), state, kwargs, cache, ple_values=ple_values)

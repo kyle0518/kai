@@ -41,6 +41,7 @@ class HFEngine:
         self.architecture = None
         self.variant = 'base'
         self.use_cache = getattr(args, 'use_cache', True)
+        self.use_mtp = getattr(args, 'mtp', False)
         self.tokenizer = qwen.load_tokenizer(args.model, args.revision)
         revision = self.revision = qwen.revision_for(args.model, args.revision)
         self.info = dict(weights=args.model, revision=revision, device=device, dtype=str(dtype),
@@ -54,8 +55,6 @@ class HFEngine:
             self.parent = full.inspect(self.full_run, 'eval', args.model, revision, self.tokenizer,
                                        self.info.get('snapshots', {}))
             self.architecture = self.parent['architecture']
-            if self.parent.get('ple'):
-                self.use_cache = False
             self.info.update(full_run=str(self.full_run), full_checkpoint=self.parent)
         if self.architecture:
             self.info['architecture'] = self.architecture
@@ -84,6 +83,15 @@ class HFEngine:
             from lai_model.architecture import apply_architecture
             cfg = {k: v for k, v in self.architecture.items() if k != 'version'}
             model = apply_architecture(model, **cfg)
+            if self.use_mtp:
+                from lai_model import mtp, mtp_config
+
+                saved = self.parent.get('mtp')
+                if saved:
+                    mtp.attach(model, mtp.Predictor(model.config).to(dtype=self.dtype),
+                               saved['weight'], saved['depth'])
+                else:
+                    mtp.enable(model, self.model_name, self.revision, mtp_config.DEFAULT_WEIGHT)
             full.initialize(model, self.full_run, self.parent)
         self.model = model.to(self.device).eval()
         self.variant = name
@@ -109,7 +117,14 @@ class HFEngine:
                 raise OverBudget(f"turn {i+1}: {n} + {req['max_tokens']} > {self.info['context']}")
             start = perf_counter()
             with torch.inference_mode():
-                output = self.model.generate(**inputs, generation_config=config)
+                if self.use_mtp and self.variant == 'full':
+                    from lai_model.generation import generate_mtp
+
+                    output = generate_mtp(self.model, inputs['input_ids'],
+                                          attention_mask=inputs.get('attention_mask'), max_new_tokens=req['max_tokens'],
+                                          eos_token_id=stops)
+                else:
+                    output = self.model.generate(**inputs, generation_config=config)
             ids = output[0, n:].tolist()
             stop = 'eos' if ids and ids[-1] in stops else 'limit'
             answer = tokenizer.decode(ids, skip_special_tokens=True).strip()
@@ -325,6 +340,8 @@ def main(argv=None):
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     parser.add_argument('--use-cache', action=argparse.BooleanOptionalAction, default=True,
                         help='use generation caches for both models (default: on)')
+    parser.add_argument('--mtp', action='store_true',
+                        help='verify MTP drafts for the Lai checkpoint (requires --full-run and generation cache)')
     parser.add_argument('--profile', choices=runner.SIZES, help='also run Lai Chat v0.3 per model')
     parser.add_argument('--max-new-tokens', type=int, default=96, help='diagnostics only, not Lai Chat')
     mode = parser.add_mutually_exclusive_group()
@@ -332,6 +349,8 @@ def main(argv=None):
     mode.add_argument('--report-only', action='store_true', help='recompute metrics after blind review')
     mode.add_argument('--dry-run', action='store_true', help='print counts without model or torch')
     args = parser.parse_args(argv)
+    if args.mtp and (not args.use_cache or not args.full_run):
+        parser.error('--mtp requires --full-run and generation cache')
     if args.max_new_tokens <= 0:
         parser.error('--max-new-tokens must be positive')
     if args.dry_run:

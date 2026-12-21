@@ -169,7 +169,7 @@ Lai adds four optional improvements to the Qwen3.5 text backbone. Add the flags 
   --loop --ple --gated-residual --lengths 128 512 --new-tokens 64 --repeats 3
 ```
 
-Training reports the percentage change in time per update and supervised tokens/s on matched synthetic batches. [Generation](docs/forward-speed.zh-TW.md) reports total generation time, generation tokens/s, and decode tokens/s. PLE currently disables the generation cache, so the comparison includes that cost. MTP is wired into training only.
+Training reports the percentage change in time per update and supervised tokens/s on matched synthetic batches. [Generation](docs/forward-speed.zh-TW.md) reports total generation time, generation tokens/s, and decode tokens/s. Both Dense and Loop support cached PLE decoding. Add `--mtp` to benchmark verified MTP drafts at batch size 1.
 
 For the implementation, start with [the transformer forward pass](lai_model/forward.py) or the [repository map](docs/codebase.md).
 

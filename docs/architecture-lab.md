@@ -37,4 +37,4 @@ The lookup uses the existing tokenizer and only counts training-split token tupl
   --ple --output runs/cpt-ple
 ```
 
-PLE stores its index in the checkpoint. Use the same groups for exact resume; a subsequent SFT stage can inherit the index. Evaluation restores the PLE branch and disables generation caches. CUDA two-GPU layer splitting uses serial MP with PLE. See [training stages](training-stages.md) and [MTP](mtp.md) for separate stage and accelerator constraints.
+PLE stores its index in the checkpoint. Use the same groups for exact resume; a subsequent SFT stage can inherit the index. Evaluation restores the PLE branch and keeps generation caches on by default. CUDA two-GPU layer splitting uses serial MP with PLE. See [training stages](training-stages.md) and [MTP](mtp.md) for separate stage and accelerator constraints.

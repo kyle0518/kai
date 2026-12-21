@@ -169,7 +169,7 @@ Lai 在 Qwen3.5 文字主幹上加了四項改進。把想用的參數加到 `./
   --loop --ple --gated-residual --lengths 128 512 --new-tokens 64 --repeats 3
 ```
 
-訓練用相同的合成批次，報告每步時間與有效監督 token/s 的百分比變化。[生成測速](docs/forward-speed.zh-TW.md)則比較總生成時間、整體 TPS 和解碼 TPS。PLE 目前會關閉生成快取，差距會包含這筆成本；MTP 目前只接到訓練。
+訓練用相同的合成批次，報告每步時間與有效監督 token/s 的百分比變化。[生成測速](docs/forward-speed.zh-TW.md)則比較總生成時間、整體 TPS 和解碼 TPS。Dense 和 Loop 都能用生成快取執行 PLE；加 `--mtp` 可測單序列的草稿驗證。
 
 想看各項功能接在模型的哪裡，從[前向流程](lai_model/forward.py)或[程式碼地圖](docs/codebase.zh-TW.md)開始。
 

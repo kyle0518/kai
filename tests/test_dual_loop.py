@@ -255,6 +255,18 @@ class DualLoopTests(unittest.TestCase):
         self.assertIn('Step time change:', result.stdout)
         self.assertIn('effective TPS change:', result.stdout)
 
+        generation = self.root / 'bench-generate-four.json'
+        result = self.invoke('bench-generate', '--model', source, '--device', 'cpu', '--cpu-threads', '1',
+                             '--loop', '--ple', '--gated-residual', '--mtp', '--lengths', '8', '--new-tokens', '5',
+                             '--warmup', '1', '--repeats', '1', '--json', generation)
+        report = json.loads(generation.read_text())
+        name = 'loop+ple+gated-residual+mtp'
+        self.assertEqual(report['variants'], ['dense', name])
+        self.assertEqual(report['mtp']['status'], 'measured')
+        self.assertTrue(report['results'][0][name]['use_cache'])
+        self.assertGreater(report['results'][0][name]['mtp']['proposed'], 0)
+        self.assertIn('verified MTP drafts:', result.stdout)
+
     def test_generation_cli_compares_only_stock_and_the_complete_selected_configuration(self):
         import math
         from lai_model import ple_config
@@ -274,14 +286,14 @@ class DualLoopTests(unittest.TestCase):
         self.assertNotIn('mtp', data['variants'])
         self.assertIn('Qwen3.5 (stock)', proc.stdout)
         self.assertIn('decode TPS', proc.stdout)
-        self.assertIn('not connected to generate()', proc.stdout)
+        self.assertIn('Add --mtp', proc.stdout)
         self.assertEqual([row['prompt_tokens'] for row in data['results']], [8, 12])
         self.assertNotIn('Loop (control)', proc.stdout)
         self.assertNotIn('Add Loop', proc.stdout)
         for row in data['results']:
             self.assertNotIn('loop', row)
             self.assertNotIn('loop+ple', row)
-            for name, cache in zip(names, (True, False), strict=True):
+            for name, cache in zip(names, (True, True), strict=True):
                 measurement = row[name]
                 self.assertIs(measurement['use_cache'], cache)
                 self.assertEqual(len(measurement['samples']), 2)
@@ -320,9 +332,9 @@ class DualLoopTests(unittest.TestCase):
 
     def test_generation_ple_and_residual_flags_are_independent_of_loop(self):
         for flags, variants, caches in (
-            (('--ple',), ['dense', 'dense+ple'], [True, False]),
+            (('--ple',), ['dense', 'dense+ple'], [True, True]),
             (('--gated-residual',), ['dense', 'dense+gated-residual'], [True, True]),
-            (('--ple', '--gated-residual'), ['dense', 'dense+ple+gated-residual'], [True, False]),
+            (('--ple', '--gated-residual'), ['dense', 'dense+ple+gated-residual'], [True, True]),
             (('--ple', '--no-dense-cache'), ['dense', 'dense+ple'], [False, False]),
         ):
             with self.subTest(flags=flags):

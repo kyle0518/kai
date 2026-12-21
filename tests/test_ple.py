@@ -84,8 +84,37 @@ class PLETests(unittest.TestCase):
                 expected = (['L3', 'PLE3', 'L11', 'L11', 'loop A', 'PLE11', 'L19', 'PLE19']
                             if variant == 'dualloop' else ['L3', 'PLE3', 'L11', 'PLE11', 'L19', 'PLE19'])
                 self.assertEqual(events, expected)
-                with self.assertRaisesRegex(ValueError, 'use_cache=False'):
+                with self.assertRaisesRegex(ValueError, 'requires eval mode'):
                     model(ids, use_cache=True)
+
+    def test_cached_ple_matches_nonzero_dense_and_loop_at_causal_boundaries(self):
+        for variant in ('dense', 'dualloop'):
+            with self.subTest(variant=variant), torch.no_grad():
+                model = qwen.load_model(str(self.source), dtype=torch.float32).eval()
+                apply_architecture(model, variant)
+                ple.attach(model, self.index())
+                for reader in model.model.lai_ple.readers.values():
+                    reader.gate.weight.normal_(0, 0.05)
+                    reader.writeback.weight.normal_(0, 0.05)
+                ids = torch.tensor([[0, 1, 2, 3, 4, 5], [1, 2, 0, 1, 2, 3]])
+                mask = (ids != 0).long()
+                positions = mask.cumsum(-1) - 1
+                uncached = model(ids, attention_mask=mask, position_ids=positions, use_cache=False).logits
+                pre = model(ids[:, :3], attention_mask=mask[:, :3], position_ids=positions[:, :3], use_cache=True)
+                mid = model(ids[:, 3:5], attention_mask=mask[:, :5], position_ids=positions[:, 3:5],
+                            use_cache=True, cache=pre.cache)
+                end = model(ids[:, 5:], attention_mask=mask, position_ids=positions[:, 5:],
+                            use_cache=True, cache=mid.cache)
+                # Fully masked padded queries have no defined prediction.
+                valid = mask.bool()
+                torch.testing.assert_close(torch.cat((pre.logits, mid.logits, end.logits), 1)[valid],
+                                           uncached[valid], atol=4e-5, rtol=2e-4)
+                self.assertEqual(end.cache.ple_tail[0].shape, (2, 2))
+                torch.testing.assert_close(end.cache.ple_tail[0], ids[:, -2:])
+                independent = model(ids[:, :3], attention_mask=mask[:, :3], position_ids=positions[:, :3],
+                                    use_cache=True)
+                torch.testing.assert_close(independent.logits, pre.logits)
+                self.assertIsNot(independent.cache, end.cache)
 
     def invoke(self, *args):
         result = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'lai'),
@@ -121,9 +150,11 @@ class PLETests(unittest.TestCase):
         engine = HFEngine(SimpleNamespace(model=str(self.source), revision=None,
                                           full_run=sft, device='cpu'))
         engine.select_experiment_variant('full')
-        self.assertFalse(engine.use_cache)
+        self.assertTrue(engine.use_cache)
         with torch.inference_mode():
-            actual = engine.model.generate(torch.tensor([[1, 5, 6, 7]]), use_cache=False, max_new_tokens=2)
+            ids = torch.tensor([[1, 5, 6, 7]])
+            actual = engine.model.generate(ids, use_cache=True, max_new_tokens=2)
+            torch.testing.assert_close(actual, engine.model.generate(ids, use_cache=False, max_new_tokens=2))
         self.assertEqual(actual.shape, (1, 6))
 
     def test_planner_meta_shape_and_kaggle_settings(self):

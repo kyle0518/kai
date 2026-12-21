@@ -24,4 +24,4 @@ s1   + x[t+2] 的 embedding ── 同一個 MTP ─> s2 ── LM head ──> 
 
 Checkpoint 會存訓練後的分支。跨階段用 `--init-full` 可切換開關或深度；前一階段沒用 MTP 時，從原廠權重載入分支。同階段 `--resume` 必須維持 MTP 版本、開關、深度、權重一致。若要精確接上 Lai 舊版單步 MTP，請用原本寫出 checkpoint 的程式版本；符合條件的跨階段移轉仍可用舊分支權重。
 
-目前一般生成和量化匯出仍只用主頭，這一版沒有接 speculative decoding；還沒有在正式 2B 訓練量到品質提升或速度。
+推論可選用 MTP 的第一步預測當草稿，與訓練深度無關。主模型驗證每個草稿；不採用時，會回復 KV、DeltaNet 和 PLE 快取。用 `./lai bench-generate --model Qwen/Qwen3.5-2B --mtp` 測速，或用 `./lai eval --full-run … --mtp` 評估已訓練 checkpoint。此路徑需要快取，支援無補齊的單序列 greedy decoding。實際速度取決於草稿接受率、核心實作與硬體；不更動量化匯出。

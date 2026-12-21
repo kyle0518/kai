@@ -37,4 +37,4 @@
   --ple --output runs/cpt-ple
 ```
 
-checkpoint 內含查表索引。續跑保持組別不變；下一個 SFT 階段可繼承。評估會復原 PLE 並停用生成快取。CUDA 分層使用序列 MP。各階段與硬體限制見[訓練階段](training-stages.zh-TW.md)與 [MTP](mtp.zh-TW.md)。
+checkpoint 內含查表索引。續跑保持組別不變；下一個 SFT 階段可繼承。評估會復原 PLE，預設保留生成快取。CUDA 分層使用序列 MP。各階段與硬體限制見[訓練階段](training-stages.zh-TW.md)與 [MTP](mtp.zh-TW.md)。
