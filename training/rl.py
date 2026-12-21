@@ -10,7 +10,8 @@ from pathlib import Path
 import random
 from time import perf_counter
 
-from . import data_cache, full, lineage, prepare_sft, prepare_stage, qwen, train as sft, wandb_monitor
+from . import data_cache, full, lineage, lr_schedule, prepare_sft, prepare_stage, qwen, wandb_monitor
+from . import train as sft
 
 
 def advantages(rewards):
@@ -175,6 +176,13 @@ def train(args, stack):
 
     from . import precision
 
+    requested_warmup = getattr(args, 'warmup_steps', None)
+    if args.resume:
+        state = torch.load(args.resume, map_location='cpu', weights_only=True, mmap=True)
+        warmup_steps = lr_schedule.resolve(requested_warmup, state['signature'])
+        del state
+    else:
+        warmup_steps = lr_schedule.resolve(requested_warmup)
     device, _, hardware = sft.configure_device(args.device)
     dtype = precision.runtime(torch, args, device, hardware)
     torch.manual_seed(args.seed)
@@ -205,6 +213,7 @@ def train(args, stack):
             signature['source_sha256']['precision.py'] = prepare_sft.file_hash(Path(precision.__file__))
     from lai_model import architecture, architecture_config, forward
     signature.update(full.signature(args))
+    lr_schedule.record(signature, warmup_steps)
     signature['source_sha256'].update({Path(f).name: prepare_sft.file_hash(Path(f))
                                         for f in (full.__file__, architecture.__file__, architecture_config.__file__, forward.__file__)})
     if args.device == 'tpu':
@@ -269,11 +278,14 @@ def train(args, stack):
                     skipped += 1
                     current.update(skipped='equal_rewards')
                 else:
+                    rate = lr_schedule.apply(optimizer, args.learning_rate, warmup_steps, step)
                     loss, norm = policy_step(model, optimizer, scaler, prompt, samples, rewards,
                                              tok.pad_token_id, device)
                     step += 1
                     tokens += current['sampled_tokens']
                     current.update(policy_loss=loss, grad_norm=norm)
+                    if rate is not None:
+                        current['learning_rate'] = rate
                     full.zero_grad(model, optimizer)
                     if step % args.save_every == 0 or step == args.max_steps:
                         sft.checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer,
@@ -333,6 +345,7 @@ def main(argv=None, *, prog=None):
     add_runtime(p)
     data_cache.add_options(p)
     p.add_argument('--learning-rate', type=float)
+    lr_schedule.add_option(p)
     for name, default in [('max-steps', 100), ('epochs', 1), ('max-length', 512),
                           ('max-new-tokens', 32), ('group-size', 4), ('save-every', 10),
                           ('validation-prompts', 32)]:
@@ -353,7 +366,7 @@ def main(argv=None, *, prog=None):
     if args.group_size < 2 or args.max_new_tokens < 2 or args.max_new_tokens >= args.max_length:
         p.error('Require group size >= 2 and 2 <= max-new-tokens < max-length')
     if any(value <= 0 or not math.isfinite(value) for key, value in vars(args).items()
-           if type(value) in (int, float) and key != 'seed'):
+           if type(value) in (int, float) and key not in ('seed', 'warmup_steps')):
         p.error('Training sizes and learning rate must be positive and finite')
     return run(args)
 

@@ -55,10 +55,10 @@ class PlanTests(unittest.TestCase):
             self.assertEqual((cpt['optimizer'], cpt['mixed_precision'], cpt['tf32']), ('muon','bf16',True))
             self.assertEqual((cpt['requested_optimizer'], cpt['requested_max_length']), ('auto',None))
             sft = raw('sft', '--optimizer','adafactor','--mixed-precision','off','--tf32','off',
-                      '--batch-size','2','--max-length','128','--data','my data','--output',custom)
+                      '--batch-size','2','--max-length','128','--data','my data','--output',custom,'--warmup-steps','12')
             cmd = shlex.split(sft['recommended_usage'])
             for key, value in (('optimizer','adafactor'),('mixed-precision','off'),('tf32','off'),('max-length','128'),
-                               ('batch-size','2'),('data','my data'),('output',custom)):
+                               ('batch-size','2'),('data','my data'),('output',custom),('warmup-steps','12')):
                 self.assertEqual(cmd[cmd.index('--'+key)+1], value)
             self.assertEqual(raw('sft', '--max-length','128')['optimizer'], 'adamw')
             Path(custom).mkdir()

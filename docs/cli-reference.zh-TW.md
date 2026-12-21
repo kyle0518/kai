@@ -29,6 +29,7 @@
 | `--epochs N` | `1` | 設定完整訓練輪數，並帶入建議指令。 |
 | `--max-steps N` | 不限制 | 以實際訓練更新數封頂；各配置每次更新的全域批數可能不同。 |
 | `--gradient-accumulation N` | 短測 `2`；正式訓練 `16` | 指定後短測、估算和建議指令都用同一個微批累積量；短測會更久。 |
+| `--warmup-steps N` | `0` | 將學習率 warmup 帶進建議訓練指令，不改變測速暖身。 |
 | `--seed N` | `42` | 有步數上限而只跑部分 epoch 時，按此種子模擬正式訓練的資料順序。 |
 | `--no-benchmark` | 關閉 | 只估算顯存，不做 DDP／MP／FSDP2 合成短測。 |
 | `--details` | 關閉 | 顯示顯存估算、各候選配置與測試診斷。 |
@@ -64,6 +65,7 @@ run_in_notebook([".venv/bin/python", "lai", "plan", "cpt", "--data", "data/cpt"]
 | `--optimizer` | 全量用 `adafactor` | 可改 `--optimizer muon` 或 `--optimizer adamw`。見[優化器怎麼選](optimizers.zh-TW.md)。 |
 | `--mixed-precision`、`--tf32` | 省略時保留原行為 | 照抄 `plan` 給的設定。要使用 FP32 且不用 TF32，就同時加 `--mixed-precision off --tf32 off`。 |
 | `--learning-rate` | 全量 CPT：Adafactor 相對步長上限 `3e-4`；Muon／AdamW `2e-5` | 例如 `--optimizer adamw --learning-rate 1e-5`。見[各階段預設](optimizers.zh-TW.md#learning-rate)。 |
+| `--warmup-steps N` | `0`（關閉） | 第 1 次更新用 `目標 LR/N`，線性加到第 `N` 次的目標 LR，之後維持。計的是 optimizer 更新，不是微批。Adafactor 會暖身相對步長上限；續跑可省略這個旗標，會接續原設定。 |
 | `--save-every` | 每 `50` 次權重更新 | `--save-every 100` 改為每 100 次更新存一次。訓練結束仍會存。 |
 | `--loop` | 關閉（Dense） | 開啟 Loop Transformer。 |
 | `--ple` | 關閉 | 注入 N-gram 查表特徵；用 `--ple-groups` 控制注入位置。 |

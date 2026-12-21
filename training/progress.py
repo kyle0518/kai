@@ -189,6 +189,8 @@ class TerminalProgress:
         if any(model):
             lr = sig.get('lr')
             lr_note = [f'{("LR cap" if "adafactor" in str(model[-1]).lower() else "LR")} {lr:g}'] if numeric(lr) else []
+            if sig.get('warmup_steps'):
+                lr_note.append(f'LR warmup {sig["warmup_steps"]:,} updates')
             self.section('Model', '  |  '.join([clean(x) for x in model if x] + lr_note))
 
         if before_validation and type(run.get('start_step')) is int:
@@ -314,6 +316,8 @@ class TerminalProgress:
             item = (self.separator if plain else '') + pair
             plain += item
             rendered += item
+        if numeric(row.get('learning_rate')):
+            extras.append(f'LR {row["learning_rate"]:.4g}')
         if numeric(loss):
             extras.append(f'{"total loss" if split else "loss"} {loss:.4f}')
         if numeric(row.get('supervised_tokens_per_second')):

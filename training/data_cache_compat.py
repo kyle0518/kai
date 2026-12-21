@@ -319,11 +319,34 @@ def before_mtp_loss_metrics(current):
     return dict(current, source_sha256={**src, **{name: MTP_LOSS_METRICS[name][0] for name in changed}})
 
 
+# Warmup is opt-in. When disabled, the exact preceding training sources
+# used the same optimizer step sizes and can still resume without migration.
+LR_WARMUP = {
+    'train.py': (MTP_LOSS_METRICS['train.py'][1],
+                 '06301471c224faff9a2b74978e6a3b55bc47ee1e3d8e53ac794a5653470293bf'),
+    'rl.py': (MODEL_PACKAGE['rl.py'][1],
+              'c95e8457ca0d2b578cfe1bbee0d615a804ebc8add28b72968487f26a95d284df'),
+}
+
+
+def before_lr_warmup(current):
+    src = current.get('source_sha256', {})
+    changed = LR_WARMUP.keys() & src.keys()
+    if (current.get('warmup_steps') or 'lr_schedule.py' in src or 'train.py' not in changed
+            or any(src[name] != LR_WARMUP[name][1] for name in changed)):
+        return None
+    return dict(current, source_sha256={**src, **{name: LR_WARMUP[name][0] for name in changed}})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    before_warmup = before_lr_warmup(current)
+    if before_warmup is not None and (resume_matches(previous, before_warmup)
+                                       or pre_cpt_tokens_match(previous, before_warmup)):
+        return True
     prior_metrics = before_mtp_loss_metrics(current)
     if prior_metrics is not None and (resume_matches(previous, prior_metrics)
                                       or pre_cpt_tokens_match(previous, prior_metrics)):

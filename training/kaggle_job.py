@@ -26,7 +26,7 @@ OPTIONAL_POSITIVE = ('max_steps', 'max_length', 'gradient_accumulation')
 PATHS = ('data', 'model', 'resume', 'wheelhouse', 'init_full')
 STAGE_LR = full.LR
 DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None,
-                learning_rate=None, stage='sft', group_size=None, max_new_tokens=None, revision=None,
+                learning_rate=None, warmup_steps=None, stage='sft', group_size=None, max_new_tokens=None, revision=None,
                 from_kernel=None, from_dataset=None, seed=42, evaluate=False, install_dependencies=True, split_model=False, parallelism=None,
                 architecture='dense', architecture_layers=None, gated_residual=False, mixed_precision=None, tf32=None,
                 mtp=False, mtp_depth=None, mtp_weight=mtp_config.DEFAULT_WEIGHT,
@@ -121,7 +121,11 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         raise ValueError('Use group_size and max_new_tokens only for RL')
     if cfg['architecture'] is None and not parent:
         cfg['architecture'] = 'dense'
+    if cfg['warmup_steps'] is not None and (type(cfg['warmup_steps']) is not int or cfg['warmup_steps'] < 0):
+        raise ValueError('warmup_steps must be a nonnegative integer')
     if cfg['mode'] == 'probe':
+        if cfg['warmup_steps']:
+            raise ValueError('probe does not support warmup_steps; use smoke to customize training')
         if cfg['mixed_precision'] is not None or cfg['tf32'] is not None:
             raise ValueError('TPU probe has a fixed precision policy.')
         if cfg['device'] != 'tpu' or stage != 'sft' or cfg['evaluate']:
@@ -360,7 +364,7 @@ def train_job(python, cfg, data, out, env):
         args.extend(('--mtp', '--mtp-depth', cfg['mtp_depth'], '--mtp-weight', cfg['mtp_weight']))
     if cfg['ple']:
         args.extend(('--ple', '--ple-groups', ','.join(map(str, cfg['ple_groups']))))
-    for key in ('device', 'max_steps', 'epochs', 'learning_rate', 'save_every', 'seed', 'mixed_precision', 'tf32'):
+    for key in ('device', 'max_steps', 'epochs', 'learning_rate', 'warmup_steps', 'save_every', 'seed', 'mixed_precision', 'tf32'):
         if cfg[key] is not None:
             args.extend(('--' + key.replace('_', '-'), cfg[key]))
     execute([*command, *args, '--output', out / 'train'], env)

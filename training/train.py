@@ -10,7 +10,7 @@ from pathlib import Path
 import random
 from time import perf_counter
 
-from . import data_cache, full, lineage, prepare_sft, qwen, wandb_monitor
+from . import data_cache, full, lineage, lr_schedule, prepare_sft, qwen, wandb_monitor
 from lai_model.architecture_config import RECURRENT, architecture_settings
 
 LOCAL_MAX_LENGTH = 2048
@@ -324,6 +324,8 @@ def run(args):
 def train(args, stack):
     if getattr(args, 'mtp', False) and args.device == 'tpu':
         raise ValueError('MTP is supported for full-parameter CPT/SFT/QAT on CPU/CUDA only')
+    requested_warmup = getattr(args, 'warmup_steps', None)
+    warmup_steps = lr_schedule.resolve(requested_warmup)
     if args.resume:
         import torch
         from .model_flags import check_resume_switches
@@ -334,6 +336,7 @@ def train(args, stack):
             raise ValueError('--resume requires a Lai checkpoint from the same training stage')
         check_resume_switches(saved, {'architecture': args.architecture_config,
                                      'ple': getattr(args, 'ple', False), 'mtp': getattr(args, 'mtp', False)})
+        warmup_steps = lr_schedule.resolve(requested_warmup, saved)
         del saved_state
     if args.stage == 'qat' and not args.init_full:
         raise ValueError('QAT needs an SFT or RL --init-full')
@@ -470,6 +473,7 @@ def train(args, stack):
             signature['tf32'] = hardware['tf32']
             signature['source_sha256']['precision.py'] = prepare_sft.file_hash(Path(precision.__file__))
     signature.update(full.signature(args))
+    lr_schedule.record(signature, warmup_steps)
     if getattr(args, '_lai_ple_index', None) is not None:
         from lai_model import ple
 
@@ -585,6 +589,7 @@ def train(args, stack):
                 else:
                     examples = [train[i] for i in indices]
                     n = token_count(examples)
+                rate = lr_schedule.apply(optimizer, args.learning_rate, warmup_steps, step)
                 objectives = {} if getattr(args, 'mtp', False) else None
                 loss, norm = update(model, optimizer, scaler, examples, args.batch_size, pad, device,
                                     parallel=parallel, loss_metrics=objectives)
@@ -594,6 +599,8 @@ def train(args, stack):
                 tokens += n
                 row = dict(step=step, epoch=epoch + 1, loss=loss, grad_norm=norm,
                            supervised_tokens=n, seconds=seconds, supervised_tokens_per_second=n / seconds)
+                if rate is not None:
+                    row['learning_rate'] = rate
                 if objectives is not None:
                     row.update(objectives)
                 if group:
@@ -674,6 +681,7 @@ def main(argv=None, *, stage=None, prog=None):
     p.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon'),
                    help='default: Adafactor (FSDP2: AdamW); Muon requires CPU/CUDA')
     p.add_argument('--learning-rate', type=float)
+    lr_schedule.add_option(p)
     p.add_argument('--max-length', type=int,
                    help=f'tokens per CPT window or conversation (default: {LOCAL_MAX_LENGTH} '
                         f'on CPU/CUDA; {TPU_MAX_LENGTH} on TPU)')
@@ -759,7 +767,7 @@ def main(argv=None, *, stage=None, prog=None):
     if not args.dry_run and not args.output:
         p.error('--output is required unless --dry-run')
     if any(value <= 0 or not math.isfinite(value) for key, value in vars(args).items()
-           if type(value) in (int, float) and key != 'seed'):
+           if type(value) in (int, float) and key not in ('seed', 'warmup_steps')):
         p.error('Training sizes and learning rate must be positive and finite')
     try:
         args.architecture_config = architecture_settings(

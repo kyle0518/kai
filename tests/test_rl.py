@@ -63,7 +63,7 @@ class RLTests(unittest.TestCase):
                            str(train / 'validation.jsonl'), '--gradient-accumulation', '1',
                            '--max-steps', '1', '--output', str(self.root / 'parent')])
         argv = [*common, '--data', str(tasks), '--init-full', str(self.root / 'parent'),
-                '--max-new-tokens', '3', '--group-size', '2']
+                '--max-new-tokens', '3', '--group-size', '2', '--epochs', '2']
 
         def run(name, *args):
             return rl.main([*argv, '--output', str(self.root / name), *args])
@@ -79,13 +79,25 @@ class RLTests(unittest.TestCase):
                 return yes
             return next(replies)
         with patch.object(rl, 'rollout', side_effect=mixed):
-            replies = iter([yes, no] * 4)
-            first = run('first', '--max-steps', '1')
+            # An equal-reward attempt must not consume a warmup step.
+            replies = iter([no, no] + [yes, no] * 5)
+            first = run('first', '--max-steps', '1', '--warmup-steps', '3')
             self.assertNotEqual(first['checkpoint_sha256'], parent['checkpoint_sha256'])
-            full = run('full', '--max-steps', '2')
+            replies = iter([no, no] + [yes, no] * 5)
+            full = run('full', '--max-steps', '2', '--warmup-steps', '3')
             resumed = run('resumed', '--max-steps', '2', '--resume', str(self.root / 'first/checkpoint.pt'))
         self.assertEqual(full['attempts'], resumed['attempts'])
         self.assertEqual(resumed['start_step'], 1)
+        def metrics(name):
+            return [json.loads(row) for row in (self.root/name/'metrics.jsonl').read_text().splitlines()]
+
+        total = metrics('full')
+        self.assertEqual(total[0]['skipped'], 'equal_rewards')
+        self.assertNotIn('learning_rate', total[0])
+        lr = rl.full.LR['rl']
+        self.assertAlmostEqual(total[1]['learning_rate'], lr / 3)
+        self.assertAlmostEqual(total[2]['learning_rate'], lr * 2 / 3)
+        self.assertEqual(metrics('resumed')[0]['learning_rate'], total[2]['learning_rate'])
         states = [torch.load(self.root / name / 'checkpoint.pt', weights_only=True, map_location='cpu')['full']
                   for name in ('full', 'resumed')]
         self.assertTrue(all(torch.equal(states[0][k], states[1][k]) for k in states[0]))

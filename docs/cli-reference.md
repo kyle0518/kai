@@ -29,6 +29,7 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--epochs N` | `1` | Estimate these full passes and include the setting in the suggested command. |
 | `--max-steps N` | Unset | Cap optimizer updates. Layouts can process different token counts for the same cap. |
 | `--gradient-accumulation N` | `2` for the trial; `16` for training | Use the same accumulation in the trial, estimate and training command. Larger values take longer to test. |
+| `--warmup-steps N` | `0` | Pass LR warmup to the recommended train command; does not change benchmark warmup. |
 | `--seed N` | `42` | Match the training shuffle when estimating a capped, partial epoch. |
 | `--no-benchmark` | Off | Estimate memory without running synthetic training on DDP, MP or FSDP2. |
 | `--details` | Off | Show memory estimates, candidate layouts, and trial diagnostics. |
@@ -64,6 +65,7 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--optimizer` | `adafactor` for full training | `--optimizer muon` or `--optimizer adamw`. See [optimizer settings](optimizers.md). |
 | `--mixed-precision`, `--tf32` | Existing behavior when omitted | Copy the planner's explicit settings. For FP32 without TF32, pass `--mixed-precision off --tf32 off`. |
 | `--learning-rate` | CPT: `3e-4` Adafactor relative cap, `2e-5` Muon/AdamW | `--optimizer adamw --learning-rate 1e-5` overrides the AdamW rate. See [defaults by stage](optimizers.md#learning-rate). |
+| `--warmup-steps N` | `0` (off) | Linearly raise LR from `LR/N` on update 1 to full LR on update `N`, then keep it there. Counts optimizer updates, not microbatches. For Adafactor, this ramps its relative-step cap. Omit on `--resume` to continue the checkpoint schedule. |
 | `--save-every` | `50` optimizer updates | `--save-every 100` writes the rolling checkpoint every 100 updates. The run still saves at the end. |
 | `--loop` | Off (Dense) | Enable Loop Transformer. |
 | `--ple` | Off | Enable N-gram gated injection; set reader sites with `--ple-groups`. |

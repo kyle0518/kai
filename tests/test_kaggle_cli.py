@@ -166,9 +166,12 @@ class BuildTests(unittest.TestCase):
         self.assertFalse(captured[0].parent.exists())
 
     def test_kaggle_notebook_preserves_mtp_depth_and_weight(self):
-        self.build('--mtp', '--mtp-depth', '3', '--mtp-weight', '.15')
-        job = self.read('lai-plan.json')['job']
+        self.build('--mtp', '--mtp-depth', '3', '--mtp-weight', '.15', '--warmup-steps', '32')
+        plan = self.read('lai-plan.json')
+        job = plan['job']
         self.assertEqual((job['mtp'], job['mtp_depth'], job['mtp_weight']), (True, 3, .15))
+        self.assertEqual(job['warmup_steps'], 32)
+        self.assertIn('training/lr_schedule.py', plan['code_files'])
         with self.assertRaises(SystemExit):
             self.build('--mtp', '--device', 'tpu')
 
