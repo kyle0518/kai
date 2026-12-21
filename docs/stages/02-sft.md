@@ -9,9 +9,9 @@
 | 要做什麼 | 入口 | 成功時會得到什麼 |
 |---|---|---|
 | 檢查 CLI 與資料 | `python3 -m training.train --help`；準備資料後加 `--model Qwen/Qwen3.5-2B --dry-run` | 只載入 tokenizer，不下載底模權重；列出兩個 split 的樣本數、監督 token 數、最長序列。 |
-| 第一次在 Kaggle 更新 | [GPU smoke](../kaggle-sft.md#gpu-smoke)；[TPU 硬體驗證和全量 SFT](../kaggle-cli.md#tpu) | 一次 optimizer 更新、有限 loss、可重載的全量 `checkpoint.pt`；不是品質驗收。 |
+| 第一次單步驗收 | `./lai smoke --device cuda --output runs/sft-smoke` | 一次 optimizer 更新、有限 loss、可重載的全量 `checkpoint.pt`；不是品質驗收。 |
 | 同設定恢復訓練 | `python3 -m training.train … --resume 上次的checkpoint.pt` | 恢復全量權重、Adafactor、scaler 與資料進度，沿用原設定並寫到新目錄。 |
-| 正式 2B 對話 SFT | [完整 SFT 指令](../kaggle-sft.md#full-sft) | 用已審核的資料跑一整個 epoch，輸出可供 04 階段比較的全量 run。 |
+| 正式 2B 對話 SFT | [完整 SFT 指令](../training-stages.zh-TW.md#sft) | 用已審核的資料跑一整個 epoch，輸出可供 04 階段比較的全量 run。 |
 
 `--train` 與 `--validation` 必須指向同一批 `train.jsonl` 和 `validation.jsonl`；同層需有 `manifest.json`。先 import 套件與檢查硬體，再使用 GPU/TPU 配額，不要直接從正式訓練開始。
 
@@ -31,7 +31,7 @@
 
 ## 2.3　從檢查到可續跑
 
-可先用 [Kaggle CLI 打包與提交](../kaggle-cli.md) 走單步、正式訓練或續跑。若在 Notebook 手動執行，先依 [Kaggle 安裝與單步測試](../kaggle-sft.md) 準備套件。以下是本機／可寫 checkout 的 Bash 範例；每次換新的輸出目錄。在 Kaggle 可直接使用該頁以 `/kaggle/working` 為輸出路徑的命令。
+先依[安裝指引](../environment.zh-TW.md)備好依賴，再從專案根目錄執行。每次使用新的輸出目錄。
 
 ```bash
 python3 -m training.prepare_sft --output data/sft-v1
@@ -54,7 +54,7 @@ python3 -m evaluation.sft --full-run runs/sft-01 --output runs/eval-01
 
 若要用同一份資料續跑，請保持 `--model`、精度、資料、template、seed、batch、累積步數、方法、架構和學習率一致；可增加 `--epochs` 或 `--max-steps`。例如 smoke 的 `--max-steps 1` 停在第 1 步，改 2 只會再更新一次。不同資料不能用 `--resume`，請看 [03 的權重銜接](03-post-training.md#start-post-training)。
 
-全量 TPU 使用 `--device tpu`，只用一個裝置，先做單步、再做續跑；不把 8 顆晶片的 HBM 視為單機共享記憶體。若環境或 operator 不支援，保留錯誤和版本，改以新 GPU run 驗證，不把 CPU 跑通當成 TPU 成功。Kaggle 斷線前將輸出保存為**私人**版本；下一個 session 可從唯讀掛載路徑讀取 checkpoint，再寫新目錄。
+全量 TPU 使用 `--device tpu`，只用一個裝置，先做單步、再做續跑；不把 8 顆晶片的 HBM 視為單機共享記憶體。若環境或 operator 不支援，保留錯誤和版本，改以新 GPU run 驗證，不把 CPU 跑通當成 TPU 成功。
 
 | 產物 | 用途 |
 |---|---|

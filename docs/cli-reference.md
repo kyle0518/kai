@@ -38,7 +38,7 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 <a id="train"></a>
 ## Train: `./lai train`
 
-In Jupyter or Kaggle, `!./lai plan …` updates a single progress line while the plan runs and clears it when the recommendation is ready. If your notebook frontend does not support inline shell updates, call `training.cli.main([...])` with the kernel's Python or use the checkout's separate environment from a Python cell:
+In Jupyter, `!./lai plan …` updates a single progress line while the plan runs and clears it when the recommendation is ready. If your notebook frontend does not support inline shell updates, call `training.cli.main([...])` with the kernel's Python or use the checkout's separate environment from a Python cell:
 
 ```python
 from training.progress_style import run_in_notebook

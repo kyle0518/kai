@@ -2,9 +2,9 @@
 
 [English](paired-evaluation.md)
 
-[GPU Linux 快速上手](../README.zh-TW.md#快速上手) · [階段總表](../ROADMAP.md) · [Kaggle 訓練](kaggle-sft.md) · [評估與發版標準](stages/04-evaluation.zh-TW.md)
+[GPU Linux 快速上手](../README.zh-TW.md#快速上手) · [階段總表](../ROADMAP.md) · [評估與發版標準](stages/04-evaluation.zh-TW.md)
 
-從 repo 根目錄執行。資料清理、核對、題庫預覽、人工評分重算及下列單元測試只需 Python 3.10+。實際分詞與模型生成另需 [訓練環境](kaggle-sft.md)。
+從 repo 根目錄執行。資料清理、核對、題庫預覽、人工評分重算及下列單元測試只需 Python 3.10+。實際分詞與模型生成另需 [訓練環境](environment.zh-TW.md)。
 
 ## 1. 離線驗證
 
@@ -89,7 +89,7 @@ python3 -m training.prepare_sft \
 python3 -m evaluation.sft --output runs/score-base
 
 # 訓練後先跑原版，再重建完整的候選模型；共享 Loop 的兩組都不開快取。
-python3 -m evaluation.sft --full-run /kaggle/working/lai-gpu-smoke \
+python3 -m evaluation.sft --full-run runs/sft-smoke \
   --profile quick --output runs/score-pair
 ```
 

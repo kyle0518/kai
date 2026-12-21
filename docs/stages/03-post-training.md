@@ -2,7 +2,7 @@
 
 [路線圖](../../ROADMAP.md) · [02 SFT](02-sft.md) · [04 評估](04-evaluation.zh-TW.md)
 
-**已整合：SFT 對照及精確答案 RLVR（RLOO）。** 先用可重載的 2B 全量 SFT checkpoint 作為起點。每次開實驗都保留「相同算力繼續 SFT」這條對照。模型已達標就停，不為了跑完演算法清單再消耗 Kaggle 配額。
+**已整合：SFT 對照及精確答案 RLVR（RLOO）。** 先用可重載的 2B 全量 SFT checkpoint 作為起點。每次開實驗都保留「相同算力繼續 SFT」這條對照。模型已達標就停，不為了跑完演算法清單再花算力。
 
 ## Start post-training
 
@@ -51,7 +51,7 @@
 | C2 更新 | 起點為 SFT checkpoint；每組共享 prompt，保留 rollout 的舊策略 log-prob、版本與長度。先比較 [Dr. GRPO](https://arxiv.org/abs/2503.20783) 的固定長度分母和不除組內標準差，再視需要比較 [DAPO](https://arxiv.org/abs/2503.14476) 的 token 正規化。 | 全同分的一組沒有相對優勢，記錄而不假造更新；另報告群組篩選浪費的 tokens。追蹤 entropy、KL、clip 比例、平均回答長度、截斷率及有效樣本數。 |
 | C3 文字回饋 | 若能指出「使用過期值」等明確錯因，以 [SDPO](https://arxiv.org/abs/2601.20802) 比較只給 0/1 的 C2。用學生同一次 rollout 的前綴，回饋只給教師，禁用封存答案或評估資料。 | 比較相同生成 token 與相同總時間下的準確率；無回饋正常推論也必須提升。 |
 
-TRL 的 `loss_type="dr_grpo"` 和 `scale_rewards=False` 是兩個不同選項，應分開消融；改成 `loss_type="dapo"` 也不代表重現整套 DAPO。先確認實際版本及 [GRPO](https://huggingface.co/docs/trl/grpo_trainer)、[SDPO](https://huggingface.co/docs/trl/sdpo_trainer) 支援的參數。Kaggle 單卡上先循序採樣、再計算 loss，避免預設同時啟動訓練模型和另一個常駐推論服務。
+TRL 的 `loss_type="dr_grpo"` 和 `scale_rewards=False` 是兩個不同選項，應分開消融；改成 `loss_type="dapo"` 也不代表重現整套 DAPO。先確認實際版本及 [GRPO](https://huggingface.co/docs/trl/grpo_trainer)、[SDPO](https://huggingface.co/docs/trl/sdpo_trainer) 支援的參數。單卡上先循序採樣、再計算 loss，避免預設同時啟動訓練模型和另一個常駐推論服務。
 
 ## 3.4　哪些結果可以進入候選
 

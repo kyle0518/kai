@@ -162,7 +162,7 @@ To measure the generation cost of adding Loop, PLE, and Gated Residual in sequen
 
 ## Detailed guides
 
-- **Environment:** [Linux GPU setup](docs/environment.md) · [Kaggle](docs/kaggle-quick-reference.md) · [CUDA kernels and wheels](docs/attention.md)
+- **Environment:** [Linux GPU setup](docs/environment.md) · [CUDA kernels and wheels](docs/attention.md)
 - **Training:** [Data formats](docs/data-formats.md) · [CPT, SFT, RL and QAT](docs/training-stages.md) · [Commands and flags](docs/cli-reference.md)
 - **Evaluation and deployment:** [Compare with the original model](docs/stages/04-evaluation.md) · [Dense quantized export and CPU deployment](docs/training-stages.md#cpu)
 - **Performance:** [Multi-GPU and precision](docs/multi-gpu.md) · [Optimizers and learning rates](docs/optimizers.md) · [MTP](docs/mtp.md)

@@ -7,7 +7,7 @@ This is also the **Stage 00 baseline**. For quantized releases, compare actual G
 <a id="可執行入口"></a>
 ## Runnable entry points
 
-Use the [GPU setup](../environment.md) or the [Kaggle smoke guide](../kaggle-quick-reference.md#gpu-smoke) for PyTorch and evaluation dependencies. Evaluation updates no weights and does not require TPU. For models trained on TPU, move the complete run directory to a CPU/CUDA machine. Use the same base revision, profile, precision and decoding limit in both runs. If passing `--model /path/to/snapshot` or `--revision ...`, pass the same options to both.
+Follow the [GPU setup](../environment.md) for PyTorch and evaluation dependencies. Evaluation updates no weights and does not require TPU. For models trained on TPU, move the complete run directory to a CPU/CUDA machine. Use the same base revision, profile, precision and decoding limit in both runs. If passing `--model /path/to/snapshot` or `--revision ...`, pass the same options to both.
 
 ```bash
 # 00: inspect question counts without weights or a GPU.
@@ -23,7 +23,7 @@ python3 -m evaluation.sft --device cuda --profile quick \
 python3 -m evaluation.sft --report-only --output runs/eval-smoke
 ```
 
-The example uses a local `runs/sft-smoke`. If you downloaded the [Kaggle smoke run](../kaggle-quick-reference.md#gpu-smoke), use `runs/download/lai-sft-check/train` instead. Point `--full-run` at the actual production-training output for formal evaluation. Check `config.json` for the intended models and checkpoint digest before reading `report.md` and `summary.json`. A dash in a manual score means unreviewed, not zero false refusals. See [blind review and reporting](../paired-evaluation.md#blind-review-and-reporting) for the paired labels, review files and scoring.
+The example uses a local `runs/sft-smoke`. Point `--full-run` at the actual production-training output for formal evaluation. Check `config.json` for the intended models and checkpoint digest before reading `report.md` and `summary.json`. A dash in a manual score means unreviewed, not zero false refusals. See [blind review and reporting](../paired-evaluation.md#blind-review-and-reporting) for the paired labels, review files and scoring.
 
 ## A. Included evaluations
 
@@ -52,7 +52,7 @@ These are prespecified **candidate criteria**, not measured results or guarantee
 - **Verify that the run is usable:** Leakage, mismatched template or base model, missing artifacts, nonfinite loss or un-reloadable weights invalidate the comparison. Investigate empty and truncated replies without dropping them from the denominator.
 - **Retain the candidate:** The lower end of the blind-review interval for the primary paired difference is above zero. Exact-answer and general-knowledge results drop by no more than two percentage points, with no clear regression in character consistency or naturalness. Do not apply the percentage-point threshold to the tiny development set.
 - **Stop on serious failures:** A newly introduced serious privacy violation, fabricated evidence, impersonation or similar problem blocks release pending review. Fewer false refusals with more evasion is not an improvement. Keep the base if data are insufficient, disagreements unresolved or costs excessive.
-- **Hardware:** Compare quality on the same Kaggle runtime. TPU-trained checkpoints can be evaluated on GPU. Separate training tokens/s from generation tokens/s and report compilation, warmup, peak memory, batch size and context. Do not attribute cross-device latency differences to the model.
+- **Hardware:** Compare quality in the same runtime environment. TPU-trained checkpoints can be evaluated on GPU. Separate training tokens/s from generation tokens/s and report compilation, warmup, peak memory, batch size and context. Do not attribute cross-device latency differences to the model.
 
 ## D. Delivery and rollback
 

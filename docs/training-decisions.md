@@ -62,13 +62,12 @@ Loop 讓 L8–L11 與 L12–L15 各跑兩輪，使用各自的零起始閘門，
 
 ## 5. 如何重現工程驗證
 
-安裝 README 的 CPU 套件後，從 repo 根目錄執行。前兩個命令完全離線，第三個另需已建好的 Linux x86-64 llama.cpp（見 [CPU 部署](training-stages.zh-TW.md#cpu)）。測試資料都是合成的，不會用 Kaggle 帳號、配額或發布模型。
+安裝 README 的 CPU 套件後，從 repo 根目錄執行。測試使用合成資料並離線執行。Q4_0 原生數值檢查另需已建好的 Linux x86-64 llama.cpp（見 [CPU 部署](training-stages.zh-TW.md#cpu)）。
 
 ```bash
-python3 -m unittest tests.test_prepare_stage tests.test_prepare_sft tests.test_rl tests.test_full
-python3 -m unittest tests.test_kaggle_chain
+python3 -m unittest tests.test_prepare_stage tests.test_prepare_sft tests.test_rl tests.test_full tests.test_dual_loop
 LAI_LLAMA_DIR=runs/llama.cpp python3 -m unittest tests.test_qat
 ```
 
-- **四段交接**：使用微型 Qwen3.5 和已審閱的資料，驗證 Dense 的 CPT、SFT、RL、QAT 逐段讀回完整 checkpoint、權重更新和驗證結果。另用全參數 Loop 驗證 CPT/SFT 重載與未量化生成。這是離線流程檢查，不代表實測 Kaggle、顯存或正式模型品質。
+- **訓練與續訓**：使用微型 Qwen3.5 驗證權重更新、完整 checkpoint 重載和驗證結果。另用全參數 Loop 驗證 CPT／SFT 重載與未量化生成。這是離線流程檢查，不代表實際顯存用量或正式模型品質。
 - **Q4_0 數值**：把含零值與正負等幅極值的 65,536 個權重先轉 F16，比對模擬器與本機編譯的 `quantize_row_q4_0_ref` → `dequantize_row_q4_0`。容許誤差為零。沒設 `LAI_LLAMA_DIR` 會略過這個原生測試。通過只表示這些浮點輸入的參考格點一致，不表示整個量化模型與訓練代理等價。

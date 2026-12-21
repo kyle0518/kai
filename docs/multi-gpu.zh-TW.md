@@ -42,7 +42,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 - **`--goal fit`（預設）：** 不確定目前設定放不放得下，或想把其他 GPU 留給別的工作，先用這個。同一精度下，有餘裕就用一張，否則考慮分層或 FSDP2。
 - **`--goal throughput`：** 若相容 GPU 各自都放得下一份模型，估算時優先考慮 DDP，但 DDP 也必須實際通過短測。同一精度下，其他放得下的配置（串行 MP、流水線 MP、FSDP2）會一起比較，也可能勝出。每個配置用合成資料實跑一次暖身、兩次計時更新，比較所有 GPU 合計的每秒監督 token。與最快結果差距在 5% 內時，優先用通過測試的 DDP；否則偏向較簡單的配置。即使只指定 DDP 或只有 DDP 放得下，也會短測。預設摘要會顯示未選原因，`--details` 可看速度、顯存和失敗細節。
 
-讀取**當下剩餘**顯存前，工具會執行 Python 垃圾回收，並釋出本程序未使用的 PyTorch CUDA 快取。它不會清除仍在用的張量或其他程序的快取；Kaggle 的 `!./lai plan` 子程序也無法清理 Notebook 父 kernel 的 CUDA 快取。未指定視窗從 2048 tokens 開始估，必要時再縮短。你指定的 `--max-length` 和每卡 `--batch-size` 都不會改。工具估算各卡的顯存峰值，納入重算時的中間張量、全長 logits 與反向傳播、最佳化器更新和多卡通訊開銷，並要求每張選用的卡都留有安全餘裕。顯存估算與合成試跑都不保證正式訓練一定成功。試跑不讀你的語料、不下載模型權重、不寫 checkpoint，每個配置分開計時：初始化與暖身預設上限 300 秒，暖身完成後的計時上限 120 秒。可用 `--benchmark-startup-timeout 秒數` 或 `--benchmark-timeout 秒數` 調整。短測會即時顯示階段，進度條只計算完成的更新，不猜編譯進度。要互相比較的配置通過顯存估算就開始短測，不另設主機 RAM 門檻；若實跑回報系統記憶體配置失敗，會與 CUDA 顯存不足分開呈現。加 `--no-benchmark` 可只用顯存估算和規則，不做短測。若指定設定未通過，工具會列出最接近的配置，並在可行時建議縮短視窗或減小 batch 後重新估算；不會自行更改設定，也不會給出未通過估算的訓練指令。直接複製最上方 **Recommended usage** 的指令。加 `--details` 可查看各卡顯存與估算依據；若短測失敗，也會顯示原始錯誤摘要及 Python／Transformers 環境；程式則可讀 `--json` 的 `recommended_usage`。檢查訓練環境用 `./lai doctor`。
+讀取**當下剩餘**顯存前，工具會執行 Python 垃圾回收，並釋出本程序未使用的 PyTorch CUDA 快取。它不會清除仍在用的張量或其他程序的快取。未指定視窗從 2048 tokens 開始估，必要時再縮短。你指定的 `--max-length` 和每卡 `--batch-size` 都不會改。工具估算各卡的顯存峰值，納入重算時的中間張量、全長 logits 與反向傳播、最佳化器更新和多卡通訊開銷，並要求每張選用的卡都留有安全餘裕。顯存估算與合成試跑都不保證正式訓練一定成功。試跑不讀你的語料、不下載模型權重、不寫 checkpoint，每個配置分開計時：初始化與暖身預設上限 300 秒，暖身完成後的計時上限 120 秒。可用 `--benchmark-startup-timeout 秒數` 或 `--benchmark-timeout 秒數` 調整。短測會即時顯示階段，進度條只計算完成的更新，不猜編譯進度。要互相比較的配置通過顯存估算就開始短測，不另設主機 RAM 門檻；若實跑回報系統記憶體配置失敗，會與 CUDA 顯存不足分開呈現。加 `--no-benchmark` 可只用顯存估算和規則，不做短測。若指定設定未通過，工具會列出最接近的配置，並在可行時建議縮短視窗或減小 batch 後重新估算；不會自行更改設定，也不會給出未通過估算的訓練指令。直接複製最上方 **Recommended usage** 的指令。加 `--details` 可查看各卡顯存與估算依據；若短測失敗，也會顯示原始錯誤摘要及 Python／Transformers 環境；程式則可讀 `--json` 的 `recommended_usage`。檢查訓練環境用 `./lai doctor`。
 
 用已備好的訓練資料估算每個實測配置的時間：
 
@@ -79,6 +79,6 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B \
 ```
 
 - 支援 Dense／Loop 全量 CPT、SFT。FSDP2 支援 AdamW（未指定時的預設）、Adafactor、Muon。顯卡都支援原生 BF16 時才用 BF16；不支援時 AdamW／Adafactor 用 FP32，CUDA Muon 則要求每張卡都支援原生 BF16。FSDP2 目前不提供未驗證跨卡 GradScaler 的 FP16 路徑。全量 CPT/SFT 可加[遞迴 MTP](mtp.zh-TW.md)。不能混用 `--parallelism mp` 或 `--time-limit`；可用 `--max-steps` 與 `--save-every` 控制步數和存檔頻率。
-- 用 AdamW 時，若顯存仍不夠且主機 RAM 有餘裕，再加 `--fsdp-cpu-offload`。權重分片、梯度和優化器狀態會在主機與 GPU 間搬移，通常較慢。Kaggle T4 ×2 建議先用 `--parallelism mp`。
+- 用 AdamW 時，若顯存仍不夠且主機 RAM 有餘裕，再加 `--fsdp-cpu-offload`。權重分片、梯度和優化器狀態會在主機與 GPU 間搬移，通常較慢。
 - 啟動時會顯示模式。看 `run.json` 裡的 `hardware.distribution=fsdp2` 和 `hardware.sharded_parameters_per_rank`，再看 `metrics.jsonl` 的逐卡峰值。完整訓練會產生 `summary.json` 和 `checkpoint.pt`。匯集 checkpoint 也需要主機 RAM 和磁碟。
-- 同階段續訓要保留同一版程式、優化器、模式、卡數與 offload 設定。FSDP2 完成的全量 CPT 可用 `--init-full` 交給新的 SFT，只移轉權重。Kaggle notebook 可直接執行 `./lai`；自動產生的 Kaggle 工作尚不會加入 FSDP2 旗標。
+- 同階段續訓要保留同一版程式、優化器、模式、卡數與 offload 設定。FSDP2 完成的全量 CPT 可用 `--init-full` 交給新的 SFT，只移轉權重。

@@ -50,7 +50,7 @@ RAYON_NUM_THREADS=2 .venv/bin/python3 -m training.prepare
 
 這些門檻針對百科正文，會漏掉短句、外文專名較多的文章，也可能留下翻譯腔或缺乏前文的段落。規則無法保證文句自然、移除所有個資或辨認語意改寫。換成訪談和對話來源時要保留短句及發言順序，另訂切段規則。
 
-## 在 Kaggle 讀取
+## 讀取分詞後的語料
 
 解壓後，`manifest.json` 記錄來源版本、檔案雜湊、統計、軟體版本與清理程式雜湊。`train.parquet` 和 `validation.parquet` 保留 `qid`、標題 `title`、正文 `text`、從 0 開始的來源分片 `shard` 與列號 `row`、token 起點 `offset` 及含 EOS 的長度 `tokens`。
 

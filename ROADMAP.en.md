@@ -1,6 +1,6 @@
 # Lai training and development roadmap
 
-[Home](README.md) · **English** · [繁體中文](ROADMAP.md) · [Evaluation protocol](docs/stages/04-evaluation.md) · [Kaggle quick reference](docs/kaggle-quick-reference.md)
+[Home](README.md) · **English** · [繁體中文](ROADMAP.md) · [Evaluation protocol](docs/stages/04-evaluation.md)
 
 ## What is still unverified
 
@@ -20,7 +20,7 @@
 | 05 [Deployment](docs/training-stages.md#cpu) | Quantized answer quality, peak memory and latency. | `training.export_cpu` → `evaluation.cpu_formats`; keep a Q8_0 control and the parent weights for rollback. |
 | [Dense/Loop and optional gates](docs/architecture-lab.md) | Isolate the effect of repeated groups or extra inputs. | Full CPT/SFT; compare Gated Residual, PLE and MTP separately. |
 
-Start with **SFT → direct quantization** to establish cost and quality. Add CPT, RL or QAT one at a time and record data hashes, code revisions, optimizer and acceptance results. Linux/CUDA and `./lai train` are the main path; Kaggle is not required. The optional full single-chip TPU path requires a native hardware probe before 2B training; eight-chip distributed TPU training is not implemented. Evaluation and deployment focus on 2B.
+Start with **SFT → direct quantization** to establish cost and quality. Add CPT, RL or QAT one at a time and record data hashes, code revisions, optimizer and acceptance results. Linux/CUDA and `./lai train` are the main training path. The optional full single-chip TPU path requires a native hardware probe before 2B training; eight-chip distributed TPU training is not implemented. Evaluation and deployment focus on 2B.
 
 ## Dialogue objective
 
@@ -77,7 +77,7 @@ Test the data pipeline with mocked replies first. When using a teacher API, veri
 
 Text outputs allow response distillation, not a full-vocabulary KL loss. The teacher and student can use different tokenizers; re-encode with the student’s template and tokenizer.
 
-## 3 · Kaggle dialogue SFT
+## 3 · Dialogue SFT
 
 Record the actual GPU, available memory, precision support, dependencies and time allowance. Overfit 32 examples first to validate target tokens, gradients, saving and reloading.
 
@@ -98,7 +98,7 @@ The student sees only the question. The teacher sees a high-quality example as a
 4. Compute reverse KL from the student distribution to the demonstration-conditioned teacher, on generated positions only; mask prompts and padding, and stop gradients on the teacher. Verify prompt-offset alignment, near-zero loss for identical distributions and zero gradients on masked positions. Measure peak memory and chunk generation positions if necessary, rather than retaining a batch of full-vocabulary logits.
 5. Compare first failing turn, recovery, novel-scene accuracy, general regressions and gains per GPU hour. Debug with one seed first and use three seeds only if promising. Retain response distillation if the experiment cannot fit or reproduce its gains.
 
-The planned deliverables are a rerunnable Kaggle notebook, three loss tests, cost comparison and failure report. This is not implemented evidence.
+The planned deliverables are a reproducible training command, three loss tests, cost comparison and failure report. This is not implemented evidence.
 
 ## 4 · Let student errors shape the second batch
 
@@ -139,7 +139,7 @@ See the [architecture guide](docs/architecture-lab.md). Prioritize the Loop Tran
 |---|---|---|
 | Synthetic cases, rule tests, throughput | `evaluation/` | Run on the VPS without external services first. |
 | Corpus validation, splits and example generation | `training/prepare.py` and `data_tools/` | Mock API retries and deduplication; write 32 examples by hand. Keep raw data separately. |
-| SFT, SDFT, preferences and RL | `training/` and `notebooks/` | Define schemas, loss examples and acceptance rules first; choose the Kaggle configuration based on actual GPU memory. |
+| SFT, SDFT, preferences and RL | `training/` | Define schemas, loss examples and acceptance rules first; choose the training setup based on available GPU memory. |
 | Memory and inference | `memory/` and `inference/` | Start with rules and hand-written notes, and have the model answer only. |
 | Experimental evidence and model notes | `docs/experiments/` and `docs/models/` | Record code, configuration, data digest, hardware, costs, failures and decisions. Commit de-identified results only. |
 

@@ -2,7 +2,7 @@
 
 [總表](../../ROADMAP.md) · [下一階段：SFT](02-sft.md) · [既有正文 v2](../corpus-1b-v2.md)
 
-**2B 指令版 CPT 已有內建入口**：先用 `python3 -m training.prepare_stage cpt` 審核原始正文，再用 `python3 -m training.cpt` 或 Kaggle `--stage cpt` 做全量更新；研究 Loop 時第一段加 `--loop`，SFT 用 `--init-full runs/cpt` 接續權重；要在 SFT 保留 Loop 請同樣加 `--loop`。完整命令、欄位與驗收見 [01 CPT](../training-stages.zh-TW.md#cpt)。不需要重建十億正文 tokens 的資料，也不會讀取以下歷史 `.u32` 成品。下面另列 Base 模型的獨立研究流程，不是這條指令版全量主線。
+**2B 指令版 CPT 已有內建入口**：先用 `python3 -m training.prepare_stage cpt` 審核原始正文，再用 `./lai train cpt` 做全量更新；研究 Loop 時第一段加 `--loop`，SFT 用 `--init-full runs/cpt` 接續權重；要在 SFT 保留 Loop 請同樣加 `--loop`。完整命令、欄位與驗收見 [01 CPT](../training-stages.zh-TW.md#cpt)。不需要重建十億正文 tokens 的資料，也不會讀取以下歷史 `.u32` 成品。下面另列 Base 模型的獨立研究流程，不是這條指令版全量主線。
 
 ## 入口與目前狀態
 
@@ -65,7 +65,7 @@ python3 -m training.audit --v2 --count 3000
 以下是建議的**起始實驗**，不是官方最佳參數，也不是 `training.train` 的正文模式。這組 Base 研究請用外部 causal-LM 入口，對正文有效位置做 next-token loss；不套對話遮罩。兩篇文章間加 EOS 仍不會隔離注意力；首輪使用單文件切片與 padding mask，確認跨文件遮罩有測試後才啟用 packing。
 
 - **資源試跑**：單裝置先測 context 512、micro-batch 1、累積 8 次；量測熱身後至少 30 個更新，記錄有效 tokens/s、峰值記憶體、編譯時間、儲存和還原耗時。先檢查全參數訓練資源，再決定是否擴大實驗。
-- **先算上限**：可用 token ≈ 穩態有效 tokens/s ×（可用秒數 − 載入、編譯、驗證與存檔秒數）× 0.8；下調到完整更新步數。先測 0.25M 或預算上限較小者；有改善才考慮 1M → 4M。這些是診斷層級，不假設能在單次 Kaggle 執行完整語料。
+- **先算上限**：可用 token ≈ 穩態有效 tokens/s ×（可用秒數 − 載入、編譯、驗證與存檔秒數）× 0.8；下調到完整更新步數。先測 0.25M 或預算上限較小者；有改善才考慮 1M → 4M。這些是診斷層級，不假設能在一次訓練跑完完整語料。
 - **配比與學習率**：先固定資料配比，測外接實驗的峰值 LR `2e-5` 和 `5e-5`，前 5% 步線性暖身、後段 cosine 降至 10% 峰值。B1 全部用獲授權的繁中正文；B2 用 80% 專項與 20% 一般回放作起點。若預算足夠，再比較「固定 80:20」和「前半 70:30、後半 90:10」，維持總量和來源總 token 相同，與兩種 LR 設定交叉；不只換配比就宣稱較佳。
 - **續跑**：固定每份資料的 shard 順序、文章游標、剩餘 token、隨機狀態、optimizer 與 scheduler。每完成 10% 預算驗證並輪替兩份 checkpoint。斷點還原後首批 token 與不中斷路徑一致才放大；可用時間不足兩次存檔成本就停止。
 - **診斷**：分來源報驗證 loss，另測保留的一般能力與相同 SFT 後的口語品質。若 tokenizer 不同，不直接比較 token loss，改以同段原文的總負對數似然除 UTF-8 位元組數，再除 ln(2)，得到 bits/byte。控制起始上下文與 EOS 計分規則。
