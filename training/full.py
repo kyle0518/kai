@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from . import lineage, prepare_sft, qwen
-from .architecture_config import RECURRENT, architecture_settings
+from lai_model.architecture_config import RECURRENT, architecture_settings
 
 # torch.optim.Adafactor uses a *relative* step size, not AdamW's absolute LR.
 LR = {'cpt': 3e-4, 'sft': 2e-4, 'rl': 2e-5, 'qat': 5e-5}
@@ -109,26 +109,21 @@ def placement_count(device, split_model=False):
 
 def create(args, dtype, device, hardware):
     import torch
-    from .architecture import CachelessBackbone, apply_architecture
+    from lai_model.architecture import compose_model
+    from lai_model.forward import CachelessBackbone
 
     sharded = getattr(args, 'fsdp2', False)
     count = placement_count(device, getattr(args, 'split_model', False))
     model = qwen.load_model(args.model, args.revision, dtype=torch.float32,
                             attention_backend=getattr(args, 'attention_backend', 'eager'))
-    if getattr(args, 'mtp', False):
-        from . import mtp
-        from .mtp_config import DEFAULT_DEPTH
+    from lai_model.mtp_config import DEFAULT_DEPTH
 
-        mtp.enable(model, args.model, args.revision, args.mtp_weight, getattr(args, 'mtp_depth', DEFAULT_DEPTH))
-    model.requires_grad_(True)
     settings = args.architecture_config
-    if settings['architecture'] in RECURRENT or settings.get('gated_residual'):
-        apply_architecture(model, **{key: value for key, value in settings.items() if key != 'version'})
     ple_index = getattr(args, '_lai_ple_index', None)
-    if ple_index is not None:
-        from . import ple
-
-        ple.attach(model, ple_index)
+    mtp_setup = ((args.model, args.revision, args.mtp_weight, getattr(args, 'mtp_depth', DEFAULT_DEPTH))
+                 if getattr(args, 'mtp', False) else None)
+    compose_model(model, settings, ple_index=ple_index, mtp_setup=mtp_setup)
+    model.requires_grad_(True)
     optimizer_kind = getattr(args, 'optimizer', None) or 'adafactor'
     split, memory = plan(model, count, settings, optimizer_kind)
     parts = []
@@ -203,7 +198,7 @@ def create(args, dtype, device, hardware):
                     logical_layers=len(getattr(model.model, 'schedule', model.model.layers)),
                     parameter_and_optimizer_bytes=sum(pair[0] for pair in memory))
     if settings.get('gated_residual'):
-        from .gated_residual import parameter_names
+        from lai_model.gated_residual import parameter_names
 
         names = parameter_names(weights(model))
         hardware.update(gated_residual_modules=2 * len(model.model.layers),
@@ -276,7 +271,7 @@ def optimizer(model, lr, kind='adafactor'):
 
 
 def signature(args):
-    from . import mtp_config, ple_config
+    from lai_model import mtp_config, ple_config
 
     ple = getattr(args, '_lai_ple_index', None)
     kind = getattr(args, 'optimizer', None) or 'adafactor'
@@ -331,7 +326,7 @@ def initialize(model, folder, parent):
             sig['architecture'] != parent['architecture'] or sig['loop_init'] != parent['loop_init'] or
             sig['method'] != 'full' or sig['stage'] != parent['stage']):
         raise ValueError('Checkpoint does not belong to the specified full run')
-    from . import ple, ple_config
+    from lai_model import ple, ple_config
 
     index = ple_config.from_checkpoint(state)
     if sig.get('ple') != parent.get('ple'):
@@ -356,7 +351,7 @@ def initialize(model, folder, parent):
             or len(new_gates) != 4):
         raise ValueError('Invalid Dense-to-Loop stage transfer')
     if parent.get('initializes_gated_residual'):
-        from .gated_residual import parameter_names
+        from lai_model.gated_residual import parameter_names
 
         gated_names = parameter_names(params)
         if (sig['architecture'].get('gated_residual') or not

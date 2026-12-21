@@ -9,7 +9,7 @@ import re
 from time import perf_counter
 
 from training import full, qwen
-from training.architecture_config import RECURRENT, public_architecture
+from lai_model.architecture_config import RECURRENT, public_architecture
 from training.prepare_sft import digest, file_hash
 from training.zh_tw import HAN, SIMPLIFIED
 from . import runner
@@ -81,7 +81,7 @@ class HFEngine:
             torch.cuda.empty_cache()
         model = self._load_stock()
         if name != 'base':
-            from training.architecture import apply_architecture
+            from lai_model.architecture import apply_architecture
             cfg = {k: v for k, v in self.architecture.items() if k != 'version'}
             model = apply_architecture(model, **cfg)
             full.initialize(model, self.full_run, self.parent)

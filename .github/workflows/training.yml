@@ -2,9 +2,9 @@ name: Training entry points
 on:
   push:
     branches: [main]
-    paths: ['lai', 'README*.md', 'requirements.txt', 'training/**', 'evaluation/**', '.github/workflows/training.yml']
+    paths: ['lai', 'README*.md', 'requirements.txt', 'training/**', 'lai_model/**', 'evaluation/**', 'tests/**', '.github/workflows/training.yml']
   pull_request:
-    paths: ['lai', 'README*.md', 'requirements.txt', 'training/**', 'evaluation/**', '.github/workflows/training.yml']
+    paths: ['lai', 'README*.md', 'requirements.txt', 'training/**', 'lai_model/**', 'evaluation/**', 'tests/**', '.github/workflows/training.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -33,7 +33,7 @@ jobs:
       - name: Test through the public entry point
         run: |
           ./lai --help
-          python -m unittest -v training.test_architecture training.test_dual_loop training.test_gated_residual training.test_ple training.test_acceleration training.test_fsdp2 training.test_data_cache training.test_cpt_tokens training.test_plan_training training.test_data_progress
+          python -m unittest -v tests.test_architecture tests.test_dual_loop tests.test_gated_residual tests.test_ple tests.test_acceleration tests.test_fsdp2 tests.test_data_cache tests.test_cpt_tokens tests.test_plan_training tests.test_data_progress
       - name: Check the other training entry points
         run: |
-          python -m unittest -v training.test_cli training.test_prepare_stage training.test_prepare_sft training.test_uv_setup training.test_gpu_kernels training.test_build_causal_conv1d_wheel training.test_progress training.test_attention training.test_model_selection training.test_wandb training.test_timebox training.test_mtp training.test_distributed training.test_full training.test_kaggle_cli training.test_kaggle_job
+          python -m unittest -v tests.test_cli tests.test_prepare_stage tests.test_prepare_sft tests.test_uv_setup tests.test_gpu_kernels tests.test_build_causal_conv1d_wheel tests.test_progress tests.test_attention tests.test_model_selection tests.test_wandb tests.test_timebox tests.test_mtp tests.test_distributed tests.test_full tests.test_kaggle_cli tests.test_kaggle_job

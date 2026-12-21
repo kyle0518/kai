@@ -22,7 +22,7 @@ VPS 已備妥輸入檔。新環境可在專案根目錄使用 Python 3.12 以上
 ```bash
 python3 -m venv .venv
 .venv/bin/python3 -m pip install -r training/requirements.txt
-.venv/bin/python3 -m unittest training.test_prepare
+.venv/bin/python3 -m unittest tests.test_prepare
 hf download bigscience-data/roots_zh-tw_wikipedia --repo-type dataset \
   --revision 04697f12b922c328bc5ffcd88523c48771cd6fe9 \
   --include 'data/*.parquet' --local-dir data/zh-tw/raw/roots-zh-tw-wikipedia

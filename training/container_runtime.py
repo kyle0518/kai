@@ -54,7 +54,7 @@ def setup(argv):
 
 def doctor(argv):
     from .arguments import add_gdn_options
-    from .architecture_config import PUBLIC_ARCHITECTURES, public_architecture
+    from lai_model.architecture_config import PUBLIC_ARCHITECTURES, public_architecture
     from .progress_style import CommandProgress
 
     p = argparse.ArgumentParser(prog='lai doctor', description='Check the actual training Python and visible GPUs.')
@@ -125,7 +125,7 @@ def check_environment(args, progress):
             if qkv.grad is None or not torch.isfinite(qkv.grad).all().item() or not qkv.grad.abs().sum().item():
                 raise RuntimeError('SDPA produced a missing, zero or non-finite gradient')
             if getattr(args, 'architecture', 'dense') in ('loop', 'dualloop'):
-                from .dual_loop import PassGate
+                from lai_model.dual_loop import PassGate
 
                 first = torch.ones((1, 2, 16), device=device, dtype=dtype, requires_grad=True)
                 gate = PassGate(16, 1e-6, device=device, dtype=torch.float32)

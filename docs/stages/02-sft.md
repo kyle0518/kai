@@ -37,7 +37,7 @@
 python3 -m training.prepare_sft --output data/sft-v1
 args=(--train data/sft-v1/train.jsonl --validation data/sft-v1/validation.jsonl)
 python3 -m training.train "${args[@]}" --model Qwen/Qwen3.5-2B --dry-run         # 只需 tokenizer
-python3 -m unittest training.test_full training.test_sft                 # 隨機小模型，離線
+python3 -m unittest tests.test_full tests.test_sft                 # 隨機小模型，離線
 
 # GPU：用同一份資料做中斷恢復測試。max-steps 是絕對步數上限。
 python3 -m training.train "${args[@]}" --model Qwen/Qwen3.5-2B --device cuda --output runs/pilot-1 \

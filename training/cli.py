@@ -24,8 +24,9 @@ COMMANDS = {
 
 
 def smoke(argv):
-    from . import mtp_config, ple_config, prepare_sft, train, qwen
-    from .architecture_config import PUBLIC_ARCHITECTURES, public_architecture
+    from . import prepare_sft, train, qwen
+    from lai_model import mtp_config, ple_config
+    from lai_model.architecture_config import PUBLIC_ARCHITECTURES, public_architecture
     from .arguments import (add_attention_options, add_model_split, add_parallelism_option,
                             check_attention_options, check_model_split)
     from .progress import add_options as add_log_options

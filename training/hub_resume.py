@@ -91,7 +91,7 @@ def _defaults(path, stage, argv):
         if sig.get('optimizer') in OPTIMIZER_IDS.values():
             set_if_omitted('--optimizer', {v:k for k,v in OPTIMIZER_IDS.items()}[sig['optimizer']])
         arch = sig.get('architecture') or {}
-        from .architecture_config import ARCHITECTURES, public_architecture
+        from lai_model.architecture_config import ARCHITECTURES, public_architecture
 
         if arch and arch.get('architecture') not in ARCHITECTURES:
             raise ValueError('Unsupported checkpoint architecture; this version trains Dense and Loop')

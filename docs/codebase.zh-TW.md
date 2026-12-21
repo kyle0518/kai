@@ -1,0 +1,19 @@
+# 程式碼地圖
+
+先從 [`lai_model/forward.py`](../lai_model/forward.py) 看實際執行的 Transformer。模型套件不依賴訓練流程。
+
+| 想了解什麼？ | 從這裡看 |
+| --- | --- |
+| 四個功能怎麼接到 Qwen？ | [`lai_model/architecture.py`](../lai_model/architecture.py) 的 `compose_model`。 |
+| Token 怎麼走完主幹？ | [`lai_model/forward.py`](../lai_model/forward.py) 的 `CachelessBackbone.forward`。順序是嵌入 → 位置與遮罩 → 選用 N-gram 查表 → 執行各主幹層 → 最後的正規化。接著 Qwen 原生的語言模型 head 產生 logits。沒有改動主幹的 Dense 保留原生 forward。 |
+| 每個功能的實作在哪？ | [`ple.py`](../lai_model/ple.py) 查表與注入；[`gated_residual.py`](../lai_model/gated_residual.py) 控制各層內的寫回；[`dual_loop.py`](../lai_model/dual_loop.py) 重跑指定兩組並各自合併；[`mtp.py`](../lai_model/mtp.py) 計算額外的預測與訓練 loss。 |
+| `./lai train` 怎麼接到模型？ | [`lai`](../lai) → [`training/cli.py`](../training/cli.py) → [`training/train.py`](../training/train.py) → [`training/full.py`](../training/full.py) 的 `create` 呼叫組裝入口並安排裝置。 |
+| 備料、規劃、推論跟測試在哪？ | [`training/prepare_stage.py`](../training/prepare_stage.py) 備料、[`training/plan_training.py`](../training/plan_training.py) 規劃硬體、[`evaluation/`](../evaluation) 推論與評分、[`tests/`](../tests) 離線驗證。 |
+
+四個都開時：Qwen token 嵌入 → 第 1 到第 6 組（每組 3 個 DeltaNet 和 1 個 Attention）→ 最後的正規化 → 下一 token head，MTP 在訓練時另外計算未來 token 的 loss。第 3、4 組各多跑一輪再合併；PLE 在第 1、3、5 組末尾注入，若該組有 Loop 則等合併後才注入。主幹 Gated Residual 作用在各實體層內，重跑時也會套用。
+
+本地 CPU 驗證：
+
+```bash
+python -m unittest tests.test_architecture tests.test_dual_loop tests.test_gated_residual tests.test_ple tests.test_mtp
+```

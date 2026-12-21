@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from . import full, train
-from .architecture_config import architecture_settings
+from lai_model.architecture_config import architecture_settings
 
 
 def probe(output, architecture, device, dtype, hardware):

@@ -10,8 +10,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from . import full, mtp_config, ple_config
-from .architecture_config import RECURRENT, architecture_settings, public_architecture
+from . import full
+from lai_model import mtp_config, ple_config
+from lai_model.architecture_config import RECURRENT, architecture_settings, public_architecture
 from .qwen import MODEL_ID, MODEL_REVISION
 
 ROOT = Path(__file__).resolve().parents[1]

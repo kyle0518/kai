@@ -1,0 +1,399 @@
+"""Determinism, portable cache replay, invalidation, and tokenizer parity."""
+from contextlib import ExitStack
+from importlib.util import find_spec
+import json
+import multiprocessing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from training import clean_text, cpt, data_cache, prepare_sft, prepare_stage, qwen, rl, train
+
+
+class Backend:
+    def to_str(self):
+        return '{"model":{"type":"fixture"}}'
+
+
+class FastFixture:
+    model_max_length = 4096
+    eos_token = '<|im_end|>'
+    eos_token_id = 1
+    pad_token_id = 0
+    chat_template = 'raw-role-colon'
+    special_tokens_map = {'eos_token': eos_token, 'pad_token': '<|endoftext|>'}
+    backend_tokenizer = Backend()
+
+    def __init__(self):
+        self.calls = 0
+
+    def convert_tokens_to_ids(self, _):
+        return 0
+
+    def convert_ids_to_tokens(self, _):
+        return '<|endoftext|>'
+
+    def encode(self, text, **_):
+        return [n + 2 for n in text.encode()]
+
+    def __call__(self, batch, **kws):
+        self.calls += 1
+        return {'input_ids': [self.encode(text, **kws) for text in batch]}
+
+    def apply_chat_template(self, turns, **kws):
+        prefix = ''.join(t['role'] + ':' + t['content'] + self.eos_token for t in turns)
+        return prefix + ('assistant:' if kws.get('add_generation_prompt') else '')
+
+
+def concurrent_cache(folder, cache_dir, evidence):
+    args = SimpleNamespace(max_length=16, data_cache_dir=cache_dir)
+    tok = FastFixture()
+
+    def verify():
+        with evidence.open('a', encoding='utf-8') as receipt:
+            receipt.write('verified\n')
+        return prepare_stage.verify(folder, 'cpt')
+
+    with ExitStack() as stack:
+        manifest, rows, _ = data_cache.load(args, stack, folder, 'cpt', tok, verify)
+        if not manifest or not rows[0].target:
+            raise RuntimeError('cache result was empty')
+
+
+class CacheTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cache = self.root / 'tokens'
+        self.data = self.root / 'data'
+
+    def cpt_fixture(self):
+        prepare_stage.prepare('cpt', self.data)
+
+    def args(self, size=16):
+        return SimpleNamespace(max_length=size, data_cache_dir=self.cache)
+
+    def verify_cpt(self):
+        return prepare_stage.verify(self.data, 'cpt')
+
+    def test_cpt_full_window_parity_and_warm_replay(self):
+        self.cpt_fixture()
+        tok = FastFixture()
+        self.assertEqual(list(data_cache._examples(self.data / 'train.jsonl', 'cpt', tok, 16))[0][0], [0])
+        with ExitStack() as stack:
+            manifest, train_rows, val_rows = data_cache.load(self.args(), stack, self.data, 'cpt', tok,
+                                                             self.verify_cpt, cap=2)
+            for split, found, cap in [('train', train_rows, None), ('validation', val_rows, 2)]:
+                plain = cpt.Corpus(self.data / f'{split}.jsonl', tok, 16, cap=cap)
+                stack.callback(plain.close)
+                self.assertEqual(plain[:], found[:])
+                self.assertEqual((plain.longest, plain.supervised), (found.longest, found.supervised))
+            self.assertEqual(manifest, self.verify_cpt())
+        with ExitStack() as stack:
+            tok = FastFixture()
+            with patch.object(data_cache, '_build', side_effect=AssertionError('unexpected retokenization')):
+                _, replay, _ = data_cache.load(self.args(), stack, self.data, 'cpt', tok,
+                                                lambda: self.fail('unexpected full audit'), cap=2)
+                self.assertGreater(len(replay), 0)
+                self.assertEqual(tok.calls, 0)
+
+    def test_cache_key_invalidates_length_model_data_and_audit(self):
+        self.cpt_fixture()
+        with ExitStack() as stack:
+            first = FastFixture()
+            data_cache.load(self.args(), stack, self.data, 'cpt', first, self.verify_cpt)
+            newer = FastFixture()
+            data_cache.load(self.args(18), stack, self.data, 'cpt', newer, self.verify_cpt)
+            self.assertGreater(newer.calls, 0)
+            other = FastFixture()
+            other.chat_template += ' modified'
+            data_cache.load(self.args(), stack, self.data, 'cpt', other, self.verify_cpt)
+            self.assertGreater(other.calls, 0)
+        self.assertEqual(len(list(self.cache.glob('*.sqlite3'))), 3)
+        with (self.data / 'train.jsonl').open('a') as raw:
+            raw.write('changed\n')
+        with ExitStack() as stack, self.assertRaisesRegex(ValueError, 'Checksum mismatch'):
+            data_cache.load(self.args(), stack, self.data, 'cpt', FastFixture(), self.verify_cpt)
+
+    def test_partial_failed_build_and_corrupt_header_recover(self):
+        self.cpt_fixture()
+        with ExitStack() as stack:
+            broken = FastFixture()
+            with patch.object(broken, 'encode', side_effect=ValueError('fixture interruption')):
+                with self.assertRaisesRegex(ValueError, 'fixture interruption'):
+                    data_cache.load(self.args(), stack, self.data, 'cpt', broken, self.verify_cpt)
+            self.assertFalse(list(self.cache.glob('*.sqlite3')))
+            data_cache.load(self.args(), stack, self.data, 'cpt', FastFixture(), self.verify_cpt)
+        db, = self.cache.glob('*.sqlite3')
+        db.write_bytes(b'not a database')
+        with ExitStack() as stack:
+            data_cache.load(self.args(), stack, self.data, 'cpt', FastFixture(), self.verify_cpt)
+        self.assertTrue(db.read_bytes().startswith(b'SQLite format 3'))
+
+    def test_portable_cache_reuses_bytes_from_frozen_dataset(self):
+        self.cpt_fixture()
+        self.cache = self.data / 'token-cache'
+        with ExitStack() as stack:
+            data_cache.load(self.args(), stack, self.data, 'cpt', FastFixture(), self.verify_cpt)
+        self.cache = self.root / 'missing'
+        with ExitStack() as stack, patch.object(data_cache, '_build', side_effect=AssertionError):
+            _, rows, _ = data_cache.load(self.args(), stack, self.data, 'cpt', FastFixture(), self.verify_cpt)
+            self.assertGreater(len(rows), 0)
+        self.assertFalse(self.cache.exists())
+
+    def test_kaggle_staging_copies_only_opted_in_matching_portable_cache(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from training import kaggle_cli
+
+        self.cpt_fixture()
+        self.cache = self.data / 'token-cache'
+        with ExitStack() as stack:
+            data_cache.load(self.args(), stack, self.data, 'cpt', FastFixture(), self.verify_cpt)
+        (self.cache / ('a' * 64 + '.sqlite3')).write_bytes(b'ignore unrelated file')
+        output = self.root / 'upload'
+        with redirect_stdout(StringIO()):
+            kaggle_cli.main(['stage-data', '--dataset', 'testuser/reviewed', '--stage', 'cpt',
+                             '--prepared', str(self.data), '--output', str(output),
+                             '--include-token-cache', '--license', 'other', '--license-description', 'fixture'])
+        portable, = output.glob(data_cache.PORTABLE_PREFIX + '*.sqlite3')
+        self.assertFalse(portable.name.endswith('a' * 64 + '.sqlite3'))
+        self.cache = self.root / 'missing'
+        with ExitStack() as stack, patch.object(data_cache, '_build', side_effect=AssertionError):
+            _, rows, _ = data_cache.load(self.args(), stack, output, 'cpt', FastFixture(), self.verify_cpt)
+            self.assertGreater(len(rows), 0)
+        self.assertFalse(self.cache.exists())
+
+    @unittest.skipUnless(find_spec('torch'), 'rank coordination test needs PyTorch')
+    def test_rank_zero_builds_and_peer_reads_without_a_second_audit(self):
+        from torch import distributed
+        self.cpt_fixture()
+        shared = []
+
+        def broadcast_first(payload, src):
+            self.assertEqual(src, 0)
+            shared.extend(payload)
+
+        def receive(payload, src):
+            self.assertEqual(src, 0)
+            payload[:] = shared
+
+        with ExitStack() as stack, patch.object(distributed, 'broadcast_object_list', broadcast_first):
+            _, first, second = data_cache.load(self.args(), stack, self.data, 'cpt', FastFixture(),
+                                                self.verify_cpt, cap=2, group=SimpleNamespace(rank=0))
+            reference = first[:], second[:]
+        with (ExitStack() as stack, patch.object(distributed, 'broadcast_object_list', receive),
+              patch.object(data_cache, '_load', side_effect=AssertionError('peer attempted another audit'))):
+            _, first, second = data_cache.load(self.args(), stack, self.data, 'cpt', FastFixture(),
+                                                self.verify_cpt, cap=2, group=SimpleNamespace(rank=1))
+            self.assertEqual(reference, (first[:], second[:]))
+
+    def test_two_launchers_only_build_once(self):
+        self.cpt_fixture()
+        note = self.root / 'builds.txt'
+        ctx = multiprocessing.get_context('spawn')
+        peers = [ctx.Process(target=concurrent_cache, args=(self.data, self.cache, note)) for _ in range(2)]
+        for peer in peers:
+            peer.start()
+        try:
+            for peer in peers:
+                peer.join(30)
+                self.assertEqual(peer.exitcode, 0)
+        finally:
+            for peer in peers:
+                if peer.is_alive():
+                    peer.terminate()
+                    peer.join()
+        self.assertEqual(note.read_text().splitlines(), ['verified'])
+
+    def test_sft_and_rl_match_reference(self):
+        from io import StringIO
+        from contextlib import redirect_stdout
+
+        with redirect_stdout(StringIO()):
+            prepare_sft.main(['--output', str(self.data)])
+        rl_data = self.root / 'rl'
+        prepare_stage.prepare('rl', rl_data)
+        tok = FastFixture()
+        with ExitStack() as stack:
+            _, sft_a, sft_b = data_cache.load(self.args(2048), stack, self.data, 'sft', tok,
+                                              lambda: prepare_sft.verify(self.data))
+            _, rl_a, rl_b = data_cache.load(self.args(512), stack, rl_data, 'rl', tok,
+                                            lambda: prepare_stage.verify(rl_data, 'rl'), budget=32)
+            for split, sft_rows, rl_rows in [('train', sft_a, rl_a), ('validation', sft_b, rl_b)]:
+                ref = train.read_split(self.data / f'{split}.jsonl', tok, 2048)
+                self.assertEqual(sft_rows[:], ref)
+                self.assertEqual(sft_rows.supervised, train.token_count(ref))
+                self.assertEqual(rl_rows[:], list(rl.tasks(rl_data / f'{split}.jsonl', tok, 512, 32)))
+
+    @unittest.skipUnless(all(find_spec(n) for n in ('tokenizers', 'transformers')),
+                         'real offline Qwen tokenizer parity needs the training environment')
+    def test_real_qwen_fast_tokenizer_same_ids(self):
+        from tokenizers.pre_tokenizers import ByteLevel
+        from transformers import Qwen3_5Tokenizer
+
+        pieces = ['<|endoftext|>', '<|im_start|>', '<|im_end|>'] + sorted(ByteLevel.alphabet())
+        tok = Qwen3_5Tokenizer(vocab={p: i for i, p in enumerate(pieces)}, merges=[],
+                               eos_token='<|im_end|>', pad_token='<|endoftext|>',
+                               extra_special_tokens=['<|im_start|>'])
+        tok.chat_template = (
+            "{% for m in messages %}{{ '<|im_start|>' + m.role + ':' }}"
+            "{% if m.role == 'assistant' and loop.last %}{{ '<think></think>' }}{% endif %}"
+            "{{ m.content + '<|im_end|>' }}{% endfor %}"
+            "{% if add_generation_prompt %}{{ '<|im_start|>assistant:<think></think>' }}{% endif %}")
+        self.assertIsNotNone(data_cache.tokenizer_key(tok))
+        self.cpt_fixture()
+        with ExitStack() as stack:
+            _, rows, _ = data_cache.load(self.args(512), stack, self.data, 'cpt', tok, self.verify_cpt)
+            plain = cpt.Corpus(self.data / 'train.jsonl', tok, 512)
+            stack.callback(plain.close)
+            self.assertEqual(rows[:], plain[:])
+
+    def test_one_cpu_and_process_pool_identical(self):
+        raw = self.root / 'raw'
+        raw.mkdir()
+        text = '清晨到市場買菜的時候記得帶上一個空的購物籃。'
+        for n in range(8):
+            path = raw / f'book{n}.txt'
+            path.write_text('\n'.join(f'{text} 第{n}種情境，第{i}條提醒。' for i in range(4)))
+        runs = []
+        for jobs in (1, 2):
+            cleaned = self.root / f'corpus-{jobs}.jsonl'
+            clean_text.build(raw, cleaned, jobs=jobs)
+            summary = clean_text.verify(cleaned, jobs=jobs)
+            prepared = self.root / f'prepared-{jobs}'
+            prepare_stage.prepare('cpt', prepared, [cleaned], jobs=jobs)
+            runs.append((cleaned.read_bytes(), summary, *[(prepared / f'{name}.jsonl').read_bytes()
+                                                         for name in data_cache.SPLITS]))
+        self.assertEqual(*runs)
+        results = [prepare_sft.collect([prepare_sft.SEED], 23, 42, jobs=jobs)
+                   for jobs in (1, 2)]
+        self.assertEqual(*results)
+
+    def test_legacy_resume_allowlist_only_changes_verified_cache_code(self):
+        from training import data_cache_compat as compat
+
+        for stage in ('cpt', 'sft', 'rl'):
+            names = ['train.py', 'data_cache.py']
+            if stage == 'rl':
+                names.append('rl.py')
+            if stage == 'cpt':
+                names.append('cpt_tokens.py')
+            post = {n: (compat.CPT_PREPARED[n] if n in compat.CPT_PREPARED else compat.TESTED[n]) for n in names}
+            current = dict(stage=stage, data={'train': 'abc'}, source_sha256=dict(post, **{'cpt.py': 'unchanged'}))
+            older_sources = {k: compat.TESTED.get(k, v) for k, v in current['source_sha256'].items()
+                             if k != 'cpt_tokens.py'}
+            recent = dict(current, source_sha256=older_sources)
+            older = dict(current, source_sha256={k: compat.PRE_CACHE.get(k, v)
+                                                 for k, v in recent['source_sha256'].items()
+                                                 if k != 'data_cache.py'})
+            for previous in (recent, older):
+                with self.subTest(stage=stage, keys=list(previous['source_sha256'])):
+                    self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+                    self.assertFalse(compat.pre_cpt_tokens_match(dict(previous, data={'train': 'different'}), current))
+                    for name in (*names, 'cpt.py'):
+                        tampered = dict(current, source_sha256={**current['source_sha256'], name: 'unreviewed'})
+                        self.assertFalse(compat.pre_cpt_tokens_match(previous, tampered))
+
+    def test_fsdp_optimizer_addition_only_bridges_unchanged_updates(self):
+        from training import data_cache_compat as compat
+
+        for distribution, optimizer, names in (
+            ('ddp', 'torch-muon-adamw-rms-fp32-v1', ('train.py', 'full.py', 'optimizers.py')),
+            ('fsdp2', 'torch-adamw-fp32-v1', ('train.py', 'full.py')),
+        ):
+            with self.subTest(distribution=distribution, optimizer=optimizer):
+                post = {n: compat.FSDP_OPTIMIZERS[n][1] for n in names}
+                current = dict(stage='cpt', distribution=distribution, optimizer=optimizer,
+                               world_size=2, data={'train': 'abc'}, source_sha256=post)
+                prior = dict(current, source_sha256={n: compat.FSDP_OPTIMIZERS[n][0] for n in names})
+                self.assertTrue(compat.pre_cpt_tokens_match(prior, current))
+                self.assertFalse(compat.pre_cpt_tokens_match(dict(prior, world_size=1), current))
+                self.assertFalse(compat.pre_cpt_tokens_match(dict(prior, optimizer='different'), current))
+                for name in names:
+                    changed = dict(current, source_sha256={**post, name: 'unreviewed'})
+                    self.assertFalse(compat.pre_cpt_tokens_match(prior, changed))
+        for optimizer in ('torch-adafactor-fp32-v1', 'torch-muon-adamw-rms-fp32-v1'):
+            with self.subTest(new_fsdp_optimizer=optimizer):
+                post = {n: compat.FSDP_OPTIMIZERS[n][1] for n in ('train.py', 'full.py')}
+                current = dict(stage='cpt', distribution='fsdp2', optimizer=optimizer, source_sha256=post)
+                prior = dict(current, source_sha256={n: compat.FSDP_OPTIMIZERS[n][0] for n in post})
+                self.assertFalse(compat.pre_cpt_tokens_match(prior, current))
+                self.assertFalse(compat.pre_cpt_tokens_match(
+                    prior, dict(current, source_sha256={**post, 'fsdp_optimizers.py': 'new update'})))
+
+    def test_pipeline_hash_bridge_is_limited_to_exact_serial_paths(self):
+        from training import data_cache_compat as compat, mp_pipeline
+
+        old, new = compat.PIPELINE_SERIAL
+        current = dict(stage='cpt', optimizer='adafactor', source_sha256={'train.py': new, 'full.py': 'same'})
+        previous = dict(current, source_sha256={'train.py': old, 'full.py': 'same'})
+        self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+        self.assertTrue(mp_pipeline.serial_resume(previous, current, lambda a,b: a == b))
+        for changed in (
+            dict(current, source_sha256={'train.py': 'unreviewed', 'full.py': 'same'}),
+            dict(current, source_sha256={'train.py': new, 'full.py': 'different'}),
+            dict(current, source_sha256={'train.py': new, 'full.py': 'same', 'mp_pipeline.py': 'hash'}),
+            dict(current, mp_pipeline=mp_pipeline.VERSION),
+        ):
+            self.assertFalse(compat.pre_cpt_tokens_match(previous, changed))
+            self.assertFalse(mp_pipeline.serial_resume(previous, changed, lambda a,b: a == b))
+        self.assertFalse(compat.pre_cpt_tokens_match(dict(previous, mp_pipeline=mp_pipeline.VERSION), current))
+
+    def test_unified_cli_keeps_exact_checkpoint_semantics(self):
+        from training import data_cache_compat as compat
+
+        fields = ('train.py', 'mp_pipeline.py')
+        current = dict(stage='cpt', mp_pipeline='two-slot-decoder-shared-head-v1',
+                       source_sha256={name: compat.PARALLELISM_CLI[name][1] for name in fields})
+        previous = dict(current, source_sha256={name: compat.PARALLELISM_CLI[name][0] for name in fields})
+        self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+        self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, optimizer='unrelated')))
+        self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, mp_pipeline='different')))
+        self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, source_sha256={'train.py': 'unreviewed'})))
+
+    def test_precision_flags_do_not_silently_change_checkpoint_math(self):
+        from training import data_cache_compat as compat
+
+        names = ('train.py', 'rl.py')
+        post = {name: compat.PRECISION_DEFAULTS[name][1] for name in names}
+        current = dict(stage='rl', dtype='torch.bfloat16', source_sha256=post)
+        legacy = dict(current, source_sha256={name: compat.PRECISION_DEFAULTS[name][0] for name in names})
+        self.assertTrue(compat.pre_cpt_tokens_match(legacy, current))
+        self.assertFalse(compat.pre_cpt_tokens_match(legacy, dict(current, dtype='torch.float16')))
+        self.assertFalse(compat.pre_cpt_tokens_match(legacy, dict(current, tf32={'matmul': False})))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            legacy, dict(current, source_sha256={**post, 'precision.py': 'explicit policy'})))
+
+    def test_recurrent_mtp_migration_only_matches_the_unmodified_text_loss(self):
+        from training import data_cache_compat as compat
+
+        names = ('train.py', 'full.py')
+        post = {n: compat.RECURRENT_MTP_OFF[n][1] for n in names}
+        current = dict(stage='cpt', optimizer='optimizer', source_sha256=post)
+        previous = dict(current, source_sha256={n: compat.RECURRENT_MTP_OFF[n][0] for n in names})
+        self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+        self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, mtp={'depth': 2})))
+        self.assertFalse(compat.pre_cpt_tokens_match(dict(previous, mtp={'depth': 1}), current))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            previous, dict(current, source_sha256={**post, 'full.py': 'unknown'})))
+
+    def test_clean_cache_is_reused_by_identical_content_and_scoped_to_rules(self):
+        raw = self.root / 'raw'
+        raw.mkdir()
+        path = raw / 'one.txt'
+        path.write_text('請把舊書依照書背顏色排好。\n帶著購物籃在市場買菜。\n站在門口等朋友。')
+        cache = self.cache
+        clean_text.build(raw, self.root / 'first.jsonl', cache=cache)
+        path.rename(raw / 'two.txt')
+        with patch.object(clean_text, 'clean_document', side_effect=AssertionError('repeat cleaning')):
+            clean_text.build(raw, self.root / 'second.jsonl', cache=cache)
+        clean_text.build(raw, self.root / 'third.jsonl', cache=cache, min_ratio=.9)
+        self.assertEqual(len(list(cache.glob('*.json'))), 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

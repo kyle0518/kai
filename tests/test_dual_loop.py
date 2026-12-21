@@ -1,0 +1,267 @@
+"""Tests use a real 24-layer tiny Qwen3.5 snapshot, without downloads."""
+from contextlib import nullcontext, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from lai_model.architecture_config import architecture_settings
+from training import full, qwen, train
+
+
+class DualLoopTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import torch
+        from training import prepare_sft, prepare_stage
+        from .test_sft import tiny_model
+
+        cls.addClassCleanup(torch.set_num_threads, torch.get_num_threads())
+        torch.set_num_threads(1)
+        cls.enterClassContext(patch.dict(os.environ, {'HF_HUB_OFFLINE': '1'}))
+        cls.root = Path(cls.enterClassContext(TemporaryDirectory()))
+        cls.source = cls.root / 'tiny'
+        tiny_model(cls.source, (('linear_attention',) * 3 + ('full_attention',)) * 6)
+        with redirect_stdout(io.StringIO()):
+            prepare_stage.prepare('cpt', cls.root / 'cpt')
+            prepare_sft.main(['--output', str(cls.root / 'sft')])
+
+    def load(self, mode='dualloop', *, backend='eager'):
+        import torch
+        from lai_model.architecture import apply_architecture
+
+        model = qwen.load_model(str(self.source), dtype=torch.float32, attention_backend=backend)
+        return apply_architecture(model, mode)
+
+    def test_schedule_weights_zero_initialization_and_gradient(self):
+        import torch
+        from lai_model.architecture import apply_architecture
+        from training.plan_memory import Shape
+
+        ids = torch.arange(1, 9).view(1, -1)
+        m = self.load('dense').eval()
+        physical = m.model.layers
+        count = sum(p.numel() for p in m.parameters())
+        with torch.no_grad():
+            reference = m(ids, use_cache=False).logits
+        apply_architecture(m, 'dualloop')
+        shape = Shape.from_model(m, m.config)
+        expected = (*range(12), *range(8, 12), *range(12, 16), *range(12, 16), *range(16, 24))
+        self.assertIs(m.model.layers, physical)
+        self.assertEqual(m.model.schedule, expected)
+        self.assertEqual(tuple(x[0] for x in shape.checkpoint_groups), expected)
+        self.assertEqual(sum(p.numel() for p in m.parameters()) - count, m.config.hidden_size * 4)
+        self.assertEqual(architecture_settings('dualloop')['layers'], list(range(8, 16)))
+        with self.assertRaisesRegex(ValueError, 'independent cores'):
+            architecture_settings('dualloop', repeats=3)
+        for optimizer in ('adafactor', 'adamw', 'muon'):
+            cut, _ = full.plan(m, 2, m._lai_architecture, optimizer)
+            self.assertNotIn(cut, (9, 10, 11, 13, 14, 15))
+        visits = []
+        from contextlib import ExitStack
+        with ExitStack() as lifetime, torch.no_grad():
+            for i, layer in enumerate(physical):
+                lifetime.enter_context(layer.register_forward_pre_hook(lambda *_args, i=i: visits.append(i)))
+            m.eval()
+            torch.testing.assert_close(m(ids, use_cache=False).logits, reference, atol=0, rtol=0)
+        self.assertEqual(tuple(visits), expected)
+        m.train()
+        m(ids, use_cache=False).logits.square().mean().backward()
+        for gate in m.model.loop_gates:
+            self.assertTrue(gate.bias.grad.abs().sum() > 0)
+            self.assertTrue(torch.isfinite(gate.gain.grad).all())
+
+    def test_nonzero_gate_cached_decode_matches_full_and_l15_uses_two_slots(self):
+        import torch
+        from lai_model.loop_cache import DualLoopCache
+
+        ids = torch.tensor([[3, 5, 13, 34, 25, 18, 42, 31], [0, 0, 9, 11, 24, 39, 31, 19]])
+        mask = (ids != 0).long()
+        pos = (mask.cumsum(-1) - 1).clamp_min(0)
+        for backend in ('eager', 'sdpa'):
+            m = self.load(backend=backend).eval()
+            with torch.no_grad():
+                m.model.loop_gates[0].bias.fill_(.45)
+                m.model.loop_gates[1].gain.fill_(.33)
+                reference = m(ids, attention_mask=mask, position_ids=pos, use_cache=False).logits
+                prefill = m(ids[:, :5], attention_mask=mask[:, :5], position_ids=pos[:, :5], use_cache=True)
+                cache = prefill.cache
+                self.assertIsInstance(cache, DualLoopCache)
+                self.assertEqual(len(cache.layers), 32)
+                self.assertEqual(cache.get_seq_length(), 5)
+                for i in range(5, ids.shape[1]):
+                    out = m(ids[:, i:i+1], attention_mask=mask[:, :i+1], position_ids=pos[:, i:i+1],
+                            cache=cache, use_cache=True)
+                    torch.testing.assert_close(out.logits[:, -1], reference[:, i], rtol=1e-4, atol=2e-5)
+                self.assertIsNot(cache.layers[15], cache.layers[31])
+                self.assertIsNot(cache.layers[8], cache.layers[24])
+                self.assertEqual(cache.get_seq_length(15), 8)
+                self.assertEqual(cache.get_seq_length(31), 8)
+                with self.assertRaisesRegex(ValueError, 'request-local'):
+                    self.load().eval()(ids[:, -1:], cache=cache, use_cache=True)
+                from transformers import GenerationConfig
+                conf = GenerationConfig(do_sample=False, use_cache=True, max_new_tokens=3,
+                                        eos_token_id=None, pad_token_id=0)
+                got = m.generate(ids, attention_mask=mask, generation_config=conf)
+                self.assertEqual(got.shape[1], ids.shape[1] + 3)
+
+    def test_pipeline_detached_boundary_keeps_gradients_and_update_equivalent(self):
+        import torch
+        from training.mp_dual import backward_stages, collate
+
+        class LocalTransport:
+            def compute_on(self, _):
+                return nullcontext()
+            def send(self, _source, _dest, values):
+                if len(values) == 5 and values[3] is not None:
+                    assert values[3].ndim == 2, 'do not send an expanded attention mask between GPUs'
+                return tuple(t.detach().clone() if t is not None else None for t in values)
+            def receive(self, _dest, message):
+                return message
+            def inputs(self, rows, pad):
+                return collate(rows, pad, torch.device('cpu'))
+
+        device = torch.device('cpu')
+        for cut in (8, 12, 16):
+            options = SimpleNamespace(model=str(self.source), revision=None, device='cpu',
+                                      method='full', architecture_config=architecture_settings('dualloop'))
+            a, b = (full.create(options, torch.float32, device, {}) for _ in range(2))
+            aopt, bopt = (full.optimizer(m, .0003) for m in (a, b))
+            b._lai_mp_pipeline = SimpleNamespace(backward=lambda m, groups, pad, count, scaler:
+                backward_stages(torch, LocalTransport(), cut, m, groups, pad, count, scaler))
+            rows = [train.Example([1], [2,3,4,5]), train.Example([1,3], [3,4]),
+                    train.Example([1,2], [4,5,6]), train.Example([1], [5,6,7]),
+                    train.Example([2,3], [6])]
+            for _ in range(2):
+                x = train.update(a, aopt, torch.amp.GradScaler('cuda', enabled=False), rows, 2, 0, device)
+                y = train.update(b, bopt, torch.amp.GradScaler('cuda', enabled=False), rows, 2, 0, device)
+                torch.testing.assert_close(torch.tensor(x), torch.tensor(y), rtol=3e-5, atol=1e-5)
+                for p, q in zip(a.parameters(), b.parameters(), strict=True):
+                    torch.testing.assert_close(p, q, rtol=3e-5, atol=1e-6)
+
+    def invoke(self, *args):
+        entry = Path(__file__).resolve().parents[1] / 'lai'
+        result = subprocess.run([sys.executable, str(entry), *map(str, args)], capture_output=True,
+                                text=True, timeout=120, env={**os.environ, 'HF_HUB_OFFLINE': '1',
+                                                            'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def test_public_cpt_resume_sft_and_explicit_dense_cpt_transfer(self):
+        from training import cli
+
+        roots = [self.root / p for p in ('first', 'resumed', 'second', 'dense-cpt', 'transferred')]
+        common = ['--model', str(self.source), '--device', 'cpu', '--max-length', '32',
+                  '--gradient-accumulation', '1', '--no-hf-upload', '--epochs', '3']
+        with redirect_stdout(io.StringIO()):
+            cli.main(['train','cpt','--architecture','dualloop','--data',str(self.root/'cpt'),
+                      '--output',str(roots[0]),'--max-steps','1',*common])
+            cli.main(['train','cpt','--architecture','dualloop','--data',str(self.root/'cpt'),
+                      '--resume',str(roots[0]/'checkpoint.pt'),
+                      '--output',str(roots[1]),'--max-steps','2',*common])
+            cli.main(['train','sft','--data',str(self.root/'sft'),'--init-full',str(roots[1]),
+                      '--output',str(roots[2]),'--max-steps','1',*common,'--max-length','1024'])
+            cli.main(['train','cpt','--architecture','dense','--data',str(self.root/'cpt'),
+                      '--output',str(roots[3]),'--max-steps','1',*common])
+            cli.main(['train','sft','--architecture','dualloop','--data',str(self.root/'sft'),
+                      '--init-full',str(roots[3]),'--output',str(roots[4]),'--max-steps','1',*common,'--max-length','1024'])
+        for i in (0,1,2,4):
+            saved = json.loads((roots[i]/'run.json').read_text())
+            self.assertEqual(saved['signature']['architecture']['architecture'], 'dualloop')
+        transferred = json.loads((roots[4]/'run.json').read_text())
+        self.assertTrue(transferred['signature']['parent']['initializes_dualloop'])
+        import torch
+        original = torch.load(roots[0]/'checkpoint.pt', map_location='cpu', weights_only=True)
+        advanced = torch.load(roots[1]/'checkpoint.pt', map_location='cpu', weights_only=True)
+        self.assertEqual(advanced['step'], original['step']+1)
+        for k in ('model.loop_gates.0.bias', 'model.loop_gates.1.bias'):
+            self.assertFalse(torch.equal(original['full'][k], advanced['full'][k]))
+        from evaluation.sft import HFEngine
+        from training import lineage
+        with self.assertRaisesRegex(ValueError, 'unquantized evaluation only'):
+            full.inspect(roots[2], 'export', str(self.source), None, qwen.load_tokenizer(str(self.source)),
+                         lineage.snapshot(str(self.source)))
+        engine = HFEngine(SimpleNamespace(model=str(self.source), revision=None,
+                                          full_run=roots[2], device='cpu'))
+        engine.select_experiment_variant('full')
+        with torch.inference_mode():
+            result = engine.model.generate(torch.tensor([[5,13,41,17]]), use_cache=True, max_new_tokens=2)
+        self.assertEqual(result.shape, (1, 6))
+
+    def test_public_speed_tools(self):
+        for mode in ('bench-forward', 'bench-generate', 'bench-train'):
+            out = self.root / (mode + '.json')
+            flags = ['--max-length','12','--gradient-accumulation','2'] if mode == 'bench-train' else ['--lengths','12']
+            if mode == 'bench-generate':
+                flags += ['--new-tokens','3']
+            self.invoke(mode, '--architecture','loop','--model',self.source,
+                        '--device','cpu','--cpu-threads','1','--warmup','1','--repeats','2','--json',out,*flags)
+            data = json.loads(out.read_text())
+            if mode == 'bench-train':
+                self.assertEqual(data['candidate']['hardware']['logical_layers'], 32)
+                self.assertGreater(data['candidate']['effective_tokens_per_second'], 0)
+                self.assertEqual(data['candidate']['effective_tokens_per_update'], data['baseline']['effective_tokens_per_update'])
+            else:
+                counts = data['logical_layer_visits' if mode == 'bench-forward' else 'logical_layer_visits_per_forward']
+                self.assertEqual(counts, {'dense':24, 'loop':32})
+                self.assertGreater(data['results'][0]['loop_over_dense_latency'], 0)
+
+    def test_kaggle_job_forwards_fixed_architecture(self):
+        from training.kaggle_job import architecture_args, job_architecture, normalize_settings
+        from training.kaggle_cli import RUNTIME
+
+        for path in ('lai_model/dual_loop.py','training/mp_dual.py','evaluation/training_speed.py'):
+            self.assertIn(path, RUNTIME)
+        normalized = normalize_settings(dict(architecture='dualloop', parallelism='mp-pipeline'))
+        self.assertEqual(normalized['gradient_accumulation'], 2)
+        with self.assertRaisesRegex(ValueError, 'microbatches'):
+            normalize_settings(dict(architecture='dualloop', parallelism='mp-pipeline', gradient_accumulation=1))
+
+        cfg = dict(architecture='dualloop', architecture_layers=None)
+        self.assertEqual(job_architecture(cfg), architecture_settings('dualloop'))
+        self.assertEqual(architecture_args(cfg),
+                         ['--architecture','loop','--architecture-layers','8,9,10,11,12,13,14,15'])
+
+    def test_previous_dense_checkpoint_fingerprints_are_not_dualloop(self):
+        from training.data_cache_compat import DUAL_LOOP_INTRO, pre_cpt_tokens_match
+
+        old = dict(stage='cpt', architecture=architecture_settings('dense'), batch_size=1,
+                   source_sha256={n: before for n, (before, _) in DUAL_LOOP_INTRO.items()})
+        current = dict(old, source_sha256={n: after for n, (_, after) in DUAL_LOOP_INTRO.items()})
+        self.assertTrue(pre_cpt_tokens_match(old, current))
+        self.assertFalse(pre_cpt_tokens_match(old, dict(current, batch_size=2)))
+        self.assertFalse(pre_cpt_tokens_match(old, dict(current, architecture=architecture_settings('dualloop'))))
+
+    def test_two_cuda_gpu_pipeline_parity(self):
+        import torch
+        from training import mp_pipeline, precision
+
+        if torch.cuda.device_count() < 2:
+            self.skipTest('requires two physical CUDA GPUs')
+        device = torch.device('cuda')
+        state = SimpleNamespace(architecture_config=architecture_settings('dualloop'), method='full',
+                                split_model=True, stage='cpt', device='cuda', model=str(self.source), revision=None,
+                                optimizer='adafactor', gdn_kernels='off', mixed_precision='off',
+                                batch_size=1, max_length=16, gradient_accumulation=3, mp_pipeline=True)
+        a, b = [], []
+        for pipeline in (False, True):
+            _, _, hw = train.configure_device('cuda')
+            dtype = precision.runtime(torch, state, device, hw)
+            model = train.create_model(state, dtype, device, hw)
+            if pipeline:
+                mp_pipeline.configure(model, state, hw)
+                self.assertEqual(hw['mp_pipeline'], 'dualloop-two-slot-stage-v1')
+            a.append(model)
+            b.append(full.optimizer(model,.0003))
+        rows = [train.Example([1], [2,3,4,5]), train.Example([1,2], [3,4]), train.Example([3], [4,5])]
+        out = [train.update(m,o,torch.amp.GradScaler('cuda', enabled=False),rows,1,0,device)
+               for m,o in zip(a,b,strict=True)]
+        torch.testing.assert_close(torch.tensor(out[0]),torch.tensor(out[1]),rtol=1e-4,atol=1e-5)
+        for x,y in zip(a[0].parameters(), a[1].parameters(), strict=True):
+            torch.testing.assert_close(x,y,rtol=1e-4,atol=1e-6)

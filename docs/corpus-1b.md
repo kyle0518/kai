@@ -84,7 +84,7 @@ RAYON_NUM_THREADS=2 .venv/bin/python3 -m training.mix --zip
 
 ```bash
 .venv/bin/python3 -m training.mix --check
-.venv/bin/python3 -m unittest training.test_mix training.test_prepare
+.venv/bin/python3 -m unittest tests.test_mix tests.test_prepare
 cargo test --locked --release --manifest-path training/web_filter/Cargo.toml
 ```
 

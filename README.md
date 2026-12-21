@@ -2,7 +2,7 @@
 
 **Adapt a language model to Taiwanese Traditional Chinese with your own data.**
 
-**English** · [繁體中文](README.zh-TW.md) · [Quick start](#quick-start) · [Common options](#common-options) · [Guides](#guides)
+**English** · [繁體中文](README.zh-TW.md) · [Quick start](#quick-start) · [Common options](#common-options) · [Guides](#guides) · [Model switches](#model-switches)
 
 Lai starts from the text backbone of the [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B). Use articles for continued pretraining (CPT), reviewed conversations for supervised fine-tuning (SFT), then compare against the original model. [Loop](#loop) is the default planner architecture. Dense is the non-recurrent baseline. Both architectures train all text weights. This repository ships tools, not Lai weights or a corpus.
 
@@ -144,6 +144,30 @@ To run training without the planner, specify the settings directly. An existing 
 
 See the [command reference](docs/cli-reference.md) for defaults and other options.
 
+<a id="model-switches"></a>
+## Four independent model switches
+
+For a **fresh** CPT or SFT run, choose each feature separately. The planner defaults to Loop; direct training defaults to Dense when there is no checkpoint to inherit.
+
+| Feature | On | Off | Where it acts |
+| --- | --- | --- | --- |
+| [N-gram PLE gated injection](#ple) | `--ple` | `--no-ple` (also the fresh default) | Reads one shared bigram/trigram table; adds a gated update after groups 1, 3 and 5 by default. Set other sites with `--ple-groups`. |
+| [Backbone Gated Residual](#gated-residual) | `--gated-residual` | Leave out the flag (fresh default) | Gates both the Attention/GDN and MLP residual writes **inside each layer**. It is separate from both PLE and Loop gates. |
+| [Gated Loop](#loop) | `--architecture loop` | `--architecture dense` | Visits groups 3 and 4 a second time **independently**, sharing weights and gating the second pass at each group's end. If PLE also reads group 3, it reads once after the passes merge. |
+| [MTP](docs/mtp.md) | `--mtp` | `--no-mtp` (also the fresh default) | Trains Qwen’s extra future-token predictions from the final decoder state. It does not add decoder visits or turn on speculative generation. |
+
+**All four on:**
+
+```bash
+./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-all \
+  --architecture loop --ple --gated-residual --mtp
+```
+
+To isolate an effect, change exactly one switch and hold model, data and training settings fixed. All four can be enabled for 24-layer CPT/SFT on CPU/CUDA; do not use pipelined MP with PLE or MTP. For `--resume`, keep the trained model settings. SFT initialized from CPT preserves the inherited Loop, Gated Residual and PLE. Pass `--mtp` again to continue training the inherited MTP branch; a new SFT stage can leave MTP off without changing the backbone.
+
+**Reading the code:** start with [the actual transformer forward](lai_model/forward.py) and [model composition](lai_model/architecture.py). [Repository map](docs/codebase.md) explains where the model and training paths meet.
+
+
 <a id="loop"></a>
 ## Loop
 
@@ -166,6 +190,7 @@ Use `--architecture loop` to combine both features. Prefix commands with `!` in 
 
 <a id="guides"></a>
 
+<a id="ple"></a>
 ### N-gram PLE (optional)
 
 `./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-ple --architecture loop --ple`

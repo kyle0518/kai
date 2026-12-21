@@ -10,7 +10,7 @@ from time import perf_counter
 from types import SimpleNamespace
 
 from training import qwen
-from training.architecture_config import PUBLIC_ARCHITECTURES, add_gated_residual_option, architecture_settings, public_architecture
+from lai_model.architecture_config import PUBLIC_ARCHITECTURES, add_gated_residual_option, architecture_settings, public_architecture
 from .forward_speed import nonnegative, positive, timing_summary
 
 

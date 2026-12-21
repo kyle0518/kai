@@ -237,11 +237,55 @@ def before_loop_name(current):
     return dict(current, source_sha256={**src, **{name: LOOP_NAME_ONLY[name][0] for name in seen}})
 
 
+# The model package changes module locations and shares the decoder execution
+# code, not parameter names, schedules or objectives. Bridge only the release
+# immediately before the refactor, then check every other signature field.
+MODEL_PACKAGE = {
+    'architecture.py': ('6582cf4ca2c7172bba1d4db481effb264eb9660fecc235395b9fcfcf7f129b8a',
+        'f158e65de0c9aecde87a0e6554e8463fce378536e726cd6620447411ac748446'),
+    'dual_loop.py': ('dec1fa76e499e59268a938614e862e02ac2a7692e603b82636651d5301db8426',
+        '563d10ace3ccb8dcb2f9fdab75f056fc94eef97b984ef46696b84521b19daae6'),
+    'ple.py': ('2fa56caaef23885650b4cb4bf2e080c6c5a96b2f534a5740cd5a5402ffc38579',
+        'edad788a5432d9740d22c79e09f6f00b90d35c85f0ec52d22424d0257b466ddd'),
+    'forward.py': (None,
+        '49b7aa5f51f75d5ed44f9f08c68a766bfa9d5e81f1e0ef9d33c34c25d7a87dbc'),
+    'full.py': ('7271f67ac6585db435d59554d220bd38e8f1ce0f3a29e0fe6baa594496174090',
+        'fbec756a0d43e65a51ce27f164226a958ef4547ed8e6fc00c8c8a2838af647de'),
+    'rl.py': ('0e8e6a90263ca543501f5d2df051a7716ce11abb5fe51fa4d317248e3246c393',
+        'b3d50b9509b523c8b5258f83604a9e60e3d90fd7e2d52865aff05db47aec75a0'),
+    'train.py': ('059190d99e15c6b3795d83b0afd3152a933701afa3bf98fb642916971f9d8ca8',
+        '032421a86bcb7f6d74d035d4baef2b67d805b3298122a97a199dfe53f89553c9'),
+}
+
+
+def before_model_package(current):
+    sources = current.get('source_sha256', {})
+    required = {'architecture.py', 'forward.py', 'full.py',
+                'rl.py' if current.get('stage') == 'rl' else 'train.py'}
+    seen = sources.keys() & MODEL_PACKAGE.keys()
+    if not required <= seen or any(sources[name] != MODEL_PACKAGE[name][1] for name in seen):
+        return None
+    if current.get('architecture', {}).get('architecture') == 'loop':
+        return None  # Retired checkpoints with this stored spelling stay incompatible.
+    prior = dict(sources)
+    for name in seen:
+        before = MODEL_PACKAGE[name][0]
+        if before is None:
+            prior.pop(name)
+        else:
+            prior[name] = before
+    return dict(current, source_sha256=prior)
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    prior_layout = before_model_package(current)
+    if prior_layout is not None and (resume_matches(previous, prior_layout)
+                                     or pre_cpt_tokens_match(previous, prior_layout)):
+        return True
     old_name = before_loop_name(current)
     if old_name is not None and (resume_matches(previous, old_name)
                                  or pre_cpt_tokens_match(previous, old_name)):

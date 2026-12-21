@@ -2,7 +2,7 @@
 
 **用你自己的資料，把語言模型調成台灣繁體中文。**
 
-[English](README.md) · **繁體中文** · [快速上手](#快速上手) · [常用參數](#常用參數) · [操作指南](#詳細指南)
+[English](README.md) · **繁體中文** · [快速上手](#快速上手) · [常用參數](#常用參數) · [操作指南](#詳細指南) · [模型開關](#model-switches)
 
 Lai 以 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B)的文字主幹為起點。用文章做正文續訓（CPT），用審閱過的對話做微調（SFT），再和原始模型比較。規劃器預設 [Loop](#loop)；Dense 是無迴圈對照，兩種都更新完整文字主幹的權重。這裡提供工具，不附 Lai 成品權重或語料。
 
@@ -144,6 +144,30 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 
 預設值和其他選項見[命令參考](docs/cli-reference.zh-TW.md)。
 
+<a id="model-switches"></a>
+## 四個可獨立開關的模型功能
+
+新開 CPT／SFT 時可各自選擇。規劃器 `plan` 預設用 Loop；直接 `train` 且沒有繼承 checkpoint 時，預設用 Dense。
+
+| 功能 | 開啟 | 關閉 | 開關影響哪裡 |
+| --- | --- | --- | --- |
+| [N-gram／PLE Gated Injection](#ple) | `--ple` | `--no-ple`（新訓練預設） | 共用 bigram／trigram 查表，預設在第 1、3、5 組末尾用各自的 gate 注入。用 `--ple-groups` 改注入位置。 |
+| [主幹 Gated Residual](#gated-residual) | `--gated-residual` | 不加這個旗標（新訓練預設） | 在**每一層內**調整 Attention／GDN 與 MLP 的殘差寫回；不是 PLE 或 Loop 的 gate。 |
+| [Gated Loop](#loop) | `--architecture loop` | `--architecture dense` | 第 3、4 組各自多跑一輪，共用原權重，再由各組自己的 gate 合併兩輪。若同時開 PLE，第 3 組仍只在合併後注入一次。 |
+| [MTP](docs/mtp.zh-TW.md) | `--mtp` | `--no-mtp`（新訓練預設） | 利用最終隱狀態訓練 Qwen 額外的未來 token 預測。不增加主幹層的執行次數，也不會開啟推測解碼。 |
+
+**四個都開：**
+
+```bash
+./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-all \
+  --architecture loop --ple --gated-residual --mtp
+```
+
+要做消融實驗，每次只改一個開關，模型、資料和訓練設定保持一致。四項可在 24 層模型的 CPU／CUDA CPT、SFT 一起使用；開 PLE 或 MTP 時不用 MP pipeline。若用 `--resume`，請維持原來的模型設定；從 CPT 接到 SFT 會沿用 Loop、Gated Residual 和 PLE；MTP 則要再帶 `--mtp` 才會繼續訓練，新開的 SFT 階段也可不開 MTP 而保留主幹。
+
+**想看程式從哪裡開始：**先讀[實際的 Transformer forward](lai_model/forward.py)與[模型組裝入口](lai_model/architecture.py)，再看[程式碼地圖](docs/codebase.zh-TW.md)找訓練與裝置配置的部分。
+
+
 <a id="loop"></a>
 ## Loop
 
@@ -166,6 +190,7 @@ Loop 讓 L8–L11 和 L12–L15 各自跑兩輪，以零起點閘門寫回。共
 
 <a id="操作指南"></a>
 
+<a id="ple"></a>
 ### N-gram PLE（選用）
 
 `./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-ple --architecture loop --ple`

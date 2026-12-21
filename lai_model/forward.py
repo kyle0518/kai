@@ -1,0 +1,122 @@
+"""Transformer forward: embedding → decoder visits → norm → Qwen language head.
+
+Stock Dense uses Transformers' native decoder (including its native cache).
+Lai's Dense+PLE, split Dense, and Loop use the execution entry below:
+  1. Embed tokens and prepare positions, RoPE, and attention masks.
+  2. Look up N-gram features once when PLE is attached.
+  3. Visit physical decoder layers. Loop visits its two cores twice, merges
+     each one, then applies any PLE injection at that core's boundary.
+     The optional Gated Residual is inside each physical decoder layer.
+  4. Normalize the final hidden states; Qwen's tied head produces logits.
+     An explicit MTP training batch also uses those states in mtp.training_forward.
+
+Start here for the execution flow; architecture.compose_model installs the
+optional parts, and training/ owns data loading, losses, placement and updates.
+"""
+import torch
+from torch import nn
+
+
+class CachelessBackbone(nn.Module):
+    """Run stock layers across placement boundaries, with optional PLE."""
+
+    def __init__(self, dense):
+        super().__init__()
+        self.config = dense.config
+        self.embed_tokens = dense.embed_tokens
+        self.layers = dense.layers
+        self.norm = dense.norm
+        self.rotary_emb = dense.rotary_emb
+
+    def forward(self, input_ids=None, attention_mask=None, position_ids=None,
+                cache=None, inputs_embeds=None, use_cache=None, **kwargs):
+        from transformers.modeling_outputs import BaseModelOutputWithPast
+
+        cache = self.decode_cache(cache, kwargs.pop('past_key_values', None), use_cache)
+        if kwargs.pop('output_attentions', False) or kwargs.pop('output_hidden_states', False):
+            raise ValueError(self.hidden_dump_error)
+        hidden, rotary, masks, positions = self.prepare_decoder(
+            input_ids, attention_mask, position_ids, inputs_embeds, cache)
+        values = self._ple_values(input_ids, attention_mask, positions)
+        hidden = self.run_decoder(hidden, (rotary, masks, positions), kwargs, cache, values)
+        hidden = self.norm(hidden.to(self.norm.weight.device))
+        return BaseModelOutputWithPast(last_hidden_state=hidden, cache=cache)
+
+    hidden_dump_error = 'Cacheless backbone currently returns logits, not per-pass attention/hidden dumps'
+
+    def decode_cache(self, cache, legacy, use_cache):
+        if cache is not None or legacy is not None or use_cache:
+            raise ValueError('Cacheless backbone requires use_cache=False; cached decoding is not implemented')
+        return None
+
+    def prepare_decoder(self, input_ids=None, attention_mask=None, position_ids=None,
+                        inputs_embeds=None, cache=None):
+        if (input_ids is None) == (inputs_embeds is None):
+            raise ValueError('Specify exactly one of input_ids or inputs_embeds')
+        hidden = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+        # Qwen3.5 uses one text position and three RoPE position channels.
+        if position_ids is None:
+            start = cache.get_seq_length() if cache is not None else 0
+            position_ids = torch.arange(start, start + hidden.size(1), device=hidden.device)
+            position_ids = position_ids.view(1, 1, -1).expand(4, hidden.size(0), -1)
+        elif position_ids.ndim == 2:
+            position_ids = position_ids.unsqueeze(0).expand(4, -1, -1)
+        positions = None
+        if position_ids.ndim == 3 and position_ids.shape[0] == 4:
+            positions, position_ids = position_ids[0], position_ids[1:]
+        masks = self.decoder_masks(hidden, attention_mask, positions, cache)
+        return hidden, self.rotary_emb(hidden, position_ids), masks, positions
+
+    def decoder_masks(self, hidden, attention_mask, positions, cache=None):
+        from transformers.masking_utils import create_causal_mask, create_recurrent_attention_mask
+
+        if isinstance(attention_mask, dict):
+            return attention_mask
+        args = dict(config=self.config, inputs_embeds=hidden, attention_mask=attention_mask,
+                    cache=cache, position_ids=positions)
+        return {'full_attention': create_causal_mask(**args),
+                'linear_attention': create_recurrent_attention_mask(**args)}
+
+    def run_decoder(self, hidden, state, kwargs, cache, ple_values):
+        visit = LayerVisits(self, state, kwargs, ple_values)
+        return visit(hidden, 0, len(self.layers), cache)
+
+    def _ple_values(self, input_ids, attention_mask, positions):
+        memory = getattr(self, 'lai_ple', None)
+        return memory(input_ids, attention_mask, positions) if memory is not None else None
+
+    def _ple_after(self, hidden, layer, values):
+        if values is not None and str(layer) in self.lai_ple.readers:
+            hidden = self.lai_ple.readers[str(layer)](hidden, values.to(hidden.device))
+        return hidden
+
+
+class LayerVisits:
+    """Run stock or Gated Residual layers; transfer decoder context once per device."""
+
+    def __init__(self, backbone, state, kwargs, ple_values):
+        self.backbone = backbone
+        self.state = state
+        self.kwargs = kwargs
+        self.ple_values = ple_values
+        self.contexts = {}
+
+    def __call__(self, hidden, start, end, cache, *, read_ple=True):
+        rotary, masks, positions = self.state
+        backbone = self.backbone
+        for index in range(start, end):
+            layer = backbone.layers[index]
+            target = getattr(backbone, '_lai_fsdp_device', layer.input_layernorm.weight.device)
+            if target not in self.contexts:
+                self.contexts[target] = (
+                    tuple(t.to(target) for t in rotary),
+                    {kind: mask.to(target) if mask is not None else None for kind, mask in masks.items()},
+                    positions.to(target) if positions is not None else None,
+                )
+            pos, attention, ids = self.contexts[target]
+            hidden = layer(hidden.to(target), position_embeddings=pos,
+                           attention_mask=attention[backbone.config.layer_types[index]],
+                           position_ids=ids, cache=cache, use_cache=cache is not None, **self.kwargs)
+            if read_ple:
+                hidden = backbone._ple_after(hidden, index, self.ple_values)
+        return hidden

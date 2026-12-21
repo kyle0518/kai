@@ -312,8 +312,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     import torch
     from transformers import Qwen3_5TextConfig
 
-    from . import distributed, fsdp2, full, mp_pipeline, mtp, precision, qwen, train
-    from .architecture_config import architecture_settings
+    from . import distributed, fsdp2, full, mp_pipeline, precision, qwen, train
+    from lai_model import mtp
+    from lai_model.architecture_config import architecture_settings
 
     phase('Reading model configuration')
     mode = payload['mode']
@@ -351,7 +352,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         examples = [train.Example([1], [rng.randrange(1, config.vocab_size) for _ in range(length - 1)])
                     for _ in range(count * microbatches)]
         if requested_ple:
-            from . import ple_config
+            from lai_model import ple_config
 
             args._lai_ple_index = ple_config.build(
                 examples, SimpleNamespace(all_special_ids=[], eos_token_id=None, pad_token_id=0), requested_ple)

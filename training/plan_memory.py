@@ -7,7 +7,7 @@ All coefficients below are budgeting allowances, not measured CUDA allocations.
 from dataclasses import dataclass
 from math import prod
 
-from .mtp_config import LOGIT_CHUNK
+from lai_model.mtp_config import LOGIT_CHUNK
 
 GIB = 2**30
 
@@ -151,7 +151,7 @@ def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precisio
         stash += 6 * 4 * hidden * sum(start <= g[-1] < end for g in shape.dual_cores)
         if shape.ple_layers:
             # Exact index buffers, shared lookup gradients, and retained read-out activations.
-            from .ple_config import ROWS, WIDTH
+            from lai_model.ple_config import ROWS, WIDTH
 
             if mode != 'split' or part == 0:
                 stash += 2 * ROWS * 8 + 4 * n * (2 * WIDTH + 8)

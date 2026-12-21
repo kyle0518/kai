@@ -9,10 +9,11 @@ import os
 from pathlib import Path
 import shlex
 
-from . import mp_pipeline, mtp_config, plan_choices, plan_eta, ple_config, precision, qwen
+from . import mp_pipeline, plan_choices, plan_eta, precision, qwen
+from lai_model import mtp_config, ple_config
 from .arguments import (LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS, add_parallelism_option,
                         default_model_revision)
-from .architecture_config import PUBLIC_ARCHITECTURES, public_architecture
+from lai_model.architecture_config import PUBLIC_ARCHITECTURES, public_architecture
 from .plan_memory import GIB, Shape, estimate, fsdp_state
 from .progress_style import CommandProgress
 MODES = {
@@ -123,8 +124,8 @@ def model_revision(model, requested):
 def model_budget(args, torch):
     from transformers import AutoConfig, Qwen3_5ForCausalLM, Qwen3_5TextConfig
     from . import full
-    from .architecture import apply_architecture
-    from .architecture_config import RECURRENT, architecture_settings
+    from lai_model.architecture import compose_model
+    from lai_model.architecture_config import architecture_settings
 
     revision = model_revision(args.model, args.revision)
     if (args.model, revision) in ((qwen.MODEL_ID, qwen.MODEL_REVISION), (qwen.BASE_ID, qwen.BASE_REVISION)):
@@ -142,17 +143,14 @@ def model_budget(args, torch):
         model = Qwen3_5ForCausalLM(config)
         model.tie_weights()
         if getattr(args, 'mtp', False):
-            from .mtp import Predictor
+            from lai_model.mtp import Predictor
 
             model.mtp = Predictor(model.config)
-        if settings['architecture'] in RECURRENT or settings.get('gated_residual'):
-            apply_architecture(model, **{key: value for key, value in settings.items() if key != 'version'})
+        ple_index = None
         if getattr(args, 'ple', False):
-            from . import ple
-
             selected = ple_config.groups(args.ple_groups or ple_config.DEFAULT_GROUPS)
-            ple.attach(model, dict(version=ple_config.VERSION, groups=list(selected),
-                                   excluded=[], bigram=[], trigram=[]))
+            ple_index = dict(version=ple_config.VERSION, groups=list(selected), excluded=[], bigram=[], trigram=[])
+        compose_model(model, settings, ple_index=ple_index)
     if not all(p.is_meta for p in model.parameters()):
         raise RuntimeError('The model did not support allocation-free shape inspection')
     if config.tie_word_embeddings and model.lm_head.weight is not model.model.embed_tokens.weight:
@@ -894,7 +892,7 @@ def main(argv=None):
     add_parallelism_option(parser, planner=True)
     mp_pipeline.add_option(parser, argparse)
     mtp_config.add_options(parser)
-    from .architecture_config import add_gated_residual_option
+    from lai_model.architecture_config import add_gated_residual_option
 
     add_gated_residual_option(parser)
     ple_config.add_options(parser, argparse)

@@ -11,7 +11,7 @@ import random
 from time import perf_counter
 
 from . import data_cache, full, lineage, prepare_sft, qwen, wandb_monitor
-from .architecture_config import PUBLIC_ARCHITECTURES, RECURRENT, architecture_settings, public_architecture
+from lai_model.architecture_config import PUBLIC_ARCHITECTURES, RECURRENT, architecture_settings, public_architecture
 
 LOCAL_MAX_LENGTH = 2048
 TPU_MAX_LENGTH = 512
@@ -109,7 +109,7 @@ def loss_sum(model, batch, pad, device):
         weight = getattr(base, '_lai_mtp_weight', None)
         if weight is None or not base.training:
             return cross_entropy_sum(model(**inputs).logits, labels)
-        from .mtp import positions_and_labels
+        from lai_model.mtp import positions_and_labels
         positions, targets = positions_and_labels(inputs, labels, base._lai_mtp_depth)
         # The model projects and checkpoints small chunks of vocabulary logits.
         # Both objectives still use the same global NTP denominator in update().
@@ -268,7 +268,7 @@ def resume(path, signature, model, optimizer, scaler, *, extra=None, tracking=No
             or serial_resume(state['signature'], signature, data_cache.resume_matches)):
         raise ValueError('Resume mismatch: model, data or training settings changed')
     if signature.get('ple'):
-        from .ple_config import from_checkpoint
+        from lai_model.ple_config import from_checkpoint
 
         from_checkpoint(state)
     if signature.get('distribution') == 'fsdp2':
@@ -384,7 +384,7 @@ def train(args, stack):
         return splits
 
     import torch
-    from . import ple_config
+    from lai_model import ple_config
 
     if (getattr(args, 'ple', None) is not None or getattr(args, 'ple_groups', None) is not None
             or args.resume or parent and parent.get('ple')):
@@ -443,12 +443,12 @@ def train(args, stack):
             signature['source_sha256']['precision.py'] = prepare_sft.file_hash(Path(precision.__file__))
     signature.update(full.signature(args))
     if getattr(args, '_lai_ple_index', None) is not None:
-        from . import ple
+        from lai_model import ple
 
         for module in (ple, ple_config):
             signature['source_sha256'][Path(module.__file__).name] = prepare_sft.file_hash(Path(module.__file__))
     if getattr(args, 'mtp', False):
-        from . import mtp
+        from lai_model import mtp
         signature['source_sha256']['mtp.py'] = prepare_sft.file_hash(Path(mtp.__file__))
     signature['source_sha256']['full.py'] = prepare_sft.file_hash(Path(full.__file__))
     if args.optimizer == 'muon':
@@ -464,18 +464,18 @@ def train(args, stack):
         signature['max_length'] = args.max_length
         signature['source_sha256']['cpt.py'] = prepare_sft.file_hash(Path(cpt.__file__))
         signature['source_sha256']['cpt_tokens.py'] = prepare_sft.file_hash(Path(cpt_tokens.__file__))
-    from . import architecture, architecture_config
+    from lai_model import architecture, architecture_config, forward
 
     signature['architecture'] = settings
     signature['source_sha256'].update(
         {Path(f).name: prepare_sft.file_hash(Path(f))
-         for f in (architecture.__file__, architecture_config.__file__)})
+         for f in (architecture.__file__, architecture_config.__file__, forward.__file__)})
     if settings.get('gated_residual'):
-        from . import gated_residual
+        from lai_model import gated_residual
 
         signature['source_sha256']['gated_residual.py'] = prepare_sft.file_hash(Path(gated_residual.__file__))
     if settings['architecture'] == 'dualloop':
-        from . import dual_loop, loop_cache
+        from lai_model import dual_loop, loop_cache
 
         signature['source_sha256'].update(
             {Path(f).name: prepare_sft.file_hash(Path(f)) for f in (dual_loop.__file__, loop_cache.__file__)})
@@ -633,8 +633,8 @@ def main(argv=None, *, stage=None, prog=None):
     p.add_argument('--architecture', type=public_architecture, choices=PUBLIC_ARCHITECTURES)
     p.add_argument('--architecture-layers', help='ascending, zero-indexed layer IDs, e.g. 8,9,10,11')
     p.set_defaults(method='full')
-    from . import mtp_config, ple_config
-    from .architecture_config import add_gated_residual_option
+    from lai_model import mtp_config, ple_config
+    from lai_model.architecture_config import add_gated_residual_option
 
     mtp_config.add_options(p)
     add_gated_residual_option(p)

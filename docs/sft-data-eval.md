@@ -9,7 +9,7 @@
 ## 1. 離線驗證
 
 ```bash
-python3 -m unittest training.test_prepare_sft evaluation.test_sft_eval
+python3 -m unittest tests.test_prepare_sft tests.test_sft_eval
 python3 -m training.prepare_sft --output data/sft-v1
 python3 -m training.prepare_sft --output data/sft-v1 --check
 python3 -m evaluation.sft --dry-run --profile quick

@@ -65,9 +65,9 @@ Loop 讓 L8–L11 與 L12–L15 各跑兩輪，使用各自的零起始閘門，
 安裝 README 的 CPU 套件後，從 repo 根目錄執行。前兩個命令完全離線，第三個另需已建好的 Linux x86-64 llama.cpp（見 [CPU 部署](training-stages.zh-TW.md#cpu)）。測試資料都是合成的，不會用 Kaggle 帳號、配額或發布模型。
 
 ```bash
-python3 -m unittest training.test_prepare_stage training.test_prepare_sft training.test_rl training.test_full
-python3 -m unittest training.test_kaggle_chain
-LAI_LLAMA_DIR=runs/llama.cpp python3 -m unittest training.test_qat
+python3 -m unittest tests.test_prepare_stage tests.test_prepare_sft tests.test_rl tests.test_full
+python3 -m unittest tests.test_kaggle_chain
+LAI_LLAMA_DIR=runs/llama.cpp python3 -m unittest tests.test_qat
 ```
 
 - **四段交接**：使用微型 Qwen3.5 和已審閱的資料，驗證 Dense 的 CPT、SFT、RL、QAT 逐段讀回完整 checkpoint、權重更新和驗證結果。另用全參數 Loop 驗證 CPT/SFT 重載與未量化生成。這是離線流程檢查，不代表實測 Kaggle、顯存或正式模型品質。

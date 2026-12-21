@@ -203,10 +203,10 @@ def train(args, stack):
         if args.mixed_precision is not None or args.tf32 is not None:
             signature['tf32'] = hardware['tf32']
             signature['source_sha256']['precision.py'] = prepare_sft.file_hash(Path(precision.__file__))
-    from . import architecture, architecture_config
+    from lai_model import architecture, architecture_config, forward
     signature.update(full.signature(args))
     signature['source_sha256'].update({Path(f).name: prepare_sft.file_hash(Path(f))
-                                        for f in (full.__file__, architecture.__file__, architecture_config.__file__)})
+                                        for f in (full.__file__, architecture.__file__, architecture_config.__file__, forward.__file__)})
     if args.device == 'tpu':
         from . import tpu_full
         signature['source_sha256']['tpu_full.py'] = prepare_sft.file_hash(Path(tpu_full.__file__))

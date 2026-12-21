@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 
 from .progress_style import NOTEBOOK_PREFIX
 from . import prepare_sft, prepare_stage
-from .architecture_config import PUBLIC_ARCHITECTURES, public_architecture
+from lai_model.architecture_config import PUBLIC_ARCHITECTURES, public_architecture
 
 ROOT = Path(__file__).resolve().parents[1]
 CODE_FILE = 'lai-training.ipynb'
@@ -23,9 +23,9 @@ ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTesla
                 'tpu': ('TpuV5E8', 'TpuV6E8')}
 # Do not package .git, auth files, fixtures, notebooks, arbitrary input data, or user outputs.
 RUNTIME = (
-    'training/timebox.py', 'training/arguments.py', 'training/precision.py', 'training/progress.py', 'training/progress_style.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/gpu_kernels.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/mp_pipeline.py', 'training/mp_dual.py', 'training/plan_memory.py', 'training/fsdp_optimizers.py', 'training/mtp.py', 'training/mtp_config.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
-    'training/kaggle_job.py', 'training/architecture.py', 'training/architecture_config.py', 'training/loop_cache.py', 'training/dual_loop.py', 'training/gated_residual.py',
-    'training/ple_config.py', 'training/ple.py',
+    'training/timebox.py', 'training/arguments.py', 'training/precision.py', 'training/progress.py', 'training/progress_style.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/gpu_kernels.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/mp_pipeline.py', 'training/mp_dual.py', 'training/plan_memory.py', 'training/fsdp_optimizers.py', 'lai_model/mtp.py', 'lai_model/mtp_config.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
+    'training/kaggle_job.py', 'lai_model/architecture.py', 'lai_model/architecture_config.py', 'lai_model/loop_cache.py', 'lai_model/dual_loop.py', 'lai_model/gated_residual.py',
+    'lai_model/__init__.py', 'lai_model/forward.py', 'lai_model/ple_config.py', 'lai_model/ple.py',
     'training/prep_workers.py', 'training/prepared_output.py', 'training/data_cache.py', 'training/data_cache_compat.py', 'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
     'training/requirements-sft.txt', 'training/sft.py', 'training/train.py', 'training/sft_seed.json', 'training/zh_tw.py',
     'evaluation/engine.py', 'evaluation/grading.py', 'evaluation/profiles.py',
@@ -450,7 +450,7 @@ def main(argv=None):
     from .precision import add_options as add_precision_options
 
     add_precision_options(nb)
-    from . import mtp_config, ple_config
+    from lai_model import mtp_config, ple_config
 
     mtp_config.add_options(nb)
     ple_config.add_options(nb, argparse)
