@@ -157,15 +157,42 @@ class EntryTests(unittest.TestCase):
                     result = self.command(*base, *extra, success=False)
                     self.assertIn('--split-model', result.stderr)
                     self.assertNotIn('Traceback', result.stderr)
+    def test_model_switches_are_independent_opt_in_flags(self):
+        from training import train
+
+        defaults = dict(architecture='dense', ple=False, gated_residual=False, mtp=False)
+        flags = {'--loop': ('architecture', 'loop'), '--ple': ('ple', True),
+                 '--gated-residual': ('gated_residual', True), '--mtp': ('mtp', True)}
+        for extra in ([], *([flag] for flag in flags), list(flags)):
+            with self.subTest(flags=extra), patch.object(train, 'run', side_effect=lambda args: args):
+                args = cli.main(['train', 'cpt', '--model', 'Qwen/Qwen3.5-2B', '--device', 'cpu',
+                                 '--data', 'unused', '--dry-run', *extra])
+                expected = dict(defaults)
+                expected.update(flags[flag] for flag in extra)
+                self.assertEqual({name: getattr(args, name) for name in defaults}, expected)
+        for prefix in (('plan', 'cpt'), ('train', 'cpt'), ('smoke',), ('doctor',)):
+            options = self.command(*prefix, '--help').stdout
+            self.assertIn('--loop', options)
+            self.assertNotIn('--architecture', options)
+            if prefix != ('doctor',):
+                for flag in flags:
+                    self.assertIn(flag, options)
+            for flag in ('--no-ple', '--no-gated-residual', '--no-mtp', '--no-loop'):
+                self.assertNotIn(flag, options)
+
     def test_retired_architecture_and_adapter_options_are_not_launched(self):
         for stage in ('cpt', 'sft', 'qat'):
             help_text = self.command('train', stage, '--help').stdout
-            self.assertIn('{dense,loop}', help_text)
+            self.assertIn('--loop', help_text)
             self.assertNotIn('--init-adapter', help_text)
             self.assertNotIn('--method', help_text)
         for prefix, flags in (
             (('train', 'cpt'), ('--architecture', 'loopres')),
             (('train', 'sft'), ('--architecture', 'moe')),
+            (('train', 'cpt'), ('--no-ple',)),
+            (('train', 'cpt'), ('--no-mtp',)),
+            (('train', 'cpt'), ('--no-gated-residual',)),
+            (('train', 'cpt'), ('--no-loop',)),
             (('plan', 'cpt'), ('--architecture', 'loopres')),
             (('bench-forward',), ('--architecture', 'loopres')),
             (('bench-generate',), ('--no-loopres-cache',)),
@@ -182,7 +209,7 @@ class EntryTests(unittest.TestCase):
     def test_plan_help_lists_option_defaults(self):
         result = self.command('plan', '--help')
         help_text = ' '.join(result.stdout.split())
-        for value in ('default: cpt', 'default: loop', 'default: auto',
+        for value in ('default: cpt', 'omit for the original Dense backbone', 'default: auto',
                       'default: fit', 'try 2048', 'default: 1',
                       'data/<stage>', 'runs/<stage>-01', '--json'):
             self.assertIn(value, help_text)

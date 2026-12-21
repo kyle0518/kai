@@ -149,10 +149,10 @@ class BudgetTests(unittest.TestCase):
             flags = ['--resume=org/checkpoints', '--data', 'split', '--output', 'new']
             with (patch.dict(os.environ, HF_CHECKPOINT_REPO='org/unrelated'),
                   patch.object(hub_resume, 'fetch_latest', return_value=path) as fetch,
-                  patch.object(hub_resume, '_defaults', return_value=['--architecture', 'dualloop'])):
+                  patch.object(hub_resume, '_defaults', return_value=['--loop'])):
                 args = hub_resume.prepare_cli('cpt', flags)
                 self.assertEqual(args, ['--resume='+str(path), '--data', 'split', '--output', 'new',
-                                        '--architecture', 'dualloop', '--hf-repo', 'org/checkpoints'])
+                                        '--loop', '--hf-repo', 'org/checkpoints'])
                 fetch.assert_called_once_with('org/checkpoints', 'cpt')
                 with self.assertRaisesRegex(ValueError, 'same repo'):
                     hub_resume.prepare_cli('cpt', [*flags, '--hf-repo', 'org/other'])

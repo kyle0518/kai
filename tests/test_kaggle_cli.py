@@ -191,10 +191,12 @@ class BuildTests(unittest.TestCase):
         self.assertFalse(self.read('lai-plan.json')['job']['install_dependencies'])
 
     def test_experimental_bundle_contains_full_reproducible_settings(self):
-        flags = self.build('--architecture', 'dualloop', '--evaluate')
+        flags = self.build('--loop', '--ple', '--mtp', '--gated-residual', '--evaluate')
         plan = self.read('lai-plan.json')
         self.assertEqual(flags['machine_shape'], 'NvidiaTeslaT4')
         self.assertEqual(plan['job']['architecture'], 'loop')
+        for name in ('ple', 'mtp', 'gated_residual'):
+            self.assertTrue(plan['job'][name])
         self.assertEqual(plan['job']['architecture_layers'], list(range(8, 16)))
         self.assertIn('training/full.py', plan['code_files'])
         self.assertIn('training/data_cache.py', plan['code_files'])
@@ -223,7 +225,7 @@ class BuildTests(unittest.TestCase):
     def test_refuse_inconsistent_settings(self):
         for args in (('--device', 'tpu', '--accelerator', 'NvidiaTeslaT4'),
                      ('--device', 'tpu', '--architecture', 'moe'),
-                     ('--architecture', 'loop', '--architecture-layers', '8,11'),
+                     ('--loop', '--architecture-layers', '8,11'),
                      ('--device', 'tpu', '--evaluate'),
                      ('--device', 'tpu', '--split-model'), ('--method', 'lora', '--split-model'),
                      ('--mode', 'train'),

@@ -114,7 +114,7 @@ class GatedResidualTests(unittest.TestCase):
         stock, gated, resumed, uninterrupted, sft, converted = (
             work / name for name in ('stock', 'gated', 'resumed', 'two', 'sft', 'converted'))
         self.train('cpt', stock)
-        self.train('cpt', gated, '--architecture', 'dualloop', '--gated-residual')
+        self.train('cpt', gated, '--loop', '--gated-residual')
         run = json.loads((gated / 'run.json').read_text())
         self.assertEqual(run['hardware']['gated_residual_modules'], 48)
         self.assertEqual(run['hardware']['gated_residual_parameters'], 3072)
@@ -123,25 +123,27 @@ class GatedResidualTests(unittest.TestCase):
 
         from training.hub_resume import _defaults
 
-        restored_flags = _defaults(ckpt, 'cpt', [])
-        self.assertIn('--gated-residual', restored_flags)
-        self.assertIn('loop', restored_flags)
+        with self.assertRaisesRegex(ValueError, 'same model switches.*--loop.*--gated-residual'):
+            _defaults(ckpt, 'cpt', [])
+        restored_flags = _defaults(ckpt, 'cpt', ['--loop', '--gated-residual'])
+        self.assertNotIn('--gated-residual', restored_flags)
+        self.assertNotIn('--loop', restored_flags)
 
-        self.train('cpt', resumed, '--architecture', 'dualloop', '--gated-residual',
+        self.train('cpt', resumed, '--loop', '--gated-residual',
                    '--resume', str(ckpt), '--max-steps', '2')
-        self.train('cpt', uninterrupted, '--architecture', 'dualloop', '--gated-residual', '--max-steps', '2')
+        self.train('cpt', uninterrupted, '--loop', '--gated-residual', '--max-steps', '2')
         load = lambda path: torch.load(path / 'checkpoint.pt', map_location='cpu', weights_only=True)['full']
         torch.testing.assert_close(load(resumed), load(uninterrupted), rtol=0, atol=0)
         trained = load(gated)
         self.assertTrue(all(trained[name].abs().sum() > 0 for name in parameter_names(trained)))
-        with self.assertRaisesRegex(ValueError, 'Resume mismatch'):
-            self.train('cpt', work / 'wrong', '--architecture', 'dualloop',
+        with self.assertRaisesRegex(ValueError, 'Resume requires the same model switches'):
+            self.train('cpt', work / 'wrong', '--loop',
                        '--resume', str(ckpt), '--max-steps', '2')
 
         self.train('sft', converted, '--init-full', str(stock), '--gated-residual')
         transfer = json.loads((converted / 'run.json').read_text())['signature']
         self.assertTrue(transfer['parent']['initializes_gated_residual'])
-        self.train('sft', sft, '--init-full', str(resumed))
+        self.train('sft', sft, '--init-full', str(resumed), '--loop', '--gated-residual')
         self.assertEqual(load(resumed).keys(), load(sft).keys())
         with redirect_stdout(io.StringIO()):
             evaluated = cli.main(['eval', '--model', str(self.source), '--device', 'cpu',
@@ -173,12 +175,12 @@ class GatedResidualTests(unittest.TestCase):
               patch.object(plan_benchmark, 'worker_command',
                            return_value=dict(status='passed', tokens_per_second=100.)) as worker,
               redirect_stdout(io.StringIO())):
-            plan = cli.main(['plan', 'cpt', '--architecture', 'dense', '--gated-residual',
+            plan = cli.main(['plan', 'cpt', '--gated-residual',
                              '--model', str(self.source), '--optimizer', 'adafactor', '--max-length', '64',
                              '--no-benchmark', '--json', '--output', str(self.root/'planned')])
             self.assertIn('--gated-residual', split(plan['recommended_usage']))
             self.assertEqual(plan['gated_residual'], dict(modules=48, parameters=3072))
-            cli.main(['plan', 'cpt', '--architecture', 'dense', '--gated-residual',
+            cli.main(['plan', 'cpt', '--gated-residual',
                       '--model', str(self.source), '--optimizer', 'adafactor', '--max-length', '64',
                       '--goal', 'throughput', '--json', '--output', str(self.root/'timed-plan')])
         self.assertTrue(worker.called)
@@ -201,7 +203,6 @@ class GatedResidualTests(unittest.TestCase):
         outfile = self.root / 'benchmark.json'
         with redirect_stdout(io.StringIO()):
             cli.main(['bench-train', '--device', 'cpu', '--model', str(self.source),
-                      '--architecture', 'dense', '--baseline-architecture', 'dense',
                       '--gated-residual', '--max-length', '8', '--gradient-accumulation', '1',
                       '--warmup', '1', '--repeats', '1', '--json', str(outfile)])
         sample = json.loads(outfile.read_text())

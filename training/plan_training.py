@@ -13,7 +13,8 @@ from . import mp_pipeline, plan_choices, plan_eta, precision, qwen
 from lai_model import mtp_config, ple_config
 from .arguments import (LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS, add_parallelism_option,
                         default_model_revision)
-from lai_model.architecture_config import PUBLIC_ARCHITECTURES, public_architecture
+from lai_model.architecture_config import public_architecture
+from .model_flags import add_loop_option, loop_flags
 from .plan_memory import GIB, Shape, estimate, fsdp_state
 from .progress_style import CommandProgress
 MODES = {
@@ -414,7 +415,7 @@ def unused_output(requested, stage):
 def command(args, revision, layout, count, original_visibility):
     indices = tuple(g.index for g in layout.cards)
     visible = selected_visibility(indices, count, original_visibility)
-    flags = ['./lai', 'train', args.stage, '--device', 'cuda', '--architecture', public_architecture(args.architecture),
+    flags = ['./lai', 'train', args.stage, '--device', 'cuda', *loop_flags(args.architecture),
              '--model', args.model, '--optimizer', args.optimizer,
              '--mixed-precision', layout.mixed_precision, '--tf32', 'on' if layout.tf32 else 'off',
              '--max-length', str(args.max_length),
@@ -864,7 +865,7 @@ def print_report(result, *, details=False, default_data=False):
                 print(f"Try lowering {' and '.join(changes)}, then re-run plan.")
             else:
                 print('No smaller window or batch checked here fits. Free VRAM or try a smaller '
-                      'compatible model with --model and --architecture dense, then re-run plan.')
+                      'compatible model with --model and omit --loop, then re-run plan.')
         elif result['optimizer'] == 'muon' and gpus and not any(g['bf16'] for g in gpus.values()):
             print('Muon needs a GPU with native BF16 support.')
             print('Use a native BF16 GPU, or choose a different --optimizer and re-run plan.')
@@ -895,15 +896,14 @@ def main(argv=None):
     from lai_model.architecture_config import add_gated_residual_option
 
     add_gated_residual_option(parser)
-    ple_config.add_options(parser, argparse)
+    ple_config.add_options(parser)
     parser.add_argument('--nproc', type=int, metavar='N',
                         help='fix the number of GPUs for --parallelism ddp or fsdp2')
     parser.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B (Instruct)')
     parser.add_argument('--revision', metavar='REF',
                         help='Hub commit, tag or branch; omitted: pinned built-ins, latest for other Hub models, '
                              'no revision for local folders')
-    parser.add_argument('--architecture', type=public_architecture, choices=PUBLIC_ARCHITECTURES, default='loop',
-                        help='architecture to estimate (default: loop)')
+    add_loop_option(parser)
     parser.add_argument('--optimizer', choices=plan_choices.OPTIMIZERS, default='auto',
                         help='picks by stage and GPU fit (default: auto); any named optimizer is fixed')
     parser.add_argument('--goal', choices=('fit', 'throughput'), default='fit',

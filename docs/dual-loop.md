@@ -6,21 +6,21 @@ Loop keeps all 24 pretrained Qwen3.5-2B text layers. It runs L0–L7, L8–L11 t
 
 The ordinary layer residuals are retained. A gate writes back the difference between the first and second visits: x + tanh(a+b⊙RMSNorm(y−x))⊙(y−x). Its two channel-wise vectors start at zero. There are two independent gates and no new attention over depth. Both visits still run at initialization and in inference; the gate does not skip compute. The gates add 8,192 parameters on the 2B backbone. Appended decode slots 24–27 and 28–31 hold separate second-visit histories: six extra DeltaNet state slots and two extra full-attention KV slots, not extra weight copies.
 
-    ./lai doctor --architecture loop
-    ./lai plan cpt --architecture loop
-    ./lai train cpt --model Qwen/Qwen3.5-2B --architecture loop \
+    ./lai doctor --loop
+    ./lai plan cpt --loop
+    ./lai train cpt --model Qwen/Qwen3.5-2B --loop \
       --data data/cpt --output runs/dual-cpt
     ./lai train sft --init-full runs/dual-cpt --data data/sft --output runs/dual-sft
     ./lai eval --full-run runs/dual-sft --output runs/dual-eval
 
-Checkpoints retain their architecture. For local --resume keep --architecture loop and the original flags, sources and data; no optimizer conversion. An explicit Dense CPT → Loop SFT initialization copies the text backbone and starts fresh gates and optimizer; it is not resume. Full CPT/SFT, DDP, FSDP2, split MP and cached unquantized generation are supported. Stock GGUF export, QAT, RL and TPU are not supported for this architecture.
+Checkpoints retain their architecture. For local --resume keep --loop and the original flags, sources and data; no optimizer conversion. When starting SFT with --init-full, --loop retains trained gates or initializes fresh gates on a Dense parent. Omit --loop to use Dense with the learned text weights. This is not resume. Full CPT/SFT, DDP, FSDP2, split MP and cached unquantized generation are supported. Stock GGUF export, QAT, RL and TPU are not supported for this architecture.
 
-    ./lai bench-forward --architecture loop --device cuda
-    ./lai bench-generate --architecture loop --device cuda
-    ./lai bench-train --device cuda --architecture loop --baseline-architecture dense \
+    ./lai bench-forward --device cuda
+    ./lai bench-generate --device cuda
+    ./lai bench-train --device cuda --loop \
       --max-length 1024 --batch-size 1 --gradient-accumulation 16 --json runs/dual-speed.json
     CUDA_VISIBLE_DEVICES=0,1 ./lai bench-train --device cuda \
-      --architecture loop --baseline-architecture loop \
+      --loop --baseline-loop \
       --baseline-parallelism mp --parallelism mp-pipeline \
       --max-length 1024 --batch-size 1 --gradient-accumulation 16 --json runs/dual-mp-speed.json
 

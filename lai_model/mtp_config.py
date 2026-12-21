@@ -1,5 +1,4 @@
 """CLI and checkpoint identity for Qwen-native recurrent MTP."""
-import argparse
 import math
 
 SCHEME = 'qwen35-shared-recurrent-mtp-v2'
@@ -10,7 +9,7 @@ LOGIT_CHUNK = 128
 
 
 def add_options(parser):
-    parser.add_argument('--mtp', action=argparse.BooleanOptionalAction, default=False,
+    parser.add_argument('--mtp', action='store_true',
                         help='train the pretrained Qwen3.5 MTP branch (default: off)')
     parser.add_argument('--mtp-depth', type=int, metavar='N',
                         help=f'number of extra future-token steps (1–{MAX_DEPTH}, default: {DEFAULT_DEPTH})')

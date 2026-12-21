@@ -15,7 +15,8 @@ from tempfile import TemporaryDirectory
 
 from .progress_style import NOTEBOOK_PREFIX
 from . import prepare_sft, prepare_stage
-from lai_model.architecture_config import PUBLIC_ARCHITECTURES, public_architecture
+from lai_model.architecture_config import add_gated_residual_option
+from .model_flags import add_loop_option
 
 ROOT = Path(__file__).resolve().parents[1]
 CODE_FILE = 'lai-training.ipynb'
@@ -24,7 +25,7 @@ ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTesla
 # Do not package .git, auth files, fixtures, notebooks, arbitrary input data, or user outputs.
 RUNTIME = (
     'training/timebox.py', 'training/arguments.py', 'training/precision.py', 'training/progress.py', 'training/progress_style.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/gpu_kernels.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/mp_pipeline.py', 'training/mp_dual.py', 'training/plan_memory.py', 'training/fsdp_optimizers.py', 'lai_model/mtp.py', 'lai_model/mtp_config.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
-    'training/kaggle_job.py', 'lai_model/architecture.py', 'lai_model/architecture_config.py', 'lai_model/loop_cache.py', 'lai_model/dual_loop.py', 'lai_model/gated_residual.py',
+    'training/kaggle_job.py', 'training/model_flags.py', 'lai_model/architecture.py', 'lai_model/architecture_config.py', 'lai_model/loop_cache.py', 'lai_model/dual_loop.py', 'lai_model/gated_residual.py',
     'lai_model/__init__.py', 'lai_model/forward.py', 'lai_model/ple_config.py', 'lai_model/ple.py',
     'training/prep_workers.py', 'training/prepared_output.py', 'training/data_cache.py', 'training/data_cache_compat.py', 'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
     'training/requirements-sft.txt', 'training/sft.py', 'training/train.py', 'training/sft_seed.json', 'training/zh_tw.py',
@@ -279,7 +280,7 @@ def build(args):
                     mtp=args.mtp, mtp_depth=args.mtp_depth, mtp_weight=args.mtp_weight,
                     ple=args.ple, ple_groups=args.ple_groups,
                     install_dependencies=not args.no_install, wheelhouse=args.wheelhouse,
-                    architecture=args.architecture, architecture_layers=args.architecture_layers)
+                    architecture=args.architecture, gated_residual=args.gated_residual)
     # Normalize once locally to catch bad options without registering a Kaggle job.
     job = normalize_settings(settings)
     files = sources()
@@ -453,7 +454,7 @@ def main(argv=None):
     from lai_model import mtp_config, ple_config
 
     mtp_config.add_options(nb)
-    ple_config.add_options(nb, argparse)
+    ple_config.add_options(nb)
     nb.add_argument('--split-model', action='store_true', help='explicitly split full training across two CUDA GPUs')
     nb.add_argument('--parallelism', choices=('mp', 'mp-pipeline'), help='explicit serial or pipelined two-GPU MP')
     nb.add_argument('--accelerator', help='Kaggle machine shape matching --device')
@@ -474,9 +475,8 @@ def main(argv=None):
     nb.add_argument('--no-install', action='store_true', help='trust preinstalled runtime dependencies')
     nb.add_argument('--wheelhouse', help='mounted folder of compatible dependencies for offline install')
     nb.add_argument('--evaluate', action='store_true', help='include paired Qwen evaluation on CUDA only')
-    nb.add_argument('--architecture', type=public_architecture, choices=PUBLIC_ARCHITECTURES,
-                    help='fresh full jobs default to dense, later stages inherit their parent architecture')
-    nb.add_argument('--architecture-layers', help='comma-separated zero-based text layer indices')
+    add_loop_option(nb)
+    add_gated_residual_option(nb)
     nb.add_argument('--learning-rate', type=float)
     for key, default in (('max-steps', None), ('max-length', None), ('gradient-accumulation', None),
                          ('epochs', 1), ('batch-size', 1), ('save-every', 50), ('seed', 42)):

@@ -902,7 +902,7 @@ print('result-marker', flush=True)
         with redirect_stdout(out):
             plan.print_report(doc)
         self.assertIn('No smaller window or batch checked here fits.', out.getvalue())
-        self.assertIn('--model and --architecture dense', out.getvalue())
+        self.assertIn('--model and omit --loop', out.getvalue())
 
 
 @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'requires training dependencies')
@@ -985,7 +985,7 @@ class RealModelPlan(unittest.TestCase):
             lookup.return_value.sha = sha.upper()
             result = cli.main(['plan', 'cpt', '--data', 'data/cpt', '--model', repo,
                                '--max-length', '2048', '--goal', 'throughput',
-                               '--architecture', 'dualloop', '--no-benchmark', '--json'])
+                               '--loop', '--no-benchmark', '--json'])
             lookup.assert_called_once_with(repo, timeout=15)
             read_config.assert_called_once_with(repo, revision=sha, trust_remote_code=False)
             self.assertEqual(result['revision'], sha)
@@ -1138,8 +1138,7 @@ class RealModelPlan(unittest.TestCase):
                 random.Random(19 + epoch).shuffle(order)
                 yield from train.batches(order, size)
 
-        flags = ['--model', str(model), '--data', str(data), '--max-length', '32', '--architecture', 'dense',
-                 '--optimizer','adafactor', '--batch-size','1', '--gradient-accumulation','3',
+        flags = ['--model', str(model), '--data', str(data), '--max-length', '32', '--optimizer','adafactor', '--batch-size','1', '--gradient-accumulation','3',
                  '--epochs','2', '--max-steps','3', '--seed','19', '--output', str(destination)]
         cards = [card(0,64), card(1,64)]
         rates = {('ddp', False):160, ('split', False):100, ('split', True):120}
@@ -1208,7 +1207,7 @@ class RealModelPlan(unittest.TestCase):
         self.assertGreater(sum(e.length for e in examples), train.token_count(examples))
         cards = [card(0,64)]
         flags = ['--model', str(model), '--data', str(data), '--max-length','1024',
-                 '--architecture','dense','--optimizer','adafactor','--epochs','2']
+                 '--optimizer','adafactor','--epochs','2']
         with (patch.object(plan, 'detect', return_value=(cards, 1, False, [])),
               patch.object(plan_benchmark, 'worker_command',
                            return_value=dict(status='passed', tokens_per_second=250)) as worker,

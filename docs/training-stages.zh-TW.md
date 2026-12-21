@@ -82,11 +82,11 @@ D="$PWD/work"
 ./lai export --full-run "$D/runs/sft" --llama-dir /path/to/llama.cpp --output "$D/runs/gguf" --bench
 ```
 
-QAT 與父權重應用**同一量化配方**匯出並比較。詳見[建置 llama.cpp、安裝轉換器及執行 CPU 驗收](./kaggle-manual.zh-TW.md#cpu)；這些 CPU 工具不是 GPU 訓練的必要條件。RL、QAT 與標準 GGUF 匯出需使用相容的 Dense checkpoint，不套用實驗性殘差或 PLE。
+QAT 與父權重應用**同一量化配方**匯出並比較。這些 CPU 工具不是 GPU 訓練的必要條件。RL、QAT 與標準 GGUF 匯出需使用相容的 Dense checkpoint，不套用實驗性殘差或 PLE。
 
 <a id="loop"></a>
 ## Dense 與 Loop
 
-以 `--architecture dense` 跑原版對照，或用 `--architecture loop` 開啟兩組獨立迴圈。下一階段以 `--init-full` 轉入權重。見 [Loop 訓練與測速](dual-loop.zh-TW.md)及 [Gated Residual、PLE、MTP 對照](architecture-lab.zh-TW.md)。
+不加 `--loop` 跑原版對照；加上它才開啟兩組獨立迴圈。下一階段以 `--init-full` 轉入權重。見 [Loop 訓練與測速](dual-loop.zh-TW.md)及 [Gated Residual、PLE、MTP 對照](architecture-lab.zh-TW.md)。
 
-**延伸閱讀**：[路線圖](../ROADMAP.md) · [選用的 Kaggle 流程](kaggle-manual.zh-TW.md)。使用自製或已取得許可的語料，不要提交私人文本、權重或憑證。
+**延伸閱讀**：[路線圖](../ROADMAP.md)。使用自製或已取得許可的語料，不要提交私人文本、權重或憑證。

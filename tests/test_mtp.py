@@ -83,11 +83,11 @@ class MTPTests(unittest.TestCase):
             command('train', 'sft', '--data', 'dialogs', '--init-full', 'cpt', '--output', 'resume',
                     '--mtp', '--resume', 'one/checkpoint.pt', '--max-steps', '2', *base)
             command('train', 'sft', '--data', 'dialogs', '--init-full', 'cpt', '--output', 'bad',
-                    '--no-mtp', '--resume', 'one/checkpoint.pt', '--max-steps', '2', *base, success=False)
+                    '--resume', 'one/checkpoint.pt', '--max-steps', '2', *base, success=False)
             command('train', 'sft', '--data', 'dialogs', '--init-full', 'cpt', '--output', 'bad-depth',
                     '--mtp', '--mtp-depth','1','--resume','one/checkpoint.pt','--max-steps','2', *base, success=False)
             command('train', 'sft', '--data', 'dialogs', '--init-full', 'cpt', '--output', 'off',
-                    '--no-mtp', '--max-steps', '1', *base)
+                    '--max-steps', '1', *base)
             command('train', 'qat', '--data', 'dialogs', '--init-full', 'off', '--output', 'qat',
                     '--mtp', '--max-steps', '1', *base)
 
@@ -162,7 +162,7 @@ class MTPTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, (completed.stdout + completed.stderr)[-7500:])
 
             command('prepare', 'cpt', '--smoke', '--output', 'books')
-            base = ['train','cpt','--model','tiny','--device','cpu','--data','books','--architecture','loop',
+            base = ['train','cpt','--model','tiny','--device','cpu','--data','books','--loop',
                     '--max-length','24','--validation-windows','2','--gradient-accumulation','1',
                     '--mtp','--mtp-depth','3','--no-hf-upload','--no-wandb']
 
@@ -185,6 +185,21 @@ class MTPTests(unittest.TestCase):
             self.assertTrue(any('lai_attn_residual' in k for k in combined['full']))
             self.assertTrue(any('loop_gates' in k for k in combined['full']))
             self.assertFalse(torch.equal(combined['full']['mtp.fc.weight'], tensors['mtp.fc.weight']))
+            command('prepare', 'sft', '--output', 'dialogs')
+            command('train', 'sft', '--model', 'tiny', '--device', 'cpu', '--data', 'dialogs',
+                    '--init-full', 'all-features', '--output', 'all-off',
+                    '--gradient-accumulation', '1', '--max-steps', '1')
+            off = read('all-off')
+            self.assertEqual(off['signature']['architecture']['architecture'], 'dense')
+            self.assertNotIn('gated_residual', off['signature']['architecture'])
+            self.assertNotIn('mtp', off['signature'])
+            self.assertNotIn('ple', off['signature'])
+            self.assertFalse(any(any(part in k for part in ('mtp.', 'lai_ple', 'loop_gates', 'lai_attn_residual'))
+                                 for k in off['full']))
+            expected_off = {k for k in combined['full']
+                            if not any(part in k for part in ('mtp.', 'lai_ple', 'loop_gates',
+                                                             'lai_attn_residual', 'lai_mlp_residual'))}
+            self.assertEqual(set(off['full']), expected_off)
             if os.getenv('GITHUB_ACTIONS') == 'true' or os.getenv('LAI_TEST_MTP_DDP') == '1':
                 fsdp = [*base, '--parallelism','fsdp2','--nproc','2','--optimizer','adafactor']
                 command(*fsdp, '--max-steps','1','--output','fsdp-one')

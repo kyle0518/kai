@@ -160,16 +160,16 @@ class DualLoopTests(unittest.TestCase):
         common = ['--model', str(self.source), '--device', 'cpu', '--max-length', '32',
                   '--gradient-accumulation', '1', '--no-hf-upload', '--epochs', '3']
         with redirect_stdout(io.StringIO()):
-            cli.main(['train','cpt','--architecture','dualloop','--data',str(self.root/'cpt'),
+            cli.main(['train','cpt','--loop','--data',str(self.root/'cpt'),
                       '--output',str(roots[0]),'--max-steps','1',*common])
-            cli.main(['train','cpt','--architecture','dualloop','--data',str(self.root/'cpt'),
+            cli.main(['train','cpt','--loop','--data',str(self.root/'cpt'),
                       '--resume',str(roots[0]/'checkpoint.pt'),
                       '--output',str(roots[1]),'--max-steps','2',*common])
             cli.main(['train','sft','--data',str(self.root/'sft'),'--init-full',str(roots[1]),
                       '--output',str(roots[2]),'--max-steps','1',*common,'--max-length','1024'])
-            cli.main(['train','cpt','--architecture','dense','--data',str(self.root/'cpt'),
+            cli.main(['train','cpt','--data',str(self.root/'cpt'),
                       '--output',str(roots[3]),'--max-steps','1',*common])
-            cli.main(['train','sft','--architecture','dualloop','--data',str(self.root/'sft'),
+            cli.main(['train','sft','--loop','--data',str(self.root/'sft'),
                       '--init-full',str(roots[3]),'--output',str(roots[4]),'--max-steps','1',*common,'--max-length','1024'])
         for i in (0,1,2,4):
             saved = json.loads((roots[i]/'run.json').read_text())
@@ -200,7 +200,7 @@ class DualLoopTests(unittest.TestCase):
             flags = ['--max-length','12','--gradient-accumulation','2'] if mode == 'bench-train' else ['--lengths','12']
             if mode == 'bench-generate':
                 flags += ['--new-tokens','3']
-            self.invoke(mode, '--architecture','loop','--model',self.source,
+            self.invoke(mode, '--model',self.source,
                         '--device','cpu','--cpu-threads','1','--warmup','1','--repeats','2','--json',out,*flags)
             data = json.loads(out.read_text())
             if mode == 'bench-train':
@@ -309,7 +309,7 @@ class DualLoopTests(unittest.TestCase):
         cfg = dict(architecture='dualloop', architecture_layers=None)
         self.assertEqual(job_architecture(cfg), architecture_settings('dualloop'))
         self.assertEqual(architecture_args(cfg),
-                         ['--architecture','loop','--architecture-layers','8,9,10,11,12,13,14,15'])
+                         ['--loop'])
 
     def test_previous_dense_checkpoint_fingerprints_are_not_dualloop(self):
         from training.data_cache_compat import DUAL_LOOP_INTRO, pre_cpt_tokens_match

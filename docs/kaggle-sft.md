@@ -57,7 +57,7 @@ py=/tmp/lai-tpu-env/bin/python
 "$py" -m pip install torch==2.12.0+cpu --index-url https://download.pytorch.org/whl/cpu
 "$py" -m pip install torch_tpu==0.3.0 libtpu==0.0.54 -r training/requirements-sft.txt
 "$py" -c 'import torch, torch_tpu; print(torch.__version__, torch.tpu.get_device_properties()); print(torch.ones(1, device="tpu", dtype=torch.bfloat16).cpu())'
-"$py" -m training.tpu_probe --architecture dense --output /kaggle/working/probe.json
+"$py" -m training.tpu_probe --output /kaggle/working/probe.json
 "$py" -m training.train --model Qwen/Qwen3.5-2B \
   --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl \
   --output /kaggle/working/lai-tpu-smoke --device tpu \

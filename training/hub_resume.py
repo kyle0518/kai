@@ -66,6 +66,7 @@ def _defaults(path, stage, argv):
     """Rebuild safe training flags from the checkpoint; user flags still take precedence."""
     import torch
     from .full import OPTIMIZER_IDS
+    from .model_flags import check_resume_switches
 
     state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
     sig = state.get('signature') if isinstance(state, dict) else None
@@ -73,6 +74,7 @@ def _defaults(path, stage, argv):
         raise ValueError(f'Downloaded checkpoint is not a Lai {stage} checkpoint')
     if sig.get('method') != 'full':
         raise ValueError('Expected a full-parameter Lai checkpoint')
+    check_resume_switches(sig, argv)
     extra = []
 
     def set_if_omitted(flag, value):
@@ -91,23 +93,19 @@ def _defaults(path, stage, argv):
         if sig.get('optimizer') in OPTIMIZER_IDS.values():
             set_if_omitted('--optimizer', {v:k for k,v in OPTIMIZER_IDS.items()}[sig['optimizer']])
         arch = sig.get('architecture') or {}
-        from lai_model.architecture_config import ARCHITECTURES, public_architecture
+        from lai_model.architecture_config import ARCHITECTURES
 
         if arch and arch.get('architecture') not in ARCHITECTURES:
             raise ValueError('Unsupported checkpoint architecture; this version trains Dense and Loop')
-        set_if_omitted('--architecture', public_architecture(arch.get('architecture')))
-        if arch.get('gated_residual') and not _has(argv, '--gated-residual'):
-            extra.append('--gated-residual')
-        if arch.get('layers'):
-            set_if_omitted('--architecture-layers', ','.join(map(str, arch['layers'])))
         if arch.get('architecture') == 'dualloop' and sig.get('placement') == 'cuda-two-gpu-layer-split-v1':
             if not any(_has(argv, flag) for flag in ('--parallelism', '--split-model',
                                                     '--mp-pipeline', '--no-mp-pipeline')):
                 extra.extend(('--parallelism', 'mp-pipeline' if sig.get('mp_pipeline') else 'mp'))
         if sig.get('mtp'):
-            if not (_has(argv, '--mtp') or _has(argv, '--no-mtp')):
-                extra.append('--mtp')
+            set_if_omitted('--mtp-depth', sig['mtp'].get('depth'))
             set_if_omitted('--mtp-weight', sig['mtp'].get('weight'))
+        if sig.get('ple', {}).get('groups'):
+            set_if_omitted('--ple-groups', ','.join(map(str, sig['ple']['groups'])))
         if stage == 'cpt':
             # Preserving the observed number of validation windows reproduces the
             # original signature even when the original cap was reached exactly.

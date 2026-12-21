@@ -11,7 +11,7 @@ import random
 from time import perf_counter
 
 from . import data_cache, full, lineage, prepare_sft, qwen, wandb_monitor
-from lai_model.architecture_config import PUBLIC_ARCHITECTURES, RECURRENT, architecture_settings, public_architecture
+from lai_model.architecture_config import RECURRENT, architecture_settings
 
 LOCAL_MAX_LENGTH = 2048
 TPU_MAX_LENGTH = 512
@@ -261,6 +261,9 @@ def resume(path, signature, model, optimizer, scaler, *, extra=None, tracking=No
 
     state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
     from .data_cache_compat import pre_cpt_tokens_match
+    from .model_flags import check_resume_switches
+
+    check_resume_switches(state['signature'], signature)
 
     from .mp_pipeline import serial_resume
     if not (data_cache.resume_matches(state['signature'], signature)
@@ -306,6 +309,17 @@ def run(args):
 def train(args, stack):
     if getattr(args, 'mtp', False) and args.device == 'tpu':
         raise ValueError('MTP is supported for full-parameter CPT/SFT/QAT on CPU/CUDA only')
+    if args.resume:
+        import torch
+        from .model_flags import check_resume_switches
+
+        saved_state = torch.load(args.resume, map_location='cpu', weights_only=True, mmap=True)
+        saved = saved_state.get('signature') if isinstance(saved_state, dict) else None
+        if not isinstance(saved, dict) or saved.get('stage') != args.stage:
+            raise ValueError('--resume requires a Lai checkpoint from the same training stage')
+        check_resume_switches(saved, {'architecture': args.architecture_config,
+                                     'ple': getattr(args, 'ple', False), 'mtp': getattr(args, 'mtp', False)})
+        del saved_state
     if args.stage == 'qat' and not args.init_full:
         raise ValueError('QAT needs an SFT or RL --init-full')
     if args.stage == 'cpt':
@@ -386,9 +400,8 @@ def train(args, stack):
     import torch
     from lai_model import ple_config
 
-    if (getattr(args, 'ple', None) is not None or getattr(args, 'ple_groups', None) is not None
-            or args.resume or parent and parent.get('ple')):
-        if lead and getattr(args, 'ple', None) and not args.resume and not (parent and parent.get('ple')):
+    if getattr(args, 'ple', False):
+        if lead and not args.resume and not (parent and parent.get('ple')):
             print('Building exact PLE bigram/trigram keys from the training split', flush=True)
         args._lai_ple_index = ple_config.resolve(args, train, tokenizer, parent, group)
     torch.manual_seed(args.seed)
@@ -630,15 +643,16 @@ def main(argv=None, *, stage=None, prog=None):
                    help='with --parallelism fsdp2 on CUDA and AdamW, keep shards on host CPU')
     p.add_argument('--nproc', type=int, metavar='N',
                    help='local workers with --parallelism ddp or fsdp2 (default: 2)')
-    p.add_argument('--architecture', type=public_architecture, choices=PUBLIC_ARCHITECTURES)
-    p.add_argument('--architecture-layers', help='ascending, zero-indexed layer IDs, e.g. 8,9,10,11')
+    from .model_flags import add_loop_option
+
+    add_loop_option(p)
     p.set_defaults(method='full')
     from lai_model import mtp_config, ple_config
     from lai_model.architecture_config import add_gated_residual_option
 
     mtp_config.add_options(p)
     add_gated_residual_option(p)
-    ple_config.add_options(p, argparse)
+    ple_config.add_options(p)
     p.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon'),
                    help='default: Adafactor (FSDP2: AdamW); Muon requires CPU/CUDA')
     p.add_argument('--learning-rate', type=float)
@@ -652,6 +666,8 @@ def main(argv=None, *, stage=None, prog=None):
     args = p.parse_args(argv)
     apply_training_parallelism(p, args, stage=args.stage)
     if args.ple_groups is not None:
+        if not args.ple:
+            p.error('--ple-groups requires --ple')
         try:
             args.ple_groups = ','.join(map(str, ple_config.groups(args.ple_groups)))
         except ValueError as error:
@@ -729,8 +745,7 @@ def main(argv=None, *, stage=None, prog=None):
         p.error('Training sizes and learning rate must be positive and finite')
     try:
         args.architecture_config = architecture_settings(
-            args.architecture or 'dense', args.architecture_layers,
-            gated_residual=args.gated_residual)
+            args.architecture, gated_residual=args.gated_residual)
     except ValueError as e:
         p.error(str(e))
     return run(args)

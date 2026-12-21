@@ -1,6 +1,6 @@
 # Kaggle quick reference
 
-[Home](../README.md) · **English** · [繁體中文完整指南](kaggle-manual.zh-TW.md) · [Training stages](training-stages.md)
+[Home](../README.md) · **English** · [Training stages](training-stages.md)
 
 Kaggle is optional; the same local training entry points work on a Linux CUDA host. Start with the [official Kaggle CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md), check `kaggle --version` and `kaggle kernels push --help`, then sign in outside the notebook. Do not put credentials in notebook source, scripts or metadata. Substitute your Kaggle username (not necessarily your GitHub username) and choose a fresh notebook slug. New notebook versions are private by default; upload only authorized data to a private dataset.
 
@@ -31,17 +31,17 @@ Confirm `train/summary.json` reports `step=1`, finite validation loss and `forma
 <a id="loop"></a>
 ## Loop CUDA smoke run
 
-Choose `--architecture loop` in the first CPT or direct SFT stage. With two GPUs, choose `--parallelism mp` for a serial layer split. For a single L4:
+Add `--loop` in each training stage where you want Loop; omit it for Dense. With two GPUs, choose `--parallelism mp` for a serial layer split. For a single L4:
 
 ```bash
 owner=YOUR_KAGGLE_USERNAME
 python3 -m training.kaggle_cli build \
   --kernel "$owner/lai-loop-smoke" --device cuda --accelerator NvidiaL4 \
-  --architecture loop --model Qwen/Qwen3.5-2B --output runs/kaggle/loop-smoke
+  --loop --model Qwen/Qwen3.5-2B --output runs/kaggle/loop-smoke
 kaggle kernels push -p runs/kaggle/loop-smoke --accelerator NvidiaL4
 ```
 
-`--ple` adds N-gram PLE after groups 1, 3 and 5; see [architecture comparisons](architecture-lab.md). For generation speed, run `./lai bench-generate --architecture loop --device cuda` and see the [notebook recipe](forward-speed.zh-TW.md).
+`--ple` adds N-gram PLE after groups 1, 3 and 5; see [architecture comparisons](architecture-lab.md). For generation speed, run `./lai bench-generate --device cuda` and see the [notebook recipe](forward-speed.zh-TW.md).
 
 ## Continue a private run
 

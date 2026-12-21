@@ -16,7 +16,7 @@
 | `--output DIR` | `runs/cpt-01` 或 `runs/sft-01` | 未指定時依序找未使用的編號。有指定就保留該路徑；若已存在，會請你換一個。 |
 | `--model MODEL` | 固定版 `Qwen/Qwen3.5-2B`（指令版） | 要從 Base 起跑可指定 `Qwen/Qwen3.5-2B-Base`，也可選其他相容的 Qwen3.5 Hub 模型或本機權重。 |
 | `--revision REF` | 內建模型沿用固定版本；其他 Hub 模型用預設分支最新 commit | 可用 Hub commit、標籤或分支覆寫；建議指令會帶入解析後的 SHA。本機權重不用填。 |
-| `--architecture {loop,dense}` | `loop` | 選所要估算的模型架構。 |
+| `--loop` | 關閉（Dense） | 規劃並產生採用 Loop 的訓練指令。 |
 | `--gated-residual` | 關閉 | 在 Dense 或 Loop 使用初始化不改輸出的殘差閘門。 |
 | `--ple`／`--ple-groups 1,3,5` | 關閉／1,3,5 | 計入 N-gram 表與各組讀取器；雙卡分層只試序列 MP。 |
 | `--optimizer {auto,adafactor,adamw,muon}` | `auto` | 同一配置放得下時，CPT 在原生 BF16 卡上偏好 Muon，SFT 偏好 AdamW；顯存吃緊時可選 Adafactor。指定名稱就固定。 |
@@ -65,7 +65,10 @@ run_in_notebook([".venv/bin/python", "lai", "plan", "cpt", "--data", "data/cpt"]
 | `--mixed-precision`、`--tf32` | 省略時保留原行為 | 照抄 `plan` 給的設定。要使用 FP32 且不用 TF32，就同時加 `--mixed-precision off --tf32 off`。 |
 | `--learning-rate` | 全量 CPT：Adafactor 相對步長上限 `3e-4`；Muon／AdamW `2e-5` | 例如 `--optimizer adamw --learning-rate 1e-5`。見[各階段預設](optimizers.zh-TW.md#learning-rate)。 |
 | `--save-every` | 每 `50` 次權重更新 | `--save-every 100` 改為每 100 次更新存一次。訓練結束仍會存。 |
-| `--mtp`／`--no-mtp` | 關閉 | 重用原廠 Qwen3.5 MTP block 做多步輔助預測。見 [MTP 設定](mtp.zh-TW.md)。 |
+| `--loop` | 關閉（Dense） | 開啟 Loop Transformer。 |
+| `--ple` | 關閉 | 注入 N-gram 查表特徵；用 `--ple-groups` 控制注入位置。 |
+| `--gated-residual` | 關閉 | 開啟每層內的殘差閘門。 |
+| `--mtp` | 關閉 | 重用原廠 Qwen3.5 MTP block 做多步輔助預測。見 [MTP 設定](mtp.zh-TW.md)。 |
 | `--mtp-depth` | 額外 `2` 步 | 開啟 MTP 後可選 `1–3` 步；預設除下一個 token，還算第 2、第 3 個 token。 |
 | `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。 |
 | `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | 不指定，用單張卡 | 選 DDP、FSDP2、串行 MP 或流水線 MP。見[多卡指南](multi-gpu.zh-TW.md)。 |

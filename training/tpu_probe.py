@@ -56,13 +56,12 @@ def probe(output, architecture, device, dtype, hardware):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--architecture', choices=['dense'], required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     device, dtype, hardware = train.configure_device('tpu')
     if device.type != 'tpu':
         raise RuntimeError('Hardware probe requires a native TPU; refusing any other device')
-    probe(args.output, args.architecture, device, dtype, hardware)
+    probe(args.output, 'dense', device, dtype, hardware)
 
 
 if __name__ == '__main__':

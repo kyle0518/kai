@@ -2,7 +2,7 @@
 
 [總表](../../ROADMAP.md) · [下一階段：SFT](02-sft.md) · [既有正文 v2](../corpus-1b-v2.md)
 
-**2B 指令版 CPT 已有內建入口**：先用 `python3 -m training.prepare_stage cpt` 審核原始正文，再用 `python3 -m training.cpt` 或 Kaggle `--stage cpt` 做全量更新；研究 Loop 時第一段加 `--architecture loop`，SFT 用 `--init-full runs/cpt` 接續。完整命令、欄位與驗收見 [01 CPT](../training-stages.zh-TW.md#cpt)。不需要重建十億正文 tokens 的資料，也不會讀取以下歷史 `.u32` 成品。下面另列 Base 模型的獨立研究流程，不是這條指令版全量主線。
+**2B 指令版 CPT 已有內建入口**：先用 `python3 -m training.prepare_stage cpt` 審核原始正文，再用 `python3 -m training.cpt` 或 Kaggle `--stage cpt` 做全量更新；研究 Loop 時第一段加 `--loop`，SFT 用 `--init-full runs/cpt` 接續權重；要在 SFT 保留 Loop 請同樣加 `--loop`。完整命令、欄位與驗收見 [01 CPT](../training-stages.zh-TW.md#cpt)。不需要重建十億正文 tokens 的資料，也不會讀取以下歷史 `.u32` 成品。下面另列 Base 模型的獨立研究流程，不是這條指令版全量主線。
 
 ## 入口與目前狀態
 

@@ -6,8 +6,8 @@
 
 | 選項 | 改了什麼 | 旗標 |
 | --- | --- | --- |
-| Dense | 原版 24 層 Qwen3.5 文字解碼器，更新所有參數。 | `--architecture dense` |
-| Loop | L8–L11、L12–L15 各跑兩輪，兩個寫回閘門以零起步。 | `--architecture loop` |
+| Dense | 原版 24 層 Qwen3.5 文字解碼器，更新所有參數。 | 不加 `--loop` |
+| Loop | L8–L11、L12–L15 各跑兩輪，兩個寫回閘門以零起步。 | `--loop` |
 | Gated Residual | Attention／DeltaNet 與 MLP 的殘差增加閘門，初始化不改變原輸出。 | `--gated-residual` |
 | N-gram PLE | 共享一組精確 bigram/trigram 表。各位置有自己的寫回，預設接第 1、3、5 組。 | `--ple`；可加 `--ple-groups 1,3,5` |
 | 遞迴 MTP | 用原本的共享預測模組練習多個預測距離。 | `--mtp`；可加 `--mtp-depth 3` |
@@ -17,9 +17,9 @@
 ## 做可比較的對照
 
 ```bash
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --architecture dense \
+./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt \
   --output runs/cpt-dense
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --architecture loop \
+./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --loop \
   --output runs/cpt-dualloop
 ./lai eval --device cuda --model Qwen/Qwen3.5-2B --full-run runs/cpt-dualloop \
   --output runs/eval-dualloop
@@ -32,8 +32,8 @@
 沿用 Qwen tokenizer，只從訓練集統計相鄰 token。每組是三個 DeltaNet 加一個全注意力層；24 層 2B 模型預設接在 **L3／L11／L19** 後（零起算）。Loop 的第 3 組會在兩輪合併後只加一次。兩張 65,536 × 64 的表加上三組獨立閘門和寫回，共新增 **9,961,472** 個參數；權重 BF16 19 MiB／FP32 38 MiB，不含索引、優化器及梯度。
 
 ```bash
-./lai plan cpt --architecture loop --ple --data data/cpt
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --architecture loop \
+./lai plan cpt --loop --ple --data data/cpt
+./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --loop \
   --ple --output runs/cpt-ple
 ```
 

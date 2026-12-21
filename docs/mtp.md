@@ -12,7 +12,7 @@ Each step sees only its prefix and the previous true token. The target token is 
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--mtp` / `--no-mtp` | Off | Train the pretrained branch, or train just the text backbone. |
+| `--mtp` | Off | Train the pretrained branch, or train just the text backbone. |
 | `--mtp-depth` | `2` when enabled | Number of extra steps, not the number of layers. `1` adds `t+2`, `2` adds through `t+3`, and `3` adds through `t+4`. |
 | `--mtp-weight` | `0.3` | Weight for the mean auxiliary loss. This is a Lai starting value, not an optimum established for your dataset. |
 

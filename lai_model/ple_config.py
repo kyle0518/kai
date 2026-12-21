@@ -29,8 +29,8 @@ def layers(selected):
     return tuple(4 * group - 1 for group in groups(selected))
 
 
-def add_options(parser, argparse):
-    parser.add_argument('--ple', action=argparse.BooleanOptionalAction, default=None,
+def add_options(parser):
+    parser.add_argument('--ple', action='store_true',
                         help='add Lai exact bigram/trigram embeddings and gated PLE for full CPT/SFT')
     parser.add_argument('--ple-groups', default=None,
                         help='one-based hybrid groups receiving PLE after attention (default: 1,3,5)')
@@ -102,22 +102,20 @@ def resolve(args, rows, tokenizer, parent, group=None):
     """Reuse the saved index on resume/transfer; DDP counts it just once."""
     import torch
 
-    requested = getattr(args, 'ple', None)
+    requested = getattr(args, 'ple', False)
     selected = getattr(args, 'ple_groups', None)
+    if not requested:
+        if selected is not None:
+            raise ValueError('--ple-groups requires --ple')
+        return None
     path = args.resume if args.resume else (
         args.init_full / 'checkpoint.pt' if parent and parent.get('ple') else None)
     source = torch.load(path, map_location='cpu', mmap=True, weights_only=True) if path else None
     saved = from_checkpoint(source) if source is not None else None
-    if saved is not None and (requested is False or
-                              selected is not None and groups(selected) != tuple(saved['groups'])):
-        raise ValueError('Cannot change or disable PLE groups on resume or stage transfer')
-    enabled = saved is not None or requested is True
-    if args.resume and requested and saved is None:
-        raise ValueError('Cannot change architecture on resume; use a fresh run or SFT --init-full to add PLE')
-    if not enabled:
-        if selected is not None:
-            raise ValueError('--ple-groups requires --ple or a PLE parent')
-        return None
+    if saved is not None and selected is not None and groups(selected) != tuple(saved['groups']):
+        raise ValueError('Cannot change the trained PLE groups on resume or stage transfer')
+    if args.resume and saved is None:
+        raise ValueError('Checkpoint was trained without --ple; omit it to resume')
     if (not supports(args) or args.architecture_config['architecture'] not in ('dense', 'dualloop')):
         raise ValueError('PLE supports full Dense/Loop CPT and SFT on CPU or CUDA')
     if getattr(args, 'mp_pipeline', None) is True:

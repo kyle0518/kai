@@ -277,11 +277,37 @@ def before_model_package(current):
     return dict(current, source_sha256=prior)
 
 
+# An unchanged feature selection and stage use the same forward and optimizer.
+# Bridge only the reviewed switch-only source pair, never drop checkpoint fields.
+POSITIVE_SWITCHES = {
+    'train.py': ('032421a86bcb7f6d74d035d4baef2b67d805b3298122a97a199dfe53f89553c9',
+        '029a2a9da8174cb98be9639cd24c0dfd1638d0ea9498f8d1446f04ae29b63c4c'),
+    'full.py': ('fbec756a0d43e65a51ce27f164226a958ef4547ed8e6fc00c8c8a2838af647de',
+        'fadf24ef7b21d360cf0c9ab2752cbca6e445c8110c43dbe5ab5b06dd66801f98'),
+    'ple_config.py': ('27131ebfc51ac676695d4a8bf17d1e74446a8393cf3607c3ed62bf6755b0a543',
+        'eb43a35be81ba5075aef1d2a7788a0f6fe9daddea635ec3c06dd36e6a59dc951'),
+}
+
+
+def before_positive_switches(current):
+    sources = current.get('source_sha256', {})
+    required = {'full.py'} if current.get('stage') == 'rl' else {'full.py', 'train.py'}
+    changed = sources.keys() & POSITIVE_SWITCHES.keys()
+    if not required <= changed or any(sources[name] != POSITIVE_SWITCHES[name][1] for name in changed):
+        return None
+    return dict(current, source_sha256={**sources, **{
+        name: POSITIVE_SWITCHES[name][0] for name in changed}})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    prior_switches = before_positive_switches(current)
+    if prior_switches is not None and (resume_matches(previous, prior_switches)
+                                       or pre_cpt_tokens_match(previous, prior_switches)):
+        return True
     prior_layout = before_model_package(current)
     if prior_layout is not None and (resume_matches(previous, prior_layout)
                                      or pre_cpt_tokens_match(previous, prior_layout)):

@@ -88,6 +88,6 @@ Export the QAT and parent checkpoints using **the same quantization recipe**. Se
 <a id="loop"></a>
 ## Dense and Loop
 
-Choose `--architecture dense` for the stock control or `--architecture loop` for the two independent repeated groups. Use `--init-full` to transfer weights into SFT. See [Loop training and speed](dual-loop.md) and [Gated Residual, PLE and MTP comparisons](architecture-lab.md).
+Omit `--loop` for the stock control or pass it for the two independent repeated groups. Use `--init-full` to transfer weights into SFT. See [Loop training and speed](dual-loop.md) and [Gated Residual, PLE and MTP comparisons](architecture-lab.md).
 
 **Further reading:** [Roadmap](../ROADMAP.en.md) · [Optional Kaggle workflow](kaggle-quick-reference.md). Use only material you created or are authorized to train on. Do not commit private texts, weights or credentials.

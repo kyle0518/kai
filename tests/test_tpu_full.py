@@ -23,12 +23,12 @@ class BuildTPUTests(unittest.TestCase):
                 args = ['build', '--kernel', f'owner/lai-{arch}-{stage}', '--device', 'tpu',
                         '--stage', stage, '--output', str(out), '--mode', 'train',
                         '--from-dataset', f'owner/data-{stage}']
-                args.extend(['--from-kernel', prev] if prev else ['--architecture', arch, '--model', kaggle_job.MODEL_ID])
+                args.extend(['--from-kernel', prev] if prev else ['--model', kaggle_job.MODEL_ID])
                 cfg = kaggle_cli.main(args)
                 plan = json.loads((out / 'lai-plan.json').read_text())
                 self.assertEqual((cfg['enable_gpu'], cfg['enable_tpu']), ('false', 'true'))
-                self.assertEqual(plan['job']['method'], 'full')
-                self.assertEqual(plan['job']['architecture'], None if prev else arch)
+                self.assertNotIn('method', plan['job'])
+                self.assertEqual(plan['job']['architecture'], arch)
                 self.assertEqual(plan['job']['from_kernel'], prev)
                 self.assertEqual(kaggle_job.normalize_settings(plan['job']), plan['job'])
                 prev = cfg['id']
@@ -38,7 +38,7 @@ class BuildTPUTests(unittest.TestCase):
         root = Path(self.enterContext(TemporaryDirectory()))
         out = root/'notebook'
         kaggle_cli.main(['build', '--kernel', 'owner/lai-tpu-probe', '--device', 'tpu', '--mode', 'probe',
-                         '--architecture', 'dense', '--offline', '--no-install', '--output', str(out)])
+                         '--offline', '--no-install', '--output', str(out)])
         cfg = json.loads((out/'lai-plan.json').read_text())['job']
         self.assertEqual(kaggle_job.normalize_settings(cfg), cfg)
         self.assertIsNone(cfg['architecture_layers'])

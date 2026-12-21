@@ -42,7 +42,7 @@ kaggle kernels output "$owner/lai-gpu-smoke" -p runs/kaggle/gpu-smoke-output
 owner=YOUR_KAGGLE_USERNAME
 accel=TpuV5E8  # 有 v6e 配額可改 TpuV6E8；build 和 push 一律選同一種
 python3 -m training.kaggle_cli build --kernel "$owner/lai-tpu-probe" \
-  --device tpu --accelerator "$accel" --mode probe --architecture dense --output runs/tpu-probe
+  --device tpu --accelerator "$accel" --mode probe --output runs/tpu-probe
 kaggle kernels push -p runs/tpu-probe --accelerator "$accel"
 kaggle kernels status "$owner/lai-tpu-probe"
 # 等 status 是 complete 再下載
@@ -57,7 +57,7 @@ cat runs/out-probe/lai-tpu-probe/probe.json
 ```bash
 python3 -m training.kaggle_cli build --kernel "$owner/lai-tpu-smoke" \
   --device tpu --accelerator "$accel" --mode smoke --stage sft \
-  --architecture dense --output runs/tpu-smoke
+  --output runs/tpu-smoke
 kaggle kernels push -p runs/tpu-smoke --accelerator "$accel"
 kaggle kernels status "$owner/lai-tpu-smoke"
 kaggle kernels output "$owner/lai-tpu-smoke" -p runs/out-smoke
@@ -116,13 +116,13 @@ kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
 <a id="4-loop"></a>
 ## 4. Loop 與 N-gram PLE
 
-`--architecture loop` 在第一段 CPT 或直接 SFT 選用。用 L4 或雙 T4 的序列 MP 跑一個更新，先驗證 loss 有限、權重可重載，再安排正式訓練。SFT 可用 `--from-kernel` 承接同一份 CPT 權重。
+`--loop` 在第一段 CPT 或直接 SFT 選用。用 L4 或雙 T4 的序列 MP 跑一個更新，先驗證 loss 有限、權重可重載，再安排正式訓練。SFT 可用 `--from-kernel` 承接 CPT 的文字權重；保留哪些功能就再次加上那些開關。
 
 ```bash
 owner=YOUR_KAGGLE_USERNAME
 python3 -m training.kaggle_cli build --mode smoke --stage cpt \
   --kernel "$owner/lai-loop-t4-smoke" --device cuda --accelerator NvidiaTeslaT4 \
-  --architecture loop --parallelism mp --ple --model Qwen/Qwen3.5-2B \
+  --loop --parallelism mp --ple --model Qwen/Qwen3.5-2B \
   --output runs/kaggle/loop-t4-smoke
 kaggle kernels push -p runs/kaggle/loop-t4-smoke --accelerator NvidiaTeslaT4
 ```
@@ -133,7 +133,7 @@ kaggle kernels push -p runs/kaggle/loop-t4-smoke --accelerator NvidiaTeslaT4
 
 ## 5. 分開提交四個 Notebook，逐段交接全量 checkpoint
 
-從 [Kaggle 專用的資料格式與命令](kaggle-manual.zh-TW.md#start) 開始。`build` 預設是 `--stage sft --mode smoke`；正式資料改用 `--mode train --from-dataset owner/slug`；新訓練另需 `--model`，接續前一階段或 checkpoint 則沿用紀錄。請先在本機確認各階段的 `lai-plan.json`，每次工作完成後檢查 `job.json` 與 `train/summary.json`，再送下一步。不要一次執行所有 push，也不要把正在運算中的 Notebook 當已完成的輸入。
+`build` 預設是 `--stage sft --mode smoke`；正式資料改用 `--mode train --from-dataset owner/slug`；新訓練另需 `--model`，接續前一階段或 checkpoint 則沿用紀錄。請先在本機確認各階段的 `lai-plan.json`，每次工作完成後檢查 `job.json` 與 `train/summary.json`，再送下一步。不要一次執行所有 push，也不要把正在運算中的 Notebook 當已完成的輸入。
 
 | `--stage` | Dataset schema | 上一段 `--from-kernel` | Adafactor 相對步長上限 |
 |---|---|---|---:|

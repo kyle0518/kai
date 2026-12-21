@@ -10,23 +10,23 @@
 
 ## 主要入口
 
-    ./lai doctor --architecture loop
-    ./lai plan cpt --architecture loop
-    ./lai train cpt --model Qwen/Qwen3.5-2B --architecture loop \
+    ./lai doctor --loop
+    ./lai plan cpt --loop
+    ./lai train cpt --model Qwen/Qwen3.5-2B --loop \
       --data data/cpt --output runs/dual-cpt
     ./lai train sft --init-full runs/dual-cpt --data data/sft --output runs/dual-sft
     ./lai eval --full-run runs/dual-sft --output runs/dual-eval
 
-本機 --resume 請保留原 --architecture loop、精度與其他訓練旗標；不同架構不能合併 optimizer。已完成的 Dense CPT 可明確指定 --architecture loop 做新的 SFT（沿用文字權重、初始化閘門與 optimizer；不是續跑）。用舊程式建的存檔，仍應保留原始 Git 版本。支援浮點／混合精度全量 CPT/SFT、DDP/FSDP2、序列 MP、MP pipeline、快取推論與評估；沒有修改 llama.cpp 的運算器，不能用標準 GGUF、QAT、RL 或 TPU 路徑來代替。
+本機 --resume 請保留原 --loop、精度與其他訓練旗標；不同架構不能合併 optimizer。已完成的 Dense CPT 可明確指定 --loop 做新的 SFT（沿用文字權重、初始化閘門與 optimizer；不是續跑）。用 --init-full 開新 SFT 時，不加 --loop 就回到 Dense 的執行方式，但沿用已訓練的文字權重。支援浮點／混合精度全量 CPT/SFT、DDP/FSDP2、序列 MP、MP pipeline、快取推論與評估；沒有修改 llama.cpp 的運算器，不能用標準 GGUF、QAT、RL 或 TPU 路徑來代替。
 
 ## GPU 差距怎麼測
 
-    ./lai bench-forward --device cuda --architecture loop
-    ./lai bench-generate --device cuda --architecture loop
-    ./lai bench-train --device cuda --architecture loop --baseline-architecture dense \
+    ./lai bench-forward --device cuda
+    ./lai bench-generate --device cuda
+    ./lai bench-train --device cuda --loop \
       --max-length 1024 --batch-size 1 --gradient-accumulation 16 --json runs/dual-speed.json
     CUDA_VISIBLE_DEVICES=0,1 ./lai bench-train --device cuda \
-      --architecture loop --baseline-architecture loop \
+      --loop --baseline-loop \
       --baseline-parallelism mp --parallelism mp-pipeline \
       --max-length 1024 --batch-size 1 --gradient-accumulation 16 --json runs/dual-mp-speed.json
 

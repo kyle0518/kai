@@ -4,7 +4,7 @@
 
 **English** · [繁體中文](README.zh-TW.md) · [Quick start](#quick-start) · [Common options](#common-options) · [Guides](#guides) · [Model switches](#model-switches)
 
-Lai starts from the text backbone of the [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B). Use articles for continued pretraining (CPT), reviewed conversations for supervised fine-tuning (SFT), then compare against the original model. [Loop](#loop) is the default planner architecture. Dense is the non-recurrent baseline. Both architectures train all text weights. This repository ships tools, not Lai weights or a corpus.
+Lai starts from the text backbone of the [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B). Use articles for continued pretraining (CPT), reviewed conversations for supervised fine-tuning (SFT), then compare against the original model. Dense is the default backbone for both planning and training. Use `--loop` to opt into [Loop](#loop). Both architectures train all text weights. This repository ships tools, not Lai weights or a corpus.
 
 ![Lai workflow: prepare data, train, evaluate and deploy](docs/assets/lai-workflow.svg)
 
@@ -93,7 +93,7 @@ Start with UTF-8 articles or books from at least two independent sources, with o
 
 #### Plan the run
 
-Run the command printed under **Recommended usage**. The planner checks free VRAM on the visible GPUs and defaults to the pinned Qwen3.5-2B instruction model with Loop. It does not start a persistent training run. It uses short synthetic trials for throughput and, when prepared data is available, counts the real training tokens to estimate time for each timed layout.
+Run the command printed under **Recommended usage**. The planner checks free VRAM on the visible GPUs and defaults to the pinned Qwen3.5-2B instruction model with the stock Dense backbone. Add `--loop` to plan Loop. It does not start a persistent training run. It uses short synthetic trials for throughput and, when prepared data is available, counts the real training tokens to estimate time for each timed layout.
 
 ```bash
 ./lai plan cpt --data data/cpt
@@ -105,7 +105,7 @@ Run the command printed under **Recommended usage**. The planner checks free VRA
 | `--data DIR` | Set the prepared data path in the recommended command, such as `data/cpt`. |
 | `--output DIR` | Name the run directory. Leave it out of `plan` to get the first unused numbered path, such as `runs/cpt-01`. |
 | `--model MODEL` | Start from a different compatible Qwen3.5 model or a local snapshot. |
-| `--architecture ARCH` | Use `dense` for a non-recurrent baseline instead of the planner's default `loop`. |
+| `--loop` | Estimate Loop; omit for the stock Dense backbone. |
 | `--gated-residual` | Include the layer-level Attention/GDN and MLP residual gates in estimates and trials (Dense or Loop). |
 | `--max-length N` | Set the token limit for each CPT window or SFT conversation. Shorten it if VRAM is tight. |
 | `--batch-size N` | Set how many examples each GPU processes at once. |
@@ -120,7 +120,7 @@ See the [GPU planner guide](docs/multi-gpu.md#plan-before-training) for how Lai 
 To run training without the planner, specify the settings directly. An existing output directory can be reused:
 
 ```bash
-./lai train cpt --model Qwen/Qwen3.5-2B --architecture loop \
+./lai train cpt --model Qwen/Qwen3.5-2B --loop \
   --data data/cpt --output runs/cpt-01 --optimizer adafactor \
   --max-length 1024 --mixed-precision auto
 ```
@@ -130,7 +130,7 @@ To run training without the planner, specify the settings directly. An existing 
 | `--data DIR` | Use the directory created by `prepare`, such as `data/cpt`. |
 | `--output DIR` | If this path exists as a directory, a fresh run writes to a new `run-NNNN/` child and `--resume` writes to a new `resume-NNNN/` child. Previous files are untouched. |
 | `--model MODEL` | Start from a different compatible Qwen3.5 model or a local snapshot. |
-| `--architecture ARCH` | Choose `loop` or `dense` for a fresh run; the planner's recommendation already includes an architecture. |
+| `--loop` | Use Loop; omit for the stock Dense backbone. |
 | `--gated-residual` | Enable the [layer-level residual gates](#gated-residual); off by default. |
 | `--max-length N` | Set the token limit for each CPT window or SFT conversation. Shorten it if VRAM is tight. |
 | `--batch-size N` | Set how many examples each GPU processes at once. |
@@ -140,30 +140,30 @@ To run training without the planner, specify the settings directly. An existing 
 | `--gradient-accumulation N` | Combine more batches per optimizer update without increasing the per-GPU batch size. |
 | `--epochs N` / `--max-steps N` | Set full passes through the data and, optionally, a cap on total optimizer updates. |
 | `--resume CHECKPOINT_OR_REPO` | Continue the same stage from a local checkpoint or private Hugging Face repo, keeping optimizer state. [Resume guide](docs/time-limits.md) |
-| `--init-full RUN_DIR` | Start [SFT from a completed CPT run](docs/training-stages.md#sft), keeping the weights and architecture but starting a fresh optimizer. |
+| `--init-full RUN_DIR` | Start [SFT from a completed CPT run](docs/training-stages.md#sft), keeping the text weights and starting a fresh optimizer; choose the model switches again. |
 
 See the [command reference](docs/cli-reference.md) for defaults and other options.
 
 <a id="model-switches"></a>
 ## Four independent model switches
 
-For a **fresh** CPT or SFT run, choose each feature separately. The planner defaults to Loop; direct training defaults to Dense when there is no checkpoint to inherit.
+Add a switch to turn that feature on. Omit it to leave the feature off. Omit all four in `plan` or `train` for the stock Dense model.
 
 | Feature | On | Off | Where it acts |
 | --- | --- | --- | --- |
-| [N-gram PLE gated injection](#ple) | `--ple` | `--no-ple` (also the fresh default) | Reads one shared bigram/trigram table; adds a gated update after groups 1, 3 and 5 by default. Set other sites with `--ple-groups`. |
-| [Backbone Gated Residual](#gated-residual) | `--gated-residual` | Leave out the flag (fresh default) | Gates both the Attention/GDN and MLP residual writes **inside each layer**. It is separate from both PLE and Loop gates. |
-| [Gated Loop](#loop) | `--architecture loop` | `--architecture dense` | Visits groups 3 and 4 a second time **independently**, sharing weights and gating the second pass at each group's end. If PLE also reads group 3, it reads once after the passes merge. |
-| [MTP](docs/mtp.md) | `--mtp` | `--no-mtp` (also the fresh default) | Trains Qwen’s extra future-token predictions from the final decoder state. It does not add decoder visits or turn on speculative generation. |
+| [N-gram PLE gated injection](#ple) | `--ple` | Omit `--ple` | Reads one shared bigram/trigram table; adds a gated update after groups 1, 3 and 5 by default. Set other sites with `--ple-groups`. |
+| [Backbone Gated Residual](#gated-residual) | `--gated-residual` | Omit `--gated-residual` | Gates both the Attention/GDN and MLP residual writes **inside each layer**. It is separate from both PLE and Loop gates. |
+| [Gated Loop](#loop) | `--loop` | Omit `--loop` | Visits groups 3 and 4 a second time **independently**, sharing weights and gating the second pass at each group's end. If PLE also reads group 3, it reads once after the passes merge. |
+| [MTP](docs/mtp.md) | `--mtp` | Omit `--mtp` | Trains Qwen’s extra future-token predictions from the final decoder state. It does not add decoder visits or turn on speculative generation. |
 
 **All four on:**
 
 ```bash
 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-all \
-  --architecture loop --ple --gated-residual --mtp
+  --loop --ple --gated-residual --mtp
 ```
 
-To isolate an effect, change exactly one switch and hold model, data and training settings fixed. All four can be enabled for 24-layer CPT/SFT on CPU/CUDA; do not use pipelined MP with PLE or MTP. For `--resume`, keep the trained model settings. SFT initialized from CPT preserves the inherited Loop, Gated Residual and PLE. Pass `--mtp` again to continue training the inherited MTP branch; a new SFT stage can leave MTP off without changing the backbone.
+To isolate an effect, change exactly one switch and hold model, data and training settings fixed. All four can be enabled for 24-layer CPT/SFT on CPU/CUDA; do not use pipelined MP with PLE or MTP. For `--resume`, pass the same switches as the checkpoint. A new SFT stage using `--init-full` copies the learned text weights and uses only the switches you pass. Turning off a feature changes the topology, not the text weights already learned in CPT.
 
 **Reading the code:** start with [the actual transformer forward](lai_model/forward.py) and [model composition](lai_model/architecture.py). [Repository map](docs/codebase.md) explains where the model and training paths meet.
 
@@ -173,7 +173,7 @@ To isolate an effect, change exactly one switch and hold model, data and trainin
 
 Loop repeats L8–L11 and L12–L15 separately and uses a zero-initialized gate at each boundary. It runs 32 layer visits versus 24 for Dense. A repeated layer keeps its original weights and gets its own decode cache. Full CPT/SFT, MP, cached unquantized evaluation, and speed tools are supported; the standard GGUF path, RL, QAT and TPU are not. See [Loop: design and commands](docs/dual-loop.md).
 
-Use `./lai bench-train --device cuda` for full-update timing and `./lai bench-forward` for a single forward pass. To measure generation TPS from stock Qwen3.5 through Loop, N-gram PLE and Gated Residual, run `./lai bench-generate --device cuda --ple --gated-residual`.
+Use `./lai bench-train --device cuda --loop` to time full updates against Dense. `./lai bench-forward` and `./lai bench-generate` compare Dense and Loop by design, so they do not need `--loop`. To measure generation TPS from stock Qwen3.5 through Loop, N-gram PLE and Gated Residual, run `./lai bench-generate --device cuda --ple --gated-residual`.
 
 <a id="gated-residual"></a>
 ## Gated Residual
@@ -181,23 +181,23 @@ Use `./lai bench-train --device cuda` for full-update timing and `./lai bench-fo
 `--gated-residual` adds separate Attention/GDN and MLP writeback gates to all 24 physical layers. Each token/channel uses `x + 2·sigmoid(a⊙n+b)⊙F(n)` instead of `x + F(n)`, where `n` is the existing RMSNorm output. Both vectors `a` and `b` start at zero, so the branch multiplier is exactly 1 at initialization. It does not replace RMSNorm, Qwen's native attention gates, or Loop's two inter-visit gates. Qwen3.5-2B gains 196,608 parameters but no additional layer visits.
 
 ```bash
-./lai plan cpt --architecture dense --gated-residual --data data/cpt
-./lai train cpt --architecture dense --gated-residual --data data/cpt --output runs/cpt-gated
-./lai bench-train --device cuda --architecture dense --baseline-architecture dense --gated-residual
+./lai plan cpt --gated-residual --data data/cpt
+./lai train cpt --gated-residual --data data/cpt --output runs/cpt-gated
+./lai bench-train --device cuda --gated-residual
 ```
 
-Use `--architecture loop` to combine both features. Prefix commands with `!` in a Kaggle notebook. To isolate gate overhead, use the same architecture for both benchmark runs. Supported for full CPT/SFT and unquantized `eval --full-run`, not RL, QAT, stock GGUF or TPU. Pass the same architecture and flag to `--resume`. SFT via `--init-full` inherits trained gates, or can opt in to new zero-initialized gates on existing Dense/Loop weights with a fresh optimizer.
+Use `--loop` to combine both features. Prefix commands with `!` in a Kaggle notebook. To isolate gate overhead, use the same architecture for both benchmark runs. Supported for full CPT/SFT and unquantized `eval --full-run`, not RL, QAT, stock GGUF or TPU. Pass the same architecture and flag to `--resume`. In new SFT with `--init-full`, pass `--gated-residual` to reuse trained gates or add new zero-initialized gates; omit it to use the plain residuals.
 
 <a id="guides"></a>
 
 <a id="ple"></a>
 ### N-gram PLE (optional)
 
-`./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-ple --architecture loop --ple`
+`./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-ple --loop --ple`
 
 Train one shared pair of 65,536×64 exact bigram/trigram tables from the training split using the existing Qwen tokenizer. Each selected site has a separate contextual gate and residual projection. The default groups are **1, 3, and 5** (zero-based decoder indices L3/L11/L19); Loop reads group 3 once after its two-pass merge. Override the sites with `--ple-groups 1,3,5`. On the 2B model the default adds **9,961,472** parameters (19 MiB BF16 or 38 MiB FP32 weights, excluding the optimizer, gradients and index). Runs without `--ple` retain their original architecture.
 
-Supports full CPT/SFT with 24-layer Dense or Loop on a single device, DDP, FSDP2 or serial MP. Pipelined MP, TPU, RL, QAT and GGUF export are not supported. The checkpoint includes the lookup index for resume and later SFT; `lai eval --full-run` restores PLE and compares with generation caches disabled.
+Supports full CPT/SFT with 24-layer Dense or Loop on a single device, DDP, FSDP2 or serial MP. Pipelined MP, TPU, RL, QAT and GGUF export are not supported. The checkpoint includes the lookup index to reuse when `--ple` is set on resume or in later SFT; `lai eval --full-run` restores PLE and compares with generation caches disabled.
 
 ## Detailed guides
 

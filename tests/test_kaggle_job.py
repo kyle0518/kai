@@ -75,7 +75,7 @@ class KaggleJobTests(unittest.TestCase):
         split = self.config(architecture='loop', split_model=True)
         self.assertTrue(split['split_model'])
         self.assertEqual(job.architecture_args(loop),
-                         ['--architecture', 'loop', '--architecture-layers', ','.join(map(str, range(8, 16)))])
+                         ['--loop'])
         with self.assertRaisesRegex(ValueError, 'architecture must be'):
             self.config(architecture='moe')
         with self.assertRaisesRegex(ValueError, 'requires|require'):

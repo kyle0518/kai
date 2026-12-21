@@ -332,13 +332,30 @@ def initialize(model, folder, parent):
     if sig.get('ple') != parent.get('ple'):
         raise ValueError('Previous stage PLE metadata does not match')
     module = getattr(model.model, 'lai_ple', None)
-    if index is not None:
+    if parent.get('drops_ple'):
+        if index is None or module is not None:
+            raise ValueError('Invalid PLE stage transfer')
+    elif index is not None:
         if module is None:
             ple.attach(model, index)
         elif module.settings != sig['ple']:
             raise ValueError('Previous stage PLE index or groups do not match')
     params = weights(model)
     saved = state['full']
+    if parent.get('drops_ple'):
+        saved = {name: param for name, param in saved.items() if not name.startswith('model.lai_ple.')}
+    if parent.get('drops_loop'):
+        removed = {name for name in saved if name.startswith('model.loop_gates.')}
+        if sig['architecture']['architecture'] != 'dualloop' or len(removed) != 4:
+            raise ValueError('Invalid Loop-to-Dense stage transfer')
+        saved = {name: param for name, param in saved.items() if name not in removed}
+    if parent.get('drops_gated_residual'):
+        from lai_model.gated_residual import parameter_names
+
+        removed = parameter_names(saved)
+        if not sig['architecture'].get('gated_residual') or len(removed) != 4 * len(model.model.layers):
+            raise ValueError('Invalid Gated Residual stage transfer')
+        saved = {name: param for name, param in saved.items() if name not in removed}
     new_ple = ({name for name in params if name.startswith('model.lai_ple.')}
                if index is None and module is not None else set())
     # A stage can explicitly switch MTP on/off. The text trunk must always match.
@@ -387,27 +404,22 @@ def result(out):
 
 
 def resolve(args, tokenizer, snapshots):
-    """Inherit the previous architecture; only add gates on an explicit new SFT stage."""
+    """Keep compatible trunk weights while honoring explicit switches on a new SFT stage."""
     if not args.init_full:
         return None
     parent = inspect(args.init_full, args.stage, args.model, args.revision, tokenizer, snapshots)
-    prior = parent['architecture']
-    requested_gate = args.architecture_config.get('gated_residual', False)
-    gate = requested_gate or prior.get('gated_residual', False)
-    requested = args.architecture_config if args.architecture is not None else prior
-    target = architecture_settings(requested['architecture'], requested['layers'], requested['repeats'],
-                                   requested['experts'], gated_residual=gate)
-    if target != prior:
-        adds_dual = prior['architecture'] == 'dense' and target['architecture'] == 'dualloop'
-        adds_gate = gate and not prior.get('gated_residual')
-        if (args.stage != 'sft' or not (adds_dual or target['architecture'] == prior['architecture'])
-                or not (adds_dual or adds_gate)):
+    prior, target = parent['architecture'], args.architecture_config
+    if args.stage != 'sft':
+        if prior != target:
             raise ValueError('Architecture mismatch with the previous full run')
-        if adds_dual:
-            parent['initializes_dualloop'] = True
-        if adds_gate:
-            parent['initializes_gated_residual'] = True
-    args.architecture_config = target
+        return parent
+
+    if prior['architecture'] != target['architecture']:
+        parent['initializes_dualloop' if target['architecture'] == 'dualloop' else 'drops_loop'] = True
+    if bool(prior.get('gated_residual')) != bool(target.get('gated_residual')):
+        parent['initializes_gated_residual' if target.get('gated_residual') else 'drops_gated_residual'] = True
+    if parent.get('ple') and not getattr(args, 'ple', False):
+        parent['drops_ple'] = True
     return parent
 
 

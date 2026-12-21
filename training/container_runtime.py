@@ -54,13 +54,12 @@ def setup(argv):
 
 def doctor(argv):
     from .arguments import add_gdn_options
-    from lai_model.architecture_config import PUBLIC_ARCHITECTURES, public_architecture
+    from .model_flags import add_loop_option
     from .progress_style import CommandProgress
 
     p = argparse.ArgumentParser(prog='lai doctor', description='Check the actual training Python and visible GPUs.')
     add_gdn_options(p)
-    p.add_argument('--architecture', type=public_architecture, choices=PUBLIC_ARCHITECTURES, default='dense',
-                   help='also probe the Loop gate and report its fixed schedule')
+    add_loop_option(p, help='also probe the Loop gate and report its fixed schedule')
     args = p.parse_args(argv)
     check_python(p)
     if args.require_gdn_kernels and args.gdn_kernels == 'off':

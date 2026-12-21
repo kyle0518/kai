@@ -16,7 +16,7 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--output DIR` | `runs/cpt-01` or `runs/sft-01` | If omitted, suggests the first free numbered directory. If supplied, uses that exact path and warns if it already exists. |
 | `--model MODEL` | Pinned `Qwen/Qwen3.5-2B` (Instruct) | Specify `Qwen/Qwen3.5-2B-Base` for the base model, another compatible Qwen3.5 Hub model, or a local snapshot. |
 | `--revision REF` | Built-ins stay pinned; other Hub models use their latest default-branch commit | A Hub commit, tag, or branch can override this. The planner prints the resolved SHA for training. Omit for local snapshots. |
-| `--architecture {loop,dense}` | `loop` | Select the architecture to estimate. |
+| `--loop` | Off (Dense) | Enable the two repeated groups for the plan and suggested command. |
 | `--gated-residual` | off | Apply identity-initialized residual gates on Dense or Loop. |
 | `--ple` / `--ple-groups 1,3,5` | off / 1,3,5 | Estimate the shared N-gram tables and per-group read-outs; recommend serial MP rather than MP pipeline. |
 | `--optimizer {auto,adafactor,adamw,muon}` | `auto` | Prefers Muon for CPT on native BF16 or AdamW for SFT when the same layout fits; can choose Adafactor to save memory. A named optimizer is fixed. |
@@ -65,7 +65,10 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--mixed-precision`, `--tf32` | Existing behavior when omitted | Copy the planner's explicit settings. For FP32 without TF32, pass `--mixed-precision off --tf32 off`. |
 | `--learning-rate` | CPT: `3e-4` Adafactor relative cap, `2e-5` Muon/AdamW | `--optimizer adamw --learning-rate 1e-5` overrides the AdamW rate. See [defaults by stage](optimizers.md#learning-rate). |
 | `--save-every` | `50` optimizer updates | `--save-every 100` writes the rolling checkpoint every 100 updates. The run still saves at the end. |
-| `--mtp` / `--no-mtp` | Off | Reuse the pretrained Qwen3.5 MTP block for sequential future-token losses. [MTP settings](mtp.md). |
+| `--loop` | Off (Dense) | Enable Loop Transformer. |
+| `--ple` | Off | Enable N-gram gated injection; set reader sites with `--ple-groups`. |
+| `--gated-residual` | Off | Enable layer-level residual gates. |
+| `--mtp` | Off | Reuse the pretrained Qwen3.5 MTP block for sequential future-token losses. [MTP settings](mtp.md). |
 | `--mtp-depth` | `2` extra steps | With MTP enabled, choose `1–3` extra steps. Default scores `t+2` and `t+3` in addition to the main next token. |
 | `--mtp-weight` | `0.3` when MTP is on | `--mtp --mtp-weight 0.1` reduces the auxiliary loss weight. |
 | `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | Unset (one device) | Choose replicated DDP, sharded FSDP2, serial MP, or pipelined MP. See [multi-GPU options](multi-gpu.md). |

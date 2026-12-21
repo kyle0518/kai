@@ -40,7 +40,7 @@ class FSDP2Tests(unittest.TestCase):
         tiny_model(self.work / 'tiny', (('linear_attention',) * 3 + ('full_attention',)) * 6)
         self.command('prepare', 'cpt', '--smoke', '--output', 'books', '--tokenizer', 'tiny')
         root = ['train','cpt','--data','books','--device','cpu',
-                '--nproc','2','--fsdp2','--optimizer',optimizer,'--architecture','dualloop','--max-length','32',
+                '--nproc','2','--fsdp2','--optimizer',optimizer,'--loop','--max-length','32',
                 '--validation-windows','2','--gradient-accumulation','2',
                 '--data-cache-dir','unexpected-window-cache','--no-hf-upload','--no-wandb']
         first = self.command(*root, '--model','tiny','--max-steps','1','--output','one')
@@ -70,7 +70,7 @@ class FSDP2Tests(unittest.TestCase):
 
         tiny_model(self.work / 'tiny', (('linear_attention',) * 3 + ('full_attention',)) * 6)
         self.command('prepare', 'cpt', '--smoke', '--output', 'books', '--tokenizer', 'tiny')
-        flags = ['train','cpt','--architecture','dualloop','--device','cpu','--parallelism','fsdp2',
+        flags = ['train','cpt','--loop','--device','cpu','--parallelism','fsdp2',
                  '--model','tiny','--data','books','--max-length','32','--gradient-accumulation','2',
                  '--validation-windows','1','--no-hf-upload','--no-wandb']
         self.command(*flags, '--output','dual-first','--max-steps','1')

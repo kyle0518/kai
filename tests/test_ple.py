@@ -99,12 +99,12 @@ class PLETests(unittest.TestCase):
         initial, resumed, sft = [self.root / name for name in ('initial', 'resumed', 'phase-sft')]
         flags = ['--device', 'cpu', '--gradient-accumulation', '1', '--no-hf-upload', '--no-data-cache']
         self.invoke('train', 'cpt', '--model', self.source, '--data', self.root / 'cpt', '--output', initial,
-                    '--architecture', 'loop', '--ple', '--max-length', '32', '--max-steps', '1', *flags)
+                    '--loop', '--ple', '--max-length', '32', '--max-steps', '1', *flags)
         self.invoke('train', 'cpt', '--data', self.root / 'cpt', '--output', resumed,
-                    '--architecture', 'loop', '--resume', initial / 'checkpoint.pt',
+                    '--loop', '--ple', '--resume', initial / 'checkpoint.pt',
                     '--max-length', '32', '--max-steps', '2', *flags)
         self.invoke('train', 'sft', '--data', self.root / 'sft', '--output', sft,
-                    '--init-full', resumed, '--max-length', '1024', '--max-steps', '1', *flags)
+                    '--init-full', resumed, '--loop', '--ple', '--max-length', '1024', '--max-steps', '1', *flags)
         a, b, c = (torch.load(path / 'checkpoint.pt', map_location='cpu', weights_only=True)
                    for path in (initial, resumed, sft))
         self.assertEqual(b['step'], a['step'] + 1)
