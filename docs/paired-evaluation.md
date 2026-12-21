@@ -4,7 +4,7 @@
 
 ## Compare the base model and a full checkpoint
 
-Use the training model and revision, or pass `--model /path/to/snapshot` to use the pinned local snapshot. Evaluation runs on CPU or GPU. If an adapter was trained on TPU, move `run.json` and `adapter/` together for GPU evaluation. The default `--device auto` uses CUDA when available.
+Use the training model and revision, or pass `--model /path/to/snapshot` to use the pinned local snapshot. Evaluation runs on CPU or GPU. For a TPU-trained model, move its complete run directory to the evaluation machine. The default `--device auto` uses CUDA when available.
 
 ```bash
 python3 -m evaluation.sft --output runs/score-base
@@ -33,6 +33,6 @@ python3 -m evaluation.review runs/score-pair/base/focus --interactive
 python3 -m evaluation.review runs/score-pair/full/focus --interactive
 ```
 
-The last two commands require a profile. If you use `--adapter` for legacy PEFT outputs, the candidate directory is `adapter/` instead of `full/`. Refusal keywords are diagnostic clues, not a human false-refusal rate: drafting a polite decline may legitimately use “I cannot,” while an empty reply can trigger no keywords. Report direct answers, false refusals, evasions, empty or truncated replies and boundary results separately. Paired human changes count only items labeled for both versions; read failures individually when the sample is too small.
+The last two commands require a profile. Refusal keywords are diagnostic clues, not a human false-refusal rate: drafting a polite decline may legitimately use “I cannot,” while an empty reply can trigger no keywords. Report direct answers, false refusals, evasions, empty or truncated replies and boundary results separately. Paired human changes count only items labeled for both versions; read failures individually when the sample is too small.
 
 For input structure and dataset preparation, see [data formats](data-formats.md) and the [SFT procedure](training-stages.md#sft).

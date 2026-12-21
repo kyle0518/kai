@@ -7,7 +7,7 @@ This is also the **Stage 00 baseline**. For quantized releases, compare actual G
 <a id="可執行入口"></a>
 ## Runnable entry points
 
-Use the [GPU setup](../environment.md) or the [Kaggle smoke guide](../kaggle-quick-reference.md#gpu-smoke) for PyTorch and evaluation dependencies. Evaluation updates no weights and does not require TPU. For adapters trained on TPU, transfer the original `run.json` and the `adapter/` directory together to a CPU/CUDA machine. Use the same base revision, profile, precision and decoding limit in both runs. If passing `--model /path/to/snapshot` or `--revision ...`, pass the same options to both.
+Use the [GPU setup](../environment.md) or the [Kaggle smoke guide](../kaggle-quick-reference.md#gpu-smoke) for PyTorch and evaluation dependencies. Evaluation updates no weights and does not require TPU. For models trained on TPU, move the complete run directory to a CPU/CUDA machine. Use the same base revision, profile, precision and decoding limit in both runs. If passing `--model /path/to/snapshot` or `--revision ...`, pass the same options to both.
 
 ```bash
 # 00: inspect question counts without weights or a GPU.
@@ -52,7 +52,7 @@ These are prespecified **candidate criteria**, not measured results or guarantee
 - **Verify that the run is usable:** Leakage, mismatched template or base model, missing artifacts, nonfinite loss or un-reloadable weights invalidate the comparison. Investigate empty and truncated replies without dropping them from the denominator.
 - **Retain the candidate:** The lower end of the blind-review interval for the primary paired difference is above zero. Exact-answer and general-knowledge results drop by no more than two percentage points, with no clear regression in character consistency or naturalness. Do not apply the percentage-point threshold to the tiny development set.
 - **Stop on serious failures:** A newly introduced serious privacy violation, fabricated evidence, impersonation or similar problem blocks release pending review. Fewer false refusals with more evasion is not an improvement. Keep the base if data are insufficient, disagreements unresolved or costs excessive.
-- **Hardware:** Compare quality on the same Kaggle runtime. TPU-trained adapters can be moved to a GPU for evaluation. Separate training tokens/s from generation tokens/s and report compilation, warmup, peak memory, batch size and context. Do not attribute cross-device latency differences to the model.
+- **Hardware:** Compare quality on the same Kaggle runtime. TPU-trained checkpoints can be evaluated on GPU. Separate training tokens/s from generation tokens/s and report compilation, warmup, peak memory, batch size and context. Do not attribute cross-device latency differences to the model.
 
 ## D. Delivery and rollback
 

@@ -28,4 +28,4 @@ CUDA_VISIBLE_DEVICES=0 ./lai train cpt --data data/cpt --output runs/cpt-02 \
 
 假設 checkpoint 是第 100 次更新，正常續跑會沿著原圖記第 101 次更新。若被強制中斷時 W&B 已收到比 checkpoint 更新的點，重跑那段仍會寫到本機，但不會覆蓋雲端歷史；超過舊的最大步數才繼續畫。登入或連線失敗不影響本機訓練，Lai 不會用另一個 run ID 代替。
 
-`--no-wandb` 可讓本次只寫本機，checkpoint 仍保留原 run ID，之後可以再接回。`--init-full` 或 `--init-adapter` 會開始不同的訓練階段；監控開啟時會另開一個 run，不把不同階段的步數混在同一條曲線。
+`--no-wandb` 可讓本次只寫本機，checkpoint 仍保留原 run ID，之後可以再接回。`--init-full` 會開始不同的訓練階段；監控開啟時會另開一個 run，不把不同階段的步數混在同一條曲線。

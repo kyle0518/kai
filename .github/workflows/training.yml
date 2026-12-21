@@ -1,7 +1,7 @@
 name: Training entry points
 on:
   push:
-    branches: [main, 'loopres/**']
+    branches: [main]
     paths: ['lai', 'README*.md', 'requirements.txt', 'training/**', 'evaluation/**', '.github/workflows/training.yml']
   pull_request:
     paths: ['lai', 'README*.md', 'requirements.txt', 'training/**', 'evaluation/**', '.github/workflows/training.yml']
@@ -33,8 +33,7 @@ jobs:
       - name: Test through the public entry point
         run: |
           ./lai --help
-          python -m unittest -v training.test_loop_res training.test_acceleration training.test_fsdp2 training.test_data_cache training.test_cpt_tokens training.test_plan_training training.test_data_progress
+          python -m unittest -v training.test_architecture training.test_dual_loop training.test_gated_residual training.test_ple training.test_acceleration training.test_fsdp2 training.test_data_cache training.test_cpt_tokens training.test_plan_training training.test_data_progress
       - name: Check the other training entry points
-        if: ${{ !startsWith(github.ref, 'refs/heads/loopres/') }}
         run: |
           python -m unittest -v training.test_cli training.test_prepare_stage training.test_prepare_sft training.test_uv_setup training.test_gpu_kernels training.test_build_causal_conv1d_wheel training.test_progress training.test_attention training.test_model_selection training.test_wandb training.test_timebox training.test_mtp training.test_distributed training.test_full training.test_kaggle_cli training.test_kaggle_job

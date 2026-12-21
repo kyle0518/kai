@@ -113,7 +113,7 @@ class PlanTests(unittest.TestCase):
         mp, fsdp = (plan.Layout(mode, (a,b), mem) for mode in ('split', 'fsdp2'))
         bad = plan.Layout('fsdp2', (a,b), (Peak(20*GIB, 20*GIB, GIB),) * 2)
         ddp = plan.Layout('ddp', (a,b), mem, 'fp16')
-        args = SimpleNamespace(goal='throughput', stage='cpt', model=qwen.BASE_ID, architecture='loopres',
+        args = SimpleNamespace(goal='throughput', stage='cpt', model=qwen.BASE_ID, architecture='dualloop',
                                optimizer='adafactor', max_length=2048, batch_size=1)
         self.assertEqual(plan.choose([mp, fsdp, ddp], 'throughput'), ddp)
         budget = dict(config={'vocab_size': 248320}, parameters=1000000)
@@ -219,7 +219,7 @@ class PlanTests(unittest.TestCase):
         peaks = (Peak(6*GIB, 8*GIB, GIB),) * 2
         serial = plan.Layout('split', cards, peaks)
         pipeline = plan.Layout('split', cards, peaks, mp_pipeline=True)
-        args = SimpleNamespace(goal='throughput', stage='cpt', model=qwen.BASE_ID, architecture='loopres',
+        args = SimpleNamespace(goal='throughput', stage='cpt', model=qwen.BASE_ID, architecture='dualloop',
                                optimizer='adafactor', max_length=1024, batch_size=1)
         with (patch.object(plan_benchmark, 'worker_command', side_effect=[
                dict(status='passed', tokens_per_second=400),
@@ -556,7 +556,7 @@ print('result-marker', flush=True)
                 choice = self.select(pair, optimizer=optimizer, budget=b)
                 self.assertEqual(choice.mode, 'fsdp2')
                 self.assertIsNone(self.select(pair, optimizer=optimizer, budget=b, nccl=False))
-                args = SimpleNamespace(stage='cpt', architecture='loopres', model=qwen.BASE_ID, revision=None,
+                args = SimpleNamespace(stage='cpt', architecture='dualloop', model=qwen.BASE_ID, revision=None,
                                        optimizer=optimizer, max_length=128, batch_size=1,
                                        data='data/cpt', output='runs/plan-fixture')
                 parts = shlex.split(plan.command(args, qwen.BASE_REVISION, choice, 2, None))
@@ -621,7 +621,7 @@ print('result-marker', flush=True)
         used = root / 'already exists'
         used.mkdir()
         destination = str(root / 'chosen path')
-        args = SimpleNamespace(stage='cpt', architecture='loopres', model=qwen.BASE_ID, revision=None,
+        args = SimpleNamespace(stage='cpt', architecture='dualloop', model=qwen.BASE_ID, revision=None,
                                optimizer='adafactor', max_length=128, batch_size=1,
                                data=str(root / 'my 資料'), output=destination)
         choice = plan.Layout('split', (card(1, 15), card(0, 14)), (Peak(8*GIB, 9*GIB, GIB),) * 2)
@@ -913,13 +913,13 @@ class RealModelPlan(unittest.TestCase):
 
         for model, pin in ((qwen.MODEL_ID, qwen.MODEL_REVISION), (qwen.BASE_ID, qwen.BASE_REVISION)):
             args = SimpleNamespace(model=model, revision=None, max_length=128,
-                                   architecture='loopres', optimizer='adafactor')
+                                   architecture='dense', optimizer='adafactor')
             with (self.subTest(model=model),
                   patch.object(AutoConfig, 'from_pretrained', side_effect=AssertionError('network/cache read')),
                   patch.object(Qwen3_5ForCausalLM, 'from_pretrained', side_effect=AssertionError('weight load'))):
                 revision, budget = plan.model_budget(args, torch)
                 self.assertEqual(revision, pin)
-                self.assertEqual(budget['parameters'], 1882201920)
+                self.assertEqual(budget['parameters'], 1881825088)
                 self.assertTrue(14*GIB < sum(budget['single']) < 17*GIB)
                 gpu = [plan.GPU(i, 'Tesla T4', int(14.5*GIB), 16*GIB, False) for i in range(2)]
                 selected = plan.recommend(gpu, budget, goal='fit', optimizer='adafactor', max_length=128,
@@ -1379,7 +1379,7 @@ class RealModelPlan(unittest.TestCase):
         from . import mtp_config
 
         args = SimpleNamespace(model=qwen.MODEL_ID, revision=None, max_length=128,
-                               architecture='loopres', optimizer='adafactor', mtp=False)
+                               architecture='dualloop', optimizer='adafactor', mtp=False)
         _, base = plan.model_budget(args, torch)
         args.mtp, args.mtp_depth = True, 2
         _, first = plan.model_budget(args, torch)

@@ -6,7 +6,7 @@ import unittest
 from importlib.util import find_spec
 
 
-@unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers', 'peft')), 'install training dependencies')
+@unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers')), 'install training dependencies')
 class MTPTests(unittest.TestCase):
     def test_causality_checkpoint_and_switch(self):
         import json
@@ -129,7 +129,7 @@ class MTPTests(unittest.TestCase):
                 torch.testing.assert_close(value, one['full'][key], atol=0, rtol=0)
 
 
-    def test_loopres_trains_and_fsdp2_can_resume_recurrent_mtp(self):
+    def test_dualloop_trains_and_fsdp2_can_resume_recurrent_mtp(self):
         import json
         import subprocess
         import sys
@@ -160,7 +160,7 @@ class MTPTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, (completed.stdout + completed.stderr)[-7500:])
 
             command('prepare', 'cpt', '--smoke', '--output', 'books')
-            base = ['train','cpt','--model','tiny','--device','cpu','--data','books','--architecture','loopres',
+            base = ['train','cpt','--model','tiny','--device','cpu','--data','books','--architecture','dualloop',
                     '--max-length','24','--validation-windows','2','--gradient-accumulation','1',
                     '--mtp','--mtp-depth','3','--no-hf-upload','--no-wandb']
 
@@ -170,7 +170,7 @@ class MTPTests(unittest.TestCase):
             command(*base, '--max-steps','1','--output','loop')
             serial = read('loop')
             self.assertEqual(serial['signature']['mtp']['depth'], 3)
-            self.assertEqual(serial['signature']['architecture']['architecture'], 'loopres')
+            self.assertEqual(serial['signature']['architecture']['architecture'], 'dualloop')
             self.assertFalse(torch.equal(serial['full']['mtp.fc.weight'], tensors['mtp.fc.weight']))
             if os.getenv('GITHUB_ACTIONS') == 'true' or os.getenv('LAI_TEST_MTP_DDP') == '1':
                 fsdp = [*base, '--parallelism','fsdp2','--nproc','2','--optimizer','adafactor']

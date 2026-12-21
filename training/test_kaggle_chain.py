@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from .test_kaggle_cli import execute_notebook
+from .test_kaggle_cli import FakeProcess, execute_notebook
 from . import kaggle_cli as cli, kaggle_job as job
 from .test_sft import tiny_model
 
@@ -42,18 +42,11 @@ def two_answer_snapshot(folder):
     model.save_pretrained(folder)
 
 
-@unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers', 'peft')),
+@unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers')),
                      'install training/requirements-sft.txt plus PyTorch')
 class StageChainTests(unittest.TestCase):
-    def test_cpt_sft_rl_qat_offline(self):
-        self.replay('rslora')
-
     def test_full_dense_cpt_sft_rl_qat_offline(self):
-        self.replay('full')
-
-    def replay(self, method):
-        whole = method == 'full'
-        key = 'checkpoint_sha256' if whole else 'adapter_sha256'
+        key = 'checkpoint_sha256'
         root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(patch.dict(os.environ, {'HF_HUB_OFFLINE': '1', 'OMP_NUM_THREADS': '1'}))
@@ -63,15 +56,14 @@ class StageChainTests(unittest.TestCase):
         previous = None
         last_hash = None
         real_subprocess = job.subprocess.run
+        real_popen = job.subprocess.Popen
 
         for stage in ('cpt', 'sft', 'rl', 'qat'):
             slug, folder = f'lai-{stage}', root / f'upload-{stage}'
             argv = ['build', '--kernel', 'owner/' + slug, '--stage', stage, '--output', str(folder),
                     '--offline', '--no-install', '--model', '/kaggle/input/tiny',
                     '--dataset-source', 'owner/tiny-model', '--max-length', '512']
-            if not whole:
-                argv.extend(['--method', method])
-            elif stage == 'sft':
+            if stage == 'sft':
                 argv.append('--evaluate')
             if stage == 'rl':
                 argv.extend(['--group-size', '64', '--max-new-tokens', '6'])
@@ -80,7 +72,9 @@ class StageChainTests(unittest.TestCase):
             cli.main(argv)
             contents = json.loads((folder / cli.CODE_FILE).read_text(encoding='utf-8'))
 
-            def run_extracted(command, cwd, env, check):
+            def run_extracted(command, cwd, env, **kwargs):
+                if 'training.kaggle_job' not in command:
+                    return real_popen(command, cwd=cwd, env=env, **kwargs)
                 cfg = job.read_settings(Path(command[-1]))
                 for key in ('model', 'output'):
                     cfg[key] = cfg[key].replace('/kaggle/', str(root) + '/')
@@ -97,8 +91,9 @@ class StageChainTests(unittest.TestCase):
                 with patch.object(job, 'preflight'), patch.object(job, 'execute', side_effect=cpu_execute):
                     record = job.run(cfg, root)
                 self.assertEqual(record['status'], 'complete')
+                return FakeProcess()
 
-            with patch('subprocess.run', side_effect=run_extracted):
+            with patch('subprocess.Popen', side_effect=run_extracted):
                 execute_notebook(contents)
             result = root / 'working' / slug
             signature = job.read_settings(result / 'train/run.json')['signature']
@@ -108,15 +103,14 @@ class StageChainTests(unittest.TestCase):
             summary = job.read_settings(result / 'train/summary.json')
             self.assertNotEqual(summary[key], last_hash)
             last_hash = summary[key]
-            self.assertEqual(signature['method'], method)
-            if whole:
-                self.assertEqual(signature['architecture']['architecture'], 'dense')
-                self.assertIsNone(signature['loop_init'])
-                self.assertFalse((result / 'train/adapter').exists())
-                self.assertTrue((result / 'train/checkpoint.pt').is_file())
-                if stage == 'sft':
-                    report = job.read_settings(result / 'eval/summary.json')
-                    self.assertEqual(set(report['metrics']), {'base', 'full'})
+            self.assertEqual(signature['method'], 'full')
+            self.assertEqual(signature['architecture']['architecture'], 'dense')
+            self.assertIsNone(signature['loop_init'])
+            self.assertFalse((result / 'train/adapter').exists())
+            self.assertTrue((result / 'train/checkpoint.pt').is_file())
+            if stage == 'sft':
+                report = job.read_settings(result / 'eval/summary.json')
+                self.assertEqual(set(report['metrics']), {'base', 'full'})
             if stage == 'rl':
                 metrics = (result / 'train/metrics.jsonl').read_text().splitlines()
                 updated = [json.loads(line) for line in metrics if 'policy_loss' in line]

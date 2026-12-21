@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from .test_kaggle_cli import execute_notebook
+from .test_kaggle_cli import FakeProcess, execute_notebook
 from . import kaggle_cli as cli, kaggle_job as job, prepare_stage
 
 
@@ -45,24 +45,28 @@ class StageJobTests(unittest.TestCase):
             self.assertEqual(job.normalize_settings(plan['job']), plan['job'])
             nb = json.loads((out / cli.CODE_FILE).read_text())
 
-            def fake_launch(command, cwd, env, check):
+            def fake_launch(command, cwd, env, **_options):
                 self.assertEqual(job.read_settings(Path(command[-1])), plan['job'])
                 for module in ('cpt', 'rl', 'qat', 'lineage', 'prepare_stage'):
                     self.assertTrue((cwd / f'training/{module}.py').is_file())
-            with patch('subprocess.run', side_effect=fake_launch):
+                return FakeProcess()
+            with patch('subprocess.Popen', side_effect=fake_launch):
                 execute_notebook(nb)
 
     def test_resolve_mounts_and_ambiguity(self):
         (self.root / 'input/datasets/owner/rl-data').mkdir(parents=True)
         (self.root / 'input/datasets/owner/rl-data/manifest.json').write_text('{}')
-        parent = self.root / 'input/lai-sft/lai-sft/train/adapter'
+        parent = self.root / 'input/lai-sft/lai-sft/train'
         parent.mkdir(parents=True)
-        cfg = job.normalize_settings(dict(stage='rl', mode='train', method='rslora',
+        (parent / 'checkpoint.pt').touch()
+        cfg = job.normalize_settings(dict(stage='rl', mode='train',
                                          from_kernel='owner/lai-sft', from_dataset='owner/rl-data'), self.root)
         resolved = job.resolve_mounts(cfg, self.root)
-        self.assertEqual(resolved['init_adapter'], str(parent))
+        self.assertEqual(resolved['init_full'], str(parent))
         self.assertEqual(resolved['data'], str(self.root / 'input/datasets/owner/rl-data'))
-        (self.root / 'input/lai-sft/train/adapter').mkdir(parents=True)
+        ambiguous = self.root / 'input/lai-sft/train'
+        ambiguous.mkdir(parents=True)
+        (ambiguous / 'checkpoint.pt').touch()
         with self.assertRaisesRegex(ValueError, 'one mount'):
             job.resolve_mounts(cfg, self.root)
 

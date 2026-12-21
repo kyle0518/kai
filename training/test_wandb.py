@@ -109,7 +109,7 @@ class WandbEnvironmentTests(unittest.TestCase):
                 wandb_monitor._target(SimpleNamespace(wandb_entity='team'), None)
 
 
-@unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers','peft')), 'requires training dependencies')
+@unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'requires training dependencies')
 class WandbTrainingTests(unittest.TestCase):
     def setUp(self):
         import torch

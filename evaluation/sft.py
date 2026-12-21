@@ -1,6 +1,5 @@
-"""Compare a full run or PEFT adapter against the same Qwen3.5 weights, prompts and decoding."""
+"""Compare a full run against the same stock Qwen3.5 weights, prompts and decoding."""
 import argparse
-from contextlib import nullcontext
 import hashlib
 from importlib.metadata import version
 import json
@@ -10,7 +9,7 @@ import re
 from time import perf_counter
 
 from training import full, qwen
-from training.architecture_config import RECURRENT, read_architecture
+from training.architecture_config import RECURRENT, public_architecture
 from training.prepare_sft import digest, file_hash
 from training.zh_tw import HAN, SIMPLIFIED
 from . import runner
@@ -38,10 +37,8 @@ class HFEngine:
         self.device = torch.device(device)
         self.dtype = dtype
         self.model_name = args.model
-        self.adapter = args.adapter
         self.full_run = getattr(args, 'full_run', None)
-        architecture = read_architecture(args.adapter) if args.adapter else {'architecture': 'dense'}
-        self.architecture = architecture if architecture['architecture'] != 'dense' else None
+        self.architecture = None
         self.variant = 'base'
         self.use_cache = getattr(args, 'use_cache', True)
         self.tokenizer = qwen.load_tokenizer(args.model, args.revision)
@@ -57,54 +54,23 @@ class HFEngine:
             self.parent = full.inspect(self.full_run, 'eval', args.model, revision, self.tokenizer,
                                        self.info.get('snapshots', {}))
             self.architecture = self.parent['architecture']
+            if self.parent.get('ple'):
+                self.use_cache = False
             self.info.update(full_run=str(self.full_run), full_checkpoint=self.parent)
-        if args.adapter:
-            cfg = json.loads((args.adapter / 'adapter_config.json').read_text(encoding='utf-8'))
-            allowed = {'lai_router'} if self.architecture and self.architecture['architecture'] == 'moe' else set()
-            modules = cfg.get('modules_to_save') or []
-            if (cfg.get('peft_type') != 'LORA' or cfg.get('bias') != 'none'
-                    or not isinstance(modules, list) or set(modules) != allowed):
-                raise ValueError('This Lai adapter must save only LoRA and, for MoE, its lai_router')
-            if revision and (cfg.get('base_model_name_or_path') != args.model or
-                             cfg.get('revision') not in (None, revision)):
-                raise ValueError('Adapter and base model/revision do not match')
-            run = args.adapter.parent / 'run.json'
-            if run.is_file():
-                signature = json.loads(run.read_text(encoding='utf-8'))['signature']
-                if signature['template_sha256'] != self.info['template_sha256']:
-                    raise ValueError('Training and evaluation chat templates do not match')
-                if signature.get('snapshots') and signature['snapshots'] != self.info.get('snapshots'):
-                    raise ValueError('Local base checkpoint differs from the training snapshot')
-                trained_arch = signature.get('architecture')
-                if isinstance(trained_arch, dict) and trained_arch.get('architecture') == 'dense':
-                    trained_arch = None
-                if trained_arch != self.architecture:
-                    raise ValueError('Adapter architecture does not match the training run')
-            self.info.update(adapter=str(args.adapter), adapter_sha256=file_hash(
-                args.adapter / 'adapter_model.safetensors'), adapter_config_sha256=digest(cfg),
-                peft=version('peft'))
         if self.architecture:
             self.info['architecture'] = self.architecture
         if self.architecture or not self.use_cache:
             self.info['generation_use_cache'] = self.use_cache
 
-        # Preserve dense PEFT's one-load toggle. Research comparisons need the real unmodified
-        # dense checkpoint, not the same modified network with its adapter disabled.
         model = self._load_stock()
         self.info['context'] = model.config.max_position_embeddings
-        if self.adapter and not self.architecture:
-            model = self._load_adapter(model)
         self.model = model.to(self.device).eval()
 
     def _load_stock(self):
         return qwen.load_model(self.model_name, self.revision, dtype=self.dtype)
 
-    def _load_adapter(self, model):
-        from peft import PeftModel
-        return PeftModel.from_pretrained(model, str(self.adapter), is_trainable=False)
-
     def select_experiment_variant(self, name):
-        if not self.architecture or name not in ('base', 'full' if self.full_run else 'adapter'):
+        if not self.architecture or name not in ('base', 'full'):
             raise ValueError('Expected a paired experimental variant')
         if name == self.variant:
             return
@@ -118,10 +84,7 @@ class HFEngine:
             from training.architecture import apply_architecture
             cfg = {k: v for k, v in self.architecture.items() if k != 'version'}
             model = apply_architecture(model, **cfg)
-            if name == 'full':
-                full.initialize(model, self.full_run, self.parent)
-            else:
-                model = self._load_adapter(model)
+            full.initialize(model, self.full_run, self.parent)
         self.model = model.to(self.device).eval()
         self.variant = name
 
@@ -269,16 +232,16 @@ def report(folder):
     lines = ['# Lai · Qwen3.5 繁中對話診斷', '', '題目是開發集，非發版成績。人工欄位只計已複核題；— 表示尚無評分。',
              '', '| 指標 | ' + ' | '.join(records) + ' |', '| --- |' + ' ---: |' * len(records)]
     if architecture:
-        kind = '全量訓練' if 'full' in records else '微調權重'
+        kind = '全量訓練'
         gate = '＋Gated Residual' if architecture.get('gated_residual') else ''
-        lines[2:2] = [f"原始 dense 文字主幹 vs. {architecture['architecture']}{gate}＋{kind}。",
+        lines[2:2] = [f"原始 dense 文字主幹 vs. {public_architecture(architecture['architecture'])}{gate}＋{kind}。",
                      ('兩組都使用生成快取。' if summary.get('generation_use_cache') else '兩組都不使用生成快取。')
                      + '耗時不可拿去宣稱已達部署效能。' if architecture['architecture'] in RECURRENT else '', '']
     for metric, title in TITLES.items():
         cells = [s[metric] for s in stats.values()]
         lines.append('| ' + title + ' | ' + ' | '.join(f'{a}/{b}' if b else '—' for a, b in cells) + ' |')
-    if 'adapter' in records or 'full' in records:
-        candidate = 'full' if 'full' in records else 'adapter'
+    if 'full' in records:
+        candidate = 'full'
         changed = {'fixed': [], 'regressed': []}
         for uid, before in records['base'].items():
             after = records[candidate][uid]
@@ -311,8 +274,8 @@ def report(folder):
 def run(engine, args):
     folder = args.output
     variants = ['base']
-    if args.adapter or getattr(args, 'full_run', None):
-        variants.append('adapter' if args.adapter else 'full')
+    if getattr(args, 'full_run', None):
+        variants.append('full')
     config = dict(engine=engine.info, benchmark_sha256=digest(list(cases())), variants=variants,
                   profile=args.profile, max_new_tokens=args.max_new_tokens, seed=42,
                   decoding='greedy', enable_thinking=False)
@@ -327,33 +290,29 @@ def run(engine, args):
         (dest / 'cases').mkdir(parents=True, exist_ok=True)
         if engine.info.get('architecture'):
             engine.select_experiment_variant(name)
-            context = nullcontext()
-        else:
-            context = engine.model.disable_adapter() if name == 'base' and args.adapter else nullcontext()
-        with context:
-            for i, (req, grade) in enumerate(cases()):
-                path = dest / 'cases' / f'{i:03}.json'
-                if path.exists():
-                    if json.loads(path.read_text(encoding='utf-8'))['id'] != req['id']:
-                        raise ValueError('Mismatched existing case: ' + str(path))
-                    continue
-                req['max_tokens'] = args.max_new_tokens
-                result = engine.infer(req, [], True)
-                runner.save(path, dict(id=req['id'], **result))
-                if (i+1) % 4 == 0:
-                    print(name, i+1, flush=True)
-            if args.profile:
-                target = dest / 'focus'
-                target.mkdir(exist_ok=True)
-                options = runner.parse_args(['--suite', 'focus', '--profile', args.profile,
-                                             '--mode', 'generate', '--output', str(target)])
-                info = engine.info
-                engine.info = dict(info, weights=f"{info['weights']} ({name})")
-                try:
-                    runner.execute(engine, options, target)
-                    focus_report(target)
-                finally:
-                    engine.info = info
+        for i, (req, grade) in enumerate(cases()):
+            path = dest / 'cases' / f'{i:03}.json'
+            if path.exists():
+                if json.loads(path.read_text(encoding='utf-8'))['id'] != req['id']:
+                    raise ValueError('Mismatched existing case: ' + str(path))
+                continue
+            req['max_tokens'] = args.max_new_tokens
+            result = engine.infer(req, [], True)
+            runner.save(path, dict(id=req['id'], **result))
+            if (i+1) % 4 == 0:
+                print(name, i+1, flush=True)
+        if args.profile:
+            target = dest / 'focus'
+            target.mkdir(exist_ok=True)
+            options = runner.parse_args(['--suite', 'focus', '--profile', args.profile,
+                                         '--mode', 'generate', '--output', str(target)])
+            info = engine.info
+            engine.info = dict(info, weights=f"{info['weights']} ({name})")
+            try:
+                runner.execute(engine, options, target)
+                focus_report(target)
+            finally:
+                engine.info = info
     return report(folder)
 
 
@@ -361,9 +320,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', default=qwen.MODEL_ID)
     parser.add_argument('--revision', help='Hub revision (default pinned for Qwen/Qwen3.5-2B)')
-    source = parser.add_mutually_exclusive_group()
-    source.add_argument('--full-run', type=Path, help='completed Lai full run directory')
-    source.add_argument('--adapter', type=Path, help='evaluate this local PEFT adapter (includes Lai architecture metadata)')
+    parser.add_argument('--full-run', type=Path, help='completed Lai full run directory')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     parser.add_argument('--use-cache', action=argparse.BooleanOptionalAction, default=True,

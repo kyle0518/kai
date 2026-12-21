@@ -60,11 +60,11 @@ py=/tmp/lai-tpu-env/bin/python
 "$py" -m training.tpu_probe --architecture dense --output /kaggle/working/probe.json
 "$py" -m training.train --model Qwen/Qwen3.5-2B \
   --train /kaggle/working/sft-v1/train.jsonl --validation /kaggle/working/sft-v1/validation.jsonl \
-  --output /kaggle/working/lai-tpu-smoke --method full --device tpu \
+  --output /kaggle/working/lai-tpu-smoke --device tpu \
   --max-steps 1 --max-length 256 --gradient-accumulation 1
 ```
 
-這是單晶片全量訓練，並非八晶片分散式。先由 probe 驗證混合注意力前後向、梯度、權重更新、checkpoint 回讀，再試 2B。上方兩步也可從 [Kaggle CLI](kaggle-cli.md#tpu) 直接建置。若無 TPU 或原生算子不支援，保留第一個錯誤與 traceback，另開 GPU 基線，不會靜默以 CPU 續跑。評估時下載整個 `train/` 並使用 `--full-run`；僅舊版 LoRA／rsLoRA 產出 `adapter/`。
+這是單晶片全量訓練，並非八晶片分散式。先由 probe 驗證混合注意力前後向、梯度、權重更新、checkpoint 回讀，再試 2B。上方兩步也可從 [Kaggle CLI](kaggle-cli.md#tpu) 直接建置。若無 TPU 或原生算子不支援，保留第一個錯誤與 traceback，另開 GPU 基線，不會靜默以 CPU 續跑。評估時下載整個 `train/` 並使用 `--full-run`。
 
 ### Resume
 
@@ -95,13 +95,13 @@ python3 -m training.train --model Qwen/Qwen3.5-2B --train "$data/train.jsonl" --
   --max-length 512 --dry-run
 python3 -m training.train --model Qwen/Qwen3.5-2B --train "$data/train.jsonl" --validation "$data/validation.jsonl" \
   --device cuda --output "$run" --max-length 512 --epochs 1 \
-  --method full --learning-rate 2e-4 \
+  --learning-rate 2e-4 \
   --batch-size 1 --gradient-accumulation 16 --save-every 50
 python3 -m evaluation.sft --device cuda --profile quick \
   --full-run "$run" --output /kaggle/working/lai-sft-v2-eval
 ```
 
-若 `--dry-run` 報樣本太長，先看出錯行、評估合理上下文並重切資料或調整 `--max-length`，不要把答案裁掉。完整實驗請保存 `run.json`、`metrics.jsonl`、`checkpoint.pt`、`summary.json` 及獨立評估資料夾。只有 LoRA／rsLoRA 另存 `adapter/`。
+若 `--dry-run` 報樣本太長，先看出錯行、評估合理上下文並重切資料或調整 `--max-length`，不要把答案裁掉。完整實驗請保存 `run.json`、`metrics.jsonl`、`checkpoint.pt`、`summary.json` 及獨立評估資料夾。
 
 ### 如何判斷跑完
 
@@ -114,7 +114,7 @@ python3 -m evaluation.sft --device cuda \
   --output /kaggle/working/lai-eval-smoke
 ```
 
-**驗證範圍**：本地 CPU 用隨機小型 Qwen3.5（含 linear / full attention）通過真實更新、loss 等價、續跑、全量與 adapter 重載測試。另以官方 2B tokenizer 和 64 筆 seed 驗證訓練入口。並未下載完整 2B 權重或實跑 Kaggle GPU/TPU。TorchTPU 依賴可安裝，但本地無 TPU 的受限環境在匯入原生 runtime 時中止，因此不能把 TPU 範例視為已驗證。不要由 smoke loss 或 seed 推論模型品質。
+**驗證範圍**：本地 CPU 用隨機小型 Qwen3.5（含 linear / full attention）通過真實更新、loss 等價、續跑、全參數 checkpoint 重載測試。另以官方 2B tokenizer 和 64 筆 seed 驗證訓練入口。並未下載完整 2B 權重或實跑 Kaggle GPU/TPU。TorchTPU 依賴可安裝，但本地無 TPU 的受限環境在匯入原生 runtime 時中止，因此不能把 TPU 範例視為已驗證。不要由 smoke loss 或 seed 推論模型品質。
 
 ## 實驗與驗收
 

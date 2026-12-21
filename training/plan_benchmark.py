@@ -343,11 +343,18 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         group = distributed.Group.open('cuda', stack) if mode in ('ddp', 'fsdp2') else None
         device, _, hw = train.configure_device('cuda', local_rank=group.local if group else None)
         dtype = precision.runtime(torch, args, device, hw, group=group)
-        rng = random.Random(371 + (group.rank if group else 0))
+        requested_ple = payload.get('ple_groups')
+        # Use the same bounded synthetic lookup vocabulary on every PLE replica.
+        rng = random.Random(371 + (group.rank if group and not requested_ple else 0))
         count = payload['batch_size']
         length = payload['max_length']
         examples = [train.Example([1], [rng.randrange(1, config.vocab_size) for _ in range(length - 1)])
                     for _ in range(count * microbatches)]
+        if requested_ple:
+            from . import ple_config
+
+            args._lai_ple_index = ple_config.build(
+                examples, SimpleNamespace(all_special_ids=[], eos_token_id=None, pad_token_id=0), requested_ple)
         world = group.size if group else 1
         tokens = count * world * (length - 1) * microbatches
         torch.manual_seed(319)

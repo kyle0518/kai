@@ -20,7 +20,7 @@ s1   + x[t+2] 的 embedding ── 同一個 MTP ─> s2 ── LM head ──> 
 ./lai plan cpt --data data/cpt --mtp --mtp-depth 2
 ```
 
-支援 CPU／CUDA 的 Dense、LoopRes 全量 CPT/SFT，CUDA／CPU 可用 DDP、FSDP2，CUDA 雙卡分層請用串行 MP。Dense 全量 QAT 仍可用。MP pipeline、TPU、adapter、RL 不走這個分支。不開 MTP 時，既有訓練方式不變。
+支援 CPU／CUDA 的 Dense、Loop 全量 CPT/SFT，CUDA／CPU 可用 DDP、FSDP2，CUDA 雙卡分層請用串行 MP。Dense 全量 QAT 仍可用。MP pipeline、TPU、RL 不走這個分支。不開 MTP 時，既有訓練方式不變。
 
 Checkpoint 會存訓練後的分支。跨階段用 `--init-full` 可切換開關或深度；前一階段沒用 MTP 時，從原廠權重載入分支。同階段 `--resume` 必須維持 MTP 版本、開關、深度、權重一致。若要精確接上 Lai 舊版單步 MTP，請用原本寫出 checkpoint 的程式版本；符合條件的跨階段移轉仍可用舊分支權重。
 

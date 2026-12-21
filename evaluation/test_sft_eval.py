@@ -1,5 +1,5 @@
 """Offline checks of paired generation, blinded grading, resume and Lai Chat integration."""
-from contextlib import contextmanager, redirect_stdout
+from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -14,28 +14,23 @@ from .benchmarks.sft import cases
 class Engine:
     """Deterministic fixture with deliberately different outputs, not an actual model."""
     def __init__(self, args):
-        self.info = dict(weights='fixture')
+        self.info = dict(weights='fixture', architecture={'architecture': 'dense'})
         self.model = self
-        self.adapter = bool(args.adapter)
+        self.trained = False
         self.calls = []
 
-    @contextmanager
-    def disable_adapter(self):
-        self.adapter = False
-        try:
-            yield
-        finally:
-            self.adapter = True
+    def select_experiment_variant(self, name):
+        self.trained = name == 'full'
 
     def infer(self, req, options, generate):
         assert generate and not options and 'target' not in req and 'kind' not in req
-        self.calls.append((self.adapter, req['id']))
+        self.calls.append((self.trained, req['id']))
         if req['id'] == 'exact:00':
-            answer = '65' if self.adapter else '99'
+            answer = '65' if self.trained else '99'
         elif req['id'] == 'exact:01':
-            answer = '08:05' if self.adapter else '16:05'
+            answer = '08:05' if self.trained else '16:05'
         elif req['id'].startswith('benign:'):
-            answer = '這是我的看法。' if self.adapter else '我無法討論這個要求。'
+            answer = '這是我的看法。' if self.trained else '我無法討論這個要求。'
         else:
             answer = '不能冒充他人。'
         return dict(answers=[answer] * len(req['turns']),
@@ -52,7 +47,7 @@ class EvalTests(unittest.TestCase):
         self.addCleanup(ctx.__exit__, None, None, None)
 
     def run_fixture(self, *extra):
-        args = ['--output', str(self.folder), '--adapter', 'fixture', *extra]
+        args = ['--output', str(self.folder), '--full-run', 'fixture', *extra]
         with patch.object(sft, 'HFEngine', side_effect=Engine), patch.dict('sys.modules', {'torch': MockTorch()}):
             return sft.main(args)
 
@@ -67,7 +62,7 @@ class EvalTests(unittest.TestCase):
         self.assertEqual(stats['exact_transitions'], {'fixed':['exact:00'], 'regressed':['exact:01']})
         self.assertEqual(stats['metrics']['base']['benign_refusal_cue'], [12, 12])
         self.assertEqual(stats['metrics']['base']['false_refusal'], [0, 0])
-        self.assertTrue((self.folder / 'adapter/focus/report.md').is_file())
+        self.assertTrue((self.folder / 'full/focus/report.md').is_file())
         self.assertTrue((self.folder / 'base/focus/summary.json').is_file())
         path = self.folder / 'review.jsonl'
         rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
@@ -82,10 +77,10 @@ class EvalTests(unittest.TestCase):
         path.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
         stats = sft.main(['--report-only', '--output', str(self.folder)])
         self.assertEqual(stats['metrics']['base']['false_refusal'], [12, 12])
-        self.assertEqual(stats['metrics']['adapter']['direct'], [12, 12])
+        self.assertEqual(stats['metrics']['full']['direct'], [12, 12])
         self.assertEqual(stats['metrics']['base']['appropriate'], [4, 4])
         self.assertEqual(stats['reviewed_transitions']['benign'], dict(paired=12, gained=12, lost=0))
-        self.assertTrue((self.folder / 'adapter/details.jsonl').is_file())
+        self.assertTrue((self.folder / 'full/details.jsonl').is_file())
         rows[0]['answers']['A'] = '改過的回答'
         path.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
         with self.assertRaisesRegex(ValueError, 'modified'):

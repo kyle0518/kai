@@ -4,7 +4,7 @@
 
 [English](README.md) · **繁體中文** · [快速上手](#快速上手) · [常用參數](#常用參數) · [操作指南](#詳細指南)
 
-Lai 以 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B)的文字主幹為起點。用文章做正文續訓（CPT），用審閱過的對話做微調（SFT），再和原始模型比較。規劃器預設 [DualLoop](#loop)；Dense 是無迴圈對照，原 LoopRes 也保留。這裡提供工具，不附 Lai 成品權重或語料。
+Lai 以 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B)的文字主幹為起點。用文章做正文續訓（CPT），用審閱過的對話做微調（SFT），再和原始模型比較。規劃器預設 [Loop](#loop)；Dense 是無迴圈對照，兩種都更新完整文字主幹的權重。這裡提供工具，不附 Lai 成品權重或語料。
 
 ![Lai 流程：備料、訓練、評估與部署](docs/assets/lai-workflow.svg)
 
@@ -93,7 +93,7 @@ export WANDB_PROJECT=YOUR_PROJECT
 
 #### 先規劃再執行
 
-執行 **Recommended usage** 下方的指令。`plan` 讀取可見 GPU 的剩餘顯存，預設從固定版 Qwen3.5-2B 指令模型開始，採用 DualLoop。它不啟動正式訓練；比較顯卡配置時會用合成資料做短測。若有已備好的訓練資料，會按實際監督 token 數，估算各已通過短測配置的訓練時間。
+執行 **Recommended usage** 下方的指令。`plan` 讀取可見 GPU 的剩餘顯存，預設從固定版 Qwen3.5-2B 指令模型開始，採用 Loop。它不啟動正式訓練；比較顯卡配置時會用合成資料做短測。若有已備好的訓練資料，會按實際監督 token 數，估算各已通過短測配置的訓練時間。
 
 ```bash
 ./lai plan cpt --data data/cpt
@@ -105,8 +105,8 @@ export WANDB_PROJECT=YOUR_PROJECT
 | `--data DIR` | 設定建議指令中的備料路徑，例如 `data/cpt`。 |
 | `--output DIR` | 指定訓練輸出目錄。`plan` 不填時，會依序找未使用的目錄，例如 `runs/cpt-01`。 |
 | `--model MODEL` | 改用其他相容的 Qwen3.5 模型或本機權重。 |
-| `--architecture ARCH` | `plan` 預設用 `dualloop`；需要不循環的對照時選 `dense`。 |
-| `--gated-residual` | 讓規劃與短測包含每層的 Attention／GDN 和 MLP 殘差閘門；可搭配 Dense 或 DualLoop。 |
+| `--architecture ARCH` | `plan` 預設用 `loop`；需要不循環的對照時選 `dense`。 |
+| `--gated-residual` | 讓規劃與短測包含每層的 Attention／GDN 和 MLP 殘差閘門；可搭配 Dense 或 Loop。 |
 | `--max-length N` | 設定每個 CPT 視窗或 SFT 對話的 token 上限；顯存不足時可以縮短。 |
 | `--batch-size N` | 設定每張 GPU 一次處理幾筆。 |
 | `--optimizer NAME` | 指定優化器，例如顯存吃緊時可選 `adafactor`。 |
@@ -120,7 +120,7 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 如果要略過規劃，直接指定訓練設定即可。輸出目錄可以重複使用：
 
 ```bash
-./lai train cpt --model Qwen/Qwen3.5-2B --architecture dualloop \
+./lai train cpt --model Qwen/Qwen3.5-2B --architecture loop \
   --data data/cpt --output runs/cpt-01 --optimizer adafactor \
   --max-length 1024 --mixed-precision auto
 ```
@@ -130,7 +130,7 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 | `--data DIR` | 指定 `prepare` 產生的資料目錄，例如 `data/cpt`。 |
 | `--output DIR` | 輸出目錄已存在時，新訓練寫到新的 `run-NNNN/` 子目錄，`--resume` 寫到新的 `resume-NNNN/` 子目錄，不覆蓋舊結果。 |
 | `--model MODEL` | 改用其他相容的 Qwen3.5 模型或本機權重。 |
-| `--architecture ARCH` | 新訓練可選 `dualloop`、`loopres` 或 `dense`；`plan` 的建議指令已填入架構。 |
+| `--architecture ARCH` | 新訓練可選 `loop` 或 `dense`；`plan` 的建議指令已填入架構。 |
 | `--gated-residual` | 啟用 24 層的[殘差閘門](#gated-residual)，預設關閉。 |
 | `--max-length N` | 設定每個 CPT 視窗或 SFT 對話的 token 上限；顯存不足時可以縮短。 |
 | `--batch-size N` | 設定每張 GPU 一次處理幾筆。 |
@@ -145,16 +145,16 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 預設值和其他選項見[命令參考](docs/cli-reference.zh-TW.md)。
 
 <a id="loop"></a>
-## DualLoop
+## Loop
 
-DualLoop 讓 L8–L11 和 L12–L15 各自跑兩輪，以零起點閘門寫回。共 32 次層執行，Dense 是 24 次、LoopRes 是 48 次。第二輪共享權重，但使用獨立的解碼快取。支援全量 CPT／SFT、雙卡 MP 與未量化評估；不支援標準 GGUF 匯出、RL、QAT 或 TPU。見 [DualLoop 設計和指令](docs/dual-loop.zh-TW.md)。
+Loop 讓 L8–L11 和 L12–L15 各自跑兩輪，以零起點閘門寫回。共 32 次層執行，Dense 是 24 次。第二輪共享權重，但使用獨立的解碼快取。支援全量 CPT／SFT、雙卡 MP 與未量化評估；不支援標準 GGUF 匯出、RL、QAT 或 TPU。見 [Loop 設計和指令](docs/dual-loop.zh-TW.md)。
 
-用 `./lai bench-train --device cuda` 測完整訓練更新，`./lai bench-forward`／`./lai bench-generate` 分別測前向與生成。要保留原 LoopRes 對照，加 `--architecture loopres`。層數不是速度、顯存或品質實測。
+用 `./lai bench-train --device cuda` 測完整訓練更新，`./lai bench-forward`／`./lai bench-generate` 分別測前向與生成。層數不是速度、顯存或品質實測。
 
 <a id="gated-residual"></a>
 ## Gated Residual
 
-`--gated-residual` 替 24 個實體層的 Attention／GDN 和 MLP 各加一個獨立閘門。每個 token、每個通道的寫回從 `x + F(n)` 改成 `x + 2·sigmoid(a⊙n+b)⊙F(n)`，`n` 是原本的 RMSNorm 輸出。兩個參數向量 `a`、`b` 都從 0 開始，乘數一開始恰好是 1。這個開關不改 RMSNorm、Qwen 原有的注意力閘門，也不取代 DualLoop 的兩個跨輪寫回閘門。Qwen3.5-2B 新增 196,608 個參數，不增加層執行次數。
+`--gated-residual` 替 24 個實體層的 Attention／GDN 和 MLP 各加一個獨立閘門。每個 token、每個通道的寫回從 `x + F(n)` 改成 `x + 2·sigmoid(a⊙n+b)⊙F(n)`，`n` 是原本的 RMSNorm 輸出。兩個參數向量 `a`、`b` 都從 0 開始，乘數一開始恰好是 1。這個開關不改 RMSNorm、Qwen 原有的注意力閘門，也不取代 Loop 的兩個跨輪寫回閘門。Qwen3.5-2B 新增 196,608 個參數，不增加層執行次數。
 
 ```bash
 ./lai plan cpt --architecture dense --gated-residual --data data/cpt
@@ -162,9 +162,18 @@ DualLoop 讓 L8–L11 和 L12–L15 各自跑兩輪，以零起點閘門寫回�
 ./lai bench-train --device cuda --architecture dense --baseline-architecture dense --gated-residual
 ```
 
-用 DualLoop 時把架構改成 `dualloop`；在 Kaggle Notebook 可在指令前加 `!`。要只比較殘差閘門，測速候選和基準應選同一架構。支援全量 CPT／SFT 和未量化 `eval --full-run`，不支援 LoopRes、RL、QAT、標準 GGUF 或 TPU。同階段 `--resume` 必須保留原架構與開關；用 `--init-full` 開始 SFT 會沿用閘門，或可明確加開關，在舊 Dense／DualLoop 權重上新建零初始化閘門並重建優化器。
+用 Loop 時把架構改成 `loop`；在 Kaggle Notebook 可在指令前加 `!`。要只比較殘差閘門，測速候選和基準應選同一架構。支援全量 CPT／SFT 和未量化 `eval --full-run`，不支援 RL、QAT、標準 GGUF 或 TPU。同階段 `--resume` 必須保留原架構與開關；用 `--init-full` 開始 SFT 會沿用閘門，或可明確加開關，在舊 Dense／Loop 權重上新建零初始化閘門並重建優化器。
 
 <a id="操作指南"></a>
+
+### N-gram PLE（選用）
+
+`./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-ple --architecture loop --ple`
+
+沿用 Qwen tokenizer，從訓練 split 建一組共享的 65,536×64 bigram／trigram 表。每個選定位置有自己的 gate 和殘差寫回。預設在第 **1、3、5** 組結束後注入（0-based L3／L11／L19）；Loop 的第 3 組在兩輪融合之後只注入一次。可用 `--ple-groups 1,3,5` 指定組別。2B 預設合計新增 **9,961,472** 個參數，BF16 權重 19 MiB、FP32 權重 38 MiB，不含 optimizer、梯度或索引。未開 `--ple` 不改模型。
+
+適用 24 層 Dense／Loop 全量 CPT、SFT，支援單裝置、DDP、FSDP2 和序列 MP；目前不支援 MP pipeline、TPU、RL、QAT 或 GGUF 匯出。續訓和 SFT 階段承接同一份 checkpoint 裡的索引；不需要另外保存表檔。`lai eval --full-run` 會復原 PLE，並用不走快取的方式比較。圖中的組別以外的層、Loop 的權重及預設 MTP 設定不變。
+
 ## 詳細指南
 
 - **環境：**[Linux GPU](docs/environment.zh-TW.md) · [Kaggle 實跑](docs/kaggle-manual.zh-TW.md) · [CUDA 核心與 wheel](docs/attention.zh-TW.md)

@@ -20,7 +20,7 @@ Each step sees only its prefix and the previous true token. The target token is 
 ./lai plan cpt --data data/cpt --mtp --mtp-depth 2
 ```
 
-Supports Dense and LoopRes full CPT/SFT on CPU/CUDA, including DDP, serial CUDA model splitting and FSDP2. Dense full QAT can still use MTP. MP pipeline, TPU, adapters and RL do not use this path. Without MTP, ordinary training is unchanged.
+Supports Dense and Loop full CPT/SFT on CPU/CUDA, including DDP, serial CUDA model splitting and FSDP2. Dense full QAT can still use MTP. MP pipeline, TPU and RL do not use this path. Without MTP, ordinary training is unchanged.
 
 The checkpoint stores the trained MTP tensors. A new stage can enable MTP, disable it, or change depth with `--init-full`; enabling it after a stage without MTP starts from the official branch weights. Exact `--resume` requires the same MTP scheme, flag, depth, and weight. To resume a previous one-step Lai checkpoint, use the source revision that wrote it; an eligible stage transfer can reuse the weights under the new objective.
 

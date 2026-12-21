@@ -16,7 +16,9 @@
 | `--output DIR` | `runs/cpt-01` 或 `runs/sft-01` | 未指定時依序找未使用的編號。有指定就保留該路徑；若已存在，會請你換一個。 |
 | `--model MODEL` | 固定版 `Qwen/Qwen3.5-2B`（指令版） | 要從 Base 起跑可指定 `Qwen/Qwen3.5-2B-Base`，也可選其他相容的 Qwen3.5 Hub 模型或本機權重。 |
 | `--revision REF` | 內建模型沿用固定版本；其他 Hub 模型用預設分支最新 commit | 可用 Hub commit、標籤或分支覆寫；建議指令會帶入解析後的 SHA。本機權重不用填。 |
-| `--architecture {dualloop,loopres,dense}` | `dualloop` | 選所要估算的模型架構。 |
+| `--architecture {loop,dense}` | `loop` | 選所要估算的模型架構。 |
+| `--gated-residual` | 關閉 | 在 Dense 或 Loop 使用初始化不改輸出的殘差閘門。 |
+| `--ple`／`--ple-groups 1,3,5` | 關閉／1,3,5 | 計入 N-gram 表與各組讀取器；雙卡分層只試序列 MP。 |
 | `--optimizer {auto,adafactor,adamw,muon}` | `auto` | 同一配置放得下時，CPT 在原生 BF16 卡上偏好 Muon，SFT 偏好 AdamW；顯存吃緊時可選 Adafactor。指定名稱就固定。 |
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | 有原生 BF16 優先使用。沒有就先估 FP32；CPT 只有在較穩健的配置都放不下時才建議 FP16 並警告。SFT 要手動選 FP16。 |
 | `--tf32 {auto,on,off}` | `auto` | 選用的顯卡支援時，預設允許適用的 FP32 運算用 TF32；與混合精度獨立。 |

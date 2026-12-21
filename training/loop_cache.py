@@ -4,7 +4,7 @@ from copy import copy
 from transformers.cache_utils import DynamicCache
 
 
-class LoopResCache(DynamicCache):
+class DualLoopCache(DynamicCache):
     def __init__(self, backbone):
         # Do not change the model's physical config or layer indices. Only the
         # cache sees independent slots; execution and slot order can differ.

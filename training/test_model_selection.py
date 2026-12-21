@@ -55,7 +55,7 @@ class ModelArguments(unittest.TestCase):
                     self.assertNotIn('FileNotFoundError', result.stderr)
 
 
-@unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers','peft')), 'requires training dependencies')
+@unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'requires training dependencies')
 class InheritedModel(unittest.TestCase):
     def setUp(self):
         import torch
@@ -117,24 +117,19 @@ class InheritedModel(unittest.TestCase):
         self.assert_conflict(conflicting,'--model','fixture/other')
         self.assert_conflict(conflicting,'--revision','b'*40)
 
-    def test_full_and_adapter_parents_inherit_local_model(self):
+    def test_full_parents_inherit_local_model(self):
         from .test_kaggle_chain import two_answer_snapshot
         two_answer_snapshot(self.model)
         cli.main(['prepare','rl','--smoke','--output',str(self.root/'tasks')])
         common = ['--device','cpu','--gradient-accumulation','1','--max-steps','1']
         data = ['--data',str(self.root/'dialogs')]
-        for method in ('full','rslora'):
-            parent = self.root/f'sft-{method}'
-            cli.main(['train','sft',*data,*common,'--method',method,'--model',str(self.model),
-                      '--output', str(parent)])
-            init = (['--init-full', str(parent)] if method=='full' else
-                    ['--init-adapter', str(parent/'adapter')])
-            transfer = ['train','qat',*data,*common,*init,'--method',method]
-            self.assert_conflict([*transfer,'--output',str(self.root/f'bad-{method}')],
-                                 '--model','fixture/other')
-            cli.main([*transfer,'--output',str(self.root/f'qat-{method}')])
-            signature = self.signature(f'qat-{method}')
-            self.assertEqual((signature['model'],signature['revision']),(str(self.model),None))
+        parent = self.root / 'sft-full'
+        cli.main(['train','sft',*data,*common,'--model',str(self.model),'--output',str(parent)])
+        transfer = ['train','qat',*data,*common,'--init-full',str(parent)]
+        self.assert_conflict([*transfer,'--output',str(self.root/'bad-full')], '--model','fixture/other')
+        cli.main([*transfer,'--output',str(self.root/'qat-full')])
+        signature = self.signature('qat-full')
+        self.assertEqual((signature['model'],signature['revision']),(str(self.model),None))
 
         rl = ['train','rl','--data',str(self.root/'tasks'),'--device','cpu',
               '--init-full',str(self.root/'sft-full'),'--group-size','64',

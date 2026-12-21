@@ -15,8 +15,8 @@ COMMANDS = {
     'smoke': 'run one full SFT update using synthetic examples',
     'train': 'train a stage: train {cpt,sft,rl,qat} --data DIR --output NEW_DIR [options]',
     'eval': 'compare a completed run against the base model',
-    'bench-forward': 'measure paired Dense vs DualLoop or LoopRes forward speed',
-    'bench-generate': 'compare actual Dense vs DualLoop or LoopRes generation speed',
+    'bench-forward': 'measure paired Dense vs Loop forward speed',
+    'bench-generate': 'compare actual Dense vs Loop generation speed',
     'bench-train': 'measure full-update speed for two architecture and MP configurations',
     'upload-checkpoint': 'retry one checkpoint backup to an explicitly named private Hugging Face repo',
     'export': 'export a completed run to GGUF and test CPU decoding',
@@ -24,8 +24,8 @@ COMMANDS = {
 
 
 def smoke(argv):
-    from . import mtp_config, prepare_sft, train, qwen
-    from .architecture_config import RECURRENT
+    from . import mtp_config, ple_config, prepare_sft, train, qwen
+    from .architecture_config import PUBLIC_ARCHITECTURES, public_architecture
     from .arguments import (add_attention_options, add_model_split, add_parallelism_option,
                             check_attention_options, check_model_split)
     from .progress import add_options as add_log_options
@@ -39,10 +39,11 @@ def smoke(argv):
     p.add_argument('--output', type=Path, required=True, help='new directory on persistent storage')
     p.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B; or a local snapshot')
     p.add_argument('--revision')
-    p.add_argument('--architecture', choices=('dense', *RECURRENT), default='dense')
+    p.add_argument('--architecture', type=public_architecture, choices=PUBLIC_ARCHITECTURES, default='dense')
     p.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
     p.add_argument('--nproc', type=int, metavar='N', help='smoke-test N data-parallel ranks on the same synthetic split')
     mtp_config.add_options(p)
+    ple_config.add_options(p, argparse)
     args = p.parse_args(argv)
     mtp_config.check_args(p, args)
     check_model_split(p, args, full=True, ddp=args.nproc is not None)
@@ -67,6 +68,8 @@ def smoke(argv):
                              for part in ('--'+key.replace('_','-'), str(getattr(args, key)))],
                            *(['--mtp', '--mtp-depth', str(args.mtp_depth), '--mtp-weight', str(args.mtp_weight)]
                              if args.mtp else []),
+                           *(['--ple'] if args.ple else []),
+                           *(['--ple-groups', args.ple_groups] if args.ple_groups else []),
                            *(['--no-hf-upload'] if args.no_hf_upload or args.hf_repo is None else []),
                            *(['--parallelism', args.parallelism] if args.parallelism else []),
                            *(['--split-model'] if args.split_model else []),

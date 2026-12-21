@@ -11,7 +11,6 @@ import random
 from time import perf_counter
 
 from . import data_cache, full, lineage, prepare_sft, prepare_stage, qwen, train as sft, wandb_monitor
-from .architecture_config import architecture_settings
 
 
 def advantages(rewards):
@@ -109,7 +108,7 @@ def policy_step(model, optimizer, scaler, prompt, samples, rewards, pad, device)
     weights = advantages(rewards)
     if not any(weights):
         raise ValueError('A zero-advantage group is not an optimizer step')
-    model.train()  # Qwen attention and adapter dropout are zero.
+    model.train()  # Qwen attention dropout is zero.
     for _ in range(12):
         full.zero_grad(model, optimizer)
         objective = 0.
@@ -154,19 +153,8 @@ def train(args, stack):
     args.model, args.revision = lineage.training_model(args, 'rl')
     tok = qwen.load_tokenizer(args.model, args.revision)
     snaps = lineage.snapshot(args.model)
-    whole = args.init_full is not None
-    if args.device == 'tpu' and not whole:
-        raise ValueError('TPU RL requires a full SFT parent')
-    if whole:
-        parent = full.inspect(args.init_full, 'rl', args.model, args.revision, tok, snaps)
-        args.method = 'full'
-        args.architecture_config = parent['architecture']
-    else:
-        parent = lineage.inspect(args.init_adapter, 'rl', args.model, args.revision, tok, snaps)
-        if parent['targets'] != sorted(sft.TARGETS):
-            raise ValueError('Use a stock dense SFT adapter')
-        args.method, args.rank, args.alpha = parent['method'], parent['rank'], parent['alpha']
-        args.architecture_config = architecture_settings()
+    parent = full.inspect(args.init_full, 'rl', args.model, args.revision, tok, snaps)
+    args.architecture_config = parent['architecture']
     def verify_data():
         return prepare_stage.verify(data, 'rl')
 
@@ -195,18 +183,13 @@ def train(args, stack):
     model.generation_config = GenerationConfig()  # no inherited sampling processors
     if getattr(model.config, 'attention_dropout', 0):
         raise ValueError('On-policy re-scoring requires disabled dropout')
-    if whole:
-        full.initialize(model, args.init_full, parent)
-        optimizer = full.optimizer(model, args.learning_rate)
-    else:
-        lineage.initialize(model, args.init_adapter, parent)
-        optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
-                                      lr=args.learning_rate, weight_decay=0., foreach=False)
+    full.initialize(model, args.init_full, parent)
+    optimizer = full.optimizer(model, args.learning_rate)
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
     signature = dict(stage='rl', objective='rloo-exact-v1', parent=parent, model=args.model,
                      revision=args.revision, dtype=str(dtype), snapshots=snaps,
                      template_sha256=lineage.template_hash(tok), data=manifest['files'],
-                     seed=args.seed, method=args.method, lr=args.learning_rate, group_size=args.group_size,
+                     seed=args.seed, method='full', lr=args.learning_rate, group_size=args.group_size,
                      attention_backend=hardware['attention_backend'],
                      gdn_kernel_packages=hardware.get('gdn_kernel_packages', {}),
                      max_length=args.max_length, max_new_tokens=args.max_new_tokens,
@@ -220,16 +203,13 @@ def train(args, stack):
         if args.mixed_precision is not None or args.tf32 is not None:
             signature['tf32'] = hardware['tf32']
             signature['source_sha256']['precision.py'] = prepare_sft.file_hash(Path(precision.__file__))
-    if whole:
-        from . import architecture, architecture_config
-        signature.update(full.signature(args))
-        signature['source_sha256'].update({Path(f).name: prepare_sft.file_hash(Path(f))
-                                            for f in (full.__file__, architecture.__file__, architecture_config.__file__)})
-        if args.device == 'tpu':
-            from . import tpu_full
-            signature['source_sha256']['tpu_full.py'] = prepare_sft.file_hash(Path(tpu_full.__file__))
-    else:
-        signature.update(rank=args.rank, alpha=args.alpha, targets=parent['targets'])
+    from . import architecture, architecture_config
+    signature.update(full.signature(args))
+    signature['source_sha256'].update({Path(f).name: prepare_sft.file_hash(Path(f))
+                                        for f in (full.__file__, architecture.__file__, architecture_config.__file__)})
+    if args.device == 'tpu':
+        from . import tpu_full
+        signature['source_sha256']['tpu_full.py'] = prepare_sft.file_hash(Path(tpu_full.__file__))
     cursor, tracking = {}, {}
     step = start = sft.resume(args.resume, signature, model, optimizer, scaler,
                               extra=cursor, tracking=tracking) if args.resume else 0
@@ -243,7 +223,7 @@ def train(args, stack):
         max_steps=args.max_steps, manifest=manifest, **({'budget': budget.info()} if budget else {}),
         **({'hf_backup_repo': backup_repo} if backup_repo else {}),
         **({'wandb': monitor.identity} if monitor.identity is not None else {}), versions={
-            name: version(name) for name in ('torch', 'transformers', 'peft', 'accelerate')}))
+            name: version(name) for name in ('torch', 'transformers', 'accelerate')}))
     attempts, skipped, tokens, longest_attempt = offset, 0, 0, 0.
     saved_attempt = None
 
@@ -305,8 +285,7 @@ def train(args, stack):
                     current['peak_allocated_tpu_bytes'] = torch.accelerator.max_memory_allocated()
                 if device.type == 'cuda':
                     current['peak_allocated_bytes'] = torch.cuda.max_memory_allocated()
-                    if whole:
-                        current['peak_allocated_per_gpu'] = full.peaks(hardware)
+                    current['peak_allocated_per_gpu'] = full.peaks(hardware)
                 line = json.dumps(current, allow_nan=False)
                 print(line, file=log, flush=True)
                 print(line, flush=True)
@@ -330,13 +309,7 @@ def train(args, stack):
     after = evaluate(model, tok, valid, device, args.max_new_tokens, clock=budget)
     if pause_if_due():
         return
-    if whole:
-        artifact = full.result(out)
-    else:
-        model.save_pretrained(out / 'adapter', state_dict=sft.adapter_state(model),
-                              safe_serialization=True, save_embedding_layers=False)
-        tok.save_pretrained(out / 'adapter')
-        artifact = dict(adapter_sha256=prepare_sft.file_hash(out / 'adapter/adapter_model.safetensors'))
+    artifact = full.result(out)
     result = dict(start_step=start, step=step, attempts=attempts, skipped_this_run=skipped,
                   policy_tokens_this_run=tokens, validation_before=before, validation_after=after, **artifact)
     sft.write_json(out / 'summary.json', result)
@@ -356,9 +329,7 @@ def main(argv=None, *, prog=None):
 
     p = argparse.ArgumentParser(prog=prog, description=__doc__, allow_abbrev=False)
     p.add_argument('--data', type=Path, required=True)
-    parent = p.add_mutually_exclusive_group(required=True)
-    parent.add_argument('--init-full', type=Path, help='full SFT run directory; inherits the loop settings')
-    parent.add_argument('--init-adapter', type=Path, help='legacy dense SFT adapter')
+    p.add_argument('--init-full', type=Path, required=True, help='completed full Dense SFT run directory')
     add_runtime(p)
     data_cache.add_options(p)
     p.add_argument('--learning-rate', type=float)
@@ -368,7 +339,7 @@ def main(argv=None, *, prog=None):
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
     apply_training_parallelism(p, args, stage='rl')
-    check_model_split(p, args, full=args.init_full is not None)
+    check_model_split(p, args, full=True)
     check_attention_options(p, args)
     from .precision import check_args as check_precision_args
 
@@ -376,7 +347,7 @@ def main(argv=None, *, prog=None):
     args.backup_repo, args.budget = configure(p, args, started)
     require_model_source(p, args)
     if args.learning_rate is None:
-        args.learning_rate = full.LR['rl'] if args.init_full else 1e-6
+        args.learning_rate = full.LR['rl']
     if not args.output and not args.dry_run:
         p.error('--output is required unless --dry-run')
     if args.group_size < 2 or args.max_new_tokens < 2 or args.max_new_tokens >= args.max_length:

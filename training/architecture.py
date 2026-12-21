@@ -1,24 +1,8 @@
 """Local research variants of the Qwen3.5 language backbone. No external model code."""
-from contextlib import contextmanager
-from contextvars import ContextVar
-from copy import deepcopy
-import math
-
 import torch
 from torch import nn
-from torch.nn import functional as F
 
-from .architecture_config import RECURRENT, architecture_settings
-
-ROUTER = 'lai_router'
-BALANCE_WEIGHT = 0.01
-_ROUTES = ContextVar('Lai MoE routes', default=None)
-
-
-def loop_schedule(layer_count, layers, repeats):
-    """Map each logical execution to its physical decoder layer."""
-    start, stop = layers[0], layers[-1] + 1
-    return (*range(start), *tuple(layers) * repeats, *range(stop, layer_count))
+from .architecture_config import architecture_settings
 
 
 class CachelessBackbone(nn.Module):
@@ -61,15 +45,25 @@ class CachelessBackbone(nn.Module):
             masks = {'full_attention': create_causal_mask(**args),
                      'linear_attention': create_recurrent_attention_mask(**args)}
         rotary = self.rotary_emb(x, position_ids)
-        x = self._run(x, rotary, masks, text_pos, kwargs)
+        values = self._ple_values(input_ids, attention_mask, text_pos)
+        x = self._run(x, rotary, masks, text_pos, kwargs, values)
         return BaseModelOutputWithPast(last_hidden_state=self.norm(x.to(self.norm.weight.device)))
 
-    def _run(self, x, rotary, masks, text_pos, kwargs):
+    def _ple_values(self, input_ids, attention_mask, text_pos):
+        memory = getattr(self, 'lai_ple', None)
+        return memory(input_ids, attention_mask, text_pos) if memory is not None else None
+
+    def _ple_after(self, hidden, layer, values):
+        if values is not None and str(layer) in self.lai_ple.readers:
+            hidden = self.lai_ple.readers[str(layer)](hidden, values.to(hidden.device))
+        return hidden
+
+    def _run(self, x, rotary, masks, text_pos, kwargs, ple_values=None):
         # Copy masks and RoPE tensors once per device, not once per logical visit.
         context = {x.device: (rotary, masks, text_pos)}
         for slot in range(len(self.layers)):
             layer = self.layers[slot]
-            target = layer.input_layernorm.weight.device
+            target = getattr(self, '_lai_fsdp_device', layer.input_layernorm.weight.device)
             if target not in context:
                 context[target] = (tuple(t.to(target) for t in rotary),
                                    {k: v.to(target) if v is not None else None for k, v in masks.items()},
@@ -78,41 +72,8 @@ class CachelessBackbone(nn.Module):
             x = layer(x.to(target), position_embeddings=pos,
                       attention_mask=attention[self.config.layer_types[slot]],
                       position_ids=ids, cache=None, use_cache=False, **kwargs)
+            x = self._ple_after(x, slot, ple_values)
         return x
-
-
-class SparseFFN(nn.Module):
-    """Top-1 FFN experts, no token dropping. Each starts as an exact dense weight copy."""
-
-    def __init__(self, dense, expert_count):
-        super().__init__()
-        weight = dense.gate_proj.weight
-        width = weight.shape[-1]
-        self.experts = nn.ModuleList([dense, *(deepcopy(dense) for _ in range(expert_count - 1))])
-        self.lai_router = nn.Linear(width, expert_count, bias=False,
-                                    device=weight.device, dtype=torch.float32)
-        # Break ties without scaling the selected expert in the forward pass.
-        nn.init.normal_(self.lai_router.weight, std=0.02 / math.sqrt(width))
-
-    def forward(self, hidden_states):
-        flat = hidden_states.flatten(0, -2)
-        probs = self.lai_router(flat.float()).float().softmax(-1)
-        choice = probs.argmax(-1)
-        if (routes := _ROUTES.get()) is not None:
-            routes.append((probs, choice))
-        gate = probs.gather(-1, choice[:, None])
-        # Explicit straight-through surrogate: forward weight is exactly one;
-        # backward uses selected probability. Hard argmax itself has no gradient.
-        weight = 1 + (gate - gate.detach()) if self.training else None
-        out = torch.zeros_like(flat)
-        for index, expert in enumerate(self.experts):
-            tokens = (choice == index).nonzero(as_tuple=True)[0]
-            if tokens.numel():
-                part = expert(flat.index_select(0, tokens))
-                if weight is not None:
-                    part = part * weight.index_select(0, tokens).to(part.dtype)
-                out.index_copy_(0, tokens, part)
-        return out.reshape_as(hidden_states)
 
 
 def apply_architecture(base, architecture='dense', layers=None, repeats=None, experts=None, *, gated_residual=False):
@@ -120,6 +81,7 @@ def apply_architecture(base, architecture='dense', layers=None, repeats=None, ex
     settings = architecture_settings(architecture, layers, repeats, experts, gated_residual=gated_residual)
     if hasattr(base, '_lai_architecture'):
         raise ValueError('Architecture already applied; load a fresh stock base')
+    architecture = settings['architecture']
     decoder = base.model
     if gated_residual:
         from .gated_residual import enable
@@ -132,50 +94,11 @@ def apply_architecture(base, architecture='dense', layers=None, repeats=None, ex
     layers = settings['layers']
     if layers[-1] >= len(decoder.layers):
         raise ValueError(f'architecture layer {layers[-1]} outside {len(decoder.layers)} decoder layers')
-    if architecture in RECURRENT:
-        if architecture == 'dualloop':
-            from .dual_loop import DualLoopBackbone
-            base.model = DualLoopBackbone(decoder)
-        else:
-            from .loop_res import LoopResBackbone
-            base.model = LoopResBackbone(decoder, layers, settings['repeats'])
-        base.config.use_cache = False
-        if base.generation_config is not None:
-            base.generation_config.use_cache = False
-    else:
-        for i in layers:
-            decoder.layers[i].mlp = SparseFFN(decoder.layers[i].mlp, settings['experts'])
+    from .dual_loop import DualLoopBackbone
+
+    base.model = DualLoopBackbone(decoder)
+    base.config.use_cache = False
+    if base.generation_config is not None:
+        base.generation_config.use_cache = False
     base._lai_architecture = settings
     return base
-
-
-def expert_lora_targets(base):
-    """Full names prevent accidentally adapting non-expert dense MLPs."""
-    return [name for name, child in base.named_modules() if isinstance(child, nn.Linear)
-            and '.mlp.experts.' in name and name.rsplit('.', 1)[-1] in ('gate_proj', 'up_proj', 'down_proj')]
-
-
-@contextmanager
-def capture_routes():
-    routes = []
-    token = _ROUTES.set(routes)
-    try:
-        yield routes
-    finally:
-        _ROUTES.reset(token)
-
-
-def routing_balance(routes, attention_mask):
-    """Switch-style soft/hard balancing objective for real tokens, plus per-layer counts."""
-    if not routes:
-        raise RuntimeError('MoE did not emit routing statistics')
-    mask = attention_mask.flatten().float().unsqueeze(-1)
-    denominator = mask.sum().clamp(min=1)
-    terms, counts = [], []
-    for probs, choice in routes:
-        n = probs.shape[-1]
-        # Padding is dispatched by the minimal eager prototype, but not counted in the objective.
-        count = (F.one_hot(choice, n) * mask).sum(0)
-        terms.append(n * torch.dot(count / denominator, (probs * mask).sum(0) / denominator))
-        counts.append(count.detach())
-    return torch.stack(terms).mean(), torch.stack(counts)

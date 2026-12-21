@@ -13,19 +13,19 @@ CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt -
   --optimizer muon --epochs 1
 ```
 
-Muon 支援 CPU 和能原生運算 BF16 的 CUDA GPU 上的全量 CPT、SFT、QAT。開啟 `--mtp` 時，也可訓練 MTP 的內部投影。Adapter 訓練仍用 AdamW；TPU 全量與 RL 路徑維持原有的 Adafactor。在 CUDA [分層或 DDP](multi-gpu.zh-TW.md) 下，每張卡仍要放得下各自分片或完整副本的優化器狀態。縮短上下文或減少每卡 batch 可降低 activation 顯存，但不會縮小優化器狀態。
+Muon 支援 CPU 和能原生運算 BF16 的 CUDA GPU 上的全量 CPT、SFT、QAT。開啟 `--mtp` 時，也可訓練 MTP 的內部投影。TPU 與 RL 使用 Adafactor。在 CUDA [分層或 DDP](multi-gpu.zh-TW.md) 下，每張卡仍要放得下各自分片或完整副本的優化器狀態。縮短上下文或減少每卡 batch 可降低 activation 顯存，但不會縮小優化器狀態。
 
 全量 CPT／SFT 的 [FSDP2](multi-gpu.zh-TW.md) 支援三種內建優化器。Adafactor 會跨卡整合因子統計；Muon 的動量仍分片，但正交化時一次要收齊一張矩陣，所以有額外通訊和暫存顯存。第三方優化器若不支援 DTensor 或沒有自己的跨分片更新，不能直接套用。
 
 <a id="learning-rate"></a>
 ## 學習率預設
 
-| 階段 | 全量 Adafactor（相對步長上限） | 全量 AdamW／Muon | （rs）LoRA AdamW |
-| --- | ---: | ---: | ---: |
-| CPT | `3e-4` | `2e-5` | `5e-5` |
-| SFT | `2e-4` | `1e-5` | `1e-4` |
-| QAT | `5e-5` | `5e-6` | `5e-6` |
-| RL（精確答案） | `2e-5` | 不支援 | `1e-6` |
+| 階段 | 全量 Adafactor（相對步長上限） | 全量 AdamW／Muon |
+| --- | ---: | ---: |
+| CPT | `3e-4` | `2e-5` |
+| SFT | `2e-4` | `1e-5` |
+| QAT | `5e-5` | `5e-6` |
+| RL（精確答案） | `2e-5` | 不支援 |
 
 第一輪全量對話 SFT 可直接用 Adafactor 預設上限 `2e-4`。選 `--optimizer adamw` 或 `--optimizer muon` 時會自動切成 `1e-5`，兩種情況都可以不填 `--learning-rate`。Lai 目前維持設定值，不另外做 warmup 或 decay。[PyTorch 的 Adafactor](https://github.com/pytorch/pytorch/blob/v2.12.0/torch/optim/_adafactor.py#L348-L356) 還會依各張量的權重 RMS（設有下限）和內部相對步長規則縮放更新量。它的上限不能和相同數值的 AdamW 直接等同。
 
@@ -35,7 +35,7 @@ Muon 支援 CPU 和能原生運算 BF16 的 CUDA GPU 上的全量 CPT、SFT、QA
 | --- | --- | --- |
 | [TAIDE-LX-7B-Chat](https://huggingface.co/taide/TAIDE-LX-7B-Chat/blob/main/README.md)，AdamW | CPT `1e-4`；SFT `5e-5` | 語言目標相近，但每次更新分別約用 100 萬與 25.6 萬 tokens，不能直接拿來當小批次訓練的預設。 |
 | [Llama 3.2 1B／3B 金融 CPT](https://arxiv.org/html/2512.12384#S3.SS3)，AdamW | 固定 `5e-6` | 模型大小接近的保守窄領域案例，但資料和批次不同。 |
-| [Qwen2-7B-Instruct 全量 SFT](https://github.com/QwenLM/Qwen3/blob/main/examples/llama-factory/qwen2-7b-full-sft.yaml)／[LoRA SFT](https://github.com/QwenLM/Qwen3/blob/main/examples/llama-factory/qwen2-7b-lora-sft.yaml) | 全量 `1e-5`；LoRA `1e-4` | 起始值與 Lai 的 AdamW 路徑相同，但 Qwen 範例使用 warmup 和 cosine decay。 |
+| [Qwen2-7B-Instruct 全量 SFT](https://github.com/QwenLM/Qwen3/blob/main/examples/llama-factory/qwen2-7b-full-sft.yaml) | `1e-5` | 起始值與 Lai 的 AdamW 路徑相同，但 Qwen 範例使用 warmup 和 cosine decay。 |
 | [SmolLM3-3B SFT](https://github.com/huggingface/alignment-handbook/blob/main/recipes/smollm3/sft/sft.yaml) | 峰值 `2e-5` | 模型大小接近，但它會從峰值衰減；Lai 的全量 AdamW／Muon 使用較低的固定值 `1e-5`。 |
 
 ## 怎麼選

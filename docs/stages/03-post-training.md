@@ -6,81 +6,11 @@
 
 ## Start post-training
 
-主線請參考 [03 RL](../training-stages.zh-TW.md#rl)：用 `training.prepare_stage rl` 清洗 `prompt/answer`，再用 `training.rl --init-full runs/sft` 做串行同策略取樣，Kaggle 可指定 `--stage rl --from-kernel OWNER/lai-sft`。**這條路不需合併底模**，使用 Dense checkpoint；LoopRes 尚未接 RL。交付的仍是一份全量 checkpoint。`training.train --stage qat` 也可跳過 RL，直接接 SFT。
+依 [03 RL](../training-stages.zh-TW.md#rl) 用 `./lai prepare rl` 準備 `prompt/answer`，再用 `./lai train rl --init-full runs/sft` 做串行同策略取樣。RL 讀取相容的 Dense 全參數 checkpoint，不需要合併權重。也可用 `./lai train qat --init-full runs/sft` 跳過 RL。Loop 及實驗性殘差或 PLE 先做未量化評估。
 
-下方是另外的 **adapter 研究對照**（02 需先選 `--method rslora`）：A0/A1、B0、C1 可用 SFT 比較，SDFT、DPO、GRPO 和 SDPO 需另接外部 trainer。不要用 `--resume` 讓新資料延續舊 optimizer。若選擇這些外部方法，可先將 02 產物匯出成共同起點，保留原有 `run.json`、`summary.json`、`checkpoint.pt` 和 `adapter/`。
+### 固定共同起跑點與直接 SFT 對照
 
-### 先固定 02 的權重
-
-此合併範例只接受 **dense LoRA**。Loop／MoE 需要架構描述和相應模型重建，不能先合併成原版 dense，不然會失去架構變更。研究模型走 [獨立重載和評估](../training-stages.zh-TW.md#loop)。從 repo 根目錄、已裝 [SFT 套件](../kaggle-sft.md#gpu-smoke) 的環境執行。下面範例在 CPU 合併選定 run，讀取其 `run.json` 中的底模與 revision，不透過 `adapter_config.json` 猜模型；FP32 2B 底模權重本身約 7 GiB，需留足額外 RAM 和磁碟空間。離線 weight snapshot 必須仍在原路徑，或在同一環境以等同快照重建。檢查固定提示的下一 token logits 通過才寫新目錄；正式比較仍需做 [04](04-evaluation.zh-TW.md)。
-
-```bash
-set -e
-python - /kaggle/working/lai-sft-v2 /kaggle/working/lai-stage03-start <<'PY'
-import json
-from pathlib import Path
-import sys
-
-import torch
-from peft import PeftModel
-from training import qwen
-from training.architecture_config import read_architecture
-from training.prepare_sft import file_hash
-
-run, out = map(Path, sys.argv[1:])
-if read_architecture(run / "adapter")["architecture"] != "dense":
-    raise ValueError("Only dense LoRA can be merged with this script; keep the research architecture metadata")
-if out.exists():
-    raise FileExistsError(f"Use a new output directory: {out}")
-sig = json.loads((run / "run.json").read_text(encoding="utf-8"))["signature"]
-for filename, expected in sig.get("snapshots", {}).items():
-    if file_hash(Path(sig["model"]) / filename) != expected:
-        raise ValueError(f"Local base snapshot changed: {filename}")
-base = qwen.load_model(sig["model"], sig["revision"], dtype=torch.float32)
-tok = qwen.load_tokenizer(run / "adapter")
-model = PeftModel.from_pretrained(base, str(run / "adapter"), is_trainable=False).eval()
-prompt = qwen.render_prompt(tok, [{"role": "user", "content": "請用一句話問候。"}])
-inputs = tok(prompt, add_special_tokens=False, return_tensors="pt")
-with torch.no_grad():
-    before = model(**inputs, logits_to_keep=1, use_cache=False).logits.clone()
-    merged = model.merge_and_unload(safe_merge=True).eval()
-    after = merged(**inputs, logits_to_keep=1, use_cache=False).logits
-    torch.testing.assert_close(after, before, rtol=2e-3, atol=2e-3)
-merged.save_pretrained(out)
-tok.save_pretrained(out)
-PY
-```
-
-### 跑低成本的 SFT 對照
-
-先把人工審核的錯例、更好的偏好回覆（`chosen`）或判定器通過的樣本轉為 [SFT 對話格式](../sft-data-eval.md)。三組各用自己的資料目錄和 run。以下以 A1 錯例對照為例；來源聲明須符合實際權利，不要把評估題回流進訓練。先跑一個新更新步，確認起始權重、資料與輸出後才跑正式對照。
-
-```bash
-set -e
-data=/kaggle/working/lai-stage03-a1-data
-model=/kaggle/working/lai-stage03-start
-run=/kaggle/working/lai-stage03-a1-smoke
-python3 -m training.prepare_sft --input /kaggle/working/a1-reviewed.jsonl \
-  --reviewed --output "$data"
-python3 -m training.train --method rslora --model "$model" --train "$data/train.jsonl" \
-  --validation "$data/validation.jsonl" --output "$run" --device cuda \
-  --max-steps 1 --gradient-accumulation 1
-python3 -m evaluation.sft --model "$model" --adapter "$run/adapter" \
-  --device cuda --output /kaggle/working/lai-stage03-a1-check
-```
-
-此處評估的 `base` 是合併過的 **02 SFT**，不是原版官方 2B。正式實驗另留原版 2B 的 00 紀錄與 02 評估；不同分支用相同資料比例、解碼、評估題及實測時間預算比較。
-
-### 進階入口（上游 TRL，尚未整合）
-
-上游連結是實作入口，不是 Lai 的一鍵命令。需另建與 [SFT](02-sft.md) 隔離的環境、固定 TRL 版本和實驗依賴，先在 GPU 以小資料驗證載入、模板、梯度與存檔。絕不把 02 的 `checkpoint.pt` 當下列 trainer 的 checkpoint，也不把乾跑或 API 可匯入當作已完成訓練。
-
-| 方法 | 上游入口 | 送入前需準備 |
-|---|---|---|
-| SDFT | [實驗範例與 `SDFTTrainer`](https://huggingface.co/docs/trl/sdft_trainer) | 同一 tokenizer、本機合併的 02 權重、`prompt` 與僅教師可見的 `privileged_context`。 |
-| DPO | [`DPOTrainer`](https://huggingface.co/docs/trl/dpo_trainer)；相容版可用 `trl dpo --help` 看參數 | `prompt`、`chosen`、`rejected`，固定與策略相同的 02 起點作參考。 |
-| RLVR | [`GRPOTrainer`](https://huggingface.co/docs/trl/grpo_trainer) | 02 起點、`prompt` 與真值，接經 C0 測試的獨立判定函式作 `reward_funcs`；先不啟用獨立 rollout 伺服器。 |
-| SDPO | [實驗性 `SDPOTrainer`](https://huggingface.co/docs/trl/sdpo_trainer) | `prompt`、通過獨立判定的回饋；依固定版 API 提供教師的 `privileged_context`，並確認學生輸入不含回饋。 |
+保留原始 SFT 的 `run.json`、`summary.json`、`checkpoint.pt` 和獨立驗證集。現行 `--init-full` 依階段驗證父權重；`--resume` 只用於資料、架構和優化器設定不變的同階段續跑，不能用來把新資料接在舊 optimizer 上。若要比較自蒸餾、偏好資料或外部 trainer，讓各方法從同一份已固定的權重出發，記錄相同的訓練預算與種子。下列研究方法不是 Lai 內建的一鍵流程。
 
 ## 3.0　先決定哪種監督訊號值得花算力
 
@@ -100,7 +30,7 @@ python3 -m evaluation.sft --model "$model" --adapter "$run/adapter" \
 1. 從訓練集抽 32 個情境，各跑「只看問題」「加正確示範」「加無關示範」，固定解碼和長度。人工比較真實需求、跨輪一致性和是否照抄。若正確示範不能穩定優於另兩組，先回頭改示範，不跑自蒸餾。
 2. 下輪保留三組等預算候選：A0 隨機補同類 SFT，A1 只補模型曾出錯的**新**情境，A2 用 A1 同一批情境做 [SDFT](https://arxiv.org/abs/2601.19897)。資料欄位分開保存 `prompt`、僅教師可見的 `privileged_context`、`family_id`。學生從原 prompt 生成，其輸出前綴同時提供給教師與學生評分；教師看得到示範，學生在訓練輸入與推論時都看不到。
 3. 先在短回答驗證完整分布，再比較 top-k 近似；只對**同一段生成 token** 計算蒸餾損失。兩邊因示範造成的 prompt 長度不同，要分別偏移、對齊並遮罩 padding。相同輸入與相同權重時 KL 應接近 0；確認教師無梯度，打亂示範後有可解釋變化。僅有教師文字答案不能宣稱做了完整 logits 蒸餾。
-4. 按 [TRL SDFT 實驗性 API](https://huggingface.co/docs/trl/sdft_trainer) 另建鎖版環境。若要以 SFT 後的模型為固定教師，不能直接停用唯一的 SFT adapter，否則會退回原版 2B。可先離線合併 SFT 權重並驗證 logits，再新增獨立的蒸餾 adapter；或在不改底模的前提下使用兩份獨立 adapter，明確驗證教師版本。記錄每次更新的生成 tokens、評分 tokens、尖峰記憶體與耗時。
+4. 按 [TRL SDFT 實驗性 API](https://huggingface.co/docs/trl/sdft_trainer) 另建鎖版環境。若以 SFT 後的模型為固定教師，獨立載入該全量 checkpoint，記錄教師版本，並保持教師不更新。學生另存獨立 checkpoint。記錄每次更新的生成 tokens、評分 tokens、尖峰記憶體與耗時。
 
 **停止條件**：若 A2 只在教師帶示範時有進步、學生正常推論沒改善，或同預算 A1 更好，保留 A1。示範抄襲、跨輪退步或計算成本超出預算都不進下一輪。
 
@@ -125,4 +55,4 @@ TRL 的 `loss_type="dr_grpo"` 和 `scale_rewards=False` 是兩個不同選項，
 
 ## 3.4　哪些結果可以進入候選
 
-每個分支輸出獨立 run，保留起始模型與 adapter 摘要、資料/判定器版本、訓練設定、seed、實際預算、逐題輸出與失敗分類。用 [04](04-evaluation.zh-TW.md) 對照原版、SFT 基線與同預算續訓組。以**未看過的家族**之任務正確率與人工偏好作決定，監控繁中用語、一般聊天、跨輪更新、合理追問及正常請求誤拒。若 reward 升高而真實正確率、可讀性或誠實度下降，回退 SFT。只有選定最後候選後才解封正式測試；不依其分數反覆選參。
+每個分支輸出獨立 run，保留起始 checkpoint 摘要、資料/判定器版本、訓練設定、seed、實際預算、逐題輸出與失敗分類。用 [04](04-evaluation.zh-TW.md) 對照原版、SFT 基線與同預算續訓組。以**未看過的家族**之任務正確率與人工偏好作決定，監控繁中用語、一般聊天、跨輪更新、合理追問及正常請求誤拒。若 reward 升高而真實正確率、可讀性或誠實度下降，回退 SFT。只有選定最後候選後才解封正式測試；不依其分數反覆選參。

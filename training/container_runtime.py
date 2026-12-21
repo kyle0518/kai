@@ -34,7 +34,7 @@ def setup(argv):
         p.exit(1, f'Cannot import the current Python environment’s PyTorch: {error}. Install CUDA-enabled PyTorch into the active Python environment.\n')
     if torch.version.cuda is None:
         p.exit(1, 'CPU-only PyTorch: install CUDA-enabled PyTorch in the active environment. Nothing was installed.\n')
-    # pip can otherwise silently replace the image’s CUDA build while resolving PEFT.
+    # pip can otherwise silently replace the image’s CUDA build while resolving training dependencies.
     with TemporaryDirectory(prefix='lai-install-') as tmp:
         constraint = Path(tmp) / 'torch.txt'
         constraint.write_text(f'torch==={installed}\n', encoding='utf-8')
@@ -54,13 +54,13 @@ def setup(argv):
 
 def doctor(argv):
     from .arguments import add_gdn_options
-    from .architecture_config import RECURRENT
+    from .architecture_config import PUBLIC_ARCHITECTURES, public_architecture
     from .progress_style import CommandProgress
 
     p = argparse.ArgumentParser(prog='lai doctor', description='Check the actual training Python and visible GPUs.')
     add_gdn_options(p)
-    p.add_argument('--architecture', choices=('dense', *RECURRENT), default='dense',
-                   help='also probe the DualLoop gate and report its fixed schedule')
+    p.add_argument('--architecture', type=public_architecture, choices=PUBLIC_ARCHITECTURES, default='dense',
+                   help='also probe the Loop gate and report its fixed schedule')
     args = p.parse_args(argv)
     check_python(p)
     if args.require_gdn_kernels and args.gdn_kernels == 'off':
@@ -124,7 +124,7 @@ def check_environment(args, progress):
             torch.nn.functional.scaled_dot_product_attention(qkv, qkv, qkv, is_causal=True).float().mean().backward()
             if qkv.grad is None or not torch.isfinite(qkv.grad).all().item() or not qkv.grad.abs().sum().item():
                 raise RuntimeError('SDPA produced a missing, zero or non-finite gradient')
-            if getattr(args, 'architecture', 'dense') == 'dualloop':
+            if getattr(args, 'architecture', 'dense') in ('loop', 'dualloop'):
                 from .dual_loop import PassGate
 
                 first = torch.ones((1, 2, 16), device=device, dtype=dtype, requires_grad=True)
@@ -132,7 +132,7 @@ def check_environment(args, progress):
                 out = gate(first, first + 1)
                 out.float().mean().backward()
                 if not torch.equal(out, first) or gate.bias.grad is None or not gate.bias.grad.abs().sum().item():
-                    raise RuntimeError('DualLoop gate lost zero-init identity or gradient')
+                    raise RuntimeError('Loop gate lost zero-init identity or gradient')
             if args.gdn_kernels != 'off':
                 progress.update(f'{label}: Testing Gated DeltaNet (may compile)', count=running)
             _, dispatch = acceleration.gdn_plan(torch, [device], dtype, mode=args.gdn_kernels,
@@ -159,16 +159,15 @@ def check_environment(args, progress):
             fail(f'{name} does not match the pinned version.', f'{name}: expected {expected}, got {found}. {UV_SETUP_HINT}')
     progress.finish('All pinned versions match.', count=(len(requirements), len(requirements), 'packages'))
 
-    progress.stage(4, 'Training imports', 'Loading Qwen, PEFT and optimizers')
+    progress.stage(4, 'Training imports', 'Loading Qwen and optimizers')
     try:
         from transformers import Qwen3_5ForCausalLM
-        from peft import PeftModel
         from torch.optim import Adafactor
     except (ImportError, OSError, RuntimeError) as error:
         fail('Training import failed.', f'Training import failed: {error}. {UV_SETUP_HINT}')
     progress.finish('Training packages imported.')
-    if getattr(args, 'architecture', 'dense') == 'dualloop':
-        print('DualLoop gate backward OK: L8–L11 ×2, L12–L15 ×2, 32 logical layer visits.')
+    if getattr(args, 'architecture', 'dense') in ('loop', 'dualloop'):
+        print('Loop gate backward OK: L8–L11 ×2, L12–L15 ×2, 32 logical layer visits.')
     if not hasattr(torch.optim, 'Muon'):
         print('Optional Muon unavailable in this PyTorch build; Adafactor and AdamW are available.')
     print('GPU environment checks passed. Training will recheck and select local kernels automatically. '

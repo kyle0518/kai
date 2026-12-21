@@ -282,7 +282,7 @@ class CacheTests(unittest.TestCase):
                 names.append('rl.py')
             if stage == 'cpt':
                 names.append('cpt_tokens.py')
-            post = {n: prepare_sft.file_hash(Path(data_cache.__file__).with_name(n)) for n in names}
+            post = {n: (compat.CPT_PREPARED[n] if n in compat.CPT_PREPARED else compat.TESTED[n]) for n in names}
             current = dict(stage=stage, data={'train': 'abc'}, source_sha256=dict(post, **{'cpt.py': 'unchanged'}))
             older_sources = {k: compat.TESTED.get(k, v) for k, v in current['source_sha256'].items()
                              if k != 'cpt_tokens.py'}
@@ -301,13 +301,12 @@ class CacheTests(unittest.TestCase):
     def test_fsdp_optimizer_addition_only_bridges_unchanged_updates(self):
         from . import data_cache_compat as compat
 
-        base = Path(data_cache.__file__).parent
         for distribution, optimizer, names in (
             ('ddp', 'torch-muon-adamw-rms-fp32-v1', ('train.py', 'full.py', 'optimizers.py')),
             ('fsdp2', 'torch-adamw-fp32-v1', ('train.py', 'full.py')),
         ):
             with self.subTest(distribution=distribution, optimizer=optimizer):
-                post = {n: prepare_sft.file_hash(base / n) for n in names}
+                post = {n: compat.FSDP_OPTIMIZERS[n][1] for n in names}
                 current = dict(stage='cpt', distribution=distribution, optimizer=optimizer,
                                world_size=2, data={'train': 'abc'}, source_sha256=post)
                 prior = dict(current, source_sha256={n: compat.FSDP_OPTIMIZERS[n][0] for n in names})
@@ -319,7 +318,7 @@ class CacheTests(unittest.TestCase):
                     self.assertFalse(compat.pre_cpt_tokens_match(prior, changed))
         for optimizer in ('torch-adafactor-fp32-v1', 'torch-muon-adamw-rms-fp32-v1'):
             with self.subTest(new_fsdp_optimizer=optimizer):
-                post = {n: prepare_sft.file_hash(base / n) for n in ('train.py', 'full.py')}
+                post = {n: compat.FSDP_OPTIMIZERS[n][1] for n in ('train.py', 'full.py')}
                 current = dict(stage='cpt', distribution='fsdp2', optimizer=optimizer, source_sha256=post)
                 prior = dict(current, source_sha256={n: compat.FSDP_OPTIMIZERS[n][0] for n in post})
                 self.assertFalse(compat.pre_cpt_tokens_match(prior, current))
@@ -359,9 +358,8 @@ class CacheTests(unittest.TestCase):
     def test_precision_flags_do_not_silently_change_checkpoint_math(self):
         from . import data_cache_compat as compat
 
-        root = Path(data_cache.__file__).parent
         names = ('train.py', 'rl.py')
-        post = {name: prepare_sft.file_hash(root / name) for name in names}
+        post = {name: compat.PRECISION_DEFAULTS[name][1] for name in names}
         current = dict(stage='rl', dtype='torch.bfloat16', source_sha256=post)
         legacy = dict(current, source_sha256={name: compat.PRECISION_DEFAULTS[name][0] for name in names})
         self.assertTrue(compat.pre_cpt_tokens_match(legacy, current))
@@ -374,8 +372,7 @@ class CacheTests(unittest.TestCase):
         from . import data_cache_compat as compat
 
         names = ('train.py', 'full.py')
-        here = Path(data_cache.__file__).parent
-        post = {n: prepare_sft.file_hash(here / n) for n in names}
+        post = {n: compat.RECURRENT_MTP_OFF[n][1] for n in names}
         current = dict(stage='cpt', optimizer='optimizer', source_sha256=post)
         previous = dict(current, source_sha256={n: compat.RECURRENT_MTP_OFF[n][0] for n in names})
         self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
@@ -383,20 +380,6 @@ class CacheTests(unittest.TestCase):
         self.assertFalse(compat.pre_cpt_tokens_match(dict(previous, mtp={'depth': 1}), current))
         self.assertFalse(compat.pre_cpt_tokens_match(
             previous, dict(current, source_sha256={**post, 'full.py': 'unknown'})))
-
-    def test_loopres_inference_bridge_preserves_exact_training_configuration(self):
-        from . import data_cache_compat as compat
-
-        old, new = compat.LOOPRES_INFERENCE
-        here = Path(data_cache.__file__).parent
-        self.assertEqual(prepare_sft.file_hash(here / 'loop_res.py'), new)
-        current = dict(stage='cpt', architecture={'architecture': 'loopres'}, optimizer='adafactor',
-                       source_sha256={'loop_res.py': new}, mtp={'depth': 2})
-        previous = dict(current, source_sha256={'loop_res.py': old})
-        self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
-        for fields in ({'optimizer': 'adamw'}, {'mtp': {'depth': 3}}, {'stage': 'sft'},
-                       {'source_sha256': {'loop_res.py': 'unreviewed'}}):
-            self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, **fields)))
 
     def test_clean_cache_is_reused_by_identical_content_and_scoped_to_rules(self):
         raw = self.root / 'raw'

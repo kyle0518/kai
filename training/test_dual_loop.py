@@ -79,7 +79,7 @@ class DualLoopTests(unittest.TestCase):
 
     def test_nonzero_gate_cached_decode_matches_full_and_l15_uses_two_slots(self):
         import torch
-        from .loop_cache import LoopResCache
+        from .loop_cache import DualLoopCache
 
         ids = torch.tensor([[3, 5, 13, 34, 25, 18, 42, 31], [0, 0, 9, 11, 24, 39, 31, 19]])
         mask = (ids != 0).long()
@@ -92,7 +92,7 @@ class DualLoopTests(unittest.TestCase):
                 reference = m(ids, attention_mask=mask, position_ids=pos, use_cache=False).logits
                 prefill = m(ids[:, :5], attention_mask=mask[:, :5], position_ids=pos[:, :5], use_cache=True)
                 cache = prefill.cache
-                self.assertIsInstance(cache, LoopResCache)
+                self.assertIsInstance(cache, DualLoopCache)
                 self.assertEqual(len(cache.layers), 32)
                 self.assertEqual(cache.get_seq_length(), 5)
                 for i in range(5, ids.shape[1]):
@@ -187,7 +187,7 @@ class DualLoopTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unquantized evaluation only'):
             full.inspect(roots[2], 'export', str(self.source), None, qwen.load_tokenizer(str(self.source)),
                          lineage.snapshot(str(self.source)))
-        engine = HFEngine(SimpleNamespace(model=str(self.source), revision=None, adapter=None,
+        engine = HFEngine(SimpleNamespace(model=str(self.source), revision=None,
                                           full_run=roots[2], device='cpu'))
         engine.select_experiment_variant('full')
         with torch.inference_mode():
@@ -200,7 +200,7 @@ class DualLoopTests(unittest.TestCase):
             flags = ['--max-length','12','--gradient-accumulation','2'] if mode == 'bench-train' else ['--lengths','12']
             if mode == 'bench-generate':
                 flags += ['--new-tokens','3']
-            self.invoke(mode, '--architecture','dualloop','--model',self.source,
+            self.invoke(mode, '--architecture','loop','--model',self.source,
                         '--device','cpu','--cpu-threads','1','--warmup','1','--repeats','2','--json',out,*flags)
             data = json.loads(out.read_text())
             if mode == 'bench-train':
@@ -209,8 +209,8 @@ class DualLoopTests(unittest.TestCase):
                 self.assertEqual(data['candidate']['effective_tokens_per_update'], data['baseline']['effective_tokens_per_update'])
             else:
                 counts = data['logical_layer_visits' if mode == 'bench-forward' else 'logical_layer_visits_per_forward']
-                self.assertEqual(counts, {'dense':24, 'dualloop':32})
-                self.assertGreater(data['results'][0]['dualloop_over_dense_latency'], 0)
+                self.assertEqual(counts, {'dense':24, 'loop':32})
+                self.assertGreater(data['results'][0]['loop_over_dense_latency'], 0)
 
     def test_kaggle_job_forwards_fixed_architecture(self):
         from .kaggle_job import architecture_args, job_architecture, normalize_settings
@@ -223,21 +223,20 @@ class DualLoopTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'microbatches'):
             normalize_settings(dict(architecture='dualloop', parallelism='mp-pipeline', gradient_accumulation=1))
 
-        cfg = dict(architecture='dualloop', architecture_layers=None, moe_experts=None)
+        cfg = dict(architecture='dualloop', architecture_layers=None)
         self.assertEqual(job_architecture(cfg), architecture_settings('dualloop'))
         self.assertEqual(architecture_args(cfg),
-                         ['--architecture','dualloop','--architecture-layers','8,9,10,11,12,13,14,15'])
+                         ['--architecture','loop','--architecture-layers','8,9,10,11,12,13,14,15'])
 
-    def test_previous_dense_or_loopres_checkpoint_fingerprints_are_not_dualloop(self):
+    def test_previous_dense_checkpoint_fingerprints_are_not_dualloop(self):
         from .data_cache_compat import DUAL_LOOP_INTRO, pre_cpt_tokens_match
 
-        for name in ('dense', 'loopres'):
-            old = dict(stage='cpt', architecture=architecture_settings(name), batch_size=1,
-                       source_sha256={n: before for n, (before, _) in DUAL_LOOP_INTRO.items()})
-            current = dict(old, source_sha256={n: after for n, (_, after) in DUAL_LOOP_INTRO.items()})
-            self.assertTrue(pre_cpt_tokens_match(old, current))
-            self.assertFalse(pre_cpt_tokens_match(old, dict(current, batch_size=2)))
-            self.assertFalse(pre_cpt_tokens_match(old, dict(current, architecture=architecture_settings('dualloop'))))
+        old = dict(stage='cpt', architecture=architecture_settings('dense'), batch_size=1,
+                   source_sha256={n: before for n, (before, _) in DUAL_LOOP_INTRO.items()})
+        current = dict(old, source_sha256={n: after for n, (_, after) in DUAL_LOOP_INTRO.items()})
+        self.assertTrue(pre_cpt_tokens_match(old, current))
+        self.assertFalse(pre_cpt_tokens_match(old, dict(current, batch_size=2)))
+        self.assertFalse(pre_cpt_tokens_match(old, dict(current, architecture=architecture_settings('dualloop'))))
 
     def test_two_cuda_gpu_pipeline_parity(self):
         import torch

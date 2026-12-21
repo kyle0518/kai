@@ -71,6 +71,8 @@ def _defaults(path, stage, argv):
     sig = state.get('signature') if isinstance(state, dict) else None
     if not isinstance(sig, dict) or sig.get('stage') != stage:
         raise ValueError(f'Downloaded checkpoint is not a Lai {stage} checkpoint')
+    if sig.get('method') != 'full':
+        raise ValueError('Expected a full-parameter Lai checkpoint')
     extra = []
 
     def set_if_omitted(flag, value):
@@ -84,12 +86,16 @@ def _defaults(path, stage, argv):
         for key in ('group_size', 'max_new_tokens', 'validation_prompts'):
             set_if_omitted('--'+key.replace('_', '-'), sig.get(key))
     else:
-        for key in ('method', 'batch_size', 'gradient_accumulation', 'rank', 'alpha'):
+        for key in ('batch_size', 'gradient_accumulation'):
             set_if_omitted('--'+key.replace('_', '-'), sig.get(key))
         if sig.get('optimizer') in OPTIMIZER_IDS.values():
             set_if_omitted('--optimizer', {v:k for k,v in OPTIMIZER_IDS.items()}[sig['optimizer']])
         arch = sig.get('architecture') or {}
-        set_if_omitted('--architecture', arch.get('architecture'))
+        from .architecture_config import ARCHITECTURES, public_architecture
+
+        if arch and arch.get('architecture') not in ARCHITECTURES:
+            raise ValueError('Unsupported checkpoint architecture; this version trains Dense and Loop')
+        set_if_omitted('--architecture', public_architecture(arch.get('architecture')))
         if arch.get('gated_residual') and not _has(argv, '--gated-residual'):
             extra.append('--gated-residual')
         if arch.get('layers'):
@@ -98,8 +104,6 @@ def _defaults(path, stage, argv):
             if not any(_has(argv, flag) for flag in ('--parallelism', '--split-model',
                                                     '--mp-pipeline', '--no-mp-pipeline')):
                 extra.extend(('--parallelism', 'mp-pipeline' if sig.get('mp_pipeline') else 'mp'))
-        if arch.get('architecture') == 'moe':
-            set_if_omitted('--moe-experts', arch.get('experts'))
         if sig.get('mtp'):
             if not (_has(argv, '--mtp') or _has(argv, '--no-mtp')):
                 extra.append('--mtp')
@@ -118,9 +122,9 @@ def _defaults(path, stage, argv):
         import os
         if 'LOCAL_RANK' not in os.environ:
             set_if_omitted('--nproc', sig.get('world_size'))
-    if sig.get('parent') and not (_has(argv, '--init-full') or _has(argv, '--init-adapter')):
+    if sig.get('parent') and not _has(argv, '--init-full'):
         raise ValueError('This checkpoint inherited a previous stage. Supply the same '
-                         '--init-full or --init-adapter parent as the original training.')
+                         '--init-full parent as the original training.')
     return extra
 
 

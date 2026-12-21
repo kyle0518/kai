@@ -13,7 +13,7 @@ from .test_sft import tiny_model
 ENTRY = Path(__file__).resolve().parents[1] / 'lai'
 
 
-@unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers','peft')), 'requires training dependencies')
+@unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'requires training dependencies')
 class DDPTests(unittest.TestCase):
     def test_two_ranks_match_global_batch_and_resume_through_empty_tail(self):
         import torch

@@ -129,25 +129,7 @@ def before_recurrent_mtp(current):
 
 
 
-# Only the inference path changes in this exact LoopRes source pair. All
-# training/validation still pass use_cache=False, so old state can resume.
-LOOPRES_INFERENCE = (
-    '639fbfd1fff905ffcdd5ec7a3bc7a9d1124eafe390ef8f91097a8c9a9a19945e',
-    '960b9adcbf98ba964e2872c5fc6a29942c6f61c62ba54170a05a52611313a4df',
-)
-
-
-def before_loopres_inference(current):
-    sources = current.get('source_sha256', {})
-    old, new = LOOPRES_INFERENCE
-    if (current.get('architecture', {}).get('architecture') != 'loopres'
-            or sources.get('loop_res.py') != new):
-        return None
-    return dict(current, source_sha256={**sources, 'loop_res.py': old})
-
-
-# Introducing DualLoop doesn't alter the Dense, original LoopRes or MoE
-# training graphs or formats, including the original MP schedule. Bridge only
+# Introducing DualLoop didn't alter the Dense training graph or format, including the original MP schedule. Bridge only
 # the exact reviewed source pairs. Every other signature field still matches.
 DUAL_LOOP_INTRO = {'architecture.py': ('b82857c44154aca405c2504b4906eeb3c8e6750e8a4bc87d6ce55b86cd898a2c',
                      'a7af3dd8dcaf737c8820e0602cb0a6e7a473245dbe3813140416d343b52e7968'),
@@ -162,7 +144,7 @@ DUAL_LOOP_INTRO = {'architecture.py': ('b82857c44154aca405c2504b4906eeb3c8e6750e
 
 
 def before_dual_loop(current):
-    if ((current.get('architecture') or {}).get('architecture', 'dense') not in ('dense', 'loopres', 'moe')
+    if ((current.get('architecture') or {}).get('architecture', 'dense') != 'dense'
             or current.get('mp_pipeline') not in (None, 'two-slot-decoder-shared-head-v1')):
         return None
     sources = current.get('source_sha256', {})
@@ -204,11 +186,70 @@ def before_gated_residual(current):
     return dict(current, source_sha256={**sources, **{name: GATED_RESIDUAL_OFF[name][0] for name in seen}})
 
 
+# PLE is opt-in. Existing checkpoints may bridge the exact reviewed PLE-off
+# trainer/backbone hashes; PLE index and weights are never silently migrated.
+PLE_OFF = {
+    'train.py': ('c54611b716d2adc9b6fd2590c9dd8d391737c804c83b340e2dd036ccdd1a4498',
+        'c0051d7868ec41fa5447aa0a3abcb26a1f33a71d376afebac975a982c6170d58'),
+    'full.py': ('ab6b5e74b45c53c214019b6295db011800caa9d7f502a9fa5df2a46be2c23bed',
+        '331c1f01559489548de9da560000b1b9b21105c70f838f9db52eeda417adfb4b'),
+    'architecture.py': ('d9b12974006daa289b9b053cdde91e6f20d481db1426b2aefff7067fb903da91',
+        '97981b5f6afca1d334a93114c22b682de9e9acf28e9ba94b0647cd73311b1b24'),
+    'dual_loop.py': ('b81b1225eec98973b1deaa62ff62fb9a46a922c727342a7992195be2217bb590',
+        '3182dfa14cd4f65617fb89a08b6b3869373e17308b7009f3842b61c39f8a576c'),
+}
+
+
+def before_ple(current):
+    src = current.get('source_sha256', {})
+    changed = src.keys() & PLE_OFF.keys()
+    if (current.get('ple') or 'ple.py' in src or 'ple_config.py' in src or 'train.py' not in changed
+            or any(src[name] != PLE_OFF[name][1] for name in changed)):
+        return None
+    return dict(current, source_sha256={**src, **{name: PLE_OFF[name][0] for name in changed}})
+
+
+# Public Loop name only: no weight, execution or serialized identity change.
+LOOP_NAME_ONLY = {
+    'train.py': ('ebd8b01f041a8ae608e52f3e1606b9b78d7ae933964f14bc4094a99ef2571735',
+        '059190d99e15c6b3795d83b0afd3152a933701afa3bf98fb642916971f9d8ca8'),
+    'architecture.py': ('6cf2d99841ccdc9da8c0ce4e8edd16dbd8abd7960febba582125f63c97b045ba',
+        '6582cf4ca2c7172bba1d4db481effb264eb9660fecc235395b9fcfcf7f129b8a'),
+    'architecture_config.py': ('699f97215bdda5f4143f2b31f45a28a3a86eff7b90b4e35c6853f0fe982bcf6c',
+        '6aca17b81999c6c4c6119bf5c10619fe7fd7985b95c8fdb99676b8cbe586b349'),
+    'dual_loop.py': ('f2249691323420606c83720958b27e06c9c48446de35a358801a81c4aa85626c',
+        'dec1fa76e499e59268a938614e862e02ac2a7692e603b82636651d5301db8426'),
+    'full.py': ('55c3b4be95899a19b433658fc8a3b42b5e8d012341b6dff3bf72b3efb74bfa1a',
+        '7271f67ac6585db435d59554d220bd38e8f1ce0f3a29e0fe6baa594496174090'),
+    'ple_config.py': ('39114c9f4b7ba61f9d078e3764aa97612504ad9fdeb696d65ca6a7244a4c634a',
+        '27131ebfc51ac676695d4a8bf17d1e74446a8393cf3607c3ed62bf6755b0a543'),
+    'mp_dual.py': ('87480f830bb9f72cd3a1f909bea282fa27200d5e0a9624ea422fcda72e66ef0d',
+        '343bb4036b3d93945bb91cfb96331c4a18bcc2a548d61b0792502e0445f2b270'),
+}
+
+def before_loop_name(current):
+    src = current.get('source_sha256', {})
+    seen = src.keys() & LOOP_NAME_ONLY.keys()
+    if not seen or any(src[name] != LOOP_NAME_ONLY[name][1] for name in seen):
+        return None
+    if current.get('architecture', {}).get('architecture') == 'loop':
+        return None  # Never confuse the retired architecture with the renamed one.
+    return dict(current, source_sha256={**src, **{name: LOOP_NAME_ONLY[name][0] for name in seen}})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    old_name = before_loop_name(current)
+    if old_name is not None and (resume_matches(previous, old_name)
+                                 or pre_cpt_tokens_match(previous, old_name)):
+        return True
+    legacy_ple = before_ple(current)
+    if legacy_ple is not None and (resume_matches(previous, legacy_ple)
+                                   or pre_cpt_tokens_match(previous, legacy_ple)):
+        return True
     sources = current.get('source_sha256', {})
     if sources.get('distributed.py') == NOTEBOOK_LAUNCHER[1]:
         prior = dict(current, source_sha256={**sources, 'distributed.py': NOTEBOOK_LAUNCHER[0]})
@@ -219,9 +260,6 @@ def pre_cpt_tokens_match(previous, current):
         return True
     original = before_dual_loop(current)
     if original is not None and (resume_matches(previous, original) or pre_cpt_tokens_match(previous, original)):
-        return True
-    uncached = before_loopres_inference(current)
-    if uncached is not None and (resume_matches(previous, uncached) or pre_cpt_tokens_match(previous, uncached)):
         return True
     ordinary = before_recurrent_mtp(current)
     if ordinary is not None:

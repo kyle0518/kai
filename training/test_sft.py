@@ -47,7 +47,7 @@ def tiny_model(folder, layer_types=('linear_attention', 'full_attention')):
     return model.model.language_model.state_dict()
 
 
-@unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers', 'peft')),
+@unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers')),
                      'install training/requirements-sft.txt plus PyTorch')
 class SFTTests(unittest.TestCase):
     @classmethod
@@ -76,7 +76,7 @@ class SFTTests(unittest.TestCase):
                               '--reviewed', '--output', str(cls.data)])
         cls.argv = ['--model', str(cls.snapshot), '--train', str(cls.data / 'train.jsonl'),
                     '--validation', str(cls.data / 'validation.jsonl'), '--device', 'cpu',
-                    '--batch-size', '2', '--gradient-accumulation', '2', '--method', 'rslora', '--rank', '4']
+                    '--batch-size', '2', '--gradient-accumulation', '2']
 
     def test_projection_matches_full_shifted_loss_and_excludes_history(self):
         import torch
@@ -115,8 +115,7 @@ class SFTTests(unittest.TestCase):
 
     def test_end_to_end_checkpoint_resume_equals_uninterrupted(self):
         import torch
-        from peft import PeftModel
-        from safetensors.torch import load_file
+        from . import full, lineage
 
         def train(folder, *extra):
             with redirect_stdout(io.StringIO()):
@@ -131,15 +130,14 @@ class SFTTests(unittest.TestCase):
         resumed = train('two', '--resume', cp)
         self.assertEqual(resumed['start_step'], 1)
         self.assertEqual(resumed['validation_loss_after'], uninterrupted['validation_loss_after'])
-        adapter = self.root / 'two' / 'adapter'
-        state = load_file(adapter / 'adapter_model.safetensors')
-        full = load_file(self.root / 'all' / 'adapter' / 'adapter_model.safetensors')
-        self.assertTrue(any('lora_B' in k and v.count_nonzero().item() for k, v in state.items()))
-        for k, v in state.items():
-            self.assertTrue(torch.equal(v, full[k]), k)
-        self.assertEqual(qwen.load_tokenizer(adapter).chat_template, self.tokenizer.chat_template)
-        loaded = PeftModel.from_pretrained(qwen.load_model(str(self.snapshot), dtype=torch.float32),
-                                           str(adapter))
+        folder = self.root / 'two'
+        def read(path):
+            return torch.load(path / 'checkpoint.pt', weights_only=True, map_location='cpu')['full']
+        torch.testing.assert_close(read(folder), read(self.root / 'all'), rtol=0, atol=0)
+        loaded = qwen.load_model(str(self.snapshot), dtype=torch.float32)
+        parent = full.inspect(folder, 'eval', str(self.snapshot), None, self.tokenizer,
+                              lineage.snapshot(str(self.snapshot)))
+        full.initialize(loaded, folder, parent)
         examples = sft.read_split(self.data / 'validation.jsonl', self.tokenizer, 512)
         score = sft.validate(loaded, examples, 2, self.tokenizer.pad_token_id, torch.device('cpu'))
         self.assertAlmostEqual(score, resumed['validation_loss_after'], places=5)

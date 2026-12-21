@@ -22,7 +22,7 @@ class AdvantageTests(unittest.TestCase):
             rl.advantages([1])
 
 
-@unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers', 'peft')),
+@unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers')),
                      'install training/requirements-sft.txt plus PyTorch')
 class RLTests(unittest.TestCase):
     def setUp(self):
@@ -51,7 +51,6 @@ class RLTests(unittest.TestCase):
             self.assertTrue(1 <= len(answer) <= 3)
 
     def test_zero_signal_controlled_groups_and_resume(self):
-        from safetensors.torch import load_file
         import torch
 
         source, train, tasks = self.root / 'raw.jsonl', self.root / 'sft', self.root / 'rl'
@@ -60,10 +59,10 @@ class RLTests(unittest.TestCase):
         prepare_stage.prepare('rl', tasks, [source])
         prepare_sft.main(['--output', str(train)])
         common = ['--model', str(self.snapshot), '--device', 'cpu']
-        parent = sft.main([*common, '--method', 'rslora', '--train', str(train / 'train.jsonl'), '--validation',
+        parent = sft.main([*common, '--train', str(train / 'train.jsonl'), '--validation',
                            str(train / 'validation.jsonl'), '--gradient-accumulation', '1',
                            '--max-steps', '1', '--output', str(self.root / 'parent')])
-        argv = [*common, '--data', str(tasks), '--init-adapter', str(self.root / 'parent/adapter'),
+        argv = [*common, '--data', str(tasks), '--init-full', str(self.root / 'parent'),
                 '--max-new-tokens', '3', '--group-size', '2']
 
         def run(name, *args):
@@ -72,7 +71,7 @@ class RLTests(unittest.TestCase):
         yes, no = [self.tok.encode(s, add_special_tokens=False) + [self.tok.eos_token_id] for s in '78']
         with patch.object(rl, 'rollout', return_value=no), self.assertRaisesRegex(RuntimeError, 'No mixed'):
             run('zero')
-        self.assertFalse((self.root / 'zero/adapter').exists())
+        self.assertFalse((self.root / 'zero/checkpoint.pt').exists())
         # Controlled completions make both reward signs deterministic for the tiny
         # random model. Forward, backward, optimizer and checkpointing are all real.
         def mixed(model, tok, prompt, device, budget, *, sample):
@@ -82,11 +81,11 @@ class RLTests(unittest.TestCase):
         with patch.object(rl, 'rollout', side_effect=mixed):
             replies = iter([yes, no] * 4)
             first = run('first', '--max-steps', '1')
-            self.assertNotEqual(first['adapter_sha256'], parent['adapter_sha256'])
+            self.assertNotEqual(first['checkpoint_sha256'], parent['checkpoint_sha256'])
             full = run('full', '--max-steps', '2')
             resumed = run('resumed', '--max-steps', '2', '--resume', str(self.root / 'first/checkpoint.pt'))
         self.assertEqual(full['attempts'], resumed['attempts'])
         self.assertEqual(resumed['start_step'], 1)
-        states = [load_file(self.root / name / 'adapter/adapter_model.safetensors')
+        states = [torch.load(self.root / name / 'checkpoint.pt', weights_only=True, map_location='cpu')['full']
                   for name in ('full', 'resumed')]
         self.assertTrue(all(torch.equal(states[0][k], states[1][k]) for k in states[0]))

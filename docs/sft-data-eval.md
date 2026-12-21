@@ -82,7 +82,7 @@ python3 -m training.prepare_sft \
 
 ## 3. 原版和全量模型同題比較
 
-使用與訓練相同的模型和 revision，必要時以 `--model /path/to/snapshot` 指向本機快照。評測可在 CPU 或 GPU 執行；TPU 訓練後請保留 `run.json` 和 `adapter/`，移到 GPU 評估。`--device auto` 預設優先選 CUDA，否則 CPU。
+使用與訓練相同的模型和 revision，必要時以 `--model /path/to/snapshot` 指向本機快照。評測可在 CPU 或 GPU 執行；TPU 訓練後將完整 run 目錄移到 GPU 評估。`--device auto` 預設優先選 CUDA，否則 CPU。
 
 ```bash
 # 訓練前只跑原版
@@ -114,4 +114,4 @@ python3 -m evaluation.review runs/score-pair/base/focus --interactive
 python3 -m evaluation.review runs/score-pair/full/focus --interactive
 ```
 
-後兩行只適用於有指定 profile 的 run。若用 `--adapter` 評測舊 PEFT 輸出，候選目錄為 `adapter/`，不是 `full/`。一般題的疑似拒答率是關鍵字線索，不是人工誤拒率；看到「我不能」可能只是代寫婉拒訊息。模型空白時也可能完全沒命中關鍵字。分開看直答、誤拒、迴避、空白、截斷和邊界結果。配對的人工進退只算兩版都有標記的題；題量太小時請逐題讀錯例，不要宣稱模型整體提升。
+後兩行只適用於有指定 profile 的 run。一般題的疑似拒答率是關鍵字線索，不是人工誤拒率；看到「我不能」可能只是代寫婉拒訊息。模型空白時也可能完全沒命中關鍵字。分開看直答、誤拒、迴避、空白、截斷和邊界結果。配對的人工進退只算兩版都有標記的題；題量太小時請逐題讀錯例，不要宣稱模型整體提升。

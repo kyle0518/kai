@@ -35,7 +35,7 @@ class ProgressTests(unittest.TestCase):
         self.run_info = json.dumps(dict(
             start_step=50, stop_step=100,
             signature=dict(model='Qwen/test', dtype='torch.bfloat16', method='full', lr=.0003,
-                           architecture=dict(architecture='loopres'))))
+                           architecture=dict(architecture='dualloop'))))
         (self.run / 'run.json').write_text(self.run_info, encoding='utf-8')
         self.split = {k: dict(rows=2, supervised_tokens=10, used_windows=3) for k in ('train', 'validation')}
         self.hardware = dict(name='NVIDIA RTX 3090', free_bytes=20 * 2**30, total_bytes=24 * 2**30,
@@ -76,7 +76,7 @@ class ProgressTests(unittest.TestCase):
     def test_public_cli_uses_live_progress_in_a_terminal(self):
         out = self.dispatch(FakeTerminal())
         for expected in ('CPT', '60/100', '60%', '500 tok/s', 'loss 2.5000', 'Train 3 windows',
-                         'NVIDIA RTX 3090', 'loopres', 'ETA 02:00', 'VRAM 2.0 GiB', 'saving and validating',
+                         'NVIDIA RTX 3090', 'loop', 'ETA 02:00', 'VRAM 2.0 GiB', 'saving and validating',
                          'validation loss 3.0000', '1,000 tokens this run'):
             self.assertIn(expected, out)
         self.assertIn('\r\x1b[2K', out)

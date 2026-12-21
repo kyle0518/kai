@@ -10,8 +10,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from . import full, mtp_config
-from .architecture_config import RECURRENT, architecture_settings, read_architecture
+from . import full, mtp_config, ple_config
+from .architecture_config import RECURRENT, architecture_settings, public_architecture
 from .qwen import MODEL_ID, MODEL_REVISION
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,14 +21,14 @@ TPU_TORCH = 'torch==2.12.0+cpu'
 TPU_DEPS = ['torch_tpu==0.3.0', 'libtpu==0.0.54']
 POSITIVE = {'batch_size': 1, 'epochs': 1, 'save_every': 50}
 OPTIONAL_POSITIVE = ('max_steps', 'max_length', 'gradient_accumulation')
-PATHS = ('data', 'model', 'resume', 'wheelhouse', 'init_adapter', 'init_full')
+PATHS = ('data', 'model', 'resume', 'wheelhouse', 'init_full')
 STAGE_LR = full.LR
-ADAPTER_LR = {'cpt': 5e-5, 'sft': 1e-4, 'rl': 1e-6, 'qat': 5e-6}
-DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None, method='full', rank=None, alpha=None,
+DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None,
                 learning_rate=None, stage='sft', group_size=None, max_new_tokens=None, revision=None,
                 from_kernel=None, from_dataset=None, seed=42, evaluate=False, install_dependencies=True, split_model=False, parallelism=None,
-                architecture=None, architecture_layers=None, moe_experts=None, mixed_precision=None, tf32=None,
+                architecture=None, architecture_layers=None, mixed_precision=None, tf32=None,
                 mtp=False, mtp_depth=None, mtp_weight=mtp_config.DEFAULT_WEIGHT,
+                ple=None, ple_groups=None,
                 **POSITIVE, **dict.fromkeys((*PATHS, *OPTIONAL_POSITIVE)))
 
 
@@ -43,6 +43,7 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     if unknown := raw.keys() - DEFAULTS.keys():
         raise ValueError(f'Unknown job settings: {", ".join(sorted(unknown))}')
     cfg = {**DEFAULTS, **raw}
+    cfg['architecture'] = public_architecture(cfg['architecture'])
     if type(cfg['version']) is not int or cfg['version'] != 1:
         raise ValueError('Expected settings version 1')
     if cfg['device'] not in ('cuda', 'tpu') or cfg['mode'] not in ('smoke', 'train', 'probe'):
@@ -50,9 +51,6 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     stage = cfg['stage']
     if not isinstance(stage, str) or stage not in STAGE_LR:
         raise ValueError('Expected cpt, sft, rl or qat')
-    if cfg['method'] not in ('full', 'rslora', 'lora'):
-        raise ValueError('method must be full, rslora or lora')
-    whole = cfg['method'] == 'full'
     from .precision import MIXED, TF32, require_options
 
     if (cfg['mixed_precision'] not in (None, *MIXED) or cfg['tf32'] not in (None, *TF32)):
@@ -61,7 +59,7 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     if type(cfg['mtp']) is not bool:
         raise ValueError('mtp must be a boolean')
     if cfg['mtp']:
-        if cfg['device'] != 'cuda' or not whole or stage not in ('cpt', 'sft', 'qat'):
+        if cfg['device'] != 'cuda' or stage not in ('cpt', 'sft', 'qat'):
             raise ValueError('MTP requires full CPT/SFT or Dense QAT on CUDA')
         if cfg['mtp_depth'] is None:
             cfg['mtp_depth'] = mtp_config.DEFAULT_DEPTH
@@ -75,35 +73,29 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         raise ValueError('split_model must be a boolean')
     if cfg['parallelism'] not in (None, 'mp', 'mp-pipeline') or (cfg['parallelism'] and cfg['split_model']):
         raise ValueError('Choose mp or mp-pipeline without the older --split-model flag')
-    if (cfg['split_model'] or cfg['parallelism']) and (not whole or cfg['device'] != 'cuda'):
+    if (cfg['split_model'] or cfg['parallelism']) and cfg['device'] != 'cuda':
         raise ValueError('Layer-split training requires CUDA full-parameter training')
-    if cfg['parallelism'] == 'mp-pipeline' and (stage not in ('cpt', 'sft') or cfg['mtp']):
-        raise ValueError('MP pipeline in Kaggle requires full CUDA CPT/SFT without MTP')
-    if whole and cfg['architecture'] == 'moe':
-        raise ValueError('Full training supports Dense/DualLoop/LoopRes; MoE requires --method rslora on CUDA')
-    if (whole and cfg['init_adapter']) or (not whole and cfg['init_full']):
-        raise ValueError('Do not mix full checkpoints with adapters')
-    for key, default in [('rank', 16), ('alpha', 8)]:
-        if whole:
-            if cfg[key] is not None:
-                raise ValueError('rank/alpha do not apply to full training')
-        elif cfg[key] is None:
-            cfg[key] = default
-        elif type(cfg[key]) is not int or cfg[key] < 1:
-            raise ValueError(f'{key} must be a positive integer')
+    if cfg['parallelism'] == 'mp-pipeline' and (stage not in ('cpt', 'sft') or cfg['mtp'] or cfg['ple']):
+        raise ValueError('MP pipeline in Kaggle requires full CUDA CPT/SFT without MTP or PLE')
+    if cfg['ple'] is not None and type(cfg['ple']) is not bool:
+        raise ValueError('ple must be a boolean or omitted')
+    if cfg['ple']:
+        if (cfg['device'] != 'cuda' or stage not in ('cpt', 'sft')
+                or cfg['architecture'] not in (None, 'dense', 'loop')):
+            raise ValueError('PLE requires full Dense/Loop CPT or SFT on CUDA')
+        cfg['ple_groups'] = list(ple_config.groups(cfg['ple_groups'] or ple_config.DEFAULT_GROUPS))
+    elif cfg['ple_groups'] is not None:
+        raise ValueError('ple_groups requires ple')
     if cfg['learning_rate'] is None:
-        cfg['learning_rate'] = (STAGE_LR if whole else ADAPTER_LR)[stage]
-    source_key = 'init_full' if whole else 'init_adapter'
-    for source, path in [('from_dataset', 'data'), ('from_kernel', source_key)]:
+        cfg['learning_rate'] = STAGE_LR[stage]
+    for source, path in [('from_dataset', 'data'), ('from_kernel', 'init_full')]:
         if cfg[source] is not None:
             if not isinstance(cfg[source], str) or not re.fullmatch(
                     r'[a-z0-9][a-z0-9_-]{0,49}/[a-z0-9]+(?:-[a-z0-9]+)*', cfg[source]):
                 raise ValueError(f'Expected owner/slug for {source}')
             if cfg[path] is not None:
                 raise ValueError(f'Use {source} OR an explicit {path} path')
-    parent = cfg[source_key] or cfg['from_kernel']
-    if not whole and stage != 'sft' and cfg['device'] == 'tpu':
-        raise ValueError('TPU adapter jobs support dense SFT only; use --method full for other stages')
+    parent = cfg['init_full'] or cfg['from_kernel']
     if stage in ('rl', 'qat') and not parent:
         raise ValueError('RL and QAT require --from-kernel or a previous stage directory')
     if stage == 'cpt' and parent:
@@ -119,14 +111,14 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         cfg['gradient_accumulation'] = 1
     elif cfg['group_size'] is not None or cfg['max_new_tokens'] is not None:
         raise ValueError('Use group_size and max_new_tokens only for RL')
-    if cfg['architecture'] is None and not (whole and parent):
+    if cfg['architecture'] is None and not parent:
         cfg['architecture'] = 'dense'
     if cfg['mode'] == 'probe':
         if cfg['mixed_precision'] is not None or cfg['tf32'] is not None:
             raise ValueError('TPU probe has a fixed precision policy.')
-        if cfg['device'] != 'tpu' or stage != 'sft' or not whole or cfg['evaluate']:
+        if cfg['device'] != 'tpu' or stage != 'sft' or cfg['evaluate']:
             raise ValueError('probe requires --device tpu, full, and no train stage or evaluation override')
-        if any(cfg[k] for k in ('data', 'model', 'resume', 'init_full', 'init_adapter', 'from_dataset', 'from_kernel')):
+        if any(cfg[k] for k in ('data', 'model', 'resume', 'init_full', 'from_dataset', 'from_kernel')):
             raise ValueError('probe constructs its own synthetic Qwen; do not supply model, data or prior runs')
         fixed = {'max_steps': 1, 'gradient_accumulation': 1, 'batch_size': 1, 'epochs': 1,
                  'max_length': 6, 'seed': 42, 'save_every': 50, 'learning_rate': STAGE_LR['sft']}
@@ -136,15 +128,10 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     arch = job_architecture(cfg)
     if cfg['mode'] == 'probe' and arch['architecture'] != 'dense':
         raise ValueError('TPU probe requires Dense')
-    if arch['architecture'] in RECURRENT and (not whole or stage not in ('cpt', 'sft')
+    if arch['architecture'] in RECURRENT and (stage not in ('cpt', 'sft')
                                               or cfg['device'] != 'cuda'):
         raise ValueError(f"{arch['architecture']} Kaggle jobs require full CPT/SFT on CUDA")
-    if not whole and arch['architecture'] != 'dense' and (stage != 'sft' or parent):
-        raise ValueError('MoE requires a stock SFT start')
-    if not whole and arch['architecture'] != 'dense' and cfg['device'] == 'tpu':
-        raise ValueError('Experimental MoE jobs require CUDA, not TPU')
-    cfg.update(architecture_layers=arch['layers'] if arch['architecture'] != 'dense' else None,
-               moe_experts=arch['experts'] if arch['architecture'] == 'moe' else None)
+    cfg.update(architecture_layers=arch['layers'] if arch['architecture'] != 'dense' else None)
     for key in ('evaluate', 'install_dependencies'):
         if type(cfg[key]) is not bool:
             raise ValueError(f'{key} must be a boolean')
@@ -209,7 +196,7 @@ def resolve_mounts(cfg, root):
     """Support both flattened and namespaced Kaggle input mount layouts."""
     cfg = cfg.copy()
     for key, kind, field in [('from_dataset', 'datasets', 'data'),
-                             ('from_kernel', 'notebooks', 'init_full' if cfg['method'] == 'full' else 'init_adapter')]:
+                             ('from_kernel', 'notebooks', 'init_full')]:
         if cfg[key] is None:
             continue
         owner, slug = cfg[key].split('/')
@@ -217,10 +204,8 @@ def resolve_mounts(cfg, root):
         for mount in (root / 'input' / slug, root / 'input' / kind / owner / slug):
             if field == 'data':
                 paths = [mount] if (mount / 'manifest.json').is_file() else []
-            elif field == 'init_full':
-                paths = [p for p in (mount / 'train', mount / slug / 'train') if (p / 'checkpoint.pt').is_file()]
             else:
-                paths = [mount / 'train/adapter', mount / slug / 'train/adapter']
+                paths = [p for p in (mount / 'train', mount / slug / 'train') if (p / 'checkpoint.pt').is_file()]
             for path in paths:
                 if path.is_dir() and child_of(path.resolve(), (root / 'input').resolve()):
                     candidates.add(path.resolve())
@@ -233,8 +218,7 @@ def resolve_mounts(cfg, root):
 
 def job_architecture(cfg):
     return architecture_settings('dense' if cfg['architecture'] is None else cfg['architecture'],
-                                 cfg['architecture_layers'],
-                                 experts=cfg['moe_experts'])
+                                 cfg['architecture_layers'])
 
 
 def architecture_args(cfg):
@@ -243,10 +227,7 @@ def architecture_args(cfg):
     kind = arch['architecture']
     if kind == 'dense':
         return []
-    args = ['--architecture', kind, '--architecture-layers', ','.join(map(str, arch['layers']))]
-    if kind == 'moe':
-        args.extend(('--moe-experts', arch['experts']))
-    return args
+    return ['--architecture', public_architecture(kind), '--architecture-layers', ','.join(map(str, arch['layers']))]
 
 
 def read_settings(path):
@@ -338,21 +319,19 @@ else:
     grad = x.grad.detach().float().cpu()
     assert torch.isfinite(grad).all() and grad.abs().sum() > 0, 'TPU backward failed'
 from transformers import Qwen3_5ForCausalLM
-from peft import PeftModel
 """
     execute([python, '-c', check, cfg['device'], REQ], env)
 
 
 def train_job(python, cfg, data, out, env):
     rl = cfg['stage'] == 'rl'
-    whole = cfg['method'] == 'full'
-    if whole and cfg['init_full']:
+    if cfg['init_full']:
         previous = read_settings(Path(cfg['init_full']) / 'run.json')['signature']
         if previous['method'] != 'full':
             raise ValueError('Expected a full parent run, not an adapter')
         if cfg['architecture'] is not None and job_architecture(cfg) != previous['architecture']:
             if not (cfg['stage'] == 'sft' and previous['architecture']['architecture'] == 'dense'
-                    and cfg['architecture'] == 'dualloop'):
+                    and public_architecture(cfg['architecture']) == 'loop'):
                 raise ValueError('Architecture mismatch with the parent full run')
     command = [python, '-m', 'training.progress', cfg['stage']]
     if rl:
@@ -360,14 +339,14 @@ def train_job(python, cfg, data, out, env):
     else:
         args = ['--train', data / 'train.jsonl', '--validation', data / 'validation.jsonl',
                 '--stage', cfg['stage'], *architecture_args(cfg)]
-        for key in ('gradient_accumulation', 'batch_size', 'method', 'rank', 'alpha'):
+        for key in ('gradient_accumulation', 'batch_size'):
             if cfg[key] is not None:
                 args.extend(('--' + key.replace('_', '-'), cfg[key]))
     args.extend(('--max-length', cfg['max_length']))
-    for key in ('model', 'revision', 'resume', 'init_adapter', 'init_full'):
+    for key in ('model', 'revision', 'resume', 'init_full'):
         if cfg[key]:
             args.extend(('--' + key.replace('_', '-'), cfg[key]))
-    if cfg['mode'] == 'smoke' and not (cfg['model'] or cfg['resume'] or cfg['init_full'] or cfg['init_adapter']):
+    if cfg['mode'] == 'smoke' and not (cfg['model'] or cfg['resume'] or cfg['init_full']):
         args.extend(('--model', MODEL_ID))
     if cfg['split_model']:
         args.append('--split-model')
@@ -375,28 +354,28 @@ def train_job(python, cfg, data, out, env):
         args.extend(('--parallelism', cfg['parallelism']))
     if cfg['mtp']:
         args.extend(('--mtp', '--mtp-depth', cfg['mtp_depth'], '--mtp-weight', cfg['mtp_weight']))
+    if cfg['ple']:
+        args.extend(('--ple', '--ple-groups', ','.join(map(str, cfg['ple_groups']))))
+    elif cfg['ple'] is False and not rl:
+        args.append('--no-ple')
     for key in ('device', 'max_steps', 'epochs', 'learning_rate', 'save_every', 'seed', 'mixed_precision', 'tf32'):
         if cfg[key] is not None:
             args.extend(('--' + key.replace('_', '-'), cfg[key]))
     execute([*command, *args, '--output', out / 'train'], env)
     required = ('run.json', 'summary.json', 'metrics.jsonl', 'checkpoint.pt')
-    if not whole:
-        required += ('adapter/adapter_config.json', 'adapter/adapter_model.safetensors',
-                     'adapter/chat_template.jinja', 'adapter/tokenizer.json')
     if missing := [f for f in required if not (out / 'train' / f).is_file()]:
         raise RuntimeError(f'Trainer did not write expected outputs: {missing}')
     arch = job_architecture(cfg)
     summary = read_settings(out / 'train/summary.json')
-    if whole:
-        run = read_settings(out / 'train/run.json')
-        hw = run['hardware']
-        expected = previous['architecture'] if cfg['init_full'] and cfg['architecture'] is None else arch
-        if (run['signature']['method'] != 'full' or run['signature']['architecture'] != expected
-                or summary.get('format') != full.FORMAT or not summary.get('checkpoint_sha256')
-                or not hw['total_parameters'] or hw['trainable_parameters'] != hw['total_parameters']):
-            raise RuntimeError('Full training did not produce the expected model and architecture')
-    elif arch['architecture'] != 'dense' and read_architecture(out / 'train/adapter') != arch:
-        raise RuntimeError('Adapter is missing its matching, validated architecture description')
+    run = read_settings(out / 'train/run.json')
+    hw = run['hardware']
+    expected = previous['architecture'] if cfg['init_full'] and cfg['architecture'] is None else arch
+    if (run['signature']['method'] != 'full' or run['signature']['architecture'] != expected
+            or summary.get('format') != full.FORMAT or not summary.get('checkpoint_sha256')
+            or not hw['total_parameters'] or hw['trainable_parameters'] != hw['total_parameters']):
+        raise RuntimeError('Full training did not produce the expected model and architecture')
+    if cfg['ple'] and run['signature'].get('ple', {}).get('groups') != cfg['ple_groups']:
+        raise RuntimeError('Full training did not produce the expected PLE groups')
     if rl:
         verified = summary['policy_tokens_this_run'] > 0 and all(
             0 <= summary[k]['exact'] <= 1 for k in ('validation_before', 'validation_after'))
@@ -414,7 +393,7 @@ def run(cfg, kaggle_root=KAGGLE_ROOT):
     out = Path(cfg['output'])
     out.mkdir(parents=True)
     smoke_default = cfg['mode'] == 'smoke' and not (cfg['model'] or cfg['resume']
-                                                        or cfg['init_full'] or cfg['init_adapter'])
+                                                        or cfg['init_full'])
     record = dict(settings=cfg, model=MODEL_ID if smoke_default else cfg['model'],
                   revision=MODEL_REVISION if smoke_default else cfg['revision'])
 
@@ -477,10 +456,8 @@ def run(cfg, kaggle_root=KAGGLE_ROOT):
                 model = ['--model', identity['model']]
                 if identity['revision']:
                     model += ['--revision', identity['revision']]
-                target = (['--full-run', out / 'train'] if cfg['method'] == 'full'
-                          else ['--adapter', out / 'train/adapter'])
                 execute([python, '-m', 'evaluation.sft', *model, '--device', 'cuda',
-                         *target, '--output', out / 'eval'], env)
+                         '--full-run', out / 'train', '--output', out / 'eval'], env)
                 if not (out / 'eval/summary.json').is_file():
                     raise RuntimeError('Evaluation did not write a summary')
             mark('done', 'complete', training=summary)

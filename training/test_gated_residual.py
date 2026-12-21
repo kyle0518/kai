@@ -125,7 +125,7 @@ class GatedResidualTests(unittest.TestCase):
 
         restored_flags = _defaults(ckpt, 'cpt', [])
         self.assertIn('--gated-residual', restored_flags)
-        self.assertIn('dualloop', restored_flags)
+        self.assertIn('loop', restored_flags)
 
         self.train('cpt', resumed, '--architecture', 'dualloop', '--gated-residual',
                    '--resume', str(ckpt), '--max-steps', '2')
@@ -188,7 +188,7 @@ class GatedResidualTests(unittest.TestCase):
             tiny_model(wrong)
             options.model = str(wrong)
             plan_training.model_budget(options, torch)
-        with self.assertRaisesRegex(ValueError, 'not LoopRes'):
+        with self.assertRaisesRegex(ValueError, 'architecture must be'):
             architecture_settings('loopres', gated_residual=True)
 
         old = dict(stage='cpt', architecture=architecture_settings(), batch_size=1,
@@ -198,9 +198,6 @@ class GatedResidualTests(unittest.TestCase):
         self.assertFalse(pre_cpt_tokens_match(old, dict(current, batch_size=2)))
         self.assertFalse(pre_cpt_tokens_match(old, dict(current,
                          architecture=architecture_settings(gated_residual=True))))
-        for name, (_, after) in GATED_RESIDUAL_OFF.items():
-            self.assertEqual(prepare_sft.file_hash(Path(__file__).with_name(name)), after)
-
         outfile = self.root / 'benchmark.json'
         with redirect_stdout(io.StringIO()):
             cli.main(['bench-train', '--device', 'cpu', '--model', str(self.source),

@@ -31,7 +31,7 @@ kaggle kernels logs "$owner/lai-gpu-smoke"
 kaggle kernels output "$owner/lai-gpu-smoke" -p runs/kaggle/gpu-smoke-output
 ```
 
-下載後確認 `lai-gpu-smoke/train/summary.json` 的 `step=1`、有限驗證 loss 和 `format=lai-full-text-v1`，並保留 `train/checkpoint.pt`。在 `train/run.json` 檢查 `signature.method=full`、訓練參數量等於總參數量，`hardware.partitions` 應列出兩張卡；`train/metrics.jsonl` 會逐卡記錄 PyTorch 峰值。Kaggle 的 `NvidiaTeslaT4` 提供兩卡；上面明確加 `--split-model`，才會用單程序分層，不會用 DDP 複製模型。單張 T4 放不下本設定，不會退回 adapter。有單卡 L4 配額可把 build 和 push 的 `--accelerator` 都改成 `NvidiaL4`，並在 build 拿掉 `--split-model`，不要只在提交時換成不同類型的硬體。
+下載後確認 `lai-gpu-smoke/train/summary.json` 的 `step=1`、有限驗證 loss 和 `format=lai-full-text-v1`，並保留 `train/checkpoint.pt`。在 `train/run.json` 檢查 `signature.method=full`、訓練參數量等於總參數量，`hardware.partitions` 應列出兩張卡；`train/metrics.jsonl` 會逐卡記錄 PyTorch 峰值。Kaggle 的 `NvidiaTeslaT4` 提供兩卡；上面明確加 `--split-model`，才會用單程序分層，不會用 DDP 複製模型。單張 T4 放不下本設定，顯存不足會直接報錯。有單卡 L4 配額可把 build 和 push 的 `--accelerator` 都改成 `NvidiaL4`，並在 build 拿掉 `--split-model`，不要只在提交時換成不同類型的硬體。
 
 <a id="tpu"></a>
 ## 2. TPU：先驗證硬體，再做 Qwen3.5-2B 全量訓練
@@ -56,7 +56,7 @@ cat runs/out-probe/lai-tpu-probe/probe.json
 
 ```bash
 python3 -m training.kaggle_cli build --kernel "$owner/lai-tpu-smoke" \
-  --device tpu --accelerator "$accel" --mode smoke --stage sft --method full \
+  --device tpu --accelerator "$accel" --mode smoke --stage sft \
   --architecture dense --output runs/tpu-smoke
 kaggle kernels push -p runs/tpu-smoke --accelerator "$accel"
 kaggle kernels status "$owner/lai-tpu-smoke"
@@ -65,7 +65,7 @@ cat runs/out-smoke/lai-tpu-smoke/train/summary.json
 cat runs/out-smoke/lai-tpu-smoke/train/run.json
 ```
 
-確認 `step=1`、loss 有限、`signature.method=full`，`hardware.trainable_parameters=hardware.total_parameters`、`compute_dtype=bfloat16`、`optimizer_device=cpu`，並確認 `train/checkpoint.pt` 可下載。做正式 CPT、SFT、RL、QAT 時沿用[下方各段指令](#stages)，每次 build 加 `--device tpu --accelerator "$accel"`，push 指定同一 accelerator。TPU 新訓練使用 Dense，後續階段用 `--from-kernel` 繼承；LoopRes、MoE 不支援 TPU。配對評估請另用 CPU／CUDA 讀取 `train/`，TPU build 不接受 `--evaluate`。
+確認 `step=1`、loss 有限、`signature.method=full`，`hardware.trainable_parameters=hardware.total_parameters`、`compute_dtype=bfloat16`、`optimizer_device=cpu`，並確認 `train/checkpoint.pt` 可下載。做正式 CPT、SFT、RL、QAT 時沿用[下方各段指令](#stages)，每次 build 加 `--device tpu --accelerator "$accel"`，push 指定同一 accelerator。TPU 新訓練使用 Dense，後續階段用 `--from-kernel` 繼承；Loop、Gated Residual、PLE 不支援 TPU。配對評估請另用 CPU／CUDA 讀取 `train/`，TPU build 不接受 `--evaluate`。
 
 **目前是單晶片，不是八晶片分散式。** [TorchTPU](https://docs.cloud.google.com/tpu/docs/pytorch-on-tpu) 晶片執行 BF16 的全部權重與梯度；主機 RAM 保留 FP32 權重，以 Adafactor 更新後再同步回晶片。1.88B 參數僅 BF16 權重＋梯度約 **7.01 GiB HBM**；主機 FP32 權重＋梯度約 **14.02 GiB RAM**，另須預留 activation、optimizer、載入與 checkpoint 的空間。不是把八顆 HBM 合併；每次更新來回傳整份梯度／權重，速度需實測。RL 使用無 KV cache 的分桶生成，QAT 在主機計算 Q4_0 權重；兩者都可能比 GPU 慢。完整模型和真實 Kaggle TPU 尚未在本 repo 驗證，開長訓前先用自己的序列長度試短跑。失敗時執行 `kaggle kernels logs "$owner/lai-tpu-smoke"` 查第一個錯誤；不要把裝置不可用或缺少算子當成通過。
 
@@ -113,33 +113,21 @@ kaggle kernels push -p runs/kaggle/gpu-train-v2 --accelerator NvidiaTeslaT4
 - 找不到資料先查 Dataset 狀態、掛載及帳號權限。序列太長先做[分詞預檢](sft-data-eval.md#2-準備正式教材)。缺裝置、網路或套件時先修第一個錯誤，不直接開長跑。
 
 
-## 4. LoopRes 和 MoE
+<a id="4-loop"></a>
+## 4. Loop 與 N-gram PLE
 
-第一段預設 Dense。要用 [LoopRes](training-stages.zh-TW.md#loop)，在 CPT 或直接 SFT 選 `--architecture loopres`，CUDA 可用一張卡；Kaggle T4 ×2 用 `--split-model` 把一份模型分在兩卡，不要用 `--nproc 2`。SFT 可透過 `--from-kernel` 讀取 LoopRes CPT；RL、QAT、量化匯出暫不支援。MoE 是另一路 adapter SFT。
+`--architecture loop` 在第一段 CPT 或直接 SFT 選用。用 L4 或雙 T4 的序列 MP 跑一個更新，先驗證 loss 有限、權重可重載，再安排正式訓練。SFT 可用 `--from-kernel` 承接同一份 CPT 權重。
 
 ```bash
 owner=YOUR_KAGGLE_USERNAME
-python3 -m training.kaggle_cli build \
-  --kernel "$owner/lai-loopres-smoke" --device cuda --accelerator NvidiaL4 \
-  --architecture loopres --model Qwen/Qwen3.5-2B \
-  --output runs/kaggle/loopres-smoke
-kaggle kernels push -p runs/kaggle/loopres-smoke --accelerator NvidiaL4
-
-# 若只有 T4 ×2，將 build 和 push 的硬體都改為 NvidiaTeslaT4，build 加 --split-model。
-python3 -m training.kaggle_cli build --mode smoke --stage cpt --method full \
-  --kernel "$owner/lai-loopres-t4-smoke" --device cuda --accelerator NvidiaTeslaT4 \
-  --architecture loopres --split-model --model Qwen/Qwen3.5-2B \
-  --output runs/kaggle/loopres-t4-smoke
-kaggle kernels push -p runs/kaggle/loopres-t4-smoke --accelerator NvidiaTeslaT4
-
-python3 -m training.kaggle_cli build \
-  --kernel "$owner/lai-moe-smoke" --device cuda \
-  --method rslora --architecture moe --architecture-layers 11 --moe-experts 2 \
-  --output runs/kaggle/moe-smoke
-kaggle kernels push -p runs/kaggle/moe-smoke --accelerator NvidiaTeslaT4
+python3 -m training.kaggle_cli build --mode smoke --stage cpt \
+  --kernel "$owner/lai-loop-t4-smoke" --device cuda --accelerator NvidiaTeslaT4 \
+  --architecture loop --parallelism mp --ple --model Qwen/Qwen3.5-2B \
+  --output runs/kaggle/loop-t4-smoke
+kaggle kernels push -p runs/kaggle/loop-t4-smoke --accelerator NvidiaTeslaT4
 ```
 
-打包前檢查 GPU 配額與 `lai-plan.json`，想先登記可用 `--no-run`。保留整份 `train/`。LoopRes `--evaluate` 只做未量化評估，預設使用生成快取。MoE 不需要 router 人工標籤；訓練資料留兩種以上任務和獨立驗證家族。
+`--ple` 可省略；開啟時預設接第 1、3、5 組，保留整份 `train/` 以供續跑。Gated Residual 和多 token 預測的獨立指令在[架構對照](architecture-lab.zh-TW.md)與 [MTP](mtp.zh-TW.md)。Loop 只接全參數 CPT／SFT 與未量化評估，不接 TPU、RL、QAT 或標準 GGUF 匯出。
 
 <a id="stages"></a>
 
@@ -158,7 +146,7 @@ kaggle kernels push -p runs/kaggle/moe-smoke --accelerator NvidiaTeslaT4
 - **跨階段**：`--from-kernel OWNER/SLUG` 掛載前一個 Notebook，支援 `/kaggle/input/SLUG` 和 `/kaggle/input/notebooks/OWNER/SLUG`，在其中尋找含 `checkpoint.pt` 的 `SLUG/train` 或 `train`。找不到、找到兩份、有自訂 `--working-output`，請改用下方的顯式路徑。要保留同層 `run.json` 和 `summary.json`，不能只帶 checkpoint 檔。
 - **同階段續跑**：仍要提供原始輸入及前一階段的起始權重，再加 `--kernel-source OWNER/PARTIAL --resume /kaggle/input/.../checkpoint.pt`。checkpoint 比對來源檔案雜湊和資料版本。RL 額外記錄已嘗試題組數；若上一輪已跑完，需增加 `--epochs` 或 `--max-steps` 絕對上限。只使用自己信任的 checkpoint。
 - **驗收**：RL 看 `validation_before/after.exact`、`policy_tokens_this_run` 和跳過組數；沒有混合得分組，會停止並留 `no_signal` 摘要。其他三段看 `validation_loss_before/after` 與監督 token。`--evaluate` 是浮點模型的短診斷，不等於正式 GGUF 的評測。
-- **裝置**：四段支援 CUDA 或單晶片 TPU 全量訓練；RL 一次一題，串行取樣。區分 `--init-full`（讀全量 run 目錄）、`--resume`（同階段 checkpoint 檔）和 `--method rslora --init-adapter`（獨立的舊版 adapter 支線）；不可混搭。
+- **裝置**：四段支援 CUDA 或單晶片 TPU 全量訓練；RL 一次一題，串行取樣。區分 `--init-full`（讀全量 run 目錄）、`--resume`（同階段 checkpoint 檔）；兩者不可混用。
 
 ```bash
 # 當預設掛載路徑不合時用這組。路徑換成你 Notebook 看見的實際目錄。

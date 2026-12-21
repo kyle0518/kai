@@ -27,7 +27,7 @@ class BackendOptions(unittest.TestCase):
         self.assertEqual(effective.attention_backend, 'sdpa')
 
 
-@unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers', 'peft')),
+@unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers')),
                      'requires training dependencies')
 class AttentionTests(unittest.TestCase):
     def setUp(self):

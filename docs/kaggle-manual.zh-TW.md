@@ -10,11 +10,11 @@ Lai 是一套可重現的研究訓練流程，目標是改善小型語言模型�
 - **先跑通流程**：從 [雙 T4 單步檢查](#start) 開始；若只想看成品部署，跳到 [CPU 推論](#cpu)。
 - **做研究比較**：以 dense 為基準，選配 [Loop Transformer](#loop)，固定資料切分並比較品質、耗時和記憶體。
 
-**預設全量訓練 [Qwen3.5-2B 指令版](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc) 的文字模型。** 1,881,825,088 個參數全部更新，包括共用的詞嵌入／輸出頭、18 層 Gated DeltaNet、6 層完整注意力、MLP 與正規化。不是 LoRA，也不訓練視覺分支或 MTP。
+**預設全量訓練 [Qwen3.5-2B 指令版](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc) 的文字模型。** 1,881,825,088 個參數全部更新，包括共用的詞嵌入／輸出頭、18 層 Gated DeltaNet、6 層完整注意力、MLP 與正規化。不訓練視覺分支；MTP 要用旗標另外啟用。
 
 **本頁主線：** [Kaggle 雙 T4 單步](#start) → [繁中 CPT](#cpt) → [SFT](#sft) → [RL](#rl) → [QAT](#qat) → [量化部署](#cpu)
 
-[LoopRes](#loop) 另走 CUDA 的全量 CPT/SFT 與未量化評估，不接本手冊的 Dense TPU、RL、QAT 或量化部署範例。
+[Loop](#loop) 走 CUDA 全參數 CPT/SFT 與未量化評估，不接本手冊的 Dense TPU、RL、QAT 或量化部署範例。
 
 | 要改善什麼 | 準備什麼 | 通過才往下走 |
 |---|---|---|
@@ -58,7 +58,7 @@ echo "U=$(python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/
 ```bash
 source ~/.lai.env   # U：你的 Kaggle 帳號
 python3 -m training.kaggle_cli build --kernel "$U/lai-sft-check" --split-model \
-  --method full --output runs/smoke
+  --output runs/smoke
 kaggle kernels push -p runs/smoke --accelerator NvidiaTeslaT4
 kaggle kernels status "$U/lai-sft-check"
 kaggle kernels output "$U/lai-sft-check" -p runs/download
@@ -77,7 +77,7 @@ cat runs/download/lai-sft-check/train/run.json
 source ~/.lai.env   # U：你的 Kaggle 帳號
 python3 -m training.kaggle_cli build --kernel "$U/lai-sft-real" --mode train --stage sft --split-model \
   --model Qwen/Qwen3.5-2B \
-  --method full \
+  \
   --from-dataset "$U/lai-sft-dialogues" --max-length 1024 --gradient-accumulation 16 \
   --max-steps 2 --save-every 1 --output runs/real
 kaggle kernels push -p runs/real --accelerator NvidiaTeslaT4 -t 3600
@@ -92,7 +92,7 @@ ls -lh runs/download/lai-sft-real/train/checkpoint.pt
 3. `supervised_tokens_per_second` 是更新期間的吞吐量。估算正式時程時，另計模型載入、驗證、存檔及下載時間。
 4. 下載回來的 checkpoint 能當 `--resume` 的輸入，中斷後才接得回去。
 
-每段的 `train/checkpoint.pt` 含全量 FP32 參數、optimizer 和續跑狀態，約 **7 GiB**。原子替換時暫時需要兩份空間。保留同層 `run.json`、`summary.json`，只讀自己信任的產物。GPU 不夠會報錯，不會偷偷切換 LoRA。
+每段的 `train/checkpoint.pt` 含全量 FP32 參數、optimizer 和續跑狀態，約 **7 GiB**。原子替換時暫時需要兩份空間。保留同層 `run.json`、`summary.json`，只讀自己信任的產物。GPU 不夠會報錯，不會切換到不同的訓練方式。
 
 **改用 Kaggle TPU？** 先跑不下載 2B 的微型 probe，通過後才跑正式模型。CPT／SFT／RL／QAT 可做全量 Dense；目前只用一顆 TPU，主機保存 FP32 權重，**不是八晶片並行**。以下 build 不耗配額，實際 push 與驗收見 [TPU 兩步教學](./kaggle-cli.md#tpu)。
 
@@ -295,7 +295,7 @@ kaggle datasets create -p runs/upload-sft -t
 kaggle datasets status "$U/lai-sft-dialogues"
 ```
 
-**資料集就緒後送訓。** 以下是與上段 Dense CPT 相接的 SFT。LoopRes CUDA 設定見 [LoopRes 章節](#loop)。
+**資料集就緒後送訓。** 以下是與上段 Dense CPT 相接的 SFT。Loop CUDA 設定見 [Loop 章節](#loop)。
 
 ```bash
 python3 -m training.kaggle_cli build --stage sft --mode train --kernel "$U/lai-sft" --split-model \
@@ -480,55 +480,21 @@ python3 -m evaluation.runner --gguf "runs/cpu-$JOB/lai-q4_0.gguf" \
 - 全量浮點版先跑 `python3 -m evaluation.sft --device cpu --profile quick --full-run "$RUN" --output "runs/review-$JOB"`
 - 人工標記後再 `python3 -m evaluation.sft --report-only --output "runs/review-$JOB"`
 - 這個分數不是 GGUF 分數；在 CPU 成品上重驗繁中用語、事實與多輪更正。額外記錄長提示的首字延遲與每秒可見中文字，避免出現 tokens/s 看似很快、實際還要等很久的情況。
-- [雙核 ARM 的原版 2B Q4_K_M 基準](./baseline.md)是單機實測參考（8.53 tokens/s、熱首字 4.46 秒、峰值 2.85 GiB），**不是 Lai 2B 或 LoopRes 的成績**。
+- [雙核 ARM 的原版 2B Q4_K_M 基準](./baseline.md)是單機實測參考（8.53 tokens/s、熱首字 4.46 秒、峰值 2.85 GiB），**不是 Lai 2B 或 Loop 的成績**。
 
 </details>
 
 <a id="05-架構變更研究選配"></a>
 <a id="loop"></a>
-## 量測 Dense 和 LoopRes 的生成速度
+## 量測 Dense 和 Loop 的生成速度
 
-不必訓練或準備語料。在 Kaggle Notebook 開 GPU 後，依照[生成測速步驟](forward-speed.zh-TW.md)執行。
+用 `./lai bench-generate --architecture loop --device cuda`，實際量首 token 與逐 token 生成。見[Kaggle 測速指引](forward-speed.zh-TW.md)。
 
-## LoopRes：跨輪殘差注意力
+## Loop 與 PLE
 
-`--architecture loopres` 使用前 6／中 12／後 6；中間第 6–17 層共用權重跑三次，每輪讀取前段及上一輪數值。用 [Kaggle CLI 的單卡與雙卡分層範例](./kaggle-cli.md#4-loopres-和-moe) 打包。若先做 CPT，後續 SFT 用 `--from-kernel` 繼承相同架構；直接做 SFT 則選 `--architecture loopres`，使用固定版 Qwen3.5-2B 指令模型。
+Loop 讓 L8–L11 與 L12–L15 各跑兩輪，每次主模型前向共 32 次層執行。Kaggle 雙卡可參考[序列 MP 打包範例](kaggle-cli.md#4-loop)。先做 CPT 時，可用 `--from-kernel` 在 SFT 階段承接；同階段續跑則用 `--resume`。
 
-先驗證 `checkpoint.pt` 可重載、生成能正常結束，並評估未見繁中多輪問題。LoopRes 目前只接 CPT、SFT 和未量化評估，CUDA 支援雙卡分層，但不支援 TPU、RL、QAT 或量化匯出。
-
-> **舊版對照**：`--method rslora` 或 `--method lora` 才走 adapter；Top-1 MoE 和下方局部編輯只支援對應的 adapter 實驗，不能接在全量主線上。TPU 全量路徑與舊版 rsLoRA SFT 是不同模式，詳見 [TPU 教學](./kaggle-cli.md#tpu)。
-
-<a id="edit"></a>
-## 研究選配 · 權重編輯
-
-**目的**：只修正一類正常問題的誤拒或穩定的事實錯誤，避免改動無關能力。像每日庫存這種常變的事實，交給查詢工具，不用改權重。
-
-<details>
-<summary>準備資料、編輯、驗收</summary>
-
-**輸入是能重現錯誤的 dense SFT 或 RL adapter。**兩份 JSONL 都沿用 02 的對話格式。**修正集**放已核對的正常回答及不同說法；**保留集**放模型原本答對、與修正目標無關的題目，各至少兩個獨立家族，每份最多 128 筆。另留完全沒用來選層或調參的題目做人評。
-
-```json
-{"family_id":"library-a","messages":[{"role":"user","content":"海角社區閱覽室星期一有開嗎？"},{"role":"assistant","content":"海角社區閱覽室週一休館。"}]}
-```
-
-```bash
-for d in fixes retain; do
-  python3 -m training.prepare_sft --input "private/$d.jsonl" \
-    --reviewed --validation-fraction 0.25 --output "data/$d"
-done
-python3 -m training.edit --init-adapter runs/sft/adapter --layer 15 \
-  --data data/fixes --retain data/retain --steps 8 --max-relative-change 0.05 \
-  --output runs/edit-15
-```
-
-1. `--layer 15` 是零起算的候選，不是宣稱最佳。只更新該層輸出投影的 LoRA B，固定其他權重。從保留集訓練部分估計需保護的低維方向，將每次改動投影到其正交補空間，預設改動量不超過原 B 矩陣範數的 5%。
-2. 讀 `summary.json`：修正集驗證 NLL 要降低，保留集增加不能超過 0.01。再暫時撤下本次增量，`validation_ablated` 必須重現編輯前的結果。任何一項失敗都不輸出 adapter；通過才可把 `runs/edit-15/adapter` 交給 QAT 或匯出器。
-3. 用 `python3 -m evaluation.sft --device cuda --profile quick --adapter runs/edit-15/adapter --output runs/review-edit` 重跑，另比父版與編輯版的逐題輸出。NLL 是初篩，不代表已答對或完全無副作用。若有退步，直接換回未修改的父版。
-
-**與 abliteration 的差異**：這裡消融的是這一次局部編輯的增量，檢查效應可否逆轉；不是全模型移除拒答方向。正常題誤拒、資訊不足時亂猜及不當回覆要分開計分，不能用總拒答率代替品質。
-
-</details>
+`--ple` 預設在第 1、3、5 組寫回詞組向量，第三組只在 Loop 的兩輪融合後寫回一次。這個分支目前評估不走生成快取。詳見[架構與 PLE 指引](architecture-lab.zh-TW.md)。
 
 ## 資料、權重與授權
 

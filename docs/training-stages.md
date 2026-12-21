@@ -4,7 +4,7 @@
 
 Run these commands from the checkout. Keep data and training outputs on persistent storage.
 
-For a fresh run, use the command from `./lai plan` or pass `--model` directly. The recommended start is the Qwen3.5-2B instruction model. Lai automatically pins both built-in Qwen3.5-2B models (Instruct and Base), so omit `--revision` unless you want another revision. Other Hub models require a commit, tag or branch that Lai resolves to a commit. For local weights, Lai records the path and file hashes. `--resume`, `--init-full` and `--init-adapter` recover the recorded model identity and reject a different model or revision. A movable branch name in an old record is not evidence of the original commit.
+For a fresh run, use the command from `./lai plan` or pass `--model` directly. The recommended start is the Qwen3.5-2B instruction model. Lai automatically pins both built-in Qwen3.5-2B models (Instruct and Base), so omit `--revision` unless you want another revision. Other Hub models require a commit, tag or branch that Lai resolves to a commit. For local weights, Lai records the path and file hashes. `--resume` and `--init-full` recover the recorded model identity and reject a different model or revision. A movable branch name in an old record is not evidence of the original commit.
 
 <a id="cpt"></a>
 ## 01 · Continued pretraining (CPT): Taiwan Traditional Chinese text
@@ -83,12 +83,11 @@ Train first, then choose the quantization recipe and deployment format. The comm
 ./lai export --full-run "$D/runs/sft" --llama-dir /path/to/llama.cpp --output "$D/runs/gguf" --bench
 ```
 
-Export the QAT and parent checkpoints using **the same quantization recipe**. See [paired evaluation and CPU acceptance](stages/04-evaluation.md) and the [llama.cpp build guide](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md). These CPU tools are not required for GPU training. The GGUF path applies to supported models, not LoopRes.
+Export the QAT and parent checkpoints using **the same quantization recipe**. See [paired evaluation and CPU acceptance](stages/04-evaluation.md) and the [llama.cpp build guide](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md). These CPU tools are not required for GPU training. RL, QAT and stock GGUF export require a compatible Dense checkpoint without experimental residual/PLE changes.
 
 <a id="loop"></a>
-**DualLoop (default planner):** See [DualLoop training, evaluation and speed](dual-loop.md).
+## Dense and Loop
 
-**Loop Transformer (LoopRes):** Use `--architecture loopres` in the first stage, then `--init-full` to inherit it in SFT. Layers 6–17 share weights across three passes. Train and evaluate it without quantization first. LoopRes does not currently support RL or quantized export. [LoopRes training commands](../README.md#loop) · [Architecture guide](architecture-lab.md)
+Choose `--architecture dense` for the stock control or `--architecture loop` for the two independent repeated groups. Use `--init-full` to transfer weights into SFT. See [Loop training and speed](dual-loop.md) and [Gated Residual, PLE and MTP comparisons](architecture-lab.md).
 
-<a id="edit"></a>
-**Further reading:** [Local adapter editing](kaggle-quick-reference.md#edit) · [Development roadmap](../ROADMAP.en.md) · [Optional Kaggle workflow](kaggle-quick-reference.md). Use only material you created or have permission to train on. Do not commit private texts, weights or credentials. Third-party models and tools retain their licenses; this repository has no project-wide license grant.
+**Further reading:** [Roadmap](../ROADMAP.en.md) · [Optional Kaggle workflow](kaggle-quick-reference.md). Use only material you created or are authorized to train on. Do not commit private texts, weights or credentials.

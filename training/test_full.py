@@ -13,7 +13,7 @@ from . import full, prepare_sft, prepare_stage, qwen, sft
 from .test_sft import tiny_model
 
 
-@unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers', 'peft')), 'install training dependencies')
+@unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers')), 'install training dependencies')
 class FullTests(unittest.TestCase):
     def setUp(self):
         import torch
@@ -101,7 +101,7 @@ class FullTests(unittest.TestCase):
         self.train('cpt', 'two', '--max-steps', '2')
         self.train('cpt', 'resumed', '--resume', str(src / 'checkpoint.pt'), '--max-steps', '2')
         torch.testing.assert_close(self.load('resumed')['full'], self.load('two')['full'], rtol=0, atol=0)
-        with self.assertRaisesRegex(ValueError, 'Architecture mismatch'):
+        with self.assertRaises(SystemExit):
             self.train('sft', 'wrong', '--init-full', str(src), '--architecture', 'loopres')
         with (src / 'checkpoint.pt').open('ab') as f:
             f.write(b'changed')
@@ -117,7 +117,7 @@ class FullTests(unittest.TestCase):
         path.write_text(json.dumps(run))
         tok = qwen.load_tokenizer(str(self.model))
         from . import lineage
-        with self.assertRaisesRegex(ValueError, 'require their original Lai source'):
+        with self.assertRaisesRegex(ValueError, 'Invalid full run architecture'):
             full.inspect(folder, 'eval', str(self.model), None, tok, lineage.snapshot(str(self.model)))
 
     def test_sampled_rl_and_full_qat_inherit_dense(self):

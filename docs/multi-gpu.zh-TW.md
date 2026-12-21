@@ -2,7 +2,7 @@
 
 [首頁](../README.zh-TW.md) · [English](multi-gpu.md) · **繁體中文**
 
-[DualLoop](dual-loop.zh-TW.md) 讓每個四層核心和閘門留在同一張卡，支援專用分階段流水線。用 `lai bench-train` 在同一台機器比較序列 MP。
+[Loop](dual-loop.zh-TW.md) 讓每個四層核心和閘門留在同一張卡，支援專用分階段流水線。用 `lai bench-train` 在同一台機器比較序列 MP。
 
 
 Lai 預設只用第一張可見 GPU。就算環境看得到兩張或更多，也不會自動拆模型或開啟 DDP。用 `CUDA_VISIBLE_DEVICES` 挑卡，用下列參數選訓練模式。
@@ -27,7 +27,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
   --parallelism ddp --nproc 2 --gradient-accumulation 8
 ```
 
-- 分層與 DDP 不能同時用。LoopRes 的 CUDA 全量 CPT/SFT 也可雙卡分層；反覆執行的 12 層保持在同一張卡，切分點只在迴圈之外。分層支援全量 CPT、SFT、RL、QAT；DDP 支援 CPT、SFT、QAT，不支援 RL 和實驗性 MoE。有自己的 launcher 時可用 `torchrun --standalone --nproc-per-node=2 ./lai train cpt --model Qwen/Qwen3.5-2B --parallelism ddp …`，不要再加 `--nproc`。直接用 `torchrun` 時，若需另填 `--revision`，請給完整 commit SHA；`--nproc` 可在啟動各程序前統一解析標籤或分支。
+- 分層和 DDP 不能同時用。Loop 的兩個四層核心各自留在同一張卡，切分點在核心以外。自行用 `torchrun --standalone --nproc-per-node=2 ./lai train cpt --parallelism ddp …` 時不加 `--nproc`；若另指定 Hub 版本，請傳完整 commit SHA。
 - DDP 的每次更新批次是卡數 × 每卡 batch × 累積步數。上面用 2 卡各累積 8 次，對齊單卡累積 16 次。
 - 在 `run.json` 中，分層記錄為 `signature.placement=cuda-two-gpu-layer-split-v1`；DDP 記錄 `hardware.backend=nccl` 和 `signature.world_size`。`metrics.jsonl` 有每卡峰值；只有 rank 0 存 checkpoint。要精確續跑，保留原本的訓練模式和卡數。
 
@@ -52,7 +52,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 
 工具用實際監督 token 數除以各配置合成短測的每秒 token。CPT 每個下一 token 只計一次（含文件結尾）；SFT 只算答案和結束符，不算提示。若設定 `--max-steps`，會依正式訓練的種子與各配置的全域 batch 計算，所以同樣的更新上限可能處理不同 token 數。沒完成短測的配置不會估時。這是**權重更新時間**的粗估，不含準備、驗證、存檔及上傳。短測預設每次累積 2 個微批次，正式訓練預設 16；要讓兩邊一致可加 `--gradient-accumulation 16`，短測會更久，預設的計時上限也會放寬。真實語料只用於計數，不會拿來跑短測。
 
-預設從固定版 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc) 出發。Lai 內建其文字模型尺寸，可離線規劃；固定版 Base 的尺寸相同，也可離線規劃。其他相容的 Qwen3.5 Hub 模型若沒指定 `--revision`，規劃工具會查預設分支的最新 commit，只讀該版本的模型設定，並把完整 SHA 帶進建議指令。本機目錄不用填版本。工具只給**新開全量 CPT/SFT**的指令，不替舊 checkpoint、TPU 或 adapter 重新選模式。訓練時仍照常執行驗證。
+預設從固定版 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc) 出發。Lai 內建其文字模型尺寸，可離線規劃；固定版 Base 的尺寸相同，也可離線規劃。其他相容的 Qwen3.5 Hub 模型若沒指定 `--revision`，規劃工具會查預設分支的最新 commit，只讀該版本的模型設定，並把完整 SHA 帶進建議指令。本機目錄不用填版本。工具只給**新開全量 CPT/SFT**的指令，不替舊 checkpoint 或 TPU 重新選模式。訓練時仍照常執行驗證。
 
 ### 優化器怎麼選
 
@@ -74,11 +74,11 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B \
-  --architecture loopres --data data/cpt --output runs/fsdp2-01 \
+  --architecture loop --data data/cpt --output runs/fsdp2-01 \
   --parallelism fsdp2 --nproc 2 --optimizer adamw
 ```
 
-- 支援 Dense／LoopRes 全量 CPT、SFT。FSDP2 支援 AdamW（未指定時的預設）、Adafactor、Muon。顯卡都支援原生 BF16 時才用 BF16；不支援時 AdamW／Adafactor 用 FP32，CUDA Muon 則要求每張卡都支援原生 BF16。FSDP2 目前不提供未驗證跨卡 GradScaler 的 FP16 路徑。全量 CPT/SFT 可加[遞迴 MTP](mtp.zh-TW.md)。不能混用 `--parallelism mp` 或 `--time-limit`；可用 `--max-steps` 與 `--save-every` 控制步數和存檔頻率。
+- 支援 Dense／Loop 全量 CPT、SFT。FSDP2 支援 AdamW（未指定時的預設）、Adafactor、Muon。顯卡都支援原生 BF16 時才用 BF16；不支援時 AdamW／Adafactor 用 FP32，CUDA Muon 則要求每張卡都支援原生 BF16。FSDP2 目前不提供未驗證跨卡 GradScaler 的 FP16 路徑。全量 CPT/SFT 可加[遞迴 MTP](mtp.zh-TW.md)。不能混用 `--parallelism mp` 或 `--time-limit`；可用 `--max-steps` 與 `--save-every` 控制步數和存檔頻率。
 - 用 AdamW 時，若顯存仍不夠且主機 RAM 有餘裕，再加 `--fsdp-cpu-offload`。權重分片、梯度和優化器狀態會在主機與 GPU 間搬移，通常較慢。Kaggle T4 ×2 建議先用 `--parallelism mp`。
 - 啟動時會顯示模式。看 `run.json` 裡的 `hardware.distribution=fsdp2` 和 `hardware.sharded_parameters_per_rank`，再看 `metrics.jsonl` 的逐卡峰值。完整訓練會產生 `summary.json` 和 `checkpoint.pt`。匯集 checkpoint 也需要主機 RAM 和磁碟。
 - 同階段續訓要保留同一版程式、優化器、模式、卡數與 offload 設定。FSDP2 完成的全量 CPT 可用 `--init-full` 交給新的 SFT，只移轉權重。Kaggle notebook 可直接執行 `./lai`；自動產生的 Kaggle 工作尚不會加入 FSDP2 旗標。

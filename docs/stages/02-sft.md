@@ -25,7 +25,7 @@
 ## 2.2　為什麼這樣訓練
 
 1. **全量混合架構**。依[官方設定](https://huggingface.co/Qwen/Qwen3.5-2B/blob/15852e8c16360a2fea060d615a32b45270f8a8fc/config.json)，24 層中有 6 層完整注意力和 18 層 Gated DeltaNet。預設更新所有文字權重，含 MLP、正規化、詞嵌入和共享輸出頭。`trainable_parameters` 和 `total_parameters` 都應是 1,881,825,088。
-2. **LoopRes**。要增加推理深度，從第一段指定 `--architecture loopres`。接續 CPT 時由 `--init-full` 繼承。只做架構研究時才選這條全量訓練；adapter 實驗另行選擇 `--method rslora`。
+2. **Loop**：要增加推理深度，第一段用 `--architecture loop`，接續 CPT 時由 `--init-full` 繼承。
 3. **節省詞表投影**。位置 `len(prompt)-1` 負責預測回答首 token，之後一路到結束符。以每筆位置索引傳入 `logits_to_keep`，只投影回答位置和對齊用的 padding，不展開整段提示的 248,320 維 logits；padding 標籤為 `-100`。跨 micro-batch 的交叉熵先相加、再除以同一更新步的總監督 token 數，避免短答被放大。用完整 logits 手動位移的 CE 做等價測試。
 4. **顯存控制**。選用雙卡分層、activation checkpointing、禁用訓練快取，FP32 權重與梯度搭配 Adafactor。CUDA 在 Ampere 或更新架構用 BF16 autocast，較舊用 FP16 與動態 loss scaling；若 overflow 跳步，重試原批次。量測兩卡的 `peak_allocated_per_gpu`，不要把理論下限當峰值。詳見[雙卡配置](../training-decisions.md#memory)。
 
@@ -47,24 +47,24 @@ python3 -m training.train "${args[@]}" --device cuda --output runs/pilot-2 \
 
 # 完整一個 epoch：正式實驗應換成新審核過且已分組切分的資料。
 python3 -m training.train "${args[@]}" --model Qwen/Qwen3.5-2B --device cuda --output runs/sft-01 \
-  --method full --learning-rate 2e-4 --epochs 1 \
+  --learning-rate 2e-4 --epochs 1 \
   --max-length 512 --batch-size 1 --gradient-accumulation 16 --save-every 50
 python3 -m evaluation.sft --full-run runs/sft-01 --output runs/eval-01
 ```
 
 若要用同一份資料續跑，請保持 `--model`、精度、資料、template、seed、batch、累積步數、方法、架構和學習率一致；可增加 `--epochs` 或 `--max-steps`。例如 smoke 的 `--max-steps 1` 停在第 1 步，改 2 只會再更新一次。不同資料不能用 `--resume`，請看 [03 的權重銜接](03-post-training.md#start-post-training)。
 
-全量 TPU 使用 `--method full --device tpu`，只用一個裝置，先做單步、再做續跑；不把 8 顆晶片的 HBM 視為單機共享記憶體。若環境或 operator 不支援，保留錯誤和版本，改以新 GPU run 驗證，不把 CPU 跑通當成 TPU 成功。Kaggle 斷線前將輸出保存為**私人**版本；下一個 session 可從唯讀掛載路徑讀取 checkpoint，再寫新目錄。
+全量 TPU 使用 `--device tpu`，只用一個裝置，先做單步、再做續跑；不把 8 顆晶片的 HBM 視為單機共享記憶體。若環境或 operator 不支援，保留錯誤和版本，改以新 GPU run 驗證，不把 CPU 跑通當成 TPU 成功。Kaggle 斷線前將輸出保存為**私人**版本；下一個 session 可從唯讀掛載路徑讀取 checkpoint，再寫新目錄。
 
 | 產物 | 用途 |
 |---|---|
 | `run.json` | 模型與資料版本、模板摘要、訓練程式摘要、參數及硬體。 |
 | `metrics.jsonl` | 每次更新的 loss、梯度範數、有效監督 token、秒數、吞吐與 CUDA 峰值。首步可能含初始化，穩態另算。 |
 | `checkpoint.pt` | 每個儲存點原子替換，含最新完整步的全量權重、Adafactor、scaler 與實驗簽章。只讀自己可信的檔案。資料、模型、精度或更新設定改變需開新實驗。 |
-| `adapter/` | 僅在指定 LoRA 或 rsLoRA 時產生。PEFT safetensors、adapter 設定與 tokenizer；不含完整底模或 optimizer。換機評估要提供同一底模。 |
+
 | `summary.json` | 本次起迄步數、監督 token、更新前後驗證 CE。續跑的「前」是載入 checkpoint 後，不是原版 2B。 |
 
-[Loop](../training-stages.zh-TW.md#loop) 可直接用於全量訓練，MoE 只供另開 adapter 實驗。不指定架構時，這一章仍跑原本的 dense 微調；不可跨架構續跑 optimizer checkpoint。
+[Loop](../training-stages.zh-TW.md#loop) 可直接用於全參數訓練；不指定架構時使用 Dense。不可跨架構續跑 optimizer checkpoint。
 
 ## 2.4　決策次序
 

@@ -37,7 +37,7 @@ class DualLoopBackbone(CachelessBackbone):
         super().__init__(dense)
         if (len(self.layers) != 24
                 or list(self.config.layer_types) != (['linear_attention'] * 3 + ['full_attention']) * 6):
-            raise ValueError('DualLoop requires a 24-layer Qwen3.5-2B hybrid layout')
+            raise ValueError('Loop requires a 24-layer Qwen3.5-2B hybrid layout')
         self.schedule = (*range(8), *self.cores[0], *self.cores[0],
                          *self.cores[1], *self.cores[1], *range(16, 24))
         # Cache uses a different order than execution. Existing physical indices
@@ -82,43 +82,47 @@ class DualLoopBackbone(CachelessBackbone):
         legacy = kwargs.pop('past_key_values', None)
         if legacy is not None:
             if cache is not None:
-                raise ValueError('Specify only one DualLoop cache')
+                raise ValueError('Specify only one Loop cache')
             cache = legacy
         if kwargs.pop('output_attentions', False) or kwargs.pop('output_hidden_states', False):
-            raise ValueError('DualLoop does not expose per-visit attention or hidden-state dumps')
+            raise ValueError('Loop does not expose per-visit attention or hidden-state dumps')
         if cache is not None or use_cache:
+            if hasattr(self, 'lai_ple'):
+                raise ValueError('Loop with PLE requires use_cache=False')
             from transformers.cache_utils import DynamicCache
-            from .loop_cache import LoopResCache
+            from .loop_cache import DualLoopCache
 
             if self.training or torch.is_grad_enabled() or use_cache is False:
-                raise ValueError('DualLoop cached decoding requires eval mode and gradients disabled')
+                raise ValueError('Loop cached decoding requires eval mode and gradients disabled')
             if cache is None or (type(cache) is DynamicCache and not cache.offloading
                                  and not getattr(cache, '_is_user_defined', False)
                                  and not any(getattr(layer, 'is_initialized', False)
                                              or any(getattr(layer, 'has_previous_state', {}).values())
                                              for layer in cache.layers)):
-                cache = LoopResCache(self)
-            elif not isinstance(cache, LoopResCache) or cache.owner is not self._cache_owner:
-                raise ValueError('DualLoop requires a request-local cache from this model')
+                cache = DualLoopCache(self)
+            elif not isinstance(cache, DualLoopCache) or cache.owner is not self._cache_owner:
+                raise ValueError('Loop requires a request-local cache from this model')
         x, rotary, masks, positions = self.prepare_decoder(
             input_ids, attention_mask, position_ids, inputs_embeds, cache)
-        x = self._run_range(x, 0, len(self.layers), (rotary, masks, positions), kwargs, cache)
+        values = self._ple_values(input_ids, attention_mask, positions)
+        x = self._run_range(x, 0, len(self.layers), (rotary, masks, positions), kwargs, cache,
+                            ple_values=values)
         return BaseModelOutputWithPast(last_hidden_state=self.norm(x.to(self.norm.weight.device)), cache=cache)
 
     def pipeline_stage(self, x, start, end, state):
         # A split can be before, between or after the cores, never within one.
         if any(core[0] < cut <= core[-1] for core in self.cores for cut in (start, end)):
-            raise ValueError('DualLoop MP cannot split a recurrent core')
+            raise ValueError('Loop MP cannot split a recurrent core')
         return self._run_range(x, start, end, state, {}, None)
 
-    def _run_range(self, x, start, end, state, kwargs, cache):
+    def _run_range(self, x, start, end, state, kwargs, cache, *, ple_values=None):
         from .loop_cache import CacheOffset
 
         rotary, masks, positions = state
         contexts = {}
         kinds = self.config.layer_types
 
-        def stock(value, lo, hi, view):
+        def stock(value, lo, hi, view, *, read_ple=True):
             for index in range(lo, hi):
                 layer = self.layers[index]
                 target = getattr(self, '_lai_fsdp_device', layer.input_layernorm.weight.device)
@@ -131,6 +135,8 @@ class DualLoopBackbone(CachelessBackbone):
                 pos, attention, ids = contexts[target]
                 value = layer(value.to(target), position_embeddings=pos, attention_mask=attention[kinds[index]],
                               position_ids=ids, cache=view, use_cache=view is not None, **kwargs)
+                if read_ple:
+                    value = self._ple_after(value, index, ple_values)
             return value
 
         cursor = start
@@ -139,9 +145,10 @@ class DualLoopBackbone(CachelessBackbone):
             if not start <= lo < end:
                 continue
             x = stock(x, cursor, lo, cache)
-            first = stock(x, lo, hi, cache)
+            first = stock(x, lo, hi, cache, read_ple=False)
             offset = 24 + group * len(core) - lo
-            second = stock(first, lo, hi, CacheOffset(cache, offset) if cache is not None else None)
-            x = self.loop_gates[group](first, second)
+            second = stock(first, lo, hi, CacheOffset(cache, offset) if cache is not None else None,
+                           read_ple=False)
+            x = self._ple_after(self.loop_gates[group](first, second), hi - 1, ple_values)
             cursor = hi
         return stock(x, cursor, end, cache)

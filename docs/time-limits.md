@@ -46,6 +46,6 @@ hf auth login
   --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
 ```
 
-Use a new output directory. Lai pins the repo's current commit, downloads the checkpoint for the requested stage, and restores the recorded base model, architecture, optimizer and step. By default the next backup updates the same repo. The step limit is cumulative. If the original run has a parent, pass the same `--init-full` or `--init-adapter`. Choose a compatible device and DDP setup and repeat any custom settings not recorded in the checkpoint. Add a new `--time-limit` if needed, or `--no-hf-upload` to skip publishing.
+Use a new output directory. Lai pins the repo's current commit, downloads the checkpoint for the requested stage, and restores the recorded base model, architecture, optimizer and step. By default the next backup updates the same repo. The step limit is cumulative. If the original run has a parent, pass the same `--init-full`. Choose a compatible device and DDP setup and repeat any custom settings not recorded in the checkpoint. Add a new `--time-limit` if needed, or `--no-hf-upload` to skip publishing.
 
 To restore an older version, use the receipt's repo, path and commit: `hf download OWNER/REPO CHECKPOINT_PATH --revision COMMIT --local-dir restored`, then pass its local path to `--resume`. Use the code revision that produced the checkpoint. The current CLI does not discover backups outside the current namespace. Keep the backup repo private and use only trusted checkpoints. Lai does not upload training data or Git source.

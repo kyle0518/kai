@@ -12,18 +12,10 @@ def wrap(model, device, group, dtype, offload):
         options['offload_policy'] = CPUOffloadPolicy()
     decoder = model.model
     decoder._lai_fsdp_device = device
-    core = set(getattr(decoder, 'core', ()))
-    for index, layer in enumerate(decoder.layers):
-        if index not in core:
-            fully_shard(layer, **options)
-        else:
-            # LoopRes bypasses the decoder layer's forward. These are the two
-            # real module calls per visit, so collectives follow the actual graph.
-            fully_shard(layer.mlp, **options)
-            attention = layer.linear_attn if layer.block_type == 'linear_attention' else layer.self_attn
-            fully_shard(attention, **options)
-    # The root owns the tied token embedding and LM head, the residual queries,
-    # and the core norms. Never shard the two aliases in separate groups.
+    for layer in decoder.layers:
+        fully_shard(layer, **options)
+    # The root owns the tied token embedding and LM head. Never shard
+    # the two aliases in separate groups.
     fully_shard(model, **options)
     if model.config.tie_word_embeddings and model.lm_head.weight is not decoder.embed_tokens.weight:
         raise RuntimeError('FSDP2 lost Qwen input/output weight tying')

@@ -2,7 +2,7 @@
 
 [總表](../../ROADMAP.md) · [下一階段：SFT](02-sft.md) · [既有正文 v2](../corpus-1b-v2.md)
 
-**2B 指令版 CPT 已有內建入口**：先用 `python3 -m training.prepare_stage cpt` 審核原始正文，再用 `python3 -m training.cpt` 或 Kaggle `--stage cpt` 做全量更新；研究 LoopRes 時第一段加 `--architecture loopres`，SFT 用 `--init-full runs/cpt` 接續。完整命令、欄位與驗收見 [01 CPT](../training-stages.zh-TW.md#cpt)。不需要重建十億正文 tokens 的資料，也不會讀取以下歷史 `.u32` 成品。下面另列 Base 模型的獨立研究流程，不是這條指令版全量主線。
+**2B 指令版 CPT 已有內建入口**：先用 `python3 -m training.prepare_stage cpt` 審核原始正文，再用 `python3 -m training.cpt` 或 Kaggle `--stage cpt` 做全量更新；研究 Loop 時第一段加 `--architecture loop`，SFT 用 `--init-full runs/cpt` 接續。完整命令、欄位與驗收見 [01 CPT](../training-stages.zh-TW.md#cpt)。不需要重建十億正文 tokens 的資料，也不會讀取以下歷史 `.u32` 成品。下面另列 Base 模型的獨立研究流程，不是這條指令版全量主線。
 
 ## 入口與目前狀態
 
@@ -18,11 +18,11 @@
 
 ## 選配：外接 2B-Base 續訓後交接到 SFT
 
-以下是外接正文續訓的舊流程，和 Lai 內建的 [LoopRes 訓練](../../README.zh-TW.md#loop) 分開。內建流程可讀取文中這個固定 revision 的 Base；會使用原模板的回合 EOS，而 CPT 仍用正文 EOS 切分。若要跑外接研究組 B1/B2，請在 GPU 環境以 [Transformers Causal LM／Trainer](https://huggingface.co/docs/transformers/en/tasks/language_modeling) 為入口，另外準備正文訓練腳本和分組資料：
+以下是外接正文續訓的舊流程，和 Lai 內建的 [Loop 訓練](../../README.zh-TW.md#loop) 分開。內建流程可讀取文中這個固定 revision 的 Base；會使用原模板的回合 EOS，而 CPT 仍用正文 EOS 切分。若要跑外接研究組 B1/B2，請在 GPU 環境以 [Transformers Causal LM／Trainer](https://huggingface.co/docs/transformers/en/tasks/language_modeling) 為入口，另外準備正文訓練腳本和分組資料：
 
 1. 使用 [Qwen3.5-2B-Base 固定快照](https://huggingface.co/Qwen/Qwen3.5-2B-Base/tree/b1485b2fa6dfa1287294f269f5fb618e03d52d7c)。正文 loader 可沿用本 repo 的 `training.qwen.load_model(model, revision, dtype=...)` 取文字權重；分詞用 `AutoTokenizer.from_pretrained(model, revision=..., trust_remote_code=False)`，不是 SFT 的 `load_tokenizer`。Base 的[原始 tokenizer 設定](https://huggingface.co/Qwen/Qwen3.5-2B-Base/blob/b1485b2fa6dfa1287294f269f5fb618e03d52d7c/tokenizer_config.json)以 `<|endoftext|>` 結束正文，SFT 以 `<|im_end|>` 結束助理回合，兩者不能混用。
 2. 用已審核、分割的正文重新分詞，先以單篇切片準備 `input_ids`、`attention_mask` 和 `labels`。在 padding 位置用 `-100`，不要把真實文件末尾的 EOS 一起遮掉；若 PAD 和 EOS 共用 ID，要按 attention mask 判斷。Trainer 的首次驗證設定 `max_steps=1`，核對 next-token loss 有限、存檔重載可復現，再開始下方 0.25M token 小實驗。不要把對話 SFT 的末輪遮罩套到正文。
-3. 交接時另存可獨立載入的 safetensors 權重與設定（正文 LoRA 要先合併到**同一 Base**並做等價性驗證）。保留同一詞表及 token IDs，為 **SFT 專用的副本**設定官方相容模板，把 `tokenizer.eos_token` 設為已存在的 `<|im_end|>`，再以 `tokenizer.save_pretrained(...)` 存進該副本。不要覆蓋正文 checkpoint，也不要從指令版拷貝模型設定檔。如果詞表、模板或權重有缺漏，停止並回頭修正。
+3. 交接時另存可獨立載入的 safetensors 權重與設定。保留同一詞表及 token IDs，為 **SFT 專用的副本**設定官方相容模板，把 `tokenizer.eos_token` 設為已存在的 `<|im_end|>`，再以 `tokenizer.save_pretrained(...)` 存進該副本。不要覆蓋正文 checkpoint，也不要從指令版拷貝模型設定檔。如果詞表、模板或權重有缺漏，停止並回頭修正。
 
 以已準備 [02 的對話資料](02-sft.md) 和剛匯出的本機副本實跑交接預檢：
 
@@ -64,9 +64,9 @@ python3 -m training.audit --v2 --count 3000
 
 以下是建議的**起始實驗**，不是官方最佳參數，也不是 `training.train` 的正文模式。這組 Base 研究請用外部 causal-LM 入口，對正文有效位置做 next-token loss；不套對話遮罩。兩篇文章間加 EOS 仍不會隔離注意力；首輪使用單文件切片與 padding mask，確認跨文件遮罩有測試後才啟用 packing。
 
-- **資源試跑**：單裝置先測 context 512、micro-batch 1、累積 8 次；量測熱身後至少 30 個更新，記錄有效 tokens/s、峰值記憶體、編譯時間、儲存和還原耗時。先試可回退的低秩文本 adapter，不在未知記憶體上預承諾全參數訓練。若合併 adapter，再次核對同精度合併前後 logits，留一份未合併版本。
+- **資源試跑**：單裝置先測 context 512、micro-batch 1、累積 8 次；量測熱身後至少 30 個更新，記錄有效 tokens/s、峰值記憶體、編譯時間、儲存和還原耗時。先檢查全參數訓練資源，再決定是否擴大實驗。
 - **先算上限**：可用 token ≈ 穩態有效 tokens/s ×（可用秒數 − 載入、編譯、驗證與存檔秒數）× 0.8；下調到完整更新步數。先測 0.25M 或預算上限較小者；有改善才考慮 1M → 4M。這些是診斷層級，不假設能在單次 Kaggle 執行完整語料。
-- **配比與學習率**：先固定資料配比，測低秩 adapter 峰值 LR `2e-5` 和 `5e-5`，前 5% 步線性暖身、後段 cosine 降至 10% 峰值。B1 全部用獲授權的繁中正文；B2 用 80% 專項與 20% 一般回放作起點。若預算足夠，再比較「固定 80:20」和「前半 70:30、後半 90:10」，維持總量和來源總 token 相同，與兩種 LR 設定交叉；不只換配比就宣稱較佳。
+- **配比與學習率**：先固定資料配比，測外接實驗的峰值 LR `2e-5` 和 `5e-5`，前 5% 步線性暖身、後段 cosine 降至 10% 峰值。B1 全部用獲授權的繁中正文；B2 用 80% 專項與 20% 一般回放作起點。若預算足夠，再比較「固定 80:20」和「前半 70:30、後半 90:10」，維持總量和來源總 token 相同，與兩種 LR 設定交叉；不只換配比就宣稱較佳。
 - **續跑**：固定每份資料的 shard 順序、文章游標、剩餘 token、隨機狀態、optimizer 與 scheduler。每完成 10% 預算驗證並輪替兩份 checkpoint。斷點還原後首批 token 與不中斷路徑一致才放大；可用時間不足兩次存檔成本就停止。
 - **診斷**：分來源報驗證 loss，另測保留的一般能力與相同 SFT 後的口語品質。若 tokenizer 不同，不直接比較 token loss，改以同段原文的總負對數似然除 UTF-8 位元組數，再除 ln(2)，得到 bits/byte。控制起始上下文與 EOS 計分規則。
 

@@ -157,23 +157,32 @@ class EntryTests(unittest.TestCase):
                     result = self.command(*base, *extra, success=False)
                     self.assertIn('--split-model', result.stderr)
                     self.assertNotIn('Traceback', result.stderr)
-        for stage in ('cpt', 'sft', 'qat', 'rl'):
-            args = ['train', stage, '--data', 'unused', '--output', 'new-run', '--split-model']
-            if stage == 'rl':
-                args.extend(['--init-adapter', 'adapter'])
-            else:
-                args.extend(['--method', 'rslora'])
-                if stage == 'qat':
-                    args.extend(['--init-adapter', 'adapter'])
-            with self.subTest(adapter_stage=stage):
-                result = self.command(*args, success=False)
-                self.assertIn('--split-model', result.stderr)
+    def test_retired_architecture_and_adapter_options_are_not_launched(self):
+        for stage in ('cpt', 'sft', 'qat'):
+            help_text = self.command('train', stage, '--help').stdout
+            self.assertIn('{dense,loop}', help_text)
+            self.assertNotIn('--init-adapter', help_text)
+            self.assertNotIn('--method', help_text)
+        for prefix, flags in (
+            (('train', 'cpt'), ('--architecture', 'loopres')),
+            (('train', 'sft'), ('--architecture', 'moe')),
+            (('plan', 'cpt'), ('--architecture', 'loopres')),
+            (('bench-forward',), ('--architecture', 'loopres')),
+            (('bench-generate',), ('--no-loopres-cache',)),
+            (('bench-train',), ('--baseline-architecture', 'loopres')),
+            (('train', 'sft'), ('--data', 'unused', '--method', 'rslora')),
+            (('train', 'rl'), ('--init-adapter', 'unused')),
+            (('eval',), ('--adapter', 'unused')),
+        ):
+            with self.subTest(command=prefix, flags=flags):
+                result = self.command(*prefix, *flags, success=False)
+                self.assertEqual(result.returncode, 2)
                 self.assertNotIn('Traceback', result.stderr)
 
     def test_plan_help_lists_option_defaults(self):
         result = self.command('plan', '--help')
         help_text = ' '.join(result.stdout.split())
-        for value in ('default: cpt', 'default: dualloop', 'default: auto',
+        for value in ('default: cpt', 'default: loop', 'default: auto',
                       'default: fit', 'try 2048', 'default: 1',
                       'data/<stage>', 'runs/<stage>-01', '--json'):
             self.assertIn(value, help_text)
@@ -365,8 +374,7 @@ class EntryTests(unittest.TestCase):
         stop_on_second = False
         req = self.work / 'doctor-requirements.txt'
         req.write_text('fixture-one==1\nfixture-two==2\n', encoding='utf-8')
-        fake_packages = dict(torch=torch, transformers=SimpleNamespace(Qwen3_5ForCausalLM=object()),
-                             peft=SimpleNamespace(PeftModel=object()))
+        fake_packages = dict(torch=torch, transformers=SimpleNamespace(Qwen3_5ForCausalLM=object()))
         torch.optim = fake_packages['torch.optim'] = SimpleNamespace(Adafactor=object(), Muon=object())
         flushed.clear()
         stdout, stderr = io.StringIO(), Output()
@@ -418,7 +426,7 @@ class EntryTests(unittest.TestCase):
                 runtime.setup(['--causal-wheel', str(wheel), '--wheelhouse', str(self.work)])
             self.assertEqual(run.call_count, 2)
 
-    @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers', 'peft')), 'requires training stack')
+    @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers')), 'requires training stack')
     def test_real_tiny_update_resume_and_stage_transfer(self):
         from .test_sft import tiny_model
         tiny_model(self.work / 'tiny')
@@ -449,7 +457,7 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(info['hardware']['trainable_parameters'], info['hardware']['total_parameters'])
 
 
-    @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers', 'peft')), 'requires training stack')
+    @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers')), 'requires training stack')
     def test_muon_cpt_updates_both_parameter_groups_and_resumes(self):
         import torch
         from . import qwen
@@ -507,7 +515,7 @@ class EntryTests(unittest.TestCase):
         torch.testing.assert_close(reference['state'], resumed['state'], atol=0, rtol=0)
 
 
-    @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers', 'peft')), 'requires training stack')
+    @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers')), 'requires training stack')
     def test_cpt_default_uses_long_windows_and_trains_one_full_pass(self):
         from . import qwen
         from .test_sft import tiny_model
@@ -553,7 +561,7 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(split['supervised_tokens'], count)
 
 
-    @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers', 'peft')), 'requires training stack')
+    @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers')), 'requires training stack')
     def test_sft_and_qat_default_preserves_long_dialogue_history(self):
         from . import qwen
         from .test_sft import tiny_model

@@ -77,10 +77,8 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(flags, self.read('kernel-metadata.json'))
         plan = self.read('lai-plan.json')
         self.assertEqual(plan['job']['max_steps'], 1)
-        self.assertEqual(plan['job']['method'], 'full')
+        self.assertNotIn('method', plan['job'])
         self.assertFalse(plan['job']['split_model'])
-        self.assertIsNone(plan['job']['rank'])
-        self.assertIsNone(plan['job']['alpha'])
         self.assertEqual(plan['job']['output'], '/kaggle/working/lai-gpu-smoke')
         nb = self.read(cli.CODE_FILE)
         self.assertEqual(plan['source_format'], cli.FORMAT)
@@ -183,7 +181,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual((settings['model'], settings['revision']), ('testuser/custom-qwen', 'v1'))
 
     def test_tpu_and_offline_settings(self):
-        flags = self.build('--device', 'tpu', '--method', 'rslora', '--offline', '--no-install',
+        flags = self.build('--device', 'tpu', '--offline', '--no-install',
                            '--model', '/kaggle/input/qwen/snapshot', '--dataset-source', 'testuser/qwen')
         self.assertEqual(flags['enable_internet'], 'false')
         self.assertEqual(flags['enable_tpu'], 'true')
@@ -193,16 +191,17 @@ class BuildTests(unittest.TestCase):
         self.assertFalse(self.read('lai-plan.json')['job']['install_dependencies'])
 
     def test_experimental_bundle_contains_full_reproducible_settings(self):
-        flags = self.build('--architecture', 'loopres', '--evaluate')
+        flags = self.build('--architecture', 'dualloop', '--evaluate')
         plan = self.read('lai-plan.json')
         self.assertEqual(flags['machine_shape'], 'NvidiaTeslaT4')
-        self.assertEqual(plan['job']['architecture'], 'loopres')
-        self.assertEqual(plan['job']['architecture_layers'], list(range(6, 18)))
+        self.assertEqual(plan['job']['architecture'], 'loop')
+        self.assertEqual(plan['job']['architecture_layers'], list(range(8, 16)))
         self.assertIn('training/full.py', plan['code_files'])
         self.assertIn('training/data_cache.py', plan['code_files'])
         self.assertIn('training/prep_workers.py', plan['code_files'])
         self.assertIn('training/architecture.py', plan['code_files'])
-        self.assertIn('training/loop_res.py', plan['code_files'])
+        self.assertIn('training/dual_loop.py', plan['code_files'])
+        self.assertNotIn('training/loop_res.py', plan['code_files'])
         self.assertIn('training/architecture_config.py', plan['code_files'])
 
     def test_model_split_is_an_explicit_kaggle_setting(self):

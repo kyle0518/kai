@@ -2,7 +2,7 @@
 
 [Home](../README.md) · **English** · [繁體中文](multi-gpu.zh-TW.md)
 
-[DualLoop](dual-loop.md) keeps each four-layer core and its gate on one device and can use a dedicated stage pipeline. Compare it with serial MP using `lai bench-train` on your GPUs.
+[Loop](dual-loop.md) keeps each four-layer core and its gate on one device and can use a dedicated stage pipeline. Compare it with serial MP using `lai bench-train` on your GPUs.
 
 
 Lai uses the first visible GPU by default. It does not split the model or turn on DDP merely because more GPUs are visible. Choose the devices with `CUDA_VISIBLE_DEVICES`, then choose a training mode:
@@ -27,7 +27,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
   --parallelism ddp --nproc 2 --gradient-accumulation 8
 ```
 
-- Layer splitting and DDP are mutually exclusive. Layer splitting supports full-weight CPT, SFT, RL and QAT. DDP supports CPT, SFT and QAT, but not RL or the experimental MoE path. LoopRes supports CUDA layer-split CPT/SFT with all 12 recurrent layers kept on the same GPU; only the boundaries outside the loop can cross GPUs. With your own launcher, use `torchrun --standalone --nproc-per-node=2 ./lai train cpt --model Qwen/Qwen3.5-2B --parallelism ddp …` without `--nproc`. For `torchrun`, pass an exact commit SHA if specifying `--revision`; `--nproc` can resolve a shared tag or branch before the workers launch.
+- Layer splitting and DDP are mutually exclusive. Each repeated four-layer core in Loop stays on one GPU; split only outside those cores. For a custom launcher use `torchrun --standalone --nproc-per-node=2 ./lai train cpt --parallelism ddp …` without `--nproc`. Use an exact commit SHA for a custom Hub revision under torchrun.
 - The DDP batch per update is GPUs × per-GPU batch × accumulation steps. The example uses two GPUs with eight accumulation steps each to match one GPU with 16.
 - In `run.json`, layer splitting records `signature.placement=cuda-two-gpu-layer-split-v1`. DDP records `hardware.backend=nccl` and `signature.world_size`; `metrics.jsonl` also reports per-GPU peaks. Only rank 0 saves checkpoints. For an exact resume, keep the same mode and number of GPUs.
 
@@ -52,7 +52,7 @@ To estimate how long each measured layout takes with prepared data:
 
 The estimate divides the real supervised tokens by each layout's measured synthetic-trial speed. CPT counts each next token once (including document endings); SFT counts the answer and its terminator, not the prompt. With `--max-steps`, the estimate follows training's seeded order and per-layout global batch size, so identical update limits may cover different numbers of tokens. No completed trial means no estimate for that layout. These are approximate **optimizer-update times**, excluding setup, validation, checkpoints, and uploads. The short trial defaults to two microbatches per update while training defaults to 16; specify `--gradient-accumulation 16` if you want the trial to match, which makes the trial longer and scales its default measurement timeout. The actual corpus is used only to count tokens, not to run the training trial.
 
-The default is the pinned [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc). Lai bundles its text dimensions for offline planning; the pinned Base model has the same dimensions and is also available offline for planning. For another compatible Qwen3.5 Hub model, omitting `--revision` resolves the current default-branch commit. The planner reads only the model config at that SHA and pins it in the recommended command. A local snapshot needs no revision. The planner emits a **fresh CPT/SFT** command; it does not infer a layout for older checkpoints, TPU or adapter runs. The trainer still runs normal validation.
+The default is the pinned [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc). Lai bundles its text dimensions for offline planning; the pinned Base model has the same dimensions and is also available offline for planning. For another compatible Qwen3.5 Hub model, omitting `--revision` resolves the current default-branch commit. The planner reads only the model config at that SHA and pins it in the recommended command. A local snapshot needs no revision. The planner emits a **fresh CPT/SFT** command; it does not infer a layout for older checkpoints or TPU runs. The trainer still runs normal validation.
 
 ### Optimizer selection
 
@@ -74,11 +74,11 @@ Omitting the flags on `train` keeps the old defaults for existing commands. Use 
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 ./lai train cpt --model Qwen/Qwen3.5-2B \
-  --architecture loopres --data data/cpt --output runs/fsdp2-01 \
+  --architecture loop --data data/cpt --output runs/fsdp2-01 \
   --parallelism fsdp2 --nproc 2 --optimizer adamw
 ```
 
-- Use full Dense/LoopRes CPT or SFT. FSDP2 supports AdamW (default if omitted), Adafactor, and Muon. It uses BF16 if every card supports it natively, otherwise FP32 for AdamW or Adafactor. CUDA Muon requires native BF16 on every rank. FSDP2 does not offer FP16 without a validated sharded GradScaler. It supports [recurrent MTP](mtp.md) in full CPT/SFT. It cannot be combined with `--parallelism mp` or `--time-limit`. Use `--save-every` and `--max-steps` to bound a run instead.
+- Use full Dense/Loop CPT or SFT. FSDP2 supports AdamW (default if omitted), Adafactor, and Muon. It uses BF16 if every card supports it natively, otherwise FP32 for AdamW or Adafactor. CUDA Muon requires native BF16 on every rank. FSDP2 does not offer FP16 without a validated sharded GradScaler. It supports [recurrent MTP](mtp.md) in full CPT/SFT. It cannot be combined with `--parallelism mp` or `--time-limit`. Use `--save-every` and `--max-steps` to bound a run instead.
 - With AdamW, add `--fsdp-cpu-offload` only if GPU memory is too tight and the host has enough RAM. It moves shards, gradients and optimizer state to the host between computations; interconnect and CPU overhead can be substantial. For T4 ×2, try `--parallelism mp` first.
 - The launcher reports the selected mode. Check `hardware.distribution=fsdp2`, `hardware.sharded_parameters_per_rank` and the measured GPU peaks in `metrics.jsonl`. The completed run writes `summary.json` and `checkpoint.pt`. Checkpoint gathering also needs host RAM and disk space.
 - Same-stage resume requires the same code, optimizer, mode, rank count and offload setting. Completed full FSDP2 runs can supply `--init-full` to a fresh SFT phase; only the weights transfer. Use the normal `./lai` command in a Kaggle notebook; the generated Kaggle worker does not add FSDP2 flags.

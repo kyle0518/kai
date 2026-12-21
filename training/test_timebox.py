@@ -149,10 +149,10 @@ class BudgetTests(unittest.TestCase):
             flags = ['--resume=org/checkpoints', '--data', 'split', '--output', 'new']
             with (patch.dict(os.environ, HF_CHECKPOINT_REPO='org/unrelated'),
                   patch.object(hub_resume, 'fetch_latest', return_value=path) as fetch,
-                  patch.object(hub_resume, '_defaults', return_value=['--architecture', 'loopres'])):
+                  patch.object(hub_resume, '_defaults', return_value=['--architecture', 'dualloop'])):
                 args = hub_resume.prepare_cli('cpt', flags)
                 self.assertEqual(args, ['--resume='+str(path), '--data', 'split', '--output', 'new',
-                                        '--architecture', 'loopres', '--hf-repo', 'org/checkpoints'])
+                                        '--architecture', 'dualloop', '--hf-repo', 'org/checkpoints'])
                 fetch.assert_called_once_with('org/checkpoints', 'cpt')
                 with self.assertRaisesRegex(ValueError, 'same repo'):
                     hub_resume.prepare_cli('cpt', [*flags, '--hf-repo', 'org/other'])
@@ -191,7 +191,7 @@ class BudgetTests(unittest.TestCase):
                         timebox, 'private_api', side_effect=AssertionError):
                     cli.main(['train', 'sft', '--data', 'unused', '--dry-run', *flags])
 
-    @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers','peft')), 'needs training dependencies')
+    @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'needs training dependencies')
     def test_ordinary_training_backup_opt_in_and_precedence(self):
         import torch
         from .test_sft import tiny_model
@@ -237,7 +237,7 @@ class BudgetTests(unittest.TestCase):
             self.assertEqual(json.loads(console.getvalue().splitlines()[-1]),
                              json.loads((root/'flag/summary.json').read_text()))
 
-    @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers','peft')), 'needs training dependencies')
+    @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'needs training dependencies')
     def test_real_update_upload_once_and_exact_resume(self):
         import torch
         from .test_sft import tiny_model
@@ -289,7 +289,7 @@ class BudgetTests(unittest.TestCase):
             for k in a['full']:
                 torch.testing.assert_close(a['full'][k],b['full'][k],rtol=0,atol=0)
 
-    @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers','peft')), 'needs training dependencies')
+    @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'needs training dependencies')
     def test_rl_completion_uploads_but_no_signal_does_not(self):
         from . import rl
         from .test_sft import tiny_model

@@ -9,9 +9,10 @@ import os
 from pathlib import Path
 import shlex
 
-from . import mp_pipeline, mtp_config, plan_choices, plan_eta, precision, qwen
+from . import mp_pipeline, mtp_config, plan_choices, plan_eta, ple_config, precision, qwen
 from .arguments import (LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS, add_parallelism_option,
                         default_model_revision)
+from .architecture_config import PUBLIC_ARCHITECTURES, public_architecture
 from .plan_memory import GIB, Shape, estimate, fsdp_state
 from .progress_style import CommandProgress
 MODES = {
@@ -144,8 +145,14 @@ def model_budget(args, torch):
             from .mtp import Predictor
 
             model.mtp = Predictor(model.config)
-        if args.architecture in RECURRENT or settings.get('gated_residual'):
+        if settings['architecture'] in RECURRENT or settings.get('gated_residual'):
             apply_architecture(model, **{key: value for key, value in settings.items() if key != 'version'})
+        if getattr(args, 'ple', False):
+            from . import ple
+
+            selected = ple_config.groups(args.ple_groups or ple_config.DEFAULT_GROUPS)
+            ple.attach(model, dict(version=ple_config.VERSION, groups=list(selected),
+                                   excluded=[], bigram=[], trigram=[]))
     if not all(p.is_meta for p in model.parameters()):
         raise RuntimeError('The model did not support allocation-free shape inspection')
     if config.tie_word_embeddings and model.lm_head.weight is not model.model.embed_tokens.weight:
@@ -190,7 +197,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             split_variants = ((requested[1],) if requested is not None and mode == 'split' else
                               (False, True) if pipeline is None else (pipeline,))
             for pipelined in (split_variants if mode == 'split' else (False,)):
-                if pipelined and mtp_depth:
+                if pipelined and (mtp_depth or shape.ple_layers):
                     continue
                 yield Layout(mode, cards, estimate(shape, states, mode=mode, cut=budget['cut'],
                                                    batch_size=batch_size, max_length=max_length,
@@ -298,6 +305,8 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
             payload['gated_residual'] = True
         if getattr(args, 'mtp', False):
             payload.update(mtp_depth=args.mtp_depth, mtp_weight=args.mtp_weight)
+        if getattr(args, 'ple', False):
+            payload['ple_groups'] = ple_config.groups(args.ple_groups or ple_config.DEFAULT_GROUPS)
         if progress is None or not progress.enabled:
             timing = plan_benchmark.worker_command(layout, visible, payload=payload)
         else:
@@ -407,7 +416,7 @@ def unused_output(requested, stage):
 def command(args, revision, layout, count, original_visibility):
     indices = tuple(g.index for g in layout.cards)
     visible = selected_visibility(indices, count, original_visibility)
-    flags = ['./lai', 'train', args.stage, '--device', 'cuda', '--architecture', args.architecture,
+    flags = ['./lai', 'train', args.stage, '--device', 'cuda', '--architecture', public_architecture(args.architecture),
              '--model', args.model, '--optimizer', args.optimizer,
              '--mixed-precision', layout.mixed_precision, '--tf32', 'on' if layout.tf32 else 'off',
              '--max-length', str(args.max_length),
@@ -422,6 +431,10 @@ def command(args, revision, layout, count, original_visibility):
         flags.append('--gated-residual')
     if getattr(args, 'mtp', False):
         flags.extend(('--mtp', '--mtp-depth', str(args.mtp_depth), '--mtp-weight', str(args.mtp_weight)))
+    if getattr(args, 'ple', False):
+        flags.append('--ple')
+        if args.ple_groups is not None:
+            flags.extend(('--ple-groups', args.ple_groups))
     if revision and (args.revision or revision != default_model_revision(args.model)):
         flags.extend(('--revision', revision))
     mode = LAYOUT_PARALLELISMS.get((layout.mode, layout.mp_pipeline))
@@ -516,7 +529,7 @@ def report(args, torch, *, progress=None):
     torch_version = getattr(torch, '__version__', None)
     cuda_build = getattr(getattr(torch, 'version', None), 'cuda', None)
     result = dict(torch_version=str(torch_version) if torch_version else None, cuda_build=cuda_build,
-                  stage=args.stage, model=args.model, architecture=args.architecture, optimizer=args.optimizer,
+                  stage=args.stage, model=args.model, architecture=public_architecture(args.architecture), optimizer=args.optimizer,
                   requested_optimizer=args.optimizer, requested_max_length=args.max_length,
                   requested_parallelism=args.parallelism, requested_nproc=args.nproc,
                   max_length=args.max_length, batch_size=args.batch_size, goal=args.goal, gpus=[asdict(g) for g in cards],
@@ -605,9 +618,15 @@ def report(args, torch, *, progress=None):
         shape = budget['shape']
         result['gated_residual'] = dict(modules=2 * len(shape.layer_types),
                                         parameters=4 * shape.hidden * len(shape.layer_types))
+    if getattr(args, 'ple', False):
+        shape = budget['shape']
+        added = 2 * ple_config.ROWS * ple_config.WIDTH + 4 * shape.hidden * ple_config.WIDTH * len(shape.ple_layers)
+        result['ple'] = dict(groups=[(i + 1) // 4 for i in shape.ple_layers], layers=list(shape.ple_layers),
+                             added_parameters=added)
+        result['notes'].append(f'PLE adds {added:,} parameters and uses serial MP, not MP pipeline.')
     result.update(revision=revision, parameters=budget['parameters'], single_floor_bytes=sum(budget['single']),
                   optimizer=args.optimizer, max_length=args.max_length)
-    if args.architecture == 'dualloop':
+    if public_architecture(args.architecture) == 'loop':
         counts = getattr(budget.get('shape'), 'checkpoint_groups', ())
         result['architecture_work'] = dict(physical_layers=24, logical_layers=32,
                                            delta_visits=24, attention_visits=8,
@@ -616,7 +635,7 @@ def report(args, torch, *, progress=None):
             left = sum(g[0] < budget['cut'] for g in counts)
             result['architecture_work']['split_layer_visits'] = [left, len(counts) - left]
             result['architecture_work']['split_before_layer'] = budget['cut']
-            result['notes'].append('DualLoop keeps each core and gate on one device. '
+            result['notes'].append('Loop keeps each core and gate on one device. '
                                    'Use bench-train to compare serial MP vs MP pipeline with the actual accumulation.')
     if best and requested_optimizer == 'auto':
         result['optimizer_reason'] = plan_choices.OPTIMIZER_REASONS[args.optimizer]
@@ -878,14 +897,15 @@ def main(argv=None):
     from .architecture_config import add_gated_residual_option
 
     add_gated_residual_option(parser)
+    ple_config.add_options(parser, argparse)
     parser.add_argument('--nproc', type=int, metavar='N',
                         help='fix the number of GPUs for --parallelism ddp or fsdp2')
     parser.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B (Instruct)')
     parser.add_argument('--revision', metavar='REF',
                         help='Hub commit, tag or branch; omitted: pinned built-ins, latest for other Hub models, '
                              'no revision for local folders')
-    parser.add_argument('--architecture', choices=('dualloop', 'loopres', 'dense'), default='dualloop',
-                        help='architecture to estimate (default: dualloop)')
+    parser.add_argument('--architecture', type=public_architecture, choices=PUBLIC_ARCHITECTURES, default='loop',
+                        help='architecture to estimate (default: loop)')
     parser.add_argument('--optimizer', choices=plan_choices.OPTIMIZERS, default='auto',
                         help='picks by stage and GPU fit (default: auto); any named optimizer is fixed')
     parser.add_argument('--goal', choices=('fit', 'throughput'), default='fit',
@@ -917,8 +937,15 @@ def main(argv=None):
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
     mtp_config.check_args(parser, args)
-    if args.gated_residual and args.architecture == 'loopres':
-        parser.error('--gated-residual works with Dense and DualLoop, not LoopRes')
+    if args.ple_groups is not None:
+        try:
+            args.ple_groups = ','.join(map(str, ple_config.groups(args.ple_groups)))
+        except ValueError as error:
+            parser.error(str(error))
+        if not args.ple:
+            parser.error('--ple-groups requires --ple')
+    if args.ple and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):
+        parser.error('PLE uses Dense or Loop, with serial MP rather than MP pipeline')
     if args.benchmark_startup_timeout < 1 or (args.benchmark_timeout is not None and args.benchmark_timeout < 1):
         parser.error('benchmark timeout settings must be at least one second')
     if any(x is not None and x < 1 for x in (args.epochs, args.max_steps, args.gradient_accumulation)):

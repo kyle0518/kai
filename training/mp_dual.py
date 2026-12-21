@@ -1,7 +1,7 @@
 """DualLoop's split pipeline: independently schedule prefix, suffix and tied head.
 
 Each core and its two-pass gate stay on one CUDA device. Only the normal split
-activations and gradients cross the link; the legacy Dense/LoopRes pipeline is
+activations and gradients cross the link; the Dense pipeline is
 unchanged. The two-flight window never retains a second vocabulary loss graph.
 """
 from collections import deque
@@ -63,7 +63,7 @@ def backward_stages(torch, runtime, cut, model, groups, pad, count, scaler):
     total = 0.
 
     def forward(rows):
-        with torch.profiler.record_function('Lai DualLoop MP: prefix F'), runtime.compute_on(0), full.precision(model):
+        with torch.profiler.record_function('Lai Loop MP: prefix F'), runtime.compute_on(0), full.precision(model):
             ids, mask, positions, labels = runtime.inputs(rows, pad)
             x, rotary, masks, text_pos = backbone.prepare_decoder(ids, mask)
             state = rotary, masks, text_pos
@@ -72,7 +72,7 @@ def backward_stages(torch, runtime, cut, model, groups, pad, count, scaler):
             # [B, 1, L, L] causal mask. Build each device's masks locally.
             left = runtime.send(0, 1, (x, *rotary, mask, text_pos))
             flight = Forward(x, (positions, labels))
-        with torch.profiler.record_function('Lai DualLoop MP: suffix F'), runtime.compute_on(1), full.precision(model):
+        with torch.profiler.record_function('Lai Loop MP: suffix F'), runtime.compute_on(1), full.precision(model):
             x, cos, sin, mask, ids = runtime.receive(1, left)
             flight.middle_input = x.requires_grad_()
             state = (cos, sin), backbone.decoder_masks(x, mask, ids), ids
@@ -82,7 +82,7 @@ def backward_stages(torch, runtime, cut, model, groups, pad, count, scaler):
 
     def head_backward(flight):
         nonlocal total
-        with torch.profiler.record_function('Lai DualLoop MP: tied head F+B'), runtime.compute_on(0):
+        with torch.profiler.record_function('Lai Loop MP: tied head F+B'), runtime.compute_on(0):
             (tail,) = runtime.receive(0, flight.to_head)
             flight.to_head = None
             tail.requires_grad_()
@@ -94,7 +94,7 @@ def backward_stages(torch, runtime, cut, model, groups, pad, count, scaler):
             flight.to_middle_grad = runtime.send(0, 1, (tail.grad,))
 
     def middle_backward(flight):
-        with torch.profiler.record_function('Lai DualLoop MP: suffix B'), runtime.compute_on(1):
+        with torch.profiler.record_function('Lai Loop MP: suffix B'), runtime.compute_on(1):
             (dy,) = runtime.receive(1, flight.to_middle_grad)
             torch.autograd.backward(flight.middle_output, dy)
             grad = flight.middle_input.grad
@@ -104,7 +104,7 @@ def backward_stages(torch, runtime, cut, model, groups, pad, count, scaler):
             flight.to_front_grad = runtime.send(1, 0, (grad,))
 
     def front_backward(flight):
-        with torch.profiler.record_function('Lai DualLoop MP: prefix B'), runtime.compute_on(0):
+        with torch.profiler.record_function('Lai Loop MP: prefix B'), runtime.compute_on(0):
             (grad,) = runtime.receive(0, flight.to_front_grad)
             torch.autograd.backward(flight.output, grad)
             flight.output = flight.to_front_grad = None

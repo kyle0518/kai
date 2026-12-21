@@ -61,7 +61,7 @@ class BuildTPUTests(unittest.TestCase):
         self.assertEqual(json.loads((Path(cfg['output'])/'job.json').read_text())['status'], 'failed')
 
 
-@unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers', 'peft')), 'install training dependencies')
+@unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers')), 'install training dependencies')
 class HostUpdateTests(unittest.TestCase):
     def setUp(self):
         import torch
@@ -81,7 +81,7 @@ class HostUpdateTests(unittest.TestCase):
     def train(self, stage, name, *extra):
         from . import train
         folder = self.root / ('cpt' if stage == 'cpt' else 'sft')
-        return train.main(['--device', 'tpu', '--method', 'full', '--model', str(self.snap),
+        return train.main(['--device', 'tpu', '--model', str(self.snap),
                            '--stage', stage, '--train', str(folder/'train.jsonl'),
                            '--validation', str(folder/'validation.jsonl'), '--output', str(self.root/name),
                            '--batch-size', '1', '--gradient-accumulation', '1', '--max-length', '512',

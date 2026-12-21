@@ -28,4 +28,4 @@ CUDA_VISIBLE_DEVICES=0 ./lai train cpt --data data/cpt --output runs/cpt-02 \
 
 If the checkpoint is at update 100, normal resumption adds update 101 to the previous chart. When W&B already received points beyond the most recent checkpoint before an interruption, replayed updates still write local metrics but do not overwrite remote history. The chart resumes at a step beyond the previous maximum. Login or connection failures do not stop local training, and Lai does not substitute a different run ID.
 
-`--no-wandb` keeps one session local without erasing the recorded run ID. `--init-full` or `--init-adapter` begins a new stage, so monitoring starts a separate run instead of mixing the two step counts.
+`--no-wandb` keeps one session local without erasing the recorded run ID. `--init-full` begins a new stage, so monitoring starts a separate run instead of mixing the two step counts.

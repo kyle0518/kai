@@ -183,7 +183,9 @@ class TerminalProgress:
             [clean(x) for x in (dtype, hardware.get('attention_backend')) if x] + memory))
         architecture = sig.get('architecture') or {}
         arch = architecture.get('architecture') if isinstance(architecture, dict) else architecture
-        model = [sig.get('model'), arch, sig.get('method'), hardware.get('optimizer') or sig.get('optimizer')]
+        from .architecture_config import public_architecture
+
+        model = [sig.get('model'), public_architecture(arch), sig.get('method'), hardware.get('optimizer') or sig.get('optimizer')]
         if any(model):
             lr = sig.get('lr')
             lr_note = [f'{("LR cap" if "adafactor" in str(model[-1]).lower() else "LR")} {lr:g}'] if numeric(lr) else []

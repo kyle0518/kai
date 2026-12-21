@@ -18,8 +18,7 @@
 | 03 [RLVR](docs/training-stages.md#rl) | Unique verifiable answers, better unseen performance and no general-dialogue regression. | `training.prepare_stage rl` → `training.rl` (RLOO). |
 | 04 [QAT](docs/training-stages.md#qat) | Does it repair PTQ regressions with identical parent weights and Q4_0 recipe? | `training.train --stage qat --init-full …`; save full floating-point weights. |
 | 05 [Deployment](docs/training-stages.md#cpu) | Quantized answer quality, peak memory and latency. | `training.export_cpu` → `evaluation.cpu_formats`; keep a Q8_0 control and the parent weights for rollback. |
-| [LoopRes and MoE](docs/architecture-lab.md) | Measure shared middle layers and cross-round attention residuals. | `--architecture loopres` supports full CPT/SFT and unquantized evaluation; MoE is a separate `--method rslora` experiment. |
-| [Local editing](docs/kaggle-quick-reference.md#edit) | The target failure improves; unrelated cases hold; removing the delta restores the parent. | `training.edit` adjusts one LoRA B matrix; do not export a failed edit. |
+| [Dense/Loop and optional gates](docs/architecture-lab.md) | Isolate the effect of repeated groups or extra inputs. | Full CPT/SFT; compare Gated Residual, PLE and MTP separately. |
 
 Start with **SFT → direct quantization** to establish cost and quality. Add CPT, RL or QAT one at a time and record data hashes, code revisions, optimizer and acceptance results. Linux/CUDA and `./lai train` are the main path; Kaggle is not required. The optional full single-chip TPU path requires a native hardware probe before 2B training; eight-chip distributed TPU training is not implemented. Evaluation and deployment focus on 2B.
 
@@ -38,7 +37,7 @@ First deliver a model that can chat on the VPS and can be updated or rolled back
 | 3 | Generate multi-turn examples through a permitted teacher API and use them for SFT. | A candidate that can enter roles, continue a scene and discuss multiple kinds of topics. |
 | 4 | Evaluate the quantized 2B artifact with Lai Chat v0.3. | Paired comparison on the same cases and a retained base model for rollback. |
 
-SDFT, preference optimization, RLVR and architecture comparisons are optional research, not required for every release. LoopRes is Lai’s Loop Transformer architecture; keep a strong dense control. When compute is scarce, prioritize the data-to-deployment path for one model.
+SDFT, preference optimization, RLVR and architecture comparisons are optional research, not required for every release. Loop is the recurrent architecture; keep a strong Dense control. When compute is scarce, prioritize the data-to-deployment path for one model.
 
 ## Choose a starting point
 
@@ -83,8 +82,8 @@ Text outputs allow response distillation, not a full-vocabulary KL loss. The tea
 Record the actual GPU, available memory, precision support, dependencies and time allowance. Overfit 32 examples first to validate target tokens, gradients, saving and reloading.
 
 - [ ] Load the Traditional Chinese CPT checkpoint and inspect the template, tokenizer and special tokens. Visualize tokens and the loss mask, including assistant termination. Do not supervise deliberate mistakes in earlier history.
-- [ ] For the proposed [LoRA](https://arxiv.org/abs/2106.09685) baseline, start with rank 16, alpha 32, learning rate 1e-4, length 1024, effective batch 16 and one epoch. Select the real linear modules and report trainable parameters. Reduce microbatch size and accumulate gradients before considering [QLoRA](https://arxiv.org/abs/2305.14314).
-- [ ] Confirm falling loss and reproducible fixed-prompt output after reloading the adapter. Save optimizer, schedule and RNG state, and rehearse recovery. Investigate template, mask and truncation before expensive runs.
+- [ ] Start with full-parameter SFT: use the default Adafactor cap, 1,024-token context, an effective batch of 16 and one epoch as a starter comparison. If memory is tight, first reduce microbatch size and accumulate gradients.
+- [ ] Confirm falling loss and reproducible fixed-prompt output after reloading the full checkpoint. Save optimizer, schedule and RNG state, and rehearse recovery. Investigate template, mask and truncation before expensive runs.
 - [ ] Train on the initial 1,000 examples. Use the current Q8_0 deployment as a comparison. Record supervised tokens, peak memory, GPU time, curves and failure types.
 
 If loss falls but new scenes do not improve, check template memorization and leakage. Address ordinary instruction regressions with the data mix. Compare rank 32 or full fine-tuning after fixing the dataset.
@@ -94,7 +93,7 @@ If loss falls but new scenes do not improve, check template memorization and lea
 The student sees only the question. The teacher sees a high-quality example as additional context, analogous to privileged supervision in vision distillation. Deploy the student alone. [Self-Distillation Enables Continual Learning, Algorithm 1](https://arxiv.org/html/2601.19897v1) motivates a pilot, not a transfer guarantee.
 
 1. Use 32 training scenarios to check whether showing an example helps the same 2B model. Add irrelevant examples or changed entities to catch copying. If the teacher does not improve, fix the data or prompt.
-2. Start from the same SFT checkpoint. Run A continues SFT; B does SDFT. Share prompt pool, validation, LoRA modules and GPU time budget, and report actual tokens and update counts.
+2. Start from the same SFT checkpoint. Run A continues SFT; B does SDFT. Share prompt pool, validation, full-parameter update policy and GPU time budget, and report actual tokens and update counts.
 3. Sample from the student. The EMA teacher sees the same question plus API demonstration. Predict next-token distributions on the same student-generated prefix. The external API need only return demonstration text.
 4. Compute reverse KL from the student distribution to the demonstration-conditioned teacher, on generated positions only; mask prompts and padding, and stop gradients on the teacher. Verify prompt-offset alignment, near-zero loss for identical distributions and zero gradients on masked positions. Measure peak memory and chunk generation positions if necessary, rather than retaining a batch of full-vocabulary logits.
 5. Compare first failing turn, recovery, novel-scene accuracy, general regressions and gains per GPU hour. Debug with one seed first and use three seeds only if promising. Retain response distillation if the experiment cannot fit or reproduce its gains.
@@ -119,7 +118,7 @@ Evaluate verifiable reasoning and everyday dialogue separately. [DeepSeek-R1](ht
 
 ## 6 · Quantized deployment and VPS acceptance
 
-- [ ] Check fixed outputs and logit tolerance before/after merging an adapter. Export supported models to GGUF, evaluate Q8_0 and also test Q4_0. Use the same quantizer and settings for baseline and candidate; keep the original and a rollback procedure.
+- [ ] Check fixed outputs and logit tolerance after reloading the full checkpoint. Export supported Dense models to GGUF, evaluate Q8_0 and also test Q4_0. Use the same quantizer and settings for baseline and candidate; keep the original and a rollback procedure.
 - [ ] Compare individual sealed cases after choosing the candidate on development data. If sealed failures inform the next training run, change the holdout.
 - [ ] Fix core count, 8,192-token context, quantization, temperature and output budget. Run at least three independent repeats. Report cold load, an approximately 1,070-token first turn, cached follow-ups and near-8K inputs separately: median and range for time to first token, end-to-end time and throughput, plus peak RSS.
 - [ ] Record dataset versions, costs, source weights, evaluation, known failures and deployment in a model card. Daily service stays on port 18081 until a candidate clears evaluation.
@@ -130,9 +129,9 @@ Hold Lai Chat fixed and inspect role entry, consistency, directness, evasion, na
 
 See the [architecture guide](docs/architecture-lab.md). Prioritize the Loop Transformer and retain a strong unchanged baseline. [There Is No Free Loop, Tables 2–4](https://arxiv.org/html/2610.42030v1) suggests comparisons across recurrent depth, decoding and training budget; rerun reasoning and Traditional Chinese dialogue tests for Lai itself.
 
-1. Use a small model to check LoopRes residual sources, its 48 layer passes and CPT-to-SFT checkpoint handoff. Require held-out Traditional Chinese quality and correct termination on the full model.
-2. Compare recurrence alone, [smaller residual steps](https://arxiv.org/abs/2605.23872), and [round-specific LoRA](https://arxiv.org/abs/2410.20672). Check that attention caches and DeltaNet states do not mix across rounds, and that whole-prefix and token-by-token decoding agree. Consider llama.cpp/VPS changes only after the PyTorch comparison.
-3. Only if separate task adapters work but mixed training interferes, compare deterministic adapter selection with learned routing. Defer full [MoE upcycling](https://arxiv.org/abs/2212.05055) and measure expert weights, routing overhead and load.
+1. Verify the Loop schedule (32 visits versus 24 in Dense), cached decoding parity, and full checkpoint handoff on a small model. Measure held-out Traditional Chinese quality on the real model.
+2. Compare Gated Residual, PLE and MTP separately against the same control. Hold the model, split and GPU time fixed.
+3. Combine options only if single-change evidence justifies the extra memory and compute. See [architecture comparisons](docs/architecture-lab.md).
 
 ## Deliverables with limited resources
 
@@ -144,4 +143,4 @@ See the [architecture guide](docs/architecture-lab.md). Prioritize the Loop Tran
 | Memory and inference | `memory/` and `inference/` | Start with rules and hand-written notes, and have the model answer only. |
 | Experimental evidence and model notes | `docs/experiments/` and `docs/models/` | Record code, configuration, data digest, hardware, costs, failures and decisions. Commit de-identified results only. |
 
-These directories are a delivery plan. Keep reproducible data, weights and run artifacts out of Git. Match each checkpoint to its base revision, adapter, tokenizer, chat template, code commit, data version and random seed. Estimate API costs per 100 accepted examples and GPU time per 1,000 supervised tokens from actual measurements before scheduling larger runs.
+These directories are a delivery plan. Keep reproducible data, weights and run artifacts out of Git. Match each checkpoint to its base revision, tokenizer, chat template, code commit, data version and random seed. Estimate API costs per 100 accepted examples and GPU time per 1,000 supervised tokens from actual measurements before scheduling larger runs.

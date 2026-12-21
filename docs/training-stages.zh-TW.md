@@ -4,7 +4,7 @@
 
 以下指令從 checkout 執行。將資料與訓練結果放在可長期保存的磁碟。
 
-開新訓練時可直接用 `./lai plan` 給的指令，或自行指定 `--model`。推薦從 Qwen3.5-2B 指令模型出發。內建的指令版與 Base 都會自動鎖定版本，不用加 `--revision`。其他 Hub 模型請指定 commit、標籤或分支，Lai 會記錄確切的 commit；本機權重則記錄原路徑及檔案雜湊。用 `--resume`、`--init-full` 或 `--init-adapter` 接續時會沿用紀錄，手動指定不同模型或版本會報錯。若舊紀錄只有可變動的分支名稱而沒有 commit，不能用它猜原版。
+開新訓練時可直接用 `./lai plan` 給的指令，或自行指定 `--model`。推薦從 Qwen3.5-2B 指令模型出發。內建的指令版與 Base 都會自動鎖定版本，不用加 `--revision`。其他 Hub 模型請指定 commit、標籤或分支，Lai 會記錄確切的 commit；本機權重則記錄原路徑及檔案雜湊。用 `--resume` 或 `--init-full` 接續時會沿用紀錄，手動指定不同模型或版本會報錯。若舊紀錄只有可變動的分支名稱而沒有 commit，不能用它猜原版。
 
 <a id="cpt"></a>
 ## 01 · CPT：讓模型熟悉台灣繁中正文
@@ -82,12 +82,11 @@ D="$PWD/work"
 ./lai export --full-run "$D/runs/sft" --llama-dir /path/to/llama.cpp --output "$D/runs/gguf" --bench
 ```
 
-QAT 與父權重應用**同一量化配方**匯出並比較。詳見[建置 llama.cpp、安裝轉換器及執行 CPU 驗收](./kaggle-manual.zh-TW.md#cpu)；這些 CPU 工具不是 GPU 訓練的必要條件。
+QAT 與父權重應用**同一量化配方**匯出並比較。詳見[建置 llama.cpp、安裝轉換器及執行 CPU 驗收](./kaggle-manual.zh-TW.md#cpu)；這些 CPU 工具不是 GPU 訓練的必要條件。RL、QAT 與標準 GGUF 匯出需使用相容的 Dense checkpoint，不套用實驗性殘差或 PLE。
 
 <a id="loop"></a>
-**雙迴圈（規劃器預設）**：見 [DualLoop 訓練、評估與測速](dual-loop.zh-TW.md)。
+## Dense 與 Loop
 
-**Loop Transformer（LoopRes）**：第一階段加 `--architecture loopres`，後續 SFT 用 `--init-full` 繼承。中段第 6–17 層共用權重跑三次；先做未量化訓練與評估，暫不支援量化匯出。LoopRes 尚未接 RL。[LoopRes 訓練指令](../README.zh-TW.md#loop)
+以 `--architecture dense` 跑原版對照，或用 `--architecture loop` 開啟兩組獨立迴圈。下一階段以 `--init-full` 轉入權重。見 [Loop 訓練與測速](dual-loop.zh-TW.md)及 [Gated Residual、PLE、MTP 對照](architecture-lab.zh-TW.md)。
 
-<a id="edit"></a>
-**延伸閱讀**：[局部權重編輯（adapter）](./kaggle-manual.zh-TW.md#edit) · [訓練路線圖](../ROADMAP.md) · [可選 Kaggle／TPU 工作流程](./kaggle-manual.zh-TW.md)。使用自製或已取得許可的語料，不要提交私人文本、模型權重或憑證。第三方模型和工具保有各自授權；此專案未附整體授權條款。
+**延伸閱讀**：[路線圖](../ROADMAP.md) · [選用的 Kaggle 流程](kaggle-manual.zh-TW.md)。使用自製或已取得許可的語料，不要提交私人文本、權重或憑證。

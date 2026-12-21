@@ -46,6 +46,6 @@ hf auth login
   --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
 ```
 
-`--resume` 的 repo 預設也是這次的備份目的地，不需重填 `--hf-repo`。它會先鎖定該 repo 的最新 commit，再抓對應訓練階段的檔案，讀出底模、架構、優化器與目前步數。`--max-steps` 是累計上限；原本的階段有父模型時，仍要提供相同的 `--init-full` 或 `--init-adapter`。裝置／DDP、未記錄的自訂參數和資料由你提供；設定不同時，Lai 會拒絕精確續訓。若本次有時限，再傳 `--time-limit`。不想更新 HF 可加 `--no-hf-upload`。
+`--resume` 的 repo 預設也是這次的備份目的地，不需重填 `--hf-repo`。它會先鎖定該 repo 的最新 commit，再抓對應訓練階段的檔案，讀出底模、架構、優化器與目前步數。`--max-steps` 是累計上限；原本的階段有父模型時，仍要提供相同的 `--init-full`。裝置／DDP、未記錄的自訂參數和資料由你提供；設定不同時，Lai 會拒絕精確續訓。若本次有時限，再傳 `--time-limit`。不想更新 HF 可加 `--no-hf-upload`。
 
 要回到更早的備份，依收據的 `remote.repo`、`remote.path` 和 `remote.revision` 執行 `hf download OWNER/REPO CHECKPOINT_PATH --revision COMMIT --local-dir restored`，再用 `--resume LOCAL_CHECKPOINT`。請使用產生該 checkpoint 的程式版本。新版入口不會自動搜尋舊備份目錄。只使用信任的私人 repo；不會上傳語料或 Git 程式碼。

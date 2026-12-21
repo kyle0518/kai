@@ -10,7 +10,7 @@ from time import perf_counter
 from types import SimpleNamespace
 
 from training import qwen
-from training.architecture_config import RECURRENT, add_gated_residual_option, architecture_settings
+from training.architecture_config import PUBLIC_ARCHITECTURES, add_gated_residual_option, architecture_settings, public_architecture
 from .forward_speed import nonnegative, positive, timing_summary
 
 
@@ -18,8 +18,8 @@ def parser():
     p = argparse.ArgumentParser(prog='lai bench-train', description=__doc__)
     p.add_argument('--model', default=qwen.MODEL_ID)
     p.add_argument('--revision')
-    p.add_argument('--architecture', choices=('dense', *RECURRENT), default='dualloop')
-    p.add_argument('--baseline-architecture', choices=('dense', *RECURRENT), default='dense')
+    p.add_argument('--architecture', type=public_architecture, choices=PUBLIC_ARCHITECTURES, default='loop')
+    p.add_argument('--baseline-architecture', type=public_architecture, choices=PUBLIC_ARCHITECTURES, default='dense')
     add_gated_residual_option(p)
     p.add_argument('--baseline-gated-residual', action='store_true', help='also gate the baseline writebacks')
     p.add_argument('--parallelism', choices=('single', 'mp', 'mp-pipeline'), default='single')

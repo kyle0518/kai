@@ -17,7 +17,7 @@
 
 **CPT。** 此處是指令模型的領域續訓，不是從零預訓練。[Replay on Demand](https://arxiv.org/abs/2609.40089)提醒不要只看適應新資料的能力，也要看舊能力遺忘。因此用新文章驗證 loss 加固定聊天與一般能力回歸共同決定。現行程式用獨立文章與固定切分，沒有冒稱實作論文的動態重播。用 `--validation-windows` 限制驗證成本時請固定資料順序，正式驗收要涵蓋不同來源。
 
-**全量更新。** 預設 `--method full`。FP32 主權重、FP32 梯度與 [PyTorch Adafactor](https://docs.pytorch.org/docs/2.9/generated/torch.optim.Adafactor.html) 的分解二階統計，不存 Adam 的兩份全尺寸 moments。`foreach=False` 限制 optimizer 暫存。`--learning-rate` 是相對步長上限，不能與 AdamW 的絕對步長直接比較。CPT／SFT／RL／QAT 起始值分別為 `3e-4 / 2e-4 / 2e-5 / 5e-5`，不是品質最優保證。
+**全量更新。** FP32 主權重、FP32 梯度與 [PyTorch Adafactor](https://docs.pytorch.org/docs/2.9/generated/torch.optim.Adafactor.html) 的分解二階統計，不存 Adam 的兩份全尺寸 moments。`foreach=False` 限制 optimizer 暫存。`--learning-rate` 是相對步長上限，不能與 AdamW 的絕對步長直接比較。CPT／SFT／RL／QAT 起始值分別為 `3e-4 / 2e-4 / 2e-5 / 5e-5`，不是品質最優保證。
 
 預設只用一張卡。明確加 `--split-model` 才啟用單程序分層，而不是資料並行；隱藏狀態跨卡保留梯度，末層結果回到第 0 卡共用詞嵌入和輸出權重。分層使用前兩張可見 GPU，可用 `CUDA_VISIBLE_DEVICES` 選卡。兩張卡並非同時處理兩批資料，不承諾加速。T4 使用 FP16 autocast 與動態 loss scaling；Ampere 以上使用 BF16。模型置於訓練模式時開 activation checkpointing。不論 dense 或 Loop，缺少任一實體參數的梯度就中止。SFT 只算末輪回答的詞表 logits；累積時依總監督 token 數正規化。
 
@@ -32,7 +32,7 @@
 | GPU 1 | 5–23 層 | 8.093 GiB | 0.047 GiB | 8.140 GiB |
 | 單卡對照 | 完整模型 | 14.028 GiB | 1.895 GiB | 15.923 GiB |
 
-上述為 FP32 權重及梯度每參數 8 bytes，加上各矩陣列／行統計、一維向量未分解的統計，以及最大單一矩陣的 FP32 update。未計入啟動值、logits、反向、量化代理、CUDA 和碎片；必須讀真實 `metrics.jsonl` 的 `peak_allocated_per_gpu`，再看系統剩餘空間。全量 checkpoint 約 7 GiB，原子替換期間約需兩倍空間，另需預留原模型下載與環境空間。舊的 [rsLoRA](https://arxiv.org/abs/2312.03732) 只在明確指定 `--method rslora` 時使用。
+上述為 FP32 權重及梯度每參數 8 bytes，加上各矩陣列／行統計、一維向量未分解的統計，以及最大單一矩陣的 FP32 update。未計入啟動值、logits、反向、量化代理、CUDA 和碎片；必須讀真實 `metrics.jsonl` 的 `peak_allocated_per_gpu`，再看系統剩餘空間。全量 checkpoint 約 7 GiB，原子替換期間約需兩倍空間，另需預留原模型下載與環境空間。
 
 ## 2. 有正解才做 RLVR
 
@@ -50,13 +50,13 @@
 
 [Reasoning-QAT](https://arxiv.org/abs/2601.14888)研究了 PTQ 起點與蒸餾；[QUASAR](https://arxiv.org/abs/2608.13966)分析了浮點與離散空間的落差。這裡採用較省資源的**decoder 投影 fake quant＋末輪交叉熵**，不載入第二份教師。未實作其完整蒸餾或重建演算法。像 [E8-QAT](https://arxiv.org/abs/2610.27699) 的格點碼本不等於可直接給目標 CPU 使用的 GGUF，暫不做為出貨配方。
 
-1. `training.qat` 模擬 [GGML 固定版本的 Q4_0 參考量化](https://github.com/ggml-org/llama.cpp/blob/e2dd959dea2a65f86019e6e99ad0c593d58eded1/ggml/src/ggml-quants.c)：先轉 F16，以每列連續 32 個權重分組，取第一個絕對最大值的帶號值除以 −8，整數範圍 −8 至 7，儲存尺度為 F16。反向用直通梯度。這和「凍結一個 4-bit 模型、另外加浮點 adapter」不同。
+1. `training.qat` 模擬 [GGML 固定版本的 Q4_0 參考量化](https://github.com/ggml-org/llama.cpp/blob/e2dd959dea2a65f86019e6e99ad0c593d58eded1/ggml/src/ggml-quants.c)：先轉 F16，以每列連續 32 個權重分組，取第一個絕對最大值的帶號值除以 −8，整數範圍 −8 至 7，儲存尺度為 F16。反向用直通梯度。
 2. 全量模式在每次前向模擬線性投影，反向用 STE；儲存未取整的 FP32 主權重，不儲存代理權重。部署讀取全量 Dense checkpoint，確認固定提示 logits 有限，再使用 [官方轉換器](https://github.com/ggml-org/llama.cpp/blob/e2dd959dea2a65f86019e6e99ad0c593d58eded1/conversion/qwen.py) 的 `--no-mtp` 轉文字 GGUF，最後用 `llama-quantize --pure --token-embedding-type Q8_0 --output-tensor-type Q8_0`。投影順序、硬體算術、不對齊矩陣與輸出頭仍可能造成差異，必須測真檔。
 3. `export.json` 是相容性記錄，不是品質結論。`bench-*.json` 分開量 prompt processing 與逐 token 生成，不是完整聊天延遲。在目標機用 `llama-cli` 重跑封存題並記錄首字、RSS 與吞吐；保留 Q8_0 和原始 checkpoint 供回退。
 
 ## 4. 架構與局部編輯的界線
 
-LoopRes 採用[論文表 7](https://arxiv.org/html/2611.31094v3#A1) 的 Qwen3.5-2B-Base 配置：前 6／中 12／後 6，中段跑三次，藉跨輪殘差注意力讀上一輪區塊。共 48 次層運算，不等於延遲一定兩倍。先驗證浮點訓練和評估；RL 與量化部署尚未接。
+Loop 讓 L8–L11 與 L12–L15 各跑兩輪，使用各自的零起始閘門，共 32 次層運算，Dense 為 24 次。運算次數不等於延遲倍數。先看浮點訓練和未量化評估；RL 與標準量化匯出只接相容 Dense checkpoint。
 
 [SLEA](https://arxiv.org/abs/2612.16371)強調多語編輯的正確性與局部性須分開量；[OR-Bench](https://arxiv.org/abs/2405.20947)提示正常問題遭誤拒需要獨立測量。用未見改寫與無關保留題做檢查，不以拒答總數下降作為唯一目標。針對單一業務事實或正常問題誤拒的修正，優先採可撤回的局部調整；不能把這種測試當成整體模型無副作用的證明。
 
@@ -70,5 +70,5 @@ python3 -m unittest training.test_kaggle_chain
 LAI_LLAMA_DIR=runs/llama.cpp python3 -m unittest training.test_qat
 ```
 
-- **四段交接**：從產生的 Notebook 解出真實程式，在暫存目錄模擬掛載，將裝置改成 CPU 並替換環境預檢。先用一個無關提示讓微型 Qwen3.5 學會抽樣兩個數字，避免隨機權重幾乎不可能答對並寫出 EOS。CPT、SFT、RL 和 QAT 各更新一次；分別執行全量 Loop 與舊版 rsLoRA，檢查父 checkpoint 或 adapter 的雜湊、權重確實改變、RL 得分有差異且梯度非零。真實取樣與計分沒有替身。這驗證的是管線，不是解題能力，也未涵蓋雲端安裝、顯存或 Kaggle 服務。
+- **四段交接**：使用微型 Qwen3.5 和已審閱的資料，驗證 Dense 的 CPT、SFT、RL、QAT 逐段讀回完整 checkpoint、權重更新和驗證結果。另用全參數 Loop 驗證 CPT/SFT 重載與未量化生成。這是離線流程檢查，不代表實測 Kaggle、顯存或正式模型品質。
 - **Q4_0 數值**：把含零值與正負等幅極值的 65,536 個權重先轉 F16，比對模擬器與本機編譯的 `quantize_row_q4_0_ref` → `dequantize_row_q4_0`。容許誤差為零。沒設 `LAI_LLAMA_DIR` 會略過這個原生測試。通過只表示這些浮點輸入的參考格點一致，不表示整個量化模型與訓練代理等價。

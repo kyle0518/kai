@@ -13,7 +13,7 @@ from .test_sft import tiny_model
 ENTRY = Path(__file__).resolve().parents[1] / 'lai'
 
 
-@unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers','peft')), 'requires training dependencies')
+@unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'requires training dependencies')
 class FSDP2Tests(unittest.TestCase):
     def setUp(self):
         self.work = Path(self.enterContext(TemporaryDirectory()))
@@ -25,22 +25,22 @@ class FSDP2Tests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, (result.stdout + result.stderr)[-8500:])
         return result
 
-    def test_two_rank_loopres_cpt_checkpoints_and_resumes(self):
+    def test_two_rank_dualloop_cpt_checkpoints_and_resumes(self):
         root = self.work
         for optimizer in ('adamw', 'adafactor', 'muon'):
             with self.subTest(optimizer=optimizer):
                 self.work = root / optimizer
                 self.work.mkdir()
-                self.verify_two_rank_loopres_cpt(optimizer)
+                self.verify_two_rank_dualloop_cpt(optimizer)
 
-    def verify_two_rank_loopres_cpt(self, optimizer):
+    def verify_two_rank_dualloop_cpt(self, optimizer):
         import torch
         from .full import OPTIMIZER_IDS
 
         tiny_model(self.work / 'tiny', (('linear_attention',) * 3 + ('full_attention',)) * 6)
         self.command('prepare', 'cpt', '--smoke', '--output', 'books', '--tokenizer', 'tiny')
         root = ['train','cpt','--data','books','--device','cpu',
-                '--nproc','2','--fsdp2','--optimizer',optimizer,'--architecture','loopres','--max-length','32',
+                '--nproc','2','--fsdp2','--optimizer',optimizer,'--architecture','dualloop','--max-length','32',
                 '--validation-windows','2','--gradient-accumulation','2',
                 '--data-cache-dir','unexpected-window-cache','--no-hf-upload','--no-wandb']
         first = self.command(*root, '--model','tiny','--max-steps','1','--output','one')
@@ -57,11 +57,11 @@ class FSDP2Tests(unittest.TestCase):
         self.assertEqual(resumed['signature']['world_size'], 2)
         self.assertEqual(whole['step'], resumed['step'])
         self.assertEqual(set(whole['full']), set(resumed['full']))
-        self.assertGreater(whole['full']['model.queries'].abs().sum().item(), 0)
+        self.assertGreater(whole['full']['model.loop_gates.0.bias'].abs().sum().item(), 0)
         for key in whole['full']:
             torch.testing.assert_close(whole['full'][key], resumed['full'][key], rtol=0, atol=0)
         hardware = json.loads((self.work/'both/run.json').read_text())['hardware']
-        self.assertEqual(hardware['logical_layers'], 48)
+        self.assertEqual(hardware['logical_layers'], 32)
         self.assertTrue(all(0 < n < hardware['total_parameters'] for n in hardware['sharded_parameters_per_rank']))
         self.assertEqual(sum(hardware['sharded_parameters_per_rank']), hardware['total_parameters'])
 

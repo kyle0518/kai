@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 
 from .progress_style import NOTEBOOK_PREFIX
 from . import prepare_sft, prepare_stage
-from .architecture_config import ARCHITECTURES
+from .architecture_config import PUBLIC_ARCHITECTURES, public_architecture
 
 ROOT = Path(__file__).resolve().parents[1]
 CODE_FILE = 'lai-training.ipynb'
@@ -24,7 +24,8 @@ ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTesla
 # Do not package .git, auth files, fixtures, notebooks, arbitrary input data, or user outputs.
 RUNTIME = (
     'training/timebox.py', 'training/arguments.py', 'training/precision.py', 'training/progress.py', 'training/progress_style.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/gpu_kernels.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/mp_pipeline.py', 'training/mp_dual.py', 'training/plan_memory.py', 'training/fsdp_optimizers.py', 'training/mtp.py', 'training/mtp_config.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
-    'training/kaggle_job.py', 'training/architecture.py', 'training/architecture_config.py', 'training/loop_res.py', 'training/loop_cache.py', 'training/dual_loop.py', 'training/gated_residual.py',
+    'training/kaggle_job.py', 'training/architecture.py', 'training/architecture_config.py', 'training/loop_cache.py', 'training/dual_loop.py', 'training/gated_residual.py',
+    'training/ple_config.py', 'training/ple.py',
     'training/prep_workers.py', 'training/prepared_output.py', 'training/data_cache.py', 'training/data_cache_compat.py', 'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
     'training/requirements-sft.txt', 'training/sft.py', 'training/train.py', 'training/sft_seed.json', 'training/zh_tw.py',
     'evaluation/engine.py', 'evaluation/grading.py', 'evaluation/profiles.py',
@@ -256,7 +257,7 @@ def build(args):
     dataset_sources = list(dict.fromkeys(args.dataset_source))
     kernel_sources = list(dict.fromkeys(args.kernel_source))
     mounted_model = args.model is not None and Path(args.model).is_absolute()
-    if any((args.data, mounted_model, args.resume, args.wheelhouse, args.init_adapter, args.init_full)) and not (dataset_sources or kernel_sources):
+    if any((args.data, mounted_model, args.resume, args.wheelhouse, args.init_full)) and not (dataset_sources or kernel_sources):
         raise ValueError('Mounted paths need a --dataset-source or --kernel-source')
     if args.offline and not mounted_model and args.mode != 'probe':
         raise ValueError('--offline requires --model pointing to an attached pinned snapshot')
@@ -264,21 +265,21 @@ def build(args):
         raise ValueError('--offline requires --no-install or an attached --wheelhouse')
     if args.no_install and args.wheelhouse:
         raise ValueError('--wheelhouse is used for package installation; omit --no-install')
-    settings = dict(version=1, stage=args.stage, init_adapter=args.init_adapter, init_full=args.init_full,
+    settings = dict(version=1, stage=args.stage, init_full=args.init_full,
                     from_kernel=args.from_kernel, from_dataset=args.from_dataset,
                     group_size=args.group_size, max_new_tokens=args.max_new_tokens,
                     device=args.device, mode=args.mode, data=args.data, model=args.model, revision=args.revision,
                     resume=args.resume, output=args.working_output or f'/kaggle/working/{name}',
                     max_steps=args.max_steps, max_length=args.max_length, epochs=args.epochs,
                     gradient_accumulation=args.gradient_accumulation, batch_size=args.batch_size,
-                    method=args.method, rank=args.rank, alpha=args.alpha, learning_rate=args.learning_rate,
+                    learning_rate=args.learning_rate,
                     save_every=args.save_every, seed=args.seed, evaluate=args.evaluate, split_model=args.split_model,
                     parallelism=args.parallelism,
                     mixed_precision=args.mixed_precision, tf32=args.tf32,
                     mtp=args.mtp, mtp_depth=args.mtp_depth, mtp_weight=args.mtp_weight,
+                    ple=args.ple, ple_groups=args.ple_groups,
                     install_dependencies=not args.no_install, wheelhouse=args.wheelhouse,
-                    architecture=args.architecture, architecture_layers=args.architecture_layers,
-                    moe_experts=args.moe_experts)
+                    architecture=args.architecture, architecture_layers=args.architecture_layers)
     # Normalize once locally to catch bad options without registering a Kaggle job.
     job = normalize_settings(settings)
     files = sources()
@@ -449,15 +450,15 @@ def main(argv=None):
     from .precision import add_options as add_precision_options
 
     add_precision_options(nb)
-    from . import mtp_config
+    from . import mtp_config, ple_config
 
     mtp_config.add_options(nb)
+    ple_config.add_options(nb, argparse)
     nb.add_argument('--split-model', action='store_true', help='explicitly split full training across two CUDA GPUs')
     nb.add_argument('--parallelism', choices=('mp', 'mp-pipeline'), help='explicit serial or pipelined two-GPU MP')
     nb.add_argument('--accelerator', help='Kaggle machine shape matching --device')
     nb.add_argument('--stage', choices=('cpt', 'sft', 'rl', 'qat'), default='sft')
     nb.add_argument('--init-full', help='mounted previous full run (train directory)')
-    nb.add_argument('--init-adapter', help='mounted previous run adapter path, with sibling run and summary')
     nb.add_argument('--from-kernel', help='attach and locate the previous Lai training output')
     nb.add_argument('--from-dataset', help='attach an owner/slug and find its prepared split')
     nb.add_argument('--group-size', type=int, help='RL only: samples per prompt (default: 4)')
@@ -473,14 +474,12 @@ def main(argv=None):
     nb.add_argument('--no-install', action='store_true', help='trust preinstalled runtime dependencies')
     nb.add_argument('--wheelhouse', help='mounted folder of compatible dependencies for offline install')
     nb.add_argument('--evaluate', action='store_true', help='include paired Qwen evaluation on CUDA only')
-    nb.add_argument('--architecture', choices=ARCHITECTURES,
+    nb.add_argument('--architecture', type=public_architecture, choices=PUBLIC_ARCHITECTURES,
                     help='fresh full jobs default to dense, later stages inherit their parent architecture')
     nb.add_argument('--architecture-layers', help='comma-separated zero-based text layer indices')
-    nb.add_argument('--moe-experts', type=int, help='number of top-1 MoE experts per converted layer')
-    nb.add_argument('--method', default='full', choices=('full', 'rslora', 'lora'))
     nb.add_argument('--learning-rate', type=float)
     for key, default in (('max-steps', None), ('max-length', None), ('gradient-accumulation', None),
-                         ('epochs', 1), ('batch-size', 1), ('rank', None), ('alpha', None), ('save-every', 50), ('seed', 42)):
+                         ('epochs', 1), ('batch-size', 1), ('save-every', 50), ('seed', 42)):
         nb.add_argument('--' + key, type=int, default=default)
     nb.set_defaults(function=build)
     un = sub.add_parser('unpack', help='extract the code a built notebook would run')

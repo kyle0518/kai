@@ -29,28 +29,20 @@ kaggle kernels output "$owner/lai-gpu-smoke" -p runs/kaggle/gpu-smoke-output
 Confirm `train/summary.json` reports `step=1`, finite validation loss and `format=lai-full-text-v1`. Keep the complete `train/` directory with `run.json`, `metrics.jsonl` and `checkpoint.pt`. For the split build, verify two partitions and per-GPU peaks. That is a runtime smoke check, not evidence that a model improved. For evaluation, pass the actual downloaded `train/` directory to `--full-run`.
 
 <a id="loop"></a>
-## Single-GPU LoopRes smoke run
+## Loop CUDA smoke run
 
-Specify `--architecture loopres` from the first CPT or direct SFT stage. Use one CUDA GPU, not two-device layer splitting. SFT can inherit a LoopRes CPT checkpoint. Limit the LoopRes run to supported stages and unquantized evaluation; see the [architecture guide](architecture-lab.md).
+Choose `--architecture loop` in the first CPT or direct SFT stage. With two GPUs, choose `--parallelism mp` for a serial layer split. For a single L4:
 
 ```bash
 owner=YOUR_KAGGLE_USERNAME
 python3 -m training.kaggle_cli build \
-  --kernel "$owner/lai-loopres-smoke" --device cuda --accelerator NvidiaL4 \
-  --architecture loopres --model Qwen/Qwen3.5-2B \
-  --output runs/kaggle/loopres-smoke
-kaggle kernels push -p runs/kaggle/loopres-smoke --accelerator NvidiaL4
+  --kernel "$owner/lai-loop-smoke" --device cuda --accelerator NvidiaL4 \
+  --architecture loop --model Qwen/Qwen3.5-2B --output runs/kaggle/loop-smoke
+kaggle kernels push -p runs/kaggle/loop-smoke --accelerator NvidiaL4
 ```
 
-## Measure Dense vs LoopRes generation speed
-
-Run `./lai bench-generate --architecture loopres --device cuda` in a Kaggle notebook to measure first-token and decode speed. See the [copy-and-paste notebook recipe](forward-speed.zh-TW.md) for setup and how to read the speed ratio.
+`--ple` adds N-gram PLE after groups 1, 3 and 5; see [architecture comparisons](architecture-lab.md). For generation speed, run `./lai bench-generate --architecture loop --device cuda` and see the [notebook recipe](forward-speed.zh-TW.md).
 
 ## Continue a private run
 
 Use a reviewed and prepared data split and keep the model revision, architecture, training settings and code revision identical for an exact resume. Save the full output and pin the downloaded checkpoint to its recorded backup revision. For Hub backups, timeout handling and resume, see [timed runs and checkpoints](time-limits.md).
-
-<a id="edit"></a>
-## Optional local adapter edit
-
-The edit tool starts from a dense SFT or RL adapter. Prepare separate reviewed fixes and retention examples in the SFT format, with at least two independent families each and a maximum of 128 examples per file. Keep additional test prompts outside layer selection and tuning. Check that fix validation NLL improves, retention NLL rises by no more than 0.01, and disabling the edit reproduces the pre-edit result. This is a screen, not proof of correct answers; compare parent and edited replies before keeping it. Use external lookups for facts that change, not a weight edit.

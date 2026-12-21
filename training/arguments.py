@@ -38,7 +38,7 @@ def default_model_revision(model):
 
 
 def require_model_source(parser, args):
-    if args.resume or args.init_full or args.init_adapter:
+    if args.resume or args.init_full:
         # Inherited training must never substitute the default for a recorded pin.
         return
     if not args.model:

@@ -25,7 +25,7 @@ class KaggleJobTests(unittest.TestCase):
 
     def test_check_only_skips_runtime(self):
         cfgpath = self.root / 'job.json'
-        cfgpath.write_text('{"device":"tpu","method":"rslora"}', encoding='utf-8')
+        cfgpath.write_text('{"device":"tpu"}', encoding='utf-8')
         with patch.object(job, 'run', side_effect=AssertionError), redirect_stdout(io.StringIO()) as out:
             cfg = job.main(['--settings', str(cfgpath), '--validate-only'])
         self.assertEqual(cfg, json.loads(out.getvalue()))
@@ -48,14 +48,14 @@ class KaggleJobTests(unittest.TestCase):
         bad = [
             ({'mode': 'train'}, 'prepared data'),
             ({'mode': 'train', 'data': data}, r'--model'),
-            ({'device': 'tpu', 'method': 'rslora', 'evaluate': True}, 'separately'),
+            ({'device': 'tpu', 'evaluate': True}, 'separately'),
             ({'version': True}, 'version'),
             ({'evaluate': 'true'}, 'boolean'),
             ({'wheelhouse': data, 'install_dependencies': False}, 'requires'),
             ({'max_steps': True}, 'positive integer'),
             ({'seed': -1}, 'nonnegative'),
             ({'learning_rate': float('inf')}, 'finite'),
-            ({'method': 'other'}, 'rslora or lora'),
+            ({'method': 'other'}, 'Unknown job settings'),
             ({'steps': 1}, 'Unknown'),
             ({'model': 'invalid-model-path'}, 'Hub model ID'),
             ({'output': data}, 'must be inside'),
@@ -69,17 +69,16 @@ class KaggleJobTests(unittest.TestCase):
     def test_architecture_commands_are_canonical_and_tpu_fails_closed(self):
         baseline = self.config()
         self.assertEqual(job.architecture_args(baseline), [])
-        loopres = self.config(architecture='loopres')
-        self.assertEqual(self.config(**loopres), loopres)
-        split = self.config(architecture='loopres', split_model=True)
+        dual = self.config(architecture='dualloop')
+        self.assertEqual(self.config(**dual), dual)
+        split = self.config(architecture='dualloop', split_model=True)
         self.assertTrue(split['split_model'])
-        self.assertEqual(job.architecture_args(loopres),
-                         ['--architecture', 'loopres', '--architecture-layers', ','.join(map(str, range(6, 18)))])
-        moe = self.config(method='rslora', architecture='moe', architecture_layers=[11], moe_experts=2)
-        self.assertEqual(job.architecture_args(moe),
-                         ['--architecture', 'moe', '--architecture-layers', '11', '--moe-experts', 2])
+        self.assertEqual(job.architecture_args(dual),
+                         ['--architecture', 'loop', '--architecture-layers', ','.join(map(str, range(8, 16)))])
+        with self.assertRaisesRegex(ValueError, 'architecture must be'):
+            self.config(architecture='moe')
         with self.assertRaisesRegex(ValueError, 'requires|require'):
-            self.config(device='tpu', architecture='loopres')
+            self.config(device='tpu', architecture='dualloop')
         with self.assertRaisesRegex(ValueError, 'architecture must be'):
             self.config(architecture='loop')
 
@@ -98,7 +97,7 @@ class KaggleJobTests(unittest.TestCase):
         self.assertEqual(called.call_args.args[0],
                          [python, '-m', 'training.gpu_kernels', '--wheelhouse', wheelhouse])
         with patch.object(job, 'execute') as called:
-            job.python_runtime(self.config(device='tpu', method='rslora', wheelhouse=wheelhouse), self.root / 'temp', {})
+            job.python_runtime(self.config(device='tpu', wheelhouse=wheelhouse), self.root / 'temp', {})
         calls = [cmd.args[0] for cmd in called.call_args_list]
         self.assertEqual(len(calls), 3)
         self.assertIn('--without-pip', calls[0])
@@ -126,21 +125,20 @@ class KaggleJobTests(unittest.TestCase):
             job.run(cfg, self.root)
         self.assertEqual(job.read_settings(out / 'job.json'), rec)
 
-    @unittest.skipUnless(all(find_spec(p) for p in ('torch', 'peft', 'transformers')),
+    @unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers')),
                          'install SFT requirements to run the offline integration case')
     def test_worker_runs_real_training_and_evaluation_offline(self):
         from .test_sft import tiny_model
 
         snapshot = self.root / 'input/tiny'
-        tiny_model(snapshot)
-        for architecture in ('dense', 'moe'):
+        tiny_model(snapshot, (('linear_attention',) * 3 + ('full_attention',)) * 6)
+        for architecture in ('dense', 'dualloop'):
             with self.subTest(architecture=architecture):
                 self.check_worker_artifacts(snapshot, architecture)
 
     def check_worker_artifacts(self, snapshot, architecture):
-        cfg = self.config(method='rslora', model=str(snapshot), install_dependencies=False, evaluate=True,
+        cfg = self.config(model=str(snapshot), install_dependencies=False, evaluate=True,
                           max_length=512, architecture=architecture,
-                          architecture_layers='0' if architecture != 'dense' else None,
                           output=str(self.root / 'working' / architecture))
         commands = []
         execute = job.execute
@@ -167,9 +165,8 @@ class KaggleJobTests(unittest.TestCase):
         self.assertFalse(any('--dry-run' in c or '--check' in c for c in commands))
         out = Path(cfg['output'])
         self.assertEqual({p.name for p in out.iterdir()}, {'train', 'eval', 'job.json'})
-        adapter = out / 'train/adapter'
-        self.assertTrue((adapter / 'adapter_model.safetensors').is_file())
-        self.assertEqual(job.read_architecture(adapter)['architecture'], architecture)
+        self.assertFalse((out / 'train/adapter').exists())
+        self.assertEqual(job.read_settings(out / 'train/run.json')['signature']['architecture']['architecture'], architecture)
         self.assertTrue((out / 'train/checkpoint.pt').is_file())
         self.assertTrue((out / 'eval/review.jsonl').is_file())
         if architecture != 'dense':
