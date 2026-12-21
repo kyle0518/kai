@@ -81,12 +81,14 @@ class Group:
         return [item.item() for item in output]
 
 
-def backward(wrapper, local_batches, fallback, group, global_tokens, scaler, pad, device):
+def backward(wrapper, local_batches, fallback, group, global_tokens, scaler, pad, device, *,
+             track_components=False):
     """One DDP average for the whole optimizer step; dummy-only ranks contribute zero, never duplicate data."""
+    import torch
     import torch.distributed as dist
     from .train import loss_sum
 
-    total = None
+    total, components = None, None
     for index, batch in enumerate(local_batches):
         # DDP requires that all ranks participate, including a partially empty final global batch.
         # FSDP2 synchronizes each microbatch so unsharded gradients never
@@ -94,9 +96,20 @@ def backward(wrapper, local_batches, fallback, group, global_tokens, scaler, pad
         sync = (nullcontext() if getattr(wrapper, '_lai_fsdp2', False) or index + 1 == len(local_batches)
                 else wrapper.no_sync())
         with sync:
-            ce = loss_sum(wrapper, batch or [fallback], pad, device)
-            value = ce * (group.size / global_tokens if batch else 0.0)
+            ce = loss_sum(wrapper, batch or [fallback], pad, device, track_components=track_components)
+            scale = group.size / global_tokens if batch else 0.0
+            if track_components:
+                ce, parts = ce
+                weighted = parts * scale
+                components = weighted if components is None else components + weighted
+            value = ce * scale
             scaler.scale(value).backward()
         total = value.detach() if total is None else total + value.detach()
+    if components is not None:
+        # One small collective, with the same token weights as the update.
+        reduced = torch.cat((total.view(1), components))
+        dist.all_reduce(reduced)
+        reduced /= group.size
+        return reduced[0], reduced[1:]
     dist.all_reduce(total)
     return total / group.size

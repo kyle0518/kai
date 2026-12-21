@@ -10,6 +10,8 @@ s1   + embedding(x[t+2]) ── same MTP ────> s2 ── tied LM head �
 
 Each step sees only its prefix and the previous true token. The target token is never an input at that prediction position. CPT never crosses a document/window boundary; SFT only scores the final supervised answer and its terminator. Lai takes the mean of the auxiliary loss sums at the chosen depths, multiplies it by `--mtp-weight`, and adds the primary loss, using the same global primary token count. The block and vocabulary loss are recomputed during backward; the tied head projects at most 128 target rows at a time. Extra steps cost compute, not extra block weights.
 
+With `./lai train … --mtp`, every optimizer update displays `NTP loss` and `MTP loss` separately and records `ntp_loss` and `mtp_loss` alongside the total `loss` in `metrics.jsonl`. MTP loss is averaged across the selected horizons and divided by the same global supervised-token count as NTP, before applying `--mtp-weight`. The objective is still `loss = ntp_loss + mtp_weight × mtp_loss`. Validation still measures NTP only.
+
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--mtp` | Off | Train the pretrained branch, or train just the text backbone. |

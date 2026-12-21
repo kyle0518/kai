@@ -121,7 +121,8 @@ def projected_cross_entropy(head, hidden, labels):
     return loss
 
 
-def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main_labels=None, **kwargs):
+def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main_labels=None,
+                     mtp_loss_components=False, **kwargs):
     if mtp_positions is None:
         return base._lai_stock_forward(*args, **kwargs)
     if args or kwargs.get('use_cache') is not False:
@@ -159,7 +160,11 @@ def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main
         else:
             logits.append(head(selected))
     if training_loss:
-        return primary + (base._lai_mtp_weight / depth) * auxiliary
+        total = primary + (base._lai_mtp_weight / depth) * auxiliary
+        if mtp_loss_components:
+            # Reuse this forward: detached raw loss sums are only for reporting.
+            return total, torch.stack((primary.detach(), auxiliary.detach()))
+        return total
     return primary, tuple(logits)
 
 

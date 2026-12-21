@@ -299,11 +299,35 @@ def before_positive_switches(current):
         name: POSITIVE_SWITCHES[name][0] for name in changed}})
 
 
+# Reporting detached NTP/MTP components does not change the optimizer objective.
+# Bridge only the exact source pairs for the serial and distributed paths.
+MTP_LOSS_METRICS = {
+    'train.py': (POSITIVE_SWITCHES['train.py'][1],
+                 '281cd64ff4f1dd99e2a9253797612c7c4d6650134cddac37eae1af8f3cc123da'),
+    'distributed.py': (NOTEBOOK_LAUNCHER[1],
+                       'bffc3a3b0dc4da04e322e69ecd87fd0765b4bd768a4d93ad6ab25084110f54a1'),
+    'mtp.py': ('ca318b96680badf9b51d1a7a6a54b2ec0ef2a14be7d4f0cee0df356924787452',
+               'bda65eea4c4e6b1dc7a0422a0b78013af29191f9ce45f725d4677e2ba1c2ae53'),
+}
+
+
+def before_mtp_loss_metrics(current):
+    src = current.get('source_sha256', {})
+    changed = MTP_LOSS_METRICS.keys() & src.keys()
+    if 'train.py' not in changed or any(src[name] != MTP_LOSS_METRICS[name][1] for name in changed):
+        return None
+    return dict(current, source_sha256={**src, **{name: MTP_LOSS_METRICS[name][0] for name in changed}})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    prior_metrics = before_mtp_loss_metrics(current)
+    if prior_metrics is not None and (resume_matches(previous, prior_metrics)
+                                      or pre_cpt_tokens_match(previous, prior_metrics)):
+        return True
     prior_switches = before_positive_switches(current)
     if prior_switches is not None and (resume_matches(previous, prior_switches)
                                        or pre_cpt_tokens_match(previous, prior_switches)):

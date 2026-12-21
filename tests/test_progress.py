@@ -82,6 +82,24 @@ class ProgressTests(unittest.TestCase):
         self.assertIn('\r\x1b[2K', out)
         self.assertNotIn('"supervised_tokens_per_second"', out)
 
+    def test_split_mtp_losses_are_visible_in_narrow_terminal_and_notebook(self):
+        self.metrics.update(ntp_loss=2.2, mtp_loss=1.0)
+        config = json.loads(self.run_info)
+        config['signature']['mtp'] = {'weight': .3}
+        self.run_info = json.dumps(config)
+        for stream, env in ((FakeTerminal(), None), (io.StringIO(), {'LAI_NOTEBOOK_PROGRESS': 'events'})):
+            output = self.dispatch(stream, env=env)
+            self.assertIn('NTP loss 2.2000', output)
+            self.assertIn('MTP loss 1.0000', output)
+            self.assertIn('total loss 2.5000', output)
+            self.assertIn('validation NTP loss 3.0000', output)
+        narrow = FakeTerminal()
+        with (patch.dict(os.environ, {'TERM': 'xterm'}, clear=True),
+              patch.object(progress, 'get_terminal_size', return_value=os.terminal_size((48, 24)))):
+            progress.TerminalProgress(narrow, 'cpt', self.run).draw(self.metrics, 60)
+        self.assertIn('NTP 2.2000', narrow.getvalue())
+        self.assertIn('MTP 1.0000', narrow.getvalue())
+
     def test_redirects_and_dumb_terminals_use_static_readable_text(self):
         for stream, env in ((io.StringIO(), None), (FakeTerminal(), {'TERM': 'dumb'})):
             out = self.dispatch(stream, env=env)
@@ -223,7 +241,8 @@ class ProgressTests(unittest.TestCase):
     def test_notebook_launcher_preserves_reviewed_old_ddp_and_fsdp_checkpoints(self):
         from training import data_cache_compat as compat, prepare_sft
         old, new = compat.NOTEBOOK_LAUNCHER
-        self.assertEqual(prepare_sft.file_hash(Path(distributed.__file__)), new)
+        self.assertEqual(prepare_sft.file_hash(Path(distributed.__file__)), compat.MTP_LOSS_METRICS['distributed.py'][1])
+        self.assertEqual(new, compat.MTP_LOSS_METRICS['distributed.py'][0])
         for mode in ('ddp', 'fsdp2'):
             with self.subTest(mode=mode):
                 current = dict(stage='cpt', distribution=mode, world_size=2,

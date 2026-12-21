@@ -10,6 +10,8 @@ s1   + x[t+2] 的 embedding ── 同一個 MTP ─> s2 ── LM head ──> 
 
 每跳只給當時已知的前綴與上一個真實 token，不會把答案本身餵給該預測。CPT 不跨文件或視窗；SFT 只對最後一則受監督回答與結束 token 算 loss。各跳的輔助 loss 加總後取平均，再乘上 `--mtp-weight` 加到主 loss，以相同的全域主目標 token 數正規化。反向重算 MTP block 和詞表 loss；共享 LM head 每批最多投影 128 個目標位置。多一跳會多算，但不多存一套 block 權重。
 
+用 `./lai train … --mtp` 時，每次更新會分開顯示 `NTP loss` 和 `MTP loss`，並寫入 `metrics.jsonl` 的 `ntp_loss`、`mtp_loss` 和原本的總 `loss`。MTP loss 先對各預測步取平均，再與 NTP 使用相同的全域監督 token 數正規化，顯示的是尚未乘權重的數值。訓練仍使用 `總 loss = NTP loss + mtp_weight × MTP loss`，驗證仍只量 NTP。
+
 | 參數 | 預設 | 作用 |
 | --- | --- | --- |
 | `--mtp` | 關閉 | 訓練原廠 MTP 分支，或只訓練文字主幹。 |

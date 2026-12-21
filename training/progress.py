@@ -203,7 +203,8 @@ class TerminalProgress:
             self.section('Validate', f'initial exact match {exact}  |  starting at step {step:,}')
         else:
             loss = number(row['validation_loss'], '.4f')
-            self.section('Validate', f'initial validation loss {loss}  |  starting at step {step:,}')
+            metric = 'NTP loss' if self.metadata().get('signature', {}).get('mtp') else 'loss'
+            self.section('Validate', f'initial validation {metric} {loss}  |  starting at step {step:,}')
 
         if self.notebook_live:
             self.phase('Training', step)
@@ -222,7 +223,8 @@ class TerminalProgress:
         elif 'validation_loss_after' in row:
             before = number(row.get('validation_loss_before'), '.4f')
             after = number(row['validation_loss_after'], '.4f')
-            cells.append(f'validation loss {before} {self.arrow} {after}')
+            metric = 'NTP loss' if self.metadata().get('signature', {}).get('mtp') else 'loss'
+            cells.append(f'validation {metric} {before} {self.arrow} {after}')
         tokens = row.get('supervised_tokens_this_run', row.get('policy_tokens_this_run'))
         if numeric(tokens):
             cells.append(f'{tokens:,} tokens this run')
@@ -298,8 +300,22 @@ class TerminalProgress:
             plain = rendered = f'{self.label}  step {step:,}'
         extras = []
         loss = row.get('loss', row.get('policy_loss'))
+        ntp, mtp = row.get('ntp_loss'), row.get('mtp_loss')
+        split = numeric(ntp) and numeric(mtp)
+        if split:
+            pair = self.separator.join((f'NTP loss {ntp:.4f}', f'MTP loss {mtp:.4f}'))
+            if width is not None and len(plain + self.separator + pair) > width:
+                counter = self.style.counter(ratio, f'{step:,}', f'{limit:,}') if limit else f'step {step:,}'
+                plain = rendered = f'{self.stage}  {counter}'
+                if len(plain + self.separator + pair) > width:
+                    pair = f'NTP {ntp:.4f} MTP {mtp:.4f}'
+                if len(plain + self.separator + pair) > width:
+                    plain = rendered = ''
+            item = (self.separator if plain else '') + pair
+            plain += item
+            rendered += item
         if numeric(loss):
-            extras.append(f'loss {loss:.4f}')
+            extras.append(f'{"total loss" if split else "loss"} {loss:.4f}')
         if numeric(row.get('supervised_tokens_per_second')):
             extras.append(f'{row["supervised_tokens_per_second"]:,.0f} tok/s')
         if numeric(row.get('attempts')):

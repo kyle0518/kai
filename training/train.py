@@ -102,7 +102,7 @@ def cross_entropy_sum(logits, labels):
     return F.cross_entropy(logits.flatten(0, 1).float(), labels.flatten(), reduction='sum')
 
 
-def loss_sum(model, batch, pad, device):
+def loss_sum(model, batch, pad, device, *, track_components=False):
     inputs, labels = collate(batch, pad, device)
     with full.precision(model):
         base = getattr(model, 'module', model)
@@ -113,7 +113,8 @@ def loss_sum(model, batch, pad, device):
         positions, targets = positions_and_labels(inputs, labels, base._lai_mtp_depth)
         # The model projects and checkpoints small chunks of vocabulary logits.
         # Both objectives still use the same global NTP denominator in update().
-        return model(**inputs, mtp_positions=positions, mtp_targets=targets, mtp_main_labels=labels)
+        return model(**inputs, mtp_positions=positions, mtp_targets=targets, mtp_main_labels=labels,
+                     mtp_loss_components=track_components)
 
 
 def batches(examples, n):
@@ -189,10 +190,11 @@ def validate(model, examples, batch_size, pad, device, budget=None):
     return total / token_count(examples)
 
 
-def update(model, optimizer, scaler, examples, batch_size, pad, device, *, parallel=None):
+def update(model, optimizer, scaler, examples, batch_size, pad, device, *, parallel=None, loss_metrics=None):
     import torch
 
     model.train()
+    depth = getattr(model, '_lai_mtp_depth', None) if loss_metrics is not None else None
     if parallel:
         group, wrapper, global_tokens, fallback = parallel
     else:
@@ -200,15 +202,25 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
     # Normalize by *all* supervised tokens in the optimizer step, including a short last batch.
     for _ in range(12):
         full.zero_grad(model, optimizer)
-        total = 0.
+        total, components = 0., None
         if parallel:
             from .distributed import backward
-            total = backward(wrapper, examples, fallback, group, global_tokens, scaler, pad, device)
+            result = backward(wrapper, examples, fallback, group, global_tokens, scaler, pad, device,
+                              track_components=depth is not None)
+            if depth is not None:
+                total, components = result
+            else:
+                total = result
         elif getattr(model, '_lai_mp_pipeline', None) is not None and len(examples) > batch_size:
             total = model._lai_mp_pipeline.backward(model, batches(examples, batch_size), pad, count, scaler)
         else:
             for group in batches(examples, batch_size):
-                loss = loss_sum(model, group, pad, device) / count
+                value = loss_sum(model, group, pad, device, track_components=depth is not None)
+                if depth is not None:
+                    value, parts = value
+                    normalized = parts / count
+                    components = normalized if components is None else components + normalized
+                loss = value / count
                 total = total + loss.detach()
                 scaler.scale(loss).backward()
         if not torch.isfinite(total).item():
@@ -224,6 +236,9 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
         scaler.update()
         if scaler.get_scale() >= old_scale:
             full.refreshed(model)
+            if components is not None:
+                ntp, mtp = components.tolist()
+                loss_metrics.update(ntp_loss=ntp, mtp_loss=mtp / depth)
             return total.item(), norm.item()
         # An FP16 overflow skipped the update. Retry exactly the same examples at lower scale.
     raise FloatingPointError('Persistent FP16 overflow; no optimizer step completed')
@@ -570,14 +585,17 @@ def train(args, stack):
                 else:
                     examples = [train[i] for i in indices]
                     n = token_count(examples)
+                objectives = {} if getattr(args, 'mtp', False) else None
                 loss, norm = update(model, optimizer, scaler, examples, args.batch_size, pad, device,
-                                    parallel=parallel)
+                                    parallel=parallel, loss_metrics=objectives)
                 seconds = perf_counter() - t0
                 longest_update = max(longest_update, seconds)
                 step += 1
                 tokens += n
                 row = dict(step=step, epoch=epoch + 1, loss=loss, grad_norm=norm,
                            supervised_tokens=n, seconds=seconds, supervised_tokens_per_second=n / seconds)
+                if objectives is not None:
+                    row.update(objectives)
                 if group:
                     row['supervised_tokens_per_rank'] = rank_tokens
                 if device.type == 'tpu':

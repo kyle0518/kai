@@ -54,8 +54,12 @@ class MTPTests(unittest.TestCase):
             expected = train.cross_entropy_sum(a, labels) + .15 * (
                 train.cross_entropy_sum(b, aux_labels[0]) + train.cross_entropy_sum(c, aux_labels[1]))
             with patch.object(mtp, 'LOGIT_CHUNK', 2):
-                loss = train.loss_sum(initial, [e1, e2, e3], 0, torch.device('cpu'))
+                loss, parts = train.loss_sum(initial, [e1, e2, e3], 0, torch.device('cpu'), track_components=True)
                 torch.testing.assert_close(loss, expected)
+                self.assertFalse(parts.requires_grad)
+                torch.testing.assert_close(parts, torch.stack((
+                    train.cross_entropy_sum(a, labels),
+                    train.cross_entropy_sum(b, aux_labels[0]) + train.cross_entropy_sum(c, aux_labels[1]))))
                 loss.backward()
             self.assertTrue(all(p.grad is not None for p in initial.mtp.parameters()))
             self.assertGreater(initial.mtp.fc.weight.grad.abs().sum().item(), 0.)
@@ -71,13 +75,17 @@ class MTPTests(unittest.TestCase):
                                    env={**os.environ, 'HF_HUB_OFFLINE': '1', 'OMP_NUM_THREADS': '1'},
                                    capture_output=True, timeout=120)
                 self.assertEqual(r.returncode == 0, success, (r.stdout + r.stderr)[-4000:])
+                return r
 
             command('prepare', 'sft', '--output', 'dialogs')
             command('prepare', 'cpt', '--smoke', '--output', 'books')
             base = ['--model', 'tiny', '--device', 'cpu', '--gradient-accumulation', '1']
-            command('train', 'cpt', '--data', 'books', '--output', 'cpt', '--mtp', '--max-steps', '1', *base)
-            command('train', 'sft', '--data', 'dialogs', '--init-full', 'cpt', '--output', 'one',
-                    '--mtp', '--max-steps', '1', *base)
+            display = command('train', 'cpt', '--data', 'books', '--output', 'cpt', '--mtp', '--max-steps', '1',
+                              '--log-format', 'text', *base)
+            for field in ('NTP loss', 'MTP loss', 'total loss', 'validation NTP loss'):
+                self.assertIn(field, display.stdout)
+            structured = command('train', 'sft', '--data', 'dialogs', '--init-full', 'cpt', '--output', 'one',
+                                 '--mtp', '--max-steps', '1', '--log-format', 'json', *base)
             command('train', 'sft', '--data', 'dialogs', '--init-full', 'cpt', '--output', 'two',
                     '--mtp', '--max-steps', '2', *base)
             command('train', 'sft', '--data', 'dialogs', '--init-full', 'cpt', '--output', 'resume',
@@ -93,6 +101,18 @@ class MTPTests(unittest.TestCase):
 
             def ckpt(name):
                 return torch.load(root/name/'checkpoint.pt', weights_only=True, map_location='cpu')
+
+            def first_loss(name):
+                return json.loads((root/name/'metrics.jsonl').read_text().splitlines()[0])
+
+            for name in ('cpt', 'one', 'resume', 'qat'):
+                row = first_loss(name)
+                self.assertGreater(row['ntp_loss'], 0)
+                self.assertGreaterEqual(row['mtp_loss'], 0)
+                self.assertAlmostEqual(row['loss'], row['ntp_loss'] + .3 * row['mtp_loss'], places=5)
+            self.assertIn(json.dumps(first_loss('one')), structured.stdout)
+            self.assertNotIn('ntp_loss', first_loss('off'))
+            self.assertNotIn('mtp_loss', first_loss('off'))
 
             one = ckpt('one')
             self.assertEqual(one['signature']['mtp']['weight'], .3)
@@ -129,6 +149,58 @@ class MTPTests(unittest.TestCase):
             for key, value in full.weights(stock).items():
                 torch.testing.assert_close(value, one['full'][key], atol=0, rtol=0)
 
+
+    def test_two_rank_metric_reduction_with_an_empty_tail(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import torch
+        from training import distributed, train
+
+        variable = torch.tensor(1., requires_grad=True)
+        batch = [object()]
+        rank = SimpleNamespace(size=2)
+        wrapper = SimpleNamespace(no_sync=nullcontext)
+        scaler = SimpleNamespace(scale=lambda loss: loss)
+
+        def fake_loss(*_args, track_components):
+            self.assertTrue(track_components)
+            return variable * 9, torch.tensor([6., 20.])
+
+        def other_rank(reduced):
+            self.assertEqual(reduced.shape, (3,))
+            reduced.add_(torch.tensor([3., 2., 20.]) * 2 / 5)
+
+        with (patch.object(train, 'loss_sum', side_effect=fake_loss),
+              patch('torch.distributed.all_reduce', side_effect=other_rank) as reduce):
+            total, components = distributed.backward(wrapper, [batch, []], object(), rank, 5, scaler,
+                                                     0, torch.device('cpu'), track_components=True)
+        reduce.assert_called_once()
+        torch.testing.assert_close(total, torch.tensor(12. / 5))
+        torch.testing.assert_close(components, torch.tensor([8. / 5, 40. / 5]))
+        torch.testing.assert_close(variable.grad, torch.tensor(9. * 2 / 5))
+
+    def test_loss_reporting_preserves_reviewed_resume_fingerprints(self):
+        from pathlib import Path
+        from lai_model import mtp
+        from training import data_cache_compat as compat, distributed, prepare_sft, train
+
+        for name, module in (('train.py', train), ('distributed.py', distributed), ('mtp.py', mtp)):
+            self.assertEqual(prepare_sft.file_hash(Path(module.__file__)), compat.MTP_LOSS_METRICS[name][1])
+        for distribution in (None, 'ddp', 'fsdp2'):
+            for enabled in (False, True):
+                used = ['train.py'] + (['mtp.py'] if enabled else []) + (['distributed.py'] if distribution else [])
+                current = dict(stage='cpt', distribution=distribution, data={'validation': 'unchanged'},
+                               source_sha256={name: compat.MTP_LOSS_METRICS[name][1] for name in used})
+                if enabled:
+                    current['mtp'] = {'depth': 2, 'weight': .3}
+                previous = dict(current, source_sha256={name: compat.MTP_LOSS_METRICS[name][0]
+                                                        for name in used})
+                self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+                self.assertFalse(compat.pre_cpt_tokens_match(dict(previous, mtp={'depth': 1}), current))
+                self.assertFalse(compat.pre_cpt_tokens_match(dict(previous, source_sha256={
+                    **previous['source_sha256'], 'train.py': 'unreviewed'}), current))
 
     def test_dualloop_trains_and_fsdp2_can_resume_recurrent_mtp(self):
         import json
