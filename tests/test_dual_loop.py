@@ -295,6 +295,56 @@ class DualLoopTests(unittest.TestCase):
         self.assertEqual(tuple(gr_only), ('dense', 'loop', 'loop+gated-residual'))
         self.assertTrue(gr_only['loop+gated-residual'][1])
 
+    def test_public_benchmarks_pin_latest_for_an_unpinned_hub_model(self):
+        from huggingface_hub import HfApi
+        from training import cli
+
+        model_id, commit = 'Qwen/Qwen3.5-0.8B', 'A1' * 20
+        load = qwen.load_model
+        for mode, args, expected_loads in (
+            ('bench-generate', ['--lengths', '8', '--new-tokens', '3', '--ple', '--gated-residual'], 1),
+            ('bench-forward', ['--lengths', '8'], 1),
+            ('bench-train', ['--loop', '--max-length', '8', '--gradient-accumulation', '1'], 2),
+        ):
+            with self.subTest(mode=mode):
+                out = self.root / (mode + '-latest.json')
+                # Run the real CLI, model forward/decoding and timing; replace
+                # only network metadata and the Hub-backed weight load.
+                def offline_model(model, revision, **options):
+                    self.assertEqual((model, revision), (model_id, commit.lower()))
+                    return load(str(self.source), **options)
+                with (patch.object(HfApi, 'model_info', return_value=SimpleNamespace(sha=commit)) as lookup,
+                      patch.object(qwen, 'load_model', side_effect=offline_model) as weights,
+                      redirect_stdout(io.StringIO())):
+                    cli.main([mode, '--model', model_id, '--device', 'cpu', '--cpu-threads', '1',
+                              '--warmup', '1', '--repeats', '1', '--json', str(out), *args])
+                lookup.assert_called_once_with(model_id, revision=None, timeout=15)
+                self.assertEqual(weights.call_count, expected_loads)
+                self.assertEqual(json.loads(out.read_text())['revision'], commit.lower())
+
+    def test_benchmark_revision_honors_local_snapshot_and_explicit_refs(self):
+        from huggingface_hub import HfApi
+        from evaluation.forward_speed import benchmark_revision
+
+        pin = 'b' * 40
+        with patch.object(HfApi, 'model_info', return_value=SimpleNamespace(sha=pin)) as lookup:
+            self.assertIsNone(benchmark_revision(self.source))
+            with self.assertRaisesRegex(ValueError, 'local snapshot'):
+                benchmark_revision(self.source, pin)
+            self.assertEqual(benchmark_revision(qwen.MODEL_ID, pin.upper()), pin)
+            lookup.assert_not_called()
+            self.assertEqual(benchmark_revision(qwen.MODEL_ID), pin)
+            lookup.assert_called_once_with(qwen.MODEL_ID, revision=None, timeout=15)
+            lookup.reset_mock()
+            self.assertEqual(benchmark_revision('Qwen/Qwen3.5-0.8B', 'release-tag'), pin)
+            lookup.assert_called_once_with('Qwen/Qwen3.5-0.8B', revision='release-tag', timeout=15)
+            lookup.return_value = SimpleNamespace(sha='not-a-commit')
+            with self.assertRaisesRegex(ValueError, 'did not return a commit SHA'):
+                benchmark_revision(qwen.MODEL_ID)
+        with (patch.object(HfApi, 'model_info', side_effect=ConnectionError('offline')),
+              self.assertRaisesRegex(ValueError, 'use a local snapshot')):
+            benchmark_revision(qwen.MODEL_ID)
+
     def test_kaggle_job_forwards_fixed_architecture(self):
         from training.kaggle_job import architecture_args, job_architecture, normalize_settings
         from training.kaggle_cli import RUNTIME

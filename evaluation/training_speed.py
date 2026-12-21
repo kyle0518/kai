@@ -12,13 +12,13 @@ from types import SimpleNamespace
 from training import qwen
 from lai_model.architecture_config import add_gated_residual_option, architecture_settings
 from training.model_flags import add_loop_option
-from .forward_speed import nonnegative, positive, timing_summary
+from .forward_speed import benchmark_revision, nonnegative, positive, timing_summary
 
 
 def parser():
     p = argparse.ArgumentParser(prog='lai bench-train', description=__doc__)
     p.add_argument('--model', default=qwen.MODEL_ID)
-    p.add_argument('--revision')
+    p.add_argument('--revision', help='Hub commit, tag or branch; omitted: latest Hub revision or a local snapshot')
     add_loop_option(p)
     add_loop_option(p, baseline=True, help='enable Loop on the comparison baseline too')
     add_gated_residual_option(p)
@@ -117,7 +117,7 @@ def run(args):
         raise ValueError('--max-length must be at least two')
     if args.cpu_threads:
         torch.set_num_threads(args.cpu_threads)
-    revision = qwen.revision_for(args.model, args.revision)
+    revision = benchmark_revision(args.model, args.revision)
     baseline = measure(torch, args, revision, args.baseline_architecture,
                        args.baseline_parallelism or args.parallelism,
                        gated_residual=args.baseline_gated_residual)
