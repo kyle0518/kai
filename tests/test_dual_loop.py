@@ -165,7 +165,7 @@ class DualLoopTests(unittest.TestCase):
             cli.main(['train','cpt','--loop','--data',str(self.root/'cpt'),
                       '--resume',str(roots[0]/'checkpoint.pt'),
                       '--output',str(roots[1]),'--max-steps','2',*common])
-            cli.main(['train','sft','--data',str(self.root/'sft'),'--init-full',str(roots[1]),
+            cli.main(['train','sft','--loop','--data',str(self.root/'sft'),'--init-full',str(roots[1]),
                       '--output',str(roots[2]),'--max-steps','1',*common,'--max-length','1024'])
             cli.main(['train','cpt','--data',str(self.root/'cpt'),
                       '--output',str(roots[3]),'--max-steps','1',*common])
@@ -197,7 +197,7 @@ class DualLoopTests(unittest.TestCase):
     def test_public_speed_tools(self):
         for mode in ('bench-forward', 'bench-generate', 'bench-train'):
             out = self.root / (mode + '.json')
-            flags = ['--max-length','12','--gradient-accumulation','2'] if mode == 'bench-train' else ['--lengths','12']
+            flags = ['--loop','--max-length','12','--gradient-accumulation','2'] if mode == 'bench-train' else ['--lengths','12']
             if mode == 'bench-generate':
                 flags += ['--new-tokens','3']
             self.invoke(mode, '--model',self.source,
