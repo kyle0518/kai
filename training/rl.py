@@ -167,7 +167,21 @@ def train(args, stack):
         train, valid = [list(tasks(data / f'{split}.jsonl', tok, args.max_length, args.max_new_tokens))
                         for split in ('train', 'validation')]
     valid = valid[:args.validation_prompts]
-    print(json.dumps(dict(train_prompts=len(train), validation_prompts=len(valid))), flush=True)
+    saved = None
+    if args.resume:
+        import torch
+
+        state = torch.load(args.resume, map_location='cpu', weights_only=True, mmap=True)
+        saved = state['signature']
+        del state
+    # Mixed-reward groups are unknowable before rollout. This is the upper
+    # bound on updates; skipped groups do not consume any warmup steps.
+    planned = min(args.max_steps, args.epochs * len(train))
+    warmup_steps, warmup_budget = lr_schedule.select(args, planned, saved)
+    counts = dict(train_prompts=len(train), validation_prompts=len(valid))
+    if args.dry_run and warmup_budget is not None:
+        counts['warmup'] = lr_schedule.describe(warmup_steps, warmup_budget)
+    print(json.dumps(counts), flush=True)
     if args.dry_run:
         return
     if out.exists() or out.is_symlink():
@@ -176,13 +190,6 @@ def train(args, stack):
 
     from . import precision
 
-    requested_warmup = getattr(args, 'warmup_steps', None)
-    if args.resume:
-        state = torch.load(args.resume, map_location='cpu', weights_only=True, mmap=True)
-        warmup_steps = lr_schedule.resolve(requested_warmup, state['signature'])
-        del state
-    else:
-        warmup_steps = lr_schedule.resolve(requested_warmup)
     device, _, hardware = sft.configure_device(args.device)
     dtype = precision.runtime(torch, args, device, hardware)
     torch.manual_seed(args.seed)
@@ -213,7 +220,7 @@ def train(args, stack):
             signature['source_sha256']['precision.py'] = prepare_sft.file_hash(Path(precision.__file__))
     from lai_model import architecture, architecture_config, forward
     signature.update(full.signature(args))
-    lr_schedule.record(signature, warmup_steps)
+    lr_schedule.record(signature, warmup_steps, warmup_budget)
     signature['source_sha256'].update({Path(f).name: prepare_sft.file_hash(Path(f))
                                         for f in (full.__file__, architecture.__file__, architecture_config.__file__, forward.__file__)})
     if args.device == 'tpu':

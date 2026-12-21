@@ -29,7 +29,7 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--epochs N` | `1` | Estimate these full passes and include the setting in the suggested command. |
 | `--max-steps N` | Unset | Cap optimizer updates. Layouts can process different token counts for the same cap. |
 | `--gradient-accumulation N` | `2` for the trial; `16` for training | Use the same accumulation in the trial, estimate and training command. Larger values take longer to test. |
-| `--warmup-steps N` | `0` | Pass LR warmup to the recommended train command; does not change benchmark warmup. |
+| `--warmup` | Off | Pass automatic LR warmup to the recommended train command. Does not change benchmark warmup. |
 | `--seed N` | `42` | Match the training shuffle when estimating a capped, partial epoch. |
 | `--no-benchmark` | Off | Estimate memory without running synthetic training on DDP, MP or FSDP2. |
 | `--details` | Off | Show memory estimates, candidate layouts, and trial diagnostics. |
@@ -65,6 +65,7 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--optimizer` | `adafactor` for full training | `--optimizer muon` or `--optimizer adamw`. See [optimizer settings](optimizers.md). |
 | `--mixed-precision`, `--tf32` | Existing behavior when omitted | Copy the planner's explicit settings. For FP32 without TF32, pass `--mixed-precision off --tf32 off`. |
 | `--learning-rate` | CPT: `3e-4` Adafactor relative cap, `2e-5` Muon/AdamW | `--optimizer adamw --learning-rate 1e-5` overrides the AdamW rate. See [defaults by stage](optimizers.md#learning-rate). |
+| `--warmup` | Off | Pick a warmup length from prepared data, global batch, accumulation, epochs and the update cap. Logs the chosen length and ratio. |
 | `--warmup-steps N` | `0` (off) | Linearly raise LR from `LR/N` on update 1 to full LR on update `N`, then keep it there. Counts optimizer updates, not microbatches. For Adafactor, this ramps its relative-step cap. Omit on `--resume` to continue the checkpoint schedule. |
 | `--save-every` | `50` optimizer updates | `--save-every 100` writes the rolling checkpoint every 100 updates. The run still saves at the end. |
 | `--loop` | Off (Dense) | Enable Loop Transformer. |
@@ -79,6 +80,8 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--wandb-project PROJECT` | `WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project lai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
 | `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `HF_CHECKPOINT_REPO` or `--hf-repo`. See [timed runs](time-limits.md). |
 | `--upload-buffer` | With a timer, the smaller of 15 minutes and 20% of the time limit | `--upload-buffer 20m` reserves 20 minutes for saving and uploading. |
+
+With `--warmup`, 100 planned updates use 10 warmup updates, and 1,000 use 55. The fraction tapers as the plan gets longer, with a cap of 1,000 warmup updates. A one-update run uses its normal learning rate. Use `--warmup --dry-run` to preview the choice; `--resume` keeps the original warmup even if you extend the run.
 
 ## Training records and resumption
 

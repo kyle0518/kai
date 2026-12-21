@@ -273,7 +273,7 @@ def build(args):
                     resume=args.resume, output=args.working_output or f'/kaggle/working/{name}',
                     max_steps=args.max_steps, max_length=args.max_length, epochs=args.epochs,
                     gradient_accumulation=args.gradient_accumulation, batch_size=args.batch_size,
-                    learning_rate=args.learning_rate, warmup_steps=args.warmup_steps,
+                    learning_rate=args.learning_rate, warmup=args.warmup, warmup_steps=args.warmup_steps,
                     save_every=args.save_every, seed=args.seed, evaluate=args.evaluate, split_model=args.split_model,
                     parallelism=args.parallelism,
                     mixed_precision=args.mixed_precision, tf32=args.tf32,

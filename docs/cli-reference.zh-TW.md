@@ -29,7 +29,7 @@
 | `--epochs N` | `1` | 設定完整訓練輪數，並帶入建議指令。 |
 | `--max-steps N` | 不限制 | 以實際訓練更新數封頂；各配置每次更新的全域批數可能不同。 |
 | `--gradient-accumulation N` | 短測 `2`；正式訓練 `16` | 指定後短測、估算和建議指令都用同一個微批累積量；短測會更久。 |
-| `--warmup-steps N` | `0` | 將學習率 warmup 帶進建議訓練指令，不改變測速暖身。 |
+| `--warmup` | 關閉 | 建議訓練指令會帶上自動學習率 warmup，不會改變測速暖身。 |
 | `--seed N` | `42` | 有步數上限而只跑部分 epoch 時，按此種子模擬正式訓練的資料順序。 |
 | `--no-benchmark` | 關閉 | 只估算顯存，不做 DDP／MP／FSDP2 合成短測。 |
 | `--details` | 關閉 | 顯示顯存估算、各候選配置與測試診斷。 |
@@ -65,6 +65,7 @@ run_in_notebook([".venv/bin/python", "lai", "plan", "cpt", "--data", "data/cpt"]
 | `--optimizer` | 全量用 `adafactor` | 可改 `--optimizer muon` 或 `--optimizer adamw`。見[優化器怎麼選](optimizers.zh-TW.md)。 |
 | `--mixed-precision`、`--tf32` | 省略時保留原行為 | 照抄 `plan` 給的設定。要使用 FP32 且不用 TF32，就同時加 `--mixed-precision off --tf32 off`。 |
 | `--learning-rate` | 全量 CPT：Adafactor 相對步長上限 `3e-4`；Muon／AdamW `2e-5` | 例如 `--optimizer adamw --learning-rate 1e-5`。見[各階段預設](optimizers.zh-TW.md#learning-rate)。 |
+| `--warmup` | 關閉 | 依準備好的訓練資料、全域 batch、梯度累積、epochs 和更新上限，自動選 warmup 步數並顯示比例。 |
 | `--warmup-steps N` | `0`（關閉） | 第 1 次更新用 `目標 LR/N`，線性加到第 `N` 次的目標 LR，之後維持。計的是 optimizer 更新，不是微批。Adafactor 會暖身相對步長上限；續跑可省略這個旗標，會接續原設定。 |
 | `--save-every` | 每 `50` 次權重更新 | `--save-every 100` 改為每 100 次更新存一次。訓練結束仍會存。 |
 | `--loop` | 關閉（Dense） | 開啟 Loop Transformer。 |
@@ -79,6 +80,8 @@ run_in_notebook([".venv/bin/python", "lai", "plan", "cpt", "--data", "data/cpt"]
 | `--wandb-project PROJECT` | 新訓練用 `WANDB_PROJECT`；未設定則不監控 | `--wandb-project lai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
 | `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `HF_CHECKPOINT_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](time-limits.zh-TW.md)。 |
 | `--upload-buffer` | 有設限時時，取 `15m` 和總時間 `20%` 中較短者 | `--upload-buffer 20m` 會預留最後 20 分鐘存檔與上傳。 |
+
+例如計畫更新 100 次，`--warmup` 會用前 10 次；計畫更新 1,000 次，會用前 55 次。訓練越長，暖身占比越低，上限是 1,000 步。只更新一次就用原本的學習率。可加 `--warmup --dry-run` 預覽；`--resume` 就算延長訓練，也會沿用啟動時選好的步數。
 
 ## 訓練記錄與續跑
 

@@ -60,7 +60,11 @@ class PlanTests(unittest.TestCase):
             for key, value in (('optimizer','adafactor'),('mixed-precision','off'),('tf32','off'),('max-length','128'),
                                ('batch-size','2'),('data','my data'),('output',custom),('warmup-steps','12')):
                 self.assertEqual(cmd[cmd.index('--'+key)+1], value)
-            self.assertEqual(raw('sft', '--max-length','128')['optimizer'], 'adamw')
+            auto = raw('sft', '--max-length', '128', '--warmup')
+            self.assertEqual(auto['optimizer'], 'adamw')
+            flags = shlex.split(auto['recommended_usage'])
+            self.assertIn('--warmup', flags)
+            self.assertNotIn('--warmup-steps', flags)
             Path(custom).mkdir()
             denied = raw('cpt', '--output',custom)
             self.assertNotIn('recommended_usage', denied)

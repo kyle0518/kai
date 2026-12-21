@@ -338,11 +338,35 @@ def before_lr_warmup(current):
     return dict(current, source_sha256={**src, **{name: LR_WARMUP[name][0] for name in changed}})
 
 
+# Automatic warmup adds a policy only for new automatic runs. Previously
+# recorded fixed-step schedules and disabled warmup remain identical.
+AUTO_LR_WARMUP = {
+    'train.py': (LR_WARMUP['train.py'][1],
+                 '68156e23ae703f742dcb5a857fdb17b28e98dbb79e96ba0db135678b186b217e'),
+    'rl.py': (LR_WARMUP['rl.py'][1],
+              '90d19095d3aedba5991eaf0d2f0bdc7a0b22f046531aaa256cf8c3b3d93dde33'),
+    'lr_schedule.py': ('ba07b60597465d1ffe63ecb5b2875198be01280497b74b60d1735da75f78cff8',
+                       'd4a53930da32859b408f1f345d8df27521df30892025087bb37c7a45bb93c33d'),
+}
+
+
+def before_auto_lr_warmup(current):
+    src = current.get('source_sha256', {})
+    changed = AUTO_LR_WARMUP.keys() & src.keys()
+    if ('warmup_plan_updates' in current or 'train.py' not in changed
+            or any(src[name] != AUTO_LR_WARMUP[name][1] for name in changed)):
+        return None
+    return dict(current, source_sha256={**src, **{name: AUTO_LR_WARMUP[name][0] for name in changed}})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    fixed = before_auto_lr_warmup(current)
+    if fixed is not None and (resume_matches(previous, fixed) or pre_cpt_tokens_match(previous, fixed)):
+        return True
     before_warmup = before_lr_warmup(current)
     if before_warmup is not None and (resume_matches(previous, before_warmup)
                                        or pre_cpt_tokens_match(previous, before_warmup)):

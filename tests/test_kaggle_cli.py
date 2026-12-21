@@ -175,6 +175,14 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.build('--mtp', '--device', 'tpu')
 
+    def test_kaggle_notebook_keeps_automatic_warmup_without_a_manual_count(self):
+        self.build('--warmup')
+        plan = self.read('lai-plan.json')
+        self.assertTrue(plan['job']['warmup'])
+        self.assertIsNone(plan['job']['warmup_steps'])
+        with self.assertRaises(SystemExit):
+            self.build('--warmup', '--warmup-steps', '5')
+
     def test_fresh_train_requires_explicit_hub_model(self):
         fresh = ('--mode', 'train', '--from-dataset', 'testuser/reviewed')
         with self.assertRaises(SystemExit):

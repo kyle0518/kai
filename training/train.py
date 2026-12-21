@@ -324,8 +324,7 @@ def run(args):
 def train(args, stack):
     if getattr(args, 'mtp', False) and args.device == 'tpu':
         raise ValueError('MTP is supported for full-parameter CPT/SFT/QAT on CPU/CUDA only')
-    requested_warmup = getattr(args, 'warmup_steps', None)
-    warmup_steps = lr_schedule.resolve(requested_warmup)
+    saved = None
     if args.resume:
         import torch
         from .model_flags import check_resume_switches
@@ -336,7 +335,6 @@ def train(args, stack):
             raise ValueError('--resume requires a Lai checkpoint from the same training stage')
         check_resume_switches(saved, {'architecture': args.architecture_config,
                                      'ple': getattr(args, 'ple', False), 'mtp': getattr(args, 'mtp', False)})
-        warmup_steps = lr_schedule.resolve(requested_warmup, saved)
         del saved_state
     if args.stage == 'qat' and not args.init_full:
         raise ValueError('QAT needs an SFT or RL --init-full')
@@ -410,6 +408,13 @@ def train(args, stack):
                             max_tokens=rows.longest if cached_counts else max(e.length for e in rows))
         if kind == 'cpt':
             splits[name]['used_windows'] = len(rows)
+    world = group.size if group else 1
+    group_size = world * args.batch_size * args.gradient_accumulation
+    steps_per_epoch = math.ceil(len(train) / group_size)
+    stop = min(args.epochs * steps_per_epoch, args.max_steps or math.inf)
+    warmup_steps, warmup_budget = lr_schedule.select(args, stop, saved)
+    if args.dry_run and warmup_budget is not None:
+        splits['warmup'] = lr_schedule.describe(warmup_steps, warmup_budget)
     if lead:
         print(json.dumps(splits), flush=True)
     if args.dry_run:
@@ -441,13 +446,9 @@ def train(args, stack):
     optimizer = full.optimizer(model, args.learning_rate, args.optimizer)
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
     pad = tokenizer.pad_token_id
-    world = group.size if group else 1
     distribution = 'fsdp2' if sharded else 'ddp'
     if group:
         hardware.update(distribution=distribution, backend=group.backend, world_size=world)
-    group_size = world * args.batch_size * args.gradient_accumulation
-    steps_per_epoch = math.ceil(len(train) / group_size)
-    stop = min(args.epochs * steps_per_epoch, args.max_steps or math.inf)
     # Local Kaggle snapshots can be replaced without changing their path. Bind resumes to
     # their actual weights and tokenizer as well as the train and validation checksums.
     signature = dict(stage=args.stage, parent=parent, model=args.model, revision=args.revision, dtype=str(dtype), snapshots=local_files,
@@ -473,7 +474,7 @@ def train(args, stack):
             signature['tf32'] = hardware['tf32']
             signature['source_sha256']['precision.py'] = prepare_sft.file_hash(Path(precision.__file__))
     signature.update(full.signature(args))
-    lr_schedule.record(signature, warmup_steps)
+    lr_schedule.record(signature, warmup_steps, warmup_budget)
     if getattr(args, '_lai_ple_index', None) is not None:
         from lai_model import ple
 

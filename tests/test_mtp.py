@@ -187,7 +187,7 @@ class MTPTests(unittest.TestCase):
         from training import data_cache_compat as compat, distributed, prepare_sft, train
 
         for name, module in (('train.py', train), ('distributed.py', distributed), ('mtp.py', mtp)):
-            pair = compat.LR_WARMUP.get(name, compat.MTP_LOSS_METRICS[name])
+            pair = compat.AUTO_LR_WARMUP.get(name) or compat.LR_WARMUP.get(name) or compat.MTP_LOSS_METRICS[name]
             self.assertEqual(prepare_sft.file_hash(Path(module.__file__)), pair[1])
         for distribution in (None, 'ddp', 'fsdp2'):
             for enabled in (False, True):

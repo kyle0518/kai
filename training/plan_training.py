@@ -426,7 +426,9 @@ def command(args, revision, layout, count, original_visibility):
         value = getattr(args, name, default)
         if value != default:
             flags.extend(('--' + name.replace('_', '-'), str(value)))
-    if warmup := getattr(args, 'warmup_steps', None):
+    if getattr(args, 'warmup', False):
+        flags.append('--warmup')
+    elif warmup := getattr(args, 'warmup_steps', None):
         flags.extend(('--warmup-steps', str(warmup)))
     if getattr(args, 'gated_residual', False):
         flags.append('--gated-residual')

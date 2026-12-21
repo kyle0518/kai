@@ -189,7 +189,12 @@ class TerminalProgress:
         if any(model):
             lr = sig.get('lr')
             lr_note = [f'{("LR cap" if "adafactor" in str(model[-1]).lower() else "LR")} {lr:g}'] if numeric(lr) else []
-            if sig.get('warmup_steps'):
+            warmup_budget = sig.get('warmup_plan_updates')
+            if type(warmup_budget) is int:
+                steps = sig['warmup_steps']
+                ratio = steps / warmup_budget if warmup_budget else 0
+                lr_note.append(f'Auto LR warmup {steps:,}/{warmup_budget:,} updates ({ratio:.1%})')
+            elif sig.get('warmup_steps'):
                 lr_note.append(f'LR warmup {sig["warmup_steps"]:,} updates')
             self.section('Model', '  |  '.join([clean(x) for x in model if x] + lr_note))
 
@@ -265,6 +270,9 @@ class TerminalProgress:
                 and all('supervised_tokens' in row[k] for k in ('train', 'validation'))) or (
                 'train_prompts' in row and 'validation_prompts' in row):
             self.dataset(row)
+            if isinstance(warmup := row.get('warmup'), dict):
+                self.section('Warmup', f'Auto LR warmup {number(warmup["steps"])}/'
+                             f'{number(warmup["planned_updates"])} updates ({number(warmup["ratio"], ".1%")})')
         elif isinstance(row.get('files'), dict) and isinstance(row.get('counts'), dict) and (
                 all(isinstance(row['files'].get(k), dict) for k in ('train', 'validation'))):
             train = number(row['files']['train'].get('rows'))
@@ -384,8 +392,9 @@ def training_display(stage, flags, *, preflight=False):
     worker = 'LOCAL_RANK' in os.environ
     distributed = '--ddp' in flags or '--fsdp2' in flags or worker
     launcher = option(flags, '--nproc') is not None or (parallelism in ('ddp', 'fsdp2') and not worker)
-    if (mode == 'json' or (not output and not preflight) or '--help' in flags or '-h' in flags
-            or ('--dry-run' in flags and not preflight) or launcher
+    preview = preflight or ('--dry-run' in flags and '--warmup' in flags)
+    if (mode == 'json' or (not output and not preview) or '--help' in flags or '-h' in flags
+            or ('--dry-run' in flags and not preview) or launcher
             or (distributed and rank != '0') or isinstance(sys.stdout, TerminalProgress)):
         yield
         return
