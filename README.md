@@ -156,7 +156,7 @@ Lai adds four optional improvements to the Qwen3.5 text backbone. Add the flags 
 | <a id="loop"></a>[Loop Transformer](docs/dual-loop.md) | Runs groups 3 and 4 one extra time each with shared weights. Each group has its own gate for the second pass. | `--loop` |
 | [MTP](docs/mtp.md) | Trains the model to predict later tokens as well as the next token. It does not enable speculative decoding. | `--mtp` |
 
-To measure the generation cost of adding Loop, PLE, and Gated Residual in sequence, run [`./lai bench-generate --device cuda --ple --gated-residual`](docs/forward-speed.zh-TW.md). For the implementation, start with [the transformer forward pass](lai_model/forward.py) or the [repository map](docs/codebase.md).
+To measure the generation cost of adding Loop, PLE, and Gated Residual in sequence, run [`./lai bench-generate --device cuda --loop --ple --gated-residual`](docs/forward-speed.zh-TW.md). For the implementation, start with [the transformer forward pass](lai_model/forward.py) or the [repository map](docs/codebase.md).
 
 <a id="guides"></a>
 

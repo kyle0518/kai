@@ -22,7 +22,7 @@
 ## GPU 差距怎麼測
 
     ./lai bench-forward --device cuda
-    ./lai bench-generate --device cuda
+    ./lai bench-generate --device cuda --loop
     ./lai bench-train --device cuda --loop \
       --max-length 1024 --batch-size 1 --gradient-accumulation 16 --json runs/dual-speed.json
     CUDA_VISIBLE_DEVICES=0,1 ./lai bench-train --device cuda \

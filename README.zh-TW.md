@@ -156,7 +156,7 @@ Lai 在 Qwen3.5 文字主幹上加了四項改進。把想用的參數加到 `./
 | <a id="loop"></a>[Loop Transformer](docs/dual-loop.zh-TW.md) | 第 3、4 組各多跑一輪，共用原本權重，再由各組的閘門決定第二輪要寫回多少。 | `--loop` |
 | [MTP](docs/mtp.zh-TW.md) | 除了下一個 token，訓練時也預測後面幾個 token；不會開啟推測解碼。 | `--mtp` |
 
-要比較原廠 Qwen3.5 逐項加上 Loop、PLE 和 Gated Residual 的生成成本，跑 [`./lai bench-generate --device cuda --ple --gated-residual`](docs/forward-speed.zh-TW.md)。想看它們接在模型的哪裡，從[前向流程](lai_model/forward.py)或[程式碼地圖](docs/codebase.zh-TW.md)開始。
+要比較原廠 Qwen3.5 逐項加上 Loop、PLE 和 Gated Residual 的生成成本，跑 [`./lai bench-generate --device cuda --loop --ple --gated-residual`](docs/forward-speed.zh-TW.md)。想看它們接在模型的哪裡，從[前向流程](lai_model/forward.py)或[程式碼地圖](docs/codebase.zh-TW.md)開始。
 
 <a id="操作指南"></a>
 
