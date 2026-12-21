@@ -77,10 +77,13 @@ class DualLoopBackbone(CachelessBackbone):
             if not start <= lo < end:
                 continue
             x = stock(x, cursor, lo, cache)
-            first = stock(x, lo, hi, cache, read_ple=False)
+            # New readers inject at the start of a group, on the first visit only.
+            read_first = ple_values is not None and str(lo) in self.lai_ple.readers
+            first = stock(x, lo, hi, cache, read_ple=read_first)
             offset = 24 + group * len(core) - lo
             second = stock(first, lo, hi, CacheOffset(cache, offset) if cache is not None else None,
                            read_ple=False)
+            # v1 readers are at the end of a group and still see only the merged output.
             x = self._ple_after(self.loop_gates[group](first, second), hi - 1, ple_values)
             cursor = hi
         return stock(x, cursor, end, cache)

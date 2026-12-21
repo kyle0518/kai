@@ -15,15 +15,17 @@ With `./lai train … --mtp`, every optimizer update displays `NTP loss` and `MT
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--mtp` | Off | Train the pretrained branch, or train just the text backbone. |
-| `--mtp-depth` | `2` when enabled | Number of extra steps, not the number of layers. `1` adds `t+2`, `2` adds through `t+3`, and `3` adds through `t+4`. |
+| `--mtp-min-depth` | `1` | Lower bound of the sampled extra prediction steps. |
+| `--mtp-max-depth` | `2` | Upper bound of the sampled extra prediction steps; the supported range is 1–3. |
+| `--mtp-depth N` | Unset | Fix the depth instead of sampling. Do not combine with the bounds. |
 | `--mtp-weight` | `0.3` | Weight for the mean auxiliary loss. This is a Lai starting value, not an optimum established for your dataset. |
 
 ```bash
-./lai plan cpt --data data/cpt --mtp --mtp-depth 2
+./lai plan cpt --data data/cpt --mtp
 ```
 
 Supports Dense and Loop full CPT/SFT on CPU/CUDA, including DDP, serial CUDA model splitting and FSDP2. Dense full QAT can still use MTP. MP pipeline, TPU and RL do not use this path. Without MTP, ordinary training is unchanged.
 
-The checkpoint stores the trained MTP tensors. A new stage can enable MTP, disable it, or change depth with `--init-full`; enabling it after a stage without MTP starts from the official branch weights. Exact `--resume` requires the same MTP scheme, flag, depth, and weight. To resume a previous one-step Lai checkpoint, use the source revision that wrote it; an eligible stage transfer can reuse the weights under the new objective.
+The checkpoint stores the trained MTP tensors. A new stage can enable MTP, disable it, or change depth with `--init-full`; enabling it after a stage without MTP starts from the official branch weights. Draw one depth uniformly per optimizer update, shared by all microbatches and ranks. The draw depends only on the training seed and completed optimizer updates. Resume keeps the checkpoint’s fixed depth or range if the depth flags are omitted. For checkpoints using the older pre-recurrent scheme, use the source revision that wrote them; an eligible stage transfer can reuse the weights under the new objective.
 
 Optional speculative generation uses one proposal from the first MTP horizon, independent of training depth. The main model verifies every proposal, and rejected drafts are removed from its KV, DeltaNet and PLE histories. Test it with `./lai bench-generate --model Qwen/Qwen3.5-2B --mtp`; use `./lai eval --full-run … --mtp` to evaluate a completed Lai checkpoint. The path currently supports unpadded single-sequence greedy decoding with caching. Speed depends on the draft acceptance rate, kernel and hardware. Quantized export is unchanged.

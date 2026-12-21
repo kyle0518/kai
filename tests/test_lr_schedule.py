@@ -51,7 +51,8 @@ class WarmupTests(unittest.TestCase):
 
         pairs = compat.AUTO_LR_WARMUP
         for path, module in (('train.py', train), ('rl.py', rl), ('lr_schedule.py', lr_schedule)):
-            self.assertEqual(prepare_sft.file_hash(Path(module.__file__)), pairs[path][1])
+            latest = compat.MODEL_FEATURE_DEFAULTS.get(path, pairs[path])
+            self.assertEqual(prepare_sft.file_hash(Path(module.__file__)), latest[1])
         for steps in (0, 5):
             used = {k for k in pairs if steps or k != 'lr_schedule.py'}
             to_resume = dict(stage='rl', data={'train': 'fixture'}, source_sha256={k: pairs[k][1] for k in used})

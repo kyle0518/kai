@@ -303,7 +303,8 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
         if getattr(args, 'gated_residual', False):
             payload['gated_residual'] = True
         if getattr(args, 'mtp', False):
-            payload.update(mtp_depth=args.mtp_depth, mtp_weight=args.mtp_weight)
+            payload.update(mtp_depth=args.mtp_depth, mtp_min_depth=getattr(args, 'mtp_min_depth', args.mtp_depth),
+                           mtp_weight=args.mtp_weight, seed=getattr(args, 'seed', plan_eta.TRAIN_SEED))
         if getattr(args, 'ple', False):
             payload['ple_groups'] = ple_config.groups(args.ple_groups or ple_config.DEFAULT_GROUPS)
         if progress is None or not progress.enabled:
@@ -433,7 +434,7 @@ def command(args, revision, layout, count, original_visibility):
     if getattr(args, 'gated_residual', False):
         flags.append('--gated-residual')
     if getattr(args, 'mtp', False):
-        flags.extend(('--mtp', '--mtp-depth', str(args.mtp_depth), '--mtp-weight', str(args.mtp_weight)))
+        flags.extend(mtp_config.flags(args))
     if getattr(args, 'ple', False):
         flags.append('--ple')
         if args.ple_groups is not None:
@@ -616,7 +617,7 @@ def report(args, torch, *, progress=None):
     candidates = [item.layout for item in decision.candidates if item.optimizer == args.optimizer]
     layout = best.layout if best else None
     if getattr(args, 'mtp', False):
-        result['mtp'] = mtp_config.signature(args.mtp_depth, args.mtp_weight)
+        result['mtp'] = mtp_config.from_args(args)
     if getattr(args, 'gated_residual', False):
         shape = budget['shape']
         result['gated_residual'] = dict(modules=2 * len(shape.layer_types),
@@ -624,8 +625,8 @@ def report(args, torch, *, progress=None):
     if getattr(args, 'ple', False):
         shape = budget['shape']
         added = 2 * ple_config.ROWS * ple_config.WIDTH + 4 * shape.hidden * ple_config.WIDTH * len(shape.ple_layers)
-        result['ple'] = dict(groups=[(i + 1) // 4 for i in shape.ple_layers], layers=list(shape.ple_layers),
-                             added_parameters=added)
+        result['ple'] = dict(groups=[i // 4 + 1 for i in shape.ple_layers], layers=list(shape.ple_layers),
+                             rows_per_order=ple_config.ROWS, width_per_order=ple_config.WIDTH, added_parameters=added)
         result['notes'].append(f'PLE adds {added:,} parameters and uses serial MP, not MP pipeline.')
     result.update(revision=revision, parameters=budget['parameters'], single_floor_bytes=sum(budget['single']),
                   optimizer=args.optimizer, max_length=args.max_length)

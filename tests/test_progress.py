@@ -241,7 +241,9 @@ class ProgressTests(unittest.TestCase):
     def test_notebook_launcher_preserves_reviewed_old_ddp_and_fsdp_checkpoints(self):
         from training import data_cache_compat as compat, prepare_sft
         old, new = compat.NOTEBOOK_LAUNCHER
-        self.assertEqual(prepare_sft.file_hash(Path(distributed.__file__)), compat.MTP_LOSS_METRICS['distributed.py'][1])
+        self.assertEqual(prepare_sft.file_hash(Path(distributed.__file__)),
+                         compat.MODEL_FEATURE_DEFAULTS['distributed.py'][1])
+        self.assertEqual(compat.MODEL_FEATURE_DEFAULTS['distributed.py'][0], compat.MTP_LOSS_METRICS['distributed.py'][1])
         self.assertEqual(new, compat.MTP_LOSS_METRICS['distributed.py'][0])
         for mode in ('ddp', 'fsdp2'):
             with self.subTest(mode=mode):

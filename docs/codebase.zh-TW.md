@@ -10,7 +10,7 @@
 | `./lai train` 怎麼接到模型？ | [`lai`](../lai) → [`training/cli.py`](../training/cli.py) → [`training/train.py`](../training/train.py) → [`training/full.py`](../training/full.py) 的 `create` 呼叫組裝入口並安排裝置。 |
 | 備料、規劃、推論跟測試在哪？ | [`training/prepare_stage.py`](../training/prepare_stage.py) 備料、[`training/plan_training.py`](../training/plan_training.py) 規劃硬體、[`evaluation/`](../evaluation) 推論與評分、[`tests/`](../tests) 離線驗證。 |
 
-四個都開時：Qwen token 嵌入 → 第 1 到第 6 組（每組 3 個 DeltaNet 和 1 個 Attention）→ 最後的正規化 → 下一 token head，MTP 在訓練時另外計算未來 token 的 loss。第 3、4 組各多跑一輪再合併；PLE 在第 1、3、5 組末尾注入，若該組有 Loop 則等合併後才注入。主幹 Gated Residual 作用在各實體層內，重跑時也會套用。
+四個都開時：Qwen token 嵌入 → 第 1 到第 6 組（每組 3 個 DeltaNet 和 1 個 Attention）→ 最後的正規化 → 下一 token head，MTP 在訓練時另外計算未來 token 的 loss。第 3、4 組各多跑一輪再合併；新 PLE 預設在 L0、L8、L16 後注入，重跑同一層時不再注入。主幹 Gated Residual 作用在各實體層內，重跑時也會套用。
 
 本地 CPU 驗證：
 

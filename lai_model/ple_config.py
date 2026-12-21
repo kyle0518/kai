@@ -5,11 +5,14 @@ from heapq import nsmallest
 import json
 
 DEFAULT_GROUPS = (1, 3, 5)
-ROWS = 65536
+ROWS = 262_144
 WIDTH = 64
 TOKEN_BITS = 18
 TOKEN_LIMIT = 1 << TOKEN_BITS
-VERSION = 1
+VERSION = 2
+# The trained index version fixes the embedding shape, even if only a few rows
+# were populated. The v1 vocabulary/digest stay unchanged on resume or transfer.
+ROWS_BY_VERSION = {1: 65_536, VERSION: ROWS}
 
 
 def groups(value):
@@ -25,15 +28,17 @@ def groups(value):
     return tuple(value)
 
 
-def layers(selected):
-    return tuple(4 * group - 1 for group in groups(selected))
+def layers(selected, version=VERSION):
+    # v1 readers follow full attention; fresh layouts follow the first DeltaNet.
+    offset = 3 if version == 1 else 0
+    return tuple(4 * (group - 1) + offset for group in groups(selected))
 
 
 def add_options(parser):
     parser.add_argument('--ple', action='store_true',
                         help='add Lai exact bigram/trigram embeddings and gated PLE for full CPT/SFT')
     parser.add_argument('--ple-groups', default=None,
-                        help='one-based hybrid groups receiving PLE after attention (default: 1,3,5)')
+                        help='one-based groups receiving PLE after the first DeltaNet (default: 1,3,5)')
 
 
 def build(rows, tokenizer, selected):
@@ -70,18 +75,19 @@ def build(rows, tokenizer, selected):
 
 def metadata(index):
     if (not isinstance(index, dict) or set(index) != {'version', 'groups', 'excluded', 'bigram', 'trigram'}
-            or type(index['version']) is not int or index['version'] != VERSION):
+            or type(index['version']) is not int or index['version'] not in ROWS_BY_VERSION):
         raise ValueError('Invalid Lai PLE checkpoint index')
     selected = groups(index['groups'])
+    rows = ROWS_BY_VERSION[index['version']]
     for name, bits, limit in (('excluded', TOKEN_BITS, TOKEN_LIMIT),
-                              ('bigram', 2 * TOKEN_BITS, ROWS), ('trigram', 3 * TOKEN_BITS, ROWS)):
+                              ('bigram', 2 * TOKEN_BITS, rows), ('trigram', 3 * TOKEN_BITS, rows)):
         seq = index[name]
         if (not isinstance(seq, list) or len(seq) > limit
                 or any(type(x) is not int or not 0 <= x < (1 << bits) for x in seq)
                 or seq != sorted(set(seq))):
             raise ValueError(f'Invalid Lai PLE checkpoint {name} keys')
     digest = sha256(json.dumps(index, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    return dict(version=VERSION, groups=list(selected), layers=list(layers(selected)), rows_per_order=ROWS,
+    return dict(version=index['version'], groups=list(selected), layers=list(layers(selected, index['version'])), rows_per_order=rows,
                 width_per_order=WIDTH, bigram_keys=len(index['bigram']), trigram_keys=len(index['trigram']),
                 index_sha256=digest)
 

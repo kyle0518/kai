@@ -4,8 +4,9 @@ Stock Dense uses Transformers' native decoder (including its native cache).
 Lai's Dense+PLE, split Dense, and Loop use the execution entry below:
   1. Embed tokens and prepare positions, RoPE, and attention masks.
   2. Look up N-gram features once when PLE is attached.
-  3. Visit physical decoder layers. Loop visits its two cores twice, merges
-     each one, then applies any PLE injection at that core's boundary.
+  3. Visit physical decoder layers. PLE writes after selected layers, once on
+     the first visit for new indices. Loop visits its two cores twice, then
+     merges each core; legacy PLE readers continue to write after the merge.
      The optional Gated Residual is inside each physical decoder layer.
   4. Normalize the final hidden states; Qwen's tied head produces logits.
      An explicit MTP training batch also uses those states in mtp.training_forward.

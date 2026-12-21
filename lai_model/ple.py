@@ -25,8 +25,9 @@ class Memory(nn.Module):
         super().__init__()
         self.index = index
         self.settings = settings.metadata(index)
-        self.bigram = nn.Embedding(settings.ROWS, settings.WIDTH, device=device, dtype=dtype)
-        self.trigram = nn.Embedding(settings.ROWS, settings.WIDTH, device=device, dtype=dtype)
+        rows, width = self.settings['rows_per_order'], self.settings['width_per_order']
+        self.bigram = nn.Embedding(rows, width, device=device, dtype=dtype)
+        self.trigram = nn.Embedding(rows, width, device=device, dtype=dtype)
         nn.init.normal_(self.bigram.weight, std=.02)
         nn.init.normal_(self.trigram.weight, std=.02)
         for name in ('excluded', 'bigram', 'trigram'):

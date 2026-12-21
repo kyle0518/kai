@@ -324,6 +324,8 @@ class TerminalProgress:
             item = (self.separator if plain else '') + pair
             plain += item
             rendered += item
+        if numeric(row.get('mtp_depth')):
+            extras.append(f'MTP depth {row["mtp_depth"]}')
         if numeric(row.get('learning_rate')):
             extras.append(f'LR {row["learning_rate"]:.4g}')
         if numeric(loss):

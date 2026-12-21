@@ -102,7 +102,7 @@ def cross_entropy_sum(logits, labels):
     return F.cross_entropy(logits.flatten(0, 1).float(), labels.flatten(), reduction='sum')
 
 
-def loss_sum(model, batch, pad, device, *, track_components=False):
+def loss_sum(model, batch, pad, device, *, track_components=False, mtp_depth=None):
     inputs, labels = collate(batch, pad, device)
     with full.precision(model):
         base = getattr(model, 'module', model)
@@ -110,7 +110,8 @@ def loss_sum(model, batch, pad, device, *, track_components=False):
         if weight is None or not base.training:
             return cross_entropy_sum(model(**inputs).logits, labels)
         from lai_model.mtp import positions_and_labels
-        positions, targets = positions_and_labels(inputs, labels, base._lai_mtp_depth)
+        depth = base._lai_mtp_depth if mtp_depth is None else mtp_depth
+        positions, targets = positions_and_labels(inputs, labels, depth)
         # The model projects and checkpoints small chunks of vocabulary logits.
         # Both objectives still use the same global NTP denominator in update().
         return model(**inputs, mtp_positions=positions, mtp_targets=targets, mtp_main_labels=labels,
@@ -190,11 +191,13 @@ def validate(model, examples, batch_size, pad, device, budget=None):
     return total / token_count(examples)
 
 
-def update(model, optimizer, scaler, examples, batch_size, pad, device, *, parallel=None, loss_metrics=None):
+def update(model, optimizer, scaler, examples, batch_size, pad, device, *, parallel=None, loss_metrics=None,
+           mtp_depth=None):
     import torch
 
     model.train()
-    depth = getattr(model, '_lai_mtp_depth', None) if loss_metrics is not None else None
+    depth = mtp_depth if mtp_depth is not None else getattr(model, '_lai_mtp_depth', None)
+    track_components = loss_metrics is not None and depth is not None
     if parallel:
         group, wrapper, global_tokens, fallback = parallel
     else:
@@ -206,8 +209,8 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
         if parallel:
             from .distributed import backward
             result = backward(wrapper, examples, fallback, group, global_tokens, scaler, pad, device,
-                              track_components=depth is not None)
-            if depth is not None:
+                              track_components=track_components, mtp_depth=mtp_depth)
+            if track_components:
                 total, components = result
             else:
                 total = result
@@ -215,8 +218,8 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
             total = model._lai_mp_pipeline.backward(model, batches(examples, batch_size), pad, count, scaler)
         else:
             for group in batches(examples, batch_size):
-                value = loss_sum(model, group, pad, device, track_components=depth is not None)
-                if depth is not None:
+                value = loss_sum(model, group, pad, device, track_components=track_components, mtp_depth=mtp_depth)
+                if track_components:
                     value, parts = value
                     normalized = parts / count
                     components = normalized if components is None else components + normalized
@@ -238,7 +241,7 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
             full.refreshed(model)
             if components is not None:
                 ntp, mtp = components.tolist()
-                loss_metrics.update(ntp_loss=ntp, mtp_loss=mtp / depth)
+                loss_metrics.update(ntp_loss=ntp, mtp_loss=mtp / depth, mtp_depth=depth)
             return total.item(), norm.item()
         # An FP16 overflow skipped the update. Retry exactly the same examples at lower scale.
     raise FloatingPointError('Persistent FP16 overflow; no optimizer step completed')
@@ -324,6 +327,8 @@ def run(args):
 def train(args, stack):
     if getattr(args, 'mtp', False) and args.device == 'tpu':
         raise ValueError('MTP is supported for full-parameter CPT/SFT/QAT on CPU/CUDA only')
+    from lai_model import mtp_config
+
     saved = None
     if args.resume:
         import torch
@@ -335,6 +340,7 @@ def train(args, stack):
             raise ValueError('--resume requires a Lai checkpoint from the same training stage')
         check_resume_switches(saved, {'architecture': args.architecture_config,
                                      'ple': getattr(args, 'ple', False), 'mtp': getattr(args, 'mtp', False)})
+        mtp_config.inherit_resume_depth(args, saved)
         del saved_state
     if args.stage == 'qat' and not args.init_full:
         raise ValueError('QAT needs an SFT or RL --init-full')
@@ -483,6 +489,8 @@ def train(args, stack):
     if getattr(args, 'mtp', False):
         from lai_model import mtp
         signature['source_sha256']['mtp.py'] = prepare_sft.file_hash(Path(mtp.__file__))
+        if signature['mtp'].get('sampling'):
+            signature['source_sha256']['mtp_config.py'] = prepare_sft.file_hash(Path(mtp_config.__file__))
     signature['source_sha256']['full.py'] = prepare_sft.file_hash(Path(full.__file__))
     if args.optimizer == 'muon':
         from . import optimizers
@@ -591,9 +599,10 @@ def train(args, stack):
                     examples = [train[i] for i in indices]
                     n = token_count(examples)
                 rate = lr_schedule.apply(optimizer, args.learning_rate, warmup_steps, step)
-                objectives = {} if getattr(args, 'mtp', False) else None
+                mtp_depth = mtp_config.sample_depth(args, step)
+                objectives = {} if mtp_depth is not None else None
                 loss, norm = update(model, optimizer, scaler, examples, args.batch_size, pad, device,
-                                    parallel=parallel, loss_metrics=objectives)
+                                    parallel=parallel, loss_metrics=objectives, mtp_depth=mtp_depth)
                 seconds = perf_counter() - t0
                 longest_update = max(longest_update, seconds)
                 step += 1

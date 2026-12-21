@@ -183,6 +183,18 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.build('--warmup', '--warmup-steps', '5')
 
+    def test_mtp_fresh_job_defaults_and_resume_inheritance(self):
+        from training.kaggle_job import normalize_settings
+
+        fresh = normalize_settings(dict(mtp=True))
+        self.assertEqual((fresh['mtp_min_depth'], fresh['mtp_max_depth'], fresh['mtp_weight']), (1, 2, .3))
+        self.assertIsNone(fresh['mtp_depth'])
+        resume = normalize_settings(dict(mtp=True, resume='/kaggle/input/prior/checkpoint.pt'))
+        self.assertTrue(all(resume[name] is None for name in ('mtp_depth', 'mtp_min_depth', 'mtp_max_depth')))
+        fixed = normalize_settings(dict(mtp=True, mtp_depth=3))
+        self.assertEqual(fixed['mtp_depth'], 3)
+        self.assertIsNone(fixed['mtp_min_depth'])
+
     def test_fresh_train_requires_explicit_hub_model(self):
         fresh = ('--mode', 'train', '--from-dataset', 'testuser/reviewed')
         with self.assertRaises(SystemExit):

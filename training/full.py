@@ -278,8 +278,7 @@ def signature(args):
     return dict(optimizer=OPTIMIZER_IDS[kind], storage_dtype='float32', architecture=args.architecture_config,
                 **({'placement': 'bf16-replica-fp32-host-v1'} if args.device == 'tpu' else {}),
                 **({'placement': 'cuda-two-gpu-layer-split-v1'} if getattr(args, 'split_model', False) else {}),
-                **({'mtp': mtp_config.signature(getattr(args, 'mtp_depth', mtp_config.DEFAULT_DEPTH),
-                                                 args.mtp_weight)} if getattr(args, 'mtp', False) else {}),
+                **({'mtp': mtp_config.from_args(args)} if getattr(args, 'mtp', False) else {}),
                 **({'ple': ple_config.metadata(ple)} if ple is not None else {}),
                 loop_init=None, targets=['all_text_parameters'])
 

@@ -359,11 +359,50 @@ def before_auto_lr_warmup(current):
     return dict(current, source_sha256={**src, **{name: AUTO_LR_WARMUP[name][0] for name in changed}})
 
 
+# Only fresh PLE layouts and sampled MTP policies use the new defaults.
+# The exact previous v1 PLE shape and fixed MTP objective can still resume.
+MODEL_FEATURE_DEFAULTS = {
+    'train.py': ('68156e23ae703f742dcb5a857fdb17b28e98dbb79e96ba0db135678b186b217e',
+                 '7b6d76faac6f85b3007ce133775fdd1ad20c3b24d0950513f3a3c621f50cf9f5'),
+    'full.py': ('9502a22d9dfe7a4fddda5997616cdd64b1398eaf0d674724db0b86e60628dcce',
+                '5054b5c82b7fe868035a318d2a29cb7432cd4257297b929e2aed8a94ecb176ac'),
+    'distributed.py': ('bffc3a3b0dc4da04e322e69ecd87fd0765b4bd768a4d93ad6ab25084110f54a1',
+                       '2899a72c8f185009d8185fd8a4a4df848c53b814908da76b43101f61ce92ea52'),
+    'mtp.py': ('bda65eea4c4e6b1dc7a0422a0b78013af29191f9ce45f725d4677e2ba1c2ae53',
+               '64054f92123437c7d4bced638d91768afe01f1b3e37bafc5429f3ee573ae9f35'),
+    'ple.py': ('da2738a2f28d376dee4a1b60ce5efe798a1db09603567e344cda58bd01b31ecb',
+               'ea79efd313bdc3218d19852b3a0b75cefe9cc89796a7a3087ab0419da39bf080'),
+    'ple_config.py': ('eb43a35be81ba5075aef1d2a7788a0f6fe9daddea635ec3c06dd36e6a59dc951',
+                      'c237fc363aee77dc8aa7d7e9b8625c72893f6e5ca724fc1ea9c30e85d6982021'),
+    'forward.py': ('e1a48e1770a97ce54d9d801335f9898dec1b0f2f0489d5bad889d2f0fc797e62',
+                   'd63d07ac8f136f4115a48d92ad63d56600ccb3eff32c51ee1d99d1fea98eef41'),
+    'dual_loop.py': ('ee9e0a5a0910a81a22e88ae6e7d22ba9472ccc649a561b82b332cee7b392df67',
+                     '7b65c02410a84b187e61791266af4b990a8e05aa3784a20fc71325c40f19cf89'),
+}
+
+
+def before_model_feature_defaults(current):
+    src = current.get('source_sha256', {})
+    changed = MODEL_FEATURE_DEFAULTS.keys() & src.keys()
+    ple, mtp = current.get('ple'), current.get('mtp')
+    if 'train.py' not in changed or any(src[name] != MODEL_FEATURE_DEFAULTS[name][1] for name in changed):
+        return None
+    if ple and (ple.get('version') != 1 or not {'ple.py', 'ple_config.py'} <= changed):
+        return None
+    if 'mtp_config.py' in src or (mtp and (mtp.get('sampling') or 'mtp.py' not in changed)):
+        return None
+    return dict(current, source_sha256={**src, **{name: MODEL_FEATURE_DEFAULTS[name][0] for name in changed}})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    prior_features = before_model_feature_defaults(current)
+    if prior_features is not None and (resume_matches(previous, prior_features)
+                                       or pre_cpt_tokens_match(previous, prior_features)):
+        return True
     fixed = before_auto_lr_warmup(current)
     if fixed is not None and (resume_matches(previous, fixed) or pre_cpt_tokens_match(previous, fixed)):
         return True

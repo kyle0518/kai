@@ -38,14 +38,19 @@ class PLETests(unittest.TestCase):
             prepare_stage.prepare('cpt', cls.root / 'cpt')
             prepare_sft.main(['--output', str(cls.root / 'sft')])
 
-    def index(self):
-        return dict(version=1, groups=[1, 3, 5], excluded=[0],
+    def index(self, version=ple_config.VERSION):
+        return dict(version=version, groups=[1, 3, 5], excluded=[0],
                     bigram=[key(1, 2), key(2, 3), key(3, 4), key(4, 5)],
                     trigram=[key(1, 2, 3), key(2, 3, 4), key(3, 4, 5)])
 
     def test_real_weight_budget_and_boundaries(self):
         memory = ple.Memory(2048, self.index(), device='meta')
-        self.assertEqual(sum(p.numel() for p in memory.parameters()), 9_961_472)
+        self.assertEqual(memory.bigram.weight.shape, (262_144, 64))
+        self.assertEqual(memory.trigram.weight.shape, (262_144, 64))
+        self.assertEqual(sum(p.numel() for p in memory.parameters()), 35_127_296)
+        legacy = ple.Memory(2048, self.index(version=1), device='meta')
+        self.assertEqual(legacy.bigram.weight.shape, (65_536, 64))
+        self.assertEqual(sum(p.numel() for p in legacy.parameters()), 9_961_472)
         memory = ple.Memory(16, self.index())
         with torch.no_grad():
             memory.bigram.weight.fill_(1)
@@ -61,31 +66,38 @@ class PLETests(unittest.TestCase):
             incremental = memory(ids[:, begin:i+1], mask[:, begin:i+1], positions[:, begin:i+1])[0, -1]
             torch.testing.assert_close(incremental, actual[i], atol=0, rtol=0)
 
-    def test_read_once_in_each_requested_group_and_after_dual_writeback(self):
-        for variant in ('dense', 'dualloop'):
-            with self.subTest(variant=variant):
-                model = qwen.load_model(str(self.source), dtype=torch.float32).eval()
-                apply_architecture(model, variant)
-                ids = torch.tensor([[1, 2, 3, 4, 5, 0, 1, 2]])
-                with torch.no_grad():
-                    old = model(ids, use_cache=False).logits
-                ple.attach(model, self.index())
-                events = []
-                def hook(name):
-                    return lambda *_: events.append(name)
-                with ExitStack() as lifetime, torch.no_grad():
-                    for idx, reader in model.model.lai_ple.readers.items():
-                        lifetime.enter_context(reader.register_forward_hook(hook('PLE' + idx)))
-                    for idx in (3, 11, 19):
-                        lifetime.enter_context(model.model.layers[idx].register_forward_hook(hook('L' + str(idx))))
-                    if variant == 'dualloop':
-                        lifetime.enter_context(model.model.loop_gates[0].register_forward_hook(hook('loop A')))
-                    torch.testing.assert_close(model(ids, use_cache=False).logits, old, atol=0, rtol=0)
-                expected = (['L3', 'PLE3', 'L11', 'L11', 'loop A', 'PLE11', 'L19', 'PLE19']
-                            if variant == 'dualloop' else ['L3', 'PLE3', 'L11', 'PLE11', 'L19', 'PLE19'])
-                self.assertEqual(events, expected)
-                with self.assertRaisesRegex(ValueError, 'requires eval mode'):
-                    model(ids, use_cache=True)
+    def test_inject_after_new_first_visits_or_legacy_loop_merge(self):
+        for version, sites in ((ple_config.VERSION, (0, 8, 16)), (1, (3, 11, 19))):
+            for variant in ('dense', 'dualloop'):
+                with self.subTest(variant=variant, version=version):
+                    model = qwen.load_model(str(self.source), dtype=torch.float32).eval()
+                    apply_architecture(model, variant)
+                    ids = torch.tensor([[1, 2, 3, 4, 5, 0, 1, 2]])
+                    with torch.no_grad():
+                        old = model(ids, use_cache=False).logits
+                    ple.attach(model, self.index(version))
+                    events = []
+
+                    def hook(name):
+                        return lambda *_: events.append(name)
+
+                    with ExitStack() as lifetime, torch.no_grad():
+                        for idx, reader in model.model.lai_ple.readers.items():
+                            lifetime.enter_context(reader.register_forward_hook(hook('PLE' + idx)))
+                        for idx in sites:
+                            lifetime.enter_context(model.model.layers[idx].register_forward_hook(hook('L' + str(idx))))
+                        if variant == 'dualloop':
+                            lifetime.enter_context(model.model.loop_gates[0].register_forward_hook(hook('loop A')))
+                        torch.testing.assert_close(model(ids, use_cache=False).logits, old, atol=0, rtol=0)
+                    if variant == 'dense':
+                        expected = [name for idx in sites for name in (f'L{idx}', f'PLE{idx}')]
+                    elif version == 1:
+                        expected = ['L3', 'PLE3', 'L11', 'L11', 'loop A', 'PLE11', 'L19', 'PLE19']
+                    else:
+                        expected = ['L0', 'PLE0', 'L8', 'PLE8', 'L8', 'loop A', 'L16', 'PLE16']
+                    self.assertEqual(events, expected)
+                    with self.assertRaisesRegex(ValueError, 'requires eval mode'):
+                        model(ids, use_cache=True)
 
     def test_cached_ple_matches_nonzero_dense_and_loop_at_causal_boundaries(self):
         for variant in ('dense', 'dualloop'):
@@ -140,13 +152,15 @@ class PLETests(unittest.TestCase):
         self.assertEqual(a['ple_index'], b['ple_index'])
         self.assertEqual(a['ple_index'], c['ple_index'])
         self.assertEqual(b['signature']['architecture']['architecture'], 'dualloop')
-        self.assertEqual(b['signature']['ple']['layers'], [3, 11, 19])
-        for site in (3, 11, 19):
+        self.assertEqual(b['signature']['ple']['layers'], [0, 8, 16])
+        for site in (0, 8, 16):
             name = f'model.lai_ple.readers.{site}.writeback.weight'
             self.assertTrue(a['full'][name].abs().sum() > 0)
             self.assertFalse(torch.equal(a['full'][name], b['full'][name]))
         meta = json.loads((initial / 'run.json').read_text())
-        self.assertEqual(meta['hardware']['ple']['added_parameters'], 8_388_608 + 3 * 2 * 32 * 128)
+        self.assertEqual(meta['hardware']['ple']['added_parameters'], 33_554_432 + 3 * 2 * 32 * 128)
+        self.assertEqual(a['signature']['ple']['rows_per_order'], 262_144)
+        self.assertEqual(a['signature']['ple']['width_per_order'], 64)
         engine = HFEngine(SimpleNamespace(model=str(self.source), revision=None,
                                           full_run=sft, device='cpu'))
         engine.select_experiment_variant('full')
@@ -166,8 +180,8 @@ class PLETests(unittest.TestCase):
                       optimizer='adafactor', ple_groups=None)
         _, stock = plan_training.model_budget(SimpleNamespace(**config, ple=False), torch)
         _, added = plan_training.model_budget(SimpleNamespace(**config, ple=True), torch)
-        self.assertEqual(added['parameters'] - stock['parameters'], 9_961_472)
-        self.assertEqual(added['shape'].ple_layers, (3, 11, 19))
+        self.assertEqual(added['parameters'] - stock['parameters'], 35_127_296)
+        self.assertEqual(added['shape'].ple_layers, (0, 8, 16))
         self.assertGreater(sum(added['single']), sum(stock['single']))
         self.assertGreater(plan_memory.estimate(added['shape'], [added['single']], mode='single',
                                                 cut=added['cut'], batch_size=1, max_length=256,
@@ -194,3 +208,22 @@ class PLETests(unittest.TestCase):
         state['ple_index'] = {**index, 'groups': [1, 5]}
         with self.assertRaisesRegex(ValueError, 'index and signature disagree'):
             ple_config.from_checkpoint(state)
+
+    def test_legacy_checkpoint_shape_and_resume_fingerprint_are_preserved(self):
+        from training import data_cache_compat as compat, prepare_sft, train
+
+        modules = {'train.py': train, 'ple.py': ple, 'ple_config.py': ple_config}
+        pairs = compat.MODEL_FEATURE_DEFAULTS
+        for name, module in modules.items():
+            self.assertEqual(prepare_sft.file_hash(Path(module.__file__)), pairs[name][1])
+        index = self.index(version=1)
+        metadata = ple_config.metadata(index)
+        self.assertEqual(metadata['rows_per_order'], 65_536)
+        self.assertEqual(metadata['layers'], [3, 11, 19])
+        prior = dict(stage='cpt', ple=metadata, source_sha256={k: pairs[k][0] for k in modules})
+        current = dict(prior, source_sha256={k: pairs[k][1] for k in modules})
+        self.assertEqual(ple_config.from_checkpoint(dict(signature=prior, ple_index=index)), index)
+        self.assertTrue(compat.pre_cpt_tokens_match(prior, current))
+        self.assertFalse(compat.pre_cpt_tokens_match(prior, dict(current, ple=ple_config.metadata(self.index()))))
+        with self.assertRaisesRegex(ValueError, 'index and signature disagree'):
+            ple_config.from_checkpoint(dict(signature=prior, ple_index=self.index()))

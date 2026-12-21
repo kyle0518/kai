@@ -82,7 +82,7 @@ class Group:
 
 
 def backward(wrapper, local_batches, fallback, group, global_tokens, scaler, pad, device, *,
-             track_components=False):
+             track_components=False, mtp_depth=None):
     """One DDP average for the whole optimizer step; dummy-only ranks contribute zero, never duplicate data."""
     import torch
     import torch.distributed as dist
@@ -96,7 +96,8 @@ def backward(wrapper, local_batches, fallback, group, global_tokens, scaler, pad
         sync = (nullcontext() if getattr(wrapper, '_lai_fsdp2', False) or index + 1 == len(local_batches)
                 else wrapper.no_sync())
         with sync:
-            ce = loss_sum(wrapper, batch or [fallback], pad, device, track_components=track_components)
+            ce = loss_sum(wrapper, batch or [fallback], pad, device, track_components=track_components,
+                          mtp_depth=mtp_depth)
             scale = group.size / global_tokens if batch else 0.0
             if track_components:
                 ce, parts = ce

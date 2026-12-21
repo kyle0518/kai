@@ -313,7 +313,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     from transformers import Qwen3_5TextConfig
 
     from . import distributed, fsdp2, full, mp_pipeline, precision, qwen, train
-    from lai_model import mtp
+    from lai_model import mtp, mtp_config
     from lai_model.architecture_config import architecture_settings
 
     phase('Reading model configuration')
@@ -391,7 +391,10 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 phase('Measuring', completed=step, timing=step == WARMUP)
             start = perf_counter()
             rows = list(train.batches(examples, count)) if group else examples
-            train.update(model, optimizer, scaler, rows, count, 0, device, parallel=parallel)
+            high = payload.get('mtp_depth')
+            depth = (mtp_config.depth_at(payload.get('seed', 42), step, payload.get('mtp_min_depth', high), high)
+                     if high else None)
+            train.update(model, optimizer, scaler, rows, count, 0, device, parallel=parallel, mtp_depth=depth)
             if group:
                 torch.cuda.synchronize(device)
                 elapsed = max(group.numbers(round((perf_counter() - start) * 1e6), device)) / 1e6

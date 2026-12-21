@@ -72,7 +72,9 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--ple` | Off | Enable N-gram gated injection; set reader sites with `--ple-groups`. |
 | `--gated-residual` | Off | Enable layer-level residual gates. |
 | `--mtp` | Off | Reuse the pretrained Qwen3.5 MTP block for sequential future-token losses. [MTP settings](mtp.md). |
-| `--mtp-depth` | `2` extra steps | With MTP enabled, choose `1–3` extra steps. Default scores `t+2` and `t+3` in addition to the main next token. |
+| `--mtp-min-depth` | `1` | Lower bound of the sampled extra prediction steps. |
+| `--mtp-max-depth` | `2` | Upper bound of the sampled extra prediction steps; the supported range is 1–3. |
+| `--mtp-depth N` | Unset | Fix the depth instead of sampling. Do not combine with the bounds. |
 | `--mtp-weight` | `0.3` when MTP is on | `--mtp --mtp-weight 0.1` reduces the auxiliary loss weight. |
 | `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | Unset (one device) | Choose replicated DDP, sharded FSDP2, serial MP, or pipelined MP. See [multi-GPU options](multi-gpu.md). |
 | `--nproc N` | 2 with DDP/FSDP2 | Set local worker count for DDP or FSDP2. MP uses one process on two GPUs. |

@@ -102,7 +102,7 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     opt = full.optimizer(model, lr, args.optimizer)
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
     cards = tuple(p['device'] for p in hw['partitions']) if device.type == 'cuda' else ()
-    samples, loss, peaks = [], [], dict.fromkeys(cards, 0)
+    samples, loss, depths, peaks = [], [], [], dict.fromkeys(cards, 0)
     for i in range(args.warmup + args.repeats):
         rows = synthetic_rows(model.config, args, i)
         tokens = train.token_count(rows)
@@ -111,8 +111,9 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
             torch.cuda.synchronize(dev)
             if timed:
                 torch.cuda.reset_peak_memory_stats(dev)
+        depth = mtp_config.sample_depth(options, i)
         start = perf_counter()
-        value, norm = train.update(model, opt, scaler, rows, args.batch_size, 0, device)
+        value, norm = train.update(model, opt, scaler, rows, args.batch_size, 0, device, mtp_depth=depth)
         for dev in cards:
             torch.cuda.synchronize(dev)
         elapsed = (perf_counter() - start) * 1000
@@ -121,12 +122,16 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
                 raise RuntimeError('non-finite benchmark update')
             samples.append(elapsed)
             loss.append(value)
+            if depth is not None:
+                depths.append(depth)
             for dev in cards:
                 peaks[dev] = max(peaks[dev], torch.cuda.max_memory_allocated(dev))
     result = timing_summary(samples, tokens)
     result['effective_tokens_per_second'] = result.pop('input_tokens_per_second')
+    if mtp:
+        result['mtp_sampled_depths'] = depths
     return dict(result, architecture=architecture, gated_residual=gated_residual, ple=hw.get('ple'),
-                mtp=mtp_config.signature(args.mtp_depth, args.mtp_weight) if mtp else None,
+                mtp=mtp_config.from_args(args) if mtp else None,
                 parallelism=parallelism, effective_tokens_per_update=tokens,
                 losses=loss, peak_allocated_bytes_by_device=peaks, hardware=hw)
 

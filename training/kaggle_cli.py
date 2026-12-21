@@ -277,7 +277,8 @@ def build(args):
                     save_every=args.save_every, seed=args.seed, evaluate=args.evaluate, split_model=args.split_model,
                     parallelism=args.parallelism,
                     mixed_precision=args.mixed_precision, tf32=args.tf32,
-                    mtp=args.mtp, mtp_depth=args.mtp_depth, mtp_weight=args.mtp_weight,
+                    mtp=args.mtp, mtp_depth=args.mtp_depth, mtp_min_depth=args.mtp_min_depth,
+                    mtp_max_depth=args.mtp_max_depth, mtp_weight=args.mtp_weight,
                     ple=args.ple, ple_groups=args.ple_groups,
                     install_dependencies=not args.no_install, wheelhouse=args.wheelhouse,
                     architecture=args.architecture, gated_residual=args.gated_residual)

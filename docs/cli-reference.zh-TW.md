@@ -72,7 +72,9 @@ run_in_notebook([".venv/bin/python", "lai", "plan", "cpt", "--data", "data/cpt"]
 | `--ple` | 關閉 | 注入 N-gram 查表特徵；用 `--ple-groups` 控制注入位置。 |
 | `--gated-residual` | 關閉 | 開啟每層內的殘差閘門。 |
 | `--mtp` | 關閉 | 重用原廠 Qwen3.5 MTP block 做多步輔助預測。見 [MTP 設定](mtp.zh-TW.md)。 |
-| `--mtp-depth` | 額外 `2` 步 | 開啟 MTP 後可選 `1–3` 步；預設除下一個 token，還算第 2、第 3 個 token。 |
+| `--mtp-min-depth` | `1` | 隨機抽取的額外預測步數下限。 |
+| `--mtp-max-depth` | `2` | 隨機抽取的額外預測步數上限；範圍可設在 1–3。 |
+| `--mtp-depth N` | 不設定 | 手動固定深度，不可和上下限一起用。 |
 | `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。 |
 | `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | 不指定，用單張卡 | 選 DDP、FSDP2、串行 MP 或流水線 MP。見[多卡指南](multi-gpu.zh-TW.md)。 |
 | `--nproc N` | DDP／FSDP2 預設 2 | 指定 DDP 或 FSDP2 的本機程序數量。MP 以一個程序用兩張卡。 |

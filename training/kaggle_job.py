@@ -29,7 +29,7 @@ DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None,
                 learning_rate=None, warmup=False, warmup_steps=None, stage='sft', group_size=None, max_new_tokens=None, revision=None,
                 from_kernel=None, from_dataset=None, seed=42, evaluate=False, install_dependencies=True, split_model=False, parallelism=None,
                 architecture='dense', architecture_layers=None, gated_residual=False, mixed_precision=None, tf32=None,
-                mtp=False, mtp_depth=None, mtp_weight=mtp_config.DEFAULT_WEIGHT,
+                mtp=False, mtp_depth=None, mtp_min_depth=None, mtp_max_depth=None, mtp_weight=mtp_config.DEFAULT_WEIGHT,
                 ple=False, ple_groups=None,
                 **POSITIVE, **dict.fromkeys((*PATHS, *OPTIONAL_POSITIVE)))
 
@@ -60,15 +60,16 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     require_options(cfg['mixed_precision'], cfg['tf32'], device=cfg['device'])
     if type(cfg['mtp']) is not bool:
         raise ValueError('mtp must be a boolean')
+    depths = (cfg['mtp_depth'], cfg['mtp_min_depth'], cfg['mtp_max_depth'])
     if cfg['mtp']:
         if cfg['device'] != 'cuda' or stage not in ('cpt', 'sft', 'qat'):
             raise ValueError('MTP requires full CPT/SFT or Dense QAT on CUDA')
-        if cfg['mtp_depth'] is None:
-            cfg['mtp_depth'] = mtp_config.DEFAULT_DEPTH
-        if type(cfg['mtp_depth']) is not int or not 1 <= cfg['mtp_depth'] <= mtp_config.MAX_DEPTH:
-            raise ValueError('Invalid MTP depth')
-    elif cfg['mtp_depth'] is not None:
-        raise ValueError('mtp_depth requires mtp')
+        if not cfg['resume'] or any(value is not None for value in depths):
+            low, high = mtp_config.bounds(*depths)
+            if cfg['mtp_depth'] is None:
+                cfg['mtp_min_depth'], cfg['mtp_max_depth'] = low, high
+    elif any(value is not None for value in depths):
+        raise ValueError('MTP depth options require mtp')
     if type(cfg['mtp_weight']) not in (int, float) or not math.isfinite(cfg['mtp_weight']) or cfg['mtp_weight'] <= 0:
         raise ValueError('mtp_weight must be finite and positive')
     if type(cfg['split_model']) is not bool:
@@ -363,7 +364,10 @@ def train_job(python, cfg, data, out, env):
     if cfg['parallelism']:
         args.extend(('--parallelism', cfg['parallelism']))
     if cfg['mtp']:
-        args.extend(('--mtp', '--mtp-depth', cfg['mtp_depth'], '--mtp-weight', cfg['mtp_weight']))
+        args.extend(('--mtp', '--mtp-weight', cfg['mtp_weight']))
+        for key in ('mtp_depth', 'mtp_min_depth', 'mtp_max_depth'):
+            if cfg[key] is not None:
+                args.extend(('--' + key.replace('_', '-'), cfg[key]))
     if cfg['ple']:
         args.extend(('--ple', '--ple-groups', ','.join(map(str, cfg['ple_groups']))))
     if cfg['warmup']:

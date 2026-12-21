@@ -102,8 +102,14 @@ def _defaults(path, stage, argv):
                                                     '--mp-pipeline', '--no-mp-pipeline')):
                 extra.extend(('--parallelism', 'mp-pipeline' if sig.get('mp_pipeline') else 'mp'))
         if sig.get('mtp'):
-            set_if_omitted('--mtp-depth', sig['mtp'].get('depth'))
-            set_if_omitted('--mtp-weight', sig['mtp'].get('weight'))
+            mtp = sig['mtp']
+            if not any(_has(argv, name) for name in ('--mtp-depth', '--mtp-min-depth', '--mtp-max-depth')):
+                if mtp.get('sampling'):
+                    set_if_omitted('--mtp-min-depth', mtp['min_depth'])
+                    set_if_omitted('--mtp-max-depth', mtp['depth'])
+                else:
+                    set_if_omitted('--mtp-depth', mtp.get('depth'))
+            set_if_omitted('--mtp-weight', mtp.get('weight'))
         if sig.get('ple', {}).get('groups'):
             set_if_omitted('--ple-groups', ','.join(map(str, sig['ple']['groups'])))
         if stage == 'cpt':

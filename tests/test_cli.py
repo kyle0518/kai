@@ -66,7 +66,10 @@ class EntryTests(unittest.TestCase):
         for flags, error in (
             (('--ple-groups', '1,3,5'), '--ple-groups requires --ple'),
             (('--mtp-depth', '2'), '--mtp-depth requires --mtp'),
-            (('--mtp', '--stage', 'sft', '--max-length', '4'), 'supervised target at each MTP depth'),
+            (('--mtp-max-depth', '2'), '--mtp-max-depth requires --mtp'),
+            (('--mtp', '--mtp-min-depth', '3', '--mtp-max-depth', '2'), 'must satisfy'),
+            (('--mtp', '--mtp-depth', '2', '--mtp-max-depth', '2'), 'cannot be combined'),
+            (('--mtp', '--mtp-depth', '2', '--stage', 'sft', '--max-length', '4'), 'supervised target at each MTP depth'),
             (('--ple', '--parallelism', 'mp-pipeline'), 'use --parallelism single or mp'),
             (('--mtp', '--parallelism', 'mp-pipeline'), 'use --parallelism single or mp'),
         ):

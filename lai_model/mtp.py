@@ -127,10 +127,10 @@ def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main
         return base._lai_stock_forward(*args, **kwargs)
     if args or kwargs.get('use_cache') is not False:
         raise ValueError('MTP training requires an explicit cache-free batch')
-    depth = base._lai_mtp_depth
-    if len(mtp_positions) != depth or (mtp_main_labels is not None and
-                                       (mtp_targets is None or len(mtp_targets) != depth)):
-        raise ValueError('MTP inputs must cover the configured auxiliary horizons')
+    depth = len(mtp_positions)
+    if not 1 <= depth <= base._lai_mtp_depth or (mtp_main_labels is not None and
+                                                (mtp_targets is None or len(mtp_targets) != depth)):
+        raise ValueError('MTP inputs must cover the sampled auxiliary horizons within the trained range')
     ids, mask = kwargs['input_ids'], kwargs['attention_mask']
     hidden = base.model(input_ids=ids, attention_mask=mask, use_cache=False).last_hidden_state
     batch = torch.arange(ids.size(0), device=hidden.device)[:, None]

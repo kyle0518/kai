@@ -69,8 +69,7 @@ def smoke(argv):
                            *(['--require-gdn-kernels'] if args.require_gdn_kernels else []),
                            *[part for key in ('time_limit', 'upload_buffer', 'hf_repo') if getattr(args, key) is not None
                              for part in ('--'+key.replace('_','-'), str(getattr(args, key)))],
-                           *(['--mtp', '--mtp-depth', str(args.mtp_depth), '--mtp-weight', str(args.mtp_weight)]
-                             if args.mtp else []),
+                           *(mtp_config.flags(args) if args.mtp else []),
                            *(['--ple'] if args.ple else []),
                            *(['--ple-groups', args.ple_groups] if args.ple_groups else []),
                            *(['--no-hf-upload'] if args.no_hf_upload or args.hf_repo is None else []),

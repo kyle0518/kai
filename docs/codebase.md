@@ -10,7 +10,7 @@ Read [`lai_model/forward.py`](../lai_model/forward.py) to follow the real transf
 | How does a run reach the model? | [`lai`](../lai) → [`training/cli.py`](../training/cli.py) → [`training/train.py`](../training/train.py) → [`training/full.py`](../training/full.py), `create` handles placement and calls `compose_model`. |
 | Where are the other entry points? | [`training/plan_training.py`](../training/plan_training.py) for hardware planning, [`training/prepare_stage.py`](../training/prepare_stage.py) for data, [`evaluation/`](../evaluation) for inference and metrics, [`tests/`](../tests) for offline tests. |
 
-With all features on: Qwen token embeddings → decoder groups 1–6 (3 DeltaNet layers and 1 Attention layer per group) → final norm → next-token head plus MTP auxiliary losses during training. Groups 3 and 4 each repeat once before their own loop gate. PLE applies at the ends of groups 1, 3 and 5 after any loop merge. Backbone Gated Residual acts inside every physical layer, including repeated visits.
+With all features on: Qwen token embeddings → decoder groups 1–6 (3 DeltaNet layers and 1 Attention layer per group) → final norm → next-token head plus MTP auxiliary losses during training. Groups 3 and 4 each repeat once before their own loop gate. New PLE indices inject after L0, L8 and L16 by default, only on the first visit if a layer is repeated. Backbone Gated Residual acts inside every physical layer, including repeated visits.
 
 To verify the model entry points on CPU from the checkout:
 
