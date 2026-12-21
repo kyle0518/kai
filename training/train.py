@@ -10,7 +10,7 @@ from pathlib import Path
 import random
 from time import perf_counter
 
-from . import data_cache, full, lineage, lr_schedule, prepare_sft, qwen, wandb_monitor
+from . import data_cache, full, lineage, prepare_sft, qwen, wandb_monitor, wsd
 from lai_model.architecture_config import RECURRENT, architecture_settings
 
 LOCAL_MAX_LENGTH = 2048
@@ -341,6 +341,7 @@ def train(args, stack):
         check_resume_switches(saved, {'architecture': args.architecture_config,
                                      'ple': getattr(args, 'ple', False), 'mtp': getattr(args, 'mtp', False)})
         mtp_config.inherit_resume_depth(args, saved)
+        full.restore_lion(args, saved)
         del saved_state
     if args.stage == 'qat' and not args.init_full:
         raise ValueError('QAT needs an SFT or RL --init-full')
@@ -418,9 +419,9 @@ def train(args, stack):
     group_size = world * args.batch_size * args.gradient_accumulation
     steps_per_epoch = math.ceil(len(train) / group_size)
     stop = min(args.epochs * steps_per_epoch, args.max_steps or math.inf)
-    warmup_steps, warmup_budget = lr_schedule.select(args, stop, saved)
-    if args.dry_run and warmup_budget is not None:
-        splits['warmup'] = lr_schedule.describe(warmup_steps, warmup_budget)
+    schedule = wsd.select(args, stop, saved)
+    if args.dry_run:
+        splits.update(wsd.preview(schedule))
     if lead:
         print(json.dumps(splits), flush=True)
     if args.dry_run:
@@ -480,7 +481,7 @@ def train(args, stack):
             signature['tf32'] = hardware['tf32']
             signature['source_sha256']['precision.py'] = prepare_sft.file_hash(Path(precision.__file__))
     signature.update(full.signature(args))
-    lr_schedule.record(signature, warmup_steps, warmup_budget)
+    wsd.record(signature, schedule)
     if getattr(args, '_lai_ple_index', None) is not None:
         from lai_model import ple
 
@@ -495,6 +496,9 @@ def train(args, stack):
     if args.optimizer == 'muon':
         from . import optimizers
         signature['source_sha256']['optimizers.py'] = prepare_sft.file_hash(Path(optimizers.__file__))
+    if args.optimizer == 'lion':
+        from . import lion
+        signature['source_sha256']['lion.py'] = prepare_sft.file_hash(Path(lion.__file__))
     if args.device == 'tpu':
         from . import tpu_full
         signature['source_sha256']['tpu_full.py'] = prepare_sft.file_hash(Path(tpu_full.__file__))
@@ -526,7 +530,7 @@ def train(args, stack):
         if sharded:
             signature['fsdp_cpu_offload'] = args.fsdp_cpu_offload
             signature['source_sha256']['fsdp2.py'] = prepare_sft.file_hash(Path(fsdp2.__file__))
-            if args.optimizer != 'adamw':
+            if args.optimizer in ('adafactor', 'muon'):
                 from . import fsdp_optimizers
 
                 signature['source_sha256']['fsdp_optimizers.py'] = prepare_sft.file_hash(Path(fsdp_optimizers.__file__))
@@ -598,7 +602,7 @@ def train(args, stack):
                 else:
                     examples = [train[i] for i in indices]
                     n = token_count(examples)
-                rate = lr_schedule.apply(optimizer, args.learning_rate, warmup_steps, step)
+                lr_metrics = wsd.apply(optimizer, args.learning_rate, schedule, step)
                 mtp_depth = mtp_config.sample_depth(args, step)
                 objectives = {} if mtp_depth is not None else None
                 loss, norm = update(model, optimizer, scaler, examples, args.batch_size, pad, device,
@@ -609,8 +613,7 @@ def train(args, stack):
                 tokens += n
                 row = dict(step=step, epoch=epoch + 1, loss=loss, grad_norm=norm,
                            supervised_tokens=n, seconds=seconds, supervised_tokens_per_second=n / seconds)
-                if rate is not None:
-                    row['learning_rate'] = rate
+                row.update(lr_metrics)
                 if objectives is not None:
                     row.update(objectives)
                 if group:
@@ -688,10 +691,10 @@ def main(argv=None, *, stage=None, prog=None):
     mtp_config.add_options(p)
     add_gated_residual_option(p)
     ple_config.add_options(p)
-    p.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon'),
-                   help='default: Adafactor (FSDP2: AdamW); Muon requires CPU/CUDA')
+    p.add_argument('--optimizer', choices=tuple(full.OPTIMIZER_IDS),
+                   help='default: Adafactor (FSDP2: AdamW); Lion and Muon require CPU/CUDA')
     p.add_argument('--learning-rate', type=float)
-    lr_schedule.add_option(p)
+    wsd.add_options(p)
     p.add_argument('--max-length', type=int,
                    help=f'tokens per CPT window or conversation (default: {LOCAL_MAX_LENGTH} '
                         f'on CPU/CUDA; {TPU_MAX_LENGTH} on TPU)')
@@ -700,6 +703,9 @@ def main(argv=None, *, stage=None, prog=None):
                           ('save-every', 50)]:
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
+    wsd.check_args(p, args)
+    args._optimizer_explicit = args.optimizer is not None
+    args._lr_explicit = args.learning_rate is not None
     apply_training_parallelism(p, args, stage=args.stage)
     if args.ple_groups is not None:
         if not args.ple:
@@ -770,8 +776,7 @@ def main(argv=None, *, stage=None, prog=None):
             normalized.extend(('--revision', revision))
         return launch(args.stage, normalized, args.nproc, args.device, fsdp2=args.fsdp2)
     if args.learning_rate is None:
-        rates = full.LR if args.optimizer == 'adafactor' else full.ADAM_STYLE_LR
-        args.learning_rate = rates[args.stage]
+        args.learning_rate = full.default_lr(args.stage, args.optimizer)
     if args.max_length < 2:
         p.error('--max-length must be at least two')
     if not args.dry_run and not args.output:

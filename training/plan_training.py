@@ -427,7 +427,9 @@ def command(args, revision, layout, count, original_visibility):
         value = getattr(args, name, default)
         if value != default:
             flags.extend(('--' + name.replace('_', '-'), str(value)))
-    if getattr(args, 'warmup', False):
+    if getattr(args, 'wsd', False):
+        flags.append('--wsd')
+    elif getattr(args, 'warmup', False):
         flags.append('--warmup')
     elif warmup := getattr(args, 'warmup_steps', None):
         flags.extend(('--warmup-steps', str(warmup)))
@@ -890,7 +892,7 @@ def print_report(result, *, details=False, default_data=False):
 
 
 def main(argv=None):
-    from . import lr_schedule
+    from . import wsd
 
     parser = argparse.ArgumentParser(
         prog='lai plan', description='Detect visible CUDA GPUs and recommend a command for fresh full CPT/SFT.')
@@ -924,7 +926,7 @@ def main(argv=None):
                         help='prepared directory for trainee command and time estimate (default: data/<stage>)')
     parser.add_argument('--epochs', type=int, default=1, metavar='N', help='full passes in the estimate (default: 1)')
     parser.add_argument('--max-steps', type=int, metavar='N', help='cap optimizer updates in the estimate and command')
-    lr_schedule.add_option(parser)
+    wsd.add_options(parser)
     parser.add_argument('--gradient-accumulation', type=int, metavar='N',
                         help='trial and training microbatches per update; omit for a short trial and the train default')
     parser.add_argument('--seed', type=int, default=plan_eta.TRAIN_SEED, metavar='N',
@@ -942,6 +944,7 @@ def main(argv=None):
     display.add_argument('--details', action='store_true', help='show per-GPU estimates and notes after the summary')
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
+    wsd.check_args(parser, args)
     mtp_config.check_args(parser, args)
     if args.ple_groups is not None:
         try:

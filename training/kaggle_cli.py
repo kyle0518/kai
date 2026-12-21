@@ -24,7 +24,7 @@ ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTesla
                 'tpu': ('TpuV5E8', 'TpuV6E8')}
 # Do not package .git, auth files, fixtures, notebooks, arbitrary input data, or user outputs.
 RUNTIME = (
-    'training/timebox.py', 'training/lr_schedule.py', 'training/arguments.py', 'training/precision.py', 'training/progress.py', 'training/progress_style.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/gpu_kernels.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/mp_pipeline.py', 'training/mp_dual.py', 'training/plan_memory.py', 'training/fsdp_optimizers.py', 'lai_model/mtp.py', 'lai_model/mtp_config.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
+    'training/timebox.py', 'training/lr_schedule.py', 'training/wsd.py', 'training/lion.py', 'training/arguments.py', 'training/precision.py', 'training/progress.py', 'training/progress_style.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/gpu_kernels.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/mp_pipeline.py', 'training/mp_dual.py', 'training/plan_memory.py', 'training/fsdp_optimizers.py', 'lai_model/mtp.py', 'lai_model/mtp_config.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
     'training/kaggle_job.py', 'training/model_flags.py', 'lai_model/architecture.py', 'lai_model/architecture_config.py', 'lai_model/loop_cache.py', 'lai_model/dual_loop.py', 'lai_model/gated_residual.py',
     'lai_model/__init__.py', 'lai_model/inference_ops.py', 'lai_model/_triton_gates.py', 'lai_model/generation.py', 'lai_model/forward.py', 'lai_model/ple_config.py', 'lai_model/ple.py',
     'training/prep_workers.py', 'training/prepared_output.py', 'training/data_cache.py', 'training/data_cache_compat.py', 'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
@@ -273,7 +273,8 @@ def build(args):
                     resume=args.resume, output=args.working_output or f'/kaggle/working/{name}',
                     max_steps=args.max_steps, max_length=args.max_length, epochs=args.epochs,
                     gradient_accumulation=args.gradient_accumulation, batch_size=args.batch_size,
-                    learning_rate=args.learning_rate, warmup=args.warmup, warmup_steps=args.warmup_steps,
+                    learning_rate=args.learning_rate, optimizer=args.optimizer, warmup=args.warmup,
+                    warmup_steps=args.warmup_steps, wsd=args.wsd,
                     save_every=args.save_every, seed=args.seed, evaluate=args.evaluate, split_model=args.split_model,
                     parallelism=args.parallelism,
                     mixed_precision=args.mixed_precision, tf32=args.tf32,
@@ -478,10 +479,11 @@ def main(argv=None):
     nb.add_argument('--evaluate', action='store_true', help='include paired Qwen evaluation on CUDA only')
     add_loop_option(nb)
     add_gated_residual_option(nb)
+    nb.add_argument('--optimizer', choices=('adafactor', 'lion'))
     nb.add_argument('--learning-rate', type=float)
-    from . import lr_schedule
+    from . import wsd
 
-    lr_schedule.add_option(nb)
+    wsd.add_options(nb)
     for key, default in (('max-steps', None), ('max-length', None), ('gradient-accumulation', None),
                          ('epochs', 1), ('batch-size', 1), ('save-every', 50), ('seed', 42)):
         nb.add_argument('--' + key, type=int, default=default)

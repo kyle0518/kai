@@ -14,9 +14,29 @@ from lai_model.architecture_config import RECURRENT, architecture_settings
 LR = {'cpt': 3e-4, 'sft': 2e-4, 'rl': 2e-5, 'qat': 5e-5}
 OPTIMIZER = 'torch-adafactor-fp32-v1'
 OPTIMIZER_IDS = {'adafactor': OPTIMIZER, 'adamw': 'torch-adamw-fp32-v1',
-                 'muon': 'torch-muon-adamw-rms-fp32-v1'}
+                 'muon': 'torch-muon-adamw-rms-fp32-v1', 'lion': 'lai-lion-fp32-v1'}
 # Starting points for continued training of a pretrained model, not pretraining from scratch.
 ADAM_STYLE_LR = {'cpt': 2e-5, 'sft': 1e-5, 'qat': 5e-6}
+LION_LR = {'cpt': 5e-6, 'sft': 3e-6, 'rl': 5e-6, 'qat': 1.5e-6}
+
+
+def default_lr(stage, kind):
+    rates = {'adafactor': LR, 'lion': LION_LR}
+    return rates.get(kind, ADAM_STYLE_LR)[stage]
+
+
+def restore_lion(args, saved):
+    # A checkpoint records both the optimizer rule and its peak LR.
+    if saved.get('optimizer') != OPTIMIZER_IDS['lion']:
+        return
+    if not getattr(args, '_optimizer_explicit', True):
+        if args.device == 'tpu' or getattr(args, 'fsdp_cpu_offload', False):
+            raise ValueError('Cannot resume Lion on TPU or with FSDP CPU offload')
+        args.optimizer = 'lion'
+    if args.optimizer == 'lion' and not getattr(args, '_lr_explicit', True):
+        args.learning_rate = saved['lr']
+
+
 FORMAT = 'lai-full-text-v1'
 
 
@@ -60,6 +80,10 @@ def plan(model, devices, settings, optimizer_kind='adafactor'):
     def optimizer_bytes(p):
         if optimizer_kind == 'adafactor':
             return cost(p), 4 * p.numel()
+        if optimizer_kind == 'lion':
+            from .lion import scratch_bytes
+
+            return 12 * p.numel(), scratch_bytes(p.shape)
         if id(p) in muon_weights:
             # FP32 param/grad/momentum; transient Newton-Schulz BF16 matrices and Gram products.
             return 12 * p.numel(), 8 * (p.numel() + min(p.shape) ** 2)
@@ -257,6 +281,10 @@ def optimizer(model, lr, kind='adafactor'):
         matrices = hidden_matrices(model)
         return MuonAdamW([p for p in params if id(p) in matrices],
                         [p for p in params if id(p) not in matrices], lr=lr, sharded=sharded)
+    if kind == 'lion':
+        from .lion import Lion
+
+        return Lion(params, lr=lr)
     if kind == 'adamw':
         return torch.optim.AdamW(params, lr=lr, weight_decay=0., foreach=False)
     if kind != 'adafactor':

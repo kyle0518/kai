@@ -190,7 +190,9 @@ class TerminalProgress:
             lr = sig.get('lr')
             lr_note = [f'{("LR cap" if "adafactor" in str(model[-1]).lower() else "LR")} {lr:g}'] if numeric(lr) else []
             warmup_budget = sig.get('warmup_plan_updates')
-            if type(warmup_budget) is int:
+            if isinstance(schedule := sig.get('lr_schedule'), dict):
+                lr_note.append(self.schedule_note(schedule))
+            elif type(warmup_budget) is int:
                 steps = sig['warmup_steps']
                 ratio = steps / warmup_budget if warmup_budget else 0
                 lr_note.append(f'Auto LR warmup {steps:,}/{warmup_budget:,} updates ({ratio:.1%})')
@@ -200,6 +202,11 @@ class TerminalProgress:
 
         if before_validation and type(run.get('start_step')) is int:
             self.phase('Initial validation', run['start_step'])
+
+    @staticmethod
+    def schedule_note(schedule):
+        counts = [number(schedule[k]) for k in ('warmup_steps', 'stable_steps', 'decay_steps')]
+        return f'Auto WSD: warmup {counts[0]} / stable {counts[1]} / decay {counts[2]} updates'
 
     def validation(self, row, step):
         if isinstance(row.get('validation'), dict):
@@ -270,7 +277,9 @@ class TerminalProgress:
                 and all('supervised_tokens' in row[k] for k in ('train', 'validation'))) or (
                 'train_prompts' in row and 'validation_prompts' in row):
             self.dataset(row)
-            if isinstance(warmup := row.get('warmup'), dict):
+            if isinstance(schedule := row.get('lr_schedule'), dict):
+                self.section('WSD', self.schedule_note(schedule))
+            elif isinstance(warmup := row.get('warmup'), dict):
                 self.section('Warmup', f'Auto LR warmup {number(warmup["steps"])}/'
                              f'{number(warmup["planned_updates"])} updates ({number(warmup["ratio"], ".1%")})')
         elif isinstance(row.get('files'), dict) and isinstance(row.get('counts'), dict) and (
@@ -327,7 +336,9 @@ class TerminalProgress:
         if numeric(row.get('mtp_depth')):
             extras.append(f'MTP depth {row["mtp_depth"]}')
         if numeric(row.get('learning_rate')):
-            extras.append(f'LR {row["learning_rate"]:.4g}')
+            phase = row.get('lr_phase')
+            tag = f' ({phase})' if phase in ('warmup', 'stable', 'decay') else ''
+            extras.append(f'LR {row["learning_rate"]:.4g}{tag}')
         if numeric(loss):
             extras.append(f'{"total loss" if split else "loss"} {loss:.4f}')
         if numeric(row.get('supervised_tokens_per_second')):
@@ -394,7 +405,7 @@ def training_display(stage, flags, *, preflight=False):
     worker = 'LOCAL_RANK' in os.environ
     distributed = '--ddp' in flags or '--fsdp2' in flags or worker
     launcher = option(flags, '--nproc') is not None or (parallelism in ('ddp', 'fsdp2') and not worker)
-    preview = preflight or ('--dry-run' in flags and '--warmup' in flags)
+    preview = preflight or ('--dry-run' in flags and ('--warmup' in flags or '--wsd' in flags))
     if (mode == 'json' or (not output and not preview) or '--help' in flags or '-h' in flags
             or ('--dry-run' in flags and not preview) or launcher
             or (distributed and rank != '0') or isinstance(sys.stdout, TerminalProgress)):

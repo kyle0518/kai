@@ -373,7 +373,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             else:
                 wrapper = group.wrap(model, device)
             parallel = (group, wrapper, tokens, examples[:count])
-        lr = full.LR[args.stage] if args.optimizer == 'adafactor' else full.ADAM_STYLE_LR[args.stage]
+        lr = full.default_lr(args.stage, args.optimizer)
         optimizer = full.optimizer(model, lr, args.optimizer)
         scaler = torch.amp.GradScaler('cuda', enabled=(dtype == torch.float16))
         times = []

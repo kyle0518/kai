@@ -7,28 +7,40 @@
 | `adafactor` | Default; factored optimizer state for matrices. | Start here if optimizer memory is tight. CPT learning rate defaults to `3e-4`. |
 | `muon` | Native [PyTorch Muon](https://docs.pytorch.org/docs/stable/generated/torch.optim.Muon.html) for hidden Linear weights, with AdamW for embeddings, the output head, norms, biases and other parameters. | Compare on the same split and token budget if memory allows. CPT starts at `2e-5`, with PyTorch's `match_rms_adamw` scaling. |
 | `adamw` | AdamW for all parameters; two full-size moment buffers. | Use as an unfactored baseline. CPT starts at `2e-5`. |
+| `lion` | [Lion](https://arxiv.org/abs/2302.06675), a sign update with one full-size momentum buffer. | Uses less optimizer-state memory than AdamW, but more than factored Adafactor for large matrices. CPT starts at `5e-6`. |
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-muon \
   --optimizer muon --epochs 1
 ```
 
-Muon is available for full CPT, SFT and QAT on CPU and CUDA GPUs with native BF16. It can train the MTP hidden projections when `--mtp` is enabled. TPU and RL use Adafactor. For CUDA [layer splitting and DDP](multi-gpu.md), each GPU must fit the optimizer state for its partition or replica respectively. Lowering the context length or per-GPU batch size reduces activation memory, not optimizer-state memory.
+Muon is available for full CPT, SFT and QAT on CPU and CUDA GPUs with native BF16. It can train the MTP hidden projections when `--mtp` is enabled. Lion supports CPT, SFT, QAT, and RL on CPU/CUDA, without requiring native BF16. TPU uses Adafactor; RL supports Adafactor or Lion. For CUDA [layer splitting and DDP](multi-gpu.md), each GPU must fit the optimizer state for its partition or replica respectively. Lowering the context length or per-GPU batch size reduces activation memory, not optimizer-state memory.
 
-[FSDP2](multi-gpu.md#fsdp2-shard-weights-gradients-and-optimizer-state) supports all three built-in optimizers for full CPT/SFT. Adafactor combines the factored statistics across shards. Muon keeps momentum sharded but gathers one matrix at a time for orthogonalization, so its update needs extra communication and temporary VRAM. Third-party optimizers need their own DTensor support or a cross-shard update.
+[FSDP2](multi-gpu.md#fsdp2-shard-weights-gradients-and-optimizer-state) supports all four built-in optimizers for full CPT/SFT. Lion updates each shard locally without gathering weights or momentum. Adafactor combines the factored statistics across shards. Muon keeps momentum sharded but gathers one matrix at a time for orthogonalization, so its update needs extra communication and temporary VRAM. Third-party optimizers need their own DTensor support or a cross-shard update.
 
 <a id="learning-rate"></a>
 ## Learning-rate defaults
 
-| Stage | Full Adafactor (relative cap) | Full AdamW / Muon |
-| --- | ---: | ---: |
-| CPT | `3e-4` | `2e-5` |
-| SFT | `2e-4` | `1e-5` |
-| QAT | `5e-5` | `5e-6` |
-| RL (exact answers) | `2e-5` | Not supported |
+| Stage | Full Adafactor (relative cap) | Full AdamW / Muon | Lion |
+| --- | ---: | ---: | ---: |
+| CPT | `3e-4` | `2e-5` | `5e-6` |
+| SFT | `2e-4` | `1e-5` | `3e-6` |
+| QAT | `5e-5` | `5e-6` | `1.5e-6` |
+| RL (exact answers) | `2e-5` | Not supported | `5e-6` |
 
-For the first full dialogue SFT run, keep the default `2e-4` Adafactor cap. If you select `--optimizer adamw` or `--optimizer muon`, the trainer selects `1e-5` automatically. You can omit `--learning-rate` in either case. Lai keeps the configured rate constant across updates; it does not apply a separate warmup or decay schedule. [PyTorch Adafactor](https://github.com/pytorch/pytorch/blob/v2.12.0/torch/optim/_adafactor.py#L348-L356) additionally scales the update by each tensor's weight RMS (with a floor) and its internal relative-step rule. Its cap is not equivalent to the same number in AdamW.
+For the first full dialogue SFT run, keep the default `2e-4` Adafactor cap. If you select `--optimizer adamw` or `--optimizer muon`, the trainer selects `1e-5` automatically. You can omit `--learning-rate` in either case. Without a scheduler flag, Lai keeps the configured rate or cap constant. [PyTorch Adafactor](https://github.com/pytorch/pytorch/blob/v2.12.0/torch/optim/_adafactor.py#L348-L356) additionally scales the update by each tensor's weight RMS (with a floor) and its internal relative-step rule. Its cap is not equivalent to the same number in AdamW.
 
+
+## Automatic Warmup-Stable-Decay (WSD)
+
+```bash
+./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-lion \
+  --optimizer lion --wsd
+```
+
+`--wsd` enables all three phases described in [MiniCPM](https://arxiv.org/abs/2404.06395). Lai derives the update budget from the prepared data, global batch, accumulation, epochs and optional `--max-steps`. It chooses a linear warmup, holds the peak LR, and uses a cosine decay over the last 10% of planned updates (rounded up), ending at 10% of the peak. For 1,000 updates, Lai chooses 55 warmup, 845 stable and 100 decay updates. For Adafactor this schedule changes the LR cap. Use `--wsd --dry-run` to preview the plan; logs show the phase and LR at each update.
+
+The checkpoint saves the original schedule. Resuming does not restart or stretch it; updates beyond the original decay end stay at the final LR. RL can only estimate an upper bound on updates before rollouts; equal-reward groups do not advance the schedule, so an RL run may end before decay completes.
 
 ### Published recipes and how they compare
 
