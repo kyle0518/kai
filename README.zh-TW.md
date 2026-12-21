@@ -145,59 +145,20 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 預設值和其他選項見[命令參考](docs/cli-reference.zh-TW.md)。
 
 <a id="model-switches"></a>
-## 四個可獨立開關的模型功能
+## 四個新增的改進
 
-每個功能都一樣：有加對應參數就開，沒加就關。`plan` 和 `train` 四個都不加，就是原版 Dense。
+Lai 在 Qwen3.5 文字主幹上加了四項改進。把想用的參數加到 `./lai plan` 或 `./lai train`，也可以一起使用。
 
-| 功能 | 開啟 | 關閉 | 開關影響哪裡 |
-| --- | --- | --- | --- |
-| [N-gram／PLE Gated Injection](#ple) | `--ple` | 不加 `--ple` | 共用 bigram／trigram 查表，預設在第 1、3、5 組末尾用各自的 gate 注入。用 `--ple-groups` 改注入位置。 |
-| [主幹 Gated Residual](#gated-residual) | `--gated-residual` | 不加 `--gated-residual` | 在**每一層內**調整 Attention／GDN 與 MLP 的殘差寫回；不是 PLE 或 Loop 的 gate。 |
-| [Gated Loop](#loop) | `--loop` | 不加 `--loop` | 第 3、4 組各自多跑一輪，共用原權重，再由各組自己的 gate 合併兩輪。若同時開 PLE，第 3 組仍只在合併後注入一次。 |
-| [MTP](docs/mtp.zh-TW.md) | `--mtp` | 不加 `--mtp` | 利用最終隱狀態訓練 Qwen 額外的未來 token 預測。不增加主幹層的執行次數，也不會開啟推測解碼。 |
+| 改進 | 做什麼 | 開啟參數 |
+| --- | --- | --- |
+| <a id="ple"></a>[N-gram PLE](docs/architecture-lab.zh-TW.md#n-gram-ple-接線) | 用共用的 2／3-token 組合表補充相鄰詞組資訊，預設在第 1、3、5 組寫回主幹。 | `--ple` |
+| <a id="gated-residual"></a>[Gated Residual](docs/architecture-lab.zh-TW.md) | 在每層替 DeltaNet／Attention 和 MLP 各加一道閘門，調整各分支寫回主幹的幅度。 | `--gated-residual` |
+| <a id="loop"></a>[Loop Transformer](docs/dual-loop.zh-TW.md) | 第 3、4 組各多跑一輪，共用原本權重，再由各組的閘門決定第二輪要寫回多少。 | `--loop` |
+| [MTP](docs/mtp.zh-TW.md) | 除了下一個 token，訓練時也預測後面幾個 token；不會開啟推測解碼。 | `--mtp` |
 
-**四個都開：**
-
-```bash
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-all \
-  --loop --ple --gated-residual --mtp
-```
-
-要做消融實驗，每次只改一個開關，模型、資料和訓練設定保持一致。四項可在 24 層模型的 CPU／CUDA CPT、SFT 一起使用；開 PLE 或 MTP 時不用 MP pipeline。`--resume` 必須帶與 checkpoint 相同的開關。若用 `--init-full` 開新 SFT，會沿用已訓練的文字主幹權重，但只開你這次有指定的功能。關掉某個功能不會把 CPT 學到的主幹權重變回原廠權重。
-
-**想看程式從哪裡開始：**先讀[實際的 Transformer forward](lai_model/forward.py)與[模型組裝入口](lai_model/architecture.py)，再看[程式碼地圖](docs/codebase.zh-TW.md)找訓練與裝置配置的部分。
-
-
-<a id="loop"></a>
-## Loop
-
-Loop 讓 L8–L11 和 L12–L15 各自跑兩輪，以零起點閘門寫回。共 32 次層執行，Dense 是 24 次。第二輪共享權重，但使用獨立的解碼快取。支援全量 CPT／SFT、雙卡 MP 與未量化評估；不支援標準 GGUF 匯出、RL、QAT 或 TPU。見 [Loop 設計和指令](docs/dual-loop.zh-TW.md)。
-
-用 `./lai bench-train --device cuda --loop` 測 Loop 相對於 Dense 的完整訓練更新。`./lai bench-forward`／`./lai bench-generate` 本來就是比較 Dense 與 Loop，不用再加 `--loop`。要實測原廠 Qwen3.5、Loop、N-gram PLE 和 Gated Residual 逐項增加多少生成時間，跑 [`./lai bench-generate --device cuda --ple --gated-residual`](docs/forward-speed.zh-TW.md)。
-
-<a id="gated-residual"></a>
-## Gated Residual
-
-`--gated-residual` 替 24 個實體層的 Attention／GDN 和 MLP 各加一個獨立閘門。每個 token、每個通道的寫回從 `x + F(n)` 改成 `x + 2·sigmoid(a⊙n+b)⊙F(n)`，`n` 是原本的 RMSNorm 輸出。兩個參數向量 `a`、`b` 都從 0 開始，乘數一開始恰好是 1。這個開關不改 RMSNorm、Qwen 原有的注意力閘門，也不取代 Loop 的兩個跨輪寫回閘門。Qwen3.5-2B 新增 196,608 個參數，不增加層執行次數。
-
-```bash
-./lai plan cpt --gated-residual --data data/cpt
-./lai train cpt --gated-residual --data data/cpt --output runs/cpt-gated
-./lai bench-train --device cuda --gated-residual
-```
-
-要同時使用 Loop 就加 `--loop`；在 Kaggle Notebook 可在指令前加 `!`。要只比較殘差閘門，測速候選和基準應選同一架構。支援全量 CPT／SFT 和未量化 `eval --full-run`，不支援 RL、QAT、標準 GGUF 或 TPU。同階段 `--resume` 必須保留原架構與開關；用 `--init-full` 開新 SFT 時，加 `--gated-residual` 才會沿用或新建閘門，不加就走原版殘差。
+要比較原廠 Qwen3.5 逐項加上 Loop、PLE 和 Gated Residual 的生成成本，跑 [`./lai bench-generate --device cuda --ple --gated-residual`](docs/forward-speed.zh-TW.md)。想看它們接在模型的哪裡，從[前向流程](lai_model/forward.py)或[程式碼地圖](docs/codebase.zh-TW.md)開始。
 
 <a id="操作指南"></a>
-
-<a id="ple"></a>
-### N-gram PLE（選用）
-
-`./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-ple --loop --ple`
-
-沿用 Qwen tokenizer，從訓練 split 建一組共享的 65,536×64 bigram／trigram 表。每個選定位置有自己的 gate 和殘差寫回。預設在第 **1、3、5** 組結束後注入（0-based L3／L11／L19）；Loop 的第 3 組在兩輪融合之後只注入一次。可用 `--ple-groups 1,3,5` 指定組別。2B 預設合計新增 **9,961,472** 個參數，BF16 權重 19 MiB、FP32 權重 38 MiB，不含 optimizer、梯度或索引。未開 `--ple` 不改模型。
-
-適用 24 層 Dense／Loop 全量 CPT、SFT，支援單裝置、DDP、FSDP2 和序列 MP；目前不支援 MP pipeline、TPU、RL、QAT 或 GGUF 匯出。續訓或新開 SFT 時，加 `--ple` 就能沿用 checkpoint 裡的索引；不需要另外保存表檔。`lai eval --full-run` 會復原 PLE，並用不走快取的方式比較。圖中的組別以外的層、Loop 的權重及預設 MTP 設定不變。
 
 ## 詳細指南
 
