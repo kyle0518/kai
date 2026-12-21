@@ -60,6 +60,9 @@ class HFEngine:
             self.info['architecture'] = self.architecture
         if self.architecture or not self.use_cache:
             self.info['generation_use_cache'] = self.use_cache
+        if self.use_mtp:
+            self.info['generation_mtp'] = dict(variant='full', max_draft_tokens=1,
+                                               weights='checkpoint' if self.parent.get('mtp') else 'pretrained')
 
         model = self._load_stock()
         self.info['context'] = model.config.max_position_embeddings
@@ -116,21 +119,27 @@ class HFEngine:
             if n + req['max_tokens'] > self.info['context']:
                 raise OverBudget(f"turn {i+1}: {n} + {req['max_tokens']} > {self.info['context']}")
             start = perf_counter()
+            draft_stats = None
             with torch.inference_mode():
                 if self.use_mtp and self.variant == 'full':
-                    from lai_model.generation import generate_mtp
+                    from lai_model.generation import DraftStats, generate_mtp
 
+                    draft_stats = DraftStats()
                     output = generate_mtp(self.model, inputs['input_ids'],
                                           attention_mask=inputs.get('attention_mask'), max_new_tokens=req['max_tokens'],
-                                          eos_token_id=stops)
+                                          eos_token_id=stops, stats=draft_stats)
                 else:
                     output = self.model.generate(**inputs, generation_config=config)
             ids = output[0, n:].tolist()
             stop = 'eos' if ids and ids[-1] in stops else 'limit'
             answer = tokenizer.decode(ids, skip_special_tokens=True).strip()
             answers.append(answer)
-            calls.append(dict(prompt_tokens=n, generated_tokens=len(ids), stop=stop,
-                              elapsed_s=round(perf_counter()-start, 4)))
+            call = dict(prompt_tokens=n, generated_tokens=len(ids), stop=stop,
+                        elapsed_s=round(perf_counter()-start, 4))
+            if draft_stats is not None:
+                call['mtp'] = dict(proposed=draft_stats.proposed, accepted=draft_stats.accepted,
+                                   target_forwards=draft_stats.target_forwards)
+            calls.append(call)
             history.append(dict(role='assistant', content=answer))
         return dict(answers=answers, calls=calls, likelihood=None)
 
@@ -244,6 +253,8 @@ def report(folder):
         summary['architecture'] = architecture
     if 'generation_use_cache' in cfg['engine']:
         summary['generation_use_cache'] = cfg['engine']['generation_use_cache']
+    if 'generation_mtp' in cfg['engine']:
+        summary['generation_mtp'] = cfg['engine']['generation_mtp']
     lines = ['# Lai · Qwen3.5 繁中對話診斷', '', '題目是開發集，非發版成績。人工欄位只計已複核題；— 表示尚無評分。',
              '', '| 指標 | ' + ' | '.join(records) + ' |', '| --- |' + ' ---: |' * len(records)]
     if architecture:
@@ -252,6 +263,8 @@ def report(folder):
         lines[2:2] = [f"原始 dense 文字主幹 vs. {public_architecture(architecture['architecture'])}{gate}＋{kind}。",
                      ('兩組都使用生成快取。' if summary.get('generation_use_cache') else '兩組都不使用生成快取。')
                      + '耗時不可拿去宣稱已達部署效能。' if architecture['architecture'] in RECURRENT else '', '']
+    if summary.get('generation_mtp'):
+        lines[2:2] = ['只有 Lai 組使用 MTP 草稿驗證。', '']
     for metric, title in TITLES.items():
         cells = [s[metric] for s in stats.values()]
         lines.append('| ' + title + ' | ' + ' | '.join(f'{a}/{b}' if b else '—' for a, b in cells) + ' |')
