@@ -439,7 +439,7 @@ class EntryTests(unittest.TestCase):
             self.assertEqual(len(calls), 2)
 
     def test_existing_cuda_setup_reuses_one_wheel_without_disabling_index(self):
-        wheel = self.work / 'prebuilt.whl'
+        wheel = self.work / 'renamed wheel'
         wheel.touch()
         torch = SimpleNamespace(version=SimpleNamespace(cuda='13.0'))
         with (patch.dict(sys.modules, torch=torch), patch.object(runtime, 'version', return_value='2.12.0+cu130'),

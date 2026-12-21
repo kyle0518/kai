@@ -25,8 +25,8 @@ while (( $# )); do
 done
 if [[ -n "$causal_wheel" ]]; then
   [[ "$backend" != cpu ]] || die '--causal-wheel is for CUDA setup, not --cpu.'
-  [[ "$causal_wheel" = *.whl && -f "$causal_wheel" ]] ||
-    die "No .whl file at --causal-wheel path: $causal_wheel"
+  [[ -f "$causal_wheel" ]] ||
+    die "No file at --causal-wheel path: $causal_wheel"
 fi
 command -v uv >/dev/null || die 'uv was not found. Install it first using the README.'
 

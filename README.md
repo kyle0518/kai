@@ -28,7 +28,7 @@ cd lai
 
 #### A. Install with a prebuilt wheel
 
-If you already have the wheel, skip the build. Put the `.whl` and its matching `.whl.json` in `wheelhouse/`. `--causal-wheel` takes one `.whl` **file**, not a directory. If there are several versions, pass the exact filename.
+If you already have the wheel, skip the build. Pass its file path, not a directory. Lai-exported wheels can be renamed and installed directly from read-only storage: setup checks compatibility inside the archive and uses a temporary filename for the installer. Keep the matching JSON alongside the wheel if you have it so setup can verify the checksum. Official wheels that carry compatibility details only in their release filenames must keep those names.
 
 ```bash
 bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl

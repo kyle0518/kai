@@ -64,7 +64,7 @@ printf '| NVIDIA-SMI 570.00  Driver Version: 570.00   CUDA Version: %s |\\n' "$C
 
     @unittest.skipUnless(sys.version_info[:2] == (3, 12), 'installer targets Python 3.12')
     def test_causal_wheel_passes_one_file_without_disabling_package_indexes(self):
-        file = self.bin / 'already built.whl'
+        file = self.bin / 'already built wheel'
         file.touch()
         result = self.run_setup('13.2', '--causal-wheel', file.name)
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -28,7 +28,7 @@ cd lai
 
 #### A. 用預編譯 wheel 安裝
 
-已有 wheel 就跳過編譯。把 `.whl` 和同名的 `.whl.json` 放到 `wheelhouse/`。`--causal-wheel` 指定的是一顆 `.whl` **檔案**，不是資料夾。若有多個版本，請填確切檔名。
+已有 wheel 就跳過編譯，直接指定檔案路徑，不是資料夾。Lai 匯出的 wheel 就算被改名、放在唯讀目錄也能用；安裝程式會從檔內確認相容性，再用暫存檔安裝。有對應的 JSON 就和 wheel 放在一起，以便驗證校驗碼。只在發行檔名標示相容性的上游官方 wheel，仍須保留原名。
 
 ```bash
 bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl

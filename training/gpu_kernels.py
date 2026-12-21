@@ -1,5 +1,6 @@
 """Install the required CUDA Gated DeltaNet packages without replacing PyTorch."""
 import argparse
+from email.parser import BytesParser
 from hashlib import file_digest
 from importlib.metadata import PackageNotFoundError, version
 import json
@@ -7,10 +8,12 @@ import os
 from pathlib import Path
 import platform
 import re
+from shutil import copyfile
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from urllib.request import Request, urlopen
+from zipfile import BadZipFile, ZipFile
 
 
 FLA = '0.6.2'
@@ -52,7 +55,65 @@ def causal_build_tag(torch, torch_release):
     return f'cu{cuda}.torch{release}.abi{abi}'
 
 
-def prebuilt_wheel(path, torch, torch_release):
+def wheel_headers(archive, path):
+    entries = [entry for entry in archive.infolist() if entry.filename == path]
+    if len(entries) != 1 or entries[0].file_size > 1024 * 1024:
+        raise ValueError(f'Expected one small {path} entry')
+    return BytesParser().parsebytes(archive.read(entries[0]), headersonly=True)
+
+
+def wheel_identity(wheel):
+    """Read identity and the native compatibility tags without extracting the wheel."""
+    from packaging.tags import parse_tag
+    from packaging.utils import canonicalize_name
+    from packaging.version import Version
+
+    with ZipFile(wheel) as archive:
+        entries = archive.namelist()
+        metadata = [entry for entry in entries if re.fullmatch(r'[^/]+\.dist-info/METADATA', entry)]
+        if len(metadata) != 1:
+            raise ValueError('Expected one .dist-info/METADATA entry')
+        dist_info = metadata[0].split('/', 1)[0]
+        identity = wheel_headers(archive, metadata[0])
+        name = canonicalize_name(identity.get('Name', ''))
+        release = Version(identity.get('Version', ''))
+        if name != 'causal-conv1d' or release.public != CAUSAL:
+            raise ValueError(f'Expected causal-conv1d {CAUSAL} in METADATA, got {name} {release}')
+        if dist_info != f'causal_conv1d-{release}.dist-info':
+            raise ValueError('The .dist-info directory disagrees with METADATA')
+        if not any(re.fullmatch(r'causal_conv1d_cuda(?:\.[^/]+)?\.so', entry) for entry in entries):
+            raise ValueError('The wheel has no compiled causal_conv1d_cuda extension')
+        header = wheel_headers(archive, dist_info + '/WHEEL')
+        if header.get('Root-Is-Purelib', '').lower() != 'false':
+            raise ValueError('Expected a native wheel (Root-Is-Purelib: false)')
+        fields = header.get_all('Tag', [])
+        if not fields or not all(re.fullmatch(r'[a-z0-9_]+-[a-z0-9_]+-[a-z0-9_]+', tag) for tag in fields):
+            raise ValueError('Missing or invalid Python, ABI and platform tags in WHEEL')
+        tags = frozenset(tag for field in fields for tag in parse_tag(field))
+        if any(tag.platform == 'any' or tag.abi == 'none' for tag in tags):
+            raise ValueError('The CUDA extension needs a platform-specific Python ABI tag')
+        build = header.get('Build', '')
+        if build and not re.fullmatch(r'[0-9][a-zA-Z0-9_]*', build):
+            raise ValueError('Invalid wheel build number')
+        return release, build, tags
+
+
+def check_wheel_checksum(wheel, manifest):
+    if not manifest.is_file():
+        return
+    try:
+        info = json.loads(manifest.read_text(encoding='utf-8'))
+    except ValueError as error:
+        raise ValueError(f'Invalid checksum sidecar {manifest.name}') from error
+    with wheel.open('rb') as stream:
+        digest = file_digest(stream, 'sha256').hexdigest()
+    # The wheel and sidecar may have been renamed; the digest associates them.
+    if not isinstance(info, dict) or info.get('sha256') != digest:
+        raise ValueError(f'Wheel does not match the checksum in {manifest.name}')
+
+
+def prebuilt_wheel(path, torch, torch_release, staging):
+    """Validate an explicit wheel and stage its unchanged bytes under a pip/uv filename."""
     from packaging.tags import sys_tags
     from packaging.utils import parse_wheel_filename
     from packaging.version import Version
@@ -60,22 +121,41 @@ def prebuilt_wheel(path, torch, torch_release):
     path = Path(path).absolute()
     if not path.is_file():
         raise ValueError(f'No prebuilt wheel found: {path}')
-    name, release, _, tags = parse_wheel_filename(path.name)
-    if name != 'causal-conv1d' or release.public != CAUSAL or tags.isdisjoint(sys_tags()):
+    staged = staging / 'explicit-wheel.whl'
+    copyfile(path, staged)
+    supplied_manifest = path.with_name(path.name + '.json')
+    check_wheel_checksum(staged, supplied_manifest)
+    try:
+        release, build, tags = wheel_identity(staged)
+    except (BadZipFile, ValueError) as error:
+        raise ValueError(f'{path.name}: invalid causal-conv1d wheel: {error}') from error
+    if tags.isdisjoint(sys_tags()):
         raise ValueError(f'{path.name} is not a causal-conv1d {CAUSAL} wheel for this Python and platform')
+
     expected = Version(f'{CAUSAL}+{causal_build_tag(torch, torch_release)}')
-    official = upstream_wheel(torch, torch_release)
-    if release != expected and (not official or path.name != official.rsplit('/', 1)[-1]):
-        raise ValueError(f'{path.name} does not match PyTorch {torch_release}, CUDA {torch.version.cuda} '
-                         'and the current C++ ABI. Use a wheel exported on a matching environment.')
-    manifest = path.with_name(path.name + '.json')
-    if manifest.is_file():
-        info = json.loads(manifest.read_text(encoding='utf-8'))
-        with path.open('rb') as wheel:
-            digest = file_digest(wheel, 'sha256').hexdigest()
-        if not isinstance(info, dict) or info.get('wheel') != path.name or info.get('sha256') != digest:
-            raise ValueError(f'Wheel does not match the checksum in {manifest.name}')
-    return path
+    if release == expected:
+        tag_string = '-'.join('.'.join(sorted({getattr(tag, part) for tag in tags}))
+                              for part in ('interpreter', 'abi', 'platform'))
+        build_string = f'-{build}' if build else ''
+        filename = f'causal_conv1d-{release}{build_string}-{tag_string}.whl'
+        if parse_wheel_filename(filename)[3] != tags:
+            raise ValueError(f'{path.name}: wheel tags cannot be represented by a single filename')
+    else:
+        # Upstream v1.7.0 adds its CUDA/PyTorch/C++ ABI descriptor only to
+        # the release asset name. Do not infer those details for a generic
+        # 1.7.0 wheel that does not declare them in its metadata.
+        official = upstream_wheel(torch, torch_release)
+        filename = official.rsplit('/', 1)[-1] if official else ''
+        if (release != Version(CAUSAL) or path.name != filename
+                or parse_wheel_filename(filename)[3] != tags):
+            raise ValueError(f'{path.name} does not match PyTorch {torch_release}, CUDA {torch.version.cuda} '
+                             'and the current C++ ABI. Use a wheel exported on a matching environment, '
+                             'or keep the original compatible upstream release filename.')
+
+    canonical_manifest = path.with_name(filename + '.json')
+    if canonical_manifest != supplied_manifest:
+        check_wheel_checksum(staged, canonical_manifest)
+    return staged.rename(staging / filename)
 
 
 def upstream_wheel(torch, torch_release):
@@ -139,7 +219,6 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None):
     if causal_wheel is not None:
         if wheelhouse is not None:
             raise ValueError('Use --causal-wheel for one file or --wheelhouse for all offline dependencies, not both')
-        causal_wheel = prebuilt_wheel(causal_wheel, torch, installed)
     if uv:
         command = ['uv', 'pip', 'install', '--python', sys.executable]
         if wheelhouse is None:
@@ -157,8 +236,9 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None):
         # An explicit wheel is authoritative: never fetch another or start a source build here.
         native = [*command, *reinstall, '--no-deps']
         if causal_wheel is not None:
+            staged = prebuilt_wheel(causal_wheel, torch, installed, Path(tmp))
             print(f'Using prebuilt causal-conv1d wheel: {causal_wheel}', flush=True)
-            subprocess.run([*native, str(causal_wheel)], check=True)
+            subprocess.run([*native, str(staged)], check=True)
         elif not (installed_release('causal-conv1d') == CAUSAL and
                      subprocess.run([sys.executable, '-c', 'from causal_conv1d import causal_conv1d_fn'],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0):

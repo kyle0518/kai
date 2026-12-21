@@ -25,8 +25,8 @@ def setup(argv):
     source.add_argument('--causal-wheel', type=Path, help='reuse a single prebuilt causal-conv1d wheel; keep the index for other packages')
     args = p.parse_args(argv)
     check_python(p)
-    if args.causal_wheel is not None and (args.causal_wheel.suffix != '.whl' or not args.causal_wheel.is_file()):
-        p.error(f'No .whl file at --causal-wheel path: {args.causal_wheel}')
+    if args.causal_wheel is not None and not args.causal_wheel.is_file():
+        p.error(f'No file at --causal-wheel path: {args.causal_wheel}')
     try:
         installed = version('torch')
         import torch
@@ -44,7 +44,7 @@ def setup(argv):
                             '-r', str(REQ)], check=True)
             gpu_flags = ['--wheelhouse', str(args.wheelhouse)] if args.wheelhouse else []
             if args.causal_wheel is not None:
-                gpu_flags.extend(['--causal-wheel', str(args.causal_wheel.resolve())])
+                gpu_flags.extend(['--causal-wheel', str(args.causal_wheel.absolute())])
             subprocess.run([sys.executable, str(REQ.with_name('gpu_kernels.py')), *gpu_flags], check=True)
         except (subprocess.CalledProcessError, OSError) as exc:
             p.exit(1, f'Could not install the training packages with {sys.executable}: {exc}. '
