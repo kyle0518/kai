@@ -19,4 +19,4 @@ GPU 訓練的完整注意力使用 PyTorch 內建的 SDPA。Gated DeltaNet 必�
 
 新訓練使用 `./lai`。原有資料與 checkpoint 不會被修改；若要使用舊檔，請用產生它們的 Git 版本，或重新準備資料並開新的訓練。
 
-即使已安裝預編譯的 causal-conv1d wheel，Gated DeltaNet 第一次探測仍可能需要編譯多個 Triton 候選。`./lai doctor` 預設使用最多 4 個可用的 CPU worker 先並行編譯候選，再依序在 GPU 上量測，最後照常驗證前後向與梯度。用 `./lai doctor --gdn-compile-workers 1` 可改回串行，也可指定其他 worker 數。Triton 不支援時自動沿用原本的方式。這不會把單個 kernel 的編譯或 GPU 上的調校變成並行。
+即使已安裝預編譯的 causal-conv1d wheel，Gated DeltaNet 第一次探測仍可能需要編譯多個 Triton 候選。`./lai doctor` 預設用程序可使用的全部 CPU 先並行編譯候選，並遵守 CPU 綁定和容器可見的 CPU 配額，再依序在 GPU 上量測，最後照常驗證前後向與梯度。用 `./lai doctor --gdn-compile-workers 1` 可改回串行，也可指定其他 worker 數。Triton 不支援時自動沿用原本的方式。這不會把單個 kernel 的編譯或 GPU 上的調校變成並行。

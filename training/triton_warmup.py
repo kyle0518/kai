@@ -6,18 +6,18 @@ import os
 from threading import Lock, get_ident
 from weakref import WeakKeyDictionary
 
+from .prep_workers import cpu_workers
+
 
 _PATCH = Lock()
-_AUTO_WORKERS = 4
 
 
 def available_workers(requested=None):
-    """Use CPUs available to this process, not the host's unfiltered count."""
-    try:
-        available = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        available = os.cpu_count() or 1
-    return max(1, min(available, _AUTO_WORKERS if requested is None else requested))
+    """Use the process's full available CPU capacity unless explicitly limited."""
+    if requested == 1:
+        return 1
+    available = cpu_workers(round_up_quota=True)
+    return available if requested is None else max(1, min(available, requested))
 
 
 @dataclass

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from training import triton_warmup as warmup
+from training import prep_workers, triton_warmup as warmup
 
 
 class Candidate:
@@ -165,10 +165,50 @@ class DoctorTritonWarmupTests(TestCase):
         self.assertEqual(fixture.compiled_by, [])
         self.assertEqual(fixture.gpu, [(2, get_ident(), False), (4, get_ident(), False)])
 
-    def test_cpu_limit_defines_the_default_and_bounds_explicit_worker_count(self):
-        with patch.object(warmup.os, 'sched_getaffinity', return_value={1, 4, 6}):
-            self.assertEqual(warmup.available_workers(), 3)
-            self.assertEqual(warmup.available_workers(16), 3)
+    def test_default_uses_all_available_cpus_and_manual_limit_still_works(self):
+        with (patch.object(prep_workers.os, 'sched_getaffinity', return_value=set(range(12)), create=True),
+              patch.object(prep_workers, '_cpu_quotas', return_value=())):
+            self.assertEqual(warmup.available_workers(), 12)
+            self.assertEqual(warmup.available_workers(64), 12)
+            self.assertEqual(warmup.available_workers(3), 3)
             self.assertEqual(warmup.available_workers(1), 1)
-        with patch.object(warmup.os, 'sched_getaffinity', return_value=set(range(12))):
-            self.assertEqual(warmup.available_workers(), 4)
+
+    def test_cgroup_v2_uses_tightest_visible_ancestor_quota(self):
+        files = {
+            '/proc/self/cgroup': '0::/container/parent/current\n',
+            '/proc/self/mountinfo': r'33 25 0:29 /container /sys/cgroup\040cpu rw - cgroup2 cgroup rw',
+            '/sys/cgroup cpu/parent/current/cpu.max': 'max 100000',
+            '/sys/cgroup cpu/parent/cpu.max': '550000 100000',
+            '/sys/cgroup cpu/cpu.max': '800000 100000',
+        }
+        with (patch.object(prep_workers.os, 'sched_getaffinity', return_value=set(range(16)), create=True),
+              patch.object(prep_workers, '_read_text', side_effect=lambda path: files.get(str(path), ''))):
+            self.assertEqual(warmup.available_workers(), 6)
+            self.assertEqual(warmup.available_workers(16), 6)
+            self.assertEqual(prep_workers.cpu_workers(), 5)
+            files['/sys/cgroup cpu/parent/cpu.max'] = 'unavailable'
+            self.assertEqual(warmup.available_workers(), 8)
+            files['/sys/cgroup cpu/cpu.max'] = '50000 100000'
+            self.assertEqual(warmup.available_workers(), 1)
+
+    def test_cgroup_v1_combined_cpu_mount_only_reads_own_group_and_ancestors(self):
+        files = {
+            '/proc/self/cgroup': '7:cpu,cpuacct:/guest/worker\n',
+            '/proc/self/mountinfo': ('54 25 0:42 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n'
+                                     '55 25 0:43 / /sys/fs/cgroup/cpu,cpuacct rw - cgroup cgroup rw,cpu,cpuacct'),
+            '/sys/fs/cgroup/cpu,cpuacct/guest/worker/cpu.cfs_quota_us': '-1',
+            '/sys/fs/cgroup/cpu,cpuacct/guest/worker/cpu.cfs_period_us': '100000',
+            '/sys/fs/cgroup/cpu,cpuacct/guest/cpu.cfs_quota_us': '700000',
+            '/sys/fs/cgroup/cpu,cpuacct/guest/cpu.cfs_period_us': '100000',
+        }
+        with (patch.object(prep_workers.os, 'sched_getaffinity', return_value=set(range(12)), create=True),
+              patch.object(prep_workers, '_read_text', side_effect=lambda path: files.get(str(path), ''))):
+            self.assertEqual(warmup.available_workers(), 7)
+
+    def test_missing_cpu_affinity_and_quota_fall_back_to_cpu_count(self):
+        with (patch.object(prep_workers.os, 'sched_getaffinity', side_effect=OSError, create=True),
+              patch.object(prep_workers.os, 'process_cpu_count', return_value=None, create=True),
+              patch.object(prep_workers.os, 'cpu_count', side_effect=[8, None]),
+              patch.object(prep_workers, '_read_text', return_value='')):
+            self.assertEqual(warmup.available_workers(), 8)
+            self.assertEqual(warmup.available_workers(), 1)

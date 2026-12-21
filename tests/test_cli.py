@@ -344,11 +344,12 @@ class EntryTests(unittest.TestCase):
     def test_doctor_lists_and_checks_compile_worker_flag(self):
         help_text = self.command('doctor', '--help').stdout
         self.assertIn('--gdn-compile-workers', help_text)
+        self.assertIn('all available CPUs', ' '.join(help_text.split()))
         result = self.command('doctor', '--gdn-compile-workers', '0', success=False)
         self.assertIn('--gdn-compile-workers must be a positive integer', result.stderr)
 
     def test_doctor_flushes_current_stage_before_a_gpu_probe(self):
-        from training import acceleration, gpu_kernels
+        from training import acceleration, gpu_kernels, prep_workers, triton_warmup
 
         flushed = []
         class Output(io.StringIO):
@@ -407,12 +408,17 @@ class EntryTests(unittest.TestCase):
         with (patch.dict(sys.modules, torch=torch), patch.dict(os.environ, WORLD_SIZE='1'),
               patch.object(gpu_kernels, 'check_installed', side_effect=packages),
               patch.object(acceleration, 'gdn_plan', side_effect=gdn),
+              patch.object(prep_workers.os, 'sched_getaffinity', return_value=set(range(12)), create=True),
+              patch.object(prep_workers, '_cpu_quotas', return_value=()),
+              patch.object(triton_warmup, '_triton_runtime',
+                           return_value=(SimpleNamespace(prune_configs=None, _bench=None), None, None, None)),
               redirect_stdout(stdout), redirect_stderr(stderr), self.assertRaises(SystemExit) as outcome):
-            runtime.doctor([])
+            cli.main(['doctor'])
         self.assertEqual(outcome.exception.code, 1)
         self.assertIn('end of probe fixture', stderr.getvalue())
         display = stderr.getvalue()
         self.assertIn('Doctor [1/4] Python & CUDA | Importing PyTorch', display)
+        self.assertIn('up to 12 CPU workers for Triton', display)
         self.assertIn('Looking for CUDA GPUs', display)
         self.assertIn('0/2 GPUs', display)
         self.assertIn('1/2 GPUs', display)

@@ -61,7 +61,7 @@ def doctor(argv):
     add_gdn_options(p)
     add_loop_option(p, help='also probe the Loop gate and report its fixed schedule')
     p.add_argument('--gdn-compile-workers', type=int, metavar='N',
-                   help='CPU workers for cold Triton autotune candidates (default: up to 4; 1 = serial)')
+                   help='CPU workers for cold Triton autotune candidates (default: all available CPUs; 1 = serial)')
     args = p.parse_args(argv)
     check_python(p)
     if args.gdn_compile_workers is not None and args.gdn_compile_workers < 1:

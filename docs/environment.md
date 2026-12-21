@@ -21,8 +21,9 @@ Use `./lai` for new runs. Previously prepared datasets and checkpoints stay on d
 
 The first Gated DeltaNet probe can compile several Triton candidates even when the
 causal-conv1d wheel is already installed. `./lai doctor` prepares cold candidates
-in parallel with up to four available CPU workers, then times each candidate
-and checks gradients as before. Use `./lai doctor --gdn-compile-workers 1` for
-serial compilation or pass another worker count. If the parallel warm-up is
+in parallel using all CPU capacity available to the process, respecting CPU affinity
+and visible container CPU quotas. It then times each candidate and checks gradients
+as before. Use `./lai doctor --gdn-compile-workers 1` for serial compilation or pass
+another worker count. If the parallel warm-up is
 unavailable, doctor uses the normal serial path. This is not a CUDA speed test;
 it does not make a single kernel compilation or GPU autotuning run in parallel.
