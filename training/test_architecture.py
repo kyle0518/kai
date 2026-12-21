@@ -10,15 +10,17 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from .architecture_config import ARCHITECTURES, architecture_settings
+from .architecture_config import ARCHITECTURES, PUBLIC_ARCHITECTURES, architecture_settings
 
 
 class ArchitectureSettingsTests(unittest.TestCase):
     def test_supported_architectures_are_explicit(self):
         self.assertEqual(ARCHITECTURES, ('dense', 'dualloop'))
+        self.assertEqual(PUBLIC_ARCHITECTURES, ('dense', 'loop'))
         self.assertEqual(architecture_settings()['layers'], [])
         self.assertEqual(architecture_settings('dualloop')['layers'], list(range(8, 16)))
-        for retired in ('loop', 'loopres', 'moe'):
+        self.assertEqual(architecture_settings('loop'), architecture_settings('dualloop'))
+        for retired in ('loopres', 'moe'):
             with self.subTest(architecture=retired), self.assertRaises(ValueError):
                 architecture_settings(retired)
         with self.assertRaises(ValueError):
