@@ -16,7 +16,7 @@ COMMANDS = {
     'train': 'train a stage: train {cpt,sft,rl,qat} --data DIR --output NEW_DIR [options]',
     'eval': 'compare a completed run against the base model',
     'bench-forward': 'measure paired Dense vs Loop forward speed',
-    'bench-generate': 'compare actual Dense vs Loop generation speed',
+    'bench-generate': 'measure Qwen3.5 generation TPS and incremental Loop, PLE and residual gate costs',
     'bench-train': 'measure full-update speed for two architecture and MP configurations',
     'upload-checkpoint': 'retry one checkpoint backup to an explicitly named private Hugging Face repo',
     'export': 'export a completed run to GGUF and test CPU decoding',

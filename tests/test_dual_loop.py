@@ -212,6 +212,89 @@ class DualLoopTests(unittest.TestCase):
                 self.assertEqual(counts, {'dense':24, 'loop':32})
                 self.assertGreater(data['results'][0]['loop_over_dense_latency'], 0)
 
+    def test_generation_ablation_cli_measures_cache_and_feature_deltas_separately(self):
+        import math
+        from lai_model import ple_config
+
+        out = self.root / 'generation-ablation.json'
+        proc = self.invoke('bench-generate', '--model', self.source, '--device', 'cpu', '--cpu-threads', '1',
+                           '--lengths', '8', '--new-tokens', '3', '--warmup', '1', '--repeats', '2',
+                           '--ple', '--gated-residual', '--json', out)
+        data = json.loads(out.read_text())
+        names = ['dense', 'loop', 'loop-no-cache', 'loop+ple', 'loop+ple+gated-residual']
+        self.assertEqual(data['variants'], names)
+        self.assertEqual(data['ple_index']['groups'], [1, 3, 5])
+        self.assertEqual(data['ple_index']['bigram_keys'], ple_config.ROWS)
+        self.assertEqual(data['ple_index']['trigram_keys'], ple_config.ROWS)
+        self.assertEqual(data['mtp']['status'], 'not_measured')
+        self.assertNotIn('mtp', data['variants'])
+        self.assertIn('Qwen3.5 (stock)', proc.stdout)
+        self.assertIn('decode TPS', proc.stdout)
+        self.assertIn('not connected to generate()', proc.stdout)
+        row = data['results'][0]
+        for name, cache in zip(names, (True, True, False, False, False), strict=True):
+            measurement = row[name]
+            self.assertIs(measurement['use_cache'], cache)
+            self.assertEqual(len(measurement['samples']), 2)
+            for field in ('generated_tokens_per_second', 'decode_tokens_per_second', 'median_total_ms'):
+                self.assertTrue(math.isfinite(measurement[field]) and measurement[field] > 0)
+            self.assertAlmostEqual(measurement['generated_tokens_per_second'], 3000 / measurement['median_total_ms'])
+            self.assertAlmostEqual(measurement['decode_tokens_per_second'], 2000 / measurement['median_decode_ms'])
+        expected = [('loop', 'dense'), ('loop-no-cache', 'loop'),
+                    ('loop+ple', 'loop-no-cache'), ('loop+ple+gated-residual', 'loop+ple'),
+                    ('loop+ple+gated-residual', 'dense')]
+        self.assertEqual([(r['candidate'], r['baseline']) for r in row['comparisons']], expected)
+        for delta in row['comparisons']:
+            candidate, baseline = row[delta['candidate']], row[delta['baseline']]
+            self.assertAlmostEqual(delta['total_latency_delta_percent'],
+                                   100 * (candidate['median_total_ms'] / baseline['median_total_ms'] - 1))
+            self.assertAlmostEqual(delta['decode_tps_delta_percent'],
+                                   100 * (candidate['decode_tokens_per_second'] / baseline['decode_tokens_per_second'] - 1))
+
+    def test_generation_ablation_runs_real_cached_and_cache_free_decoding(self):
+        import torch
+        from evaluation import generation_speed as bench
+
+        args = bench.parser().parse_args(['--model', str(self.source), '--device', 'cpu', '--lengths', '7',
+                                          '--warmup', '1', '--repeats', '1', '--new-tokens', '3',
+                                          '--ple', '--gated-residual'])
+        device = torch.device('cpu')
+        model, dense, loop, _ = bench.load_pair(torch, args, device, torch.float32)
+        ids = torch.tensor([[5, 12, 13, 14, 15, 16, 17]])
+        index = bench.synthetic_ple_index([ids], model.config.vocab_size, 42, [1, 3, 5])
+        packed = lambda *parts: sum(part << (18 * i) for i, part in enumerate(reversed(parts)))
+        self.assertIn(packed(5, 12), index['bigram'])
+        self.assertIn(packed(5, 12, 13), index['trigram'])
+        variants, comparisons = bench.benchmark_variants(torch, model, dense, loop, args, index)
+        ungated, _ = variants['loop+ple']
+        gated, _ = variants['loop+ple+gated-residual']
+        self.assertIs(ungated.lai_ple, gated.lai_ple)
+        self.assertIs(ungated.loop_gates, gated.loop_gates)
+        self.assertIs(dense.layers[0].linear_attn, gated.layers[0].linear_attn)
+        self.assertIs(dense.layers[0].mlp, gated.layers[0].mlp)
+        self.assertIsNot(dense.layers[0], gated.layers[0])
+        self.assertFalse(hasattr(dense.layers[0], 'lai_attn_residual'))
+        self.assertTrue(hasattr(gated.layers[0], 'lai_attn_residual'))
+
+        events = {}
+        def trace(_model, _args, kwargs):
+            identity = (id(model.model), bool(kwargs['use_cache']))
+            events.setdefault(identity, []).append(kwargs['input_ids'].shape[-1])
+        with model.register_forward_pre_hook(trace, with_kwargs=True):
+            bench.compare(torch, model, variants, ids, args, comparisons)
+        self.assertIs(model.model, dense)
+        for backbone, cache in variants.values():
+            self.assertEqual(events[id(backbone), cache], ([7, 1, 1] if cache else [7, 8, 9]) * 2)
+
+        args.recurrent_cache = False
+        off, off_stages = bench.benchmark_variants(torch, model, dense, loop, args, index)
+        self.assertNotIn('loop-no-cache', off)
+        self.assertIn(('loop+ple', 'loop', 'Add N-gram PLE (cache off on both)'), off_stages)
+        args.recurrent_cache = True
+        gr_only, _ = bench.benchmark_variants(torch, model, dense, loop, args, None)
+        self.assertEqual(tuple(gr_only), ('dense', 'loop', 'loop+gated-residual'))
+        self.assertTrue(gr_only['loop+gated-residual'][1])
+
     def test_kaggle_job_forwards_fixed_architecture(self):
         from training.kaggle_job import architecture_args, job_architecture, normalize_settings
         from training.kaggle_cli import RUNTIME

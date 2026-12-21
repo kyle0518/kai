@@ -173,7 +173,7 @@ To isolate an effect, change exactly one switch and hold model, data and trainin
 
 Loop repeats L8–L11 and L12–L15 separately and uses a zero-initialized gate at each boundary. It runs 32 layer visits versus 24 for Dense. A repeated layer keeps its original weights and gets its own decode cache. Full CPT/SFT, MP, cached unquantized evaluation, and speed tools are supported; the standard GGUF path, RL, QAT and TPU are not. See [Loop: design and commands](docs/dual-loop.md).
 
-Use `./lai bench-train --device cuda` for full-update timing, or `./lai bench-forward` / `./lai bench-generate` for forward and generation. Layer counts are not measured speed or quality.
+Use `./lai bench-train --device cuda` for full-update timing and `./lai bench-forward` for a single forward pass. To measure generation TPS from stock Qwen3.5 through Loop, N-gram PLE and Gated Residual, run `./lai bench-generate --device cuda --ple --gated-residual`.
 
 <a id="gated-residual"></a>
 ## Gated Residual

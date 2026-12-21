@@ -173,7 +173,7 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 
 Loop 讓 L8–L11 和 L12–L15 各自跑兩輪，以零起點閘門寫回。共 32 次層執行，Dense 是 24 次。第二輪共享權重，但使用獨立的解碼快取。支援全量 CPT／SFT、雙卡 MP 與未量化評估；不支援標準 GGUF 匯出、RL、QAT 或 TPU。見 [Loop 設計和指令](docs/dual-loop.zh-TW.md)。
 
-用 `./lai bench-train --device cuda` 測完整訓練更新，`./lai bench-forward`／`./lai bench-generate` 分別測前向與生成。層數不是速度、顯存或品質實測。
+用 `./lai bench-train --device cuda` 測完整訓練更新，`./lai bench-forward` 測一次前向。要實測原廠 Qwen3.5、Loop、N-gram PLE 和 Gated Residual 逐項增加多少生成時間，跑 [`./lai bench-generate --device cuda --ple --gated-residual`](docs/forward-speed.zh-TW.md)。
 
 <a id="gated-residual"></a>
 ## Gated Residual
