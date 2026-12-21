@@ -43,6 +43,23 @@ class EntryTests(unittest.TestCase):
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             train.main(['--data', 'one', '--train', 'two/train.jsonl', '--dry-run'])
 
+    def test_forward_benchmark_is_removed_but_training_and_generation_remain(self):
+        help_text = self.command('--help').stdout
+        self.assertNotIn('bench-forward', help_text)
+        for command in ('bench-train', 'bench-generate'):
+            self.assertIn(command, help_text)
+            self.assertIn(command, self.command(command, '--help').stdout)
+        removed = self.command('bench-forward', '--help', success=False)
+        self.assertEqual(removed.returncode, 2)
+        self.assertIn("invalid choice: 'bench-forward'", removed.stderr)
+        self.assertNotIn('Traceback', removed.stderr)
+
+    def test_generation_benchmark_requires_an_explicit_model(self):
+        result = self.command('bench-generate', '--device', 'cpu', '--loop', success=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('the following arguments are required: --model', result.stderr)
+        self.assertNotIn('Loading', result.stderr)
+
     def test_train_rejects_files_and_symlinks_as_output(self):
         checkpoint = self.work / 'checkpoint.pt'
         checkpoint.write_bytes(b'old-checkpoint')
@@ -194,8 +211,7 @@ class EntryTests(unittest.TestCase):
             (('train', 'cpt'), ('--no-gated-residual',)),
             (('train', 'cpt'), ('--no-loop',)),
             (('plan', 'cpt'), ('--architecture', 'loopres')),
-            (('bench-forward',), ('--architecture', 'loopres')),
-            (('bench-generate',), ('--no-loopres-cache',)),
+            (('bench-generate',), ('--model', 'unused', '--no-loopres-cache')),
             (('bench-train',), ('--baseline-architecture', 'loopres')),
             (('train', 'sft'), ('--data', 'unused', '--method', 'rslora')),
             (('train', 'rl'), ('--init-adapter', 'unused')),

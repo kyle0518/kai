@@ -195,11 +195,11 @@ class DualLoopTests(unittest.TestCase):
         self.assertEqual(result.shape, (1, 6))
 
     def test_public_speed_tools(self):
-        for mode in ('bench-forward', 'bench-generate', 'bench-train'):
+        for mode, flags in (
+            ('bench-generate', ['--loop', '--lengths', '12', '--new-tokens', '3']),
+            ('bench-train', ['--loop', '--max-length', '12', '--gradient-accumulation', '2']),
+        ):
             out = self.root / (mode + '.json')
-            flags = ['--loop','--max-length','12','--gradient-accumulation','2'] if mode == 'bench-train' else ['--lengths','12']
-            if mode == 'bench-generate':
-                flags += ['--loop','--new-tokens','3']
             self.invoke(mode, '--model',self.source,
                         '--device','cpu','--cpu-threads','1','--warmup','1','--repeats','2','--json',out,*flags)
             data = json.loads(out.read_text())
@@ -208,20 +208,20 @@ class DualLoopTests(unittest.TestCase):
                 self.assertGreater(data['candidate']['effective_tokens_per_second'], 0)
                 self.assertEqual(data['candidate']['effective_tokens_per_update'], data['baseline']['effective_tokens_per_update'])
             else:
-                counts = data['logical_layer_visits' if mode == 'bench-forward' else 'logical_layer_visits_per_forward']
+                counts = data['logical_layer_visits_per_forward']
                 self.assertEqual(counts, {'dense':24, 'loop':32})
                 self.assertGreater(data['results'][0]['loop_over_dense_latency'], 0)
 
-    def test_generation_ablation_cli_measures_cache_and_feature_deltas_separately(self):
+    def test_generation_cli_compares_only_stock_and_the_complete_selected_configuration(self):
         import math
         from lai_model import ple_config
 
         out = self.root / 'generation-ablation.json'
         proc = self.invoke('bench-generate', '--model', self.source, '--device', 'cpu', '--cpu-threads', '1',
-                           '--lengths', '8', '--new-tokens', '3', '--warmup', '1', '--repeats', '2',
+                           '--lengths', '8', '12', '--new-tokens', '3', '--warmup', '1', '--repeats', '2',
                            '--loop', '--ple', '--gated-residual', '--json', out)
         data = json.loads(out.read_text())
-        names = ['dense', 'loop', 'loop-no-cache', 'loop+ple', 'loop+ple+gated-residual']
+        names = ['dense', 'loop+ple+gated-residual']
         self.assertEqual(data['variants'], names)
         self.assertEqual(data['architecture'], 'loop')
         self.assertEqual(data['ple_index']['groups'], [1, 3, 5])
@@ -232,20 +232,23 @@ class DualLoopTests(unittest.TestCase):
         self.assertIn('Qwen3.5 (stock)', proc.stdout)
         self.assertIn('decode TPS', proc.stdout)
         self.assertIn('not connected to generate()', proc.stdout)
-        row = data['results'][0]
-        for name, cache in zip(names, (True, True, False, False, False), strict=True):
-            measurement = row[name]
-            self.assertIs(measurement['use_cache'], cache)
-            self.assertEqual(len(measurement['samples']), 2)
-            for field in ('generated_tokens_per_second', 'decode_tokens_per_second', 'median_total_ms'):
-                self.assertTrue(math.isfinite(measurement[field]) and measurement[field] > 0)
-            self.assertAlmostEqual(measurement['generated_tokens_per_second'], 3000 / measurement['median_total_ms'])
-            self.assertAlmostEqual(measurement['decode_tokens_per_second'], 2000 / measurement['median_decode_ms'])
-        expected = [('loop', 'dense'), ('loop-no-cache', 'loop'),
-                    ('loop+ple', 'loop-no-cache'), ('loop+ple+gated-residual', 'loop+ple'),
-                    ('loop+ple+gated-residual', 'dense')]
-        self.assertEqual([(r['candidate'], r['baseline']) for r in row['comparisons']], expected)
-        for delta in row['comparisons']:
+        self.assertEqual([row['prompt_tokens'] for row in data['results']], [8, 12])
+        self.assertNotIn('Loop (control)', proc.stdout)
+        self.assertNotIn('Add Loop', proc.stdout)
+        for row in data['results']:
+            self.assertNotIn('loop', row)
+            self.assertNotIn('loop+ple', row)
+            for name, cache in zip(names, (True, False), strict=True):
+                measurement = row[name]
+                self.assertIs(measurement['use_cache'], cache)
+                self.assertEqual(len(measurement['samples']), 2)
+                for field in ('generated_tokens_per_second', 'decode_tokens_per_second', 'median_total_ms'):
+                    self.assertTrue(math.isfinite(measurement[field]) and measurement[field] > 0)
+                self.assertAlmostEqual(measurement['generated_tokens_per_second'], 3000 / measurement['median_total_ms'])
+                self.assertAlmostEqual(measurement['decode_tokens_per_second'], 2000 / measurement['median_decode_ms'])
+            self.assertEqual(len(row['comparisons']), 1)
+            delta = row['comparisons'][0]
+            self.assertEqual((delta['candidate'], delta['baseline']), ('loop+ple+gated-residual', 'dense'))
             candidate, baseline = row[delta['candidate']], row[delta['baseline']]
             self.assertAlmostEqual(delta['total_latency_delta_percent'],
                                    100 * (candidate['median_total_ms'] / baseline['median_total_ms'] - 1))
@@ -274,10 +277,9 @@ class DualLoopTests(unittest.TestCase):
 
     def test_generation_ple_and_residual_flags_are_independent_of_loop(self):
         for flags, variants, caches in (
-            (('--ple',), ['dense', 'dense-no-cache', 'dense+ple'], [True, False, False]),
+            (('--ple',), ['dense', 'dense+ple'], [True, False]),
             (('--gated-residual',), ['dense', 'dense+gated-residual'], [True, True]),
-            (('--ple', '--gated-residual'), ['dense', 'dense-no-cache', 'dense+ple', 'dense+ple+gated-residual'],
-             [True, False, False, False]),
+            (('--ple', '--gated-residual'), ['dense', 'dense+ple+gated-residual'], [True, False]),
             (('--ple', '--no-dense-cache'), ['dense', 'dense+ple'], [False, False]),
         ):
             with self.subTest(flags=flags):
@@ -292,11 +294,11 @@ class DualLoopTests(unittest.TestCase):
                 row = result['results'][0]
                 self.assertEqual([row[name]['use_cache'] for name in variants], caches)
                 self.assertNotIn('loop_over_dense_latency', row)
-                self.assertEqual([(change['candidate'], change['baseline']) for change in row['comparisons'][:len(variants)-1]],
-                                 list(zip(variants[1:], variants[:-1], strict=True)))
+                self.assertEqual([(change['candidate'], change['baseline']) for change in row['comparisons']],
+                                 [(variants[1], 'dense')])
                 self.assertNotIn('Loop', proc.stdout)
 
-    def test_generation_ablation_runs_real_cached_and_cache_free_decoding(self):
+    def test_generation_pair_runs_real_cached_and_cache_free_decoding(self):
         import torch
         from evaluation import generation_speed as bench
 
@@ -312,10 +314,12 @@ class DualLoopTests(unittest.TestCase):
         self.assertIn(packed(5, 12), index['bigram'])
         self.assertIn(packed(5, 12, 13), index['trigram'])
         variants, comparisons = bench.benchmark_variants(torch, model, args, index)
-        ungated, _ = variants['loop+ple']
+        self.assertEqual(tuple(variants), ('dense', 'loop+ple+gated-residual'))
+        self.assertEqual(len(comparisons), 1)
         gated, _ = variants['loop+ple+gated-residual']
-        self.assertIs(ungated.lai_ple, gated.lai_ple)
-        self.assertIs(ungated.loop_gates, gated.loop_gates)
+        self.assertIs(gated.lai_ple.index, index)
+        self.assertEqual(len(gated.loop_gates), 2)
+        self.assertFalse(hasattr(dense, 'lai_ple'))
         self.assertIs(dense.layers[0].linear_attn, gated.layers[0].linear_attn)
         self.assertIs(dense.layers[0].mlp, gated.layers[0].mlp)
         self.assertIsNot(dense.layers[0], gated.layers[0])
@@ -333,13 +337,13 @@ class DualLoopTests(unittest.TestCase):
             self.assertEqual(events[id(backbone), cache], ([7, 1, 1] if cache else [7, 8, 9]) * 2)
 
         args.recurrent_cache = False
-        off, off_stages = bench.benchmark_variants(torch, model, args, index)
-        self.assertNotIn('loop-no-cache', off)
-        self.assertIn(('loop+ple', 'loop', 'Add N-gram PLE (cache off on both)'), off_stages)
+        off, _ = bench.benchmark_variants(torch, model, args, None)
+        self.assertEqual(tuple(off), ('dense', 'loop+gated-residual'))
+        self.assertFalse(off['loop+gated-residual'][1])
         args.recurrent_cache = True
-        gr_only, _ = bench.benchmark_variants(torch, model, args, None)
-        self.assertEqual(tuple(gr_only), ('dense', 'loop', 'loop+gated-residual'))
-        self.assertTrue(gr_only['loop+gated-residual'][1])
+        cached, _ = bench.benchmark_variants(torch, model, args, None)
+        self.assertEqual(tuple(cached), ('dense', 'loop+gated-residual'))
+        self.assertTrue(cached['loop+gated-residual'][1])
 
     def test_public_benchmarks_pin_latest_for_an_unpinned_hub_model(self):
         from huggingface_hub import HfApi
@@ -349,7 +353,6 @@ class DualLoopTests(unittest.TestCase):
         load = qwen.load_model
         for mode, args, expected_loads in (
             ('bench-generate', ['--lengths', '8', '--new-tokens', '3', '--ple', '--gated-residual'], 1),
-            ('bench-forward', ['--lengths', '8'], 1),
             ('bench-train', ['--loop', '--max-length', '8', '--gradient-accumulation', '1'], 2),
         ):
             with self.subTest(mode=mode):
@@ -369,12 +372,11 @@ class DualLoopTests(unittest.TestCase):
                 report = json.loads(out.read_text())
                 self.assertEqual(report['revision'], commit.lower())
                 if mode == 'bench-generate':
-                    self.assertEqual(report['variants'], ['dense', 'dense-no-cache', 'dense+ple',
-                                                          'dense+ple+gated-residual'])
+                    self.assertEqual(report['variants'], ['dense', 'dense+ple+gated-residual'])
 
     def test_benchmark_revision_honors_local_snapshot_and_explicit_refs(self):
         from huggingface_hub import HfApi
-        from evaluation.forward_speed import benchmark_revision
+        from evaluation.benchmark_utils import benchmark_revision
 
         pin = 'b' * 40
         with patch.object(HfApi, 'model_info', return_value=SimpleNamespace(sha=pin)) as lookup:
@@ -399,8 +401,10 @@ class DualLoopTests(unittest.TestCase):
         from training.kaggle_job import architecture_args, job_architecture, normalize_settings
         from training.kaggle_cli import RUNTIME
 
-        for path in ('lai_model/dual_loop.py','training/mp_dual.py','evaluation/training_speed.py'):
+        for path in ('lai_model/dual_loop.py', 'training/mp_dual.py', 'evaluation/training_speed.py',
+                     'evaluation/generation_speed.py', 'evaluation/benchmark_utils.py'):
             self.assertIn(path, RUNTIME)
+        self.assertNotIn('evaluation/forward_speed.py', RUNTIME)
         normalized = normalize_settings(dict(architecture='dualloop', parallelism='mp-pipeline'))
         self.assertEqual(normalized['gradient_accumulation'], 2)
         with self.assertRaisesRegex(ValueError, 'microbatches'):

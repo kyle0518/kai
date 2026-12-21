@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from training import qwen
 from lai_model.architecture_config import add_gated_residual_option, architecture_settings
 from training.model_flags import add_loop_option
-from .forward_speed import benchmark_revision, nonnegative, positive, timing_summary
+from .benchmark_utils import benchmark_revision, nonnegative, positive, timing_summary
 
 
 def parser():

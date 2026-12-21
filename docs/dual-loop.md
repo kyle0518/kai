@@ -15,8 +15,7 @@ The ordinary layer residuals are retained. A gate writes back the difference bet
 
 Checkpoints retain their architecture. For local --resume keep --loop and the original flags, sources and data; no optimizer conversion. When starting SFT with --init-full, --loop retains trained gates or initializes fresh gates on a Dense parent. Omit --loop to use Dense with the learned text weights. This is not resume. Full CPT/SFT, DDP, FSDP2, split MP and cached unquantized generation are supported. Stock GGUF export, QAT, RL and TPU are not supported for this architecture.
 
-    ./lai bench-forward --device cuda
-    ./lai bench-generate --device cuda --loop
+    ./lai bench-generate --model Qwen/Qwen3.5-2B --device cuda --loop
     ./lai bench-train --device cuda --loop \
       --max-length 1024 --batch-size 1 --gradient-accumulation 16 --json runs/dual-speed.json
     CUDA_VISIBLE_DEVICES=0,1 ./lai bench-train --device cuda \

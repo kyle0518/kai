@@ -31,7 +31,7 @@ RUNTIME = (
     'training/requirements-sft.txt', 'training/sft.py', 'training/train.py', 'training/sft_seed.json', 'training/zh_tw.py',
     'evaluation/engine.py', 'evaluation/grading.py', 'evaluation/profiles.py',
     'evaluation/report.py', 'evaluation/runner.py', 'evaluation/sft.py', 'evaluation/smoke.py',
-    'evaluation/forward_speed.py', 'evaluation/generation_speed.py', 'evaluation/training_speed.py',
+    'evaluation/benchmark_utils.py', 'evaluation/generation_speed.py', 'evaluation/training_speed.py',
     'evaluation/benchmarks/__init__.py', 'evaluation/benchmarks/chat.py',
     'evaluation/benchmarks/focus.py', 'evaluation/benchmarks/memory.py',
     'evaluation/benchmarks/sft.py', 'evaluation/benchmarks/sources.json',

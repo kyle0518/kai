@@ -21,8 +21,7 @@
 
 ## GPU 差距怎麼測
 
-    ./lai bench-forward --device cuda
-    ./lai bench-generate --device cuda --loop
+    ./lai bench-generate --model Qwen/Qwen3.5-2B --device cuda --loop
     ./lai bench-train --device cuda --loop \
       --max-length 1024 --batch-size 1 --gradient-accumulation 16 --json runs/dual-speed.json
     CUDA_VISIBLE_DEVICES=0,1 ./lai bench-train --device cuda \
@@ -30,6 +29,6 @@
       --baseline-parallelism mp --parallelism mp-pipeline \
       --max-length 1024 --batch-size 1 --gradient-accumulation 16 --json runs/dual-mp-speed.json
 
-指定同一 revision、精度、GDN 核心、長度、batch 及累積。前向和生成使用相同的底層權重，訓練測速在同樣合成 microbatch 上依序跑兩組完整 optimizer update，報告暖機後的有效 token/s、step 時間與各 GPU 峰值。它不是正式語料吞吐，也不是品質測試。若要比較 serial 與 pipeline，兩邊必須都選 Loop 以隔離變因。
+指定同一 revision、精度、GDN 核心、長度、batch 及累積。生成測速在同一份底層權重上比較原廠和 Loop，並分開報告首 token 延遲和後續生成速度。訓練測速在同樣合成 microbatch 上依序跑兩組完整 optimizer update，報告暖機後的有效 token/s、step 時間與各 GPU 峰值。它不是正式語料吞吐，也不是品質測試。若要比較 serial 與 pipeline，兩邊必須都選 Loop 以隔離變因。
 
 專用 MP pipeline 分開排程前段、後段與 GPU0 共用的輸出 head，最多保留兩個 microbatch 的 decoder 活化。每個四層核心含閘門都在同卡，兩輪不新增跨卡折返。這個排程不是保證更快；兩卡負載、PCIe、核心與序列長度都會影響結果。32 次層執行，相對 Dense +33.3%，不代表每步延遲或顯存也加 33.3%。公開測試的 CPU 小模型與 GPU 的實際結果不可混用。
