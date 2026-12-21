@@ -18,3 +18,11 @@ The script creates a local Python 3.12 environment and uses a published PyTorch 
 GPU training uses native PyTorch SDPA for full attention. See [CUDA training acceleration](attention.md) for the required Gated DeltaNet packages and how to reuse a prebuilt wheel. The checkout is the command-line application; no editable package install is needed.
 
 Use `./lai` for new runs. Previously prepared datasets and checkpoints stay on disk; use the original checkout for them or prepare a new dataset and start a new run.
+
+The first Gated DeltaNet probe can compile several Triton candidates even when the
+causal-conv1d wheel is already installed. `./lai doctor` prepares cold candidates
+in parallel with up to four available CPU workers, then times each candidate
+and checks gradients as before. Use `./lai doctor --gdn-compile-workers 1` for
+serial compilation or pass another worker count. If the parallel warm-up is
+unavailable, doctor uses the normal serial path. This is not a CUDA speed test;
+it does not make a single kernel compilation or GPU autotuning run in parallel.

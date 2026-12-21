@@ -60,8 +60,12 @@ def doctor(argv):
     p = argparse.ArgumentParser(prog='lai doctor', description='Check the actual training Python and visible GPUs.')
     add_gdn_options(p)
     add_loop_option(p, help='also probe the Loop gate and report its fixed schedule')
+    p.add_argument('--gdn-compile-workers', type=int, metavar='N',
+                   help='CPU workers for cold Triton autotune candidates (default: up to 4; 1 = serial)')
     args = p.parse_args(argv)
     check_python(p)
+    if args.gdn_compile_workers is not None and args.gdn_compile_workers < 1:
+        p.error('--gdn-compile-workers must be a positive integer')
     if args.require_gdn_kernels and args.gdn_kernels == 'off':
         p.error('--require-gdn-kernels cannot be combined with --gdn-kernels off')
     try:
@@ -72,7 +76,7 @@ def doctor(argv):
 
 
 def check_environment(args, progress):
-    from . import acceleration, gpu_kernels
+    from . import acceleration, gpu_kernels, triton_warmup
     from .arguments import PARALLELISMS
 
     def fail(message, detail):
@@ -132,15 +136,23 @@ def check_environment(args, progress):
                 out.float().mean().backward()
                 if not torch.equal(out, first) or gate.bias.grad is None or not gate.bias.grad.abs().sum().item():
                     raise RuntimeError('Loop gate lost zero-init identity or gradient')
-            if args.gdn_kernels != 'off':
-                progress.update(f'{label}: Testing Gated DeltaNet (may compile)', count=running)
-            _, dispatch = acceleration.gdn_plan(torch, [device], dtype, mode=args.gdn_kernels,
-                                                required=args.require_gdn_kernels)
+            requested = getattr(args, 'gdn_compile_workers', None) if args.gdn_kernels != 'off' else 1
+            with triton_warmup.parallel_autotune(requested) as compile_report:
+                if args.gdn_kernels != 'off':
+                    detail = (f'{label}: Testing Gated DeltaNet (may compile)'
+                              + (f'; up to {compile_report.workers} CPU workers for Triton'
+                                 if compile_report.workers > 1 else ''))
+                    progress.update(detail, count=running)
+                _, dispatch = acceleration.gdn_plan(torch, [device], dtype, mode=args.gdn_kernels,
+                                                    required=args.require_gdn_kernels)
         except (RuntimeError, OSError, ValueError) as error:
             fail(f'{label} failed the attention or kernel check.', f'{label}: attention check failed: {error}')
         progress.clear()
         print(f'{label}: {torch.cuda.get_device_name(i)}, {free/2**30:.1f}/{total/2**30:.1f} GiB free, '
               'SDPA backward OK', flush=True)
+        if compile_report.prepared:
+            print(f'{label}: prepared {compile_report.prepared} Triton autotune candidates '
+                  f'with up to {compile_report.workers} CPU workers.', flush=True)
         acceleration.report_gdn(dispatch)
     progress.finish('All GPU probes finished.', count=(count, count, 'GPUs'))
 

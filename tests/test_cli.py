@@ -325,6 +325,12 @@ class EntryTests(unittest.TestCase):
                 self.assertIn('bash training/setup-uv.sh', err.getvalue())
                 package_probe.assert_not_called()
 
+    def test_doctor_lists_and_checks_compile_worker_flag(self):
+        help_text = self.command('doctor', '--help').stdout
+        self.assertIn('--gdn-compile-workers', help_text)
+        result = self.command('doctor', '--gdn-compile-workers', '0', success=False)
+        self.assertIn('--gdn-compile-workers must be a positive integer', result.stderr)
+
     def test_doctor_flushes_current_stage_before_a_gpu_probe(self):
         from training import acceleration, gpu_kernels
 
