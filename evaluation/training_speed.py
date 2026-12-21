@@ -9,19 +9,21 @@ import sys
 from time import perf_counter
 from types import SimpleNamespace
 
-from training import qwen
+from lai_model import mtp_config, ple_config
 from lai_model.architecture_config import add_gated_residual_option, architecture_settings
 from training.model_flags import add_loop_option
-from .benchmark_utils import benchmark_revision, nonnegative, positive, timing_summary
+from .benchmark_utils import benchmark_revision, nonnegative, positive, synthetic_ple_index, timing_summary
 
 
 def parser():
     p = argparse.ArgumentParser(prog='lai bench-train', description=__doc__)
-    p.add_argument('--model', default=qwen.MODEL_ID)
+    p.add_argument('--model', required=True, help='Qwen3.5 Hub model or local snapshot to benchmark')
     p.add_argument('--revision', help='Hub commit, tag or branch; omitted: latest Hub revision or a local snapshot')
     add_loop_option(p)
     add_loop_option(p, baseline=True, help='enable Loop on the comparison baseline too')
     add_gated_residual_option(p)
+    ple_config.add_options(p)
+    mtp_config.add_options(p)
     p.add_argument('--baseline-gated-residual', action='store_true', help='also gate the baseline writebacks')
     p.add_argument('--parallelism', choices=('single', 'mp', 'mp-pipeline'), default='single')
     p.add_argument('--baseline-parallelism', choices=('single', 'mp', 'mp-pipeline'),
@@ -44,19 +46,34 @@ def parser():
     return p
 
 
+def prompt_length(args):
+    return 1 if args.stage == 'cpt' else max(1, args.max_length // 2)
+
+
 def synthetic_rows(config, args, iteration):
     from training.train import Example
 
     rng = random.Random(args.seed + 12345 + iteration)
     # Fixed input/target counts. SFT is a synthetic half-supervised mask, not
     # a model-quality test or a claim about the user's real data distribution.
-    prompt = 1 if args.stage == 'cpt' else max(1, args.max_length // 2)
+    prompt = prompt_length(args)
     rows = (tuple(rng.randrange(1, config.vocab_size) for _ in range(args.max_length))
             for _ in range(args.batch_size * args.gradient_accumulation))
     return [Example(list(seq[:prompt]), list(seq[prompt:])) for seq in rows]
 
 
-def measure(torch, args, revision, architecture, parallelism, *, gated_residual=False):
+def candidate_ple_index(args, revision):
+    from transformers import AutoConfig
+
+    config = AutoConfig.from_pretrained(args.model, revision=revision, trust_remote_code=False).get_text_config()
+    if args.max_length > config.max_position_embeddings:
+        raise ValueError('--max-length exceeds the model context')
+    rows = (row.prompt + row.target[:-1] for i in range(args.warmup + args.repeats)
+            for row in synthetic_rows(config, args, i))
+    return synthetic_ple_index(rows, config.vocab_size, args.seed, args.ple_groups)
+
+
+def measure(torch, args, revision, architecture, parallelism, *, gated_residual=False, ple_index=None, mtp=False):
     from training import full, mp_pipeline, precision, train
 
     split = parallelism != 'single'
@@ -67,6 +84,9 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     options = SimpleNamespace(**vars(args))
     options.revision = revision
     options.method = 'full'
+    options.ple = ple_index is not None
+    options._lai_ple_index = ple_index
+    options.mtp = mtp
     options.split_model = split
     options.mp_pipeline = parallelism == 'mp-pipeline'
     options.architecture_config = architecture_settings(architecture, gated_residual=gated_residual)
@@ -105,7 +125,8 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
                 peaks[dev] = max(peaks[dev], torch.cuda.max_memory_allocated(dev))
     result = timing_summary(samples, tokens)
     result['effective_tokens_per_second'] = result.pop('input_tokens_per_second')
-    return dict(result, architecture=architecture, gated_residual=gated_residual,
+    return dict(result, architecture=architecture, gated_residual=gated_residual, ple=hw.get('ple'),
+                mtp=mtp_config.signature(args.mtp_depth, args.mtp_weight) if mtp else None,
                 parallelism=parallelism, effective_tokens_per_update=tokens,
                 losses=loss, peak_allocated_bytes_by_device=peaks, hardware=hw)
 
@@ -118,6 +139,7 @@ def run(args):
     if args.cpu_threads:
         torch.set_num_threads(args.cpu_threads)
     revision = benchmark_revision(args.model, args.revision)
+    ple_index = candidate_ple_index(args, revision) if args.ple else None
     baseline = measure(torch, args, revision, args.baseline_architecture,
                        args.baseline_parallelism or args.parallelism,
                        gated_residual=args.baseline_gated_residual)
@@ -125,7 +147,8 @@ def run(args):
     if args.device == 'cuda':
         torch.cuda.empty_cache()
     candidate = measure(torch, args, revision, args.architecture, args.parallelism,
-                        gated_residual=args.gated_residual)
+                        gated_residual=args.gated_residual, ple_index=ple_index, mtp=args.mtp)
+    rate = candidate['effective_tokens_per_second'] / baseline['effective_tokens_per_second']
     ratio = candidate['median_ms'] / baseline['median_ms']
     return dict(schema_version=1, workload='full optimizer updates on matched synthetic batches; sequential sessions',
                 model=args.model, revision=revision, stage=args.stage, optimizer=args.optimizer, seed=args.seed,
@@ -133,7 +156,7 @@ def run(args):
                 max_length=args.max_length, batch_size=args.batch_size, accumulation=args.gradient_accumulation,
                 warmup_steps=args.warmup, measured_steps=args.repeats, baseline=baseline, candidate=candidate,
                 candidate_over_baseline_step_time=ratio, step_time_delta_percent=(ratio - 1) * 100,
-                candidate_over_baseline_throughput=1/ratio)
+                candidate_over_baseline_throughput=rate, effective_tps_delta_percent=(rate - 1) * 100)
 
 
 def main(argv=None):
@@ -142,17 +165,30 @@ def main(argv=None):
     p = parser()
     args = p.parse_args(argv)
     check_attention_options(p, args)
+    mtp_config.check_args(p, args)
+    if args.mtp and args.max_length - prompt_length(args) <= args.mtp_depth:
+        p.error('--max-length must provide at least one supervised target at each MTP depth')
+    if args.ple_groups is not None and not args.ple:
+        p.error('--ple-groups requires --ple')
+    if args.ple:
+        try:
+            args.ple_groups = ple_config.groups(ple_config.DEFAULT_GROUPS if args.ple_groups is None else args.ple_groups)
+        except ValueError as error:
+            p.error(str(error))
+    if args.parallelism == 'mp-pipeline' and (args.ple or args.mtp):
+        p.error('--ple and --mtp need single-device or serial MP training; use --parallelism single or mp')
     try:
         report = run(args)
     except (RuntimeError, ValueError, OSError) as error:
         p.exit(1, str(error) + '\n')
     for label in ('baseline', 'candidate'):
         row = report[label]
-        gate = '+gated-residual' if row['gated_residual'] else ''
-        print(f"{row['architecture']}{gate}/{row['parallelism']}: {row['median_ms']:.2f} ms/step, "
+        features = ''.join(f'+{name}' for name in ('ple', 'gated_residual', 'mtp') if row[name]).replace('_', '-')
+        print(f"{label}: {row['architecture']}{features}/{row['parallelism']}: {row['median_ms']:.2f} ms/step, "
               f"{row['effective_tokens_per_second']:.1f} effective tokens/s; "
               f"peak bytes: {row['peak_allocated_bytes_by_device'] or 'not a CUDA run'}")
-    print(f"Step time change: {report['step_time_delta_percent']:+.1f}% (synthetic, not a quality result)")
+    print(f"Step time change: {report['step_time_delta_percent']:+.1f}% | "
+          f"effective TPS change: {report['effective_tps_delta_percent']:+.1f}% (synthetic batches)")
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n', encoding='utf-8')

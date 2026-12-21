@@ -54,11 +54,27 @@ class EntryTests(unittest.TestCase):
         self.assertIn("invalid choice: 'bench-forward'", removed.stderr)
         self.assertNotIn('Traceback', removed.stderr)
 
-    def test_generation_benchmark_requires_an_explicit_model(self):
-        result = self.command('bench-generate', '--device', 'cpu', '--loop', success=False)
-        self.assertEqual(result.returncode, 2)
-        self.assertIn('the following arguments are required: --model', result.stderr)
-        self.assertNotIn('Loading', result.stderr)
+    def test_benchmarks_require_an_explicit_model(self):
+        for benchmark in ('bench-generate', 'bench-train'):
+            with self.subTest(benchmark=benchmark):
+                result = self.command(benchmark, '--device', 'cpu', '--loop', success=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('the following arguments are required: --model', result.stderr)
+                self.assertNotIn('Loading', result.stderr)
+
+    def test_training_benchmark_validates_ple_and_mtp_before_loading(self):
+        for flags, error in (
+            (('--ple-groups', '1,3,5'), '--ple-groups requires --ple'),
+            (('--mtp-depth', '2'), '--mtp-depth requires --mtp'),
+            (('--mtp', '--stage', 'sft', '--max-length', '4'), 'supervised target at each MTP depth'),
+            (('--ple', '--parallelism', 'mp-pipeline'), 'use --parallelism single or mp'),
+            (('--mtp', '--parallelism', 'mp-pipeline'), 'use --parallelism single or mp'),
+        ):
+            with self.subTest(flags=flags):
+                result = self.command('bench-train', '--model', 'unused', *flags, success=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(error, result.stderr)
+                self.assertNotIn('Loading', result.stderr)
 
     def test_train_rejects_files_and_symlinks_as_output(self):
         checkpoint = self.work / 'checkpoint.pt'
@@ -212,7 +228,7 @@ class EntryTests(unittest.TestCase):
             (('train', 'cpt'), ('--no-loop',)),
             (('plan', 'cpt'), ('--architecture', 'loopres')),
             (('bench-generate',), ('--model', 'unused', '--no-loopres-cache')),
-            (('bench-train',), ('--baseline-architecture', 'loopres')),
+            (('bench-train',), ('--model', 'unused', '--baseline-architecture', 'loopres')),
             (('train', 'sft'), ('--data', 'unused', '--method', 'rslora')),
             (('train', 'rl'), ('--init-adapter', 'unused')),
             (('eval',), ('--adapter', 'unused')),

@@ -212,6 +212,49 @@ class DualLoopTests(unittest.TestCase):
                 self.assertEqual(counts, {'dense':24, 'loop':32})
                 self.assertGreater(data['results'][0]['loop_over_dense_latency'], 0)
 
+    def test_training_cli_measures_all_four_features_on_matched_full_updates(self):
+        from shutil import copytree
+        import torch
+        from safetensors.torch import load_file, save_file
+        from lai_model import mtp, ple_config
+
+        source = self.root / 'tiny-native-mtp'
+        copytree(self.source, source)
+        config_path = source / 'config.json'
+        config = json.loads(config_path.read_text())
+        config['text_config'].update(mtp_num_hidden_layers=1, mtp_use_dedicated_embeddings=False)
+        config_path.write_text(json.dumps(config))
+        native = mtp.Predictor(qwen.load_model(str(source), dtype=torch.float32).config)
+        tensors = {f'mtp.{name}': value.contiguous() for name, value in native.state_dict().items()}
+        shard = next(source.glob('*.safetensors'))
+        save_file({**load_file(shard), **tensors}, shard, metadata={'format': 'pt'})
+
+        out = self.root / 'bench-train-four.json'
+        result = self.invoke('bench-train', '--model', source, '--device', 'cpu', '--cpu-threads', '1',
+                             '--loop', '--ple', '--gated-residual', '--mtp', '--max-length', '12',
+                             '--gradient-accumulation', '2', '--warmup', '1', '--repeats', '2', '--json', out)
+        report = json.loads(out.read_text())
+        base, candidate = report['baseline'], report['candidate']
+        self.assertEqual(base['architecture'], 'dense')
+        self.assertFalse(base['gated_residual'])
+        self.assertIsNone(base['ple'])
+        self.assertIsNone(base['mtp'])
+        self.assertEqual(candidate['architecture'], 'loop')
+        self.assertEqual(candidate['hardware']['logical_layers'], 32)
+        self.assertEqual(candidate['hardware']['gated_residual_modules'], 48)
+        self.assertEqual(candidate['ple']['bigram_keys'], ple_config.ROWS)
+        self.assertEqual(candidate['ple']['trigram_keys'], ple_config.ROWS)
+        self.assertEqual(candidate['mtp']['depth'], 2)
+        self.assertGreater(candidate['hardware']['trainable_parameters'],
+                           base['hardware']['trainable_parameters'] + candidate['ple']['added_parameters'])
+        self.assertEqual(candidate['effective_tokens_per_update'], base['effective_tokens_per_update'])
+        self.assertEqual(len(candidate['samples_ms']), 2)
+        self.assertGreater(candidate['losses'][0], base['losses'][0])
+        expected = candidate['effective_tokens_per_second'] / base['effective_tokens_per_second'] - 1
+        self.assertAlmostEqual(report['effective_tps_delta_percent'], 100 * expected)
+        self.assertIn('Step time change:', result.stdout)
+        self.assertIn('effective TPS change:', result.stdout)
+
     def test_generation_cli_compares_only_stock_and_the_complete_selected_configuration(self):
         import math
         from lai_model import ple_config
@@ -309,7 +352,7 @@ class DualLoopTests(unittest.TestCase):
         model, _ = bench.load_benchmark_model(torch, args, device, torch.float32)
         dense = model.model
         ids = torch.tensor([[5, 12, 13, 14, 15, 16, 17]])
-        index = bench.synthetic_ple_index([ids], model.config.vocab_size, 42, [1, 3, 5])
+        index = bench.synthetic_ple_index(ids.tolist(), model.config.vocab_size, 42, [1, 3, 5])
         packed = lambda *parts: sum(part << (18 * i) for i, part in enumerate(reversed(parts)))
         self.assertIn(packed(5, 12), index['bigram'])
         self.assertIn(packed(5, 12, 13), index['trigram'])

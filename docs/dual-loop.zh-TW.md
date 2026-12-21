@@ -22,9 +22,9 @@
 ## GPU 差距怎麼測
 
     ./lai bench-generate --model Qwen/Qwen3.5-2B --device cuda --loop
-    ./lai bench-train --device cuda --loop \
+    ./lai bench-train --model Qwen/Qwen3.5-2B --device cuda --loop \
       --max-length 1024 --batch-size 1 --gradient-accumulation 16 --json runs/dual-speed.json
-    CUDA_VISIBLE_DEVICES=0,1 ./lai bench-train --device cuda \
+    CUDA_VISIBLE_DEVICES=0,1 ./lai bench-train --model Qwen/Qwen3.5-2B --device cuda \
       --loop --baseline-loop \
       --baseline-parallelism mp --parallelism mp-pipeline \
       --max-length 1024 --batch-size 1 --gradient-accumulation 16 --json runs/dual-mp-speed.json

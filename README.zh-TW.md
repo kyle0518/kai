@@ -156,7 +156,22 @@ Lai 在 Qwen3.5 文字主幹上加了四項改進。把想用的參數加到 `./
 | <a id="loop"></a>[Loop Transformer](docs/dual-loop.zh-TW.md) | 第 3、4 組各多跑一輪，共用原本權重，再由各組的閘門決定第二輪要寫回多少。 | `--loop` |
 | [MTP](docs/mtp.zh-TW.md) | 除了下一個 token，訓練時也預測後面幾個 token；不會開啟推測解碼。 | `--mtp` |
 
-要比較原廠 Qwen3.5 和同時開啟 Loop、PLE、Gated Residual 的生成速度，跑 [`./lai bench-generate --model Qwen/Qwen3.5-2B --device cuda --loop --ple --gated-residual`](docs/forward-speed.zh-TW.md)。想看它們接在模型的哪裡，從[前向流程](lai_model/forward.py)或[程式碼地圖](docs/codebase.zh-TW.md)開始。
+**實測時間與 TPS 差距。** 兩個指令都用 `--model` 指定同一個模型，比較原廠 Dense 與指定旗標全開的一組。只想測某項功能，就只保留那項旗標。
+
+```bash
+# 訓練：四項全開，測一次完整權重更新的時間與有效 TPS
+./lai bench-train --model Qwen/Qwen3.5-2B --device cuda \
+  --loop --ple --gated-residual --mtp \
+  --max-length 128 --gradient-accumulation 2 --warmup 1 --repeats 3
+
+# 推論：開啟支援生成的三項功能，測實際逐 token 生成的 TPS
+./lai bench-generate --model Qwen/Qwen3.5-2B --device cuda \
+  --loop --ple --gated-residual --lengths 128 512 --new-tokens 64 --repeats 3
+```
+
+訓練用相同的合成批次，報告每步時間與有效監督 token/s 的百分比變化。[生成測速](docs/forward-speed.zh-TW.md)則比較總生成時間、整體 TPS 和解碼 TPS。PLE 目前會關閉生成快取，差距會包含這筆成本；MTP 目前只接到訓練。
+
+想看各項功能接在模型的哪裡，從[前向流程](lai_model/forward.py)或[程式碼地圖](docs/codebase.zh-TW.md)開始。
 
 <a id="操作指南"></a>
 

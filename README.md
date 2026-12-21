@@ -156,7 +156,22 @@ Lai adds four optional improvements to the Qwen3.5 text backbone. Add the flags 
 | <a id="loop"></a>[Loop Transformer](docs/dual-loop.md) | Runs groups 3 and 4 one extra time each with shared weights. Each group has its own gate for the second pass. | `--loop` |
 | [MTP](docs/mtp.md) | Trains the model to predict later tokens as well as the next token. It does not enable speculative decoding. | `--mtp` |
 
-To compare stock Qwen3.5 generation against Loop, PLE, and Gated Residual enabled together, run [`./lai bench-generate --model Qwen/Qwen3.5-2B --device cuda --loop --ple --gated-residual`](docs/forward-speed.zh-TW.md). For the implementation, start with [the transformer forward pass](lai_model/forward.py) or the [repository map](docs/codebase.md).
+**Measure the runtime cost.** Each command uses the same explicitly selected model for stock Dense and the features enabled by its flags. Drop any flag to leave that feature off.
+
+```bash
+# Training: compare complete optimizer updates with all four features on.
+./lai bench-train --model Qwen/Qwen3.5-2B --device cuda \
+  --loop --ple --gated-residual --mtp \
+  --max-length 128 --gradient-accumulation 2 --warmup 1 --repeats 3
+
+# Inference: compare real generation with the three supported features on.
+./lai bench-generate --model Qwen/Qwen3.5-2B --device cuda \
+  --loop --ple --gated-residual --lengths 128 512 --new-tokens 64 --repeats 3
+```
+
+Training reports the percentage change in time per update and supervised tokens/s on matched synthetic batches. [Generation](docs/forward-speed.zh-TW.md) reports total generation time, generation tokens/s, and decode tokens/s. PLE currently disables the generation cache, so the comparison includes that cost. MTP is wired into training only.
+
+For the implementation, start with [the transformer forward pass](lai_model/forward.py) or the [repository map](docs/codebase.md).
 
 <a id="guides"></a>
 

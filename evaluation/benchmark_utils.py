@@ -2,6 +2,7 @@
 import argparse
 import math
 from pathlib import Path
+from random import Random
 from statistics import median
 import sys
 
@@ -91,3 +92,45 @@ def load_benchmark_model(torch, args, device, dtype):
     print(f'Loading {source} on {device} ({dtype}); model load is not timed.', file=sys.stderr, flush=True)
     model = qwen.load_model(args.model, revision, dtype=dtype, attention_backend=args.attention_backend)
     return model.to(device).eval(), revision
+
+
+def synthetic_ple_index(sequences, vocab_size, seed, selected):
+    """Prefer observed input N-grams, then fill the table's usable capacity."""
+    from lai_model import ple_config
+
+    if not 1 <= vocab_size <= ple_config.TOKEN_LIMIT:
+        raise ValueError('PLE expects token IDs below 2**18')
+    rng = Random(seed)
+    bits = ple_config.TOKEN_BITS
+    orders = ((2, 'bigram'), (3, 'trigram'))
+    keys = {order: set() for order, _ in orders}
+    caps = {order: min(ple_config.ROWS, vocab_size ** order) for order, _ in orders}
+    for row in sequences:
+        for order, _ in orders:
+            seen, cap = keys[order], caps[order]
+            if len(seen) == cap:
+                continue
+            for parts in zip(*(row[shift:] for shift in range(order))):
+                key = 0
+                for token in parts:
+                    key = (key << bits) | token
+                seen.add(key)
+                if len(seen) == cap:
+                    break
+        if all(len(keys[order]) == caps[order] for order, _ in orders):
+            break
+
+    result = dict(version=ple_config.VERSION, groups=list(ple_config.groups(selected)), excluded=[])
+    for order, name in orders:
+        seen, cap = keys[order], caps[order]
+        if len(seen) < cap:
+            for sampled in rng.sample(range(vocab_size ** order), cap):
+                key = 0
+                for shift in range(order):
+                    sampled, token = divmod(sampled, vocab_size)
+                    key |= token << (shift * bits)
+                seen.add(key)
+                if len(seen) == cap:
+                    break
+        result[name] = sorted(seen)
+    return result
