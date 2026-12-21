@@ -13,7 +13,11 @@ DUAL_LOOP_STEPS = 2
 RECURRENT = ('loopres', 'dualloop')
 
 
-def architecture_settings(architecture='dense', layers=None, repeats=None, experts=None):
+def architecture_settings(architecture='dense', layers=None, repeats=None, experts=None, *, gated_residual=False):
+    if type(gated_residual) is not bool:
+        raise ValueError('Invalid gated residual setting')
+    if gated_residual and architecture not in ('dense', 'dualloop'):
+        raise ValueError('--gated-residual works with Dense and DualLoop, not LoopRes or MoE')
     if architecture not in ARCHITECTURES:
         raise ValueError(f'architecture must be one of {ARCHITECTURES}')
     if layers is None:
@@ -46,7 +50,16 @@ def architecture_settings(architecture='dense', layers=None, repeats=None, exper
     if type(experts) is not int or (architecture == 'moe' and not 2 <= experts <= 4) or (
             architecture != 'moe' and experts != 1):
         raise ValueError('moe requires 2–4 experts; other architectures use one')
-    return dict(version=1, architecture=architecture, layers=layers, repeats=repeats, experts=experts)
+    settings = dict(version=1, architecture=architecture, layers=layers, repeats=repeats, experts=experts)
+    # Preserve exact metadata/signatures when disabled.
+    if gated_residual:
+        settings['gated_residual'] = True
+    return settings
+
+
+def add_gated_residual_option(parser):
+    parser.add_argument('--gated-residual', action='store_true',
+                        help='gate the Attention/GDN and MLP residual writebacks in all 24 Qwen3.5 layers')
 
 
 def read_architecture(adapter_dir):

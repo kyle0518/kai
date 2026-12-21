@@ -10,7 +10,7 @@ from time import perf_counter
 from types import SimpleNamespace
 
 from training import qwen
-from training.architecture_config import RECURRENT, architecture_settings
+from training.architecture_config import RECURRENT, add_gated_residual_option, architecture_settings
 from .forward_speed import nonnegative, positive, timing_summary
 
 
@@ -20,6 +20,8 @@ def parser():
     p.add_argument('--revision')
     p.add_argument('--architecture', choices=('dense', *RECURRENT), default='dualloop')
     p.add_argument('--baseline-architecture', choices=('dense', *RECURRENT), default='dense')
+    add_gated_residual_option(p)
+    p.add_argument('--baseline-gated-residual', action='store_true', help='also gate the baseline writebacks')
     p.add_argument('--parallelism', choices=('single', 'mp', 'mp-pipeline'), default='single')
     p.add_argument('--baseline-parallelism', choices=('single', 'mp', 'mp-pipeline'),
                    help='omit to use --parallelism for the baseline too')
@@ -53,7 +55,7 @@ def synthetic_rows(config, args, iteration):
     return [Example(list(seq[:prompt]), list(seq[prompt:])) for seq in rows]
 
 
-def measure(torch, args, revision, architecture, parallelism):
+def measure(torch, args, revision, architecture, parallelism, *, gated_residual=False):
     from training import full, mp_pipeline, precision, train
 
     split = parallelism != 'single'
@@ -66,7 +68,7 @@ def measure(torch, args, revision, architecture, parallelism):
     options.method = 'full'
     options.split_model = split
     options.mp_pipeline = parallelism == 'mp-pipeline'
-    options.architecture_config = architecture_settings(architecture)
+    options.architecture_config = architecture_settings(architecture, gated_residual=gated_residual)
     device, _, hw = train.configure_device(args.device)
     dtype = precision.runtime(torch, options, device, hw)
     torch.manual_seed(args.seed)
@@ -102,7 +104,8 @@ def measure(torch, args, revision, architecture, parallelism):
                 peaks[dev] = max(peaks[dev], torch.cuda.max_memory_allocated(dev))
     result = timing_summary(samples, tokens)
     result['effective_tokens_per_second'] = result.pop('input_tokens_per_second')
-    return dict(result, architecture=architecture, parallelism=parallelism, effective_tokens_per_update=tokens,
+    return dict(result, architecture=architecture, gated_residual=gated_residual,
+                parallelism=parallelism, effective_tokens_per_update=tokens,
                 losses=loss, peak_allocated_bytes_by_device=peaks, hardware=hw)
 
 
@@ -115,11 +118,13 @@ def run(args):
         torch.set_num_threads(args.cpu_threads)
     revision = qwen.revision_for(args.model, args.revision)
     baseline = measure(torch, args, revision, args.baseline_architecture,
-                       args.baseline_parallelism or args.parallelism)
+                       args.baseline_parallelism or args.parallelism,
+                       gated_residual=args.baseline_gated_residual)
     gc.collect()
     if args.device == 'cuda':
         torch.cuda.empty_cache()
-    candidate = measure(torch, args, revision, args.architecture, args.parallelism)
+    candidate = measure(torch, args, revision, args.architecture, args.parallelism,
+                        gated_residual=args.gated_residual)
     ratio = candidate['median_ms'] / baseline['median_ms']
     return dict(schema_version=1, workload='full optimizer updates on matched synthetic batches; sequential sessions',
                 model=args.model, revision=revision, stage=args.stage, optimizer=args.optimizer, seed=args.seed,
@@ -142,7 +147,8 @@ def main(argv=None):
         p.exit(1, str(error) + '\n')
     for label in ('baseline', 'candidate'):
         row = report[label]
-        print(f"{row['architecture']}/{row['parallelism']}: {row['median_ms']:.2f} ms/step, "
+        gate = '+gated-residual' if row['gated_residual'] else ''
+        print(f"{row['architecture']}{gate}/{row['parallelism']}: {row['median_ms']:.2f} ms/step, "
               f"{row['effective_tokens_per_second']:.1f} effective tokens/s; "
               f"peak bytes: {row['peak_allocated_bytes_by_device'] or 'not a CUDA run'}")
     print(f"Step time change: {report['step_time_delta_percent']:+.1f}% (synthetic, not a quality result)")

@@ -29,6 +29,7 @@ class Shape:
     checkpoint_groups: tuple
     loop_core: tuple
     dual_cores: tuple = ()
+    gated_residual: bool = False
 
     @classmethod
     def from_model(cls, model, config):
@@ -55,7 +56,8 @@ class Shape:
                    config.num_attention_heads, config.head_dim, config.linear_num_value_heads,
                    config.linear_key_head_dim, config.linear_value_head_dim,
                    model.lm_head.weight.numel(), sum(p.numel() for p in model.parameters()) - sum(elements),
-                   elements, tuple(config.layer_types), groups, core, dual)
+                   elements, tuple(config.layer_types), groups, core, dual,
+                   bool(getattr(model, '_lai_architecture', {}).get('gated_residual')))
 
 
 def fsdp_state(shapes, count, optimizer='adamw', *, muon_masks=None):
@@ -133,6 +135,10 @@ def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precisio
     # Retained activation/casts inside one rematerialized decoder block: norms,
     # projections, FFN gate/up/product, attention and their backward workspaces.
     base_layer = 4 * n * (6 * shape.hidden + 4 * shape.intermediate)
+    if shape.gated_residual:
+        # Two sublayer writebacks; checkpointing replays only one physical
+        # layer at a time. Budget FP32 casts, scores, scales and backward saves.
+        base_layer += 12 * 4 * hidden
     layer_work = tuple(base_layer + (
         mha + 6 * precision * n * shape.attention_heads * shape.attention_head_dim
         if kind == 'full_attention' else delta

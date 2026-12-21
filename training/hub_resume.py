@@ -90,6 +90,8 @@ def _defaults(path, stage, argv):
             set_if_omitted('--optimizer', {v:k for k,v in OPTIMIZER_IDS.items()}[sig['optimizer']])
         arch = sig.get('architecture') or {}
         set_if_omitted('--architecture', arch.get('architecture'))
+        if arch.get('gated_residual') and not _has(argv, '--gated-residual'):
+            extra.append('--gated-residual')
         if arch.get('layers'):
             set_if_omitted('--architecture-layers', ','.join(map(str, arch['layers'])))
         if arch.get('architecture') == 'dualloop' and sig.get('placement') == 'cuda-two-gpu-layer-split-v1':

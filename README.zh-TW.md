@@ -106,6 +106,7 @@ export WANDB_PROJECT=YOUR_PROJECT
 | `--output DIR` | 指定訓練輸出目錄。`plan` 不填時，會依序找未使用的目錄，例如 `runs/cpt-01`。 |
 | `--model MODEL` | 改用其他相容的 Qwen3.5 模型或本機權重。 |
 | `--architecture ARCH` | `plan` 預設用 `dualloop`；需要不循環的對照時選 `dense`。 |
+| `--gated-residual` | 讓規劃與短測包含每層的 Attention／GDN 和 MLP 殘差閘門；可搭配 Dense 或 DualLoop。 |
 | `--max-length N` | 設定每個 CPT 視窗或 SFT 對話的 token 上限；顯存不足時可以縮短。 |
 | `--batch-size N` | 設定每張 GPU 一次處理幾筆。 |
 | `--optimizer NAME` | 指定優化器，例如顯存吃緊時可選 `adafactor`。 |
@@ -130,6 +131,7 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 | `--output DIR` | 輸出目錄已存在時，新訓練寫到新的 `run-NNNN/` 子目錄，`--resume` 寫到新的 `resume-NNNN/` 子目錄，不覆蓋舊結果。 |
 | `--model MODEL` | 改用其他相容的 Qwen3.5 模型或本機權重。 |
 | `--architecture ARCH` | 新訓練可選 `dualloop`、`loopres` 或 `dense`；`plan` 的建議指令已填入架構。 |
+| `--gated-residual` | 啟用 24 層的[殘差閘門](#gated-residual)，預設關閉。 |
 | `--max-length N` | 設定每個 CPT 視窗或 SFT 對話的 token 上限；顯存不足時可以縮短。 |
 | `--batch-size N` | 設定每張 GPU 一次處理幾筆。 |
 | `--optimizer NAME` | 指定優化器，例如顯存吃緊時可選 `adafactor`。 |
@@ -148,6 +150,19 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 DualLoop 讓 L8–L11 和 L12–L15 各自跑兩輪，以零起點閘門寫回。共 32 次層執行，Dense 是 24 次、LoopRes 是 48 次。第二輪共享權重，但使用獨立的解碼快取。支援全量 CPT／SFT、雙卡 MP 與未量化評估；不支援標準 GGUF 匯出、RL、QAT 或 TPU。見 [DualLoop 設計和指令](docs/dual-loop.zh-TW.md)。
 
 用 `./lai bench-train --device cuda` 測完整訓練更新，`./lai bench-forward`／`./lai bench-generate` 分別測前向與生成。要保留原 LoopRes 對照，加 `--architecture loopres`。層數不是速度、顯存或品質實測。
+
+<a id="gated-residual"></a>
+## Gated Residual
+
+`--gated-residual` 替 24 個實體層的 Attention／GDN 和 MLP 各加一個獨立閘門。每個 token、每個通道的寫回從 `x + F(n)` 改成 `x + 2·sigmoid(a⊙n+b)⊙F(n)`，`n` 是原本的 RMSNorm 輸出。兩個參數向量 `a`、`b` 都從 0 開始，乘數一開始恰好是 1。這個開關不改 RMSNorm、Qwen 原有的注意力閘門，也不取代 DualLoop 的兩個跨輪寫回閘門。Qwen3.5-2B 新增 196,608 個參數，不增加層執行次數。
+
+```bash
+./lai plan cpt --architecture dense --gated-residual --data data/cpt
+./lai train cpt --architecture dense --gated-residual --data data/cpt --output runs/cpt-gated
+./lai bench-train --device cuda --architecture dense --baseline-architecture dense --gated-residual
+```
+
+用 DualLoop 時把架構改成 `dualloop`；在 Kaggle Notebook 可在指令前加 `!`。要只比較殘差閘門，測速候選和基準應選同一架構。支援全量 CPT／SFT 和未量化 `eval --full-run`，不支援 LoopRes、RL、QAT、標準 GGUF 或 TPU。同階段 `--resume` 必須保留原架構與開關；用 `--init-full` 開始 SFT 會沿用閘門，或可明確加開關，在舊 Dense／DualLoop 權重上新建零初始化閘門並重建優化器。
 
 <a id="操作指南"></a>
 ## 詳細指南

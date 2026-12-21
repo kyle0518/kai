@@ -270,7 +270,8 @@ def report(folder):
              '', '| 指標 | ' + ' | '.join(records) + ' |', '| --- |' + ' ---: |' * len(records)]
     if architecture:
         kind = '全量訓練' if 'full' in records else '微調權重'
-        lines[2:2] = [f"原始 dense 文字主幹 vs. {architecture['architecture']}＋{kind}。",
+        gate = '＋Gated Residual' if architecture.get('gated_residual') else ''
+        lines[2:2] = [f"原始 dense 文字主幹 vs. {architecture['architecture']}{gate}＋{kind}。",
                      ('兩組都使用生成快取。' if summary.get('generation_use_cache') else '兩組都不使用生成快取。')
                      + '耗時不可拿去宣稱已達部署效能。' if architecture['architecture'] in RECURRENT else '', '']
     for metric, title in TITLES.items():

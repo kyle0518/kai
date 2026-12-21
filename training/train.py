@@ -435,6 +435,9 @@ def train(args, stack):
     if whole:
         parent = full.resolve(args, tokenizer, local_files)
         settings = args.architecture_config
+    if settings.get('gated_residual') and (not whole or args.stage not in ('cpt', 'sft')
+                                           or args.device not in ('cpu', 'cuda', 'auto')):
+        raise ValueError('Gated Residual supports full CPT/SFT on CPU or CUDA')
     if settings['architecture'] in RECURRENT and (
             args.stage not in ('cpt', 'sft') or args.device not in ('cpu', 'cuda', 'auto')):
         raise ValueError(f"{settings['architecture']} supports full CPT/SFT on CPU or CUDA")
@@ -559,6 +562,10 @@ def train(args, stack):
         signature['source_sha256'].update(
             {Path(f).name: prepare_sft.file_hash(Path(f))
              for f in (architecture.__file__, architecture_config.__file__)})
+        if settings.get('gated_residual'):
+            from . import gated_residual
+
+            signature['source_sha256']['gated_residual.py'] = prepare_sft.file_hash(Path(gated_residual.__file__))
         if settings['architecture'] == 'loopres':
             from . import loop_res
             signature['source_sha256']['loop_res.py'] = prepare_sft.file_hash(Path(loop_res.__file__))
@@ -738,8 +745,10 @@ def main(argv=None, *, stage=None, prog=None):
     p.add_argument('--moe-experts', type=int, help='experts per selected MoE layer (default: 2)')
     p.add_argument('--method', choices=('full', 'rslora', 'lora'), default='full')
     from . import mtp_config
+    from .architecture_config import add_gated_residual_option
 
     mtp_config.add_options(p)
+    add_gated_residual_option(p)
     p.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon'),
                    help='default: Adafactor for full training, AdamW for adapters; Muon requires full CPU/CUDA')
     p.add_argument('--learning-rate', type=float)
@@ -766,6 +775,10 @@ def main(argv=None, *, stage=None, prog=None):
     args.backup_repo, args.budget = configure(p, args, started)
     require_model_source(p, args)
     mtp_config.check_args(p, args, supported=args.method == 'full' and args.device != 'tpu')
+    if args.gated_residual and (args.method != 'full' or args.stage not in ('cpt', 'sft') or args.device == 'tpu'):
+        p.error('--gated-residual requires full CPT/SFT on CPU or CUDA')
+    if args.gated_residual and args.architecture not in (None, 'dense', 'dualloop'):
+        p.error('--gated-residual works with Dense and DualLoop, not LoopRes or MoE')
     if args.fsdp_cpu_offload and (not args.fsdp2 or args.device != 'cuda'):
         p.error('--fsdp-cpu-offload requires --fsdp2 on CUDA')
     if args.fsdp2:
@@ -830,7 +843,8 @@ def main(argv=None, *, stage=None, prog=None):
         p.error('Training sizes and learning rate must be positive and finite')
     try:
         args.architecture_config = architecture_settings(
-            args.architecture or 'dense', args.architecture_layers, experts=args.moe_experts)
+            args.architecture or 'dense', args.architecture_layers, experts=args.moe_experts,
+            gated_residual=args.gated_residual)
     except ValueError as e:
         p.error(str(e))
     return run(args)

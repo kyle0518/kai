@@ -106,6 +106,7 @@ Run the command printed under **Recommended usage**. The planner checks free VRA
 | `--output DIR` | Name the run directory. Leave it out of `plan` to get the first unused numbered path, such as `runs/cpt-01`. |
 | `--model MODEL` | Start from a different compatible Qwen3.5 model or a local snapshot. |
 | `--architecture ARCH` | Use `dense` for a non-recurrent baseline instead of the planner's default `dualloop`. |
+| `--gated-residual` | Include the layer-level Attention/GDN and MLP residual gates in estimates and trials (Dense or DualLoop). |
 | `--max-length N` | Set the token limit for each CPT window or SFT conversation. Shorten it if VRAM is tight. |
 | `--batch-size N` | Set how many examples each GPU processes at once. |
 | `--optimizer NAME` | Fix the optimizer, for example `adafactor` if memory is tight. |
@@ -130,6 +131,7 @@ To run training without the planner, specify the settings directly. An existing 
 | `--output DIR` | If this path exists as a directory, a fresh run writes to a new `run-NNNN/` child and `--resume` writes to a new `resume-NNNN/` child. Previous files are untouched. |
 | `--model MODEL` | Start from a different compatible Qwen3.5 model or a local snapshot. |
 | `--architecture ARCH` | Choose `dualloop`, `loopres` or `dense` for a fresh run; the planner's recommendation already includes an architecture. |
+| `--gated-residual` | Enable the [layer-level residual gates](#gated-residual); off by default. |
 | `--max-length N` | Set the token limit for each CPT window or SFT conversation. Shorten it if VRAM is tight. |
 | `--batch-size N` | Set how many examples each GPU processes at once. |
 | `--optimizer NAME` | Fix the optimizer, for example `adafactor` if memory is tight. |
@@ -148,6 +150,19 @@ See the [command reference](docs/cli-reference.md) for defaults and other option
 DualLoop repeats L8–L11 and L12–L15 separately and uses a zero-initialized gate at each boundary. It runs 32 layer visits, versus 24 for Dense and 48 for LoopRes. A repeated layer keeps its original weights and gets its own decode cache. Full CPT/SFT, MP, cached unquantized evaluation, and speed tools are supported; the standard GGUF path, RL, QAT and TPU are not. See [DualLoop: design and commands](docs/dual-loop.md).
 
 Use `./lai bench-train --device cuda` for full-update timing, or `./lai bench-forward` / `./lai bench-generate` for forward and generation. Pass `--architecture loopres` for the previous comparison. Layer counts are not measured speed or quality.
+
+<a id="gated-residual"></a>
+## Gated Residual
+
+`--gated-residual` adds separate Attention/GDN and MLP writeback gates to all 24 physical layers. Each token/channel uses `x + 2·sigmoid(a⊙n+b)⊙F(n)` instead of `x + F(n)`, where `n` is the existing RMSNorm output. Both vectors `a` and `b` start at zero, so the branch multiplier is exactly 1 at initialization. It does not replace RMSNorm, Qwen's native attention gates, or DualLoop's two inter-visit gates. Qwen3.5-2B gains 196,608 parameters but no additional layer visits.
+
+```bash
+./lai plan cpt --architecture dense --gated-residual --data data/cpt
+./lai train cpt --architecture dense --gated-residual --data data/cpt --output runs/cpt-gated
+./lai bench-train --device cuda --architecture dense --baseline-architecture dense --gated-residual
+```
+
+Use `--architecture dualloop` to combine both features. Prefix commands with `!` in a Kaggle notebook. To isolate gate overhead, use the same architecture for both benchmark runs. Supported for full CPT/SFT and unquantized `eval --full-run`, not LoopRes, RL, QAT, stock GGUF or TPU. Pass the same architecture and flag to `--resume`. SFT via `--init-full` inherits trained gates, or can opt in to new zero-initialized gates on existing Dense/DualLoop weights with a fresh optimizer.
 
 <a id="guides"></a>
 ## Detailed guides

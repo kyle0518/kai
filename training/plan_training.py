@@ -135,7 +135,7 @@ def model_budget(args, torch):
         raise ValueError('The planner supports the Qwen3.5 text backbone only')
     if args.max_length is not None and args.max_length > config.max_position_embeddings:
         raise ValueError(f'--max-length exceeds the model context ({config.max_position_embeddings:,})')
-    settings = architecture_settings(args.architecture)
+    settings = architecture_settings(args.architecture, gated_residual=getattr(args, 'gated_residual', False))
     # Meta tensors provide shapes only. Never read safetensors or allocate model weights.
     with torch.device('meta'):
         model = Qwen3_5ForCausalLM(config)
@@ -144,8 +144,8 @@ def model_budget(args, torch):
             from .mtp import Predictor
 
             model.mtp = Predictor(model.config)
-        if args.architecture in RECURRENT:
-            apply_architecture(model, args.architecture, settings['layers'], settings['repeats'])
+        if args.architecture in RECURRENT or settings.get('gated_residual'):
+            apply_architecture(model, **{key: value for key, value in settings.items() if key != 'version'})
     if not all(p.is_meta for p in model.parameters()):
         raise RuntimeError('The model did not support allocation-free shape inspection')
     if config.tie_word_embeddings and model.lm_head.weight is not model.model.embed_tokens.weight:
@@ -294,6 +294,8 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
                        tf32=layout.tf32, mp_pipeline=layout.mp_pipeline, microbatches=microbatches,
                        startup_timeout=startup_timeout,
                        measurement_timeout=measurement_timeout)
+        if getattr(args, 'gated_residual', False):
+            payload['gated_residual'] = True
         if getattr(args, 'mtp', False):
             payload.update(mtp_depth=args.mtp_depth, mtp_weight=args.mtp_weight)
         if progress is None or not progress.enabled:
@@ -416,6 +418,8 @@ def command(args, revision, layout, count, original_visibility):
         value = getattr(args, name, default)
         if value != default:
             flags.extend(('--' + name.replace('_', '-'), str(value)))
+    if getattr(args, 'gated_residual', False):
+        flags.append('--gated-residual')
     if getattr(args, 'mtp', False):
         flags.extend(('--mtp', '--mtp-depth', str(args.mtp_depth), '--mtp-weight', str(args.mtp_weight)))
     if revision and (args.revision or revision != default_model_revision(args.model)):
@@ -597,6 +601,10 @@ def report(args, torch, *, progress=None):
     layout = best.layout if best else None
     if getattr(args, 'mtp', False):
         result['mtp'] = mtp_config.signature(args.mtp_depth, args.mtp_weight)
+    if getattr(args, 'gated_residual', False):
+        shape = budget['shape']
+        result['gated_residual'] = dict(modules=2 * len(shape.layer_types),
+                                        parameters=4 * shape.hidden * len(shape.layer_types))
     result.update(revision=revision, parameters=budget['parameters'], single_floor_bytes=sum(budget['single']),
                   optimizer=args.optimizer, max_length=args.max_length)
     if args.architecture == 'dualloop':
@@ -867,6 +875,9 @@ def main(argv=None):
     add_parallelism_option(parser, planner=True)
     mp_pipeline.add_option(parser, argparse)
     mtp_config.add_options(parser)
+    from .architecture_config import add_gated_residual_option
+
+    add_gated_residual_option(parser)
     parser.add_argument('--nproc', type=int, metavar='N',
                         help='fix the number of GPUs for --parallelism ddp or fsdp2')
     parser.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B (Instruct)')
@@ -906,6 +917,8 @@ def main(argv=None):
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
     mtp_config.check_args(parser, args)
+    if args.gated_residual and args.architecture == 'loopres':
+        parser.error('--gated-residual works with Dense and DualLoop, not LoopRes')
     if args.benchmark_startup_timeout < 1 or (args.benchmark_timeout is not None and args.benchmark_timeout < 1):
         parser.error('benchmark timeout settings must be at least one second')
     if any(x is not None and x < 1 for x in (args.epochs, args.max_steps, args.gradient_accumulation)):

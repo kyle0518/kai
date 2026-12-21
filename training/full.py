@@ -123,8 +123,8 @@ def create(args, dtype, device, hardware):
         mtp.enable(model, args.model, args.revision, args.mtp_weight, getattr(args, 'mtp_depth', DEFAULT_DEPTH))
     model.requires_grad_(True)
     settings = args.architecture_config
-    if settings['architecture'] in RECURRENT:
-        apply_architecture(model, settings['architecture'], settings['layers'], settings['repeats'])
+    if settings['architecture'] in RECURRENT or settings.get('gated_residual'):
+        apply_architecture(model, **{key: value for key, value in settings.items() if key != 'version'})
         if settings['architecture'] == 'loopres':
             model.model.checkpoint_blocks = True
     optimizer_kind = getattr(args, 'optimizer', None) or 'adafactor'
@@ -198,6 +198,12 @@ def create(args, dtype, device, hardware):
                     physical_layers=len(model.model.layers),
                     logical_layers=len(getattr(model.model, 'schedule', model.model.layers)),
                     parameter_and_optimizer_bytes=sum(pair[0] for pair in memory))
+    if settings.get('gated_residual'):
+        from .gated_residual import parameter_names
+
+        names = parameter_names(weights(model))
+        hardware.update(gated_residual_modules=2 * len(model.model.layers),
+                        gated_residual_parameters=sum(p.numel() for name, p in weights(model).items() if name in names))
     if settings['architecture'] == 'dualloop':
         schedule = model.model.schedule
         hardware.update(loop_cores=[list(core) for core in model.model.cores],
@@ -289,8 +295,12 @@ def inspect(folder, stage, model, revision, tokenizer, snapshots):
     if arch['architecture'] == 'loop':
         raise ValueError('Legacy Loop checkpoints require their original Lai source; this version supports Dense, DualLoop and LoopRes')
     if (arch['architecture'] not in ('dense', *RECURRENT) or
-            architecture_settings(arch['architecture'], arch['layers'], arch['repeats'], arch['experts']) != arch):
+            architecture_settings(arch['architecture'], arch['layers'], arch['repeats'], arch['experts'],
+                                  gated_residual=arch.get('gated_residual', False)) != arch):
         raise ValueError('Invalid full run architecture')
+    if arch.get('gated_residual') and stage not in ('cpt', 'sft', 'eval'):
+        raise ValueError('Gated Residual supports full CPT/SFT and unquantized evaluation only; '
+                         'stock GGUF/QAT/RL is not supported')
     if arch['architecture'] in RECURRENT and stage not in ('cpt', 'sft', 'eval'):
         raise ValueError(f"{arch['architecture']} supports full CPT/SFT and unquantized evaluation only; stock GGUF/QAT/RL is not supported")
     if (summary['step'] <= summary['start_step'] or
@@ -321,6 +331,14 @@ def initialize(model, folder, parent):
             or getattr(model, '_lai_architecture', {}).get('architecture') != 'dualloop'
             or len(new_gates) != 4):
         raise ValueError('Invalid Dense-to-DualLoop stage transfer')
+    if parent.get('initializes_gated_residual'):
+        from .gated_residual import parameter_names
+
+        gated_names = parameter_names(params)
+        if (sig['architecture'].get('gated_residual') or not
+                getattr(model, '_lai_architecture', {}).get('gated_residual') or len(gated_names) != 4 * len(model.model.layers)):
+            raise ValueError('Invalid Gated Residual stage transfer')
+        new_gates |= gated_names
     if ({k for k in params if not k.startswith('mtp.')} - new_gates !=
             {k for k in saved if not k.startswith('mtp.')}):
         raise ValueError('Full model parameter names do not match')
@@ -350,19 +368,27 @@ def result(out):
 
 
 def resolve(args, tokenizer, snapshots):
-    """Inherit loop settings unless explicitly overridden; incompatible transfers fail."""
-    parent = None
-    if args.init_full:
-        parent = inspect(args.init_full, args.stage, args.model, args.revision, tokenizer, snapshots)
-        if args.architecture is not None and parent['architecture'] != args.architecture_config:
-            if (args.stage != 'sft' or parent['architecture']['architecture'] != 'dense'
-                    or args.architecture_config['architecture'] != 'dualloop'):
-                raise ValueError('Architecture mismatch with the previous full run')
-            # Explicit SFT architecture conversion; never convert a resume or
-            # silently truncate the state of an existing LoopRes model.
+    """Inherit the previous architecture; only add gates on an explicit new SFT stage."""
+    if not args.init_full:
+        return None
+    parent = inspect(args.init_full, args.stage, args.model, args.revision, tokenizer, snapshots)
+    prior = parent['architecture']
+    requested_gate = args.architecture_config.get('gated_residual', False)
+    gate = requested_gate or prior.get('gated_residual', False)
+    requested = args.architecture_config if args.architecture is not None else prior
+    target = architecture_settings(requested['architecture'], requested['layers'], requested['repeats'],
+                                   requested['experts'], gated_residual=gate)
+    if target != prior:
+        adds_dual = prior['architecture'] == 'dense' and target['architecture'] == 'dualloop'
+        adds_gate = gate and not prior.get('gated_residual')
+        if (args.stage != 'sft' or not (adds_dual or target['architecture'] == prior['architecture'])
+                or not (adds_dual or adds_gate)):
+            raise ValueError('Architecture mismatch with the previous full run')
+        if adds_dual:
             parent['initializes_dualloop'] = True
-        else:
-            args.architecture_config = parent['architecture']
+        if adds_gate:
+            parent['initializes_gated_residual'] = True
+    args.architecture_config = target
     return parent
 
 

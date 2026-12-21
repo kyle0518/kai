@@ -180,6 +180,30 @@ NOTEBOOK_LAUNCHER = (
 )
 
 
+# When disabled, Gated Residual leaves the original graph, args and metadata
+# intact. Migrate only the exact reviewed fingerprints; never add/drop weights
+# or accept an off-to-on optimizer resume.
+GATED_RESIDUAL_OFF = {
+    'train.py': ('4f8dab324328c4bb7152923c752a179c6f890430207b2ac7facc53767ee6c798',
+                 'c54611b716d2adc9b6fd2590c9dd8d391737c804c83b340e2dd036ccdd1a4498'),
+    'architecture.py': ('a7af3dd8dcaf737c8820e0602cb0a6e7a473245dbe3813140416d343b52e7968',
+                        'd9b12974006daa289b9b053cdde91e6f20d481db1426b2aefff7067fb903da91'),
+    'architecture_config.py': ('0d250239439282b38b9e5a3fe8e0df8f35f9a3424a9526ce83f77524e79b6abf',
+                               'cdc197b3ae5f32edda4469701b6609859b78f38d63de101d6d4c540281073168'),
+    'full.py': ('a392c7986b6aefbef2a32667aa7f0bc85140d9ab2dd8067c76eca98c279bf0cf',
+                'ab6b5e74b45c53c214019b6295db011800caa9d7f502a9fa5df2a46be2c23bed'),
+}
+
+
+def before_gated_residual(current):
+    sources = current.get('source_sha256', {})
+    seen = GATED_RESIDUAL_OFF.keys() & sources.keys()
+    if (current.get('architecture', {}).get('gated_residual') or 'gated_residual.py' in sources
+            or not seen or any(sources[name] != GATED_RESIDUAL_OFF[name][1] for name in seen)):
+        return None
+    return dict(current, source_sha256={**sources, **{name: GATED_RESIDUAL_OFF[name][0] for name in seen}})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
@@ -190,6 +214,9 @@ def pre_cpt_tokens_match(previous, current):
         prior = dict(current, source_sha256={**sources, 'distributed.py': NOTEBOOK_LAUNCHER[0]})
         if resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior):
             return True
+    ungated = before_gated_residual(current)
+    if ungated is not None and (resume_matches(previous, ungated) or pre_cpt_tokens_match(previous, ungated)):
+        return True
     original = before_dual_loop(current)
     if original is not None and (resume_matches(previous, original) or pre_cpt_tokens_match(previous, original)):
         return True

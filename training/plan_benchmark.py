@@ -320,7 +320,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     is_fsdp = mode == 'fsdp2'
     microbatches = payload.get('microbatches', MICROBATCHES)
     args = SimpleNamespace(stage=payload['stage'], model=payload['model'], revision=None, device='cuda',
-                           method='full', architecture_config=architecture_settings(payload['architecture']),
+                           method='full', architecture_config=architecture_settings(
+                               payload['architecture'], gated_residual=payload.get('gated_residual', False)),
                            attention_backend='sdpa', split_model=mode == 'split', fsdp2=is_fsdp,
                            mixed_precision=payload['mixed_precision'], tf32='on' if payload['tf32'] else 'off',
                            optimizer=payload['optimizer'], mp_pipeline=payload.get('mp_pipeline', False),

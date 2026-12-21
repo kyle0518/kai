@@ -115,14 +115,20 @@ class SparseFFN(nn.Module):
         return out.reshape_as(hidden_states)
 
 
-def apply_architecture(base, architecture='dense', layers=None, repeats=None, experts=None):
+def apply_architecture(base, architecture='dense', layers=None, repeats=None, experts=None, *, gated_residual=False):
     """Apply a research architecture to a freshly loaded stock Qwen3.5 causal LM."""
-    settings = architecture_settings(architecture, layers, repeats, experts)
+    settings = architecture_settings(architecture, layers, repeats, experts, gated_residual=gated_residual)
     if hasattr(base, '_lai_architecture'):
         raise ValueError('Architecture already applied; load a fresh stock base')
-    if architecture == 'dense':
-        return base
     decoder = base.model
+    if gated_residual:
+        from .gated_residual import enable
+
+        enable(decoder)
+    if architecture == 'dense':
+        if gated_residual:
+            base._lai_architecture = settings
+        return base
     layers = settings['layers']
     if layers[-1] >= len(decoder.layers):
         raise ValueError(f'architecture layer {layers[-1]} outside {len(decoder.layers)} decoder layers')
