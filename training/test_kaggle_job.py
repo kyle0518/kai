@@ -69,18 +69,17 @@ class KaggleJobTests(unittest.TestCase):
     def test_architecture_commands_are_canonical_and_tpu_fails_closed(self):
         baseline = self.config()
         self.assertEqual(job.architecture_args(baseline), [])
-        dual = self.config(architecture='dualloop')
-        self.assertEqual(self.config(**dual), dual)
-        split = self.config(architecture='dualloop', split_model=True)
+        loop = self.config(architecture='loop')
+        self.assertEqual(loop, self.config(architecture='dualloop'))
+        self.assertEqual(self.config(**loop), loop)
+        split = self.config(architecture='loop', split_model=True)
         self.assertTrue(split['split_model'])
-        self.assertEqual(job.architecture_args(dual),
+        self.assertEqual(job.architecture_args(loop),
                          ['--architecture', 'loop', '--architecture-layers', ','.join(map(str, range(8, 16)))])
         with self.assertRaisesRegex(ValueError, 'architecture must be'):
             self.config(architecture='moe')
         with self.assertRaisesRegex(ValueError, 'requires|require'):
-            self.config(device='tpu', architecture='dualloop')
-        with self.assertRaisesRegex(ValueError, 'architecture must be'):
-            self.config(architecture='loop')
+            self.config(device='tpu', architecture='loop')
 
     def test_runtime_keeps_cuda_and_finds_offline_tpu_wheels(self):
         with patch.object(job, 'execute') as called:
