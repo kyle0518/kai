@@ -2,7 +2,7 @@
 
 Match the update rules in the pinned torch.optim, not an optimizer on each local
 row block. Only tensor statistics are exchanged for Adafactor. Muon temporarily
-reconstructs one direction matrix for Torch's BF16 Newton-Schulz kernel.
+reconstructs one direction matrix for Newton-Schulz in BF16 or FP32.
 """
 from math import prod, sqrt
 
@@ -110,6 +110,14 @@ class ShardedAdafactor(torch.optim.Adafactor):
 class ShardedMuon(torch.optim.Muon):
     """Keep momentum sharded and temporarily gather only one update direction."""
 
+    def __init__(self, *args, compute_dtype='bf16', **kwargs):
+        super().__init__(*args, **kwargs)
+        self._orthogonalize = _zeropower_via_newtonschulz
+        if compute_dtype == 'fp32':
+            from .muon_precision import fp32_newton_schulz
+
+            self._orthogonalize = fp32_newton_schulz
+
     @torch.no_grad()
     def step(self, closure=None):
         loss = closure_loss(closure)
@@ -127,7 +135,7 @@ class ShardedMuon(torch.optim.Muon):
                 buf.lerp_(grad, 1 - momentum)
                 direction = grad.lerp(buf, momentum) if group['nesterov'] else buf
                 full = as_dtensor(direction, param).full_tensor()
-                result = _zeropower_via_newtonschulz(full, group['ns_coefficients'], group['ns_steps'], group['eps'])
+                result = self._orthogonalize(full, group['ns_coefficients'], group['ns_steps'], group['eps'])
                 mesh = param.device_mesh
                 # DTensor row shards are consecutive torch.chunk slices, including empty tails.
                 chunk = (param.size(0) + mesh.size() - 1) // mesh.size()

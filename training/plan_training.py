@@ -1,7 +1,7 @@
 """Recommend one CUDA layout for a fresh full CPT/SFT run."""
 import argparse
 from copy import copy
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 import gc
 from itertools import permutations
 import json
@@ -51,6 +51,7 @@ class Layout:
     mixed_precision: str = 'bf16'
     tf32: bool = False
     mp_pipeline: bool = False
+    muon_compute_dtype: str | None = None
 
     @property
     def spare(self):
@@ -172,11 +173,19 @@ def model_budget(args, torch):
         cut, split = (full.plan(model, 2, settings, kind, mix_config=mix_config)
                       if len(model.model.layers) > 1 else (None, ()))
         methods = optimizer_mix.methods_for(model, mix_config) if kind == 'mix' else None
+        uses_muon = optimizer_mix.requires_muon(kind, mix_config)
+        fp32 = None
+        if uses_muon:
+            _, fp32_single = full.plan(model, 1, settings, kind, mix_config=mix_config, muon_compute_dtype='fp32')
+            fp32_cut, fp32_split = (
+                full.plan(model, 2, settings, kind, mix_config=mix_config, muon_compute_dtype='fp32')
+                if len(model.model.layers) > 1 else (None, ()))
+            fp32 = dict(single=fp32_single[0], split=tuple(fp32_split), cut=fp32_cut)
         muon_masks = tuple(id(p) in matrices for p in params) if kind == 'muon' else None
         by_optimizer[kind] = dict(single=single[0], split=tuple(split), cut=cut,
                                   shapes=shapes, muon_masks=muon_masks, shape=shape,
                                   optimizer_methods=tuple(methods[id(p)] for p in params) if methods else None,
-                                  requires_muon=optimizer_mix.requires_muon(kind, mix_config),
+                                  requires_muon=uses_muon, fp32_muon=fp32,
                                   config=config.to_dict(), parameters=sum(p.numel() for p in params),
                                   context_limit=config.max_position_embeddings,
                                   mtp_depth=args.mtp_depth if getattr(args, 'mtp', False) else 0)
@@ -189,7 +198,9 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
     requested = PARALLEL_LAYOUTS.get(parallelism)
     mtp_depth = budget.get('mtp_depth', 0)
 
-    def make(mode, cards, states):
+    uses_muon = budget.get('requires_muon', optimizer == 'muon')
+
+    def make(mode, cards):
         if (requested is not None and requested[0] != mode) or (pipeline is True and mode != 'split'):
             return
         caps = precision.merge([gpu.capabilities() for gpu in cards])
@@ -197,26 +208,35 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             enabled = precision.resolve_tf32(caps, tf32)
         except ValueError:
             return
+        muon_compute_dtype = ('bf16' if caps.bf16 else 'fp32') if uses_muon else None
+        profile = (budget.get('fp32_muon') or budget) if muon_compute_dtype == 'fp32' else budget
+        if mode == 'fsdp2':
+            state = fsdp_state(budget['shapes'], len(cards), optimizer, muon_masks=budget.get('muon_masks'),
+                               optimizer_methods=budget.get('optimizer_methods'), muon_compute_dtype=muon_compute_dtype)
+            states = (state,) * len(cards)
+        elif mode == 'split':
+            states = profile['split']
+        else:
+            states = (profile['single'],) * len(cards)
         for mixed in precision.plan_modes(caps, mixed_precision, stage, sharded=mode == 'fsdp2'):
             split_variants = ((requested[1],) if requested is not None and mode == 'split' else
                               (False, True) if pipeline is None else (pipeline,))
             for pipelined in (split_variants if mode == 'split' else (False,)):
                 if pipelined and (mtp_depth or shape.ple_layers):
                     continue
-                yield Layout(mode, cards, estimate(shape, states, mode=mode, cut=budget['cut'],
+                yield Layout(mode, cards, estimate(shape, states, mode=mode, cut=profile['cut'],
                                                    batch_size=batch_size, max_length=max_length,
                                                    mixed_precision=mixed, mp_pipeline=pipelined, mtp_depth=mtp_depth),
-                             mixed, enabled, pipelined)
+                             mixed, enabled, pipelined, muon_compute_dtype)
 
     def usable(card):
-        return ((not budget.get('requires_muon', optimizer == 'muon') or card.bf16)
-                and (mixed_precision != 'bf16' or card.bf16)
+        return ((mixed_precision != 'bf16' or card.bf16)
                 and (mixed_precision != 'fp16' or card.fp16)
                 and (tf32 != 'on' or card.tf32))
 
     cards = tuple(sorted(filter(usable, cards), key=lambda g: (-g.free, g.index)))
     for gpu in cards:
-        yield from make('single', (gpu,), (budget['single'],))
+        yield from make('single', (gpu,))
     # Avoid letting a non-BF16 card pull down a native BF16 group in auto mode.
     # Explicit precision is synchronized across all cards that support it.
     groups = ((tuple(g for g in cards if g.bf16), tuple(g for g in cards if not g.bf16))
@@ -224,22 +244,24 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
     for compatible in groups:
         if nccl and (goal == 'throughput' or parallelism == 'ddp') and len(compatible) >= (nproc or 2):
             replicas = compatible[:nproc] if nproc is not None else compatible
-            for template in make('ddp', replicas, (budget['single'],) * len(replicas)):
+            for template in make('ddp', replicas):
                 enough = tuple(g for g in replicas if g.free >= template.peaks[0].required)
                 # An explicit world size is fixed even when one replica fails.
                 selected = replicas if nproc is not None else (enough if len(enough) >= 2 else replicas[:2])
-                yield replace(template, cards=selected, peaks=template.peaks[:len(selected)])
+                if selected == replicas:
+                    yield template
+                else:
+                    yield from (layout for layout in make('ddp', selected)
+                                if layout.mixed_precision == template.mixed_precision)
         if len(budget['split']) == 2 and all(budget['split']):
             for pair in permutations(compatible, 2):
-                yield from make('split', pair, budget['split'])
+                yield from make('split', pair)
         if nccl and mixed_precision != 'fp16':
             counts = (nproc,) if nproc is not None else range(2, len(compatible) + 1)
             for count in counts:
                 if count > len(compatible):
                     continue
-                state = fsdp_state(budget['shapes'], count, optimizer, muon_masks=budget.get('muon_masks'),
-                                   optimizer_methods=budget.get('optimizer_methods'))
-                yield from make('fsdp2', compatible[:count], (state,) * count)
+                yield from make('fsdp2', compatible[:count])
 
 
 def choose(candidates, goal):
@@ -462,7 +484,9 @@ def command(args, revision, layout, count, original_visibility):
 
 
 def layout_report(layout):
+    muon_dtype = getattr(layout, 'muon_compute_dtype', None)
     return dict(mode=layout.mode, parallelism=LAYOUT_PARALLELISMS.get((layout.mode, layout.mp_pipeline)),
+                **({'muon_compute_dtype': muon_dtype} if muon_dtype else {}),
                 selected_gpus=[g.index for g in layout.cards],
                 mixed_precision=layout.mixed_precision, tf32=layout.tf32, mp_pipeline=layout.mp_pipeline,
                 floor_bytes=[p.floor for p in layout.peaks], backward_bytes=[p.backward for p in layout.peaks],
@@ -645,17 +669,19 @@ def report(args, torch, *, progress=None):
         result['ple'] = dict(groups=[i // 4 + 1 for i in shape.ple_layers], layers=list(shape.ple_layers),
                              rows_per_order=ple_config.ROWS, width_per_order=ple_config.WIDTH, added_parameters=added)
         result['notes'].append(f'PLE adds {added:,} parameters and uses serial MP, not MP pipeline.')
-    result.update(revision=revision, parameters=budget['parameters'], single_floor_bytes=sum(budget['single']),
+    display_profile = (budget.get('fp32_muon') or budget) if (
+        winner_or_closest and getattr(winner_or_closest.layout, 'muon_compute_dtype', None) == 'fp32') else budget
+    result.update(revision=revision, parameters=budget['parameters'], single_floor_bytes=sum(display_profile['single']),
                   optimizer=args.optimizer, max_length=args.max_length)
     if public_architecture(args.architecture) == 'loop':
         counts = getattr(budget.get('shape'), 'checkpoint_groups', ())
         result['architecture_work'] = dict(physical_layers=24, logical_layers=32,
                                            delta_visits=24, attention_visits=8,
                                            gate_updates=2, cores=[[8, 9, 10, 11], [12, 13, 14, 15]])
-        if budget.get('cut') is not None and counts:
-            left = sum(g[0] < budget['cut'] for g in counts)
+        if display_profile.get('cut') is not None and counts:
+            left = sum(g[0] < display_profile['cut'] for g in counts)
             result['architecture_work']['split_layer_visits'] = [left, len(counts) - left]
-            result['architecture_work']['split_before_layer'] = budget['cut']
+            result['architecture_work']['split_before_layer'] = display_profile['cut']
             result['notes'].append('Loop keeps each core and gate on one device. '
                                    'Use bench-train to compare serial MP vs MP pipeline with the actual accumulation.')
     if best and requested_optimizer == 'auto':
@@ -715,8 +741,6 @@ def report(args, torch, *, progress=None):
                                        'then rerun ./kai plan.')
         if len({gpu.bf16 for gpu in cards}) > 1:
             result['notes'].append('A multi-GPU layout uses devices with matching native BF16 support.')
-        if needs_muon and not any(g.bf16 for g in cards):
-            result['notes'].append('Muon needs native BF16 GPUs.')
         if progress is not None:
             progress.finish('No layout fits the requested settings.', status='WARN')
             progress.finish('No layout cleared the VRAM estimate.', status='SKIP', stage=(4, 'Layout trials'))
@@ -888,10 +912,6 @@ def print_report(result, *, details=False, default_data=False):
             else:
                 print('No smaller window or batch checked here fits. Free VRAM or try a smaller '
                       'compatible model with --model and omit --loop, then re-run plan.')
-        elif gpus and not any(g['bf16'] for g in gpus.values()) and (result['optimizer'] == 'muon' or
-                any(g['optimizer'] == 'muon' for g in result.get('optimizer_mix', {}).get('groups', {}).values())):
-            print('Muon needs a GPU with native BF16 support.')
-            print('Use a native BF16 GPU, or choose a different --optimizer and re-run plan.')
         else:
             print(result['reason'])
     print_other_options(result)
@@ -901,6 +921,9 @@ def print_report(result, *, details=False, default_data=False):
         print(f'{"Precision" if mode else "Closest layout precision"}: '
               f'{precision.LABELS[planned["mixed_precision"]]} | '
               f'TF32: {"on" if planned["tf32"] else "off"}')
+    if planned and (muon_dtype := planned.get('muon_compute_dtype')):
+        label = ' (automatic fallback)' if muon_dtype == 'fp32' else ''
+        print(f'Muon orthogonalization: {muon_dtype.upper()}{label}.')
     for warning in result.get('precision_warnings', ()):
         print('Warning: ' + warning)
     if details:

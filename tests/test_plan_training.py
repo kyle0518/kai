@@ -479,7 +479,9 @@ print('result-marker', flush=True)
             choice = self.select(t4, goal=goal)
             self.assertEqual(choice.mode, 'split')
             self.assertGreaterEqual(choice.spare, 0)
-        self.assertIsNone(self.select(t4, optimizer='muon'))
+        muon = self.select(t4, optimizer='muon')
+        self.assertEqual(muon.mode, 'split')
+        self.assertEqual(muon.muon_compute_dtype, 'fp32')
 
     def test_precision_plan_prefers_bf16_and_detects_tf32_independently(self):
         args = dict(goal='fit', optimizer='adafactor', batch_size=1, max_length=128, nccl=True)

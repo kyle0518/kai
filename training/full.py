@@ -47,7 +47,7 @@ def cost(p):
     return 8 * p.numel() + 4 * factors
 
 
-def plan(model, devices, settings, optimizer_kind='adafactor', *, mix_config=None):
+def plan(model, devices, settings, optimizer_kind='adafactor', *, mix_config=None, muon_compute_dtype='bf16'):
     """Pick a contiguous split, counting tied input/output only once.
 
     Leave room for the largest single-tensor optimizer update on each device.
@@ -89,8 +89,9 @@ def plan(model, devices, settings, optimizer_kind='adafactor', *, mix_config=Non
 
             return 12 * p.numel(), scratch_bytes(p.shape)
         if mixed.get(id(p)) == 'muon' or id(p) in muon_weights:
-            # FP32 param/grad/momentum; transient Newton-Schulz BF16 matrices and Gram products.
-            return 12 * p.numel(), 8 * (p.numel() + min(p.shape) ** 2)
+            # FP32 param/grad/momentum; transient Newton-Schulz matrices and Gram products.
+            factor = 16 if muon_compute_dtype == 'fp32' else 8
+            return 12 * p.numel(), factor * (p.numel() + min(p.shape) ** 2)
         # FP32 param/grad and two AdamW moment tensors, with foreach explicitly off.
         return 16 * p.numel(), 8 * p.numel()
 
@@ -154,7 +155,9 @@ def create(args, dtype, device, hardware):
     model.requires_grad_(True)
     optimizer_kind = getattr(args, 'optimizer', None) or 'adafactor'
     mix_config = getattr(args, 'optimizer_mix', None)
-    split, memory = plan(model, count, settings, optimizer_kind, mix_config=mix_config)
+    muon_compute_dtype = hardware.get('muon_compute_dtype', 'bf16')
+    split, memory = plan(model, count, settings, optimizer_kind, mix_config=mix_config,
+                         muon_compute_dtype=muon_compute_dtype)
     parts = []
     for i, (static, temporary) in enumerate(memory):
         part = dict(first_layer=0 if not i else split,
@@ -162,10 +165,6 @@ def create(args, dtype, device, hardware):
                     parameters_gradients_state_bytes=static, largest_update_bytes=temporary)
         if device.type == 'cuda' and not sharded:
             gpu = device.index if device.index is not None else i
-            if optimizer_mix.requires_muon(optimizer_kind, mix_config):
-                with torch.cuda.device(gpu):
-                    if not torch.cuda.is_bf16_supported(including_emulation=False):
-                        raise RuntimeError(f'cuda:{gpu} needs native BF16 for Muon; use Adafactor on this GPU')
             torch.cuda.reset_peak_memory_stats(gpu)
             free, total = torch.cuda.mem_get_info(gpu)
             part.update(device=f'cuda:{gpu}', free_bytes=free, total_bytes=total)
@@ -185,6 +184,7 @@ def create(args, dtype, device, hardware):
     model.config.use_cache = False
     model._kai_no_cache = count == 2 or ple_index is not None or settings['architecture'] in RECURRENT
     model._kai_full = True
+    model._kai_muon_compute_dtype = muon_compute_dtype
     model._kai_amp = dtype if device.type == 'cuda' and dtype != torch.float32 else None
     model.activation_checkpointing_enable(activation_checkpointing_kwargs={'use_reentrant': False})
     if count == 2:
@@ -281,16 +281,19 @@ def optimizer(model, lr, kind='adafactor', *, mix_config=None, stage=None, pretr
     import torch
     params = list(weights(model).values())
     sharded = getattr(model, '_kai_fsdp2', False)
+    muon_compute_dtype = getattr(model, '_kai_muon_compute_dtype', 'bf16')
     if kind == 'mix':
         from .mixed_optimizer import MixedOptimizer
 
         return MixedOptimizer(model, lr=lr, stage=stage, reference_lr=default_lr(stage, kind) if stage else lr,
-                              config=mix_config, sharded=sharded, pretrained_ple=pretrained_ple)
+                              config=mix_config, sharded=sharded, pretrained_ple=pretrained_ple,
+                              muon_compute_dtype=muon_compute_dtype)
     if kind == 'muon':
         from .optimizers import MuonAdamW, hidden_matrices
         matrices = hidden_matrices(model)
         return MuonAdamW([p for p in params if id(p) in matrices],
-                        [p for p in params if id(p) not in matrices], lr=lr, sharded=sharded)
+                        [p for p in params if id(p) not in matrices], lr=lr, sharded=sharded,
+                        muon_compute_dtype=muon_compute_dtype)
     if kind == 'lion':
         from .lion import Lion
 

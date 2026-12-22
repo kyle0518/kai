@@ -57,7 +57,8 @@ class Shape:
                    bool(getattr(model, '_kai_architecture', {}).get('gated_residual')), ple_layers)
 
 
-def fsdp_state(shapes, count, optimizer='adamw', *, muon_masks=None, optimizer_methods=None):
+def fsdp_state(shapes, count, optimizer='adamw', *, muon_masks=None, optimizer_methods=None,
+               muon_compute_dtype='bf16'):
     # DTensor shards dimension 0; use the largest (possibly rounded-up) shard.
     static, update = 0, 0
     for index, shape in enumerate(shapes):
@@ -83,8 +84,9 @@ def fsdp_state(shapes, count, optimizer='adamw', *, muon_masks=None, optimizer_m
             update = max(update, scratch_bytes(local_shape))
         elif kind == 'muon' and (muon_masks[index] if muon_masks is not None else len(shape) == 2):
             static += 12 * local
-            # Full FP32 gathered direction plus BF16 Newton-Schulz matrices and Gram products.
-            update = max(update, 4 * local + 16 * prod(shape) + 8 * min(shape) ** 2)
+            # Full FP32 gathered direction plus Newton-Schulz matrices and Gram products.
+            matrix, gram = (24, 16) if muon_compute_dtype == 'fp32' else (16, 8)
+            update = max(update, 4 * local + matrix * prod(shape) + gram * min(shape) ** 2)
         else:
             static += 16 * local
             update = max(update, 8 * local)

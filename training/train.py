@@ -492,6 +492,11 @@ def train(args, stack):
             signature['tf32'] = hardware['tf32']
             signature['source_sha256']['precision.py'] = prepare_sft.file_hash(Path(precision.__file__))
     signature.update(full.signature(args))
+    if hardware.get('muon_compute_dtype') == 'fp32':
+        from . import muon_precision
+
+        signature['muon_compute_dtype'] = 'fp32'
+        signature['source_sha256']['muon_precision.py'] = prepare_sft.file_hash(Path(muon_precision.__file__))
     wsd.record(signature, schedule)
     if getattr(args, '_kai_ple_index', None) is not None:
         from kai_model import ple

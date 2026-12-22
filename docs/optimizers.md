@@ -14,7 +14,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt -
   --optimizer muon --epochs 1
 ```
 
-Muon is available for full CPT, SFT and QAT on CPU and CUDA GPUs with native BF16. It can train the MTP hidden projections when `--mtp` is enabled. Lion supports CPT, SFT, QAT, and RL on CPU/CUDA, without requiring native BF16. TPU uses Adafactor; RL supports Adafactor or Lion. For CUDA [layer splitting and DDP](multi-gpu.md), each GPU must fit the optimizer state for its partition or replica respectively. Lowering the context length or per-GPU batch size reduces activation memory, not optimizer-state memory.
+Muon is available for full CPT, SFT and QAT on CPU and CUDA. If any selected CUDA GPU lacks native BF16, Muon automatically uses FP32 for Newton–Schulz orthogonalization on every device. This uses more temporary VRAM and does not change model mixed precision. Use `--mixed-precision off` if you also want the model to compute in FP32. It can train the MTP hidden projections when `--mtp` is enabled. Lion supports CPT, SFT, QAT, and RL on CPU/CUDA, without requiring native BF16. TPU uses Adafactor; RL supports Adafactor or Lion. For CUDA [layer splitting and DDP](multi-gpu.md), each GPU must fit the optimizer state for its partition or replica respectively. Lowering the context length or per-GPU batch size reduces activation memory, not optimizer-state memory.
 
 [FSDP2](multi-gpu.md#fsdp2-shard-weights-gradients-and-optimizer-state) supports all four built-in optimizers for full CPT/SFT. Lion updates each shard locally without gathering weights or momentum. Adafactor combines the factored statistics across shards. Muon keeps momentum sharded but gathers one matrix at a time for orthogonalization, so its update needs extra communication and temporary VRAM. Third-party optimizers need their own DTensor support or a cross-shard update.
 
@@ -39,7 +39,7 @@ Muon is available for full CPT, SFT and QAT on CPU and CUDA GPUs with native BF1
 
 Copy [`training/optimizer_mix.json`](../training/optimizer_mix.json), set each group's `optimizer`, `weight_decay`, and stage-specific `learning_rate`, then pass `--optimizer-config path.json`. The optional `ple_ngrams.trained_learning_rate` is selected only when `--init-full` carries over an existing PLE table. Missing stage rates use the stage's global rate. An explicit `--learning-rate` scales the group peaks by its ratio to the stage's default global rate. Warmup and WSD preserve the group ratios. The run records every active group's peak rate, and the checkpoint stores the effective config so resuming does not require the original JSON.
 
-`plan` and `bench-train` accept the same flags. The normal default is unchanged. A config using Muon requires native BF16 on CUDA; for T4 use a Muon-free config or a different optimizer. Mix does not support TPU, RL or FSDP CPU offload. It does not enable model features.
+`plan` and `bench-train` accept the same flags. The normal default is unchanged. The same FP32 fallback applies to Muon groups in `mix`, including on T4. Planner budgets the extra temporary VRAM without changing the optimizer. Mix does not support TPU, RL or FSDP CPU offload. It does not enable model features.
 
 <a id="learning-rate"></a>
 ## Learning-rate defaults

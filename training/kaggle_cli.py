@@ -24,7 +24,7 @@ ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTesla
                 'tpu': ('TpuV5E8', 'TpuV6E8')}
 # Do not package .git, auth files, fixtures, notebooks, arbitrary input data, or user outputs.
 RUNTIME = (
-    'training/optimizer_mix.py', 'training/optimizer_mix.json', 'training/mixed_optimizer.py',
+    'training/optimizer_mix.py', 'training/optimizer_mix.json', 'training/mixed_optimizer.py', 'training/muon_precision.py',
     'training/timebox.py', 'training/lr_schedule.py', 'training/wsd.py', 'training/lion.py', 'training/arguments.py', 'training/precision.py', 'training/progress.py', 'training/progress_style.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/gpu_kernels.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/mp_pipeline.py', 'training/mp_dual.py', 'training/plan_memory.py', 'training/fsdp_optimizers.py', 'kai_model/mtp.py', 'kai_model/mtp_config.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
     'training/kaggle_job.py', 'training/model_flags.py', 'kai_model/architecture.py', 'kai_model/architecture_config.py', 'kai_model/loop_cache.py', 'kai_model/dual_loop.py', 'kai_model/gated_residual.py',
     'kai_model/__init__.py', 'kai_model/inference_ops.py', 'kai_model/_triton_gates.py', 'kai_model/generation.py', 'kai_model/forward.py', 'kai_model/ple_config.py', 'kai_model/ple.py',

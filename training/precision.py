@@ -112,8 +112,9 @@ def runtime(torch, args, device, hardware, *, group=None):
         caps = merge([Capabilities.from_bits(bits) for bits in group.numbers(local.bits(), device)]) if group else local
     from .optimizer_mix import requires_muon
 
-    if not caps.bf16 and requires_muon(getattr(args, 'optimizer', None), getattr(args, 'optimizer_mix', None)):
-        raise ValueError('CUDA Muon needs native BF16 on every selected GPU; use Adafactor or AdamW.')
+    if requires_muon(getattr(args, 'optimizer', None), getattr(args, 'optimizer_mix', None)):
+        # DDP ranks and MP/FSDP2 devices must agree on one update rule.
+        hardware['muon_compute_dtype'] = 'bf16' if caps.bf16 else 'fp32'
     # Omitted flags retain the old trainer policy; plan always emits explicit values.
     if mixed is None:
         mode = 'bf16' if caps.bf16 else ('fp16' if caps.fp16 and not sharded else 'off')
@@ -139,6 +140,9 @@ def runtime(torch, args, device, hardware, *, group=None):
         flags = hardware['tf32']
         print(f'KAI | {LABELS[mode]} | TF32 matmul: {"on" if flags["matmul"] else "off"}, '
               f'convolution: {"on" if flags["convolution"] else "off"}', file=sys.stderr, flush=True)
+        if hardware.get('muon_compute_dtype') == 'fp32':
+            print('KAI | Muon orthogonalization: FP32 (not every selected GPU has native BF16).',
+                  file=sys.stderr, flush=True)
         if not caps.bf16:
             print('Warning: ' + BF16_WARNING, file=sys.stderr, flush=True)
         if mode == 'fp16':

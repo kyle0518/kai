@@ -14,7 +14,7 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt -
   --optimizer muon --epochs 1
 ```
 
-Muon 支援 CPU 和能原生運算 BF16 的 CUDA GPU 上的全量 CPT、SFT、QAT。開啟 `--mtp` 時，也可訓練 MTP 的內部投影。Lion 支援 CPU／CUDA 上的 CPT、SFT、QAT 和 RL，不要求原生 BF16。TPU 使用 Adafactor；RL 可用 Adafactor 或 Lion。在 CUDA [分層或 DDP](multi-gpu.zh-TW.md) 下，每張卡仍要放得下各自分片或完整副本的優化器狀態。縮短上下文或減少每卡 batch 可降低 activation 顯存，但不會縮小優化器狀態。
+Muon 支援 CPU／CUDA 的全量 CPT、SFT、QAT。只要有一張選用的 CUDA GPU 不支援原生 BF16（例如 T4），所有卡上的 Muon 都會自動用 FP32 做 Newton–Schulz 正交化。這會增加暫存顯存，但不會改變模型正反向的混合精度。要讓模型也用 FP32，另加 `--mixed-precision off`。開啟 `--mtp` 時，也可訓練 MTP 的內部投影。Lion 支援 CPU／CUDA 上的 CPT、SFT、QAT 和 RL，不要求原生 BF16。TPU 使用 Adafactor；RL 可用 Adafactor 或 Lion。在 CUDA [分層或 DDP](multi-gpu.zh-TW.md) 下，每張卡仍要放得下各自分片或完整副本的優化器狀態。縮短上下文或減少每卡 batch 可降低 activation 顯存，但不會縮小優化器狀態。
 
 全量 CPT／SFT 的 [FSDP2](multi-gpu.zh-TW.md) 支援四種內建優化器。Lion 在各卡分片上各自更新，不必收齊權重或動量。Adafactor 會跨卡整合因子統計；Muon 的動量仍分片，但正交化時一次要收齊一張矩陣，所以有額外通訊和暫存顯存。第三方優化器若不支援 DTensor 或沒有自己的跨分片更新，不能直接套用。
 
@@ -39,7 +39,7 @@ Muon 支援 CPU 和能原生運算 BF16 的 CUDA GPU 上的全量 CPT、SFT、QA
 
 預設讀取 [`training/optimizer_mix.json`](../training/optimizer_mix.json)。複製一份 JSON 後，修改每組的 `optimizer`、`weight_decay` 或各階段 `learning_rate`，並加 `--optimizer-config 路徑.json`。`ple_ngrams.trained_learning_rate` 只在 `--init-full` 繼承已有 PLE 的前一階段時使用。未設定某階段的組別 LR 時，以該階段的全域 LR 為準。另傳 `--learning-rate` 會按相對於階段預設的比例等比縮放所有組別，warmup 和 WSD 也保留組間比例。每組峰值 LR 寫入 `run.json`，續跑使用 checkpoint 裡的配置，不必保留原始 JSON。
 
-`plan`、`bench-train` 也接受相同兩個旗標。未加 `--optimizer mix` 時，原有的預設不變。只要配置中有 Muon，CUDA 需原生 BF16；雙 T4 請改用不含 Muon 的自訂配置或其他優化器。混合模式不支援 TPU、RL 或 FSDP CPU offload，也不會自動啟用任何模型功能。
+`plan`、`bench-train` 也接受相同兩個旗標。未加 `--optimizer mix` 時，原有的預設不變。`mix` 裡的 Muon 組別也會自動回退到 FP32，所以 T4 不必換掉 Muon。規劃器會計入額外的暫存顯存。混合模式不支援 TPU、RL 或 FSDP CPU offload，也不會自動啟用任何模型功能。
 
 <a id="learning-rate"></a>
 ## 學習率預設

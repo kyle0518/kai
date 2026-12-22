@@ -8,7 +8,8 @@ from .optimizer_mix import METHODS, ROLES, load, parameter_roles, peak_rate
 class MixedOptimizer(torch.optim.Optimizer):
     """Own all parameters once; children share the parent's groups and state."""
 
-    def __init__(self, model, *, lr, stage, reference_lr, config=None, sharded=False, pretrained_ple=False):
+    def __init__(self, model, *, lr, stage, reference_lr, config=None, sharded=False, pretrained_ple=False,
+                 muon_compute_dtype='bf16'):
         config = load() if config is None else config
         roles = parameter_roles(model)
         groups = {role: [] for role in ROLES}
@@ -28,11 +29,9 @@ class MixedOptimizer(torch.optim.Optimizer):
         if by_method['muon']:
             if not hasattr(torch.optim, 'Muon'):
                 raise ValueError('Mixed config uses Muon, which requires native torch.optim.Muon')
-            if sharded:
-                from .fsdp_optimizers import ShardedMuon
-                classes['muon'] = ShardedMuon
-            else:
-                classes['muon'] = torch.optim.Muon
+            from .muon_precision import muon_class
+
+            classes['muon'] = muon_class(sharded=sharded, compute_dtype=muon_compute_dtype)
         if sharded and by_method['adafactor']:
             from .fsdp_optimizers import ShardedAdafactor
             classes['adafactor'] = ShardedAdafactor

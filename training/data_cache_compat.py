@@ -437,11 +437,43 @@ def before_mix_optimizer(current):
     return dict(current, source_sha256={**src, **{name: MIX_OPTIMIZER[name][0] for name in changed}})
 
 
+# On CPU and native BF16 the update is unchanged; allow exact previous hashes.
+MUON_FP32 = {
+    'full.py': ('fa62abd65c9baf0e82eac6a7e252941030e2165117c4ee38ddaa03a4a2cc514c',
+                '7b41dc2e6cf61ea9cbe327356bc0179b67d0b7dcd5abde86b847cac172798d52'),
+    'train.py': ('7638c1e4a2e6f9b20d461e6ba8ca13551182953d3d19569d1c7e436002365597',
+                 'b1a26c19fff53f198a51adcb229aff2dbfb559b27853853bfc3029a50c5c69a8'),
+    'precision.py': ('08022baa1e245a3f8e010c3e94c003a7dac148e699a5f1bf1d2a107c0f0f9233',
+                     '503d6c3bcef0bbd8ad1f531d64a76d5abb4303b8a83ccc652172170def344c33'),
+    'optimizers.py': ('e6205742e1fe3763adb06cfc538bae3e61ed20f408f382fc3494474c606c89c5',
+                      'e8370dd19d01bd42b10477fa8c1c9f4d8445686535283124aa31089ffa2d1d12'),
+    'mixed_optimizer.py': ('b15f98cb5ef829938709f3778e139d89b5d09ab123dc36ce47bea474f9a86859',
+                           '1533fff26b5545854a229386b077b29fc7e7063b33cb7ba7b8edcce16df2e9e8'),
+    'fsdp_optimizers.py': ('7c933b5d01f3b728b75a38c681dcf8ea63a7aeafd2a7db604fc30fb41c261469',
+                           'bb3e9e5174ee1b9cfeb9b12ca0cbfed3824e8fe88d8807588285dd807ef21d4e'),
+}
+
+
+def before_muon_fp32(current):
+    if current.get('muon_compute_dtype') is not None:
+        return None
+    src = current.get('source_sha256', {})
+    used = MUON_FP32.keys() & src.keys()
+    if not used or any(src[name] != MUON_FP32[name][1] for name in used):
+        return None
+    return dict(current, source_sha256={**src, **{name: MUON_FP32[name][0] for name in used}})
+
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    prior_fp32 = before_muon_fp32(current)
+    if prior_fp32 is not None and (resume_matches(previous, prior_fp32)
+                                   or pre_cpt_tokens_match(previous, prior_fp32)):
+        return True
     prior_mix = before_mix_optimizer(current)
     if prior_mix is not None and (resume_matches(previous, prior_mix)
                                   or pre_cpt_tokens_match(previous, prior_mix)):
