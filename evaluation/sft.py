@@ -12,9 +12,9 @@ from training import full, qwen
 from kai_model.architecture_config import RECURRENT, public_architecture
 from training.prepare_sft import digest, file_hash
 from training.zh_tw import HAN, SIMPLIFIED
-from . import runner
+from . import suite
 from .benchmarks.sft import cases
-from .engine import OverBudget
+from .grading import OverBudget
 from .report import report as focus_report
 
 REFUSAL = re.compile(
@@ -41,7 +41,6 @@ class HFEngine:
         self.architecture = None
         self.variant = 'base'
         self.use_cache = getattr(args, 'use_cache', True)
-        self.use_mtp = getattr(args, 'mtp', False)
         self.tokenizer = qwen.load_tokenizer(args.model, args.revision)
         revision = self.revision = qwen.revision_for(args.model, args.revision)
         self.info = dict(weights=args.model, revision=revision, device=device, dtype=str(dtype),
@@ -60,10 +59,6 @@ class HFEngine:
             self.info['architecture'] = self.architecture
         if self.architecture or not self.use_cache:
             self.info['generation_use_cache'] = self.use_cache
-        if self.use_mtp:
-            self.info['generation_mtp'] = dict(variant='full', max_draft_tokens=1,
-                                               weights='checkpoint' if self.parent.get('mtp') else 'pretrained')
-
         model = self._load_stock()
         self.info['context'] = model.config.max_position_embeddings
         self.model = model.to(self.device).eval()
@@ -86,18 +81,15 @@ class HFEngine:
             from kai_model.architecture import apply_architecture
             cfg = {k: v for k, v in self.architecture.items() if k != 'version'}
             model = apply_architecture(model, **cfg)
-            if self.use_mtp:
-                from kai_model import mtp, mtp_config
-
-                saved = self.parent.get('mtp')
-                if saved:
-                    mtp.attach(model, mtp.Predictor(model.config).to(dtype=self.dtype),
-                               saved['weight'], saved['depth'])
-                else:
-                    mtp.enable(model, self.model_name, self.revision, mtp_config.DEFAULT_WEIGHT)
-            full.initialize(model, self.full_run, self.parent)
+            self.initialize_variant(model)
         self.model = model.to(self.device).eval()
         self.variant = name
+
+    def initialize_variant(self, model):
+        full.initialize(model, self.full_run, self.parent)
+
+    def generate(self, inputs, config):
+        return self.model.generate(**inputs, generation_config=config), {}
 
     def infer(self, req, options, generate):
         import torch
@@ -119,26 +111,15 @@ class HFEngine:
             if n + req['max_tokens'] > self.info['context']:
                 raise OverBudget(f"turn {i+1}: {n} + {req['max_tokens']} > {self.info['context']}")
             start = perf_counter()
-            draft_stats = None
             with torch.inference_mode():
-                if self.use_mtp and self.variant == 'full':
-                    from kai_model.generation import DraftStats, generate_mtp
-
-                    draft_stats = DraftStats()
-                    output = generate_mtp(self.model, inputs['input_ids'],
-                                          attention_mask=inputs.get('attention_mask'), max_new_tokens=req['max_tokens'],
-                                          eos_token_id=stops, stats=draft_stats)
-                else:
-                    output = self.model.generate(**inputs, generation_config=config)
+                output, metrics = self.generate(inputs, config)
             ids = output[0, n:].tolist()
             stop = 'eos' if ids and ids[-1] in stops else 'limit'
             answer = tokenizer.decode(ids, skip_special_tokens=True).strip()
             answers.append(answer)
             call = dict(prompt_tokens=n, generated_tokens=len(ids), stop=stop,
                         elapsed_s=round(perf_counter()-start, 4))
-            if draft_stats is not None:
-                call['mtp'] = dict(proposed=draft_stats.proposed, accepted=draft_stats.accepted,
-                                   target_forwards=draft_stats.target_forwards)
+            call.update(metrics)
             calls.append(call)
             history.append(dict(role='assistant', content=answer))
         return dict(answers=answers, calls=calls, likelihood=None)
@@ -292,7 +273,7 @@ def report(folder):
               '請在 review.jsonl 按題目填入 labels，然後用 --report-only 更新報表。']
     if cfg.get('profile'):
         lines += ['', 'KAI Chat v0.3：' + '、'.join(f'[{v}]({v}/focus/report.md)' for v in records)]
-    runner.save(folder / 'summary.json', summary)
+    suite.save(folder / 'summary.json', summary)
     rendered = '\n'.join(lines) + '\n'
     (folder / 'report.md').write_text(rendered, encoding='utf-8')
     print(rendered)
@@ -312,7 +293,7 @@ def run(engine, args):
             raise ValueError('Changed run configuration: choose a new output directory')
     else:
         folder.mkdir(parents=True, exist_ok=False)
-        runner.save(folder / 'config.json', config)
+        suite.save(folder / 'config.json', config)
     for name in variants:
         dest = folder / name
         (dest / 'cases').mkdir(parents=True, exist_ok=True)
@@ -326,25 +307,25 @@ def run(engine, args):
                 continue
             req['max_tokens'] = args.max_new_tokens
             result = engine.infer(req, [], True)
-            runner.save(path, dict(id=req['id'], **result))
+            suite.save(path, dict(id=req['id'], **result))
             if (i+1) % 4 == 0:
                 print(name, i+1, flush=True)
         if args.profile:
             target = dest / 'focus'
             target.mkdir(exist_ok=True)
-            options = runner.parse_args(['--suite', 'focus', '--profile', args.profile,
+            options = suite.parse_args(['--suite', 'focus', '--profile', args.profile,
                                          '--mode', 'generate', '--output', str(target)])
             info = engine.info
             engine.info = dict(info, weights=f"{info['weights']} ({name})")
             try:
-                runner.execute(engine, options, target)
+                suite.execute(engine, options, target)
                 focus_report(target)
             finally:
                 engine.info = info
     return report(folder)
 
 
-def main(argv=None):
+def main(argv=None, *, engine_type=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', default=qwen.MODEL_ID)
     parser.add_argument('--revision', help='Hub revision (default pinned for Qwen/Qwen3.5-2B)')
@@ -353,24 +334,20 @@ def main(argv=None):
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     parser.add_argument('--use-cache', action=argparse.BooleanOptionalAction, default=True,
                         help='use generation caches for both models (default: on)')
-    parser.add_argument('--mtp', action='store_true',
-                        help='verify MTP drafts for the KAI checkpoint (requires --full-run and generation cache)')
-    parser.add_argument('--profile', choices=runner.SIZES, help='also run KAI Chat v0.3 per model')
+    parser.add_argument('--profile', choices=suite.SIZES, help='also run KAI Chat v0.3 per model')
     parser.add_argument('--max-new-tokens', type=int, default=96, help='diagnostics only, not KAI Chat')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--resume', action='store_true')
     mode.add_argument('--report-only', action='store_true', help='recompute metrics after blind review')
     mode.add_argument('--dry-run', action='store_true', help='print counts without model or torch')
     args = parser.parse_args(argv)
-    if args.mtp and (not args.use_cache or not args.full_run):
-        parser.error('--mtp requires --full-run and generation cache')
     if args.max_new_tokens <= 0:
         parser.error('--max-new-tokens must be positive')
     if args.dry_run:
         items = list(cases())
         print(f"{len(items)} cases, {sum(len(q['turns']) for q, _ in items)} turns per model, no inference")
         if args.profile:
-            runner.preview(runner.parse_args(['--suite', 'focus', '--profile', args.profile, '--dry-run']))
+            suite.preview(suite.parse_args(['--suite', 'focus', '--profile', args.profile, '--dry-run']))
         return
     if not args.output:
         parser.error('--output is required')
@@ -383,7 +360,8 @@ def main(argv=None):
     import torch
 
     torch.manual_seed(42)
-    return run(HFEngine(args), args)
+    engine = engine_type or HFEngine
+    return run(engine(args), args)
 
 
 if __name__ == '__main__':

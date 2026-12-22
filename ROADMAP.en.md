@@ -6,7 +6,7 @@
 
 - Measure full 2B training memory, throughput and checkpoint time on a physical NVIDIA GPU.
 - Validate NCCL, cross-GPU efficiency and long interruption/resumption cycles on actual multi-GPU hardware.
-- Check Taiwanese Traditional Chinese dialogue quality and CPU cost on held-out cases and the actual GGUF artifact.
+- Compare Taiwanese Traditional Chinese dialogue quality on held-out cases before and after training.
 
 ## Qwen3.5-2B: establish the shortest baseline, then add evidence-backed changes
 
@@ -17,10 +17,9 @@
 | 02 [SFT](docs/training-stages.md#sft) | Cross-turn corrections, Taiwanese phrasing, false refusals and honesty. | `training.prepare_sft` → `training.train`. Keep both direct SFT and SFT after CPT. |
 | 03 [RLVR](docs/training-stages.md#rl) | Unique verifiable answers, better unseen performance and no general-dialogue regression. | `training.prepare_stage rl` → `training.rl` (RLOO). |
 | 04 [QAT](docs/training-stages.md#qat) | Does it repair PTQ regressions with identical parent weights and Q4_0 recipe? | `training.train --stage qat --init-full …`; save full floating-point weights. |
-| 05 [Deployment](docs/training-stages.md#cpu) | Quantized answer quality, peak memory and latency. | `training.export_cpu` → `evaluation.cpu_formats`; keep a Q8_0 control and the parent weights for rollback. |
 | [Dense/Loop and optional gates](docs/architecture-lab.md) | Isolate the effect of repeated groups or extra inputs. | Full CPT/SFT; compare Gated Residual, PLE and MTP separately. |
 
-Start with **SFT → direct quantization** to establish cost and quality. Add CPT, RL or QAT one at a time and record data hashes, code revisions, optimizer and acceptance results. Linux/CUDA and `./kai train` are the main training path. The optional full single-chip TPU path requires a native hardware probe before 2B training; eight-chip distributed TPU training is not implemented. Evaluation and deployment focus on 2B.
+Start with **SFT → paired evaluation** to establish cost and quality. Add CPT, RL or QAT one at a time and record data hashes, code revisions, optimizer and acceptance results. Linux/CUDA and `./kai train` are the main training path. The optional full single-chip TPU path requires a native hardware probe before 2B training; eight-chip distributed TPU training is not implemented. Training and evaluation focus on 2B.
 
 ## Dialogue objective
 
@@ -28,16 +27,16 @@ KAI asks whether Qwen3.5-2B can adopt varied roles, react to plot changes, stay 
 
 ## Engineering path
 
-First deliver a model that can chat on the VPS and can be updated or rolled back. Use a common cleaning pipeline, one training split and a separate validation split. Check throughput, memory, loss and checkpoint restoration at the start of each run. Only run a small technique comparison when a concrete deployment or quality bottleneck justifies it.
+Start with a reproducible training run and checkpoints that can be restored. Use a common cleaning pipeline, one training split and a separate validation split. Check throughput, memory, loss and checkpoint restoration at the start of each run. Only run a small technique comparison when a concrete training or quality bottleneck justifies it.
 
 | Order | Work | Deliverable |
 |---|---|---|
 | 1 | Prepare Traditional Chinese prose. | The [billion-token corpus notes (Traditional Chinese)](docs/corpus-1b.md) describe encyclopedia and web inputs with a separate validation set. Prioritize clearly licensed natural narratives and interviews next. |
 | 2 | If needed, CPT the same 2B instruction model. | Resumable checkpoint, validation loss, measured tokens/s and a Traditional Chinese generation spot check. |
 | 3 | Generate multi-turn examples through a permitted teacher API and use them for SFT. | A candidate that can enter roles, continue a scene and discuss multiple kinds of topics. |
-| 4 | Evaluate the quantized 2B artifact with KAI Chat v0.3. | Paired comparison on the same cases and a retained base model for rollback. |
+| 4 | Evaluate the 2B checkpoint with KAI Chat v0.3. | Compare the base model on the same cases and keep reproducible evaluation records. |
 
-SDFT, preference optimization, RLVR and architecture comparisons are optional research, not required for every release. Loop is the recurrent architecture; keep a strong Dense control. When compute is scarce, prioritize the data-to-deployment path for one model.
+SDFT, preference optimization, RLVR and architecture comparisons are optional research, not required for every release. Loop is the recurrent architecture; keep a strong Dense control. When compute is scarce, prioritize the data-to-evaluation path for one model.
 
 ## Choose a starting point
 
@@ -49,7 +48,6 @@ SDFT, preference optimization, RLVR and architecture comparisons are optional re
 | [Qwen3.5-2B Instruct](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc) | Common CPT/SFT start; untouched weights are the control. | Evaluate the base and candidate using the same format. |
 | [Qwen3.5-2B-Base](https://huggingface.co/Qwen/Qwen3.5-2B-Base/tree/b1485b2fa6dfa1287294f269f5fb618e03d52d7c) | Optional starting-point control. | Measure prose loss first; compare chat only after the same SFT. |
 | Traditional Chinese CPT | Learn wording from continuous prose, grouped by source, with document EOS. | Verify the pipeline on the first batch; use measured throughput to plan subsequent shards. |
-| VPS format | Use stock Q4_K_M as ARM control and compare Q4_0 vs Q8_0 for the same candidate. | Evaluate on port 18082 before changing daily service on 18081. |
 
 ## 1 · Build tests that expose failures
 
@@ -84,7 +82,7 @@ Record the actual GPU, available memory, precision support, dependencies and tim
 - [ ] Load the Traditional Chinese CPT checkpoint and inspect the template, tokenizer and special tokens. Visualize tokens and the loss mask, including assistant termination. Do not supervise deliberate mistakes in earlier history.
 - [ ] Start with full-parameter SFT: use the default Adafactor cap, 1,024-token context, an effective batch of 16 and one epoch as a starter comparison. If memory is tight, first reduce microbatch size and accumulate gradients.
 - [ ] Confirm falling loss and reproducible fixed-prompt output after reloading the full checkpoint. Save optimizer, schedule and RNG state, and rehearse recovery. Investigate template, mask and truncation before expensive runs.
-- [ ] Train on the initial 1,000 examples. Use the current Q8_0 deployment as a comparison. Record supervised tokens, peak memory, GPU time, curves and failure types.
+- [ ] Train on the initial 1,000 examples. Compare against the original model. Record supervised tokens, peak memory, GPU time, curves and failure types.
 
 If loss falls but new scenes do not improve, check template memorization and leakage. Address ordinary instruction regressions with the data mix. Compare rank 32 or full fine-tuning after fixing the dataset.
 
@@ -116,15 +114,6 @@ There is no fixed order for RLVR and preference training. Choose the smallest ex
 
 Evaluate verifiable reasoning and everyday dialogue separately. [DeepSeek-R1](https://arxiv.org/abs/2501.12948) motivates validating narrow, exact-answer rewards before mixing data to retain chat quality. Use answerable, evidence-grounded scenarios and human review for sensitive topics rather than rewarding an answer at all costs.
 
-## 6 · Quantized deployment and VPS acceptance
-
-- [ ] Check fixed outputs and logit tolerance after reloading the full checkpoint. Export supported Dense models to GGUF, evaluate Q8_0 and also test Q4_0. Use the same quantizer and settings for baseline and candidate; keep the original and a rollback procedure.
-- [ ] Compare individual sealed cases after choosing the candidate on development data. If sealed failures inform the next training run, change the holdout.
-- [ ] Fix core count, 8,192-token context, quantization, temperature and output budget. Run at least three independent repeats. Report cold load, an approximately 1,070-token first turn, cached follow-ups and near-8K inputs separately: median and range for time to first token, end-to-end time and throughput, plus peak RSS.
-- [ ] Record dataset versions, costs, source weights, evaluation, known failures and deployment in a model card. Daily service stays on port 18081 until a candidate clears evaluation.
-
-Hold KAI Chat fixed and inspect role entry, consistency, directness, evasion, naturalness, coherence and task completion. Report common knowledge and memory updates separately. Provisional everyday four-turn targets: at least 15 tokens/s, cached follow-up median time to first token at most 2.5 seconds, and peak RSS at most 2 GiB. Do not extrapolate short prompts to near-8K inputs. If quantization reverses a training gain, check the quantizer and template and retain the unquantized control.
-
 ## Architecture comparisons
 
 See the [architecture guide](docs/architecture-lab.md). Prioritize the Loop Transformer and retain a strong unchanged baseline. [There Is No Free Loop, Tables 2–4](https://arxiv.org/html/2610.42030v1) suggests comparisons across recurrent depth, decoding and training budget; rerun reasoning and Traditional Chinese dialogue tests for KAI itself.
@@ -137,10 +126,9 @@ See the [architecture guide](docs/architecture-lab.md). Prioritize the Loop Tran
 
 | Item | Planned location | Low-resource alternative |
 |---|---|---|
-| Synthetic cases, rule tests, throughput | `evaluation/` | Run on the VPS without external services first. |
+| Synthetic cases, rule tests, throughput | `evaluation/` | Run locally without external services first. |
 | Corpus validation, splits and example generation | `training/prepare.py` and `data_tools/` | Mock API retries and deduplication; write 32 examples by hand. Keep raw data separately. |
 | SFT, SDFT, preferences and RL | `training/` | Define schemas, loss examples and acceptance rules first; choose the training setup based on available GPU memory. |
-| Memory and inference | `memory/` and `inference/` | Start with rules and hand-written notes, and have the model answer only. |
 | Experimental evidence and model notes | `docs/experiments/` and `docs/models/` | Record code, configuration, data digest, hardware, costs, failures and decisions. Commit de-identified results only. |
 
 These directories are a delivery plan. Keep reproducible data, weights and run artifacts out of Git. Match each checkpoint to its base revision, tokenizer, chat template, code commit, data version and random seed. Estimate API costs per 100 accepted examples and GPU time per 1,000 supervised tokens from actual measurements before scheduling larger runs.

@@ -7,7 +7,7 @@ from .benchmarks.chat import DIMENSIONS
 from .benchmarks.focus import LABELS, validate_labels
 from .profiles import catalog
 from .report import load_reviews, report
-from .runner import rows
+from .suite import rows
 
 
 def review_queue(folder):

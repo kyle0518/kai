@@ -4,7 +4,6 @@ import math
 from pathlib import Path
 from random import Random
 from statistics import median
-import sys
 
 from training import qwen
 
@@ -21,32 +20,6 @@ def nonnegative(value):
     if n < 0:
         raise argparse.ArgumentTypeError('expected a nonnegative integer')
     return n
-
-
-def device_dtype(torch, requested, dtype):
-    if requested == 'auto':
-        requested = 'cuda' if torch.cuda.is_available() else 'cpu'
-    try:
-        device = torch.device(requested)
-    except RuntimeError as error:
-        raise ValueError('Use --device auto, cpu, cuda, or cuda:N') from error
-    if device.type == 'cpu' and device.index is None:
-        if dtype not in ('auto', 'fp32'):
-            raise ValueError('The CPU benchmark uses FP32; omit --dtype or use fp32')
-        return device, torch.float32
-    if device.type != 'cuda':
-        raise ValueError('Use --device auto, cpu, cuda, or cuda:N')
-    index = device.index if device.index is not None else 0
-    if not torch.cuda.is_available() or index >= torch.cuda.device_count():
-        raise ValueError(f'CUDA device {index} is not available; check GPU allocation and visibility')
-    device = torch.device('cuda', index)
-    with torch.cuda.device(device):
-        native_bf16 = torch.cuda.is_bf16_supported(including_emulation=False)
-    if dtype == 'auto':
-        dtype = 'bf16' if native_bf16 else 'fp16'
-    if dtype == 'bf16' and not native_bf16:
-        raise ValueError('This GPU has no native BF16; use --dtype auto, fp16, or fp32')
-    return device, {'fp32': torch.float32, 'bf16': torch.bfloat16, 'fp16': torch.float16}[dtype]
 
 
 def timing_summary(samples, tokens):
@@ -80,18 +53,6 @@ def benchmark_revision(model, requested=None):
     if not qwen.is_revision_commit(commit):
         raise ValueError(f'Cannot resolve the Hub revision for {source}: Hub did not return a commit SHA')
     return commit.lower()
-
-
-def load_benchmark_model(torch, args, device, dtype):
-    """Load the stock Qwen weights once, outside the measured workload."""
-    if args.cpu_threads is not None:
-        torch.set_num_threads(args.cpu_threads)
-    torch.manual_seed(args.seed)
-    revision = benchmark_revision(args.model, args.revision)
-    source = f'{args.model}@{revision}' if revision else args.model
-    print(f'Loading {source} on {device} ({dtype}); model load is not timed.', file=sys.stderr, flush=True)
-    model = qwen.load_model(args.model, revision, dtype=dtype, attention_backend=args.attention_backend)
-    return model.to(device).eval(), revision
 
 
 def synthetic_ple_index(sequences, vocab_size, seed, selected):

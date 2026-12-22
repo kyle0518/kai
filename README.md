@@ -4,9 +4,9 @@
 
 **English** · [繁體中文](README.zh-TW.md) · [Quick start](#quick-start) · [Common options](#common-options) · [Guides](#guides) · [Model switches](#model-switches)
 
-KAI starts from the text backbone of the [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B). Use articles for continued pretraining (CPT), reviewed conversations for supervised fine-tuning (SFT), then compare against the original model. Dense is the default backbone for both planning and training. Use `--loop` to opt into [Loop](#loop). Both architectures train all text weights. This repository ships tools, not KAI weights or a corpus.
+KAI is an open-source training toolkit built on the text backbone of the [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B). Use articles for continued pretraining (CPT), reviewed conversations for supervised fine-tuning (SFT), then compare against the original model. Dense is the default backbone for both planning and training. Use `--loop` to opt into [Loop](#loop). Both architectures train all text weights. This repository ships tools, not KAI weights or a corpus.
 
-![KAI workflow: prepare data, train, evaluate and deploy](docs/assets/kai-workflow.svg)
+![KAI workflow: prepare data, train and evaluate](docs/assets/kai-workflow.svg)
 
 ## Quick start
 
@@ -156,20 +156,16 @@ KAI adds four optional improvements to the Qwen3.5 text backbone. Add the flags 
 | <a id="loop"></a>[Loop Transformer](docs/dual-loop.md) | Runs groups 3 and 4 one extra time each with shared weights. Each group has its own gate for the second pass. | `--loop` |
 | [MTP](docs/mtp.md) | Trains the model to predict later tokens as well as the next token. It does not enable speculative decoding. | `--mtp` |
 
-**Measure the runtime cost.** Each command uses the same explicitly selected model for stock Dense and the features enabled by its flags. Drop any flag to leave that feature off.
+**Measure training cost.** Compare stock Dense with the selected features on the same base model. Drop any flag to leave that feature off.
 
 ```bash
 # Training: compare complete optimizer updates with all four features on.
 ./kai bench-train --model Qwen/Qwen3.5-2B --device cuda \
   --loop --ple --gated-residual --mtp \
   --max-length 128 --gradient-accumulation 2 --warmup 1 --repeats 3
-
-# Inference: compare real generation with the three supported features on.
-./kai bench-generate --model Qwen/Qwen3.5-2B --device cuda \
-  --loop --ple --gated-residual --lengths 128 512 --new-tokens 64 --repeats 3
 ```
 
-Training reports the percentage change in time per update and supervised tokens/s on matched synthetic batches. [Generation](docs/forward-speed.zh-TW.md) reports total generation time, generation tokens/s, and decode tokens/s. Both Dense and Loop support cached PLE decoding. Add `--mtp` to benchmark verified MTP drafts at batch size 1.
+Training reports the percentage change in time per update and supervised tokens/s on matched synthetic batches.
 
 For the implementation, start with [the transformer forward pass](kai_model/forward.py) or the [repository map](docs/codebase.md).
 
@@ -179,7 +175,7 @@ For the implementation, start with [the transformer forward pass](kai_model/forw
 
 - **Environment:** [Linux GPU setup](docs/environment.md) · [CUDA kernels and wheels](docs/attention.md)
 - **Training:** [Data formats](docs/data-formats.md) · [CPT, SFT, RL and QAT](docs/training-stages.md) · [Commands and flags](docs/cli-reference.md)
-- **Evaluation and deployment:** [Compare with the original model](docs/stages/04-evaluation.md) · [Dense quantized export and CPU deployment](docs/training-stages.md#cpu)
+- **Evaluation:** [Compare with the original model](docs/stages/04-evaluation.md)
 - **Performance:** [Multi-GPU and precision](docs/multi-gpu.md) · [Optimizers and learning rates](docs/optimizers.md) · [MTP](docs/mtp.md)
 - **Long runs:** [Private backups, time limits and resume](docs/time-limits.md) · [Weights & Biases](docs/wandb.md)
 - **Project:** [Roadmap](ROADMAP.en.md)

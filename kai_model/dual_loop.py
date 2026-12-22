@@ -8,7 +8,6 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from . import inference_ops
 from .forward import CachelessBackbone, LayerVisits
 from .architecture_config import DUAL_LOOP_CORES
 
@@ -21,10 +20,6 @@ class PassGate(nn.Module):
         self.eps = eps
 
     def forward(self, first, second):
-        if not self.training:
-            fused = inference_ops.loop_gate(first, second, self.gain, self.bias, self.eps)
-            if fused is not None:
-                return fused
         # FP32 subtraction and normalization, even under training autocast.
         # At initialization only the gates learn directly from the second pass;
         # both visits still use the same model parameters.

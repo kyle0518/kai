@@ -65,4 +65,4 @@ blocks = train[:len(train) // length * length].reshape(-1, length)
 first = blocks[0].astype(np.int64)
 ```
 
-`.u32` 是小端序 uint32 token ID，EOS 為 248044。上述示範只取完整區塊，原檔保留尾段。固定長度切片可能跨文章，EOS 本身不會隔離注意力。驗證另讀 `validation.u32`，只用來監測同來源文本的 loss。聊天、角色一致性與直答能力要等 SFT 後用 [KAI Chat](evaluation.md) 驗收。
+`.u32` 是小端序 uint32 token ID，EOS 為 248044。上述示範只取完整區塊，原檔保留尾段。固定長度切片可能跨文章，EOS 本身不會隔離注意力。驗證另讀 `validation.u32`，只用來監測同來源文本的 loss。聊天、角色一致性與直答能力要等 SFT 後用 [KAI Chat](stages/04-evaluation.zh-TW.md) 驗收。

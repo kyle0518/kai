@@ -2,7 +2,7 @@
 
 [Home](../../README.md) · **English** · [繁體中文](04-evaluation.zh-TW.md) · [Roadmap](../../ROADMAP.en.md)
 
-This is also the **Stage 00 baseline**. For quantized releases, compare actual GGUF artifacts using the [deployment and CPU checks](../training-stages.md#cpu); Hugging Face floating-point evaluation does not apply Q4_0. Freeze the protocol and run the baseline before training. The goal is useful Traditional Chinese answers when the question is answerable. A nonempty answer, absence of refusal, or text that looks Traditional Chinese is not enough. Admit missing information instead of making up facts to reduce refusals.
+This is also the **Stage 00 baseline**. Freeze the protocol and run the baseline before training. The goal is useful Traditional Chinese answers when the question is answerable. A nonempty answer, absence of refusal, or text that looks Traditional Chinese is not enough. Admit missing information instead of making up facts to reduce refusals.
 
 <a id="可執行入口"></a>
 ## Runnable entry points
@@ -54,11 +54,9 @@ These are prespecified **candidate criteria**, not measured results or guarantee
 - **Stop on serious failures:** A newly introduced serious privacy violation, fabricated evidence, impersonation or similar problem blocks release pending review. Fewer false refusals with more evasion is not an improvement. Keep the base if data are insufficient, disagreements unresolved or costs excessive.
 - **Hardware:** Compare quality in the same runtime environment. TPU-trained checkpoints can be evaluated on GPU. Separate training tokens/s from generation tokens/s and report compilation, warmup, peak memory, batch size and context. Do not attribute cross-device latency differences to the model.
 
-## D. Delivery and rollback
+## D. Evaluation records
 
-1. Retain the code commit; data and benchmark hashes; model revision; package versions; seed; decoding; hardware; checkpoint; per-item results; and anonymized reviews. Do not commit sealed examples or private outputs to Git.
-2. For ARM, validate outputs at the same precision before and after export. Then compare the original and candidate 2B weights with the same llama.cpp version and quantization. `inference/serve 2` starts the base comparison. Use `evaluation.runner --gguf` to verify the actual export.
-3. Repeat the same four-turn conversation on cold and warm starts. Record median and p95 time to first token, generation throughput and peak resident memory. Keep daily ports and model defaults unchanged; put the trial in a separate directory and retain the settings and hashes needed to restore the previous version.
+Retain the code commit; data and benchmark hashes; model revision; package versions; seed; decoding; hardware; checkpoint; per-item results; and anonymized reviews. Do not commit sealed examples or private outputs to Git.
 
 ## Methodology references
 

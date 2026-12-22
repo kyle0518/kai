@@ -4,9 +4,9 @@
 
 [English](README.md) · **繁體中文** · [快速上手](#快速上手) · [常用參數](#常用參數) · [操作指南](#詳細指南) · [模型開關](#model-switches)
 
-KAI 以 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B)的文字主幹為起點。用文章做正文續訓（CPT），用審閱過的對話做微調（SFT），再和原始模型比較。規劃與訓練預設走原版 Dense 主幹；加上 `--loop` 才開 [Loop](#loop)，兩種都更新完整文字主幹的權重。這裡提供工具，不附 KAI 成品權重或語料。
+KAI 是開源的語言模型訓練工具，以 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B)的文字主幹為起點。用文章做正文續訓（CPT），用審閱過的對話做微調（SFT），再和原始模型比較。規劃與訓練預設走原版 Dense 主幹；加上 `--loop` 才開 [Loop](#loop)，兩種都更新完整文字主幹的權重。這裡提供工具，不附 KAI 成品權重或語料。
 
-![KAI 流程：備料、訓練、評估與部署](docs/assets/kai-workflow.svg)
+![KAI 流程：備料、訓練與評估](docs/assets/kai-workflow.svg)
 
 ## 快速上手
 
@@ -156,20 +156,16 @@ KAI 在 Qwen3.5 文字主幹上加了四項改進。把想用的參數加到 `./
 | <a id="loop"></a>[Loop Transformer](docs/dual-loop.zh-TW.md) | 第 3、4 組各多跑一輪，共用原本權重，再由各組的閘門決定第二輪要寫回多少。 | `--loop` |
 | [MTP](docs/mtp.zh-TW.md) | 除了下一個 token，訓練時也預測後面幾個 token；不會開啟推測解碼。 | `--mtp` |
 
-**實測時間與 TPS 差距。** 兩個指令都用 `--model` 指定同一個模型，比較原廠 Dense 與指定旗標全開的一組。只想測某項功能，就只保留那項旗標。
+**量測訓練成本。** 用同一個底模比較原版 Dense 與下列四項功能全開的設定。只想測某項功能，就只保留那項旗標。
 
 ```bash
 # 訓練：四項全開，測一次完整權重更新的時間與有效 TPS
 ./kai bench-train --model Qwen/Qwen3.5-2B --device cuda \
   --loop --ple --gated-residual --mtp \
   --max-length 128 --gradient-accumulation 2 --warmup 1 --repeats 3
-
-# 推論：開啟支援生成的三項功能，測實際逐 token 生成的 TPS
-./kai bench-generate --model Qwen/Qwen3.5-2B --device cuda \
-  --loop --ple --gated-residual --lengths 128 512 --new-tokens 64 --repeats 3
 ```
 
-訓練用相同的合成批次，報告每步時間與有效監督 token/s 的百分比變化。[生成測速](docs/forward-speed.zh-TW.md)則比較總生成時間、整體 TPS 和解碼 TPS。Dense 和 Loop 都能用生成快取執行 PLE；加 `--mtp` 可測單序列的草稿驗證。
+訓練用相同的合成批次，報告每步時間與有效監督 token/s 的百分比變化。
 
 想看各項功能接在模型的哪裡，從[前向流程](kai_model/forward.py)或[程式碼地圖](docs/codebase.zh-TW.md)開始。
 
@@ -179,7 +175,7 @@ KAI 在 Qwen3.5 文字主幹上加了四項改進。把想用的參數加到 `./
 
 - **環境：**[Linux GPU](docs/environment.zh-TW.md) · [CUDA 核心與 wheel](docs/attention.zh-TW.md)
 - **訓練：**[資料格式](docs/data-formats.zh-TW.md) · [CPT／SFT／RL／QAT](docs/training-stages.zh-TW.md) · [命令與參數](docs/cli-reference.zh-TW.md)
-- **評估與部署：**[與原始模型比較](docs/stages/04-evaluation.zh-TW.md) · [Dense 量化匯出與 CPU 驗收](docs/training-stages.zh-TW.md#cpu)
+- **評估：**[與原始模型比較](docs/stages/04-evaluation.zh-TW.md)
 - **效能：**[多卡與精度](docs/multi-gpu.zh-TW.md) · [優化器與學習率](docs/optimizers.zh-TW.md) · [MTP](docs/mtp.zh-TW.md)
 - **長跑：**[私有備份、限時與續跑](docs/time-limits.zh-TW.md) · [Weights & Biases](docs/wandb.zh-TW.md)
 - **專案：**[開發路線圖](ROADMAP.md)

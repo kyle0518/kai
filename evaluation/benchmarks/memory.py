@@ -1,10 +1,7 @@
-"""Run the 84-case KAI development probe only when explicitly requested."""
-import argparse
+"""Load and score the 84-case KAI development probe."""
 from collections import Counter, defaultdict
 import json
-from pathlib import Path
 
-from evaluation.smoke import run
 from .sources import ROOT, digest
 
 READY = ROOT / 'v01'
@@ -45,30 +42,3 @@ def score(answers):
                 by_kind={k: [correct[k], total[k]] for k in total},
                 both_correct=[sum(map(all, pairs.values())), len(pairs)],
                 unknown_guesses=[guesses, total['unknown']], invalid_format=invalid)
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--port', type=int, default=18082)
-    parser.add_argument('--output', type=Path, required=True, help='new file under runs/')
-    args = parser.parse_args()
-    if not args.output.resolve().is_relative_to((ROOT.parents[1] / 'runs').resolve()):
-        parser.error('save model output under runs/')
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    answers = {}
-    weights = None
-    with args.output.open('x') as f:
-        for req, _ in cases():
-            turns = req['history'] + [dict(role='user', content=req['turns'][0])]
-            response = run(args.port, messages=turns, expected=None, max_tokens=req['max_tokens'])
-            response.pop('exact_match')
-            if weights is not None and weights != response['weights']:
-                raise ValueError('Weights changed during the run')
-            weights = response['weights']
-            answers[req['id']] = response['answer']
-            print(json.dumps(dict(id=req['id'], **response), ensure_ascii=False), file=f, flush=True)
-    print(json.dumps(dict(weights=weights, **score(answers)), indent=2))
-
-
-if __name__ == '__main__':
-    main()

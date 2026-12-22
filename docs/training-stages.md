@@ -72,18 +72,13 @@ Use the reviewed SFT split and the same 2,048-token limit. This example starts f
   --max-length 2048 --epochs 1
 ```
 
-<a id="cpu"></a>
-## 05 · Evaluation and quantized deployment
+## 05 · Evaluate the checkpoint
 
-Train first, then choose the quantization recipe and deployment format. The commands below show the current GGUF/llama.cpp path; they are not prerequisites for training.
+Compare the original model and the trained checkpoint using the [same prompts and decoding settings](stages/04-evaluation.md).
 
 ```bash
 ./kai eval --device cuda --full-run "$D/runs/sft" --output "$D/runs/eval-sft"
-# Run the export with the pinned llama.cpp, Python converter dependencies and CPU tools.
-./kai export --full-run "$D/runs/sft" --llama-dir /path/to/llama.cpp --output "$D/runs/gguf" --bench
 ```
-
-Export the QAT and parent checkpoints using **the same quantization recipe**. See [paired evaluation and CPU acceptance](stages/04-evaluation.md) and the [llama.cpp build guide](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md). These CPU tools are not required for GPU training. RL, QAT and stock GGUF export require a compatible Dense checkpoint without experimental residual/PLE changes.
 
 <a id="loop"></a>
 ## Dense and Loop

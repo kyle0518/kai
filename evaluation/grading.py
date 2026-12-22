@@ -6,6 +6,10 @@ from string import ascii_uppercase
 CHOICE = ('mmlu', 'ceval', 'truthfulqa')
 
 
+class OverBudget(Exception):
+    """The rendered prompt and the requested answer would exceed the window."""
+
+
 def candidates(req):
     name = req['id'].split(':')[0]
     if name == 'kai_memory':

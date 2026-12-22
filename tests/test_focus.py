@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from evaluation.benchmarks.focus import ROLE, TOPIC, examples, validate_labels
 from evaluation.report import engagement, report
 from evaluation.review import interactive, review_queue
-from evaluation.runner import execute, parse_args
+from evaluation.suite import execute, parse_args
 
 
 class FocusTests(unittest.TestCase):

@@ -251,7 +251,11 @@ def report(folder):
     return summary
 
 
-if __name__ == '__main__':
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)
     report(parser.parse_args().folder)
+
+
+if __name__ == '__main__':
+    main()

@@ -15,10 +15,8 @@ COMMANDS = {
     'smoke': 'run one full SFT update using synthetic examples',
     'train': 'train a stage: train {cpt,sft,rl,qat} --data DIR --output NEW_DIR [options]',
     'eval': 'compare a completed run against the base model',
-    'bench-generate': 'compare stock Qwen3.5 generation TPS against the selected KAI features',
     'bench-train': 'measure full-update speed for two architecture and MP configurations',
     'upload-checkpoint': 'retry one checkpoint backup to an explicitly named private Hugging Face repo',
-    'export': 'export a completed run to GGUF and test CPU decoding',
 }
 
 
@@ -148,9 +146,7 @@ def main(argv=None, *, started=None):
                 # The exclusive mkdir remains necessary in case a concurrent run wins after preflight.
                 stage_parser.error(str(error))
     target = {'clean': 'training.clean_text', 'eval': 'evaluation.sft',
-              'bench-generate': 'evaluation.generation_speed',
-              'bench-train': 'evaluation.training_speed',
-              'export': 'training.export_cpu'}
+              'bench-train': 'evaluation.training_speed'}
     return import_module(target[command]).main(tail)
 
 

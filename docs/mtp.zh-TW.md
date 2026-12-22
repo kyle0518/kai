@@ -27,5 +27,3 @@ s1   + x[t+2] 的 embedding ── 同一個 MTP ─> s2 ── LM head ──> 
 支援 CPU／CUDA 的 Dense、Loop 全量 CPT/SFT，CUDA／CPU 可用 DDP、FSDP2，CUDA 雙卡分層請用串行 MP。Dense 全量 QAT 仍可用。MP pipeline、TPU、RL 不走這個分支。不開 MTP 時，既有訓練方式不變。
 
 Checkpoint 會存訓練後的分支。跨階段用 `--init-full` 可切換開關或深度；前一階段沒用 MTP 時，從原廠權重載入分支。每次 optimizer 更新在上下限之間等機率抽一次，當次更新的所有微批次和 rank 共用。抽樣由 seed 和已完成更新數決定，所以續跑不會重抽前面的步數。續跑時省略深度旗標，會沿用 checkpoint 的固定深度或抽樣範圍。若是更早、不支援遞迴的舊 MTP，請用原本寫出 checkpoint 的程式版本；符合條件的跨階段移轉仍可用舊分支權重。
-
-推論可選用 MTP 的第一步預測當草稿，與訓練深度無關。主模型驗證每個草稿；不採用時，會回復 KV、DeltaNet 和 PLE 快取。用 `./kai bench-generate --model Qwen/Qwen3.5-2B --mtp` 測速，或用 `./kai eval --full-run … --mtp` 評估已訓練 checkpoint。此路徑需要快取，支援無補齊的單序列 greedy decoding。實際速度取決於草稿接受率、核心實作與硬體；不更動量化匯出。

@@ -1,15 +1,14 @@
 """Offline checks using the prepared v0.1 data and a simulated model."""
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
-from evaluation import runner
 from evaluation.report import report
-from evaluation.runner import execute, parse_args, preview
+from evaluation.suite import execute, parse_args, preview
 
 
 class ProfileTests(unittest.TestCase):
@@ -37,28 +36,6 @@ class ProfileTests(unittest.TestCase):
         self.assertTrue(args.full)
         self.assertIsNone(args.profile)
         self.assertEqual(args.limit, 3)
-
-    def test_timing_on_resume(self):
-        model = Mock(info={'weights': 'mock'})
-        model.infer.return_value = dict(answers=['A'], likelihood=None, calls=[])
-        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
-            folder = Path(tmp) / 'runs' / 'quick'
-            args = ['kai', '--profile', 'quick', '--output', str(folder), '--mode', 'generate']
-            with patch.object(runner, 'REPO', Path(tmp)), patch.object(
-                    runner, 'isolated', return_value=nullcontext(model)), patch('sys.argv', args):
-                runner.main()
-                timing = folder / 'timing.json'
-                first = json.loads(timing.read_text())['elapsed_s']
-                self.assertGreater(first, 0)
-                args.append('--resume')
-                args[2] = 'standard'
-                with self.assertRaisesRegex(ValueError, 'configuration changed'):
-                    runner.main()
-                self.assertEqual(json.loads(timing.read_text())['elapsed_s'], first)
-                args[2] = 'quick'
-                runner.main()
-                self.assertGreater(json.loads(timing.read_text())['elapsed_s'], first)
-                self.assertEqual(model.infer.call_count, 10)
 
     def test_results_and_resume(self):
         for name, count in [('quick', 30), ('standard', 334), ('full', 667)]:

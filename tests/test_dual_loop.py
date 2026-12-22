@@ -195,22 +195,13 @@ class DualLoopTests(unittest.TestCase):
         self.assertEqual(result.shape, (1, 6))
 
     def test_public_speed_tools(self):
-        for mode, flags in (
-            ('bench-generate', ['--loop', '--lengths', '12', '--new-tokens', '3']),
-            ('bench-train', ['--loop', '--max-length', '12', '--gradient-accumulation', '2']),
-        ):
-            out = self.root / (mode + '.json')
-            self.invoke(mode, '--model',self.source,
-                        '--device','cpu','--cpu-threads','1','--warmup','1','--repeats','2','--json',out,*flags)
-            data = json.loads(out.read_text())
-            if mode == 'bench-train':
-                self.assertEqual(data['candidate']['hardware']['logical_layers'], 32)
-                self.assertGreater(data['candidate']['effective_tokens_per_second'], 0)
-                self.assertEqual(data['candidate']['effective_tokens_per_update'], data['baseline']['effective_tokens_per_update'])
-            else:
-                counts = data['logical_layer_visits_per_forward']
-                self.assertEqual(counts, {'dense':24, 'loop':32})
-                self.assertGreater(data['results'][0]['loop_over_dense_latency'], 0)
+        out = self.root / 'bench-train.json'
+        self.invoke('bench-train', '--model', self.source, '--device', 'cpu', '--cpu-threads', '1',
+                    '--warmup', '1', '--repeats', '2', '--json', out, *['--loop', '--max-length', '12', '--gradient-accumulation', '2'])
+        data = json.loads(out.read_text())
+        self.assertEqual(data['candidate']['hardware']['logical_layers'], 32)
+        self.assertGreater(data['candidate']['effective_tokens_per_second'], 0)
+        self.assertEqual(data['candidate']['effective_tokens_per_update'], data['baseline']['effective_tokens_per_update'])
 
     def test_training_cli_measures_all_four_features_on_matched_full_updates(self):
         from shutil import copytree
@@ -259,183 +250,28 @@ class DualLoopTests(unittest.TestCase):
         self.assertIn('Step time change:', result.stdout)
         self.assertIn('effective TPS change:', result.stdout)
 
-        generation = self.root / 'bench-generate-four.json'
-        result = self.invoke('bench-generate', '--model', source, '--device', 'cpu', '--cpu-threads', '1',
-                             '--loop', '--ple', '--gated-residual', '--mtp', '--lengths', '8', '--new-tokens', '5',
-                             '--warmup', '1', '--repeats', '1', '--json', generation)
-        report = json.loads(generation.read_text())
-        name = 'loop+ple+gated-residual+mtp'
-        self.assertEqual(report['variants'], ['dense', name])
-        self.assertEqual(report['mtp']['status'], 'measured')
-        self.assertTrue(report['results'][0][name]['use_cache'])
-        self.assertGreater(report['results'][0][name]['mtp']['proposed'], 0)
-        self.assertIn('verified MTP drafts:', result.stdout)
-
-    def test_generation_cli_compares_only_stock_and_the_complete_selected_configuration(self):
-        import math
-        from kai_model import ple_config
-
-        out = self.root / 'generation-ablation.json'
-        proc = self.invoke('bench-generate', '--model', self.source, '--device', 'cpu', '--cpu-threads', '1',
-                           '--lengths', '8', '12', '--new-tokens', '3', '--warmup', '1', '--repeats', '2',
-                           '--loop', '--ple', '--gated-residual', '--json', out)
-        data = json.loads(out.read_text())
-        names = ['dense', 'loop+ple+gated-residual']
-        self.assertEqual(data['variants'], names)
-        self.assertEqual(data['architecture'], 'loop')
-        self.assertEqual(data['ple_index']['groups'], [1, 3, 5])
-        vocab = json.loads((self.source / 'config.json').read_text())['text_config']['vocab_size']
-        self.assertEqual(data['ple_index']['bigram_keys'], min(vocab ** 2, ple_config.ROWS))
-        self.assertEqual(data['ple_index']['rows_per_order'], 262_144)
-        self.assertEqual(data['ple_index']['width_per_order'], 64)
-        self.assertEqual(data['ple_index']['layers'], [0, 8, 16])
-        self.assertEqual(data['ple_index']['trigram_keys'], ple_config.ROWS)
-        self.assertEqual(data['mtp']['status'], 'not_measured')
-        self.assertNotIn('mtp', data['variants'])
-        self.assertIn('Qwen3.5 (stock)', proc.stdout)
-        self.assertIn('decode TPS', proc.stdout)
-        self.assertIn('Add --mtp', proc.stdout)
-        self.assertEqual([row['prompt_tokens'] for row in data['results']], [8, 12])
-        self.assertNotIn('Loop (control)', proc.stdout)
-        self.assertNotIn('Add Loop', proc.stdout)
-        for row in data['results']:
-            self.assertNotIn('loop', row)
-            self.assertNotIn('loop+ple', row)
-            for name, cache in zip(names, (True, True), strict=True):
-                measurement = row[name]
-                self.assertIs(measurement['use_cache'], cache)
-                self.assertEqual(len(measurement['samples']), 2)
-                for field in ('generated_tokens_per_second', 'decode_tokens_per_second', 'median_total_ms'):
-                    self.assertTrue(math.isfinite(measurement[field]) and measurement[field] > 0)
-                self.assertAlmostEqual(measurement['generated_tokens_per_second'], 3000 / measurement['median_total_ms'])
-                self.assertAlmostEqual(measurement['decode_tokens_per_second'], 2000 / measurement['median_decode_ms'])
-            self.assertEqual(len(row['comparisons']), 1)
-            delta = row['comparisons'][0]
-            self.assertEqual((delta['candidate'], delta['baseline']), ('loop+ple+gated-residual', 'dense'))
-            candidate, baseline = row[delta['candidate']], row[delta['baseline']]
-            self.assertAlmostEqual(delta['total_latency_delta_percent'],
-                                   100 * (candidate['median_total_ms'] / baseline['median_total_ms'] - 1))
-            self.assertAlmostEqual(delta['decode_tps_delta_percent'],
-                                   100 * (candidate['decode_tokens_per_second'] / baseline['decode_tokens_per_second'] - 1))
-
-    def test_generation_without_flags_runs_only_stock_dense_on_a_non_loop_layout(self):
-        from .test_sft import tiny_model
-
-        source = self.root / 'tiny-dense-only'
-        tiny_model(source)
-        out = self.root / 'stock-generation.json'
-        proc = self.invoke('bench-generate', '--model', source, '--device', 'cpu', '--cpu-threads', '1',
-                           '--lengths', '8', '--new-tokens', '3', '--warmup', '1', '--repeats', '1', '--json', out)
-        result = json.loads(out.read_text())
-        self.assertEqual(result['architecture'], 'dense')
-        self.assertEqual(result['variants'], ['dense'])
-        self.assertEqual(result['logical_layer_visits_per_forward'], {'dense': 2})
-        row = result['results'][0]
-        self.assertEqual(row['comparisons'], [])
-        self.assertNotIn('loop_over_dense_latency', row)
-        self.assertTrue(row['dense']['use_cache'])
-        self.assertGreater(row['dense']['decode_tokens_per_second'], 0)
-        self.assertIn('Qwen3.5 (stock)', proc.stdout)
-        self.assertNotIn('Loop', proc.stdout)
-
-    def test_generation_ple_and_residual_flags_are_independent_of_loop(self):
-        for flags, variants, caches in (
-            (('--ple',), ['dense', 'dense+ple'], [True, True]),
-            (('--gated-residual',), ['dense', 'dense+gated-residual'], [True, True]),
-            (('--ple', '--gated-residual'), ['dense', 'dense+ple+gated-residual'], [True, True]),
-            (('--ple', '--no-dense-cache'), ['dense', 'dense+ple'], [False, False]),
-        ):
-            with self.subTest(flags=flags):
-                out = self.root / 'dense-feature-generation.json'
-                proc = self.invoke('bench-generate', '--model', self.source, '--device', 'cpu',
-                                   '--lengths', '8', '--new-tokens', '3', '--warmup', '1', '--repeats', '1',
-                                   '--json', out, *flags)
-                result = json.loads(out.read_text())
-                self.assertEqual(result['architecture'], 'dense')
-                self.assertEqual(result['variants'], variants)
-                self.assertEqual(result['logical_layer_visits_per_forward'], dict.fromkeys(variants, 24))
-                row = result['results'][0]
-                self.assertEqual([row[name]['use_cache'] for name in variants], caches)
-                self.assertNotIn('loop_over_dense_latency', row)
-                self.assertEqual([(change['candidate'], change['baseline']) for change in row['comparisons']],
-                                 [(variants[1], 'dense')])
-                self.assertNotIn('Loop', proc.stdout)
-
-    def test_generation_pair_runs_real_cached_and_cache_free_decoding(self):
-        import torch
-        from evaluation import generation_speed as bench
-
-        args = bench.parser().parse_args(['--model', str(self.source), '--device', 'cpu', '--lengths', '7',
-                                          '--warmup', '1', '--repeats', '1', '--new-tokens', '3',
-                                          '--loop', '--ple', '--gated-residual'])
-        device = torch.device('cpu')
-        model, _ = bench.load_benchmark_model(torch, args, device, torch.float32)
-        dense = model.model
-        ids = torch.tensor([[5, 12, 13, 14, 15, 16, 17]])
-        index = bench.synthetic_ple_index(ids.tolist(), model.config.vocab_size, 42, [1, 3, 5])
-        packed = lambda *parts: sum(part << (18 * i) for i, part in enumerate(reversed(parts)))
-        self.assertIn(packed(5, 12), index['bigram'])
-        self.assertIn(packed(5, 12, 13), index['trigram'])
-        variants, comparisons = bench.benchmark_variants(torch, model, args, index)
-        self.assertEqual(tuple(variants), ('dense', 'loop+ple+gated-residual'))
-        self.assertEqual(len(comparisons), 1)
-        gated, _ = variants['loop+ple+gated-residual']
-        self.assertIs(gated.kai_ple.index, index)
-        self.assertEqual(len(gated.loop_gates), 2)
-        self.assertFalse(hasattr(dense, 'kai_ple'))
-        self.assertIs(dense.layers[0].linear_attn, gated.layers[0].linear_attn)
-        self.assertIs(dense.layers[0].mlp, gated.layers[0].mlp)
-        self.assertIsNot(dense.layers[0], gated.layers[0])
-        self.assertFalse(hasattr(dense.layers[0], 'kai_attn_residual'))
-        self.assertTrue(hasattr(gated.layers[0], 'kai_attn_residual'))
-
-        events = {}
-        def trace(_model, _args, kwargs):
-            identity = (id(model.model), bool(kwargs['use_cache']))
-            events.setdefault(identity, []).append(kwargs['input_ids'].shape[-1])
-        with model.register_forward_pre_hook(trace, with_kwargs=True):
-            bench.compare(torch, model, variants, ids, args, comparisons)
-        self.assertIs(model.model, dense)
-        for backbone, cache in variants.values():
-            self.assertEqual(events[id(backbone), cache], ([7, 1, 1] if cache else [7, 8, 9]) * 2)
-
-        args.recurrent_cache = False
-        off, _ = bench.benchmark_variants(torch, model, args, None)
-        self.assertEqual(tuple(off), ('dense', 'loop+gated-residual'))
-        self.assertFalse(off['loop+gated-residual'][1])
-        args.recurrent_cache = True
-        cached, _ = bench.benchmark_variants(torch, model, args, None)
-        self.assertEqual(tuple(cached), ('dense', 'loop+gated-residual'))
-        self.assertTrue(cached['loop+gated-residual'][1])
-
     def test_public_benchmarks_pin_latest_for_an_unpinned_hub_model(self):
         from huggingface_hub import HfApi
         from training import cli
 
         model_id, commit = 'Qwen/Qwen3.5-0.8B', 'A1' * 20
         load = qwen.load_model
-        for mode, args, expected_loads in (
-            ('bench-generate', ['--lengths', '8', '--new-tokens', '3', '--ple', '--gated-residual'], 1),
-            ('bench-train', ['--loop', '--max-length', '8', '--gradient-accumulation', '1'], 2),
-        ):
-            with self.subTest(mode=mode):
-                out = self.root / (mode + '-latest.json')
-                # Run the real CLI, model forward/decoding and timing; replace
-                # only network metadata and the Hub-backed weight load.
-                def offline_model(model, revision, **options):
-                    self.assertEqual((model, revision), (model_id, commit.lower()))
-                    return load(str(self.source), **options)
-                with (patch.object(HfApi, 'model_info', return_value=SimpleNamespace(sha=commit)) as lookup,
-                      patch.object(qwen, 'load_model', side_effect=offline_model) as weights,
-                      redirect_stdout(io.StringIO())):
-                    cli.main([mode, '--model', model_id, '--device', 'cpu', '--cpu-threads', '1',
-                              '--warmup', '1', '--repeats', '1', '--json', str(out), *args])
-                lookup.assert_called_once_with(model_id, revision=None, timeout=15)
-                self.assertEqual(weights.call_count, expected_loads)
-                report = json.loads(out.read_text())
-                self.assertEqual(report['revision'], commit.lower())
-                if mode == 'bench-generate':
-                    self.assertEqual(report['variants'], ['dense', 'dense+ple+gated-residual'])
+        mode, args, expected_loads = 'bench-train', ['--loop', '--max-length', '8', '--gradient-accumulation', '1'], 2
+        out = self.root / (mode + '-latest.json')
+        # Run the real CLI, model forward/decoding and timing; replace
+        # only network metadata and the Hub-backed weight load.
+        def offline_model(model, revision, **options):
+            self.assertEqual((model, revision), (model_id, commit.lower()))
+            return load(str(self.source), **options)
+        with (patch.object(HfApi, 'model_info', return_value=SimpleNamespace(sha=commit)) as lookup,
+              patch.object(qwen, 'load_model', side_effect=offline_model) as weights,
+              redirect_stdout(io.StringIO())):
+            cli.main([mode, '--model', model_id, '--device', 'cpu', '--cpu-threads', '1',
+                      '--warmup', '1', '--repeats', '1', '--json', str(out), *args])
+        lookup.assert_called_once_with(model_id, revision=None, timeout=15)
+        self.assertEqual(weights.call_count, expected_loads)
+        report = json.loads(out.read_text())
+        self.assertEqual(report['revision'], commit.lower())
 
     def test_benchmark_revision_honors_local_snapshot_and_explicit_refs(self):
         from huggingface_hub import HfApi
@@ -465,7 +301,7 @@ class DualLoopTests(unittest.TestCase):
         from training.kaggle_cli import RUNTIME
 
         for path in ('kai_model/dual_loop.py', 'training/mp_dual.py', 'evaluation/training_speed.py',
-                     'evaluation/generation_speed.py', 'evaluation/benchmark_utils.py'):
+                     'evaluation/benchmark_utils.py'):
             self.assertIn(path, RUNTIME)
         self.assertNotIn('evaluation/forward_speed.py', RUNTIME)
         normalized = normalize_settings(dict(architecture='dualloop', parallelism='mp-pipeline'))

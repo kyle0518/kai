@@ -31,7 +31,7 @@ class EntryTests(unittest.TestCase):
         return result
 
     def test_help_and_input_contract(self):
-        for command in ('setup', 'doctor', 'plan', 'smoke', 'clean', 'eval', 'export'):
+        for command in ('setup', 'doctor', 'plan', 'smoke', 'clean', 'eval'):
             self.command(command, '--help')
         for stage in cli.STAGES:
             self.assertIn('--data', self.command('train', stage, '--help').stdout)
@@ -43,24 +43,19 @@ class EntryTests(unittest.TestCase):
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             train.main(['--data', 'one', '--train', 'two/train.jsonl', '--dry-run'])
 
-    def test_forward_benchmark_is_removed_but_training_and_generation_remain(self):
-        help_text = self.command('--help').stdout
-        self.assertNotIn('bench-forward', help_text)
-        for command in ('bench-train', 'bench-generate'):
-            self.assertIn(command, help_text)
-            self.assertIn(command, self.command(command, '--help').stdout)
-        removed = self.command('bench-forward', '--help', success=False)
-        self.assertEqual(removed.returncode, 2)
-        self.assertIn("invalid choice: 'bench-forward'", removed.stderr)
-        self.assertNotIn('Traceback', removed.stderr)
+    def test_training_benchmark_is_available(self):
+        self.assertIn('bench-train', self.command('--help').stdout)
+        self.assertIn('bench-train', self.command('bench-train', '--help').stdout)
+        for name in ('bench-forward', 'bench-generate', 'export'):
+            result = self.command(name, '--help', success=False)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(f"invalid choice: '{name}'", result.stderr)
 
-    def test_benchmarks_require_an_explicit_model(self):
-        for benchmark in ('bench-generate', 'bench-train'):
-            with self.subTest(benchmark=benchmark):
-                result = self.command(benchmark, '--device', 'cpu', '--loop', success=False)
-                self.assertEqual(result.returncode, 2)
-                self.assertIn('the following arguments are required: --model', result.stderr)
-                self.assertNotIn('Loading', result.stderr)
+    def test_training_benchmark_requires_an_explicit_model(self):
+        result = self.command('bench-train', '--device', 'cpu', '--loop', success=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('the following arguments are required: --model', result.stderr)
+        self.assertNotIn('Loading', result.stderr)
 
     def test_training_benchmark_validates_ple_and_mtp_before_loading(self):
         for flags, error in (
@@ -230,7 +225,6 @@ class EntryTests(unittest.TestCase):
             (('train', 'cpt'), ('--no-gated-residual',)),
             (('train', 'cpt'), ('--no-loop',)),
             (('plan', 'cpt'), ('--architecture', 'loopres')),
-            (('bench-generate',), ('--model', 'unused', '--no-loopres-cache')),
             (('bench-train',), ('--model', 'unused', '--baseline-architecture', 'loopres')),
             (('train', 'sft'), ('--data', 'unused', '--method', 'rslora')),
             (('train', 'rl'), ('--init-adapter', 'unused')),

@@ -13,9 +13,8 @@ The ordinary layer residuals are retained. A gate writes back the difference bet
     ./kai train sft --init-full runs/dual-cpt --data data/sft --output runs/dual-sft
     ./kai eval --full-run runs/dual-sft --output runs/dual-eval
 
-Checkpoints retain their architecture. For local --resume keep --loop and the original flags, sources and data; no optimizer conversion. When starting SFT with --init-full, --loop retains trained gates or initializes fresh gates on a Dense parent. Omit --loop to use Dense with the learned text weights. This is not resume. Full CPT/SFT, DDP, FSDP2, split MP and cached unquantized generation are supported. Stock GGUF export, QAT, RL and TPU are not supported for this architecture.
+Checkpoints retain their architecture. For local --resume keep --loop and the original flags, sources and data; no optimizer conversion. When starting SFT with --init-full, --loop retains trained gates or initializes fresh gates on a Dense parent. Omit --loop to use Dense with the learned text weights. This is not resume. Full CPT/SFT, DDP, FSDP2, split MP and checkpoint evaluation are supported. QAT, RL and TPU are not supported for this architecture.
 
-    ./kai bench-generate --model Qwen/Qwen3.5-2B --device cuda --loop
     ./kai bench-train --model Qwen/Qwen3.5-2B --device cuda --loop \
       --max-length 1024 --batch-size 1 --gradient-accumulation 16 --json runs/dual-speed.json
     CUDA_VISIBLE_DEVICES=0,1 ./kai bench-train --model Qwen/Qwen3.5-2B --device cuda \
@@ -23,6 +22,6 @@ Checkpoints retain their architecture. For local --resume keep --loop and the or
       --baseline-parallelism mp --parallelism mp-pipeline \
       --max-length 1024 --batch-size 1 --gradient-accumulation 16 --json runs/dual-mp-speed.json
 
-For training, the two configurations use matched synthetic batches, separate starts from the same backbone, warm-up and actual optimizer updates. Compare effective tokens/s, step time and per-device peak bytes. For generation, the paired benchmark fixes prompt and output lengths and separates first-token time from decoding. These are not quality measurements or a substitute for a run at the user's real batch and hardware settings.
+For training, the two configurations use matched synthetic batches, separate starts from the same backbone, warm-up and actual optimizer updates. Compare effective tokens/s, step time and per-device peak bytes. These are not quality measurements or a substitute for a run at the user's real batch and hardware settings.
 
 The Loop MP pipeline schedules prefix, suffix and the shared GPU0 head separately, with a two-microbatch decoder window. Either core and its gate stay on one GPU. Keep the architecture fixed on both sides to isolate pipeline performance. No speedup is assumed: device balance, interconnect and local kernels matter. Thirty-two layer executions (+33.3% versus Dense) is a schedule count, not a VRAM or runtime percentage. Tiny CPU tests cannot establish target GPU speed.

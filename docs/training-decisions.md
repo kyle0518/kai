@@ -51,18 +51,17 @@
 [Reasoning-QAT](https://arxiv.org/abs/2601.14888)研究了 PTQ 起點與蒸餾；[QUASAR](https://arxiv.org/abs/2608.13966)分析了浮點與離散空間的落差。這裡採用較省資源的**decoder 投影 fake quant＋末輪交叉熵**，不載入第二份教師。未實作其完整蒸餾或重建演算法。像 [E8-QAT](https://arxiv.org/abs/2610.27699) 的格點碼本不等於可直接給目標 CPU 使用的 GGUF，暫不做為出貨配方。
 
 1. `training.qat` 模擬 [GGML 固定版本的 Q4_0 參考量化](https://github.com/ggml-org/llama.cpp/blob/e2dd959dea2a65f86019e6e99ad0c593d58eded1/ggml/src/ggml-quants.c)：先轉 F16，以每列連續 32 個權重分組，取第一個絕對最大值的帶號值除以 −8，整數範圍 −8 至 7，儲存尺度為 F16。反向用直通梯度。
-2. 全量模式在每次前向模擬線性投影，反向用 STE；儲存未取整的 FP32 主權重，不儲存代理權重。部署讀取全量 Dense checkpoint，確認固定提示 logits 有限，再使用 [官方轉換器](https://github.com/ggml-org/llama.cpp/blob/e2dd959dea2a65f86019e6e99ad0c593d58eded1/conversion/qwen.py) 的 `--no-mtp` 轉文字 GGUF，最後用 `llama-quantize --pure --token-embedding-type Q8_0 --output-tensor-type Q8_0`。投影順序、硬體算術、不對齊矩陣與輸出頭仍可能造成差異，必須測真檔。
-3. `export.json` 是相容性記錄，不是品質結論。`bench-*.json` 分開量 prompt processing 與逐 token 生成，不是完整聊天延遲。在目標機用 `llama-cli` 重跑封存題並記錄首字、RSS 與吞吐；保留 Q8_0 和原始 checkpoint 供回退。
+2. 全量模式在每次前向模擬線性投影，反向用 STE；儲存未取整的 FP32 主權重，不儲存代理權重。用相同的評估設定比較 QAT 與父 checkpoint。
 
 ## 4. 架構與局部編輯的界線
 
-Loop 讓 L8–L11 與 L12–L15 各跑兩輪，使用各自的零起始閘門，共 32 次層運算，Dense 為 24 次。運算次數不等於延遲倍數。先看浮點訓練和未量化評估；RL 與標準量化匯出只接相容 Dense checkpoint。
+Loop 讓 L8–L11 與 L12–L15 各跑兩輪，使用各自的零起始閘門，共 32 次層運算，Dense 為 24 次。運算次數不等於延遲倍數。先看浮點訓練和未量化評估；RL 與 QAT只接相容 Dense checkpoint。
 
 [SLEA](https://arxiv.org/abs/2612.16371)強調多語編輯的正確性與局部性須分開量；[OR-Bench](https://arxiv.org/abs/2405.20947)提示正常問題遭誤拒需要獨立測量。用未見改寫與無關保留題做檢查，不以拒答總數下降作為唯一目標。針對單一業務事實或正常問題誤拒的修正，優先採可撤回的局部調整；不能把這種測試當成整體模型無副作用的證明。
 
 ## 5. 如何重現工程驗證
 
-安裝 README 的 CPU 套件後，從 repo 根目錄執行。測試使用合成資料並離線執行。Q4_0 原生數值檢查另需已建好的 Linux x86-64 llama.cpp（見 [CPU 部署](training-stages.zh-TW.md#cpu)）。
+安裝 README 的 CPU 套件後，從 repo 根目錄執行。測試使用合成資料並離線執行。Q4_0 原生數值檢查另需已建好的 Linux x86-64 llama.cpp。
 
 ```bash
 python3 -m unittest tests.test_prepare_stage tests.test_prepare_sft tests.test_rl tests.test_full tests.test_dual_loop

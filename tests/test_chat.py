@@ -12,7 +12,7 @@ from evaluation.benchmarks.chat import CHAT_STYLE, DIMENSIONS, DIALOGUES, exampl
 from evaluation.grading import candidates
 from evaluation.report import report
 from evaluation.review import interactive, review_queue
-from evaluation.runner import execute, parse_args, preview
+from evaluation.suite import execute, parse_args, preview
 
 
 class ChatTests(unittest.TestCase):

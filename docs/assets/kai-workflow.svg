@@ -1,11 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="840" height="100" viewBox="0 0 840 100" role="img" aria-labelledby="title desc">
-  <title id="title">KAI training workflow</title><desc id="desc">Prepare books or conversations, train a Qwen3.5 text model, then prepare it for quantized deployment.</desc>
+  <title id="title">KAI training workflow</title><desc id="desc">Prepare books or conversations, train a Qwen3.5 text model, then compare it with the original model.</desc>
   <rect x="1" y="1" width="838" height="98" rx="12" fill="#122725" stroke="#28443e"/>
   <g font-family="system-ui, sans-serif" fill="#b8e3d1" font-weight="600" font-size="12" letter-spacing="1.25">
-    <text x="28" y="31">01 · PREPARE</text><text x="313" y="31">02 · TRAIN</text><text x="601" y="31">03 · DEPLOY</text>
+    <text x="28" y="31">01 · PREPARE</text><text x="313" y="31">02 · TRAIN</text><text x="601" y="31">03 · EVALUATE</text>
   </g>
   <g font-family="system-ui, sans-serif" fill="#f5f5ea" font-weight="600" font-size="20">
-    <text x="28" y="66">TXT / JSONL</text><text x="313" y="66">Qwen3.5-2B</text><text x="601" y="66">Quantized deployment</text>
+    <text x="28" y="66">TXT / JSONL</text><text x="313" y="66">Qwen3.5-2B</text><text x="601" y="66">Compare checkpoints</text>
   </g>
   <g fill="none" stroke="#79a99b" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
     <path d="M224 51h48m-7-6 7 6-7 6"/><path d="M510 51h48m-7-6 7 6-7 6"/>

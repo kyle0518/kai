@@ -71,18 +71,13 @@ D="$PWD/work"
   --max-length 2048 --epochs 1
 ```
 
-<a id="cpu"></a>
-## 05 · 評估與量化部署
+## 05 · 評估訓練成果
 
-先完成訓練，再決定量化配方與部署格式。下例是目前的 GGUF／llama.cpp 路徑，不是啟動訓練的必要條件。
+用[同一組題目與解碼設定](stages/04-evaluation.zh-TW.md)比較原始模型與訓練後的 checkpoint。
 
 ```bash
 ./kai eval --device cuda --full-run "$D/runs/sft" --output "$D/runs/eval-sft"
-# 在備妥指定版本 llama.cpp、轉換所需 Python 套件與 CPU 工具的環境中：
-./kai export --full-run "$D/runs/sft" --llama-dir /path/to/llama.cpp --output "$D/runs/gguf" --bench
 ```
-
-QAT 與父權重應用**同一量化配方**匯出並比較。這些 CPU 工具不是 GPU 訓練的必要條件。RL、QAT 與標準 GGUF 匯出需使用相容的 Dense checkpoint，不套用實驗性殘差或 PLE。
 
 <a id="loop"></a>
 ## Dense 與 Loop
