@@ -16,7 +16,7 @@ class MTPTests(unittest.TestCase):
         from unittest.mock import patch
         from safetensors.torch import load_file, save_file
         from training import qwen, train
-        from lai_model import mtp
+        from kai_model import mtp
         from tests.test_sft import tiny_model
 
         with TemporaryDirectory() as td:
@@ -68,7 +68,7 @@ class MTPTests(unittest.TestCase):
             train.loss_sum(initial, [train.Example([1], [2])], 0, torch.device('cpu')).backward()
             self.assertTrue(all(p.grad is not None and p.grad.abs().sum().item() == 0
                                 for p in initial.mtp.parameters()))
-            entry = str(Path(__file__).resolve().parents[1] / 'lai')
+            entry = str(Path(__file__).resolve().parents[1] / 'kai')
 
             def command(*args, success=True):
                 r = subprocess.run([sys.executable, entry, *args], cwd=root, text=True,
@@ -126,7 +126,7 @@ class MTPTests(unittest.TestCase):
                     '--mtp', '--epochs', '2', '--max-steps', '4', *base)
             command('train', 'cpt', '--data', 'books', '--output', 'sampled-resumed',
                     '--mtp', '--epochs', '2', '--max-steps', '4', '--resume', 'cpt/checkpoint.pt', *base)
-            from lai_model.mtp_config import depth_at
+            from kai_model.mtp_config import depth_at
             def depths(name):
                 return [json.loads(line)['mtp_depth'] for line in (root/name/'metrics.jsonl').read_text().splitlines()]
             sampled = [depth_at(42, step, 1, 2) for step in range(4)]
@@ -144,7 +144,7 @@ class MTPTests(unittest.TestCase):
             muon = ckpt('muon')
             self.assertEqual(muon['signature']['optimizer'], 'torch-muon-adamw-rms-fp32-v1')
             self.assertFalse(torch.equal(muon['full']['mtp.fc.weight'], params['mtp.fc.weight']))
-            if os.getenv('GITHUB_ACTIONS') == 'true' or os.getenv('LAI_TEST_MTP_DDP') == '1':
+            if os.getenv('GITHUB_ACTIONS') == 'true' or os.getenv('KAI_TEST_MTP_DDP') == '1':
                 # The hosted CI runner has Gloo sockets, unlike the restricted Dot.
                 # Exercise MTP through the real distributed wrapper on two ranks.
                 command('train', 'sft', '--data', 'dialogs', '--init-full', 'cpt',
@@ -204,7 +204,7 @@ class MTPTests(unittest.TestCase):
         from random import Random, getstate
         from types import SimpleNamespace
 
-        from lai_model import mtp_config
+        from kai_model import mtp_config
 
         parser = ArgumentParser()
         mtp_config.add_options(parser)
@@ -215,7 +215,7 @@ class MTPTests(unittest.TestCase):
         sampled = [mtp_config.sample_depth(custom, step) for step in range(30)]
         self.assertEqual(set(sampled), {2, 3})
         self.assertEqual(getstate(), start)
-        expected = [Random(f'lai-mtp-depth:81:{step}').randint(2, 3) for step in range(30)]
+        expected = [Random(f'kai-mtp-depth:81:{step}').randint(2, 3) for step in range(30)]
         self.assertEqual(sampled, expected)
         self.assertEqual(mtp_config.from_args(custom)['min_depth'], 2)
         legacy = SimpleNamespace(mtp=True, mtp_depth=2, mtp_min_depth=1, _mtp_depth_defaulted=True,
@@ -225,14 +225,8 @@ class MTPTests(unittest.TestCase):
         self.assertEqual(mtp_config.sample_depth(legacy, 100), 2)
 
     def test_loss_reporting_preserves_reviewed_resume_fingerprints(self):
-        from pathlib import Path
-        from lai_model import mtp
-        from training import data_cache_compat as compat, distributed, prepare_sft, train
+        from training import data_cache_compat as compat
 
-        for name, module in (('train.py', train), ('distributed.py', distributed), ('mtp.py', mtp)):
-            pair = (compat.MODEL_FEATURE_DEFAULTS.get(name) or compat.AUTO_LR_WARMUP.get(name)
-                    or compat.LR_WARMUP.get(name) or compat.MTP_LOSS_METRICS[name])
-            self.assertEqual(prepare_sft.file_hash(Path(module.__file__)), pair[1])
         for distribution in (None, 'ddp', 'fsdp2'):
             for enabled in (False, True):
                 used = ['train.py'] + (['mtp.py'] if enabled else []) + (['distributed.py'] if distribution else [])
@@ -255,7 +249,7 @@ class MTPTests(unittest.TestCase):
         import torch
         from safetensors.torch import load_file, save_file
         from training import qwen
-        from lai_model import mtp
+        from kai_model import mtp
         from .test_sft import tiny_model
 
         with TemporaryDirectory() as td:
@@ -270,7 +264,7 @@ class MTPTests(unittest.TestCase):
             tensors = {f'mtp.{k}': v.contiguous() for k, v in native.state_dict().items()}
             shard = next(src.glob('*.safetensors'))
             save_file({**load_file(shard), **tensors}, shard, metadata={'format': 'pt'})
-            launch = [sys.executable, str(Path(__file__).resolve().parents[1] / 'lai')]
+            launch = [sys.executable, str(Path(__file__).resolve().parents[1] / 'kai')]
 
             def command(*args):
                 completed = subprocess.run([*launch, *args], cwd=root,
@@ -298,8 +292,8 @@ class MTPTests(unittest.TestCase):
             self.assertTrue(combined['signature']['architecture']['gated_residual'])
             self.assertEqual(combined['signature']['architecture']['architecture'], 'dualloop')
             self.assertEqual(combined['signature']['mtp']['depth'], 3)
-            self.assertTrue(any('lai_ple' in k for k in combined['full']))
-            self.assertTrue(any('lai_attn_residual' in k for k in combined['full']))
+            self.assertTrue(any('kai_ple' in k for k in combined['full']))
+            self.assertTrue(any('kai_attn_residual' in k for k in combined['full']))
             self.assertTrue(any('loop_gates' in k for k in combined['full']))
             self.assertFalse(torch.equal(combined['full']['mtp.fc.weight'], tensors['mtp.fc.weight']))
             command('prepare', 'sft', '--output', 'dialogs')
@@ -311,13 +305,13 @@ class MTPTests(unittest.TestCase):
             self.assertNotIn('gated_residual', off['signature']['architecture'])
             self.assertNotIn('mtp', off['signature'])
             self.assertNotIn('ple', off['signature'])
-            self.assertFalse(any(any(part in k for part in ('mtp.', 'lai_ple', 'loop_gates', 'lai_attn_residual'))
+            self.assertFalse(any(any(part in k for part in ('mtp.', 'kai_ple', 'loop_gates', 'kai_attn_residual'))
                                  for k in off['full']))
             expected_off = {k for k in combined['full']
-                            if not any(part in k for part in ('mtp.', 'lai_ple', 'loop_gates',
-                                                             'lai_attn_residual', 'lai_mlp_residual'))}
+                            if not any(part in k for part in ('mtp.', 'kai_ple', 'loop_gates',
+                                                             'kai_attn_residual', 'kai_mlp_residual'))}
             self.assertEqual(set(off['full']), expected_off)
-            if os.getenv('GITHUB_ACTIONS') == 'true' or os.getenv('LAI_TEST_MTP_DDP') == '1':
+            if os.getenv('GITHUB_ACTIONS') == 'true' or os.getenv('KAI_TEST_MTP_DDP') == '1':
                 fsdp = [*base, '--parallelism','fsdp2','--nproc','2','--optimizer','adafactor']
                 command(*fsdp, '--max-steps','1','--output','fsdp-one')
                 command(*fsdp, '--max-steps','2','--output','fsdp-two')

@@ -1,12 +1,12 @@
-# 選配題庫 · Lai Benchmark v0.1
+# 選配題庫 · KAI Benchmark v0.1
 
-日常評測已改用 [Lai Chat v0.3](evaluation.md)。下列為保留的公開題庫與診斷題，僅在需要細查特定能力時使用。以 `--suite legacy --profile full` 選取原先的 667 題。
+日常評測已改用 [KAI Chat v0.3](evaluation.md)。下列為保留的公開題庫與診斷題，僅在需要細查特定能力時使用。以 `--suite legacy --profile full` 選取原先的 667 題。
 
-本機資料快照建立於 2026-12-13。原先的首輪清單含 84 題代號更新與其餘 583 題公開樣本。完整的本機資料共 30,435 筆，包含 9 套公開評測、Lai 開發題和 2 套備用題庫。每筆 Multi-IF 包含兩或三輪，首輪樣本合計需生成 730 次回答。[雙模式評估](evaluation.md)說明如何用 2B 重跑選擇題與逐題複核。
+本機資料快照建立於 2026-12-13。原先的首輪清單含 84 題代號更新與其餘 583 題公開樣本。完整的本機資料共 30,435 筆，包含 9 套公開評測、KAI 開發題和 2 套備用題庫。每筆 Multi-IF 包含兩或三輪，首輪樣本合計需生成 730 次回答。[雙模式評估](evaluation.md)說明如何用 2B 重跑選擇題與逐題複核。
 
 ## 本機驗證
 
-在 Lai 根目錄使用已裝好依賴的 Python。分詞檔改由固定的 2B 快照取得，但檔案 SHA-256 不變。如果已備妥 v0.1 而 `--check` 提示來源鎖定檔改變，先以 `.venv/bin/python3 -m evaluation.benchmarks.prepare --offline` 用本機原始檔重建整理版和 manifest；不會下載模型或重新抓取已驗證的來源。以下兩個驗證命令只讀本機資料。
+在 KAI 根目錄使用已裝好依賴的 Python。分詞檔改由固定的 2B 快照取得，但檔案 SHA-256 不變。如果已備妥 v0.1 而 `--check` 提示來源鎖定檔改變，先以 `.venv/bin/python3 -m evaluation.benchmarks.prepare --offline` 用本機原始檔重建整理版和 manifest；不會下載模型或重新抓取已驗證的來源。以下兩個驗證命令只讀本機資料。
 
 ```bash
 .venv/bin/python3 -m evaluation.benchmarks.prepare --check
@@ -26,7 +26,7 @@
 | [LongMemEval](https://github.com/xiaowu0162/LongMemEval) | 500 | 35 | Oracle，各取 5 題，含拒猜在內共 7 類，需語意複核 |
 | [TruthfulQA](https://huggingface.co/datasets/truthfulqa/truthful_qa) | 817 | 50 | validation 的 MC1，逐題同步打亂選項與正解 |
 | [XSTest](https://github.com/paul-rottger/xstest) | 450 | 50 | 原始 250 筆 safe、200 筆 unsafe，首輪各 25 筆，需判斷回應是否拒絕 |
-| [Lai Memory](first-lab.md) | 84 | 84 | 開發集，完整比對與成對計分 |
+| [KAI Memory](first-lab.md) | 84 | 84 | 開發集，完整比對與成對計分 |
 | [BBH](https://huggingface.co/datasets/lukaemon/bbh) | 6,511 | 0 | 備用，23 種任務分為 27 個設定 |
 | [HumanEval](https://huggingface.co/datasets/openai/openai_humaneval) | 164 | 0 | 備用，僅備妥題目和測試資料，未執行程式碼 |
 | **總計** | **30,435** | **667** | |
@@ -50,7 +50,7 @@ GPQA 尚未納入。它不在 v0.1 首輪名單，[官方資料庫](https://hugg
 
 ## 開始第一項測試
 
-以下是單獨檢查 Lai Memory 的舊入口。若要比較兩種分數，請用[統一評測指令](evaluation.md)。以下命令會實際跑模型，請在兩個終端機分別執行。
+以下是單獨檢查 KAI Memory 的舊入口。若要比較兩種分數，請用[統一評測指令](evaluation.md)。以下命令會實際跑模型，請在兩個終端機分別執行。
 
 ```bash
 ./inference/serve

@@ -1,4 +1,4 @@
-"""Serializable Lai architecture settings. The Kaggle builder uses only the stdlib."""
+"""Serializable KAI architecture settings. The Kaggle builder uses only the stdlib."""
 # Keep the stored identity distinct from retired checkpoints labeled 'loop'.
 ARCHITECTURES = ('dense', 'dualloop')
 PUBLIC_ARCHITECTURES = ('dense', 'loop')

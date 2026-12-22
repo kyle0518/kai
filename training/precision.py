@@ -135,7 +135,7 @@ def runtime(torch, args, device, hardware, *, group=None):
                           'convolution': tf32_allowed and conv.fp32_precision == 'tf32'})
     if group is None or group.rank == 0:
         flags = hardware['tf32']
-        print(f'Lai | {LABELS[mode]} | TF32 matmul: {"on" if flags["matmul"] else "off"}, '
+        print(f'KAI | {LABELS[mode]} | TF32 matmul: {"on" if flags["matmul"] else "off"}, '
               f'convolution: {"on" if flags["convolution"] else "off"}', file=sys.stderr, flush=True)
         if not caps.bf16:
             print('Warning: ' + BF16_WARNING, file=sys.stderr, flush=True)

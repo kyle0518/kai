@@ -1,5 +1,5 @@
-"""Public opt-in switches for the Lai model; checkpoint identities stay internal."""
-from lai_model.architecture_config import RECURRENT, public_architecture
+"""Public opt-in switches for the KAI model; checkpoint identities stay internal."""
+from kai_model.architecture_config import RECURRENT, public_architecture
 
 
 def add_loop_option(parser, *, baseline=False, help=None):

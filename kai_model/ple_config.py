@@ -1,4 +1,4 @@
-"""Portable training-only index for Lai's shared exact bigram and trigram tables."""
+"""Portable training-only index for KAI's shared exact bigram and trigram tables."""
 from collections import Counter
 from hashlib import sha256
 from heapq import nsmallest
@@ -36,7 +36,7 @@ def layers(selected, version=VERSION):
 
 def add_options(parser):
     parser.add_argument('--ple', action='store_true',
-                        help='add Lai exact bigram/trigram embeddings and gated PLE for full CPT/SFT')
+                        help='add KAI exact bigram/trigram embeddings and gated PLE for full CPT/SFT')
     parser.add_argument('--ple-groups', default=None,
                         help='one-based groups receiving PLE after the first DeltaNet (default: 1,3,5)')
 
@@ -76,7 +76,7 @@ def build(rows, tokenizer, selected):
 def metadata(index):
     if (not isinstance(index, dict) or set(index) != {'version', 'groups', 'excluded', 'bigram', 'trigram'}
             or type(index['version']) is not int or index['version'] not in ROWS_BY_VERSION):
-        raise ValueError('Invalid Lai PLE checkpoint index')
+        raise ValueError('Invalid KAI PLE checkpoint index')
     selected = groups(index['groups'])
     rows = ROWS_BY_VERSION[index['version']]
     for name, bits, limit in (('excluded', TOKEN_BITS, TOKEN_LIMIT),
@@ -85,7 +85,7 @@ def metadata(index):
         if (not isinstance(seq, list) or len(seq) > limit
                 or any(type(x) is not int or not 0 <= x < (1 << bits) for x in seq)
                 or seq != sorted(set(seq))):
-            raise ValueError(f'Invalid Lai PLE checkpoint {name} keys')
+            raise ValueError(f'Invalid KAI PLE checkpoint {name} keys')
     digest = sha256(json.dumps(index, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     return dict(version=index['version'], groups=list(selected), layers=list(layers(selected, index['version'])), rows_per_order=rows,
                 width_per_order=WIDTH, bigram_keys=len(index['bigram']), trigram_keys=len(index['trigram']),
@@ -96,7 +96,7 @@ def from_checkpoint(state):
     index = state.get('ple_index')
     configured = state['signature'].get('ple')
     if (index is None) != (configured is None) or (index is not None and metadata(index) != configured):
-        raise ValueError('Lai PLE checkpoint index and signature disagree')
+        raise ValueError('KAI PLE checkpoint index and signature disagree')
     return index
 
 

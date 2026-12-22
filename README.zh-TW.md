@@ -1,12 +1,12 @@
-# Lai
+# KAI
 
 **用你自己的資料，把語言模型調成台灣繁體中文。**
 
 [English](README.md) · **繁體中文** · [快速上手](#快速上手) · [常用參數](#常用參數) · [操作指南](#詳細指南) · [模型開關](#model-switches)
 
-Lai 以 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B)的文字主幹為起點。用文章做正文續訓（CPT），用審閱過的對話做微調（SFT），再和原始模型比較。規劃與訓練預設走原版 Dense 主幹；加上 `--loop` 才開 [Loop](#loop)，兩種都更新完整文字主幹的權重。這裡提供工具，不附 Lai 成品權重或語料。
+KAI 以 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B)的文字主幹為起點。用文章做正文續訓（CPT），用審閱過的對話做微調（SFT），再和原始模型比較。規劃與訓練預設走原版 Dense 主幹；加上 `--loop` 才開 [Loop](#loop)，兩種都更新完整文字主幹的權重。這裡提供工具，不附 KAI 成品權重或語料。
 
-![Lai 流程：備料、訓練、評估與部署](docs/assets/lai-workflow.svg)
+![KAI 流程：備料、訓練、評估與部署](docs/assets/kai-workflow.svg)
 
 ## 快速上手
 
@@ -20,22 +20,22 @@ export PATH="$HOME/.local/bin:$PATH"
 ```
 
 ```bash
-git clone https://github.com/kyle0518/kai.git lai
-cd lai
+git clone https://github.com/kyle0518/kai.git
+cd kai
 ```
 
 **安裝二選一：**有 causal-conv1d wheel 就走 A（也可[先編譯](#build-causal-wheel)）；沒有 wheel、想直接安裝就走 B。
 
 #### A. 用預編譯 wheel 安裝
 
-已有 wheel 就跳過編譯，直接指定檔案路徑，不是資料夾。Lai 匯出的 wheel 就算被改名、放在唯讀目錄也能用；安裝程式會從檔內確認相容性，再用暫存檔安裝。有對應的 JSON 就和 wheel 放在一起，以便驗證校驗碼。只在發行檔名標示相容性的上游官方 wheel，仍須保留原名。
+已有 wheel 就跳過編譯，直接指定檔案路徑，不是資料夾。KAI 匯出的 wheel 就算被改名、放在唯讀目錄也能用；安裝程式會從檔內確認相容性，再用暫存檔安裝。有對應的 JSON 就和 wheel 放在一起，以便驗證校驗碼。只在發行檔名標示相容性的上游官方 wheel，仍須保留原名。
 
 ```bash
 bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
 <a id="build-causal-wheel"></a>
-**還沒有 wheel、想先編譯：**在編譯機的 Lai 目錄，啟用與訓練機相符的 Python 和 CUDA PyTorch，並備妥相容的 `nvcc` 與 C++ 編譯器。不用先跑完整 Lai 安裝。
+**還沒有 wheel、想先編譯：**在編譯機的 KAI 目錄，啟用與訓練機相符的 Python 和 CUDA PyTorch，並備妥相容的 `nvcc` 與 C++ 編譯器。不用先跑完整 KAI 安裝。
 
 ```bash
 python -m training.build_causal_conv1d_wheel --output wheelhouse
@@ -54,10 +54,10 @@ bash training/setup-uv.sh
 #### 安裝後檢查
 
 ```bash
-source .venv/bin/activate && ./lai doctor
+source .venv/bin/activate && ./kai doctor
 ```
 
-看到 `GPU environment checks passed` 再繼續。若要驗證 Gated DeltaNet 加速核心也能實際運作，用 `./lai doctor --require-gdn-kernels`。換終端機後只需重新啟用 `.venv`，不用重裝。
+看到 `GPU environment checks passed` 再繼續。若要驗證 Gated DeltaNet 加速核心也能實際運作，用 `./kai doctor --require-gdn-kernels`。換終端機後只需重新啟用 `.venv`，不用重裝。
 
 #### 選用：備份訓練進度與記錄指標
 
@@ -82,8 +82,8 @@ export WANDB_PROJECT=YOUR_PROJECT
 從至少兩個不同來源的 UTF-8 文章或書籍開始，每篇一個檔名不重複的 `.txt`。把下面的路徑換成放原文的資料夾：
 
 ```bash
-./lai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl --preview
-./lai prepare cpt --input data/corpus.jsonl --output data/cpt --preview
+./kai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl --preview
+./kai prepare cpt --input data/corpus.jsonl --output data/cpt --preview
 ```
 
 `clean --preview` 看原文清掉了什麼；`prepare --preview` 分開顯示訓練集與驗證集的樣本。重跑要覆蓋產物才加 `--overwrite`；只檢查既有產物用 `--check`。已有 JSONL 可以跳過 `clean`，格式見[資料準備指南](docs/data-formats.zh-TW.md)。
@@ -96,7 +96,7 @@ export WANDB_PROJECT=YOUR_PROJECT
 執行 **Recommended usage** 下方的指令。`plan` 讀取可見 GPU 的剩餘顯存，預設用固定版 Qwen3.5-2B 指令模型的原版 Dense 主幹。加 `--loop` 才會用 Loop 規劃。它不啟動正式訓練；比較顯卡配置時會用合成資料做短測。若有已備好的訓練資料，會按實際監督 token 數，估算各已通過短測配置的訓練時間。
 
 ```bash
-./lai plan cpt --data data/cpt
+./kai plan cpt --data data/cpt
 ```
 
 | 參數 | 什麼時候用 |
@@ -120,7 +120,7 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 如果要略過規劃，直接指定訓練設定即可。輸出目錄可以重複使用：
 
 ```bash
-./lai train cpt --model Qwen/Qwen3.5-2B --loop \
+./kai train cpt --model Qwen/Qwen3.5-2B --loop \
   --data data/cpt --output runs/cpt-01 --optimizer adafactor \
   --max-length 1024 --mixed-precision auto
 ```
@@ -147,7 +147,7 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 <a id="model-switches"></a>
 ## 四個新增的改進
 
-Lai 在 Qwen3.5 文字主幹上加了四項改進。把想用的參數加到 `./lai plan` 或 `./lai train`，也可以一起使用。
+KAI 在 Qwen3.5 文字主幹上加了四項改進。把想用的參數加到 `./kai plan` 或 `./kai train`，也可以一起使用。
 
 | 改進 | 做什麼 | 開啟參數 |
 | --- | --- | --- |
@@ -160,18 +160,18 @@ Lai 在 Qwen3.5 文字主幹上加了四項改進。把想用的參數加到 `./
 
 ```bash
 # 訓練：四項全開，測一次完整權重更新的時間與有效 TPS
-./lai bench-train --model Qwen/Qwen3.5-2B --device cuda \
+./kai bench-train --model Qwen/Qwen3.5-2B --device cuda \
   --loop --ple --gated-residual --mtp \
   --max-length 128 --gradient-accumulation 2 --warmup 1 --repeats 3
 
 # 推論：開啟支援生成的三項功能，測實際逐 token 生成的 TPS
-./lai bench-generate --model Qwen/Qwen3.5-2B --device cuda \
+./kai bench-generate --model Qwen/Qwen3.5-2B --device cuda \
   --loop --ple --gated-residual --lengths 128 512 --new-tokens 64 --repeats 3
 ```
 
 訓練用相同的合成批次，報告每步時間與有效監督 token/s 的百分比變化。[生成測速](docs/forward-speed.zh-TW.md)則比較總生成時間、整體 TPS 和解碼 TPS。Dense 和 Loop 都能用生成快取執行 PLE；加 `--mtp` 可測單序列的草稿驗證。
 
-想看各項功能接在模型的哪裡，從[前向流程](lai_model/forward.py)或[程式碼地圖](docs/codebase.zh-TW.md)開始。
+想看各項功能接在模型的哪裡，從[前向流程](kai_model/forward.py)或[程式碼地圖](docs/codebase.zh-TW.md)開始。
 
 <a id="操作指南"></a>
 

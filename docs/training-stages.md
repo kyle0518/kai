@@ -4,7 +4,7 @@
 
 Run these commands from the checkout. Keep data and training outputs on persistent storage.
 
-For a fresh run, use the command from `./lai plan` or pass `--model` directly. The recommended start is the Qwen3.5-2B instruction model. Lai automatically pins both built-in Qwen3.5-2B models (Instruct and Base), so omit `--revision` unless you want another revision. Other Hub models require a commit, tag or branch that Lai resolves to a commit. For local weights, Lai records the path and file hashes. `--resume` and `--init-full` recover the recorded model identity and reject a different model or revision. A movable branch name in an old record is not evidence of the original commit.
+For a fresh run, use the command from `./kai plan` or pass `--model` directly. The recommended start is the Qwen3.5-2B instruction model. KAI automatically pins both built-in Qwen3.5-2B models (Instruct and Base), so omit `--revision` unless you want another revision. Other Hub models require a commit, tag or branch that KAI resolves to a commit. For local weights, KAI records the path and file hashes. `--resume` and `--init-full` recover the recorded model identity and reject a different model or revision. A movable branch name in an old record is not evidence of the original commit.
 
 <a id="cpt"></a>
 ## 01 · Continued pretraining (CPT): Taiwan Traditional Chinese text
@@ -13,9 +13,9 @@ For a fresh run, use the command from `./lai plan` or pass `--model` directly. T
 
 ```bash
 D="$PWD/work"
-./lai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
-./lai prepare cpt --input data/books.jsonl --output data/cpt
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output "$D/runs/cpt" \
+./kai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
+./kai prepare cpt --input data/books.jsonl --output data/cpt
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output "$D/runs/cpt" \
   --epochs 1
 ```
 
@@ -32,8 +32,8 @@ D="$PWD/work"
 
 ```bash
 D="$PWD/work"
-./lai prepare sft --input "$D/private/dialogues.jsonl" --reviewed --output "$D/data/sft"
-./lai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft" \
+./kai prepare sft --input "$D/private/dialogues.jsonl" --reviewed --output "$D/data/sft"
+./kai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft" \
   --max-length 2048 --epochs 1
 ```
 
@@ -41,14 +41,14 @@ D="$PWD/work"
 
 **Run a direct-SFT baseline first.** Omit `--init-full`, pass `--model Qwen/Qwen3.5-2B`, and choose a different output directory. With the same data and budget, keep the simpler path if adding CPT does not help.
 
-**Resuming a stage is not the same as starting another stage.** Keep the Lai revision, base model, split, architecture, hyperparameters and parent model fixed. If the output directory already exists, the Lai CLI saves the resumed session to a fresh `resume-NNNN/` child without overwriting it. Pass the previous `checkpoint.pt`, not the run directory. A step cap is **absolute**. If you have completed one epoch, increase `--epochs` before resuming. For example:
+**Resuming a stage is not the same as starting another stage.** Keep the KAI revision, base model, split, architecture, hyperparameters and parent model fixed. If the output directory already exists, the KAI CLI saves the resumed session to a fresh `resume-NNNN/` child without overwriting it. Pass the previous `checkpoint.pt`, not the run directory. A step cap is **absolute**. If you have completed one epoch, increase `--epochs` before resuming. For example:
 
 ```bash
-./lai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft-resumed" \
+./kai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft-resumed" \
   --resume "$D/runs/sft/checkpoint.pt" --max-length 2048 --epochs 2
 ```
 
-Keep `run.json`, `summary.json`, `metrics.jsonl` and `checkpoint.pt`. A checkpoint from an older Lai revision may be rejected because its source signature differs. Use the original checkout to finish that stage. A full 2B checkpoint is approximately 7 GiB. Atomic replacement may require room for two copies, in addition to the model cache.
+Keep `run.json`, `summary.json`, `metrics.jsonl` and `checkpoint.pt`. A checkpoint from an older KAI revision may be rejected because its source signature differs. Use the original checkout to finish that stage. A full 2B checkpoint is approximately 7 GiB. Atomic replacement may require room for two copies, in addition to the model cache.
 
 <a id="rl"></a>
 ## 03 · Reinforcement learning (RL): reward verifiable answers
@@ -56,8 +56,8 @@ Keep `run.json`, `summary.json`, `metrics.jsonl` and `checkpoint.pt`. A checkpoi
 Use `prompt` and `answer` on each line, and group related questions by `family_id`. Start from a finished SFT run:
 
 ```bash
-./lai prepare rl --input "$D/private/rl.jsonl" --output "$D/data/rl"
-./lai train rl --data "$D/data/rl" --init-full "$D/runs/sft" --output "$D/runs/rl" --max-steps 20
+./kai prepare rl --input "$D/private/rl.jsonl" --output "$D/data/rl"
+./kai train rl --data "$D/data/rl" --init-full "$D/runs/sft" --output "$D/runs/rl" --max-steps 20
 ```
 
 A sampling group with all correct or all incorrect answers does not produce an update. A `no_signal` run is not completed training. Judge gains on unseen questions compared with SFT, not by training reward alone.
@@ -68,7 +68,7 @@ A sampling group with all correct or all incorrect answers does not produce an u
 Use the reviewed SFT split and the same 2,048-token limit. This example starts from SFT. To start from RL, select its completed run directory instead:
 
 ```bash
-./lai train qat --data "$D/data/sft" --init-full "$D/runs/sft" --output "$D/runs/qat" \
+./kai train qat --data "$D/data/sft" --init-full "$D/runs/sft" --output "$D/runs/qat" \
   --max-length 2048 --epochs 1
 ```
 
@@ -78,9 +78,9 @@ Use the reviewed SFT split and the same 2,048-token limit. This example starts f
 Train first, then choose the quantization recipe and deployment format. The commands below show the current GGUF/llama.cpp path; they are not prerequisites for training.
 
 ```bash
-./lai eval --device cuda --full-run "$D/runs/sft" --output "$D/runs/eval-sft"
+./kai eval --device cuda --full-run "$D/runs/sft" --output "$D/runs/eval-sft"
 # Run the export with the pinned llama.cpp, Python converter dependencies and CPU tools.
-./lai export --full-run "$D/runs/sft" --llama-dir /path/to/llama.cpp --output "$D/runs/gguf" --bench
+./kai export --full-run "$D/runs/sft" --llama-dir /path/to/llama.cpp --output "$D/runs/gguf" --bench
 ```
 
 Export the QAT and parent checkpoints using **the same quantization recipe**. See [paired evaluation and CPU acceptance](stages/04-evaluation.md) and the [llama.cpp build guide](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md). These CPU tools are not required for GPU training. RL, QAT and stock GGUF export require a compatible Dense checkpoint without experimental residual/PLE changes.

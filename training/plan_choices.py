@@ -1,4 +1,4 @@
-"""Deterministic policy for the dimensions that Lai can choose before training."""
+"""Deterministic policy for the dimensions that KAI can choose before training."""
 from dataclasses import dataclass
 
 CONTEXT_TARGET = 2048

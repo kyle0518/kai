@@ -11,7 +11,7 @@ def wrap(model, device, group, dtype, offload):
     if offload:
         options['offload_policy'] = CPUOffloadPolicy()
     decoder = model.model
-    decoder._lai_fsdp_device = device
+    decoder._kai_fsdp_device = device
     for layer in decoder.layers:
         fully_shard(layer, **options)
     # The root owns the tied token embedding and LM head. Never shard
@@ -19,9 +19,9 @@ def wrap(model, device, group, dtype, offload):
     fully_shard(model, **options)
     if model.config.tie_word_embeddings and model.lm_head.weight is not decoder.embed_tokens.weight:
         raise RuntimeError('FSDP2 lost Qwen input/output weight tying')
-    model._lai_fsdp2 = True
+    model._kai_fsdp2 = True
     # The FSDP2 mixed precision policy already casts gathered parameters.
-    model._lai_amp = None
+    model._kai_amp = None
     return model
 
 
@@ -49,7 +49,7 @@ def restore_state(model, optimizer, state, lead):
             t.dtype != saved[name].dtype or t.shape != saved[name].shape
             for name, t in parameters.items()):
         raise ValueError('FSDP2 resume parameters do not match')
-    # Portable Lai weights store tied parameters once. DCP's model state dict
+    # Portable KAI weights store tied parameters once. DCP's model state dict
     # includes each alias; restore all of them without requiring model buffers.
     keys = {id(param): name for name, param in parameters.items()}
     aliases = {name: saved[keys[id(param)]] for name, param in model.named_parameters(remove_duplicate=False)}

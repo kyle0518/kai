@@ -340,7 +340,7 @@ def verify(folder, *, jobs=None, progress=False):
 def prepare(args, *, progress=False):
     out = args.output
     overwrite = getattr(args, 'overwrite', False)
-    schema = 'lai-chat-sft-v1'
+    schema = 'kai-chat-sft-v1'
     files = {'manifest.json', 'train.jsonl', 'validation.jsonl', 'candidates.jsonl'}
     paths = args.input or ([args.tw_instruct] if args.tw_instruct else [SEED])
     protected = [*paths]
@@ -401,7 +401,7 @@ def main(argv=None):
     mode.add_argument('--tw-instruct', type=Path, help='pinned sample_500k.jsonl, candidate review only')
     mode.add_argument('--check', action='store_true', help='verify an existing output')
     p.add_argument('--output', type=Path, default=DEFAULT_OUTPUT)
-    p.add_argument('--overwrite', action='store_true', help='replace an existing Lai dialogue split')
+    p.add_argument('--overwrite', action='store_true', help='replace an existing KAI dialogue split')
     p.add_argument('--accept-cc-by-nc-sa-4.0', dest='accept_tw', action='store_true')
     p.add_argument('--reviewed', action='store_true', help='--input rows were reviewed for safety and quality')
     p.add_argument('--sample-size', type=int, help='sample this many raw rows per file before filtering')

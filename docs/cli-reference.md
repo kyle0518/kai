@@ -1,11 +1,11 @@
-# Lai command reference
+# KAI command reference
 
 [Home](../README.md) · **English** · [繁體中文](cli-reference.zh-TW.md)
 
-These tables cover commonly used options. Use `./lai --help`, `./lai plan --help`, or `./lai train cpt --help` for the full list and current defaults.
+These tables cover commonly used options. Use `./kai --help`, `./kai plan --help`, or `./kai train cpt --help` for the full list and current defaults.
 
 <a id="plan"></a>
-## Plan: `./lai plan`
+## Plan: `./kai plan`
 
 The planner picks a layout for the available GPUs and respects an explicit optimizer, precision, context length, or parallelism mode. See [single-GPU, multi-GPU, and synthetic trials](multi-gpu.md#plan-before-training).
 
@@ -37,25 +37,25 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `-h` / `--help` | Off | Show help without probing GPUs. |
 
 <a id="train"></a>
-## Train: `./lai train`
+## Train: `./kai train`
 
-In Jupyter, `!./lai plan …` updates a single progress line while the plan runs and clears it when the recommendation is ready. If your notebook frontend does not support inline shell updates, call `training.cli.main([...])` with the kernel's Python or use the checkout's separate environment from a Python cell:
+In Jupyter, `!./kai plan …` updates a single progress line while the plan runs and clears it when the recommendation is ready. If your notebook frontend does not support inline shell updates, call `training.cli.main([...])` with the kernel's Python or use the checkout's separate environment from a Python cell:
 
 ```python
 from training.progress_style import run_in_notebook
-run_in_notebook([".venv/bin/python", "lai", "plan", "cpt", "--data", "data/cpt"])
+run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"])
 ```
 
 The same wrapper supports `doctor` and `train`, including FSDP2 / DDP (rank 0 supplies progress). In a terminal or a Notebook shell cell, `clean`, `prepare`, and `train` use the same live bar format: stage, count, and percentage. Training labels the bar `CPT | Training` (or the selected stage) and retains metrics and a final summary. Redirected notebook output uses occasional plain-text snapshots. Use `--log-format json` for raw training logs. `metrics.jsonl` is unaffected.
 
-For a fresh full-weight CPT or SFT run, copy the planner's command. If you build the command yourself, specify a model and an output path. If the output directory already exists, a fresh run uses a new `run-NNNN/` child. When resuming or starting from an earlier stage, keep the recorded model source. To reuse an existing output with DDP or FSDP2, let Lai launch the workers. With an external `torchrun`, pass an unused output path.
+For a fresh full-weight CPT or SFT run, copy the planner's command. If you build the command yourself, specify a model and an output path. If the output directory already exists, a fresh run uses a new `run-NNNN/` child. When resuming or starting from an earlier stage, keep the recorded model source. To reuse an existing output with DDP or FSDP2, let KAI launch the workers. With an external `torchrun`, pass an unused output path.
 
 | Option | Default | How to change it |
 | --- | --- | --- |
-| `--model MODEL` | None; required for a fresh run | Pick a compatible Qwen3.5 Hub model or a local snapshot directory. Omit when continuing from a Lai checkpoint or a parent run. |
+| `--model MODEL` | None; required for a fresh run | Pick a compatible Qwen3.5 Hub model or a local snapshot directory. Omit when continuing from a KAI checkpoint or a parent run. |
 | `--revision REF` | Built-in Qwen models use their pinned commit | Omit for `Qwen/Qwen3.5-2B-Base`, `Qwen/Qwen3.5-2B`, and local snapshots. Use it to override a pin or select a revision of another Hub model. Continuing runs inherit their pin. |
 | `--resume CHECKPOINT_OR_REPO` | Unset | `--resume runs/cpt-01/checkpoint.pt` or `--resume OWNER/PRIVATE_MODEL_REPO` resumes the **same stage and optimizer state** with the recorded model version. Use the original settings. An existing `--output` directory gets a new `resume-NNNN/` child. |
-| `--init-full RUN_DIR` | Unset | `./lai train sft … --init-full runs/cpt-01` starts a **new stage** with the prior weights and recorded base revision, but a fresh optimizer. |
+| `--init-full RUN_DIR` | Unset | `./kai train sft … --init-full runs/cpt-01` starts a **new stage** with the prior weights and recorded base revision, but a fresh optimizer. |
 | `--epochs` | `1` full pass | `--epochs 2` runs two passes. |
 | `--max-steps` | Unset (no step cap) | `--max-steps 2000` stops at 2,000 total optimizer updates or the epoch limit, whichever comes first. |
 | `--max-length` | `2048` tokens | `--max-length 1024` uses shorter windows. For [SFT/QAT](training-stages.md#sft), the limit includes the dialogue history and final answer. |
@@ -79,7 +79,7 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | Unset (one device) | Choose replicated DDP, sharded FSDP2, serial MP, or pipelined MP. See [multi-GPU options](multi-gpu.md). |
 | `--nproc N` | 2 with DDP/FSDP2 | Set local worker count for DDP or FSDP2. MP uses one process on two GPUs. |
 | `--hf-repo` | `HF_CHECKPOINT_REPO` if set; otherwise no uploads | `--hf-repo OWNER/PRIVATE_MODEL_REPO` enables the final backup and overrides the shell setting. |
-| `--wandb-project PROJECT` | `WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project lai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
+| `--wandb-project PROJECT` | `WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project kai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
 | `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `HF_CHECKPOINT_REPO` or `--hf-repo`. See [timed runs](time-limits.md). |
 | `--upload-buffer` | With a timer, the smaller of 15 minutes and 20% of the time limit | `--upload-buffer 20m` reserves 20 minutes for saving and uploading. |
 
@@ -87,7 +87,7 @@ With `--warmup`, 100 planned updates use 10 warmup updates, and 1,000 use 55. Th
 
 ## Training records and resumption
 
-- The output directory contains per-update `metrics.jsonl` and final validation results in `summary.json`. For machine-readable console output, use `--log-format json` or `LAI_LOG_FORMAT=json`.
+- The output directory contains per-update `metrics.jsonl` and final validation results in `summary.json`. For machine-readable console output, use `--log-format json` or `KAI_LOG_FORMAT=json`.
 - With full 2,048-token CPT windows, batch size 1, and 16 accumulated batches, each GPU processes about 32K tokens per update. Check `metrics.jsonl` for the actual counts.
 - [Backups and resume](time-limits.md#retry-or-resume) covers same-stage resume, data checks, and Hugging Face backups. To start SFT from CPT, use [`--init-full`](training-stages.md#sft), not `--resume`.
 - For curves, see [Weights & Biases](wandb.md); for a local runtime check, see [GPU setup](environment.md).

@@ -1,4 +1,4 @@
-"""Shared model loading, validation and timing utilities for Lai benchmarks."""
+"""Shared model loading, validation and timing utilities for KAI benchmarks."""
 import argparse
 import math
 from pathlib import Path
@@ -96,7 +96,7 @@ def load_benchmark_model(torch, args, device, dtype):
 
 def synthetic_ple_index(sequences, vocab_size, seed, selected):
     """Prefer observed input N-grams, then fill the table's usable capacity."""
-    from lai_model import ple_config
+    from kai_model import ple_config
 
     if not 1 <= vocab_size <= ple_config.TOKEN_LIMIT:
         raise ValueError('PLE expects token IDs below 2**18')

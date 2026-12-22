@@ -201,7 +201,7 @@ class BuildTests(unittest.TestCase):
         with patch.object(clean_text, 'clean_source', break_second_doc), self.assertRaisesRegex(OSError, 'injected'):
             clean_text.build(self.raw, target, overwrite=True, jobs=1)
         self.assertEqual(target.read_bytes(), before)
-        self.assertFalse(list(self.root.glob('.lai-data-*')))
+        self.assertFalse(list(self.root.glob('.kai-data-*')))
         with self.assertRaisesRegex(FileExistsError, 'replace an input'):
             clean_text.build(self.raw, self.raw / '乙.txt', overwrite=True)
 

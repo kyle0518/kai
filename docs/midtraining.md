@@ -1,4 +1,4 @@
-# Lai 繁體中文 mid-training 語料
+# KAI 繁體中文 mid-training 語料
 
 這一階段要讓 Qwen3.5-2B 多接觸自然、連貫的繁體中文。文章可以寫天文、旅行、歷史或日常生活。題材不影響入選資格。第一版只處理中文維基百科，適合練習書面敘述與解說。下一批優先補有授權的生活敘事、訪談和對話體，增加語氣和句型的變化。多輪角色扮演示範留到 SFT，偏好資料與評測題也分開存放。
 
@@ -65,4 +65,4 @@ blocks = train[:len(train) // length * length].reshape(-1, length)
 first = blocks[0].astype(np.int64)
 ```
 
-`.u32` 是小端序 uint32 token ID，EOS 為 248044。上述示範只取完整區塊，原檔保留尾段。固定長度切片可能跨文章，EOS 本身不會隔離注意力。驗證另讀 `validation.u32`，只用來監測同來源文本的 loss。聊天、角色一致性與直答能力要等 SFT 後用 [Lai Chat](evaluation.md) 驗收。
+`.u32` 是小端序 uint32 token ID，EOS 為 248044。上述示範只取完整區塊，原檔保留尾段。固定長度切片可能跨文章，EOS 本身不會隔離注意力。驗證另讀 `validation.u32`，只用來監測同來源文本的 loss。聊天、角色一致性與直答能力要等 SFT 後用 [KAI Chat](evaluation.md) 驗收。

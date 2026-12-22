@@ -10,10 +10,10 @@ from pathlib import Path
 import shlex
 
 from . import mp_pipeline, plan_choices, plan_eta, precision, qwen
-from lai_model import mtp_config, ple_config
+from kai_model import mtp_config, ple_config
 from .arguments import (LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS, add_parallelism_option,
                         default_model_revision)
-from lai_model.architecture_config import public_architecture
+from kai_model.architecture_config import public_architecture
 from .model_flags import add_loop_option, loop_flags
 from .plan_memory import GIB, Shape, estimate, fsdp_state
 from .progress_style import CommandProgress
@@ -125,8 +125,8 @@ def model_revision(model, requested):
 def model_budget(args, torch):
     from transformers import AutoConfig, Qwen3_5ForCausalLM, Qwen3_5TextConfig
     from . import full
-    from lai_model.architecture import compose_model
-    from lai_model.architecture_config import architecture_settings
+    from kai_model.architecture import compose_model
+    from kai_model.architecture_config import architecture_settings
 
     revision = model_revision(args.model, args.revision)
     if (args.model, revision) in ((qwen.MODEL_ID, qwen.MODEL_REVISION), (qwen.BASE_ID, qwen.BASE_REVISION)):
@@ -144,7 +144,7 @@ def model_budget(args, torch):
         model = Qwen3_5ForCausalLM(config)
         model.tie_weights()
         if getattr(args, 'mtp', False):
-            from lai_model.mtp import Predictor
+            from kai_model.mtp import Predictor
 
             model.mtp = Predictor(model.config)
         ple_index = None
@@ -416,7 +416,7 @@ def unused_output(requested, stage):
 def command(args, revision, layout, count, original_visibility):
     indices = tuple(g.index for g in layout.cards)
     visible = selected_visibility(indices, count, original_visibility)
-    flags = ['./lai', 'train', args.stage, '--device', 'cuda', *loop_flags(args.architecture),
+    flags = ['./kai', 'train', args.stage, '--device', 'cuda', *loop_flags(args.architecture),
              '--model', args.model, '--optimizer', args.optimizer,
              '--mixed-precision', layout.mixed_precision, '--tf32', 'on' if layout.tf32 else 'off',
              '--max-length', str(args.max_length),
@@ -546,7 +546,7 @@ def report(args, torch, *, progress=None):
             return result
     if not cards:
         result['reason'] = ('Could not read free memory on any CUDA GPU. Check that CUDA GPUs are visible, '
-                            'then run ./lai doctor to diagnose the environment.')
+                            'then run ./kai doctor to diagnose the environment.')
         if torch_version and cuda_build is None:
             result['notes'].append('This PyTorch build has no CUDA support. Use the README GPU environment setup.')
         return result
@@ -695,7 +695,7 @@ def report(args, torch, *, progress=None):
                 result['notes'].append('A smaller setting cleared the estimate. The requested settings were not changed.')
             else:
                 result['notes'].append('Free GPU memory, use a GPU with more VRAM, or choose a smaller model, '
-                                       'then rerun ./lai plan.')
+                                       'then rerun ./kai plan.')
         if len({gpu.bf16 for gpu in cards}) > 1:
             result['notes'].append('A multi-GPU layout uses devices with matching native BF16 support.')
         if args.optimizer == 'muon' and not any(g.bf16 for g in cards):
@@ -893,14 +893,14 @@ def main(argv=None):
     from . import lr_schedule
 
     parser = argparse.ArgumentParser(
-        prog='lai plan', description='Detect visible CUDA GPUs and recommend a command for fresh full CPT/SFT.')
+        prog='kai plan', description='Detect visible CUDA GPUs and recommend a command for fresh full CPT/SFT.')
     parser.add_argument('stage', nargs='?', choices=('cpt', 'sft'), default='cpt',
                         help='fresh full-weight training stage (default: cpt)')
     precision.add_options(parser, planner=True)
     add_parallelism_option(parser, planner=True)
     mp_pipeline.add_option(parser, argparse)
     mtp_config.add_options(parser)
-    from lai_model.architecture_config import add_gated_residual_option
+    from kai_model.architecture_config import add_gated_residual_option
 
     add_gated_residual_option(parser)
     ple_config.add_options(parser)

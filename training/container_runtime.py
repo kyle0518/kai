@@ -8,7 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 REQ = Path(__file__).with_name('requirements-sft.txt')
-UV_SETUP_HINT = 'From the Lai checkout, run bash training/setup-uv.sh, then source .venv/bin/activate.'
+UV_SETUP_HINT = 'From the KAI checkout, run bash training/setup-uv.sh, then source .venv/bin/activate.'
 
 
 def check_python(parser):
@@ -19,7 +19,7 @@ def check_python(parser):
 
 
 def setup(argv):
-    p = argparse.ArgumentParser(prog='lai setup', description=__doc__)
+    p = argparse.ArgumentParser(prog='kai setup', description=__doc__)
     source = p.add_mutually_exclusive_group()
     source.add_argument('--wheelhouse', type=Path, help='install all dependencies from local wheels only')
     source.add_argument('--causal-wheel', type=Path, help='reuse a single prebuilt causal-conv1d wheel; keep the index for other packages')
@@ -35,7 +35,7 @@ def setup(argv):
     if torch.version.cuda is None:
         p.exit(1, 'CPU-only PyTorch: install CUDA-enabled PyTorch in the active environment. Nothing was installed.\n')
     # pip can otherwise silently replace the image’s CUDA build while resolving training dependencies.
-    with TemporaryDirectory(prefix='lai-install-') as tmp:
+    with TemporaryDirectory(prefix='kai-install-') as tmp:
         constraint = Path(tmp) / 'torch.txt'
         constraint.write_text(f'torch==={installed}\n', encoding='utf-8')
         source = ['--no-index', '--find-links', str(args.wheelhouse)] if args.wheelhouse else []
@@ -49,7 +49,7 @@ def setup(argv):
         except (subprocess.CalledProcessError, OSError) as exc:
             p.exit(1, f'Could not install the training packages with {sys.executable}: {exc}. '
                       f'{UV_SETUP_HINT}\n')
-    print(f'Installed training dependencies; kept torch {installed}. Next: ./lai doctor')
+    print(f'Installed training dependencies; kept torch {installed}. Next: ./kai doctor')
 
 
 def doctor(argv):
@@ -57,7 +57,7 @@ def doctor(argv):
     from .model_flags import add_loop_option
     from .progress_style import CommandProgress
 
-    p = argparse.ArgumentParser(prog='lai doctor', description='Check the actual training Python and visible GPUs.')
+    p = argparse.ArgumentParser(prog='kai doctor', description='Check the actual training Python and visible GPUs.')
     add_gdn_options(p)
     add_loop_option(p, help='also probe the Loop gate and report its fixed schedule')
     p.add_argument('--gdn-compile-workers', type=int, metavar='N',
@@ -128,7 +128,7 @@ def check_environment(args, progress):
             if qkv.grad is None or not torch.isfinite(qkv.grad).all().item() or not qkv.grad.abs().sum().item():
                 raise RuntimeError('SDPA produced a missing, zero or non-finite gradient')
             if getattr(args, 'architecture', 'dense') in ('loop', 'dualloop'):
-                from lai_model.dual_loop import PassGate
+                from kai_model.dual_loop import PassGate
 
                 first = torch.ones((1, 2, 16), device=device, dtype=dtype, requires_grad=True)
                 gate = PassGate(16, 1e-6, device=device, dtype=torch.float32)

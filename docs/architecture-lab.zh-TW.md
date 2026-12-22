@@ -17,11 +17,11 @@
 ## 做可比較的對照
 
 ```bash
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt \
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt \
   --output runs/cpt-dense
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --loop \
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --loop \
   --output runs/cpt-dualloop
-./lai eval --device cuda --model Qwen/Qwen3.5-2B --full-run runs/cpt-dualloop \
+./kai eval --device cuda --model Qwen/Qwen3.5-2B --full-run runs/cpt-dualloop \
   --output runs/eval-dualloop
 ```
 
@@ -32,8 +32,8 @@
 沿用 Qwen tokenizer，只從訓練集統計相鄰 token。每組是三個 DeltaNet 加一個全注意力層；新模型預設接在 **L0／L8／L16** 後（零起算），即第 1、3、5 組的第一個 DeltaNet。Loop 第 3 組在第一次跑完 L8 後注入，重訪不再注入。兩張 262,144 × 64 的表加上三組獨立閘門和寫回，共新增 **35,127,296** 個參數；權重 BF16 67 MiB／FP32 134 MiB，不含索引、優化器及梯度。
 
 ```bash
-./lai plan cpt --loop --ple --data data/cpt
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --loop \
+./kai plan cpt --loop --ple --data data/cpt
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --loop \
   --ple --output runs/cpt-ple
 ```
 

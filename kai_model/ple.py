@@ -1,4 +1,4 @@
-"""Lai exact token tuple embeddings with a separate gated read-out at each PLE site."""
+"""KAI exact token tuple embeddings with a separate gated read-out at each PLE site."""
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -85,12 +85,12 @@ def attach(model, index):
     if (len(decoder.layers) != 24
             or list(decoder.config.layer_types) != (['linear_attention'] * 3 + ['full_attention']) * 6):
         raise ValueError('PLE needs six stock Qwen3.5 hybrid groups of 3 DeltaNet + 1 full attention')
-    if hasattr(decoder, 'lai_ple'):
+    if hasattr(decoder, 'kai_ple'):
         raise ValueError('PLE has already been attached')
     if not isinstance(decoder, CachelessBackbone):
         decoder = model.model = CachelessBackbone(decoder)
     weight = decoder.embed_tokens.weight
-    decoder.lai_ple = Memory(decoder.config.hidden_size, index, device=weight.device,
+    decoder.kai_ple = Memory(decoder.config.hidden_size, index, device=weight.device,
                              dtype=weight.dtype).train(decoder.training)
     model.config.use_cache = False
     if model.generation_config is not None:

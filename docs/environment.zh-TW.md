@@ -2,21 +2,21 @@
 
 [首頁](../README.zh-TW.md) · [English](environment.md) · **繁體中文**
 
-先照 [README 安裝 uv](../README.zh-TW.md#1-安裝環境)，再到 Lai 目錄的 Bash 終端機執行下列指令。主機要能看見 NVIDIA GPU；安裝時可自動備妥 Python。若沒有相容的 causal-conv1d 官方 wheel，可使用相符的預編譯 wheel；如要從原始碼編譯，需要含 `nvcc` 的 CUDA 工具組。
+先照 [README 安裝 uv](../README.zh-TW.md#1-安裝環境)，再到 KAI 目錄的 Bash 終端機執行下列指令。主機要能看見 NVIDIA GPU；安裝時可自動備妥 Python。若沒有相容的 causal-conv1d 官方 wheel，可使用相符的預編譯 wheel；如要從原始碼編譯，需要含 `nvcc` 的 CUDA 工具組。
 
 ```bash
-bash training/setup-uv.sh && source .venv/bin/activate && ./lai doctor
+bash training/setup-uv.sh && source .venv/bin/activate && ./kai doctor
 ```
 
 腳本會建立專案專用的 Python 3.12 環境，只選用 PyTorch 已發布的 wheel：`nvidia-smi` 回報 CUDA 13.0 以上就裝 CUDA 13.0 版；回報 12.6 至 12.9 就裝 CUDA 12.6 版。若回報 12.5 或更舊，請先更新驅動。安裝不會默默改成 CPU 版。[PyTorch 官方套件對照表](https://pytorch.org/get-started/previous-versions/#v2120)
 
-- **用了錯的 Python：** `./lai doctor` 會印出 Python 路徑。啟用後應指向 `.venv/bin`，版本為 3.12。開新終端機就再跑 `source .venv/bin/activate`。若筆記本每行指令都另開 shell，可直接執行 `.venv/bin/python lai doctor`。
+- **用了錯的 Python：** `./kai doctor` 會印出 Python 路徑。啟用後應指向 `.venv/bin`，版本為 3.12。開新終端機就再跑 `source .venv/bin/activate`。若筆記本每行指令都另開 shell，可直接執行 `.venv/bin/python kai doctor`。
 - **舊或已損壞的 `.venv`：** 用 `mv .venv .venv-old` 保留舊目錄，再重新安裝。不會替換系統的 Python 或 PyTorch。
-- **另外已有可用的 CUDA 環境：** 啟用該環境後，在 Lai 專案內用 `./lai setup` 安裝訓練套件，不替換已有的 PyTorch。這個替代方式需要 Python 3.11 以上與可用的 pip；使用標準 uv 流程後不需要再執行。
-- **只在 CPU 開發：** 使用 `bash training/setup-uv.sh --cpu`，啟用 `.venv` 後可跑 `./lai --help` 或離線測試；`./lai doctor` 仍會要求 GPU。
+- **另外已有可用的 CUDA 環境：** 啟用該環境後，在 KAI 專案內用 `./kai setup` 安裝訓練套件，不替換已有的 PyTorch。這個替代方式需要 Python 3.11 以上與可用的 pip；使用標準 uv 流程後不需要再執行。
+- **只在 CPU 開發：** 使用 `bash training/setup-uv.sh --cpu`，啟用 `.venv` 後可跑 `./kai --help` 或離線測試；`./kai doctor` 仍會要求 GPU。
 
 GPU 訓練的完整注意力使用 PyTorch 內建的 SDPA。Gated DeltaNet 必裝套件及預編譯方式，見 [CUDA 訓練加速](attention.zh-TW.md)。這份 checkout 本身就是命令列工具，不必額外安裝成 Python 套件。
 
-新訓練使用 `./lai`。原有資料與 checkpoint 不會被修改；若要使用舊檔，請用產生它們的 Git 版本，或重新準備資料並開新的訓練。
+新訓練使用 `./kai`。原有資料與 checkpoint 不會被修改；若要使用舊檔，請用產生它們的 Git 版本，或重新準備資料並開新的訓練。
 
-即使已安裝預編譯的 causal-conv1d wheel，Gated DeltaNet 第一次探測仍可能需要編譯多個 Triton 候選。`./lai doctor` 預設用程序可使用的全部 CPU 先並行編譯候選，並遵守 CPU 綁定和容器可見的 CPU 配額，再依序在 GPU 上量測，最後照常驗證前後向與梯度。用 `./lai doctor --gdn-compile-workers 1` 可改回串行，也可指定其他 worker 數。Triton 不支援時自動沿用原本的方式。這不會把單個 kernel 的編譯或 GPU 上的調校變成並行。
+即使已安裝預編譯的 causal-conv1d wheel，Gated DeltaNet 第一次探測仍可能需要編譯多個 Triton 候選。`./kai doctor` 預設用程序可使用的全部 CPU 先並行編譯候選，並遵守 CPU 綁定和容器可見的 CPU 配額，再依序在 GPU 上量測，最後照常驗證前後向與梯度。用 `./kai doctor --gdn-compile-workers 1` 可改回串行，也可指定其他 worker 數。Triton 不支援時自動沿用原本的方式。這不會把單個 kernel 的編譯或 GPU 上的調校變成並行。

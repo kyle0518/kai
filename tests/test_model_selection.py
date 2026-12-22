@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from training import cli
 
-ENTRY = Path(__file__).resolve().parents[1] / 'lai'
+ENTRY = Path(__file__).resolve().parents[1] / 'kai'
 
 
 class ModelArguments(unittest.TestCase):

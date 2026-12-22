@@ -43,7 +43,7 @@ def training_model(args, stage):
         checkpoint = torch.load(args.resume, map_location='cpu', weights_only=True, mmap=True)
         signature = checkpoint.get('signature') if isinstance(checkpoint, dict) else None
         if not isinstance(signature, dict) or signature.get('stage') != stage:
-            raise ValueError('--resume requires a Lai checkpoint from the same training stage')
+            raise ValueError('--resume requires a KAI checkpoint from the same training stage')
         recorded.append(_model_record(signature))
         del checkpoint
     parent = args.init_full

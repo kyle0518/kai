@@ -1,4 +1,4 @@
-"""Run a single Lai Kaggle job from settings JSON. Performs no Kaggle API calls."""
+"""Run a single KAI Kaggle job from settings JSON. Performs no Kaggle API calls."""
 import argparse
 from datetime import datetime, timezone
 import json
@@ -11,8 +11,8 @@ import sys
 from tempfile import TemporaryDirectory
 
 from . import full
-from lai_model import mtp_config, ple_config
-from lai_model.architecture_config import RECURRENT, architecture_settings, public_architecture
+from kai_model import mtp_config, ple_config
+from kai_model.architecture_config import RECURRENT, architecture_settings, public_architecture
 from .qwen import MODEL_ID, MODEL_REVISION
 from .model_flags import loop_flags
 
@@ -176,7 +176,7 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     if cfg['model'] and isinstance(cfg['model'], str) and cfg['model'].startswith('/') and cfg['revision']:
         raise ValueError('Do not set --revision with a mounted local model snapshot')
     if cfg['output'] is None:
-        cfg['output'] = str(working / ('lai-' + cfg['device'] + '-' + mode))
+        cfg['output'] = str(working / ('kai-' + cfg['device'] + '-' + mode))
     for key in (*PATHS, 'output'):
         value = cfg[key]
         if key != 'output' and value is None:
@@ -419,7 +419,7 @@ def run(cfg, kaggle_root=KAGGLE_ROOT):
         tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False) + '\n',
                        encoding='utf-8')
         tmp.replace(out / 'job.json')
-        print(f'Lai Kaggle job: {phase} / {status}', flush=True)
+        print(f'KAI Kaggle job: {phase} / {status}', flush=True)
 
     mark('prepare')
     env = os.environ.copy()
@@ -427,12 +427,12 @@ def run(cfg, kaggle_root=KAGGLE_ROOT):
         env['HF_HUB_OFFLINE'] = '1'
     scratch = kaggle_root / 'temp'
     try:
-        with TemporaryDirectory(prefix='lai-job-', dir=scratch if scratch.is_dir() else None) as tmp:
+        with TemporaryDirectory(prefix='kai-job-', dir=scratch if scratch.is_dir() else None) as tmp:
             temp = Path(tmp)
             # Do not include the snapshot/cache, environment or seed in notebook outputs.
             env.setdefault('HF_HOME', str(temp / 'hf'))
             # Trainer may also reuse a matching portable token-cache next to mounted data.
-            env.setdefault('LAI_DATA_CACHE_DIR', str(temp / 'data-cache'))
+            env.setdefault('KAI_DATA_CACHE_DIR', str(temp / 'data-cache'))
             if cfg['mode'] == 'probe':
                 env['HF_HUB_OFFLINE'] = '1'
                 mark('environment')

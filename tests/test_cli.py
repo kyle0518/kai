@@ -15,17 +15,17 @@ from unittest.mock import patch
 
 from training import cli, container_runtime as runtime, train
 
-ENTRY = Path(__file__).resolve().parents[1] / 'lai'
+ENTRY = Path(__file__).resolve().parents[1] / 'kai'
 
 
 class EntryTests(unittest.TestCase):
     def setUp(self):
-        self.work = Path(self.enterContext(TemporaryDirectory(prefix='lai container ')))
+        self.work = Path(self.enterContext(TemporaryDirectory(prefix='kai container ')))
 
     def command(self, *args, success=True):
         result = subprocess.run([str(ENTRY), *map(str, args)], cwd=self.work, text=True,
             env={**os.environ, 'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'],
-                 'HF_HUB_OFFLINE': '1', 'LAI_LOG_FORMAT': 'json', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'},
+                 'HF_HUB_OFFLINE': '1', 'KAI_LOG_FORMAT': 'json', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'},
             capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result
@@ -512,7 +512,7 @@ class EntryTests(unittest.TestCase):
         self.command('train', 'sft', '--data', 'data/sft', '--output', 'runs/first', '--dry-run', *cpu)
         first = self.command('train', 'sft', '--data', 'data/sft', '--output', 'runs/first',
                              '--max-steps', '1', '--gradient-accumulation', '1', *cpu)
-        self.assertIn('Lai run output: runs/first/run-0001', first.stderr)
+        self.assertIn('KAI run output: runs/first/run-0001', first.stderr)
         child_summary = json.loads((self.work / 'runs/first/run-0001/summary.json').read_text())
         self.assertEqual((child_summary['start_step'], child_summary['step']), (0, 1))
         result = self.command('train', 'sft', '--data', 'data/sft', '--output', 'runs/first',
@@ -522,7 +522,7 @@ class EntryTests(unittest.TestCase):
         self.assertEqual((summary['start_step'], summary['step']), (1, 2))
         self.assertTrue(summary['supervised_tokens_this_run'] > 0 and math.isfinite(summary['validation_loss_after']))
         self.assertEqual(checkpoint.read_bytes(), first_bytes)
-        self.assertIn('Lai resume output: runs/first/resume-0001', result.stderr)
+        self.assertIn('KAI resume output: runs/first/resume-0001', result.stderr)
         self.command('train', 'qat', '--data', 'data/sft', '--init-full', 'runs/first/resume-0001',
                      '--output', 'runs/qat', '--max-steps', '1', '--gradient-accumulation', '1', *cpu)
         info = json.loads((self.work / 'runs/qat/run.json').read_text())
@@ -573,7 +573,7 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(one['signature']['optimizer'], 'torch-muon-adamw-rms-fp32-v1')
         self.assertEqual(one['signature']['lr'], 2e-5)
         groups = one['optimizer']['param_groups']
-        self.assertEqual([group['lai_update'] for group in groups], ['muon', 'adamw'])
+        self.assertEqual([group['kai_update'] for group in groups], ['muon', 'adamw'])
         for group, muon_group in zip(groups, (True, False), strict=True):
             names = [name for name, p in canonical.items() if (id(p) in matrices) == muon_group]
             states = dict(zip(names, (one['optimizer']['state'][i] for i in group['params']), strict=True))

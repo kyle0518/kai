@@ -17,11 +17,11 @@ def launch(stage, argv, count, device, *, fsdp2=False):
         raise ValueError('DDP supports CPT, SFT and QAT on CUDA (or CPU for integration tests)')
     if device == 'cuda' and count > torch.cuda.device_count():
         raise ValueError(f'Requested {count} DDP ranks but only {torch.cuda.device_count()} GPUs are visible')
-    entry = Path(__file__).resolve().parents[1] / 'lai'
+    entry = Path(__file__).resolve().parents[1] / 'kai'
     flag = '--fsdp2' if fsdp2 else '--ddp'
     layout = ('FSDP2: parameters, gradients and optimizer state are sharded'
               if fsdp2 else 'DDP: each rank needs a complete model and optimizer')
-    print(f'Lai | {count} ranks | {layout}', file=sys.stderr, flush=True)
+    print(f'KAI | {count} ranks | {layout}', file=sys.stderr, flush=True)
     cmd = [sys.executable, '-m', 'torch.distributed.run', '--standalone',
            '--nnodes=1', '--local-addr=127.0.0.1', f'--nproc-per-node={count}',
            str(entry), 'train', stage, flag, *argv]
@@ -30,7 +30,7 @@ def launch(stage, argv, count, device, *, fsdp2=False):
 
     # The parent owns IPython; only rank zero produces the child events.
     # A generated notebook already handles relay, and JSON remains untouched.
-    mode = option(argv, '--log-format') or os.environ.get('LAI_LOG_FORMAT', 'text')
+    mode = option(argv, '--log-format') or os.environ.get('KAI_LOG_FORMAT', 'text')
     view = notebook_view(sys.stdout) if mode != 'json' and not notebook_events() else None
     code = relay_notebook(cmd, view) if view is not None else subprocess.run(cmd, check=False).returncode
     if code:
@@ -69,7 +69,7 @@ class Group:
         wrapper = DistributedDataParallel(model, device_ids=[self.local] if device.type == 'cuda' else None,
                                           broadcast_buffers=False, gradient_as_bucket_view=True)
         # loss_sum chooses autocast from the training model, including when wrapped by DDP.
-        wrapper._lai_amp = getattr(model, '_lai_amp', None)
+        wrapper._kai_amp = getattr(model, '_kai_amp', None)
         return wrapper
 
     def numbers(self, value, device):
@@ -93,7 +93,7 @@ def backward(wrapper, local_batches, fallback, group, global_tokens, scaler, pad
         # DDP requires that all ranks participate, including a partially empty final global batch.
         # FSDP2 synchronizes each microbatch so unsharded gradients never
         # accumulate between backwards. DDP still reduces only the last one.
-        sync = (nullcontext() if getattr(wrapper, '_lai_fsdp2', False) or index + 1 == len(local_batches)
+        sync = (nullcontext() if getattr(wrapper, '_kai_fsdp2', False) or index + 1 == len(local_batches)
                 else wrapper.no_sync())
         with sync:
             ce = loss_sum(wrapper, batch or [fallback], pad, device, track_components=track_components,

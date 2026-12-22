@@ -1,5 +1,5 @@
 {
-  "name": "Lai · CPU development",
+  "name": "KAI · CPU development",
   "image": "mcr.microsoft.com/devcontainers/python:3.12-bookworm",
   "postCreateCommand": "bash .devcontainer/bootstrap.sh",
   "customizations": {

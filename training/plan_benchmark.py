@@ -17,9 +17,9 @@ import traceback
 from types import SimpleNamespace
 from unittest.mock import patch
 
-MARKER = 'LAI_PLAN_BENCHMARK '
-ERROR_MARKER = 'LAI_PLAN_BENCHMARK_ERROR '
-PHASE_MARKER = 'LAI_PLAN_BENCHMARK_PHASE '
+MARKER = 'KAI_PLAN_BENCHMARK '
+ERROR_MARKER = 'KAI_PLAN_BENCHMARK_ERROR '
+PHASE_MARKER = 'KAI_PLAN_BENCHMARK_PHASE '
 DETAIL_LINES = 6
 DETAIL_CHARS = 1280
 ANSI = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))')
@@ -86,7 +86,7 @@ def exception_diagnostic(error, phase):
                       else f'Caused by {type(cause).__name__}')
     runtime = f'Worker Python: {sys.executable}; Transformers: {installed}'
     if expected and installed != expected:
-        runtime += f' (Lai pins {expected})'
+        runtime += f' (KAI pins {expected})'
     if module_path := getattr(sys.modules.get('transformers'), '__file__', None):
         runtime += f'; module: {module_path}'
     detail.append(runtime)
@@ -94,7 +94,7 @@ def exception_diagnostic(error, phase):
     wrong_mask_api = 'unexpected keyword argument' in text and (
         'create_causal_mask' in text or 'create_recurrent_attention_mask' in text)
     if (expected and installed != expected) or wrong_mask_api:
-        detail.append('Use the pinned environment: run .venv/bin/python lai plan … after setup.')
+        detail.append('Use the pinned environment: run .venv/bin/python kai plan … after setup.')
     rank = os.environ.get('RANK')
     return dict(rank=int(rank) if rank and rank.isdecimal() else None,
                 detail=bounded_detail('\n'.join(detail)))
@@ -313,8 +313,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     from transformers import Qwen3_5TextConfig
 
     from . import distributed, fsdp2, full, mp_pipeline, precision, qwen, train
-    from lai_model import mtp, mtp_config
-    from lai_model.architecture_config import architecture_settings
+    from kai_model import mtp, mtp_config
+    from kai_model.architecture_config import architecture_settings
 
     phase('Reading model configuration')
     mode = payload['mode']
@@ -352,9 +352,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         examples = [train.Example([1], [rng.randrange(1, config.vocab_size) for _ in range(length - 1)])
                     for _ in range(count * microbatches)]
         if requested_ple:
-            from lai_model import ple_config
+            from kai_model import ple_config
 
-            args._lai_ple_index = ple_config.build(
+            args._kai_ple_index = ple_config.build(
                 examples, SimpleNamespace(all_special_ids=[], eos_token_id=None, pad_token_id=0), requested_ple)
         world = group.size if group else 1
         tokens = count * world * (length - 1) * microbatches

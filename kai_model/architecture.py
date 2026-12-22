@@ -1,4 +1,4 @@
-"""Compose Lai's independently selected model features without renaming weights."""
+"""Compose KAI's independently selected model features without renaming weights."""
 from .architecture_config import RECURRENT, architecture_settings
 
 
@@ -24,7 +24,7 @@ def compose_model(base, settings, *, ple_index=None, mtp_setup=None):
 def apply_architecture(base, architecture='dense', layers=None, repeats=None, experts=None, *, gated_residual=False):
     """Apply a research architecture to a freshly loaded stock Qwen3.5 causal LM."""
     settings = architecture_settings(architecture, layers, repeats, experts, gated_residual=gated_residual)
-    if hasattr(base, '_lai_architecture'):
+    if hasattr(base, '_kai_architecture'):
         raise ValueError('Architecture already applied; load a fresh stock base')
     architecture = settings['architecture']
     decoder = base.model
@@ -34,7 +34,7 @@ def apply_architecture(base, architecture='dense', layers=None, repeats=None, ex
         enable(decoder)
     if architecture == 'dense':
         if gated_residual:
-            base._lai_architecture = settings
+            base._kai_architecture = settings
         return base
     layers = settings['layers']
     if layers[-1] >= len(decoder.layers):
@@ -45,5 +45,5 @@ def apply_architecture(base, architecture='dense', layers=None, repeats=None, ex
     base.config.use_cache = False
     if base.generation_config is not None:
         base.generation_config.use_cache = False
-    base._lai_architecture = settings
+    base._kai_architecture = settings
     return base

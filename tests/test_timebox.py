@@ -31,7 +31,7 @@ class Hub:
 
 class BudgetTests(unittest.TestCase):
     def assert_stage_path(self, path, stage):
-        self.assertRegex(path, rf'^lai-checkpoints/{stage}/latest/{stage}-checkpoint\.pt$')
+        self.assertRegex(path, rf'^kai-checkpoints/{stage}/latest/{stage}-checkpoint\.pt$')
 
     def test_durations_and_refuse_public_or_unconfigured_upload(self):
         self.assertEqual([timebox.seconds(x) for x in ('2h','30m','00:03:15','2.5s')],[7200,1800,195,2.5])
@@ -177,7 +177,7 @@ class BudgetTests(unittest.TestCase):
                 api.list_repo_tree.assert_not_called()
                 api.get_paths_info.return_value = []
                 download.reset_mock()
-                with self.assertRaisesRegex(ValueError, 'No sft checkpoint at lai-checkpoints/sft/latest'):
+                with self.assertRaisesRegex(ValueError, 'No sft checkpoint at kai-checkpoints/sft/latest'):
                     hub_resume.fetch_latest('org/private', 'sft')
                 api.list_repo_tree.assert_not_called()
                 download.assert_not_called()
@@ -200,7 +200,7 @@ class BudgetTests(unittest.TestCase):
             root = Path(td)
             tiny_model(root / 'tiny')
             console = stack.enter_context(redirect_stdout(io.StringIO()))
-            stack.enter_context(patch.dict(os.environ, HF_HUB_OFFLINE='1', LAI_LOG_FORMAT='json'))
+            stack.enter_context(patch.dict(os.environ, HF_HUB_OFFLINE='1', KAI_LOG_FORMAT='json'))
             os.environ.pop('HF_CHECKPOINT_REPO', None)
             cli.main(['prepare','sft','--output',str(root/'split')])
             base = ['train', 'sft', '--device', 'cpu', '--model', str(root/'tiny'),

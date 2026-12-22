@@ -93,11 +93,11 @@ def load_weights(module, model, revision, dtype):
 
 def attach(base, predictor, weight, depth):
     base.mtp = predictor
-    base._lai_mtp_weight = weight
-    base._lai_mtp_depth = depth
+    base._kai_mtp_weight = weight
+    base._kai_mtp_depth = depth
     # Keep ordinary next-token forward unchanged. Training invokes the extra
     # loss explicitly; the optional speculative decoder uses Predictor.draft.
-    base._lai_stock_forward = base.forward
+    base._kai_stock_forward = base.forward
     base.forward = MethodType(training_forward, base)
     return base
 
@@ -124,11 +124,11 @@ def projected_cross_entropy(head, hidden, labels):
 def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main_labels=None,
                      mtp_loss_components=False, **kwargs):
     if mtp_positions is None:
-        return base._lai_stock_forward(*args, **kwargs)
+        return base._kai_stock_forward(*args, **kwargs)
     if args or kwargs.get('use_cache') is not False:
         raise ValueError('MTP training requires an explicit cache-free batch')
     depth = len(mtp_positions)
-    if not 1 <= depth <= base._lai_mtp_depth or (mtp_main_labels is not None and
+    if not 1 <= depth <= base._kai_mtp_depth or (mtp_main_labels is not None and
                                                 (mtp_targets is None or len(mtp_targets) != depth)):
         raise ValueError('MTP inputs must cover the sampled auxiliary horizons within the trained range')
     ids, mask = kwargs['input_ids'], kwargs['attention_mask']
@@ -160,7 +160,7 @@ def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main
         else:
             logits.append(head(selected))
     if training_loss:
-        total = primary + (base._lai_mtp_weight / depth) * auxiliary
+        total = primary + (base._kai_mtp_weight / depth) * auxiliary
         if mtp_loss_components:
             # Reuse this forward: detached raw loss sums are only for reporting.
             return total, torch.stack((primary.detach(), auxiliary.detach()))

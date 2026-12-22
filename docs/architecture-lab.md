@@ -17,11 +17,11 @@ The base architectures are Dense and Loop. The options are separate changes: fir
 ## Run a matched comparison
 
 ```bash
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt \
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt \
   --output runs/cpt-dense
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --loop \
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --loop \
   --output runs/cpt-dualloop
-./lai eval --device cuda --model Qwen/Qwen3.5-2B --full-run runs/cpt-dualloop \
+./kai eval --device cuda --model Qwen/Qwen3.5-2B --full-run runs/cpt-dualloop \
   --output runs/eval-dualloop
 ```
 
@@ -32,8 +32,8 @@ Keep the tokenizer, model revision, split, maximum length, optimizer and GPU bud
 The lookup uses the existing tokenizer and only counts training-split token tuples. A hybrid group is three DeltaNet layers plus one full-attention layer. The default injection sites are L0, L8 and L16 (zero-based), after the first DeltaNet in groups 1, 3 and 5. Loop group 3 injects after the first visit to L8, not after the repeat. Two 262,144 × 64 embedding tables plus three separate gates and write-back projections add 35,127,296 parameters (67 MiB BF16 or 134 MiB FP32 weights, excluding the index, optimizer and gradients).
 
 ```bash
-./lai plan cpt --loop --ple --data data/cpt
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --loop \
+./kai plan cpt --loop --ple --data data/cpt
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --loop \
   --ple --output runs/cpt-ple
 ```
 

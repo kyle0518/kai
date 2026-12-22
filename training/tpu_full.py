@@ -21,7 +21,7 @@ def place(model, device, hardware):
         model.tie_weights()
     if dict(model.named_parameters()).keys() != masters.keys():
         raise RuntimeError('Full parameter names or input/output tying changed on the compute replica')
-    model._lai_host_weights = masters  # ordinary dict: never register duplicate module/parameter paths
+    model._kai_host_weights = masters  # ordinary dict: never register duplicate module/parameter paths
     hardware.update(compute_dtype='bfloat16', optimizer_device='cpu', master_dtype='float32',
                     compute_weight_gradient_bytes=lower_bound, execution='single-chip-host-adafactor')
 
@@ -29,7 +29,7 @@ def place(model, device, hardware):
 @torch.no_grad()
 def take_gradients(model):
     """Called once per optimizer update, after accumulating all microbatches on the chip."""
-    masters = model._lai_host_weights
+    masters = model._kai_host_weights
     for name, replica in model.named_parameters():
         if replica.grad is None:
             raise RuntimeError(f'Disconnected full weight: {name}')
@@ -41,8 +41,8 @@ def take_gradients(model):
 @torch.no_grad()
 def refresh(model):
     """Publish an optimizer update, stage transfer, or resume back to the compute replica."""
-    masters = model._lai_host_weights
-    projections = getattr(model, '_lai_host_quantized', ())
+    masters = model._kai_host_weights
+    projections = getattr(model, '_kai_host_quantized', ())
     if projections:
         from .qat import q4_0
     for name, replica in model.named_parameters():
@@ -62,6 +62,6 @@ def record_qat(model):
     names = {name for name, param in model.named_parameters() if id(param) in projections}
     if len(names) != len(projections) or not names:
         raise ValueError('Failed to map QAT projections to the full-precision master weights')
-    model._lai_host_quantized = names
+    model._kai_host_quantized = names
     refresh(model)
 

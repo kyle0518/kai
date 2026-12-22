@@ -5,12 +5,12 @@ import signal
 import subprocess
 import sys
 
-NOTEBOOK_PREFIX = 'LAI_NOTEBOOK_PROGRESS_V1\t'
+NOTEBOOK_PREFIX = 'KAI_NOTEBOOK_PROGRESS_V1\t'
 
 
 def notebook_events():
     # Explicit handshake: never emit private transport records in ordinary pipes or shells.
-    return os.environ.get('LAI_NOTEBOOK_PROGRESS') == 'events'
+    return os.environ.get('KAI_NOTEBOOK_PROGRESS') == 'events'
 
 
 def event(stream, channel, line):
@@ -86,7 +86,7 @@ def progress_update(stream, view, channel, line):
 
 def relay_notebook(argv, view):
     """Stream complete child records and return its exit status, even on error."""
-    env = dict(os.environ, LAI_NOTEBOOK_PROGRESS='events', PYTHONUNBUFFERED='1')
+    env = dict(os.environ, KAI_NOTEBOOK_PROGRESS='events', PYTHONUNBUFFERED='1')
     session = os.name == 'posix'
     with subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           encoding='utf-8', errors='replace', bufsize=1, start_new_session=session) as child:

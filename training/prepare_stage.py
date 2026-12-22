@@ -14,7 +14,7 @@ from .data_progress import DataProgress, add_progress_option
 from .data_preview import add_preview_option, show_split_preview
 from .zh_tw import HAN, SIMPLIFIED
 
-SCHEMA = {'cpt': 'lai-cpt-v1', 'rl': 'lai-rlvr-v1'}
+SCHEMA = {'cpt': 'kai-cpt-v1', 'rl': 'kai-rlvr-v1'}
 # The trainer scores at most --validation-windows blocks, so holding out more is waste.
 DEFAULT_VALIDATION_TOKENS = 100000
 # Smoke data only. No web scrape, answer model, hidden instruction or external API.
@@ -271,7 +271,7 @@ def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, bu
     output.parent.mkdir(parents=True, exist_ok=True)
     reserved = audit.Holdout()
     # Named so a killed run leaves something recognisable next to --output.
-    with TemporaryDirectory(dir=output.parent, prefix='.lai-split-') as td:
+    with TemporaryDirectory(dir=output.parent, prefix='.kai-split-') as td:
         tmp, folder = Path(td) / 'rows', Path(td) / 'ready'
         folder.mkdir()
         kept, weight, manifest = spool(stage, inputs, tmp, reserved, jobs, progress=progress)
@@ -328,7 +328,7 @@ def main(argv=None):
     mode.add_argument('--input', type=Path, nargs='+')
     mode.add_argument('--smoke', action='store_true', help='use tiny synthetic data for plumbing only')
     mode.add_argument('--check', action='store_true', help='verify an existing output without changing it')
-    p.add_argument('--overwrite', action='store_true', help='replace an existing Lai split for this stage')
+    p.add_argument('--overwrite', action='store_true', help='replace an existing KAI split for this stage')
     mode.add_argument('--tokenize-existing', action='store_true',
                       help='CPT only: append whole-document tokens to an audited split')
     p.add_argument('--tokenizer', help='CPT only: local tokenizer snapshot or Hugging Face model ID')

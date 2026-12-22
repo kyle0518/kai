@@ -19,7 +19,7 @@
 
 ## 在 VPS 預覽正文
 
-在 `/home/ubuntu/lai` 開啟終端機。第一行預覽第 1 片初篩網頁，第二行從成品解碼第 101 至 103 篇，第三行查看驗證集。用 `--chars` 限制每篇顯示字數。預覽只在本機執行。
+在 `/home/ubuntu/kai` 開啟終端機。第一行預覽第 1 片初篩網頁，第二行從成品解碼第 101 至 103 篇，第三行查看驗證集。用 `--chars` 限制每篇顯示字數。預覽只在本機執行。
 
 ```bash
 .venv/bin/python3 -m training.preview --web 1
@@ -29,7 +29,7 @@
 
 ## 使用方式
 
-`data/zh-tw/prepared/lai-zh-hant-1b-v1.zip` 是供本機離線移轉的版本。解壓後有五個檔案。
+`data/zh-tw/prepared/kai-zh-hant-1b-v1.zip` 是供本機離線移轉的版本。解壓後有五個檔案。
 
 - `manifest.json` 記錄版本、來源、SHA-256、分詞器、各來源 token 數與程式雜湊。
 - `train.u32` 與 `validation.u32` 是小端序 uint32，分詞器 SHA-256 與固定的 Qwen3.5-2B-Base `tokenizer.json` 相同。續用時以 manifest 的雜湊為準，不覆寫既有產物的來源紀錄。每篇加一個 EOS 248044，無 padding。兩個集合各自以固定種子打亂整篇文章。
@@ -54,7 +54,7 @@ assert ids[-1] == 248044
 
 1. [先前清理的中文維基百科](midtraining.md)沿用所有訓練和驗證條目以及原有分組。來源為 Wikipedia contributors via BigScience ROOTS，資料卡列 CC BY-SA 3.0，並有 BigScience Ethical Charter。
 2. [agentlans/traditional-chinese](https://huggingface.co/datasets/agentlans/traditional-chinese) 的 raw 組，由 CC100、CulturaX、FineWeb2、HPLT 2.0 組成。保留作者標示的 ODC-BY 與上游名稱。這是資料庫層級的標示，原始網頁權利可能不同。網頁只有文字和來源資料庫名稱，無法逐頁回查 URL 或判定所有原作者的授權。分享資料或發布模型前需評估適用條件。
-3. raw 組已經過上游用字篩選。另兩個組態從中衍生，不重複計入。Lai 不依文章主題、國家或地名挑選。清理器根據漢字比例、標點、簡體字清單、連續數字及常見網頁樣板篩選段落，再排除過短、過度重複及疑似促銷頁。未做文體配額，可能含廣告殘留、不完整上下文、錯誤資訊或個人資料。
+3. raw 組已經過上游用字篩選。另兩個組態從中衍生，不重複計入。KAI 不依文章主題、國家或地名挑選。清理器根據漢字比例、標點、簡體字清單、連續數字及常見網頁樣板篩選段落，再排除過短、過度重複及疑似促銷頁。未做文體配額，可能含廣告殘留、不完整上下文、錯誤資訊或個人資料。
 4. 用 NFKC、小寫化和移除非字母數字後的段落雜湊，對新網頁做跨來源去重。先加入百科兩組段落，避免複製已保留的完整段落。網頁按清理後全文雜湊保留約 1% 驗證。語意改寫、不同斷行及同一作品不同章節仍可能跨集合。此驗證集用於量測語言模型 loss，不代表聊天能力。
 
 ## 網頁如何清洗

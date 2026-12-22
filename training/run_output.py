@@ -76,9 +76,9 @@ def training_output(flags):
     # With --nproc, the parent reserves one child and forwards its explicit path.
     # Independent torchrun workers must not reserve different directories.
     if 'LOCAL_RANK' in os.environ:
-        raise ValueError('To reuse an existing --output with DDP or FSDP2, launch with lai train ... --nproc N, '
+        raise ValueError('To reuse an existing --output with DDP or FSDP2, launch with kai train ... --nproc N, '
                          'or pass a fresh --output path to torchrun.')
     prefix = 'resume' if option(flags, '--resume') else 'run'
     with claim_child(root, prefix) as path:
-        print(f'Lai {prefix} output: {path}', file=sys.stderr, flush=True)
+        print(f'KAI {prefix} output: {path}', file=sys.stderr, flush=True)
         yield at_output(flags, path)

@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from . import full, train
-from lai_model.architecture_config import architecture_settings
+from kai_model.architecture_config import architecture_settings
 
 
 def probe(output, architecture, device, dtype, hardware):
@@ -22,7 +22,7 @@ def probe(output, architecture, device, dtype, hardware):
                             layer_types=['linear_attention', 'full_attention'], tie_word_embeddings=True,
                             rope_parameters=dict(rope_type='default', rope_theta=10000000,
                                                  mrope_section=[2, 1, 1], partial_rotary_factor=.25))
-    with TemporaryDirectory(prefix='lai-tpu-probe-') as tmp:
+    with TemporaryDirectory(prefix='kai-tpu-probe-') as tmp:
         folder = Path(tmp)
         Qwen3_5ForCausalLM(cfg).save_pretrained(folder)
         settings = architecture_settings(architecture)

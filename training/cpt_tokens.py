@@ -15,9 +15,9 @@ from tempfile import TemporaryDirectory
 from . import data_cache, prepare_sft as audit, prep_workers, qwen
 from .data_progress import DataProgress
 
-SCHEMA = 'lai-cpt-doc-tokens-v1'
+SCHEMA = 'kai-cpt-doc-tokens-v1'
 SUBDIR = 'cpt-tokens'
-PREFIX = 'lai-cpt-token-'
+PREFIX = 'kai-cpt-token-'
 SPLITS = ('train', 'validation')
 MANIFEST = 'manifest.json'
 FILES = tuple(f'{s}.{x}' for s in SPLITS for x in ('u32', 'idx.u64'))
@@ -93,7 +93,7 @@ def inspect(folder, *, paths=None, expected_tokenizer=None, verify_payload=True)
     raw = (Path(folder) / MANIFEST).read_bytes()
     dataset = json.loads(raw)
     meta = json.loads(paths[MANIFEST].read_bytes())
-    if (dataset.get('schema') != 'lai-cpt-v1' or dataset.get('review_required') is not False
+    if (dataset.get('schema') != 'kai-cpt-v1' or dataset.get('review_required') is not False
             or dataset.get('held_out_sha256') != audit.Holdout().sha256
             or meta.get('schema') != SCHEMA
             or meta.get('split_manifest_sha256') != sha256(raw).hexdigest()):
@@ -135,7 +135,7 @@ def build(folder, model, revision=None, *, verified=None, progress=False):
     manifest = verified if verified is not None else prepare_stage.verify(folder, 'cpt')
     source_sha = audit.file_hash(folder / MANIFEST)
     eod = _eod(tok)
-    with TemporaryDirectory(prefix='.lai-doc-tokens-', dir=folder) as tmp:
+    with TemporaryDirectory(prefix='.kai-doc-tokens-', dir=folder) as tmp:
         done = Path(tmp) / SUBDIR
         done.mkdir()
         splits = {}

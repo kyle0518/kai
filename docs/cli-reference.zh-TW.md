@@ -1,11 +1,11 @@
-# Lai 命令參考
+# KAI 命令參考
 
 [首頁](../README.zh-TW.md) · [English](cli-reference.md) · **繁體中文**
 
-下表整理常用選項。完整旗標與當前預設值可用 `./lai --help`、`./lai plan --help` 或 `./lai train cpt --help` 查看。
+下表整理常用選項。完整旗標與當前預設值可用 `./kai --help`、`./kai plan --help` 或 `./kai train cpt --help` 查看。
 
 <a id="plan"></a>
-## 規劃：`./lai plan`
+## 規劃：`./kai plan`
 
 規劃工具會按目前 GPU 選擇配置；有明確指定的優化器、精度、視窗或多卡模式就保留。見[單卡、多卡與短測](multi-gpu.zh-TW.md#plan-before-training)。
 
@@ -37,25 +37,25 @@
 | `-h`／`--help` | 關閉 | 只顯示說明，不探測 GPU。 |
 
 <a id="train"></a>
-## 訓練：`./lai train`
+## 訓練：`./kai train`
 
-在 Jupyter，`!./lai plan …` 執行時會即時更新一列進度，顯示推薦指令時清掉該列。若 Notebook 前端不支援 shell 原地更新，可用 Notebook 核心的 Python 直接呼叫 `training.cli.main([...])`，或在 Python cell 使用專案的獨立環境：
+在 Jupyter，`!./kai plan …` 執行時會即時更新一列進度，顯示推薦指令時清掉該列。若 Notebook 前端不支援 shell 原地更新，可用 Notebook 核心的 Python 直接呼叫 `training.cli.main([...])`，或在 Python cell 使用專案的獨立環境：
 
 ```python
 from training.progress_style import run_in_notebook
-run_in_notebook([".venv/bin/python", "lai", "plan", "cpt", "--data", "data/cpt"])
+run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"])
 ```
 
 這也適用於 `doctor` 和 `train`；FSDP2／DDP 只由 rank 0 發送進度。終端機和 Notebook 的 shell cell 中，`clean`、`prepare`、`train` 都使用同一種進度條格式並原地更新，顯示階段、完成數和百分比。訓練以 `CPT | Training`（或目前的訓練階段）為標籤，並保留訓練指標和最終摘要。重導向時改用間隔顯示的純文字進度。用 `--log-format json` 保留原始訓練日誌，`metrics.jsonl` 不受進度顯示影響。
 
-要開始新的全量 CPT／SFT，可用 `plan` 給的指令；手動執行時請指定底模和輸出路徑。若輸出目錄已存在，新訓練會另外建立 `run-NNNN/` 子目錄。接上一階段或續訓時，請保留原本的模型來源。 若在 DDP／FSDP2 沿用輸出目錄，請讓 Lai 啟動各進程；直接用 `torchrun` 時，請傳入尚未使用的輸出路徑。
+要開始新的全量 CPT／SFT，可用 `plan` 給的指令；手動執行時請指定底模和輸出路徑。若輸出目錄已存在，新訓練會另外建立 `run-NNNN/` 子目錄。接上一階段或續訓時，請保留原本的模型來源。 若在 DDP／FSDP2 沿用輸出目錄，請讓 KAI 啟動各進程；直接用 `torchrun` 時，請傳入尚未使用的輸出路徑。
 
 | 常用參數 | 預設值 | 怎麼改 |
 | --- | --- | --- |
 | `--model MODEL` | 無；新訓練必填 | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。從 checkpoint 或上一階段接續時不必填。 |
 | `--revision REF` | 內建 Qwen 模型自動用固定 commit | `Qwen/Qwen3.5-2B-Base`、`Qwen/Qwen3.5-2B` 和本機權重不用填。要改用別的版本或另選 Hub 模型時再填。續訓沿用已記錄的版本。 |
 | `--resume CHECKPOINT_OR_REPO` | 不設定 | `--resume runs/cpt-01/checkpoint.pt` 或 `--resume OWNER/PRIVATE_MODEL_REPO` 用已記錄的模型版本接續**同一階段**和優化器狀態。沿用原設定。若 `--output` 已存在，這次續跑會寫入新的 `resume-NNNN/` 子目錄。 |
-| `--init-full RUN_DIR` | 不設定 | `./lai train sft … --init-full runs/cpt-01` 用 CPT 權重和原底模版本開始**新階段**，優化器重新初始化。 |
+| `--init-full RUN_DIR` | 不設定 | `./kai train sft … --init-full runs/cpt-01` 用 CPT 權重和原底模版本開始**新階段**，優化器重新初始化。 |
 | `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |
 | `--max-steps` | 不設定，沒有步數上限 | `--max-steps 2000` 最多累計更新 2,000 次；輪數先跑完就先停。 |
 | `--max-length` | `2048` tokens | `--max-length 1024` 可縮短視窗。[SFT／QAT](training-stages.zh-TW.md#sft) 的上限包含對話歷史和最後回答。 |
@@ -79,7 +79,7 @@ run_in_notebook([".venv/bin/python", "lai", "plan", "cpt", "--data", "data/cpt"]
 | `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | 不指定，用單張卡 | 選 DDP、FSDP2、串行 MP 或流水線 MP。見[多卡指南](multi-gpu.zh-TW.md)。 |
 | `--nproc N` | DDP／FSDP2 預設 2 | 指定 DDP 或 FSDP2 的本機程序數量。MP 以一個程序用兩張卡。 |
 | `--hf-repo` | 用 `HF_CHECKPOINT_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
-| `--wandb-project PROJECT` | 新訓練用 `WANDB_PROJECT`；未設定則不監控 | `--wandb-project lai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
+| `--wandb-project PROJECT` | 新訓練用 `WANDB_PROJECT`；未設定則不監控 | `--wandb-project kai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
 | `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `HF_CHECKPOINT_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](time-limits.zh-TW.md)。 |
 | `--upload-buffer` | 有設限時時，取 `15m` 和總時間 `20%` 中較短者 | `--upload-buffer 20m` 會預留最後 20 分鐘存檔與上傳。 |
 
@@ -87,7 +87,7 @@ run_in_notebook([".venv/bin/python", "lai", "plan", "cpt", "--data", "data/cpt"]
 
 ## 訓練記錄與續跑
 
-- 每個更新的指標在輸出資料夾的 `metrics.jsonl`，結束時的驗證比較在 `summary.json`。若腳本需要機器可讀的主控台輸出，用 `--log-format json` 或 `LAI_LOG_FORMAT=json`。
+- 每個更新的指標在輸出資料夾的 `metrics.jsonl`，結束時的驗證比較在 `summary.json`。若腳本需要機器可讀的主控台輸出，用 `--log-format json` 或 `KAI_LOG_FORMAT=json`。
 - 若 CPT 設為 2,048 tokens、每卡 1 筆、累積 16 批，視窗填滿時每張卡約處理 32K tokens／更新；以 `metrics.jsonl` 的實際數量為準。
 - [備份與續跑](time-limits.zh-TW.md#重試或續跑)說明同階段續跑、資料指紋與 Hugging Face 備份。切換到 SFT 則用 [`--init-full`](training-stages.zh-TW.md#sft)，不是 `--resume`。
 - 若要記錄曲線，見 [Weights & Biases](wandb.zh-TW.md)；測試本機環境則見 [GPU 安裝指南](environment.zh-TW.md)。

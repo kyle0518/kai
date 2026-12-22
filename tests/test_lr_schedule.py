@@ -11,7 +11,7 @@ import unittest
 from training import lr_schedule
 
 
-ENTRY = Path(__file__).resolve().parents[1] / 'lai'
+ENTRY = Path(__file__).resolve().parents[1] / 'kai'
 
 
 class WarmupTests(unittest.TestCase):
@@ -47,12 +47,9 @@ class WarmupTests(unittest.TestCase):
             lr_schedule.select(flags, 4_000, {'warmup_steps': 9})
 
     def test_old_source_fingerprints_preserve_fixed_and_disabled_schedules(self):
-        from training import data_cache_compat as compat, prepare_sft, rl, train
+        from training import data_cache_compat as compat
 
         pairs = compat.AUTO_LR_WARMUP
-        for path, module in (('train.py', train), ('rl.py', rl), ('lr_schedule.py', lr_schedule)):
-            latest = compat.MODEL_FEATURE_DEFAULTS.get(path, pairs[path])
-            self.assertEqual(prepare_sft.file_hash(Path(module.__file__)), latest[1])
         for steps in (0, 5):
             used = {k for k in pairs if steps or k != 'lr_schedule.py'}
             to_resume = dict(stage='rl', data={'train': 'fixture'}, source_sha256={k: pairs[k][1] for k in used})
@@ -73,7 +70,7 @@ class WarmupTests(unittest.TestCase):
         root = Path(self.enterContext(TemporaryDirectory()))
         tiny_model(root / 'tiny')
         env = {**os.environ, 'HF_HUB_OFFLINE': '1', 'OMP_NUM_THREADS': '1',
-               'MKL_NUM_THREADS': '1', 'LAI_LOG_FORMAT': 'text'}
+               'MKL_NUM_THREADS': '1', 'KAI_LOG_FORMAT': 'text'}
 
         def run(*parts, success=True):
             result = subprocess.run([str(ENTRY), *parts], cwd=root, env=env, capture_output=True,

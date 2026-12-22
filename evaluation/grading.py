@@ -8,9 +8,9 @@ CHOICE = ('mmlu', 'ceval', 'truthfulqa')
 
 def candidates(req):
     name = req['id'].split(':')[0]
-    if name == 'lai_memory':
+    if name == 'kai_memory':
         return ['ALPHA', 'BRAVO', 'UNKNOWN']
-    if name not in (*CHOICE, 'lai_basic'):
+    if name not in (*CHOICE, 'kai_basic'):
         return []
     # Some MMLU question stems have list markers of their own.
     matches = re.findall(r'^([A-Z])\. ', req['turns'][0], re.M)

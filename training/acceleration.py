@@ -92,13 +92,13 @@ def route_gdn(module, rows):
             if str(device) in reference:
                 return plain(*args, **kwargs)
             return upstream(*args, **kwargs)
-        dispatch._lai_upstream_gdn = upstream
+        dispatch._kai_upstream_gdn = upstream
         return dispatch
 
     replacements = {}
     for name in _FUNCTIONS:
         current = getattr(module, name)
-        upstream = getattr(current, '_lai_upstream_gdn', current)
+        upstream = getattr(current, '_kai_upstream_gdn', current)
         plain = reference_gdn(upstream) if reference else None
         if reference and plain is None:
             raise RuntimeError(f'Cannot safely route {name} to the reference implementation. '

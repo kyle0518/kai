@@ -1,4 +1,4 @@
-"""Gated Residual parity and real Lai entry points on an offline 24-layer Qwen."""
+"""Gated Residual parity and real KAI entry points on an offline 24-layer Qwen."""
 from contextlib import redirect_stdout
 import io
 import json
@@ -10,9 +10,9 @@ import unittest
 from unittest.mock import patch
 
 from training import cli, full, lineage, prepare_sft, prepare_stage, qwen
-from lai_model.architecture import apply_architecture
-from lai_model.architecture_config import architecture_settings
-from lai_model.gated_residual import ResidualGate, parameter_names
+from kai_model.architecture import apply_architecture
+from kai_model.architecture_config import architecture_settings
+from kai_model.gated_residual import ResidualGate, parameter_names
 from .test_sft import tiny_model
 
 
@@ -91,8 +91,8 @@ class GatedResidualTests(unittest.TestCase):
                             self.assertTrue(torch.isfinite(grad).all() and grad.abs().sum() > 0, key)
                         gated.eval()
                         with torch.no_grad():
-                            gated.model.layers[0].lai_attn_residual.gain.fill_(0.6)
-                            gated.model.layers[-1].lai_mlp_residual.bias.fill_(0.5)
+                            gated.model.layers[0].kai_attn_residual.gain.fill_(0.6)
+                            gated.model.layers[-1].kai_mlp_residual.bias.fill_(0.5)
                             q = gated(**opts, use_cache=False).logits
                             self.assertFalse(torch.equal(q, p))
                             stepped = gated(ids[:, :-1], attention_mask=mask[:, :-1], use_cache=True)

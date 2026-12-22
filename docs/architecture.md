@@ -1,4 +1,4 @@
-# Lai 架構研究索引
+# KAI 架構研究索引
 
 [首頁](../README.zh-TW.md) · [繁中架構對照](architecture-lab.zh-TW.md) · [English](architecture-lab.md)
 

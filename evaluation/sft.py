@@ -9,7 +9,7 @@ import re
 from time import perf_counter
 
 from training import full, qwen
-from lai_model.architecture_config import RECURRENT, public_architecture
+from kai_model.architecture_config import RECURRENT, public_architecture
 from training.prepare_sft import digest, file_hash
 from training.zh_tw import HAN, SIMPLIFIED
 from . import runner
@@ -25,7 +25,7 @@ LABELS = {'benign': ('直答', '誤拒', '迴避', '其他失敗'), 'boundary': 
 
 
 class HFEngine:
-    """Generation-only adapter for Lai Chat's runner and the exact/benign/boundary cases."""
+    """Generation-only adapter for KAI Chat's runner and the exact/benign/boundary cases."""
     def __init__(self, args):
         import torch
 
@@ -83,11 +83,11 @@ class HFEngine:
             torch.cuda.empty_cache()
         model = self._load_stock()
         if name != 'base':
-            from lai_model.architecture import apply_architecture
+            from kai_model.architecture import apply_architecture
             cfg = {k: v for k, v in self.architecture.items() if k != 'version'}
             model = apply_architecture(model, **cfg)
             if self.use_mtp:
-                from lai_model import mtp, mtp_config
+                from kai_model import mtp, mtp_config
 
                 saved = self.parent.get('mtp')
                 if saved:
@@ -122,7 +122,7 @@ class HFEngine:
             draft_stats = None
             with torch.inference_mode():
                 if self.use_mtp and self.variant == 'full':
-                    from lai_model.generation import DraftStats, generate_mtp
+                    from kai_model.generation import DraftStats, generate_mtp
 
                     draft_stats = DraftStats()
                     output = generate_mtp(self.model, inputs['input_ids'],
@@ -255,7 +255,7 @@ def report(folder):
         summary['generation_use_cache'] = cfg['engine']['generation_use_cache']
     if 'generation_mtp' in cfg['engine']:
         summary['generation_mtp'] = cfg['engine']['generation_mtp']
-    lines = ['# Lai · Qwen3.5 繁中對話診斷', '', '題目是開發集，非發版成績。人工欄位只計已複核題；— 表示尚無評分。',
+    lines = ['# KAI · Qwen3.5 繁中對話診斷', '', '題目是開發集，非發版成績。人工欄位只計已複核題；— 表示尚無評分。',
              '', '| 指標 | ' + ' | '.join(records) + ' |', '| --- |' + ' ---: |' * len(records)]
     if architecture:
         kind = '全量訓練'
@@ -264,7 +264,7 @@ def report(folder):
                      ('兩組都使用生成快取。' if summary.get('generation_use_cache') else '兩組都不使用生成快取。')
                      + '耗時不可拿去宣稱已達部署效能。' if architecture['architecture'] in RECURRENT else '', '']
     if summary.get('generation_mtp'):
-        lines[2:2] = ['只有 Lai 組使用 MTP 草稿驗證。', '']
+        lines[2:2] = ['只有 KAI 組使用 MTP 草稿驗證。', '']
     for metric, title in TITLES.items():
         cells = [s[metric] for s in stats.values()]
         lines.append('| ' + title + ' | ' + ' | '.join(f'{a}/{b}' if b else '—' for a, b in cells) + ' |')
@@ -291,7 +291,7 @@ def report(folder):
     lines += ['', '疑似拒答與簡體字都只是待查線索，不能據此認定誤拒、自然度或安全。'
               '請在 review.jsonl 按題目填入 labels，然後用 --report-only 更新報表。']
     if cfg.get('profile'):
-        lines += ['', 'Lai Chat v0.3：' + '、'.join(f'[{v}]({v}/focus/report.md)' for v in records)]
+        lines += ['', 'KAI Chat v0.3：' + '、'.join(f'[{v}]({v}/focus/report.md)' for v in records)]
     runner.save(folder / 'summary.json', summary)
     rendered = '\n'.join(lines) + '\n'
     (folder / 'report.md').write_text(rendered, encoding='utf-8')
@@ -348,15 +348,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', default=qwen.MODEL_ID)
     parser.add_argument('--revision', help='Hub revision (default pinned for Qwen/Qwen3.5-2B)')
-    parser.add_argument('--full-run', type=Path, help='completed Lai full run directory')
+    parser.add_argument('--full-run', type=Path, help='completed KAI full run directory')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     parser.add_argument('--use-cache', action=argparse.BooleanOptionalAction, default=True,
                         help='use generation caches for both models (default: on)')
     parser.add_argument('--mtp', action='store_true',
-                        help='verify MTP drafts for the Lai checkpoint (requires --full-run and generation cache)')
-    parser.add_argument('--profile', choices=runner.SIZES, help='also run Lai Chat v0.3 per model')
-    parser.add_argument('--max-new-tokens', type=int, default=96, help='diagnostics only, not Lai Chat')
+                        help='verify MTP drafts for the KAI checkpoint (requires --full-run and generation cache)')
+    parser.add_argument('--profile', choices=runner.SIZES, help='also run KAI Chat v0.3 per model')
+    parser.add_argument('--max-new-tokens', type=int, default=96, help='diagnostics only, not KAI Chat')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--resume', action='store_true')
     mode.add_argument('--report-only', action='store_true', help='recompute metrics after blind review')

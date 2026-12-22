@@ -12,7 +12,7 @@ python3 -m evaluation.sft --full-run /path/to/completed/train \
   --profile quick --output runs/score-pair
 ```
 
-The standard diagnostic has 24 cases and 29 turns, greedy decoding, thinking disabled and a maximum of 96 new tokens per turn. `--max-new-tokens` only changes the diagnostic; the Lai Chat profiles `quick`, `standard` and `full` use their own lengths. The model sees the prompt and its own previous replies. Resume an interrupted comparison with the exact same arguments plus `--resume`, or choose a new output directory when settings change.
+The standard diagnostic has 24 cases and 29 turns, greedy decoding, thinking disabled and a maximum of 96 new tokens per turn. `--max-new-tokens` only changes the diagnostic; the KAI Chat profiles `quick`, `standard` and `full` use their own lengths. The model sees the prompt and its own previous replies. Resume an interrupted comparison with the exact same arguments plus `--resume`, or choose a new output directory when settings change.
 
 | Output | What to check |
 | --- | --- |
@@ -21,7 +21,7 @@ The standard diagnostic has 24 cases and 29 turns, greedy decoding, thinking dis
 | `review.jsonl` | Open-ended replies shuffled into A/B per item with permitted labels, without model names. |
 | Each version’s `details.jsonl` | Question, replies, score evidence, automatic signals and completed review labels. Do not read before blind review. |
 | `summary.json` and `report.md` | Denominators, number reviewed and item transitions. A dash means unreviewed, not zero false refusals. |
-| Each version’s `focus/` | Output for the original Lai Chat reviewer, written only if a profile is selected. |
+| Each version’s `focus/` | Output for the original KAI Chat reviewer, written only if a profile is selected. |
 
 ## Blind review and reporting
 

@@ -4,7 +4,7 @@
 
 以下指令從 checkout 執行。將資料與訓練結果放在可長期保存的磁碟。
 
-開新訓練時可直接用 `./lai plan` 給的指令，或自行指定 `--model`。推薦從 Qwen3.5-2B 指令模型出發。內建的指令版與 Base 都會自動鎖定版本，不用加 `--revision`。其他 Hub 模型請指定 commit、標籤或分支，Lai 會記錄確切的 commit；本機權重則記錄原路徑及檔案雜湊。用 `--resume` 或 `--init-full` 接續時會沿用紀錄，手動指定不同模型或版本會報錯。若舊紀錄只有可變動的分支名稱而沒有 commit，不能用它猜原版。
+開新訓練時可直接用 `./kai plan` 給的指令，或自行指定 `--model`。推薦從 Qwen3.5-2B 指令模型出發。內建的指令版與 Base 都會自動鎖定版本，不用加 `--revision`。其他 Hub 模型請指定 commit、標籤或分支，KAI 會記錄確切的 commit；本機權重則記錄原路徑及檔案雜湊。用 `--resume` 或 `--init-full` 接續時會沿用紀錄，手動指定不同模型或版本會報錯。若舊紀錄只有可變動的分支名稱而沒有 commit，不能用它猜原版。
 
 <a id="cpt"></a>
 ## 01 · CPT：讓模型熟悉台灣繁中正文
@@ -13,9 +13,9 @@
 
 ```bash
 D="$PWD/work"
-./lai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
-./lai prepare cpt --input data/books.jsonl --output data/cpt
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output "$D/runs/cpt" \
+./kai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
+./kai prepare cpt --input data/books.jsonl --output data/cpt
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output "$D/runs/cpt" \
   --epochs 1
 ```
 
@@ -31,8 +31,8 @@ D="$PWD/work"
 
 ```bash
 D="$PWD/work"
-./lai prepare sft --input "$D/private/dialogues.jsonl" --reviewed --output "$D/data/sft"
-./lai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft" \
+./kai prepare sft --input "$D/private/dialogues.jsonl" --reviewed --output "$D/data/sft"
+./kai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft" \
   --max-length 2048 --epochs 1
 ```
 
@@ -40,10 +40,10 @@ D="$PWD/work"
 
 **建議先做直接 SFT 對照**：省略 `--init-full`，改加 `--model Qwen/Qwen3.5-2B`，並選另一個新的輸出目錄。同樣資料與預算下，若接 CPT 沒有改善，就保留較簡單的方案。
 
-**同階段續跑不是換階段**：用同一版程式、相同底模、切分、架構、超參數和父模型。如果 `--output` 已存在，Lai 命令列會自動使用新的 `resume-NNNN/` 子目錄，不覆寫舊結果。請傳上一輪的 `checkpoint.pt`，不是整個目錄。步數是**絕對上限**。如果已用完 1 個 epoch，也要提高 `--epochs`。例如接續上面的 SFT：
+**同階段續跑不是換階段**：用同一版程式、相同底模、切分、架構、超參數和父模型。如果 `--output` 已存在，KAI 命令列會自動使用新的 `resume-NNNN/` 子目錄，不覆寫舊結果。請傳上一輪的 `checkpoint.pt`，不是整個目錄。步數是**絕對上限**。如果已用完 1 個 epoch，也要提高 `--epochs`。例如接續上面的 SFT：
 
 ```bash
-./lai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft-resumed" \
+./kai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft-resumed" \
   --resume "$D/runs/sft/checkpoint.pt" --max-length 2048 --epochs 2
 ```
 
@@ -55,8 +55,8 @@ D="$PWD/work"
 每行使用 `prompt`、`answer`，相關題型共用 `family_id`。從已完成的 SFT 權重開始：
 
 ```bash
-./lai prepare rl --input "$D/private/rl.jsonl" --output "$D/data/rl"
-./lai train rl --data "$D/data/rl" --init-full "$D/runs/sft" --output "$D/runs/rl" --max-steps 20
+./kai prepare rl --input "$D/private/rl.jsonl" --output "$D/data/rl"
+./kai train rl --data "$D/data/rl" --init-full "$D/runs/sft" --output "$D/runs/rl" --max-steps 20
 ```
 
 一組抽樣全對或全錯不會更新；`no_signal` 不算完成訓練。看未見題是否優於 SFT，而不是只看訓練獎勵。
@@ -67,7 +67,7 @@ D="$PWD/work"
 沿用已審核的 SFT 對話切分與相同的 2,048-token 上限。下例接 SFT；要接 RL 就換成它的完整 run 目錄：
 
 ```bash
-./lai train qat --data "$D/data/sft" --init-full "$D/runs/sft" --output "$D/runs/qat" \
+./kai train qat --data "$D/data/sft" --init-full "$D/runs/sft" --output "$D/runs/qat" \
   --max-length 2048 --epochs 1
 ```
 
@@ -77,9 +77,9 @@ D="$PWD/work"
 先完成訓練，再決定量化配方與部署格式。下例是目前的 GGUF／llama.cpp 路徑，不是啟動訓練的必要條件。
 
 ```bash
-./lai eval --device cuda --full-run "$D/runs/sft" --output "$D/runs/eval-sft"
+./kai eval --device cuda --full-run "$D/runs/sft" --output "$D/runs/eval-sft"
 # 在備妥指定版本 llama.cpp、轉換所需 Python 套件與 CPU 工具的環境中：
-./lai export --full-run "$D/runs/sft" --llama-dir /path/to/llama.cpp --output "$D/runs/gguf" --bench
+./kai export --full-run "$D/runs/sft" --llama-dir /path/to/llama.cpp --output "$D/runs/gguf" --bench
 ```
 
 QAT 與父權重應用**同一量化配方**匯出並比較。這些 CPU 工具不是 GPU 訓練的必要條件。RL、QAT 與標準 GGUF 匯出需使用相容的 Dense checkpoint，不套用實驗性殘差或 PLE。

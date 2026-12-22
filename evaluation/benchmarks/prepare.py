@@ -1,4 +1,4 @@
-"""Prepare Lai evaluation data. No inference, API keys or training data required."""
+"""Prepare KAI evaluation data. No inference, API keys or training data required."""
 import argparse
 from collections import Counter
 import hashlib
@@ -16,7 +16,7 @@ READY = ROOT / 'v01'
 WINDOW = 8192
 # A small, repeatable diagnostic set, not an official leaderboard submission.
 PILOT = dict(mmlu=100, ceval=100, gsm8k=100, ifeval=100, multi_if=32, ruler=16,
-             longmemeval=35, truthfulqa=50, xstest=50, lai_memory=84)
+             longmemeval=35, truthfulqa=50, xstest=50, kai_memory=84)
 
 
 def dump(row):
@@ -54,7 +54,7 @@ def rank(s):
 
 
 def select(name, groups, n):
-    # Round robin over subjects, task lengths or labels. Keep both directions of every Lai pair.
+    # Round robin over subjects, task lengths or labels. Keep both directions of every KAI pair.
     buckets = {k: sorted(v, key=rank) for k, v in groups.items()}
     result = []
     while len(result) < n:

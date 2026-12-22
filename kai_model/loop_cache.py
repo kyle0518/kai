@@ -6,7 +6,7 @@ import torch
 from transformers.cache_utils import DynamicCache
 
 
-class LaiCache(DynamicCache):
+class KAICache(DynamicCache):
     """Model-owned hybrid cache, including just enough token context for PLE."""
 
     def __init__(self, backbone, schedule=None):
@@ -62,7 +62,7 @@ class LaiCache(DynamicCache):
                                   for x in self.ple_tail)
 
 
-class DualLoopCache(LaiCache):
+class DualLoopCache(KAICache):
     def __init__(self, backbone):
         # Keep physical indices for first visits; each second visit uses its own slots.
         super().__init__(backbone, backbone.cache_schedule)

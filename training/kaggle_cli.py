@@ -15,18 +15,18 @@ from tempfile import TemporaryDirectory
 
 from .progress_style import NOTEBOOK_PREFIX
 from . import prepare_sft, prepare_stage
-from lai_model.architecture_config import add_gated_residual_option
+from kai_model.architecture_config import add_gated_residual_option
 from .model_flags import add_loop_option
 
 ROOT = Path(__file__).resolve().parents[1]
-CODE_FILE = 'lai-training.ipynb'
+CODE_FILE = 'kai-training.ipynb'
 ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTeslaA100', 'NvidiaH100'),
                 'tpu': ('TpuV5E8', 'TpuV6E8')}
 # Do not package .git, auth files, fixtures, notebooks, arbitrary input data, or user outputs.
 RUNTIME = (
-    'training/timebox.py', 'training/lr_schedule.py', 'training/arguments.py', 'training/precision.py', 'training/progress.py', 'training/progress_style.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/gpu_kernels.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/mp_pipeline.py', 'training/mp_dual.py', 'training/plan_memory.py', 'training/fsdp_optimizers.py', 'lai_model/mtp.py', 'lai_model/mtp_config.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
-    'training/kaggle_job.py', 'training/model_flags.py', 'lai_model/architecture.py', 'lai_model/architecture_config.py', 'lai_model/loop_cache.py', 'lai_model/dual_loop.py', 'lai_model/gated_residual.py',
-    'lai_model/__init__.py', 'lai_model/inference_ops.py', 'lai_model/_triton_gates.py', 'lai_model/generation.py', 'lai_model/forward.py', 'lai_model/ple_config.py', 'lai_model/ple.py',
+    'training/timebox.py', 'training/lr_schedule.py', 'training/arguments.py', 'training/precision.py', 'training/progress.py', 'training/progress_style.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/gpu_kernels.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/mp_pipeline.py', 'training/mp_dual.py', 'training/plan_memory.py', 'training/fsdp_optimizers.py', 'kai_model/mtp.py', 'kai_model/mtp_config.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
+    'training/kaggle_job.py', 'training/model_flags.py', 'kai_model/architecture.py', 'kai_model/architecture_config.py', 'kai_model/loop_cache.py', 'kai_model/dual_loop.py', 'kai_model/gated_residual.py',
+    'kai_model/__init__.py', 'kai_model/inference_ops.py', 'kai_model/_triton_gates.py', 'kai_model/generation.py', 'kai_model/forward.py', 'kai_model/ple_config.py', 'kai_model/ple.py',
     'training/prep_workers.py', 'training/prepared_output.py', 'training/data_cache.py', 'training/data_cache_compat.py', 'training/prepare_sft.py', 'training/qwen.py', 'training/lineage.py',
     'training/requirements-sft.txt', 'training/sft.py', 'training/train.py', 'training/sft_seed.json', 'training/zh_tw.py',
     'evaluation/engine.py', 'evaluation/grading.py', 'evaluation/profiles.py',
@@ -39,12 +39,12 @@ RUNTIME = (
 )
 DATA_FILES = ('manifest.json', 'train.jsonl', 'validation.jsonl')
 STAGED_FILES = (*DATA_FILES, 'dataset-metadata.json')
-BUILD_FILES = (CODE_FILE, 'kernel-metadata.json', 'lai-plan.json')
+BUILD_FILES = (CODE_FILE, 'kernel-metadata.json', 'kai-plan.json')
 OWNER = re.compile(r'[a-z0-9][a-z0-9_-]{0,49}')
 SLUG = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*')
 
-FORMAT = 'lai-utf8-cells-v1'
-MAGIC = '%%writefile {LAI_REPO}/'
+FORMAT = 'kai-utf8-cells-v1'
+MAGIC = '%%writefile {KAI_REPO}/'
 
 SETUP = """
 import hashlib
@@ -55,14 +55,14 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-LAI_TEMP = TemporaryDirectory(prefix='lai-kaggle-')
-LAI_REPO = Path(LAI_TEMP.name) / 'repo'
-for name in LAI_HASHES:
-    (LAI_REPO / name).parent.mkdir(parents=True, exist_ok=True)
+KAI_TEMP = TemporaryDirectory(prefix='kai-kaggle-')
+KAI_REPO = Path(KAI_TEMP.name) / 'repo'
+for name in KAI_HASHES:
+    (KAI_REPO / name).parent.mkdir(parents=True, exist_ok=True)
 """.strip()
 
-LAUNCH = ('LAI_PROGRESS_PREFIX = ' + repr(NOTEBOOK_PREFIX) + '\n' + """
-def lai_notebook_display():
+LAUNCH = ('KAI_PROGRESS_PREFIX = ' + repr(NOTEBOOK_PREFIX) + '\n' + """
+def kai_notebook_display():
     try:
         from IPython import get_ipython
         from IPython.display import Pretty, display
@@ -73,10 +73,10 @@ def lai_notebook_display():
     return Pretty, display
 
 
-def lai_show_line(raw, renderer, handles):
-    if raw.startswith(LAI_PROGRESS_PREFIX):
+def kai_show_line(raw, renderer, handles):
+    if raw.startswith(KAI_PROGRESS_PREFIX):
         try:
-            item = json.loads(raw[len(LAI_PROGRESS_PREFIX):])
+            item = json.loads(raw[len(KAI_PROGRESS_PREFIX):])
             channel, line = item['channel'], item['line']
             if channel not in ('prepare', 'training', 'plan', 'doctor') or not isinstance(line, str) or len(line) > 4096:
                 raise ValueError('Unknown progress record')
@@ -104,24 +104,24 @@ def lai_show_line(raw, renderer, handles):
 
 
 try:
-    for name, expected in LAI_HASHES.items():
-        path = LAI_REPO / name
+    for name, expected in KAI_HASHES.items():
+        path = KAI_REPO / name
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-            raise ValueError(f'Lai source missing or checksum mismatch: {name}. Rebuild the notebook.')
-    settings = Path(LAI_TEMP.name) / 'settings.json'
+            raise ValueError(f'KAI source missing or checksum mismatch: {name}. Rebuild the notebook.')
+    settings = Path(KAI_TEMP.name) / 'settings.json'
     settings.write_text(json.dumps(JOB, ensure_ascii=False), encoding='utf-8')
-    env = dict(os.environ, PYTHONUNBUFFERED='1', LAI_NOTEBOOK_PROGRESS='events')
+    env = dict(os.environ, PYTHONUNBUFFERED='1', KAI_NOTEBOOK_PROGRESS='events')
     if not ALLOW_INTERNET:
         env.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
     # A kernel worker is not a TTY. Relay complete lines to the kernel so IPython can update a display.
-    print('Lai code sha256:', LAI_CODE_SHA256, flush=True)
+    print('KAI code sha256:', KAI_CODE_SHA256, flush=True)
     argv = [sys.executable, '-u', '-m', 'training.kaggle_job', '--settings', str(settings)]
-    renderer, handles = lai_notebook_display(), {}
-    with subprocess.Popen(argv, cwd=LAI_REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    renderer, handles = kai_notebook_display(), {}
+    with subprocess.Popen(argv, cwd=KAI_REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           encoding='utf-8', errors='replace', bufsize=1) as child:
         try:
             for line in child.stdout:
-                if not lai_show_line(line, renderer, handles):
+                if not kai_show_line(line, renderer, handles):
                     renderer = None
         except BaseException:
             if child.poll() is None:
@@ -131,7 +131,7 @@ try:
         if returncode:
             raise subprocess.CalledProcessError(returncode, argv)
 finally:
-    LAI_TEMP.cleanup()
+    KAI_TEMP.cleanup()
 """.strip())
 
 
@@ -202,7 +202,7 @@ def summary(job, checksum, config=None, folder=None):
              f"max_length {job['max_length']}" if job.get('max_length') is not None else '']
     run = ' · '.join(part for part in parts if part) or '（預設值）'
     return [
-        f"# Lai · {job.get('stage', 'training')} / {job.get('mode', 'smoke')}",
+        f"# KAI · {job.get('stage', 'training')} / {job.get('mode', 'smoke')}",
         '',
         f"- kernel: `{config.get('id', 'local test build')}`",
         f"- datasets: {datasets}",
@@ -225,17 +225,17 @@ def notebook(job, internet, files, config=None, folder=None):
         return dict(cell_type='code', id=ident, metadata={}, source=source.splitlines(keepends=True),
                     execution_count=None, outputs=[])
 
-    header = dict(cell_type='markdown', id='lai-plan', metadata={},
+    header = dict(cell_type='markdown', id='kai-plan', metadata={},
                   source=[line + '\n' for line in summary(job, manifest_digest(hashes), config, folder)])
     # One setting per line; a single 5 KB line is unreadable in the Kaggle editor.
     settings = (f'JOB = {pprint.pformat(job, width=100, sort_dicts=False)}\n'
-                f'LAI_CODE_SHA256 = {manifest_digest(hashes)!r}\n'
+                f'KAI_CODE_SHA256 = {manifest_digest(hashes)!r}\n'
                 f'ALLOW_INTERNET = {internet!r}\n'
-                f'LAI_HASHES = {pprint.pformat(hashes, width=100, sort_dicts=False)}\n\n{SETUP}\n')
-    cells = [header, code('lai-setup', settings)]
+                f'KAI_HASHES = {pprint.pformat(hashes, width=100, sort_dicts=False)}\n\n{SETUP}\n')
+    cells = [header, code('kai-setup', settings)]
     for i, (name, body) in enumerate(files.items()):
-        cells.append(code(f'lai-file-{i:02}', f'{MAGIC}{name}\n{body}'))
-    cells.append(code('lai-run', LAUNCH + '\n'))
+        cells.append(code(f'kai-file-{i:02}', f'{MAGIC}{name}\n{body}'))
+    cells.append(code('kai-run', LAUNCH + '\n'))
     return dict(nbformat=4, nbformat_minor=5,
                 metadata={'kernelspec': {'name': 'python3', 'language': 'python', 'display_name': 'Python 3'},
                           'language_info': {'name': 'python'}}, cells=cells)
@@ -296,7 +296,7 @@ def build(args):
     def populate(folder):
         write_json(folder / 'kernel-metadata.json', config)
         write_json(folder / CODE_FILE, notebook(job, not args.offline, files, config, str(args.output)))
-        write_json(folder / 'lai-plan.json', {
+        write_json(folder / 'kai-plan.json', {
             'source_format': FORMAT, 'code_sha256': manifest_digest(hashes), 'file_sha256': hashes,
             'code_files': list(RUNTIME), 'job': job, 'accelerator': accelerator,
         })
@@ -325,9 +325,9 @@ def literals(source):
 
 def unpack(args):
     job = Path(args.job)
-    plan_file, notebook_file = job / 'lai-plan.json', job / CODE_FILE
+    plan_file, notebook_file = job / 'kai-plan.json', job / CODE_FILE
     if not (plan_file.is_file() and notebook_file.is_file()):
-        raise ValueError(f'{job} is not a folder this tool built; expected lai-plan.json and {CODE_FILE}')
+        raise ValueError(f'{job} is not a folder this tool built; expected kai-plan.json and {CODE_FILE}')
     plan = json.loads(plan_file.read_text(encoding='utf-8'))
     cells = json.loads(notebook_file.read_text(encoding='utf-8'))['cells']
     names = plan['code_files']
@@ -336,7 +336,7 @@ def unpack(args):
     if plan.get('source_format') == FORMAT:
         if len(cells) != len(names) + 3:
             raise ValueError('Unexpected number of notebook cells')
-        declared = literals(''.join(cells[1]['source'])).get('LAI_HASHES', {})
+        declared = literals(''.join(cells[1]['source'])).get('KAI_HASHES', {})
         files = {}
         for name, cell in zip(names, cells[2:-1], strict=True):
             line, _, body = ''.join(cell['source']).partition('\n')
@@ -452,7 +452,7 @@ def main(argv=None):
     from .precision import add_options as add_precision_options
 
     add_precision_options(nb)
-    from lai_model import mtp_config, ple_config
+    from kai_model import mtp_config, ple_config
 
     mtp_config.add_options(nb)
     ple_config.add_options(nb)
@@ -461,7 +461,7 @@ def main(argv=None):
     nb.add_argument('--accelerator', help='Kaggle machine shape matching --device')
     nb.add_argument('--stage', choices=('cpt', 'sft', 'rl', 'qat'), default='sft')
     nb.add_argument('--init-full', help='mounted previous full run (train directory)')
-    nb.add_argument('--from-kernel', help='attach and locate the previous Lai training output')
+    nb.add_argument('--from-kernel', help='attach and locate the previous KAI training output')
     nb.add_argument('--from-dataset', help='attach an owner/slug and find its prepared split')
     nb.add_argument('--group-size', type=int, help='RL only: samples per prompt (default: 4)')
     nb.add_argument('--max-new-tokens', type=int, help='RL only: generated tokens including EOS')

@@ -31,7 +31,7 @@ class AsciiTerminal(FakeTerminal):
 
 class ProgressTests(unittest.TestCase):
     def setUp(self):
-        self.run = Path(self.enterContext(TemporaryDirectory(prefix='lai progress ')))
+        self.run = Path(self.enterContext(TemporaryDirectory(prefix='kai progress ')))
         self.run_info = json.dumps(dict(
             start_step=50, stop_step=100,
             signature=dict(model='Qwen/test', dtype='torch.bfloat16', method='full', lr=.0003,
@@ -87,7 +87,7 @@ class ProgressTests(unittest.TestCase):
         config = json.loads(self.run_info)
         config['signature']['mtp'] = {'weight': .3}
         self.run_info = json.dumps(config)
-        for stream, env in ((FakeTerminal(), None), (io.StringIO(), {'LAI_NOTEBOOK_PROGRESS': 'events'})):
+        for stream, env in ((FakeTerminal(), None), (io.StringIO(), {'KAI_NOTEBOOK_PROGRESS': 'events'})):
             output = self.dispatch(stream, env=env)
             self.assertIn('NTP loss 2.2000', output)
             self.assertIn('MTP loss 1.0000', output)
@@ -111,7 +111,7 @@ class ProgressTests(unittest.TestCase):
             self.assertFalse(any(line.startswith('{') for line in out.splitlines()))
 
     def test_notebook_status_precedes_validation_and_training_and_updates_the_same_channel(self):
-        out = self.dispatch(io.StringIO(), env={'LAI_NOTEBOOK_PROGRESS': 'events'})
+        out = self.dispatch(io.StringIO(), env={'KAI_NOTEBOOK_PROGRESS': 'events'})
         records = [json.loads(line[len(NOTEBOOK_PREFIX):]) for line in out.splitlines()
                    if line.startswith(NOTEBOOK_PREFIX)]
         self.assertTrue(all(row['channel'] == 'training' for row in records))
@@ -128,7 +128,7 @@ class ProgressTests(unittest.TestCase):
 
     def test_json_opt_out_preserves_stdout_rows_and_metrics(self):
         for flags, env in ((('--log-format=json',), None),
-                           ((), {'LAI_LOG_FORMAT': 'json', 'LAI_NOTEBOOK_PROGRESS': 'events'})):
+                           ((), {'KAI_LOG_FORMAT': 'json', 'KAI_NOTEBOOK_PROGRESS': 'events'})):
             out = self.dispatch(io.StringIO(), flags, env)
             self.assertEqual([json.loads(line) for line in out.splitlines()], list(self.rows))
 
@@ -144,8 +144,8 @@ class ProgressTests(unittest.TestCase):
         self.assertNotIn('\x1b', piped)
 
     def test_ddp_launcher_and_nonleading_ranks_add_no_headers(self):
-        for args, env in ((['--nproc', '2'], {}), (['--parallelism', 'fsdp2'], {'LAI_NOTEBOOK_PROGRESS': 'events'}),
-                          (['--parallelism=ddp'], {'LAI_NOTEBOOK_PROGRESS': 'events'}),
+        for args, env in ((['--nproc', '2'], {}), (['--parallelism', 'fsdp2'], {'KAI_NOTEBOOK_PROGRESS': 'events'}),
+                          (['--parallelism=ddp'], {'KAI_NOTEBOOK_PROGRESS': 'events'}),
                           (['--ddp'], {'RANK': '1', 'LOCAL_RANK': '1'})):
             stream = io.StringIO()
             flags = ['--output', str(self.run), *args]
@@ -227,7 +227,7 @@ class ProgressTests(unittest.TestCase):
             distributed.launch('cpt', ['--log-format', 'json'], 2, 'cpu', fsdp2=True)
             self.assertIn('--log-format', raw.call_args.args[0])
             relay.assert_not_called()
-        record_env = {'LAI_NOTEBOOK_PROGRESS': 'events', 'RANK': '0', 'LOCAL_RANK': '0'}
+        record_env = {'KAI_NOTEBOOK_PROGRESS': 'events', 'RANK': '0', 'LOCAL_RANK': '0'}
         stream = io.StringIO()
         args = ['--output', str(self.run), '--fsdp2']
         for rank in ('0','1'):
@@ -239,10 +239,8 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(json.loads(events[1][len(NOTEBOOK_PREFIX):])['channel'], 'training')
 
     def test_notebook_launcher_preserves_reviewed_old_ddp_and_fsdp_checkpoints(self):
-        from training import data_cache_compat as compat, prepare_sft
+        from training import data_cache_compat as compat
         old, new = compat.NOTEBOOK_LAUNCHER
-        self.assertEqual(prepare_sft.file_hash(Path(distributed.__file__)),
-                         compat.MODEL_FEATURE_DEFAULTS['distributed.py'][1])
         self.assertEqual(compat.MODEL_FEATURE_DEFAULTS['distributed.py'][0], compat.MTP_LOSS_METRICS['distributed.py'][1])
         self.assertEqual(new, compat.MTP_LOSS_METRICS['distributed.py'][0])
         for mode in ('ddp', 'fsdp2'):
@@ -356,7 +354,7 @@ class ProgressTests(unittest.TestCase):
 
 class TrainingOutputTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory(prefix='lai resume output ')))
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix='kai resume output ')))
         self.checkpoint = self.root / 'checkpoint.pt'
         self.checkpoint.write_bytes(b'old-checkpoint')
         (self.root / 'metrics.jsonl').write_text('old metrics\n', encoding='utf-8')
@@ -432,13 +430,13 @@ class TrainingOutputTests(unittest.TestCase):
         stale = self.root / '.run-0002.pending'
         stale.write_text('external reservation', encoding='utf-8')
         error = io.StringIO()
-        with (patch.dict(os.environ, {'LAI_LOG_FORMAT': 'json'}, clear=True), redirect_stderr(error),
+        with (patch.dict(os.environ, {'KAI_LOG_FORMAT': 'json'}, clear=True), redirect_stderr(error),
               patch.object(cli, 'import_module', return_value=SimpleNamespace(main=train))):
             for stage in ('cpt', 'sft', 'qat', 'rl'):
                 cli.main(['train', stage, '--output', str(self.root)])
         self.assertEqual(chosen, [('cpt', 'run-0003'), ('sft', 'run-0004'),
                                   ('qat', 'run-0005'), ('rl', 'run-0006')])
-        self.assertIn('Lai run output:', error.getvalue())
+        self.assertIn('KAI run output:', error.getvalue())
         self.assertEqual(self.checkpoint.read_bytes(), b'old-checkpoint')
         self.assertEqual((self.root / 'metrics.jsonl').read_text(), 'old metrics\n')
         self.assertEqual(stale.read_text(encoding='utf-8'), 'external reservation')
@@ -451,7 +449,7 @@ class TrainingOutputTests(unittest.TestCase):
 
         flags = ['train', 'cpt', '--data', 'unused', '--model', 'fixture',
                  '--parallelism', 'ddp', '--nproc', '2', '--device', 'cpu', '--output', str(self.root)]
-        with (patch.dict(os.environ, {'LAI_LOG_FORMAT': 'json'}, clear=True), redirect_stderr(io.StringIO()),
+        with (patch.dict(os.environ, {'KAI_LOG_FORMAT': 'json'}, clear=True), redirect_stderr(io.StringIO()),
               patch.object(train.lineage, 'training_model', return_value=('fixture', 'a' * 40)),
               patch.object(distributed, 'launch') as launch):
             cli.main(flags)

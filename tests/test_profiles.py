@@ -23,7 +23,7 @@ class ProfileTests(unittest.TestCase):
                 preview(args)
             self.assertIn(f'{cases} cases, {turns} turns', out.getvalue())
         self.assertTrue(groups['quick'] < groups['standard'] < groups['full'])
-        memory = {uid for uid in groups['standard'] if uid.startswith('lai_memory:00:')}
+        memory = {uid for uid in groups['standard'] if uid.startswith('kai_memory:00:')}
         self.assertEqual(len(memory), 7)
         self.assertTrue(memory <= groups['quick'])
 
@@ -43,7 +43,7 @@ class ProfileTests(unittest.TestCase):
         model.infer.return_value = dict(answers=['A'], likelihood=None, calls=[])
         with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
             folder = Path(tmp) / 'runs' / 'quick'
-            args = ['lai', '--profile', 'quick', '--output', str(folder), '--mode', 'generate']
+            args = ['kai', '--profile', 'quick', '--output', str(folder), '--mode', 'generate']
             with patch.object(runner, 'REPO', Path(tmp)), patch.object(
                     runner, 'isolated', return_value=nullcontext(model)), patch('sys.argv', args):
                 runner.main()

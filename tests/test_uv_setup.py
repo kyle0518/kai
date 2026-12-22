@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @unittest.skipUnless(sys.platform == 'linux', 'Linux setup')
 class UVSetupTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory(prefix='lai uv ')))
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix='kai uv ')))
         (self.root / 'training').mkdir()
         shutil.copy(ROOT / 'training/setup-uv.sh', self.root / 'training')
         shutil.copy(ROOT / 'requirements.txt', self.root)
@@ -92,7 +92,7 @@ printf '| NVIDIA-SMI 570.00  Driver Version: 570.00   CUDA Version: %s |\\n' "$C
         self.assertFalse(self.trace.exists())
 
     def test_public_launcher_prefers_checkout_venv_in_a_new_shell(self):
-        shutil.copy(ROOT / 'lai', self.root)
+        shutil.copy(ROOT / 'kai', self.root)
         (self.root / 'training/cli.py').write_text(
             'import sys\ndef main(**kwargs): print(sys.prefix)\n', encoding='utf-8')
         venv.EnvBuilder(with_pip=False).create(self.root / '.venv')
@@ -101,6 +101,6 @@ printf '| NVIDIA-SMI 570.00  Driver Version: 570.00   CUDA Version: %s |\\n' "$C
         for python, expected in ((sys._base_executable, '.venv'),
                                  (str(self.root / 'external/bin/python'), 'external')):
             with self.subTest(environment=expected):
-                output = subprocess.check_output([python, str(self.root / 'lai')], cwd=self.bin,
+                output = subprocess.check_output([python, str(self.root / 'kai')], cwd=self.bin,
                                                  env=env, text=True)
                 self.assertEqual(Path(output.strip()), self.root / expected)

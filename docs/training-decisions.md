@@ -66,8 +66,8 @@ Loop 讓 L8–L11 與 L12–L15 各跑兩輪，使用各自的零起始閘門，
 
 ```bash
 python3 -m unittest tests.test_prepare_stage tests.test_prepare_sft tests.test_rl tests.test_full tests.test_dual_loop
-LAI_LLAMA_DIR=runs/llama.cpp python3 -m unittest tests.test_qat
+KAI_LLAMA_DIR=runs/llama.cpp python3 -m unittest tests.test_qat
 ```
 
 - **訓練與續訓**：使用微型 Qwen3.5 驗證權重更新、完整 checkpoint 重載和驗證結果。另用全參數 Loop 驗證 CPT／SFT 重載與未量化生成。這是離線流程檢查，不代表實際顯存用量或正式模型品質。
-- **Q4_0 數值**：把含零值與正負等幅極值的 65,536 個權重先轉 F16，比對模擬器與本機編譯的 `quantize_row_q4_0_ref` → `dequantize_row_q4_0`。容許誤差為零。沒設 `LAI_LLAMA_DIR` 會略過這個原生測試。通過只表示這些浮點輸入的參考格點一致，不表示整個量化模型與訓練代理等價。
+- **Q4_0 數值**：把含零值與正負等幅極值的 65,536 個權重先轉 F16，比對模擬器與本機編譯的 `quantize_row_q4_0_ref` → `dequantize_row_q4_0`。容許誤差為零。沒設 `KAI_LLAMA_DIR` 會略過這個原生測試。通過只表示這些浮點輸入的參考格點一致，不表示整個量化模型與訓練代理等價。

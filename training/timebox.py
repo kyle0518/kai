@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 from time import monotonic
 
-ORIGIN = 'LAI_SCRIPT_START_MONOTONIC'
+ORIGIN = 'KAI_SCRIPT_START_MONOTONIC'
 REPO_ENV = 'HF_CHECKPOINT_REPO'
 CHECKPOINT_STAGES = ('cpt', 'sft', 'rl', 'qat')
 REPO = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}')
@@ -77,10 +77,10 @@ def atomic_json(path, obj):
 
 def upload(checkpoint, repo, path_in_repo):
     if checkpoint.is_symlink() or not checkpoint.is_file() or checkpoint.name != 'checkpoint.pt':
-        raise ValueError('Select a local Lai checkpoint.pt, not a directory or symlink')
+        raise ValueError('Select a local KAI checkpoint.pt, not a directory or symlink')
     api = private_api(repo)  # Recheck access/visibility at delivery, not only at startup.
     commit = api.upload_file(path_or_fileobj=checkpoint, path_in_repo=path_in_repo, repo_id=repo,
-                             repo_type='model', commit_message='Save resumable Lai training checkpoint')
+                             repo_type='model', commit_message='Save resumable KAI training checkpoint')
     files = api.get_paths_info(repo, [path_in_repo], revision=commit.oid, repo_type='model')
     if len(files) != 1 or files[0].path != path_in_repo or files[0].size != checkpoint.stat().st_size:
         raise RuntimeError('Hub did not verify the committed checkpoint path and file size')
@@ -90,7 +90,7 @@ def upload(checkpoint, repo, path_in_repo):
 def remote_path(stage):
     if stage not in CHECKPOINT_STAGES:
         raise ValueError(f'Unknown checkpoint stage: {stage}')
-    return f'lai-checkpoints/{stage}/latest/{stage}-checkpoint.pt'
+    return f'kai-checkpoints/{stage}/latest/{stage}-checkpoint.pt'
 
 
 def _resolve_stage(out, explicit=None):
@@ -129,7 +129,7 @@ def _publish(out, repo, receipt_name, result, *, stage, uploaded_status, elapsed
         remote = upload(path, repo, result['remote_path'])
     except Exception:
         record(status='upload_unverified')
-        print(f'Hub backup not confirmed. Keep {path}; retry with lai upload-checkpoint.', flush=True)
+        print(f'Hub backup not confirmed. Keep {path}; retry with kai upload-checkpoint.', flush=True)
         raise
     record(status=uploaded_status, remote=remote)
     print(json.dumps(result, ensure_ascii=False), flush=True)
@@ -177,7 +177,7 @@ class Budget:
 
 
 def retry(argv):
-    p = argparse.ArgumentParser(prog='lai upload-checkpoint', description='Retry one private Hub checkpoint backup.')
+    p = argparse.ArgumentParser(prog='kai upload-checkpoint', description='Retry one private Hub checkpoint backup.')
     p.add_argument('--checkpoint', type=Path, required=True)
     p.add_argument('--hf-repo', required=True)
     p.add_argument('--stage', choices=CHECKPOINT_STAGES,

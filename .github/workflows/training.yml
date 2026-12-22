@@ -2,9 +2,9 @@ name: Training entry points
 on:
   push:
     branches: [main]
-    paths: ['lai', 'README*.md', 'requirements.txt', 'training/**', 'lai_model/**', 'evaluation/**', 'tests/**', '.github/workflows/training.yml']
+    paths: ['kai', 'README*.md', 'requirements.txt', 'training/**', 'kai_model/**', 'evaluation/**', 'tests/**', '.github/workflows/training.yml']
   pull_request:
-    paths: ['lai', 'README*.md', 'requirements.txt', 'training/**', 'lai_model/**', 'evaluation/**', 'tests/**', '.github/workflows/training.yml']
+    paths: ['kai', 'README*.md', 'requirements.txt', 'training/**', 'kai_model/**', 'evaluation/**', 'tests/**', '.github/workflows/training.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -32,7 +32,7 @@ jobs:
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: Test through the public entry point
         run: |
-          ./lai --help
+          ./kai --help
           python -m unittest -v tests.test_architecture tests.test_dual_loop tests.test_gated_residual tests.test_ple tests.test_acceleration tests.test_fsdp2 tests.test_data_cache tests.test_cpt_tokens tests.test_plan_training tests.test_data_progress
       - name: Check the other training entry points
         run: |

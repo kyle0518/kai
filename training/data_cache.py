@@ -15,10 +15,10 @@ from zlib import crc32
 
 from . import prepare_sft as audit, prep_workers
 
-SCHEMA = 'lai-token-cache-v1'
-EXPECTED = {'cpt': 'lai-cpt-v1', 'rl': 'lai-rlvr-v1', 'sft': 'lai-chat-sft-v1'}
+SCHEMA = 'kai-token-cache-v1'
+EXPECTED = {'cpt': 'kai-cpt-v1', 'rl': 'kai-rlvr-v1', 'sft': 'kai-chat-sft-v1'}
 SPLITS = ('train', 'validation')
-PORTABLE_PREFIX = 'lai-token-cache-'
+PORTABLE_PREFIX = 'kai-token-cache-'
 
 
 def resume_matches(previous, current):
@@ -40,7 +40,7 @@ def resume_matches(previous, current):
 
 def add_options(parser):
     options = parser.add_mutually_exclusive_group()
-    options.add_argument('--data-cache-dir', type=Path, help='persistent local token cache (LAI_DATA_CACHE_DIR)')
+    options.add_argument('--data-cache-dir', type=Path, help='persistent local token cache (KAI_DATA_CACHE_DIR)')
     options.add_argument('--no-data-cache', action='store_true', help='do not read or write a persistent token cache')
 
 
@@ -50,8 +50,9 @@ def location(args):
         if explicit:
             raise ValueError('--no-data-cache cannot be combined with --data-cache-dir')
         return None
-    override = os.environ.get('LAI_DATA_CACHE_DIR')
-    default = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'lai' / 'data'
+    override = os.environ.get('KAI_DATA_CACHE_DIR')
+    root = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
+    default = root / 'kai' / 'data'
     return Path(explicit or override or default).expanduser().resolve()
 
 
@@ -150,7 +151,7 @@ def _examples(path, kind, tok, length, *, cap=None, budget=None):
 def _packed(values):
     result = array('I', values)
     if result.itemsize != 4:
-        raise RuntimeError('Lai token cache needs 32-bit unsigned integers')
+        raise RuntimeError('KAI token cache needs 32-bit unsigned integers')
     if sys.byteorder != 'little':
         result.byteswap()
     return result.tobytes()
@@ -187,9 +188,9 @@ class CachedSplit:
             row = self.db.execute(f'SELECT prompt,target,answer,crc FROM {self.name} WHERE id=?',
                                   (index,)).fetchone()
         except sqlite3.DatabaseError as error:
-            raise ValueError('Lai token cache is damaged; run again with --no-data-cache or a new cache directory') from error
+            raise ValueError('KAI token cache is damaged; run again with --no-data-cache or a new cache directory') from error
         if row is None or _checksum(*row[:3]) != row[3]:
-            raise ValueError('Lai token cache has missing or damaged tokens; use a new cache directory')
+            raise ValueError('KAI token cache has missing or damaged tokens; use a new cache directory')
         prompt, target, answer, _ = row
         if self.kind == 'rl':
             return _unpacked(prompt), answer
@@ -232,7 +233,7 @@ def _validator_key(kind):
 
 @contextmanager
 def _lock(path):
-    # Lai trains on Linux; lock by key even across independent launches and torchrun ranks.
+    # KAI trains on Linux; lock by key even across independent launches and torchrun ranks.
     import fcntl
 
     with path.open('a+b') as handle:
@@ -328,7 +329,7 @@ def _load(args, stack, folder, kind, tok, verify, *, cap=None, budget=None):
                     os.replace(tmp, target)
                 hit = _open(target, key, kind)
                 if hit is None:
-                    raise ValueError('Failed to open freshly built Lai token cache')
+                    raise ValueError('Failed to open freshly built KAI token cache')
     db, datasets = hit
     stack.callback(db.close)
     unchanged()

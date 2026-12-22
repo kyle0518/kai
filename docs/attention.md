@@ -2,15 +2,15 @@
 
 [Home](../README.md) · **English** · [繁體中文](attention.zh-TW.md)
 
-Lai’s Qwen3.5-2B backbone has **6 full-attention layers** and **18 Gated DeltaNet layers**. They use different acceleration paths. [Pinned model configuration](https://huggingface.co/Qwen/Qwen3.5-2B/blob/15852e8c16360a2fea060d615a32b45270f8a8fc/config.json)
+KAI’s Qwen3.5-2B backbone has **6 full-attention layers** and **18 Gated DeltaNet layers**. They use different acceleration paths. [Pinned model configuration](https://huggingface.co/Qwen/Qwen3.5-2B/blob/15852e8c16360a2fea060d615a32b45270f8a8fc/config.json)
 
 ## Full attention: PyTorch SDPA on CUDA
 
-With the default `--attention-backend auto`, CUDA training uses SDPA without a separately installed `flash-attn` package. PyTorch chooses a kernel according to the GPU, dtype, tensor shape and mask. It may use FlashAttention or another kernel; Lai does not force FlashAttention. The existing causal mask and padding behavior are unchanged. `--attention-backend eager` selects the reference implementation. The actual setting is recorded in `run.json`. [PyTorch SDPA](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html)
+With the default `--attention-backend auto`, CUDA training uses SDPA without a separately installed `flash-attn` package. PyTorch chooses a kernel according to the GPU, dtype, tensor shape and mask. It may use FlashAttention or another kernel; KAI does not force FlashAttention. The existing causal mask and padding behavior are unchanged. `--attention-backend eager` selects the reference implementation. The actual setting is recorded in `run.json`. [PyTorch SDPA](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html)
 
 ```bash
-./lai doctor
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt
+./kai doctor
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt
 ```
 
 <a id="delta-net"></a>
@@ -21,12 +21,12 @@ CUDA setup installs pinned `flash-linear-attention[cuda]` and `causal-conv1d` af
 ```bash
 bash training/setup-uv.sh
 source .venv/bin/activate
-./lai doctor
+./kai doctor
 ```
 
-With an existing CUDA PyTorch environment, use `./lai setup` instead. The installer checks the official release catalog first and uses a matching wheel if one is published. If no wheel matches, setup moves straight to the pinned source build. If it must build `causal-conv1d`, install a CUDA toolkit with `nvcc` matching the active PyTorch CUDA build and a compatible C++ compiler. For offline setup, include both packages and their dependencies in a local `--wheelhouse`; use a causal-conv1d wheel built for the same Python, PyTorch, CUDA and C++ ABI.
+With an existing CUDA PyTorch environment, use `./kai setup` instead. The installer checks the official release catalog first and uses a matching wheel if one is published. If no wheel matches, setup moves straight to the pinned source build. If it must build `causal-conv1d`, install a CUDA toolkit with `nvcc` matching the active PyTorch CUDA build and a compatible C++ compiler. For offline setup, include both packages and their dependencies in a local `--wheelhouse`; use a causal-conv1d wheel built for the same Python, PyTorch, CUDA and C++ ABI.
 
-`doctor` verifies that both packages import and probes their CUDA forward and backward passes on the actual GPUs. Training also probes them before using them. Installed packages are not proof that a device supports every kernel; if a device fails the probe, Lai reports why and uses the PyTorch reference path.
+`doctor` verifies that both packages import and probes their CUDA forward and backward passes on the actual GPUs. Training also probes them before using them. Installed packages are not proof that a device supports every kernel; if a device fails the probe, KAI reports why and uses the PyTorch reference path.
 
 If this run requires the accelerated path, add `--require-gdn-kernels` to fail when any participating GPU does not pass the probe. To compare the reference path, or after a CUDA kernel leaves the current process unable to continue, use `--gdn-kernels off` in a new process. This does not affect SDPA for full attention. DDP ranks probe their own GPUs and choose a common usable path; `--split-model` probes both GPUs. `run.json` records the path, reason and package versions per GPU. Exact resumption requires the same full-attention and GDN settings and package versions.
 
@@ -40,7 +40,7 @@ python -m training.build_causal_conv1d_wheel --output wheelhouse
 
 The script builds the checksum-verified PyPI source against the active PyTorch. It exports a compiled `.whl` and a JSON file with the exact Python, PyTorch, CUDA, C++ ABI and wheel checksum. It does not start training or replace PyTorch. Use `--source-archive PATH` to supply your own copy of the pinned source tarball, and `--jobs N` to set compiler parallelism.
 
-Keep one wheelhouse per target environment. Copy the wheel and JSON to a matching Linux environment, and pass the `.whl` path to `bash training/setup-uv.sh --causal-wheel PATH_TO_WHEEL`, or use `./lai setup --causal-wheel PATH_TO_WHEEL` when CUDA PyTorch is already installed. Setup validates the wheel against the active ABI and installs the remaining dependencies normally; finish with `./lai doctor --require-gdn-kernels`. The exported wheel is **only** causal-conv1d; a fully offline `./lai setup --wheelhouse ...` also needs FLA and the other dependencies.
+Keep one wheelhouse per target environment. Copy the wheel and JSON to a matching Linux environment, and pass the `.whl` path to `bash training/setup-uv.sh --causal-wheel PATH_TO_WHEEL`, or use `./kai setup --causal-wheel PATH_TO_WHEEL` when CUDA PyTorch is already installed. Setup validates the wheel against the active ABI and installs the remaining dependencies normally; finish with `./kai doctor --require-gdn-kernels`. The exported wheel is **only** causal-conv1d; a fully offline `./kai setup --wheelhouse ...` also needs FLA and the other dependencies.
 
 [FLA installation](https://github.com/fla-org/flash-linear-attention/blob/v0.6.2/INSTALL.md) · [causal-conv1d project and wheels](https://github.com/Dao-AILab/causal-conv1d) · [Transformers local kernel selection](https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/integrations/hub_kernels.py)
 

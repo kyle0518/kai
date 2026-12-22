@@ -1,1 +1,1 @@
-"""Offline tests for the Lai CLI, model, training, and evaluation."""
+"""Offline tests for the KAI CLI, model, training, and evaluation."""

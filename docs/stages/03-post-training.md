@@ -6,11 +6,11 @@
 
 ## Start post-training
 
-依 [03 RL](../training-stages.zh-TW.md#rl) 用 `./lai prepare rl` 準備 `prompt/answer`，再用 `./lai train rl --init-full runs/sft` 做串行同策略取樣。RL 讀取相容的 Dense 全參數 checkpoint，不需要合併權重。也可用 `./lai train qat --init-full runs/sft` 跳過 RL。Loop 及實驗性殘差或 PLE 先做未量化評估。
+依 [03 RL](../training-stages.zh-TW.md#rl) 用 `./kai prepare rl` 準備 `prompt/answer`，再用 `./kai train rl --init-full runs/sft` 做串行同策略取樣。RL 讀取相容的 Dense 全參數 checkpoint，不需要合併權重。也可用 `./kai train qat --init-full runs/sft` 跳過 RL。Loop 及實驗性殘差或 PLE 先做未量化評估。
 
 ### 固定共同起跑點與直接 SFT 對照
 
-保留原始 SFT 的 `run.json`、`summary.json`、`checkpoint.pt` 和獨立驗證集。現行 `--init-full` 依階段驗證父權重；`--resume` 只用於資料、架構和優化器設定不變的同階段續跑，不能用來把新資料接在舊 optimizer 上。若要比較自蒸餾、偏好資料或外部 trainer，讓各方法從同一份已固定的權重出發，記錄相同的訓練預算與種子。下列研究方法不是 Lai 內建的一鍵流程。
+保留原始 SFT 的 `run.json`、`summary.json`、`checkpoint.pt` 和獨立驗證集。現行 `--init-full` 依階段驗證父權重；`--resume` 只用於資料、架構和優化器設定不變的同階段續跑，不能用來把新資料接在舊 optimizer 上。若要比較自蒸餾、偏好資料或外部 trainer，讓各方法從同一份已固定的權重出發，記錄相同的訓練預算與種子。下列研究方法不是 KAI 內建的一鍵流程。
 
 ## 3.0　先決定哪種監督訊號值得花算力
 

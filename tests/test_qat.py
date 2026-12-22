@@ -16,13 +16,13 @@ from .test_sft import tiny_model
 @unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers')),
                      'install training/requirements-sft.txt plus PyTorch')
 class QATTests(unittest.TestCase):
-    @unittest.skipUnless(os.getenv('LAI_LLAMA_DIR'), 'set LAI_LLAMA_DIR for native GGML comparison')
+    @unittest.skipUnless(os.getenv('KAI_LLAMA_DIR'), 'set KAI_LLAMA_DIR for native GGML comparison')
     def test_native_q4_round_trip(self):
         """Compare 65,536 weights to the pinned build's scalar reference, not another approximation."""
         import ctypes as ct
         import torch
         from training.qat import q4_0
-        lib = ct.CDLL(str((Path(os.environ['LAI_LLAMA_DIR']) / 'build/bin/libggml-base.so').resolve()))
+        lib = ct.CDLL(str((Path(os.environ['KAI_LLAMA_DIR']) / 'build/bin/libggml-base.so').resolve()))
         for op in (lib.quantize_row_q4_0_ref, lib.dequantize_row_q4_0):
             op.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int64]
             op.restype = None

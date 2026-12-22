@@ -2,15 +2,15 @@
 
 [首頁](../README.zh-TW.md) · [English](attention.md) · **繁體中文**
 
-Lai 的 Qwen3.5-2B 包含 **6 層完整注意力**和 **18 層 Gated DeltaNet**。兩種層用不同的加速方式。[固定模型設定](https://huggingface.co/Qwen/Qwen3.5-2B/blob/15852e8c16360a2fea060d615a32b45270f8a8fc/config.json)
+KAI 的 Qwen3.5-2B 包含 **6 層完整注意力**和 **18 層 Gated DeltaNet**。兩種層用不同的加速方式。[固定模型設定](https://huggingface.co/Qwen/Qwen3.5-2B/blob/15852e8c16360a2fea060d615a32b45270f8a8fc/config.json)
 
 ## 完整注意力：CUDA 預設用 PyTorch SDPA
 
-不加參數（`--attention-backend auto`）時，CUDA 訓練走 SDPA，不需要另裝 `flash-attn`。PyTorch 依 GPU、精度、張量形狀和遮罩選擇適用的核心，可能用 FlashAttention，也可能用其他核心；Lai 不強制 Flash。訓練原有的 causal mask 和 padding 設定不變。`--attention-backend eager` 可切回參考實作，`run.json` 記錄實際設定。[PyTorch SDPA 說明](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html)
+不加參數（`--attention-backend auto`）時，CUDA 訓練走 SDPA，不需要另裝 `flash-attn`。PyTorch 依 GPU、精度、張量形狀和遮罩選擇適用的核心，可能用 FlashAttention，也可能用其他核心；KAI 不強制 Flash。訓練原有的 causal mask 和 padding 設定不變。`--attention-backend eager` 可切回參考實作，`run.json` 記錄實際設定。[PyTorch SDPA 說明](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html)
 
 ```bash
-./lai doctor
-./lai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt
+./kai doctor
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt
 ```
 
 <a id="delta-net"></a>
@@ -21,10 +21,10 @@ CUDA 安裝流程在 PyTorch 裝好後，會安裝固定版本的 `flash-linear-
 ```bash
 bash training/setup-uv.sh
 source .venv/bin/activate
-./lai doctor
+./kai doctor
 ```
 
-若已有 CUDA PyTorch 環境，改用 `./lai setup`。安裝器會先核對官方發行清單，有相容的 wheel 才下載；若沒有，就直接編譯固定版原始碼。若需從原始碼編譯 `causal-conv1d`，要有與 PyTorch CUDA 版本相容的工具組（含 `nvcc`）和 C++ 編譯器。離線時用 `--wheelhouse` 提供兩個套件及相關依賴，其中 causal-conv1d 的 wheel 要符合 Python、PyTorch、CUDA 和 C++ ABI。
+若已有 CUDA PyTorch 環境，改用 `./kai setup`。安裝器會先核對官方發行清單，有相容的 wheel 才下載；若沒有，就直接編譯固定版原始碼。若需從原始碼編譯 `causal-conv1d`，要有與 PyTorch CUDA 版本相容的工具組（含 `nvcc`）和 C++ 編譯器。離線時用 `--wheelhouse` 提供兩個套件及相關依賴，其中 causal-conv1d 的 wheel 要符合 Python、PyTorch、CUDA 和 C++ ABI。
 
 `doctor` 會確認兩個套件能匯入，並在實際使用的 GPU 上測試前向和反向。訓練也會重新檢查；若某張卡未通過，會印原因並使用 PyTorch 參考路徑。裝好不等於這張卡就一定能用快核心。
 
@@ -40,7 +40,7 @@ python -m training.build_causal_conv1d_wheel --output wheelhouse
 
 腳本會核對 PyPI 原始碼的 SHA-256，再用目前的 PyTorch 編譯。產出包括真正的 `.whl` 和一份 JSON，記錄 Python、PyTorch、CUDA、C++ ABI 及 wheel 雜湊。不會開始訓練，也不會更換 PyTorch。若已備妥固定版原始碼壓縮檔，可用 `--source-archive PATH`；用 `--jobs N` 可指定編譯並行數。
 
-不同目標環境請分開放。把 wheel 和 JSON 複製到環境相符的 Linux 訓練機，用 `bash training/setup-uv.sh --causal-wheel PATH_TO_WHEEL` 指定 wheel。若已裝好 CUDA PyTorch，可改用 `./lai setup --causal-wheel PATH_TO_WHEEL`。安裝會確認 wheel 與目標環境相容，其他依賴照常安裝；最後跑 `./lai doctor --require-gdn-kernels`。這支腳本只匯出 causal-conv1d；若要完全離線用 `./lai setup --wheelhouse ...`，還要準備 FLA 和其他依賴。
+不同目標環境請分開放。把 wheel 和 JSON 複製到環境相符的 Linux 訓練機，用 `bash training/setup-uv.sh --causal-wheel PATH_TO_WHEEL` 指定 wheel。若已裝好 CUDA PyTorch，可改用 `./kai setup --causal-wheel PATH_TO_WHEEL`。安裝會確認 wheel 與目標環境相容，其他依賴照常安裝；最後跑 `./kai doctor --require-gdn-kernels`。這支腳本只匯出 causal-conv1d；若要完全離線用 `./kai setup --wheelhouse ...`，還要準備 FLA 和其他依賴。
 
 [FLA 安裝說明](https://github.com/fla-org/flash-linear-attention/blob/v0.6.2/INSTALL.md) · [causal-conv1d 專案與 wheel](https://github.com/Dao-AILab/causal-conv1d) · [Transformers 的本機核心選擇](https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/integrations/hub_kernels.py)
 

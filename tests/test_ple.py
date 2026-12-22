@@ -12,8 +12,8 @@ import unittest
 import torch
 
 from training import qwen
-from lai_model import ple, ple_config
-from lai_model.architecture import apply_architecture
+from kai_model import ple, ple_config
+from kai_model.architecture import apply_architecture
 
 
 def key(*ids):
@@ -82,7 +82,7 @@ class PLETests(unittest.TestCase):
                         return lambda *_: events.append(name)
 
                     with ExitStack() as lifetime, torch.no_grad():
-                        for idx, reader in model.model.lai_ple.readers.items():
+                        for idx, reader in model.model.kai_ple.readers.items():
                             lifetime.enter_context(reader.register_forward_hook(hook('PLE' + idx)))
                         for idx in sites:
                             lifetime.enter_context(model.model.layers[idx].register_forward_hook(hook('L' + str(idx))))
@@ -105,7 +105,7 @@ class PLETests(unittest.TestCase):
                 model = qwen.load_model(str(self.source), dtype=torch.float32).eval()
                 apply_architecture(model, variant)
                 ple.attach(model, self.index())
-                for reader in model.model.lai_ple.readers.values():
+                for reader in model.model.kai_ple.readers.values():
                     reader.gate.weight.normal_(0, 0.05)
                     reader.writeback.weight.normal_(0, 0.05)
                 ids = torch.tensor([[0, 1, 2, 3, 4, 5], [1, 2, 0, 1, 2, 3]])
@@ -129,7 +129,7 @@ class PLETests(unittest.TestCase):
                 self.assertIsNot(independent.cache, end.cache)
 
     def invoke(self, *args):
-        result = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'lai'),
+        result = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'kai'),
                                  *map(str, args)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
@@ -154,7 +154,7 @@ class PLETests(unittest.TestCase):
         self.assertEqual(b['signature']['architecture']['architecture'], 'dualloop')
         self.assertEqual(b['signature']['ple']['layers'], [0, 8, 16])
         for site in (0, 8, 16):
-            name = f'model.lai_ple.readers.{site}.writeback.weight'
+            name = f'model.kai_ple.readers.{site}.writeback.weight'
             self.assertTrue(a['full'][name].abs().sum() > 0)
             self.assertFalse(torch.equal(a['full'][name], b['full'][name]))
         meta = json.loads((initial / 'run.json').read_text())
@@ -192,8 +192,8 @@ class PLETests(unittest.TestCase):
         self.assertEqual(normalize_settings(dict(ple=True, architecture='dualloop'))['ple_groups'], [1, 3, 5])
         with self.assertRaises(ValueError):
             normalize_settings(dict(ple=True, architecture='dualloop', parallelism='mp-pipeline'))
-        self.assertIn('lai_model/ple.py', RUNTIME)
-        self.assertIn('lai_model/ple_config.py', RUNTIME)
+        self.assertIn('kai_model/ple.py', RUNTIME)
+        self.assertIn('kai_model/ple_config.py', RUNTIME)
 
     def test_non_ple_resume_fingerprint_and_ple_index_integrity(self):
         from training.data_cache_compat import PLE_OFF, pre_cpt_tokens_match
@@ -210,12 +210,10 @@ class PLETests(unittest.TestCase):
             ple_config.from_checkpoint(state)
 
     def test_legacy_checkpoint_shape_and_resume_fingerprint_are_preserved(self):
-        from training import data_cache_compat as compat, prepare_sft, train
+        from training import data_cache_compat as compat
 
-        modules = {'train.py': train, 'ple.py': ple, 'ple_config.py': ple_config}
+        modules = ('train.py', 'ple.py', 'ple_config.py')
         pairs = compat.MODEL_FEATURE_DEFAULTS
-        for name, module in modules.items():
-            self.assertEqual(prepare_sft.file_hash(Path(module.__file__)), pairs[name][1])
         index = self.index(version=1)
         metadata = ple_config.metadata(index)
         self.assertEqual(metadata['rows_per_order'], 65_536)

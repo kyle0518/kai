@@ -103,7 +103,7 @@ class KernelInstallTests(unittest.TestCase):
                       native=True, name='causal-conv1d'):
         from packaging.tags import sys_tags
 
-        root = Path(self.enterContext(TemporaryDirectory(prefix='lai prebuilt ')))
+        root = Path(self.enterContext(TemporaryDirectory(prefix='kai prebuilt ')))
         tag = tag or str(next(sys_tags()))
         release = release or f'{kernels.CAUSAL}+{kernels.causal_build_tag(torch, installed)}'
         canonical = f'causal_conv1d-{release}-{tag}.whl'

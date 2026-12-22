@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from lai_model.architecture_config import ARCHITECTURES, PUBLIC_ARCHITECTURES, architecture_settings
+from kai_model.architecture_config import ARCHITECTURES, PUBLIC_ARCHITECTURES, architecture_settings
 
 
 class ArchitectureSettingsTests(unittest.TestCase):
@@ -30,6 +30,23 @@ class ArchitectureSettingsTests(unittest.TestCase):
 
 
 class PackageCompatibilityTests(unittest.TestCase):
+    def test_current_source_fingerprints(self):
+        # Keep current source pins separate from historical resume fixtures.
+        from training.prepare_sft import file_hash
+
+        root = Path(__file__).resolve().parents[1]
+        expected = {
+            'training/train.py': '12b767f605f48cec9bec82f56fdb6259d4f1d140c6131004d395d5fcada4e9dc',
+            'training/rl.py': 'e9494bb59ba4251aaf2395f34a324cfdd0ede7873ee31ae49570184bafeeba48',
+            'training/lr_schedule.py': 'd4a53930da32859b408f1f345d8df27521df30892025087bb37c7a45bb93c33d',
+            'training/distributed.py': '5b1af7755bde92930483d0f373ba1e71c8dd4bd7f234802d3bc9d842bca407fa',
+            'kai_model/mtp.py': '8f0aca7be36f506f891098f85a90881707f3ba7c36a7a815bc4d03a3697a7ea6',
+            'kai_model/ple.py': '83911c92c92f2f01aa6252cc08ffcdb6558a28cf941f2f0cf8d1254bf01e4e58',
+            'kai_model/ple_config.py': '75e96d06d82601fa0344dc809c586e563b9301ab9d90eeaac60ca85c3e601068',
+        }
+        for path, digest in expected.items():
+            self.assertEqual(file_hash(root / path), digest, path)
+
     def test_bridge_is_exact_and_still_checks_the_whole_signature(self):
         from training.data_cache_compat import MODEL_PACKAGE, pre_cpt_tokens_match
 
@@ -92,7 +109,7 @@ class ArchitectureTests(unittest.TestCase):
     def test_dense_cacheless_backbone_matches_stock_logits(self):
         import torch
 
-        from lai_model.forward import CachelessBackbone
+        from kai_model.forward import CachelessBackbone
 
         tokens = self.tokens()
         dense, explicit = self.base(), self.base()

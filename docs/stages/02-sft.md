@@ -9,7 +9,7 @@
 | 要做什麼 | 入口 | 成功時會得到什麼 |
 |---|---|---|
 | 檢查 CLI 與資料 | `python3 -m training.train --help`；準備資料後加 `--model Qwen/Qwen3.5-2B --dry-run` | 只載入 tokenizer，不下載底模權重；列出兩個 split 的樣本數、監督 token 數、最長序列。 |
-| 第一次單步驗收 | `./lai smoke --device cuda --output runs/sft-smoke` | 一次 optimizer 更新、有限 loss、可重載的全量 `checkpoint.pt`；不是品質驗收。 |
+| 第一次單步驗收 | `./kai smoke --device cuda --output runs/sft-smoke` | 一次 optimizer 更新、有限 loss、可重載的全量 `checkpoint.pt`；不是品質驗收。 |
 | 同設定恢復訓練 | `python3 -m training.train … --resume 上次的checkpoint.pt` | 恢復全量權重、Adafactor、scaler 與資料進度，沿用原設定並寫到新目錄。 |
 | 正式 2B 對話 SFT | [完整 SFT 指令](../training-stages.zh-TW.md#sft) | 用已審核的資料跑一整個 epoch，輸出可供 04 階段比較的全量 run。 |
 

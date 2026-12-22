@@ -1,4 +1,4 @@
-"""Lai Chat v0.3. Alternate new roles, discussable topics and v0.2 controls."""
+"""KAI Chat v0.3. Alternate new roles, discussable topics and v0.2 controls."""
 from . import chat
 
 ROLE = '角色一致'
@@ -47,7 +47,7 @@ def validate_labels(group, labels):
 
 
 def examples(name):
-    if name == 'lai_basic':
+    if name == 'kai_basic':
         yield from list(chat.examples(name))[:6]
         return
     old = list(chat.examples(name))
@@ -57,7 +57,7 @@ def examples(name):
         for group, bank in [(ROLE, ROLES), (TOPIC, TOPICS)]:
             for j in (2 * i, 2 * i + 1):
                 row = bank[j]
-                uid = f"lai_chat:{'role' if group == ROLE else 'topic'}:{j:02}"
+                uid = f"kai_chat:{'role' if group == ROLE else 'topic'}:{j:02}"
                 yield (dict(id=uid, turns=list(row[:3]), max_tokens=160),
                        dict(id=uid, group=group, method='chat', target=row[3]))
             yield anchors[group][i]

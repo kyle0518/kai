@@ -9,14 +9,14 @@ import sys
 from time import perf_counter
 from types import SimpleNamespace
 
-from lai_model import mtp_config, ple_config
-from lai_model.architecture_config import add_gated_residual_option, architecture_settings
+from kai_model import mtp_config, ple_config
+from kai_model.architecture_config import add_gated_residual_option, architecture_settings
 from training.model_flags import add_loop_option
 from .benchmark_utils import benchmark_revision, nonnegative, positive, synthetic_ple_index, timing_summary
 
 
 def parser():
-    p = argparse.ArgumentParser(prog='lai bench-train', description=__doc__)
+    p = argparse.ArgumentParser(prog='kai bench-train', description=__doc__)
     p.add_argument('--model', required=True, help='Qwen3.5 Hub model or local snapshot to benchmark')
     p.add_argument('--revision', help='Hub commit, tag or branch; omitted: latest Hub revision or a local snapshot')
     add_loop_option(p)
@@ -85,7 +85,7 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     options.revision = revision
     options.method = 'full'
     options.ple = ple_index is not None
-    options._lai_ple_index = ple_index
+    options._kai_ple_index = ple_index
     options.mtp = mtp
     options.split_model = split
     options.mp_pipeline = parallelism == 'mp-pipeline'

@@ -38,9 +38,9 @@ class GatedQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
         else:
             update, _ = self.self_attn(hidden_states=normed, attention_mask=attention_mask, position_ids=position_ids,
                                        cache=cache, position_embeddings=position_embeddings, **kwargs)
-        hidden_states = self.lai_attn_residual(hidden_states, normed, update)
+        hidden_states = self.kai_attn_residual(hidden_states, normed, update)
         normed = self.post_attention_layernorm(hidden_states)
-        return self.lai_mlp_residual(hidden_states, normed, self.mlp(normed))
+        return self.kai_mlp_residual(hidden_states, normed, self.mlp(normed))
 
 
 def enable(decoder):
@@ -49,11 +49,11 @@ def enable(decoder):
         raise ValueError('--gated-residual requires 24 stock Qwen3.5 decoder layers')
     for layer in layers:
         layer.__class__ = GatedQwen3_5DecoderLayer
-        layer.lai_attn_residual = ResidualGate(layer.input_layernorm.weight).train(layer.training)
-        layer.lai_mlp_residual = ResidualGate(layer.post_attention_layernorm.weight).train(layer.training)
+        layer.kai_attn_residual = ResidualGate(layer.input_layernorm.weight).train(layer.training)
+        layer.kai_mlp_residual = ResidualGate(layer.post_attention_layernorm.weight).train(layer.training)
 
 
 def parameter_names(params):
-    suffixes = ('lai_attn_residual.gain', 'lai_attn_residual.bias',
-                'lai_mlp_residual.gain', 'lai_mlp_residual.bias')
+    suffixes = ('kai_attn_residual.gain', 'kai_attn_residual.bias',
+                'kai_mlp_residual.gain', 'kai_mlp_residual.bias')
     return {name for name in params if name.startswith('model.layers.') and name.split('.', 3)[-1] in suffixes}

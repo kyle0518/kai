@@ -146,7 +146,7 @@ class DocumentTokenTests(unittest.TestCase):
 
     def test_public_train_dry_run_matches_reference_without_one_window_cache_per_length(self):
         self.create()
-        cli = Path(__file__).resolve().parents[1] / 'lai'
+        cli = Path(__file__).resolve().parents[1] / 'kai'
         cache = self.root / 'unexpected-cache'
         for limit in (16, 113):
             result = subprocess.run([str(cli), 'train', 'cpt', '--dry-run', '--no-hf-upload', '--data',

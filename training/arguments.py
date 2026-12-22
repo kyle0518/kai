@@ -18,13 +18,13 @@ def add_runtime(parser):
     add_parallelism_option(parser)
     add_attention_options(parser)
     parser.add_argument('--output', type=Path,
-                        help='output path; lai train reuses existing directories via run-NNNN or resume-NNNN children')
+                        help='output path; kai train reuses existing directories via run-NNNN or resume-NNNN children')
     parser.add_argument('--model', help='required for a fresh run; inherited from a checkpoint or parent stage')
     parser.add_argument('--revision', help='Hub commit, tag or branch override; built-in Qwen revisions are automatic and resumed runs inherit their pin')
     parser.add_argument('--device', choices=('cuda', 'cpu', 'tpu'), default='cuda',
                         help='default: cuda; no automatic CPU fallback')
     parser.add_argument('--seed', type=int, default=42)
-    parser.add_argument('--resume', type=Path, help='trusted local checkpoint.pt, or OWNER/PRIVATE_REPO via lai train')
+    parser.add_argument('--resume', type=Path, help='trusted local checkpoint.pt, or OWNER/PRIVATE_REPO via kai train')
     parser.add_argument('--dry-run', action='store_true', help='verify data/tokenization without loading weights')
 
 

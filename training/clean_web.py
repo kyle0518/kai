@@ -13,7 +13,7 @@ def main():
         if digest(RAW/name) != expected:
             raise ValueError(name)
         files.append(RAW/name)
-    with subprocess.Popen(['training/web_filter/target/release/lai-filter', *files],
+    with subprocess.Popen(['training/web_filter/target/release/kai-filter', *files],
                           stdin=subprocess.PIPE) as proc:
         for name in ['train.parquet', 'validation.parquet']:
             if digest(OUTPUT/name) != info['files'][name]:

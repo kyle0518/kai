@@ -17,7 +17,7 @@ def shard_pair(param):
     if (not isinstance(param, DTensor) or param.placements != (Shard(0),)
             or (grad is not None and (not isinstance(grad, DTensor)
                                      or grad.placements != param.placements))):
-        raise ValueError('Lai distributed optimizers require one-dimensional Shard(0) FSDP2 parameters')
+        raise ValueError('KAI distributed optimizers require one-dimensional Shard(0) FSDP2 parameters')
     return param.to_local(), None if grad is None else grad.to_local()
 
 

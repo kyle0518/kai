@@ -1,4 +1,4 @@
-"""Console presentation for Lai training; never writes metrics or checkpoint state."""
+"""Console presentation for KAI training; never writes metrics or checkpoint state."""
 from contextlib import contextmanager, redirect_stdout
 import json
 import math
@@ -183,7 +183,7 @@ class TerminalProgress:
             [clean(x) for x in (dtype, hardware.get('attention_backend')) if x] + memory))
         architecture = sig.get('architecture') or {}
         arch = architecture.get('architecture') if isinstance(architecture, dict) else architecture
-        from lai_model.architecture_config import public_architecture
+        from kai_model.architecture_config import public_architecture
 
         model = [sig.get('model'), public_architecture(arch), sig.get('method'), hardware.get('optimizer') or sig.get('optimizer')]
         if any(model):
@@ -388,7 +388,7 @@ class TerminalProgress:
 def training_display(stage, flags, *, preflight=False):
     """Render training output only; progress rows and artifacts remain untouched."""
     output = option(flags, '--output')
-    mode = option(flags, '--log-format') or os.environ.get('LAI_LOG_FORMAT', 'text')
+    mode = option(flags, '--log-format') or os.environ.get('KAI_LOG_FORMAT', 'text')
     rank = os.environ.get('RANK', os.environ.get('LOCAL_RANK', '0'))
     parallelism = option(flags, '--parallelism')
     worker = 'LOCAL_RANK' in os.environ

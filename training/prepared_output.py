@@ -27,7 +27,7 @@ def check_file(path, overwrite):
 @contextmanager
 def staged_file(path, overwrite):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=path.parent, prefix='.lai-data-', delete=False) as temp:
+    with NamedTemporaryFile(dir=path.parent, prefix='.kai-data-', delete=False) as temp:
         part = Path(temp.name)
     try:
         yield part
@@ -87,7 +87,7 @@ def publish_split(staged, output, overwrite, schema, files, nested):
         return
     # Keep the previous directory outside the build's TemporaryDirectory so a
     # failed rollback never cleans it up. Both renames stay on the same filesystem.
-    backup = Path(mkdtemp(dir=output.parent, prefix='.lai-previous-'))
+    backup = Path(mkdtemp(dir=output.parent, prefix='.kai-previous-'))
     old = backup / 'output'
     try:
         output.rename(old)

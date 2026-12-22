@@ -1,4 +1,4 @@
-"""Resolve a private Hub backup before the public Lai CLI starts training."""
+"""Resolve a private Hub backup before the public KAI CLI starts training."""
 from pathlib import Path
 import re
 
@@ -71,9 +71,9 @@ def _defaults(path, stage, argv):
     state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
     sig = state.get('signature') if isinstance(state, dict) else None
     if not isinstance(sig, dict) or sig.get('stage') != stage:
-        raise ValueError(f'Downloaded checkpoint is not a Lai {stage} checkpoint')
+        raise ValueError(f'Downloaded checkpoint is not a KAI {stage} checkpoint')
     if sig.get('method') != 'full':
-        raise ValueError('Expected a full-parameter Lai checkpoint')
+        raise ValueError('Expected a full-parameter KAI checkpoint')
     check_resume_switches(sig, argv)
     extra = []
 
@@ -93,7 +93,7 @@ def _defaults(path, stage, argv):
         if sig.get('optimizer') in OPTIMIZER_IDS.values():
             set_if_omitted('--optimizer', {v:k for k,v in OPTIMIZER_IDS.items()}[sig['optimizer']])
         arch = sig.get('architecture') or {}
-        from lai_model.architecture_config import ARCHITECTURES
+        from kai_model.architecture_config import ARCHITECTURES
 
         if arch and arch.get('architecture') not in ARCHITECTURES:
             raise ValueError('Unsupported checkpoint architecture; this version trains Dense and Loop')

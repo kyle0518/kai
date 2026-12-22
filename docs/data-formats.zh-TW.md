@@ -8,7 +8,7 @@
 
 | 階段 | 輸入 |
 |---|---|
-| CPT | 可用 `./lai clean` 處理 UTF-8 TXT 書籍，或提供含 `text` 和不重複 `doc_id` 的 JSONL。一本書分成數章時，用相同的 `family_id`。 |
+| CPT | 可用 `./kai clean` 處理 UTF-8 TXT 書籍，或提供含 `text` 和不重複 `doc_id` 的 JSONL。一本書分成數章時，用相同的 `family_id`。 |
 | SFT／QAT | 每行一段審閱過的 JSONL 對話，包含 `messages` 陣列。只監督最後一個助理回覆。 |
 | RL | 每行一組能驗證的 `prompt` 與精確 `answer`。相關變體用同一個 `family_id`。 |
 
@@ -16,11 +16,11 @@
 
 每本書或每篇文章用一個檔案，放進你選的資料夾，再用 `--input` 指定實際路徑。檔名不能重複，至少準備兩個獨立家族，不要把多本書合成一個檔案。
 
-Lai 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、`venv`、`.conda`、`.tox`、`.nox`、`node_modules`、`__pycache__`、`.cache`、`.pytest_cache`、`.mypy_cache`、`.ruff_cache` 這些目錄。檔名去掉副檔名後會成為 `doc_id` 和 `family_id`，所以即使檔案位於不同子資料夾，檔名也不能重複。若有衝突，Lai 會先列出完整路徑，不會寫出結果。
+KAI 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、`venv`、`.conda`、`.tox`、`.nox`、`node_modules`、`__pycache__`、`.cache`、`.pytest_cache`、`.mypy_cache`、`.ruff_cache` 這些目錄。檔名去掉副檔名後會成為 `doc_id` 和 `family_id`，所以即使檔案位於不同子資料夾，檔名也不能重複。若有衝突，KAI 會先列出完整路徑，不會寫出結果。
 
 ```bash
-./lai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
-./lai prepare cpt --input data/books.jsonl --output data/cpt
+./kai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
+./kai prepare cpt --input data/books.jsonl --output data/cpt
 ```
 
 ### SFT：對話
@@ -32,7 +32,7 @@ Lai 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、
 ```
 
 ```bash
-./lai prepare sft --input private/dialogues.jsonl --reviewed --output data/sft
+./kai prepare sft --input private/dialogues.jsonl --reviewed --output data/sft
 ```
 
 ### RL：精確答案
@@ -42,7 +42,7 @@ Lai 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、
 ```
 
 ```bash
-./lai prepare rl --input private/tasks.jsonl --output data/rl
+./kai prepare rl --input private/tasks.jsonl --output data/rl
 ```
 
 ### CPT：在備料時先分詞
@@ -50,11 +50,11 @@ Lai 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、
 底模分詞器確定後，可以在 CPU 上把整篇正文先分詞，不用等 GPU 開機：
 
 ```bash
-./lai prepare cpt --input data/books.jsonl --output data/cpt \
+./kai prepare cpt --input data/books.jsonl --output data/cpt \
   --tokenizer Qwen/Qwen3.5-2B
 ```
 
-如果已切分好且尚未先分詞，改用 `./lai prepare cpt --tokenize-existing --output data/cpt --tokenizer Qwen/Qwen3.5-2B`。只新增 `cpt-tokens/`，不會改寫 JSONL 或原本的 manifest。要改用指令版的其他版本，或選 Base 等其他 Hub 分詞器，請指定 `--revision`；用本機快照時不要加。沒有指定 `--tokenizer` 時，原本只產生 JSONL 的流程仍可用。
+如果已切分好且尚未先分詞，改用 `./kai prepare cpt --tokenize-existing --output data/cpt --tokenizer Qwen/Qwen3.5-2B`。只新增 `cpt-tokens/`，不會改寫 JSONL 或原本的 manifest。要改用指令版的其他版本，或選 Base 等其他 Hub 分詞器，請指定 `--revision`；用本機快照時不要加。沒有指定 `--tokenizer` 時，原本只產生 JSONL 的流程仍可用。
 
 分詞結果保留整篇文件及其邊界，不截斷、不補齊。訓練用同一分詞器，換 `--max-length` 或驗證視窗上限時只重新切視窗，不必重新分詞；這不代表既有 checkpoint 能以不同設定續跑。訓練仍會核對資料切分、分詞器及檔案雜湊。若既有產物是用 Base 分詞器製作，改用指令版訓練時，請從原 JSONL 用指令版分詞器重建到新資料夾，或在訓練時加 `--no-data-cache` 直接讀 JSONL。若還要接續 Base checkpoint，請保留舊資料。分詞檔的隱私等級與原語料相同。
 
@@ -62,16 +62,16 @@ Lai 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、
 
 資料較大時，`clean` 與 `prepare {cpt,sft,rl,qat}` 會依可用 CPU 核心及容器配額平行處理。可用 `--jobs N` 指定程序數，或用 `--jobs 1` 比較單核心。產物列序、來源分組與切分規則不變。Qwen fast tokenizer 也會分批使用多核心分詞；如需自行控制執行緒數，可設定 `RAYON_NUM_THREADS`。
 
-清理好的 TXT 及分詞結果預設存在本機 `~/.cache/lai/data`（若有設定 `XDG_CACHE_HOME` 則用 `$XDG_CACHE_HOME/lai/data`）。可設定 `LAI_DATA_CACHE_DIR`，或在 `clean`、`train` 加 `--data-cache-dir`；要略過快取用 `--no-data-cache`。每次訓練仍會驗原始資料內容；資料、分詞器、視窗長度或不相容的處理程式有變才重建。DDP／FSDP2 共讀同一份快取。
+清理好的 TXT 及分詞結果預設存在本機 `~/.cache/kai/data`（若有設定 `XDG_CACHE_HOME` 則用 `$XDG_CACHE_HOME/kai/data`）。可設定 `KAI_DATA_CACHE_DIR`，或在 `clean`、`train` 加 `--data-cache-dir`；要略過快取用 `--no-data-cache`。每次訓練仍會驗原始資料內容；資料、分詞器、視窗長度或不相容的處理程式有變才重建。DDP／FSDP2 共讀同一份快取。
 
 若要換機使用同一份資料，可先建立可攜快取。底模權重不會載入；第一次仍要有可用的分詞器：
 
 ```bash
-./lai train cpt --dry-run --data data/cpt --model Qwen/Qwen3.5-2B \
+./kai train cpt --dry-run --data data/cpt --model Qwen/Qwen3.5-2B \
   --max-length 2048 \
   --no-hf-upload --data-cache-dir data/cpt/token-cache
 ```
 
-正式訓練用相同分詞器、程式與視窗長度。把準備好的資料掛載後，Lai 可直接讀裡面的 `token-cache/`，即使它是唯讀。找不到相符快取時，在可寫的本機建立，不會動掛載資料。快取可刪除後重建，內含正文或 token ID，隱私等級與原語料相同；Hugging Face checkpoint 備份不會上傳這些檔案。
+正式訓練用相同分詞器、程式與視窗長度。把準備好的資料掛載後，KAI 可直接讀裡面的 `token-cache/`，即使它是唯讀。找不到相符快取時，在可寫的本機建立，不會動掛載資料。快取可刪除後重建，內含正文或 token ID，隱私等級與原語料相同；Hugging Face checkpoint 備份不會上傳這些檔案。
 
 [訓練階段指令與驗收方式](training-stages.zh-TW.md)

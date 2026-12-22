@@ -1,4 +1,4 @@
-"""Prepare the Traditional Chinese Wikipedia component for Lai's text-only mid-training."""
+"""Prepare the Traditional Chinese Wikipedia component for KAI's text-only mid-training."""
 import argparse
 from collections import Counter
 import hashlib

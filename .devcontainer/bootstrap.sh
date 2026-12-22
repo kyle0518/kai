@@ -6,5 +6,5 @@ if [[ ! -x .venv/bin/python ]]; then
   python3 -m venv .venv
 fi
 .venv/bin/python -m unittest tests.test_cli tests.test_prepare_stage tests.test_prepare_sft
-printf '%s\n' 'Ready: source .venv/bin/activate && ./lai --help' \
-  'For training, use GPU Linux with CUDA-enabled PyTorch and run ./lai setup.'
+printf '%s\n' 'Ready: source .venv/bin/activate && ./kai --help' \
+  'For training, use GPU Linux with CUDA-enabled PyTorch and run ./kai setup.'

@@ -78,7 +78,7 @@ class DualLoopBackbone(CachelessBackbone):
                 continue
             x = stock(x, cursor, lo, cache)
             # New readers inject at the start of a group, on the first visit only.
-            read_first = ple_values is not None and str(lo) in self.lai_ple.readers
+            read_first = ple_values is not None and str(lo) in self.kai_ple.readers
             first = stock(x, lo, hi, cache, read_ple=read_first)
             offset = 24 + group * len(core) - lo
             second = stock(first, lo, hi, CacheOffset(cache, offset) if cache is not None else None,

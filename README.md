@@ -1,12 +1,12 @@
-# Lai
+# KAI
 
 **Adapt a language model to Taiwanese Traditional Chinese with your own data.**
 
 **English** · [繁體中文](README.zh-TW.md) · [Quick start](#quick-start) · [Common options](#common-options) · [Guides](#guides) · [Model switches](#model-switches)
 
-Lai starts from the text backbone of the [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B). Use articles for continued pretraining (CPT), reviewed conversations for supervised fine-tuning (SFT), then compare against the original model. Dense is the default backbone for both planning and training. Use `--loop` to opt into [Loop](#loop). Both architectures train all text weights. This repository ships tools, not Lai weights or a corpus.
+KAI starts from the text backbone of the [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B). Use articles for continued pretraining (CPT), reviewed conversations for supervised fine-tuning (SFT), then compare against the original model. Dense is the default backbone for both planning and training. Use `--loop` to opt into [Loop](#loop). Both architectures train all text weights. This repository ships tools, not KAI weights or a corpus.
 
-![Lai workflow: prepare data, train, evaluate and deploy](docs/assets/lai-workflow.svg)
+![KAI workflow: prepare data, train, evaluate and deploy](docs/assets/kai-workflow.svg)
 
 ## Quick start
 
@@ -20,22 +20,22 @@ export PATH="$HOME/.local/bin:$PATH"
 ```
 
 ```bash
-git clone https://github.com/kyle0518/kai.git lai
-cd lai
+git clone https://github.com/kyle0518/kai.git
+cd kai
 ```
 
 **Choose one install route.** If you have a causal-conv1d wheel, go to A. You can also [prebuild it](#build-causal-wheel) and then use A. For a direct install without a wheel, use B.
 
 #### A. Install with a prebuilt wheel
 
-If you already have the wheel, skip the build. Pass its file path, not a directory. Lai-exported wheels can be renamed and installed directly from read-only storage: setup checks compatibility inside the archive and uses a temporary filename for the installer. Keep the matching JSON alongside the wheel if you have it so setup can verify the checksum. Official wheels that carry compatibility details only in their release filenames must keep those names.
+If you already have the wheel, skip the build. Pass its file path, not a directory. KAI-exported wheels can be renamed and installed directly from read-only storage: setup checks compatibility inside the archive and uses a temporary filename for the installer. Keep the matching JSON alongside the wheel if you have it so setup can verify the checksum. Official wheels that carry compatibility details only in their release filenames must keep those names.
 
 ```bash
 bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
 <a id="build-causal-wheel"></a>
-**Don't have a wheel and want to build it first?** On the build machine, enter the Lai checkout and activate a Python and CUDA PyTorch environment matching the training machine. You also need a compatible `nvcc` and C++ compiler. You don't need to run full Lai setup before building.
+**Don't have a wheel and want to build it first?** On the build machine, enter the KAI checkout and activate a Python and CUDA PyTorch environment matching the training machine. You also need a compatible `nvcc` and C++ compiler. You don't need to run full KAI setup before building.
 
 ```bash
 python -m training.build_causal_conv1d_wheel --output wheelhouse
@@ -54,10 +54,10 @@ Setup creates a Python 3.12 `.venv`, selects the CUDA PyTorch build, and install
 #### Check the environment
 
 ```bash
-source .venv/bin/activate && ./lai doctor
+source .venv/bin/activate && ./kai doctor
 ```
 
-Continue after `GPU environment checks passed`. To require working Gated DeltaNet acceleration, use `./lai doctor --require-gdn-kernels`. In a new terminal, activate `.venv` again; no reinstall is needed.
+Continue after `GPU environment checks passed`. To require working Gated DeltaNet acceleration, use `./kai doctor --require-gdn-kernels`. In a new terminal, activate `.venv` again; no reinstall is needed.
 
 #### Optional: checkpoint backups and training metrics
 
@@ -82,8 +82,8 @@ export WANDB_PROJECT=YOUR_PROJECT
 Start with UTF-8 articles or books from at least two independent sources, with one uniquely named `.txt` file per document. Replace the input path with your TXT folder:
 
 ```bash
-./lai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl --preview
-./lai prepare cpt --input data/corpus.jsonl --output data/cpt --preview
+./kai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl --preview
+./kai prepare cpt --input data/corpus.jsonl --output data/cpt --preview
 ```
 
 `clean --preview` shows what was removed; `prepare --preview` shows examples from both splits. Add `--overwrite` only to rebuild existing outputs, or `--check` to verify them. If you already have JSONL, skip cleaning and see the [data formats guide](docs/data-formats.md).
@@ -96,7 +96,7 @@ Start with UTF-8 articles or books from at least two independent sources, with o
 Run the command printed under **Recommended usage**. The planner checks free VRAM on the visible GPUs and defaults to the pinned Qwen3.5-2B instruction model with the stock Dense backbone. Add `--loop` to plan Loop. It does not start a persistent training run. It uses short synthetic trials for throughput and, when prepared data is available, counts the real training tokens to estimate time for each timed layout.
 
 ```bash
-./lai plan cpt --data data/cpt
+./kai plan cpt --data data/cpt
 ```
 
 | Option | When to use it |
@@ -113,14 +113,14 @@ Run the command printed under **Recommended usage**. The planner checks free VRA
 | `--mixed-precision MODE` | Set compute precision explicitly, for example `bf16` on a compatible GPU. |
 | `--parallelism MODE` | Evaluate only the specified multi-GPU layout, such as `ddp` or `fsdp2`. |
 
-See the [GPU planner guide](docs/multi-gpu.md#plan-before-training) for how Lai chooses a layout.
+See the [GPU planner guide](docs/multi-gpu.md#plan-before-training) for how KAI chooses a layout.
 
 #### Set training options manually
 
 To run training without the planner, specify the settings directly. An existing output directory can be reused:
 
 ```bash
-./lai train cpt --model Qwen/Qwen3.5-2B --loop \
+./kai train cpt --model Qwen/Qwen3.5-2B --loop \
   --data data/cpt --output runs/cpt-01 --optimizer adafactor \
   --max-length 1024 --mixed-precision auto
 ```
@@ -147,7 +147,7 @@ See the [command reference](docs/cli-reference.md) for defaults and other option
 <a id="model-switches"></a>
 ## Four model improvements
 
-Lai adds four optional improvements to the Qwen3.5 text backbone. Add the flags you want to `./lai plan` or `./lai train`; you can combine them.
+KAI adds four optional improvements to the Qwen3.5 text backbone. Add the flags you want to `./kai plan` or `./kai train`; you can combine them.
 
 | Improvement | What it does | Flag |
 | --- | --- | --- |
@@ -160,18 +160,18 @@ Lai adds four optional improvements to the Qwen3.5 text backbone. Add the flags 
 
 ```bash
 # Training: compare complete optimizer updates with all four features on.
-./lai bench-train --model Qwen/Qwen3.5-2B --device cuda \
+./kai bench-train --model Qwen/Qwen3.5-2B --device cuda \
   --loop --ple --gated-residual --mtp \
   --max-length 128 --gradient-accumulation 2 --warmup 1 --repeats 3
 
 # Inference: compare real generation with the three supported features on.
-./lai bench-generate --model Qwen/Qwen3.5-2B --device cuda \
+./kai bench-generate --model Qwen/Qwen3.5-2B --device cuda \
   --loop --ple --gated-residual --lengths 128 512 --new-tokens 64 --repeats 3
 ```
 
 Training reports the percentage change in time per update and supervised tokens/s on matched synthetic batches. [Generation](docs/forward-speed.zh-TW.md) reports total generation time, generation tokens/s, and decode tokens/s. Both Dense and Loop support cached PLE decoding. Add `--mtp` to benchmark verified MTP drafts at batch size 1.
 
-For the implementation, start with [the transformer forward pass](lai_model/forward.py) or the [repository map](docs/codebase.md).
+For the implementation, start with [the transformer forward pass](kai_model/forward.py) or the [repository map](docs/codebase.md).
 
 <a id="guides"></a>
 

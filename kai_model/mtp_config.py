@@ -77,7 +77,7 @@ def inherit_resume_depth(args, saved):
 
 def depth_at(seed, completed_updates, low, high):
     """Pick one uniform depth per global update, independently of other RNG state."""
-    return low if low == high else Random(f'lai-mtp-depth:{seed}:{completed_updates}').randint(low, high)
+    return low if low == high else Random(f'kai-mtp-depth:{seed}:{completed_updates}').randint(low, high)
 
 
 def sample_depth(args, completed_updates):

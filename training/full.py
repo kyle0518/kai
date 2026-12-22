@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from . import lineage, prepare_sft, qwen
-from lai_model.architecture_config import RECURRENT, architecture_settings
+from kai_model.architecture_config import RECURRENT, architecture_settings
 
 # torch.optim.Adafactor uses a *relative* step size, not AdamW's absolute LR.
 LR = {'cpt': 3e-4, 'sft': 2e-4, 'rl': 2e-5, 'qat': 5e-5}
@@ -17,7 +17,7 @@ OPTIMIZER_IDS = {'adafactor': OPTIMIZER, 'adamw': 'torch-adamw-fp32-v1',
                  'muon': 'torch-muon-adamw-rms-fp32-v1'}
 # Starting points for continued training of a pretrained model, not pretraining from scratch.
 ADAM_STYLE_LR = {'cpt': 2e-5, 'sft': 1e-5, 'qat': 5e-6}
-FORMAT = 'lai-full-text-v1'
+FORMAT = 'kai-full-text-v1'
 
 
 def cost(p):
@@ -39,7 +39,7 @@ def plan(model, devices, settings, optimizer_kind='adafactor'):
         # A gate follows the device of the final layer of its four-layer core.
         for core, gate in zip(cores, model.model.loop_gates, strict=True):
             blocks[core[-1]].extend(gate.parameters())
-    memory = getattr(model.model, 'lai_ple', None)
+    memory = getattr(model.model, 'kai_ple', None)
     if memory is not None:
         for index, reader in memory.readers.items():
             blocks[int(index)].extend(reader.parameters())
@@ -109,17 +109,17 @@ def placement_count(device, split_model=False):
 
 def create(args, dtype, device, hardware):
     import torch
-    from lai_model.architecture import compose_model
-    from lai_model.forward import CachelessBackbone
+    from kai_model.architecture import compose_model
+    from kai_model.forward import CachelessBackbone
 
     sharded = getattr(args, 'fsdp2', False)
     count = placement_count(device, getattr(args, 'split_model', False))
     model = qwen.load_model(args.model, args.revision, dtype=torch.float32,
                             attention_backend=getattr(args, 'attention_backend', 'eager'))
-    from lai_model.mtp_config import DEFAULT_DEPTH
+    from kai_model.mtp_config import DEFAULT_DEPTH
 
     settings = args.architecture_config
-    ple_index = getattr(args, '_lai_ple_index', None)
+    ple_index = getattr(args, '_kai_ple_index', None)
     mtp_setup = ((args.model, args.revision, args.mtp_weight, getattr(args, 'mtp_depth', DEFAULT_DEPTH))
                  if getattr(args, 'mtp', False) else None)
     compose_model(model, settings, ple_index=ple_index, mtp_setup=mtp_setup)
@@ -154,9 +154,9 @@ def create(args, dtype, device, hardware):
     if count == 2 and settings['architecture'] == 'dense' and ple_index is None:
         model.model = CachelessBackbone(model.model)
     model.config.use_cache = False
-    model._lai_no_cache = count == 2 or ple_index is not None or settings['architecture'] in RECURRENT
-    model._lai_full = True
-    model._lai_amp = dtype if device.type == 'cuda' and dtype != torch.float32 else None
+    model._kai_no_cache = count == 2 or ple_index is not None or settings['architecture'] in RECURRENT
+    model._kai_full = True
+    model._kai_amp = dtype if device.type == 'cuda' and dtype != torch.float32 else None
     model.activation_checkpointing_enable(activation_checkpointing_kwargs={'use_reentrant': False})
     if count == 2:
         # Do not first move the whole model to a single device.
@@ -170,7 +170,7 @@ def create(args, dtype, device, hardware):
             for core, gate in zip(model.model.cores, model.model.loop_gates, strict=True):
                 gate.to('cuda:0' if core[-1] < split else 'cuda:1')
         if ple_index is not None:
-            for index, reader in model.model.lai_ple.readers.items():
+            for index, reader in model.model.kai_ple.readers.items():
                 reader.to('cuda:0' if int(index) < split else 'cuda:1')
         torch.cuda.empty_cache()
     elif sharded:
@@ -198,13 +198,13 @@ def create(args, dtype, device, hardware):
                     logical_layers=len(getattr(model.model, 'schedule', model.model.layers)),
                     parameter_and_optimizer_bytes=sum(pair[0] for pair in memory))
     if settings.get('gated_residual'):
-        from lai_model.gated_residual import parameter_names
+        from kai_model.gated_residual import parameter_names
 
         names = parameter_names(weights(model))
         hardware.update(gated_residual_modules=2 * len(model.model.layers),
                         gated_residual_parameters=sum(p.numel() for name, p in weights(model).items() if name in names))
     if ple_index is not None:
-        module = model.model.lai_ple
+        module = model.model.kai_ple
         hardware['ple'] = {**module.settings,
                            'added_parameters': sum(p.numel() for p in module.parameters())}
     if settings['architecture'] == 'dualloop':
@@ -219,39 +219,39 @@ def create(args, dtype, device, hardware):
 
 def precision(model):
     import torch
-    dtype = getattr(model, '_lai_amp', None)
+    dtype = getattr(model, '_kai_amp', None)
     return (torch.autocast('cuda', dtype=dtype, cache_enabled=False)
             if dtype is not None else nullcontext())
 
 
 def weights(model):
-    masters = getattr(model, '_lai_host_weights', None)
+    masters = getattr(model, '_kai_host_weights', None)
     return masters if masters is not None else dict(model.named_parameters())
 
 
 def gradient_parameters(model):
-    if hasattr(model, '_lai_host_weights'):
+    if hasattr(model, '_kai_host_weights'):
         from .tpu_full import take_gradients
         return take_gradients(model)
     return [p for p in model.parameters() if p.requires_grad]
 
 
 def refreshed(model):
-    if hasattr(model, '_lai_host_weights'):
+    if hasattr(model, '_kai_host_weights'):
         from .tpu_full import refresh
         refresh(model)
 
 
 def zero_grad(model, optimizer):
     optimizer.zero_grad(set_to_none=True)
-    if hasattr(model, '_lai_host_weights'):
+    if hasattr(model, '_kai_host_weights'):
         model.zero_grad(set_to_none=True)
 
 
 def optimizer(model, lr, kind='adafactor'):
     import torch
     params = list(weights(model).values())
-    sharded = getattr(model, '_lai_fsdp2', False)
+    sharded = getattr(model, '_kai_fsdp2', False)
     if kind == 'muon':
         from .optimizers import MuonAdamW, hidden_matrices
         matrices = hidden_matrices(model)
@@ -271,9 +271,9 @@ def optimizer(model, lr, kind='adafactor'):
 
 
 def signature(args):
-    from lai_model import mtp_config, ple_config
+    from kai_model import mtp_config, ple_config
 
-    ple = getattr(args, '_lai_ple_index', None)
+    ple = getattr(args, '_kai_ple_index', None)
     kind = getattr(args, 'optimizer', None) or 'adafactor'
     return dict(optimizer=OPTIMIZER_IDS[kind], storage_dtype='float32', architecture=args.architecture_config,
                 **({'placement': 'bf16-replica-fp32-host-v1'} if args.device == 'tpu' else {}),
@@ -317,7 +317,7 @@ def inspect(folder, stage, model, revision, tokenizer, snapshots):
 
 
 def initialize(model, folder, parent):
-    """Read only trusted Lai files; memory-map the CPU copy rather than loading two models."""
+    """Read only trusted KAI files; memory-map the CPU copy rather than loading two models."""
     import torch
     state = torch.load(folder / 'checkpoint.pt', map_location='cpu', mmap=True, weights_only=True)
     sig = json.loads((folder / 'run.json').read_text(encoding='utf-8'))['signature']
@@ -325,12 +325,12 @@ def initialize(model, folder, parent):
             sig['architecture'] != parent['architecture'] or sig['loop_init'] != parent['loop_init'] or
             sig['method'] != 'full' or sig['stage'] != parent['stage']):
         raise ValueError('Checkpoint does not belong to the specified full run')
-    from lai_model import ple, ple_config
+    from kai_model import ple, ple_config
 
     index = ple_config.from_checkpoint(state)
     if sig.get('ple') != parent.get('ple'):
         raise ValueError('Previous stage PLE metadata does not match')
-    module = getattr(model.model, 'lai_ple', None)
+    module = getattr(model.model, 'kai_ple', None)
     if parent.get('drops_ple'):
         if index is None or module is not None:
             raise ValueError('Invalid PLE stage transfer')
@@ -342,20 +342,20 @@ def initialize(model, folder, parent):
     params = weights(model)
     saved = state['full']
     if parent.get('drops_ple'):
-        saved = {name: param for name, param in saved.items() if not name.startswith('model.lai_ple.')}
+        saved = {name: param for name, param in saved.items() if not name.startswith('model.kai_ple.')}
     if parent.get('drops_loop'):
         removed = {name for name in saved if name.startswith('model.loop_gates.')}
         if sig['architecture']['architecture'] != 'dualloop' or len(removed) != 4:
             raise ValueError('Invalid Loop-to-Dense stage transfer')
         saved = {name: param for name, param in saved.items() if name not in removed}
     if parent.get('drops_gated_residual'):
-        from lai_model.gated_residual import parameter_names
+        from kai_model.gated_residual import parameter_names
 
         removed = parameter_names(saved)
         if not sig['architecture'].get('gated_residual') or len(removed) != 4 * len(model.model.layers):
             raise ValueError('Invalid Gated Residual stage transfer')
         saved = {name: param for name, param in saved.items() if name not in removed}
-    new_ple = ({name for name in params if name.startswith('model.lai_ple.')}
+    new_ple = ({name for name in params if name.startswith('model.kai_ple.')}
                if index is None and module is not None else set())
     # A stage can explicitly switch MTP on/off. The text trunk must always match.
     # Stock inference/export ignores auxiliary parameters; when enabling after a
@@ -363,15 +363,15 @@ def initialize(model, folder, parent):
     new_gates = ({name for name in params if name.startswith('model.loop_gates.')}
                  if parent.get('initializes_dualloop') else set())
     if parent.get('initializes_dualloop') and (sig['architecture']['architecture'] != 'dense'
-            or getattr(model, '_lai_architecture', {}).get('architecture') != 'dualloop'
+            or getattr(model, '_kai_architecture', {}).get('architecture') != 'dualloop'
             or len(new_gates) != 4):
         raise ValueError('Invalid Dense-to-Loop stage transfer')
     if parent.get('initializes_gated_residual'):
-        from lai_model.gated_residual import parameter_names
+        from kai_model.gated_residual import parameter_names
 
         gated_names = parameter_names(params)
         if (sig['architecture'].get('gated_residual') or not
-                getattr(model, '_lai_architecture', {}).get('gated_residual') or len(gated_names) != 4 * len(model.model.layers)):
+                getattr(model, '_kai_architecture', {}).get('gated_residual') or len(gated_names) != 4 * len(model.model.layers)):
             raise ValueError('Invalid Gated Residual stage transfer')
         new_gates |= gated_names
     if ({k for k in params if not k.startswith('mtp.')} - new_gates - new_ple !=

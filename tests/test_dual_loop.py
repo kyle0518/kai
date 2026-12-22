@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from lai_model.architecture_config import architecture_settings
+from kai_model.architecture_config import architecture_settings
 from training import full, qwen, train
 
 
@@ -34,14 +34,14 @@ class DualLoopTests(unittest.TestCase):
 
     def load(self, mode='dualloop', *, backend='eager'):
         import torch
-        from lai_model.architecture import apply_architecture
+        from kai_model.architecture import apply_architecture
 
         model = qwen.load_model(str(self.source), dtype=torch.float32, attention_backend=backend)
         return apply_architecture(model, mode)
 
     def test_schedule_weights_zero_initialization_and_gradient(self):
         import torch
-        from lai_model.architecture import apply_architecture
+        from kai_model.architecture import apply_architecture
         from training.plan_memory import Shape
 
         ids = torch.arange(1, 9).view(1, -1)
@@ -61,7 +61,7 @@ class DualLoopTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'independent cores'):
             architecture_settings('dualloop', repeats=3)
         for optimizer in ('adafactor', 'adamw', 'muon'):
-            cut, _ = full.plan(m, 2, m._lai_architecture, optimizer)
+            cut, _ = full.plan(m, 2, m._kai_architecture, optimizer)
             self.assertNotIn(cut, (9, 10, 11, 13, 14, 15))
         visits = []
         from contextlib import ExitStack
@@ -79,7 +79,7 @@ class DualLoopTests(unittest.TestCase):
 
     def test_nonzero_gate_cached_decode_matches_full_and_l15_uses_two_slots(self):
         import torch
-        from lai_model.loop_cache import DualLoopCache
+        from kai_model.loop_cache import DualLoopCache
 
         ids = torch.tensor([[3, 5, 13, 34, 25, 18, 42, 31], [0, 0, 9, 11, 24, 39, 31, 19]])
         mask = (ids != 0).long()
@@ -133,7 +133,7 @@ class DualLoopTests(unittest.TestCase):
                                       method='full', architecture_config=architecture_settings('dualloop'))
             a, b = (full.create(options, torch.float32, device, {}) for _ in range(2))
             aopt, bopt = (full.optimizer(m, .0003) for m in (a, b))
-            b._lai_mp_pipeline = SimpleNamespace(backward=lambda m, groups, pad, count, scaler:
+            b._kai_mp_pipeline = SimpleNamespace(backward=lambda m, groups, pad, count, scaler:
                 backward_stages(torch, LocalTransport(), cut, m, groups, pad, count, scaler))
             rows = [train.Example([1], [2,3,4,5]), train.Example([1,3], [3,4]),
                     train.Example([1,2], [4,5,6]), train.Example([1], [5,6,7]),
@@ -146,7 +146,7 @@ class DualLoopTests(unittest.TestCase):
                     torch.testing.assert_close(p, q, rtol=3e-5, atol=1e-6)
 
     def invoke(self, *args):
-        entry = Path(__file__).resolve().parents[1] / 'lai'
+        entry = Path(__file__).resolve().parents[1] / 'kai'
         result = subprocess.run([sys.executable, str(entry), *map(str, args)], capture_output=True,
                                 text=True, timeout=120, env={**os.environ, 'HF_HUB_OFFLINE': '1',
                                                             'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'})
@@ -216,7 +216,7 @@ class DualLoopTests(unittest.TestCase):
         from shutil import copytree
         import torch
         from safetensors.torch import load_file, save_file
-        from lai_model import mtp, ple_config
+        from kai_model import mtp, ple_config
 
         source = self.root / 'tiny-native-mtp'
         copytree(self.source, source)
@@ -273,7 +273,7 @@ class DualLoopTests(unittest.TestCase):
 
     def test_generation_cli_compares_only_stock_and_the_complete_selected_configuration(self):
         import math
-        from lai_model import ple_config
+        from kai_model import ple_config
 
         out = self.root / 'generation-ablation.json'
         proc = self.invoke('bench-generate', '--model', self.source, '--device', 'cpu', '--cpu-threads', '1',
@@ -380,14 +380,14 @@ class DualLoopTests(unittest.TestCase):
         self.assertEqual(tuple(variants), ('dense', 'loop+ple+gated-residual'))
         self.assertEqual(len(comparisons), 1)
         gated, _ = variants['loop+ple+gated-residual']
-        self.assertIs(gated.lai_ple.index, index)
+        self.assertIs(gated.kai_ple.index, index)
         self.assertEqual(len(gated.loop_gates), 2)
-        self.assertFalse(hasattr(dense, 'lai_ple'))
+        self.assertFalse(hasattr(dense, 'kai_ple'))
         self.assertIs(dense.layers[0].linear_attn, gated.layers[0].linear_attn)
         self.assertIs(dense.layers[0].mlp, gated.layers[0].mlp)
         self.assertIsNot(dense.layers[0], gated.layers[0])
-        self.assertFalse(hasattr(dense.layers[0], 'lai_attn_residual'))
-        self.assertTrue(hasattr(gated.layers[0], 'lai_attn_residual'))
+        self.assertFalse(hasattr(dense.layers[0], 'kai_attn_residual'))
+        self.assertTrue(hasattr(gated.layers[0], 'kai_attn_residual'))
 
         events = {}
         def trace(_model, _args, kwargs):
@@ -464,7 +464,7 @@ class DualLoopTests(unittest.TestCase):
         from training.kaggle_job import architecture_args, job_architecture, normalize_settings
         from training.kaggle_cli import RUNTIME
 
-        for path in ('lai_model/dual_loop.py', 'training/mp_dual.py', 'evaluation/training_speed.py',
+        for path in ('kai_model/dual_loop.py', 'training/mp_dual.py', 'evaluation/training_speed.py',
                      'evaluation/generation_speed.py', 'evaluation/benchmark_utils.py'):
             self.assertIn(path, RUNTIME)
         self.assertNotIn('evaluation/forward_speed.py', RUNTIME)

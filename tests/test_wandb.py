@@ -60,7 +60,7 @@ class FakeWandb(ModuleType):
         return f'fake{self._sequence:04x}'
 
     def login(self, *args, **kwargs):
-        raise AssertionError('Lai must leave optional login to the caller')
+        raise AssertionError('KAI must leave optional login to the caller')
 
     def init(self, *, project=None, entity=None, id=None, resume=None, **kwargs):
         self.calls.append(dict(project=project,entity=entity,id=id,resume=resume))
@@ -149,10 +149,10 @@ class WandbTrainingTests(unittest.TestCase):
     def test_resumed_checkpoint_appends_to_existing_run_at_global_steps(self):
         fake = FakeWandb()
         with patch.dict(sys.modules,wandb=fake):
-            self.train('first',1,'--wandb-project','lai-example','--wandb-entity','lai-team')
+            self.train('first',1,'--wandb-project','kai-example','--wandb-entity','kai-team')
             checkpoint = self.checkpoint('first')
             tracking = checkpoint['wandb']
-            self.assertEqual((tracking['project'],tracking['entity']),('lai-example','lai-team'))
+            self.assertEqual((tracking['project'],tracking['entity']),('kai-example','kai-team'))
             self.assertTrue(tracking['id'])
             first = self.root/'first/checkpoint.pt'
             self.train('resumed',3,'--resume',str(first))
@@ -161,7 +161,7 @@ class WandbTrainingTests(unittest.TestCase):
             self.assertEqual(resumed['wandb'],tracking)
             self.assertEqual(self.checkpoint('first')['step'],1)
             self.assertEqual([(call['project'],call['entity'],call['resume']) for call in fake.calls],
-                             [('lai-example','lai-team','never'),('lai-example','lai-team','must')])
+                             [('kai-example','kai-team','never'),('kai-example','kai-team','must')])
             self.assertEqual(fake.calls[1]['id'],tracking['id'])
             self.assertEqual({identity for identity,_,_ in fake.events},{tracking['id']})
             steps = [step for _,step,_ in fake.events]
@@ -177,7 +177,7 @@ class WandbTrainingTests(unittest.TestCase):
     def test_resuming_older_weights_does_not_overwrite_newer_remote_steps(self):
         fake = FakeWandb()
         with patch.dict(sys.modules, wandb=fake):
-            self.train('tracked', 1, '--wandb-project', 'lai-example')
+            self.train('tracked', 1, '--wandb-project', 'kai-example')
             run_id = self.checkpoint('tracked')['wandb']['id']
             # W&B recorded a step whose weights had not yet been checkpointed when the
             # process stopped. Recompute locally, but append only at the next new step.
@@ -189,7 +189,7 @@ class WandbTrainingTests(unittest.TestCase):
     def test_single_session_opt_out_preserves_identity_for_later_resume(self):
         fake = FakeWandb()
         with patch.dict(sys.modules, wandb=fake):
-            self.train('tracked', 1, '--wandb-project', 'lai-example')
+            self.train('tracked', 1, '--wandb-project', 'kai-example')
             first = self.root / 'tracked/checkpoint.pt'
             self.train('muted', 2, '--resume', str(first), '--no-wandb')
             self.assertEqual(self.checkpoint('tracked')['wandb'], self.checkpoint('muted')['wandb'])
@@ -202,7 +202,7 @@ class WandbTrainingTests(unittest.TestCase):
         with (patch.dict(sys.modules, wandb=fake),
               patch.object(fake, 'init', side_effect=ConnectionError('secret-safe')),
               redirect_stderr(io.StringIO()) as stderr):
-            self.train('local', 1, '--wandb-project', 'lai-example')
+            self.train('local', 1, '--wandb-project', 'kai-example')
         self.assertIn('local training', stderr.getvalue())
         self.assertNotIn('secret-safe', stderr.getvalue())
         self.assertEqual(self.checkpoint('local')['step'], 1)

@@ -30,7 +30,7 @@ class KaggleJobTests(unittest.TestCase):
             cfg = job.main(['--settings', str(cfgpath), '--validate-only'])
         self.assertEqual(cfg, json.loads(out.getvalue()))
         self.assertEqual(cfg['version'], 1)
-        self.assertEqual(cfg['output'], '/kaggle/working/lai-tpu-smoke')
+        self.assertEqual(cfg['output'], '/kaggle/working/kai-tpu-smoke')
         self.assertEqual((cfg['max_steps'], cfg['max_length'], cfg['gradient_accumulation']), (1, 256, 1))
         self.assertIsNone(cfg['model'])
         self.assertEqual(job.MODEL_ID, 'Qwen/Qwen3.5-2B')
@@ -39,7 +39,7 @@ class KaggleJobTests(unittest.TestCase):
             job.read_settings(cfgpath)
 
     def test_validate_modes_paths_and_types(self):
-        data = str(self.root / 'input/lai-reviewed/data')
+        data = str(self.root / 'input/kai-reviewed/data')
         cfg = self.config(mode='train', data=data, model=job.MODEL_ID)
         self.assertEqual(cfg['model'], job.MODEL_ID)
         resumed = self.config(mode='train', data=data, resume=str(self.root / 'input/old/checkpoint.pt'))

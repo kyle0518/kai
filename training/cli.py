@@ -1,4 +1,4 @@
-"""Train and evaluate Lai on GPU Linux, without a notebook or cloud account."""
+"""Train and evaluate KAI on GPU Linux, without a notebook or cloud account."""
 import argparse
 from importlib import import_module
 from pathlib import Path
@@ -15,7 +15,7 @@ COMMANDS = {
     'smoke': 'run one full SFT update using synthetic examples',
     'train': 'train a stage: train {cpt,sft,rl,qat} --data DIR --output NEW_DIR [options]',
     'eval': 'compare a completed run against the base model',
-    'bench-generate': 'compare stock Qwen3.5 generation TPS against the selected Lai features',
+    'bench-generate': 'compare stock Qwen3.5 generation TPS against the selected KAI features',
     'bench-train': 'measure full-update speed for two architecture and MP configurations',
     'upload-checkpoint': 'retry one checkpoint backup to an explicitly named private Hugging Face repo',
     'export': 'export a completed run to GGUF and test CPU decoding',
@@ -24,14 +24,14 @@ COMMANDS = {
 
 def smoke(argv):
     from . import prepare_sft, train, qwen
-    from lai_model import mtp_config, ple_config
-    from lai_model.architecture_config import add_gated_residual_option
+    from kai_model import mtp_config, ple_config
+    from kai_model.architecture_config import add_gated_residual_option
     from .model_flags import add_loop_option, loop_flags
     from .arguments import (add_attention_options, add_model_split, add_parallelism_option,
                             check_attention_options, check_model_split)
     from .progress import add_options as add_log_options
     from .timebox import add_options
-    p = argparse.ArgumentParser(prog='lai smoke', description=COMMANDS['smoke'])
+    p = argparse.ArgumentParser(prog='kai smoke', description=COMMANDS['smoke'])
     add_options(p)
     add_log_options(p)
     add_model_split(p)
@@ -56,7 +56,7 @@ def smoke(argv):
         p.error('--nproc must be at least two; omit it for a single process')
     if args.output.exists() or args.output.is_symlink():
         p.error('choose a new output directory')
-    with TemporaryDirectory(prefix='lai-smoke-') as scratch:
+    with TemporaryDirectory(prefix='kai-smoke-') as scratch:
         data = Path(scratch) / 'seed'
         prepare_sft.main(['--output', str(data)])
         return train.main(['--data', str(data), '--output', str(args.output),
@@ -78,7 +78,7 @@ def smoke(argv):
                            *(['--log-format', args.log_format] if args.log_format else []),
                            *(['--nproc', str(args.nproc)] if args.nproc is not None else []),
                            *(['--revision', args.revision] if args.revision else [])],
-                          stage='sft', prog='lai smoke')
+                          stage='sft', prog='kai smoke')
 
 
 def main(argv=None, *, started=None):
@@ -90,8 +90,8 @@ def main(argv=None, *, started=None):
     if 'LOCAL_RANK' not in os.environ or ORIGIN not in os.environ:
         os.environ[ORIGIN] = str(monotonic() if started is None else started)
     args = list(sys.argv[1:] if argv is None else argv)
-    parser = argparse.ArgumentParser(prog='lai', description=__doc__,
-        epilog='Pass --help to a command or stage, e.g. lai train cpt --help.')
+    parser = argparse.ArgumentParser(prog='kai', description=__doc__,
+        epilog='Pass --help to a command or stage, e.g. kai train cpt --help.')
     commands = parser.add_subparsers(dest='command', required=True)
     for name, desc in COMMANDS.items():
         commands.add_parser(name, help=desc, add_help=False)
@@ -114,7 +114,7 @@ def main(argv=None, *, started=None):
         with training_display('sft', tail):
             return smoke(tail)
     if command in ('prepare', 'train'):
-        stage_parser = argparse.ArgumentParser(prog=f'lai {command}', description=COMMANDS[command])
+        stage_parser = argparse.ArgumentParser(prog=f'kai {command}', description=COMMANDS[command])
         stage_parser.add_argument('stage', choices=STAGES)
         stage = stage_parser.parse_args(tail[:1]).stage
         flags = tail[1:]
@@ -135,8 +135,8 @@ def main(argv=None, *, started=None):
             contexts.enter_context(training_display(stage, flags))
             try:
                 if stage == 'rl':
-                    return import_module('training.rl').main(flags, prog='lai train rl')
-                return import_module('training.train').main(flags, stage=stage, prog=f'lai train {stage}')
+                    return import_module('training.rl').main(flags, prog='kai train rl')
+                return import_module('training.train').main(flags, stage=stage, prog=f'kai train {stage}')
             except FileExistsError as error:
                 # The exclusive mkdir remains necessary in case a concurrent run wins after preflight.
                 stage_parser.error(str(error))

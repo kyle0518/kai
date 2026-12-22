@@ -14,7 +14,7 @@ from training.data_progress import DataProgress
 from training.progress_style import NOTEBOOK_PREFIX
 from training.data_preview import excerpt
 
-ENTRY = Path(__file__).resolve().parents[1] / 'lai'
+ENTRY = Path(__file__).resolve().parents[1] / 'kai'
 
 
 class TTY(io.StringIO):
@@ -68,7 +68,7 @@ class ProgressTests(unittest.TestCase):
 
     def test_notebook_uses_the_same_visual_bar_without_control_characters(self):
         out, clock = io.StringIO(), [0.]
-        with patch.dict(os.environ, LAI_NOTEBOOK_PROGRESS='events'):
+        with patch.dict(os.environ, KAI_NOTEBOOK_PROGRESS='events'):
             with DataProgress('Preparing CPT', 4, enabled=True, stream=out, clock=lambda: clock[0]) as meter:
                 clock[0] = 3.
                 meter.advance(2)
@@ -92,7 +92,7 @@ class PreviewTextTests(unittest.TestCase):
 
 class EntryTests(unittest.TestCase):
     def setUp(self):
-        self.work = Path(self.enterContext(TemporaryDirectory(prefix='lai-data-progress ')))
+        self.work = Path(self.enterContext(TemporaryDirectory(prefix='kai-data-progress ')))
 
     def command(self, *args):
         return subprocess.run([sys.executable, str(ENTRY), *args], cwd=self.work,

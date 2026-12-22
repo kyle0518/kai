@@ -1,4 +1,4 @@
-"""Parallel, compile-only warm-up for FLA's CUDA autotuner in Lai doctor."""
+"""Parallel, compile-only warm-up for FLA's CUDA autotuner in KAI doctor."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -126,7 +126,7 @@ def parallel_autotune(requested=None):
         return bench(tuner, *args, config=config, **meta)
 
     try:
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='lai-triton') as executor:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='kai-triton') as executor:
             report.workers = workers
             autotuner.prune_configs = remember
             autotuner._bench = prepare_then_benchmark

@@ -174,7 +174,7 @@ def upstream_wheel(torch, torch_release):
 def wheel_published(wheel):
     """True/False for a known release asset; None when the catalog is unavailable."""
     request = Request(f'{RELEASE_API}/v{CAUSAL}',
-                      headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'lai-cuda-setup'})
+                      headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'kai-cuda-setup'})
     try:
         with urlopen(request, timeout=5) as response:
             catalog = json.loads(response.read(512 * 1024 + 1))
@@ -229,7 +229,7 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None):
         binary, reinstall, no_cache = ['--only-binary=:all:'], ['--force-reinstall'], ['--no-cache-dir']
     if wheelhouse is not None:
         command.extend(['--no-index', '--find-links', str(wheelhouse)])
-    with TemporaryDirectory(prefix='lai-cuda-packages-') as tmp:
+    with TemporaryDirectory(prefix='kai-cuda-packages-') as tmp:
         constraint = Path(tmp) / 'torch.txt'
         constraint.write_text(f'torch==={installed}\n', encoding='utf-8')
         command.extend(['-c', str(constraint)])
@@ -259,7 +259,7 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None):
                 if build_causal:
                     print(f'causal-conv1d {CAUSAL}: {reason} Building from pinned source using local nvcc.',
                           flush=True)
-                    print('To build on a compatible machine first, run this in a Lai checkout: '
+                    print('To build on a compatible machine first, run this in a KAI checkout: '
                           'python -m training.build_causal_conv1d_wheel --output wheelhouse', flush=True)
                     check_compiler(torch.version.cuda)
                     subprocess.run([*command, *CAUSAL_BUILD_TOOLS], check=True)
@@ -280,7 +280,7 @@ def main(argv=None):
     p.add_argument('--expect-torch', help=argparse.SUPPRESS)
     args = p.parse_args(argv)
     if not sys.platform.startswith('linux'):
-        p.error('Lai CUDA setup requires Linux')
+        p.error('KAI CUDA setup requires Linux')
     try:
         if args.check:
             if args.expect_torch and version('torch') != args.expect_torch:
@@ -294,7 +294,7 @@ def main(argv=None):
         p.exit(1, f'Could not set up required CUDA Gated DeltaNet packages: {exc}\n')
     if args.check:
         print(f'CUDA packages ready: flash-linear-attention {FLA}, causal-conv1d {CAUSAL}. '
-              'Run ./lai doctor to check the kernels on your GPU.', flush=True)
+              'Run ./kai doctor to check the kernels on your GPU.', flush=True)
 
 
 if __name__ == '__main__':

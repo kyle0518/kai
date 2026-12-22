@@ -64,7 +64,7 @@ def build(output, torch, *, archive=None, jobs=None):
     build_tag = gpu_kernels.causal_build_tag(torch, installed)
     expected = f'{gpu_kernels.CAUSAL}+{build_tag}'
     output.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=output, prefix='.lai-wheel-build-') as tmp:
+    with TemporaryDirectory(dir=output, prefix='.kai-wheel-build-') as tmp:
         tmp = Path(tmp)
         source = extract_source(tmp, archive)
         out = tmp / 'dist'

@@ -1,7 +1,7 @@
 """Transformer forward: embedding → decoder visits → norm → Qwen language head.
 
 Stock Dense uses Transformers' native decoder (including its native cache).
-Lai's Dense+PLE, split Dense, and Loop use the execution entry below:
+KAI's Dense+PLE, split Dense, and Loop use the execution entry below:
   1. Embed tokens and prepare positions, RoPE, and attention masks.
   2. Look up N-gram features once when PLE is attached.
   3. Visit physical decoder layers. PLE writes after selected layers, once on
@@ -49,11 +49,11 @@ class CachelessBackbone(nn.Module):
 
     def decode_cache(self, cache, legacy, use_cache):
         if cache is not None or legacy is not None or use_cache:
-            if not hasattr(self, 'lai_ple'):
+            if not hasattr(self, 'kai_ple'):
                 raise ValueError('Layer-split backbone requires use_cache=False')
-            from .loop_cache import LaiCache
+            from .loop_cache import KAICache
 
-            return self._request_cache(cache, legacy, use_cache, LaiCache)
+            return self._request_cache(cache, legacy, use_cache, KAICache)
         return None
 
     def _request_cache(self, cache, legacy, use_cache, cache_type):
@@ -66,7 +66,7 @@ class CachelessBackbone(nn.Module):
         if cache is None and not use_cache:
             return None
         if self.training or torch.is_grad_enabled() or use_cache is False:
-            raise ValueError('Cached Lai decoding requires eval mode, use_cache=True, and gradients disabled')
+            raise ValueError('Cached KAI decoding requires eval mode, use_cache=True, and gradients disabled')
         if cache is None or (type(cache) is DynamicCache and not cache.offloading
                              and not getattr(cache, '_is_user_defined', False)
                              and not any(getattr(layer, 'is_initialized', False)
@@ -74,7 +74,7 @@ class CachelessBackbone(nn.Module):
                                          for layer in cache.layers)):
             return cache_type(self)
         if not isinstance(cache, cache_type) or cache.owner is not self._cache_owner:
-            raise ValueError('Lai requires a request-local cache from this model')
+            raise ValueError('KAI requires a request-local cache from this model')
         return cache
 
     def prepare_decoder(self, input_ids=None, attention_mask=None, position_ids=None,
@@ -110,12 +110,12 @@ class CachelessBackbone(nn.Module):
         return visit(hidden, 0, len(self.layers), cache)
 
     def _ple_values(self, input_ids, attention_mask, positions, cache=None):
-        memory = getattr(self, 'lai_ple', None)
+        memory = getattr(self, 'kai_ple', None)
         return memory(input_ids, attention_mask, positions, cache=cache) if memory is not None else None
 
     def _ple_after(self, hidden, layer, values):
-        if values is not None and str(layer) in self.lai_ple.readers:
-            hidden = self.lai_ple.readers[str(layer)](hidden, values.to(hidden.device))
+        if values is not None and str(layer) in self.kai_ple.readers:
+            hidden = self.kai_ple.readers[str(layer)](hidden, values.to(hidden.device))
         return hidden
 
 
@@ -134,7 +134,7 @@ class LayerVisits:
         backbone = self.backbone
         for index in range(start, end):
             layer = backbone.layers[index]
-            target = getattr(backbone, '_lai_fsdp_device', layer.input_layernorm.weight.device)
+            target = getattr(backbone, '_kai_fsdp_device', layer.input_layernorm.weight.device)
             if target not in self.contexts:
                 self.contexts[target] = (
                     tuple(t.to(target) for t in rotary),

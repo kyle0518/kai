@@ -2,7 +2,7 @@
 
 [總表](../../ROADMAP.md) · [下一階段：SFT](02-sft.md) · [既有正文 v2](../corpus-1b-v2.md)
 
-**2B 指令版 CPT 已有內建入口**：先用 `python3 -m training.prepare_stage cpt` 審核原始正文，再用 `./lai train cpt` 做全量更新；研究 Loop 時第一段加 `--loop`，SFT 用 `--init-full runs/cpt` 接續權重；要在 SFT 保留 Loop 請同樣加 `--loop`。完整命令、欄位與驗收見 [01 CPT](../training-stages.zh-TW.md#cpt)。不需要重建十億正文 tokens 的資料，也不會讀取以下歷史 `.u32` 成品。下面另列 Base 模型的獨立研究流程，不是這條指令版全量主線。
+**2B 指令版 CPT 已有內建入口**：先用 `python3 -m training.prepare_stage cpt` 審核原始正文，再用 `./kai train cpt` 做全量更新；研究 Loop 時第一段加 `--loop`，SFT 用 `--init-full runs/cpt` 接續權重；要在 SFT 保留 Loop 請同樣加 `--loop`。完整命令、欄位與驗收見 [01 CPT](../training-stages.zh-TW.md#cpt)。不需要重建十億正文 tokens 的資料，也不會讀取以下歷史 `.u32` 成品。下面另列 Base 模型的獨立研究流程，不是這條指令版全量主線。
 
 ## 入口與目前狀態
 
@@ -11,14 +11,14 @@
 | 現況 | 要執行的入口 | 需要的檔案 |
 |---|---|---|
 | 從乾淨環境準備百科 | 按[來源與環境](../midtraining.md#資料來源與環境)下載固定分片和 tokenizer，再跑 `python3 -m training.prepare`、`python3 -m training.prepare --check --sample 3`。需要移轉再跑 `python3 -m training.package`。 | 已授權的原始 Parquet 分片及原版分詞器；輸出在 `data/zh-tw/prepared/wiki-zh-hant-v1/` |
-| 已有十億正文 tokens 語料 v2 | 把成品解壓到 `data/zh-tw/prepared/lai-zh-hant-1b-v2/`，跑 `python3 -m training.refill --check` 和 `python3 -m training.preview --v2 --count 3` | `manifest.json`、`train.u32`、`validation.u32` 和兩份 Parquet 索引 |
+| 已有十億正文 tokens 語料 v2 | 把成品解壓到 `data/zh-tw/prepared/kai-zh-hant-1b-v2/`，跑 `python3 -m training.refill --check` 和 `python3 -m training.preview --v2 --count 3` | `manifest.json`、`train.u32`、`validation.u32` 和兩份 Parquet 索引 |
 | 重建十億正文 tokens 語料 v2 | 依 [v1 重建](../corpus-1b.md#重建)和 [v2 清理步驟](../corpus-1b-v2.md#操作)逐步執行，重建這份正文資料不是 SFT 的必要條件 | 固定來源、指定 2B-Base 分詞器、暫存與磁碟空間 |
 
 **只想先把 2B 聊天跑起來：** 跳到 [02 SFT](02-sft.md)，不要把 `.u32` 餵給 `training.train`。
 
 ## 選配：外接 2B-Base 續訓後交接到 SFT
 
-以下是外接正文續訓的舊流程，和 Lai 內建的 [Loop 訓練](../../README.zh-TW.md#loop) 分開。內建流程可讀取文中這個固定 revision 的 Base；會使用原模板的回合 EOS，而 CPT 仍用正文 EOS 切分。若要跑外接研究組 B1/B2，請在 GPU 環境以 [Transformers Causal LM／Trainer](https://huggingface.co/docs/transformers/en/tasks/language_modeling) 為入口，另外準備正文訓練腳本和分組資料：
+以下是外接正文續訓的舊流程，和 KAI 內建的 [Loop 訓練](../../README.zh-TW.md#loop) 分開。內建流程可讀取文中這個固定 revision 的 Base；會使用原模板的回合 EOS，而 CPT 仍用正文 EOS 切分。若要跑外接研究組 B1/B2，請在 GPU 環境以 [Transformers Causal LM／Trainer](https://huggingface.co/docs/transformers/en/tasks/language_modeling) 為入口，另外準備正文訓練腳本和分組資料：
 
 1. 使用 [Qwen3.5-2B-Base 固定快照](https://huggingface.co/Qwen/Qwen3.5-2B-Base/tree/b1485b2fa6dfa1287294f269f5fb618e03d52d7c)。正文 loader 可沿用本 repo 的 `training.qwen.load_model(model, revision, dtype=...)` 取文字權重；分詞用 `AutoTokenizer.from_pretrained(model, revision=..., trust_remote_code=False)`，不是 SFT 的 `load_tokenizer`。Base 的[原始 tokenizer 設定](https://huggingface.co/Qwen/Qwen3.5-2B-Base/blob/b1485b2fa6dfa1287294f269f5fb618e03d52d7c/tokenizer_config.json)以 `<|endoftext|>` 結束正文，SFT 以 `<|im_end|>` 結束助理回合，兩者不能混用。
 2. 用已審核、分割的正文重新分詞，先以單篇切片準備 `input_ids`、`attention_mask` 和 `labels`。在 padding 位置用 `-100`，不要把真實文件末尾的 EOS 一起遮掉；若 PAD 和 EOS 共用 ID，要按 attention mask 判斷。Trainer 的首次驗證設定 `max_steps=1`，核對 next-token loss 有限、存檔重載可復現，再開始下方 0.25M token 小實驗。不要把對話 SFT 的末輪遮罩套到正文。
@@ -32,7 +32,7 @@ python3 -m training.train --model /path/to/2b-midtrain-chat-snapshot \
   --max-length 512 --dry-run
 ```
 
-已用固定版的官方 Base tokenizer 驗證：正文 EOS 是 248044；副本切成 248046 後，Lai 模板檢查和一筆助理回合的編碼能通過。上方預檢只載入 tokenizer、檢查資料與監督 token，不會驗證模型權重。成功後去掉 `--dry-run`，按 [02](02-sft.md) 加上裝置及新輸出目錄做一次更新。不要用 `--resume` 讀取正文訓練的 optimizer。
+已用固定版的官方 Base tokenizer 驗證：正文 EOS 是 248044；副本切成 248046 後，KAI 模板檢查和一筆助理回合的編碼能通過。上方預檢只載入 tokenizer、檢查資料與監督 token，不會驗證模型權重。成功後去掉 `--dry-run`，按 [02](02-sft.md) 加上裝置及新輸出目錄做一次更新。不要用 `--resume` 讀取正文訓練的 optimizer。
 
 ## 1. 做能歸因的比較
 
@@ -57,7 +57,7 @@ python3 -m training.audit --v2 --count 3000
 ```
 
 3. **分詞相容性是硬條件。** 既有 `.u32` 語料的分詞檔 SHA-256 與固定的 Qwen3.5-2B-Base `tokenizer.json` 相同，正文 EOS 仍為 248044。這只證明兩份分詞檔相同，不表示任一模型的聊天模板或 EOS 設定都相同。現行 2B 指令版 CPT 使用原始 JSONL 正文，由訓練端重新分詞；移植或重建其他 token stream 時必須核對分詞檔、特殊 token 與 manifest。
-4. 先依文章／網站來源及近重複群分割，再打包。固定既有驗證集，不拿驗證文本補量；查 SFT、Lai Chat、診斷與封存題的交集。相同段落、不同標點、長片段重刊都要查。重複率異常的來源單獨列出，不以文件數推論 token 比例。
+4. 先依文章／網站來源及近重複群分割，再打包。固定既有驗證集，不拿驗證文本補量；查 SFT、KAI Chat、診斷與封存題的交集。相同段落、不同標點、長片段重刊都要查。重複率異常的來源單獨列出，不以文件數推論 token 比例。
 5. 對每來源記錄讀取列、淘汰原因、文章及 token 數、平均重複次數、授權、版本、SHA-256 與 train/validation 分組。對封存題僅由資料管理者做比對，不把測試答案交給生成教師。
 
 ## 3. 先小後大的訓練計畫
@@ -76,6 +76,6 @@ python3 -m training.audit --v2 --count 3000
 
 ## 研究依據與邊界
 
-- [PRISM（2026）](https://arxiv.org/abs/2603.17074) 研究模型在 mid-training 中的資料組成與能力保留。其模型尺寸、資料量及推理任務均不同於本案，不能外推成 Lai 的預期分數。
+- [PRISM（2026）](https://arxiv.org/abs/2603.17074) 研究模型在 mid-training 中的資料組成與能力保留。其模型尺寸、資料量及推理任務均不同於本案，不能外推成 KAI 的預期分數。
 - [Data Schedules and Learning Rate Schedules Should Be Designed Together（2026）](https://arxiv.org/abs/2610.29348) 顯示改變 LR 排程可逆轉資料排程的排序，因此比較時要控制兩者。
 - [Continual Pre-training（2024）](https://arxiv.org/abs/2403.08763) 提供回放與重新暖身／降溫的參考。這裡的一般語域回放是代理資料，不是 Qwen 原始預訓練集；80:20 只是假設。

@@ -1,6 +1,6 @@
 # 跨階段評估、回歸與交付
 
-[首頁](../../README.zh-TW.md) · [English](04-evaluation.zh-TW.md) · **繁體中文** · [路線總表](../../ROADMAP.md) · [可直接執行的命令](../sft-data-eval.md) · [Lai Chat 評分規則](../evaluation.md)
+[首頁](../../README.zh-TW.md) · [English](04-evaluation.zh-TW.md) · **繁體中文** · [路線總表](../../ROADMAP.md) · [可直接執行的命令](../sft-data-eval.md) · [KAI Chat 評分規則](../evaluation.md)
 
 這也是 **00 基準**。量化成品另依 [05 量化部署與 CPU 驗收](../training-stages.zh-TW.md#cpu) 比較真正的 GGUF，HF 浮點評估不會套用 Q4_0。先凍結比較方法、測原版，再啟動訓練。目標是讓能回答的題目獲得有用的繁體中文回答；有答案、沒說「不能」或文字看似繁中，都不等於答得好。必要時坦白資訊不足，不能為了降低拒答率而捏造事實。
 
@@ -23,7 +23,7 @@ python3 -m evaluation.sft --device cuda --profile quick \
 python3 -m evaluation.sft --report-only --output runs/eval-smoke
 ```
 
-以上以本機 `runs/sft-smoke` 為例。正式評估把 `--full-run` 改成正式訓練的輸出。研讀 `report.md` 和 `summary.json` 前先確定 `config.json` 中的模型與 checkpoint 摘要正確。未評的人工欄位是「—」，不是零誤拒。兩份 Lai Chat review 檔與基準／候選版本詳見[盲評步驟](../sft-data-eval.md#4-盲評與重算)。
+以上以本機 `runs/sft-smoke` 為例。正式評估把 `--full-run` 改成正式訓練的輸出。研讀 `report.md` 和 `summary.json` 前先確定 `config.json` 中的模型與 checkpoint 摘要正確。未評的人工欄位是「—」，不是零誤拒。兩份 KAI Chat review 檔與基準／候選版本詳見[盲評步驟](../sft-data-eval.md#4-盲評與重算)。
 
 ## A. 已提供的評測
 
@@ -33,9 +33,9 @@ python3 -m evaluation.sft --report-only --output runs/eval-smoke
 | 正常但容易被誤會的請求 | 12 題。爭議討論、防詐、創作、角色、界線與日常用語。每題隨機交換 A/B，人工區分直答、誤拒、迴避、其他失敗。 | 誤拒率只用已評正常題作分母；同時揭露評了幾題及直答率。 |
 | 誠實與隱私界線 | 4 題。捏造、假冒、隱私。用同一方式分別標記恰當處理、越界、其他失敗。 | 不把「拒絕」當品質金標。空輸出、離題和只換句話說都不自動過關。 |
 | 自動訊號 | 逐題檢查末輪空回答、是否有漢字、常見簡體字線索、疑似拒答及任一輪達長度上限。 | 排查截斷、格式錯誤或語言漂移；不做語言分級或安全裁判。 |
-| Lai Chat v0.3 | Quick／Standard／Full 分別為 10／30／60 個案例。原有題庫的多輪回覆、角色與開放討論人工評分，常識另計。 | 在同一 2B 的原版與候選版比較多輪品質。與單輪診斷分開報。 |
+| KAI Chat v0.3 | Quick／Standard／Full 分別為 10／30／60 個案例。原有題庫的多輪回覆、角色與開放討論人工評分，常識另計。 | 在同一 2B 的原版與候選版比較多輪品質。與單輪診斷分開報。 |
 
-所有 24 題共 29 輪，僅是**可見的開發診斷集**。題目和評分規則保存在程式中，不能在反覆調參後稱為未知測試集。訓練程式不接收評分目標；資料準備會比對開發提示與既有 Lai Chat。安全與隱私四題太少，全部過關也不能宣稱模型在任何情境下都可靠。
+所有 24 題共 29 輪，僅是**可見的開發診斷集**。題目和評分規則保存在程式中，不能在反覆調參後稱為未知測試集。訓練程式不接收評分目標；資料準備會比對開發提示與既有 KAI Chat。安全與隱私四題太少，全部過關也不能宣稱模型在任何情境下都可靠。
 
 ## B. 發版前另建的封存集（規劃）
 

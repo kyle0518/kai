@@ -11,7 +11,7 @@ import random
 from time import perf_counter
 
 from . import data_cache, full, lineage, lr_schedule, prepare_sft, qwen, wandb_monitor
-from lai_model.architecture_config import RECURRENT, architecture_settings
+from kai_model.architecture_config import RECURRENT, architecture_settings
 
 LOCAL_MAX_LENGTH = 2048
 TPU_MAX_LENGTH = 512
@@ -106,11 +106,11 @@ def loss_sum(model, batch, pad, device, *, track_components=False, mtp_depth=Non
     inputs, labels = collate(batch, pad, device)
     with full.precision(model):
         base = getattr(model, 'module', model)
-        weight = getattr(base, '_lai_mtp_weight', None)
+        weight = getattr(base, '_kai_mtp_weight', None)
         if weight is None or not base.training:
             return cross_entropy_sum(model(**inputs).logits, labels)
-        from lai_model.mtp import positions_and_labels
-        depth = base._lai_mtp_depth if mtp_depth is None else mtp_depth
+        from kai_model.mtp import positions_and_labels
+        depth = base._kai_mtp_depth if mtp_depth is None else mtp_depth
         positions, targets = positions_and_labels(inputs, labels, depth)
         # The model projects and checkpoints small chunks of vocabulary logits.
         # Both objectives still use the same global NTP denominator in update().
@@ -196,7 +196,7 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
     import torch
 
     model.train()
-    depth = mtp_depth if mtp_depth is not None else getattr(model, '_lai_mtp_depth', None)
+    depth = mtp_depth if mtp_depth is not None else getattr(model, '_kai_mtp_depth', None)
     track_components = loss_metrics is not None and depth is not None
     if parallel:
         group, wrapper, global_tokens, fallback = parallel
@@ -214,8 +214,8 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
                 total, components = result
             else:
                 total = result
-        elif getattr(model, '_lai_mp_pipeline', None) is not None and len(examples) > batch_size:
-            total = model._lai_mp_pipeline.backward(model, batches(examples, batch_size), pad, count, scaler)
+        elif getattr(model, '_kai_mp_pipeline', None) is not None and len(examples) > batch_size:
+            total = model._kai_mp_pipeline.backward(model, batches(examples, batch_size), pad, count, scaler)
         else:
             for group in batches(examples, batch_size):
                 value = loss_sum(model, group, pad, device, track_components=track_components, mtp_depth=mtp_depth)
@@ -228,7 +228,7 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
                 scaler.scale(loss).backward()
         if not torch.isfinite(total).item():
             raise FloatingPointError('Non-finite train loss')
-        if getattr(model, '_lai_full', False):
+        if getattr(model, '_kai_full', False):
             full.check_gradients(model)
         scaler.unscale_(optimizer)
         norm = torch.nn.utils.clip_grad_norm_(
@@ -263,9 +263,9 @@ def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None, w
             for key, values in state['state'].items()}
         # Keep one copy of tied weights and repeated layers on disk.
         weights = {'full': {k: p.detach() for k, p in full.weights(model).items()}}
-    ple = getattr(getattr(model, 'model', None), 'lai_ple', None)
+    ple = getattr(getattr(model, 'model', None), 'kai_ple', None)
     if (ple is None) != (signature.get('ple') is None):
-        raise ValueError('Lai PLE checkpoint signature and module disagree')
+        raise ValueError('KAI PLE checkpoint signature and module disagree')
     tmp = path.with_suffix('.tmp')
     torch.save(dict(signature=signature, step=step, **weights,
                     optimizer=state, scaler=scaler.state_dict(), extra=extra,
@@ -289,7 +289,7 @@ def resume(path, signature, model, optimizer, scaler, *, extra=None, tracking=No
             or serial_resume(state['signature'], signature, data_cache.resume_matches)):
         raise ValueError('Resume mismatch: model, data or training settings changed')
     if signature.get('ple'):
-        from lai_model.ple_config import from_checkpoint
+        from kai_model.ple_config import from_checkpoint
 
         from_checkpoint(state)
     if signature.get('distribution') == 'fsdp2':
@@ -327,7 +327,7 @@ def run(args):
 def train(args, stack):
     if getattr(args, 'mtp', False) and args.device == 'tpu':
         raise ValueError('MTP is supported for full-parameter CPT/SFT/QAT on CPU/CUDA only')
-    from lai_model import mtp_config
+    from kai_model import mtp_config
 
     saved = None
     if args.resume:
@@ -337,7 +337,7 @@ def train(args, stack):
         saved_state = torch.load(args.resume, map_location='cpu', weights_only=True, mmap=True)
         saved = saved_state.get('signature') if isinstance(saved_state, dict) else None
         if not isinstance(saved, dict) or saved.get('stage') != args.stage:
-            raise ValueError('--resume requires a Lai checkpoint from the same training stage')
+            raise ValueError('--resume requires a KAI checkpoint from the same training stage')
         check_resume_switches(saved, {'architecture': args.architecture_config,
                                      'ple': getattr(args, 'ple', False), 'mtp': getattr(args, 'mtp', False)})
         mtp_config.inherit_resume_depth(args, saved)
@@ -427,12 +427,12 @@ def train(args, stack):
         return splits
 
     import torch
-    from lai_model import ple_config
+    from kai_model import ple_config
 
     if getattr(args, 'ple', False):
         if lead and not args.resume and not (parent and parent.get('ple')):
             print('Building exact PLE bigram/trigram keys from the training split', flush=True)
-        args._lai_ple_index = ple_config.resolve(args, train, tokenizer, parent, group)
+        args._kai_ple_index = ple_config.resolve(args, train, tokenizer, parent, group)
     torch.manual_seed(args.seed)
     model = create_model(args, dtype, device, hardware)
     from . import mp_pipeline
@@ -465,7 +465,7 @@ def train(args, stack):
                      gradient_accumulation=args.gradient_accumulation, method='full',
                      lr=args.learning_rate, attention_backend=hardware['attention_backend'],
                      gdn_kernel_packages=hardware.get('gdn_kernel_packages', {}))
-    if getattr(model, '_lai_mp_pipeline', None) is not None:
+    if getattr(model, '_kai_mp_pipeline', None) is not None:
         signature['mp_pipeline'] = hardware['mp_pipeline']
         signature['source_sha256']['mp_pipeline.py'] = prepare_sft.file_hash(Path(mp_pipeline.__file__))
         if settings['architecture'] == 'dualloop':
@@ -481,13 +481,13 @@ def train(args, stack):
             signature['source_sha256']['precision.py'] = prepare_sft.file_hash(Path(precision.__file__))
     signature.update(full.signature(args))
     lr_schedule.record(signature, warmup_steps, warmup_budget)
-    if getattr(args, '_lai_ple_index', None) is not None:
-        from lai_model import ple
+    if getattr(args, '_kai_ple_index', None) is not None:
+        from kai_model import ple
 
         for module in (ple, ple_config):
             signature['source_sha256'][Path(module.__file__).name] = prepare_sft.file_hash(Path(module.__file__))
     if getattr(args, 'mtp', False):
-        from lai_model import mtp
+        from kai_model import mtp
         signature['source_sha256']['mtp.py'] = prepare_sft.file_hash(Path(mtp.__file__))
         if signature['mtp'].get('sampling'):
             signature['source_sha256']['mtp_config.py'] = prepare_sft.file_hash(Path(mtp_config.__file__))
@@ -505,18 +505,18 @@ def train(args, stack):
         signature['max_length'] = args.max_length
         signature['source_sha256']['cpt.py'] = prepare_sft.file_hash(Path(cpt.__file__))
         signature['source_sha256']['cpt_tokens.py'] = prepare_sft.file_hash(Path(cpt_tokens.__file__))
-    from lai_model import architecture, architecture_config, forward
+    from kai_model import architecture, architecture_config, forward
 
     signature['architecture'] = settings
     signature['source_sha256'].update(
         {Path(f).name: prepare_sft.file_hash(Path(f))
          for f in (architecture.__file__, architecture_config.__file__, forward.__file__)})
     if settings.get('gated_residual'):
-        from lai_model import gated_residual
+        from kai_model import gated_residual
 
         signature['source_sha256']['gated_residual.py'] = prepare_sft.file_hash(Path(gated_residual.__file__))
     if settings['architecture'] == 'dualloop':
-        from lai_model import dual_loop, loop_cache
+        from kai_model import dual_loop, loop_cache
 
         signature['source_sha256'].update(
             {Path(f).name: prepare_sft.file_hash(Path(f)) for f in (dual_loop.__file__, loop_cache.__file__)})
@@ -682,8 +682,8 @@ def main(argv=None, *, stage=None, prog=None):
 
     add_loop_option(p)
     p.set_defaults(method='full')
-    from lai_model import mtp_config, ple_config
-    from lai_model.architecture_config import add_gated_residual_option
+    from kai_model import mtp_config, ple_config
+    from kai_model.architecture_config import add_gated_residual_option
 
     mtp_config.add_options(p)
     add_gated_residual_option(p)

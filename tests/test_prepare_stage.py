@@ -74,7 +74,7 @@ class PrepareStageTests(unittest.TestCase):
         with patch.object(Path, 'rename', fail_to_publish), self.assertRaisesRegex(OSError, 'injected'):
             stage.prepare('cpt', self.output, seed=11, overwrite=True)
         self.assertEqual({p.name: p.read_bytes() for p in self.output.iterdir()}, before)
-        self.assertFalse(list(self.root.glob('.lai-previous-*')))
+        self.assertFalse(list(self.root.glob('.kai-previous-*')))
 
     def test_group_leakage_and_cleaning(self):
         a, b, c, d, *_ = stage.SEEDS['cpt']

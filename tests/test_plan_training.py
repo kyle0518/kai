@@ -16,7 +16,7 @@ from unittest.mock import patch
 from training import cli, mp_pipeline, plan_benchmark, plan_training as plan, precision, progress_style, qwen
 from training.plan_memory import Peak, Shape, fsdp_state
 
-ENTRY = Path(__file__).resolve().parents[1] / 'lai'
+ENTRY = Path(__file__).resolve().parents[1] / 'kai'
 GIB = plan.GIB
 
 
@@ -366,8 +366,8 @@ class PlanTests(unittest.TestCase):
             error = TypeError("create_causal_mask() got an unexpected keyword argument 'cache'")
             detail = plan_benchmark.exception_diagnostic(error, 'Running warm-up update')['detail']
         self.assertIn("keyword argument 'cache'", detail)
-        self.assertIn('Transformers: 5.99.0 (Lai pins 5.27.1)', detail)
-        self.assertIn('.venv/bin/python lai plan', detail)
+        self.assertIn('Transformers: 5.99.0 (KAI pins 5.27.1)', detail)
+        self.assertIn('.venv/bin/python kai plan', detail)
         raw = '\x1b[31mRuntimeError: hf_abcd1234567890000000000000000\x1b[0m ' + 'A' * 4000
         bounded = plan_benchmark.worker_detail(raw)
         self.assertNotIn('\x1b', bounded)
@@ -621,7 +621,7 @@ print('result-marker', flush=True)
         self.assertEqual(tuple(g.index for g in choice.cards), (1, 0))
 
     def test_recommended_usage_preserves_cuda_mapping_and_does_not_override_training(self):
-        root = Path(self.enterContext(TemporaryDirectory(prefix='lai planner ')))
+        root = Path(self.enterContext(TemporaryDirectory(prefix='kai planner ')))
         used = root / 'already exists'
         used.mkdir()
         destination = str(root / 'chosen path')
@@ -650,7 +650,7 @@ print('result-marker', flush=True)
         self.assertEqual(plan.selected_visibility((0, 1), 2, '3,5'), '3,5')
 
     def test_recommended_usage_advances_the_existing_run_number(self):
-        root = Path(self.enterContext(TemporaryDirectory(prefix='lai planner runs ')))
+        root = Path(self.enterContext(TemporaryDirectory(prefix='kai planner runs ')))
         gpu = [card(0, 24)]
         fake_torch = SimpleNamespace()
 
@@ -765,7 +765,7 @@ print('result-marker', flush=True)
                 return True
 
         doc = dict(gpus=[], recommendation='single', spare_bytes=GIB, stage='cpt',
-                   recommended_usage='./lai train cpt --output runs/cpt-01')
+                   recommended_usage='./kai train cpt --output runs/cpt-01')
         displayed = []
         def report(_args, _torch, *, progress):
             progress.finish('CUDA fixture ready.')
@@ -781,7 +781,7 @@ print('result-marker', flush=True)
                 if render in ('notebook-shell', 'notebook-pipe'):
                     env['KAGGLE_KERNEL_RUN_TYPE'] = 'Interactive'
                 if render == 'notebook-relay':
-                    env['LAI_NOTEBOOK_PROGRESS'] = 'events'
+                    env['KAI_NOTEBOOK_PROGRESS'] = 'events'
                 output = Terminal() if render in ('terminal', 'notebook-shell') else io.StringIO()
                 progress_messages = []
                 def display(value, *, display_id):
@@ -868,18 +868,18 @@ print('result-marker', flush=True)
         doc = dict(gpus=[dict(index=0, name='test', free=3*GIB, total=4*GIB)], recommendation='single',
                    selected_gpus=[0], estimated_peak_bytes=[GIB], required_bytes=[2*GIB], spare_bytes=GIB,
                    reason='Enough free memory', notes=['Full VRAM note'], stage='cpt',
-                   recommended_usage='./lai train cpt --output runs/cpt-01')
+                   recommended_usage='./kai train cpt --output runs/cpt-01')
         out = io.StringIO()
         with redirect_stdout(out):
             plan.print_report(doc)
-        self.assertTrue(out.getvalue().startswith('Recommended usage:\n./lai train cpt --output runs/cpt-01\n'))
+        self.assertTrue(out.getvalue().startswith('Recommended usage:\n./kai train cpt --output runs/cpt-01\n'))
         self.assertIn('1.00 GiB spare on the tightest GPU', out.getvalue())
         self.assertNotIn('VRAM details:', out.getvalue())
         self.assertNotIn('Full VRAM note', out.getvalue())
         out = io.StringIO()
         with redirect_stdout(out):
             plan.print_report(doc, details=True)
-        self.assertTrue(out.getvalue().startswith('Recommended usage:\n./lai train cpt --output runs/cpt-01\n'))
+        self.assertTrue(out.getvalue().startswith('Recommended usage:\n./kai train cpt --output runs/cpt-01\n'))
         self.assertIn('VRAM details:', out.getvalue())
         self.assertIn('cuda:0 (test): 3.00 GiB of 4.00 GiB free', out.getvalue())
         self.assertIn('Full VRAM note', out.getvalue())
@@ -1000,7 +1000,7 @@ class RealModelPlan(unittest.TestCase):
             # since advanced. Parse through train, but do not start training.
             with (patch.object(train, 'run', side_effect=lambda args: args),
                   patch.object(distributed, 'launch', side_effect=lambda stage, flags, *_a, **_kw: flags)):
-                applied = cli.main(command[command.index('./lai') + 1:])
+                applied = cli.main(command[command.index('./kai') + 1:])
             if isinstance(applied, list):
                 self.assertEqual(applied[applied.index('--revision') + 1], sha)
             else:
@@ -1245,7 +1245,7 @@ class RealModelPlan(unittest.TestCase):
     def test_synthetic_probe_model_runs_real_loss_backward_and_optimizer(self):
         import torch
         from training import full, train
-        from lai_model.architecture_config import architecture_settings
+        from kai_model.architecture_config import architecture_settings
         from transformers import Qwen3_5TextConfig
 
         config = Qwen3_5TextConfig(vocab_size=128, hidden_size=32, intermediate_size=64,
@@ -1299,7 +1299,7 @@ class RealModelPlan(unittest.TestCase):
     def test_two_cuda_devices_pipeline_matches_serial_updates(self):
         import torch
         from training import full, train
-        from lai_model.architecture_config import architecture_settings
+        from kai_model.architecture_config import architecture_settings
         from transformers import Qwen3_5TextConfig
 
         if torch.cuda.device_count() < 2:
@@ -1379,7 +1379,7 @@ class RealModelPlan(unittest.TestCase):
 
     def test_mtp_plan_counts_one_shared_head_and_emits_resolved_depth(self):
         import torch
-        from lai_model import mtp_config
+        from kai_model import mtp_config
 
         args = SimpleNamespace(model=qwen.MODEL_ID, revision=None, max_length=128,
                                architecture='dualloop', optimizer='adafactor', mtp=False)

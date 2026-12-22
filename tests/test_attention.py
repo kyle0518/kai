@@ -46,7 +46,7 @@ class AttentionTests(unittest.TestCase):
         from torch.nn import functional as F
         from safetensors.torch import load_file, save_file
         from training import qwen
-        from lai_model import mtp
+        from kai_model import mtp
 
         config_file = self.snapshot/'config.json'
         config = json.loads(config_file.read_text())

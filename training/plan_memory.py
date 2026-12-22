@@ -1,4 +1,4 @@
-"""Shape-based VRAM peaks for Lai's checkpointed full CUDA trainer.
+"""Shape-based VRAM peaks for KAI's checkpointed full CUDA trainer.
 
 Kept separate from the static placement in full.plan: estimate exactly the cut
 the trainer will use, not a hypothetical cut the emitted command can't request.
@@ -7,7 +7,7 @@ All coefficients below are budgeting allowances, not measured CUDA allocations.
 from dataclasses import dataclass
 from math import prod
 
-from lai_model.mtp_config import LOGIT_CHUNK
+from kai_model.mtp_config import LOGIT_CHUNK
 
 GIB = 2**30
 
@@ -44,7 +44,7 @@ class Shape:
             elements = tuple(n + sum(g for c, g in zip(dual, gates, strict=True) if c[-1] == i)
                              for i, n in enumerate(elements))
             groups = tuple((i,) for i in decoder.schedule)
-        memory = getattr(decoder, 'lai_ple', None)
+        memory = getattr(decoder, 'kai_ple', None)
         ple_layers = tuple(memory.settings['layers']) if memory is not None else ()
         if memory is not None:
             elements = tuple(n + (sum(p.numel() for p in memory.readers[str(i)].parameters())
@@ -54,7 +54,7 @@ class Shape:
                    config.linear_key_head_dim, config.linear_value_head_dim,
                    model.lm_head.weight.numel(), sum(p.numel() for p in model.parameters()) - sum(elements),
                    elements, tuple(config.layer_types), groups, dual,
-                   bool(getattr(model, '_lai_architecture', {}).get('gated_residual')), ple_layers)
+                   bool(getattr(model, '_kai_architecture', {}).get('gated_residual')), ple_layers)
 
 
 def fsdp_state(shapes, count, optimizer='adamw', *, muon_masks=None):
@@ -151,7 +151,7 @@ def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precisio
         stash += 6 * 4 * hidden * sum(start <= g[-1] < end for g in shape.dual_cores)
         if shape.ple_layers:
             # Exact index buffers, shared lookup gradients, and retained read-out activations.
-            from lai_model.ple_config import ROWS, WIDTH
+            from kai_model.ple_config import ROWS, WIDTH
 
             if mode != 'split' or part == 0:
                 stash += 2 * ROWS * 8 + 4 * n * (2 * WIDTH + 8)

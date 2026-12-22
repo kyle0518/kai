@@ -26,7 +26,7 @@ def execute_notebook(nb):
         source = ''.join(cell['source'])
         if source.startswith(cli.MAGIC):
             line, _, body = source.partition('\n')
-            (namespace['LAI_REPO'] / line[len(cli.MAGIC):]).write_bytes(body.encode())
+            (namespace['KAI_REPO'] / line[len(cli.MAGIC):]).write_bytes(body.encode())
         else:
             exec(compile(source, cell['id'], 'exec'), namespace)
 
@@ -61,7 +61,7 @@ class BuildTests(unittest.TestCase):
         self.target = self.root / 'kernel'
 
     def build(self, *extra):
-        args = ['build', '--kernel', 'testuser/lai-gpu-smoke', '--output', str(self.target)]
+        args = ['build', '--kernel', 'testuser/kai-gpu-smoke', '--output', str(self.target)]
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             return cli.main(args + list(extra))
 
@@ -73,13 +73,13 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(flags['is_private'], 'true')
         self.assertEqual(flags['enable_gpu'], 'true')
         self.assertEqual(flags['machine_shape'], 'NvidiaTeslaT4')
-        self.assertEqual(flags['code_file'], 'lai-training.ipynb')
+        self.assertEqual(flags['code_file'], 'kai-training.ipynb')
         self.assertEqual(flags, self.read('kernel-metadata.json'))
-        plan = self.read('lai-plan.json')
+        plan = self.read('kai-plan.json')
         self.assertEqual(plan['job']['max_steps'], 1)
         self.assertNotIn('method', plan['job'])
         self.assertFalse(plan['job']['split_model'])
-        self.assertEqual(plan['job']['output'], '/kaggle/working/lai-gpu-smoke')
+        self.assertEqual(plan['job']['output'], '/kaggle/working/kai-gpu-smoke')
         nb = self.read(cli.CODE_FILE)
         self.assertEqual(plan['source_format'], cli.FORMAT)
         self.assertNotIn('b64decode', (self.target / cli.CODE_FILE).read_text())
@@ -90,7 +90,7 @@ class BuildTests(unittest.TestCase):
             calls.append(argv)
             self.assertEqual(options['stdout'], subprocess.PIPE)
             self.assertEqual(options['stderr'], subprocess.STDOUT)
-            self.assertEqual(env['LAI_NOTEBOOK_PROGRESS'], 'events')
+            self.assertEqual(env['KAI_NOTEBOOK_PROGRESS'], 'events')
             self.assertEqual(env['PYTHONUNBUFFERED'], '1')
             self.assertEqual(argv[2:5], ['-m', 'training.kaggle_job', '--settings'])
             self.assertEqual(json.loads(Path(argv[-1]).read_text(encoding='utf-8')), plan['job'])
@@ -113,7 +113,7 @@ class BuildTests(unittest.TestCase):
 
     def test_notebook_preserves_explicit_precision_settings(self):
         self.build('--mixed-precision', 'fp16', '--tf32', 'off')
-        settings = self.read('lai-plan.json')['job']
+        settings = self.read('kai-plan.json')['job']
         self.assertEqual(settings['mixed_precision'], 'fp16')
         self.assertEqual(settings['tf32'], 'off')
         with self.assertRaises(SystemExit):
@@ -167,7 +167,7 @@ class BuildTests(unittest.TestCase):
 
     def test_kaggle_notebook_preserves_mtp_depth_and_weight(self):
         self.build('--mtp', '--mtp-depth', '3', '--mtp-weight', '.15', '--warmup-steps', '32')
-        plan = self.read('lai-plan.json')
+        plan = self.read('kai-plan.json')
         job = plan['job']
         self.assertEqual((job['mtp'], job['mtp_depth'], job['mtp_weight']), (True, 3, .15))
         self.assertEqual(job['warmup_steps'], 32)
@@ -177,7 +177,7 @@ class BuildTests(unittest.TestCase):
 
     def test_kaggle_notebook_keeps_automatic_warmup_without_a_manual_count(self):
         self.build('--warmup')
-        plan = self.read('lai-plan.json')
+        plan = self.read('kai-plan.json')
         self.assertTrue(plan['job']['warmup'])
         self.assertIsNone(plan['job']['warmup_steps'])
         with self.assertRaises(SystemExit):
@@ -200,7 +200,7 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.build(*fresh)
         self.build(*fresh, '--model', 'testuser/custom-qwen', '--revision', 'v1')
-        settings = self.read('lai-plan.json')['job']
+        settings = self.read('kai-plan.json')['job']
         self.assertEqual((settings['model'], settings['revision']), ('testuser/custom-qwen', 'v1'))
 
     def test_tpu_and_offline_settings(self):
@@ -211,11 +211,11 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(flags['machine_shape'], 'TpuV5E8')
         self.assertNotIn('docker_image', flags)
         self.assertNotIn('kaggle', self.read(cli.CODE_FILE)['metadata'])
-        self.assertFalse(self.read('lai-plan.json')['job']['install_dependencies'])
+        self.assertFalse(self.read('kai-plan.json')['job']['install_dependencies'])
 
     def test_experimental_bundle_contains_full_reproducible_settings(self):
         flags = self.build('--loop', '--ple', '--mtp', '--gated-residual', '--evaluate')
-        plan = self.read('lai-plan.json')
+        plan = self.read('kai-plan.json')
         self.assertEqual(flags['machine_shape'], 'NvidiaTeslaT4')
         self.assertEqual(plan['job']['architecture'], 'loop')
         for name in ('ple', 'mtp', 'gated_residual'):
@@ -224,17 +224,17 @@ class BuildTests(unittest.TestCase):
         self.assertIn('training/full.py', plan['code_files'])
         self.assertIn('training/data_cache.py', plan['code_files'])
         self.assertIn('training/prep_workers.py', plan['code_files'])
-        self.assertIn('lai_model/architecture.py', plan['code_files'])
-        self.assertIn('lai_model/forward.py', plan['code_files'])
+        self.assertIn('kai_model/architecture.py', plan['code_files'])
+        self.assertIn('kai_model/forward.py', plan['code_files'])
         self.assertFalse(any(name.startswith('tests/') for name in plan['code_files']))
-        self.assertIn('lai_model/dual_loop.py', plan['code_files'])
+        self.assertIn('kai_model/dual_loop.py', plan['code_files'])
         self.assertNotIn('training/loop_res.py', plan['code_files'])
-        self.assertIn('lai_model/architecture_config.py', plan['code_files'])
+        self.assertIn('kai_model/architecture_config.py', plan['code_files'])
 
     def test_model_split_is_an_explicit_kaggle_setting(self):
         from training import kaggle_job
         self.build('--split-model')
-        cfg = self.read('lai-plan.json')['job']
+        cfg = self.read('kai-plan.json')['job']
         self.assertTrue(cfg['split_model'])
         for split in (True, False):
             with self.subTest(split=split), patch.object(kaggle_job, 'execute') as run:
@@ -302,10 +302,10 @@ class BuildTests(unittest.TestCase):
             self.assertEqual((out / name).read_bytes(), (cli.ROOT / name).read_bytes())
         header = ''.join(self.read(cli.CODE_FILE)['cells'][0]['source'])
         self.assertIn('unpack --job', header)
-        self.assertIn('`testuser/lai-gpu-smoke`', header)
-        plan = self.read('lai-plan.json')
+        self.assertIn('`testuser/kai-gpu-smoke`', header)
+        plan = self.read('kai-plan.json')
         plan['code_sha256'] = '0' * 64
-        (self.target / 'lai-plan.json').write_text(json.dumps(plan), encoding='utf-8')
+        (self.target / 'kai-plan.json').write_text(json.dumps(plan), encoding='utf-8')
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cli.main(['unpack', '--job', str(self.target), '--output', str(self.root / 'again')])
         self.assertFalse((self.root / 'again').exists())
@@ -314,7 +314,7 @@ class BuildTests(unittest.TestCase):
         raw = self.root / 'prepared-rerun'
         with redirect_stdout(io.StringIO()):
             prepare_sft.main(['--output', str(raw)])
-        opts = ['stage-data', '--dataset', 'testuser/lai-rerun', '--license', 'other',
+        opts = ['stage-data', '--dataset', 'testuser/kai-rerun', '--license', 'other',
                 '--license-description', 'Test fixture']
         for _ in range(2):
             with redirect_stdout(io.StringIO()):
@@ -329,13 +329,13 @@ class BuildTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             prepare_sft.main(['--output', str(raw)])
         (raw / 'api-key.txt').write_text('Do not upload this', encoding='utf-8')
-        opts = ['stage-data', '--dataset', 'testuser/lai-reviewed', '--license', 'other',
+        opts = ['stage-data', '--dataset', 'testuser/kai-reviewed', '--license', 'other',
                 '--license-description', 'Test fixture, private use']
         with redirect_stdout(io.StringIO()):
             cli.main(opts + ['--prepared', str(raw), '--output', str(self.target)])
         self.assertEqual({p.name for p in self.target.iterdir()},
                          set(cli.DATA_FILES) | {'dataset-metadata.json'})
-        self.assertEqual(self.read('dataset-metadata.json')['id'], 'testuser/lai-reviewed')
+        self.assertEqual(self.read('dataset-metadata.json')['id'], 'testuser/kai-reviewed')
         self.assertFalse(prepare_sft.verify(self.target)['review_required'])
         candidate = self.root / 'candidate'
         with redirect_stdout(io.StringIO()):

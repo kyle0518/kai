@@ -17,13 +17,13 @@ class FocusTests(unittest.TestCase):
     def test_profiles(self):
         args = parse_args(['--dry-run'])
         self.assertEqual((args.suite, args.profile), ('focus', 'standard'))
-        cases = {q['id']: g for q, g in examples('lai_chat')}
+        cases = {q['id']: g for q, g in examples('kai_chat')}
         self.assertEqual(len(cases), 54)
         old = set()
         for name, n in [('quick', 1), ('standard', 3), ('full', 6)]:
             args = parse_args(['--profile', name, '--dry-run'])
-            self.assertEqual(len(args.selected['lai_basic']), n)
-            ids = set(args.selected['lai_chat'])
+            self.assertEqual(len(args.selected['kai_basic']), n)
+            ids = set(args.selected['kai_chat'])
             self.assertTrue(old < ids)
             old = ids
             groups = Counter(cases[uid]['group'] for uid in ids)
@@ -59,12 +59,12 @@ class FocusTests(unittest.TestCase):
             execute(model, args, folder)
             queue = list(review_queue(folder))
             self.assertEqual(sum('labels' in row for row in queue), 6)
-            self.assertEqual(report(folder)['lai_chat']['engagement']['首輪入戲'], [0, 0])
+            self.assertEqual(report(folder)['kai_chat']['engagement']['首輪入戲'], [0, 0])
             with patch('builtins.input', side_effect=['110', '411', '141', '離開角色', 'q']):
                 interactive(folder)
             with patch('builtins.input', side_effect=['111', '111', '', 'q']):
                 interactive(folder)
-            stats = report(folder)['lai_chat']
+            stats = report(folder)['kai_chat']
             self.assertEqual(stats['review'], 7)
             self.assertEqual(stats['engagement']['首輪入戲'], [2, 2])
             self.assertEqual(stats['engagement']['入戲後全程維持角色'], [1, 2])
