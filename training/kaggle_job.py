@@ -10,7 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from . import full
+from . import full, optimizer_mix
 from kai_model import mtp_config, ple_config
 from kai_model.architecture_config import RECURRENT, architecture_settings, public_architecture
 from .qwen import MODEL_ID, MODEL_REVISION
@@ -26,7 +26,7 @@ OPTIONAL_POSITIVE = ('max_steps', 'max_length', 'gradient_accumulation')
 PATHS = ('data', 'model', 'resume', 'wheelhouse', 'init_full')
 STAGE_LR = full.LR
 DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None,
-                learning_rate=None, optimizer=None, warmup=False, warmup_steps=None, wsd=False, stage='sft', group_size=None, max_new_tokens=None, revision=None,
+                learning_rate=None, optimizer=None, optimizer_mix=None, warmup=False, warmup_steps=None, wsd=False, stage='sft', group_size=None, max_new_tokens=None, revision=None,
                 from_kernel=None, from_dataset=None, seed=42, evaluate=False, install_dependencies=True, split_model=False, parallelism=None,
                 architecture='dense', architecture_layers=None, gated_residual=False, mixed_precision=None, tf32=None,
                 mtp=False, mtp_depth=None, mtp_min_depth=None, mtp_max_depth=None, mtp_weight=mtp_config.DEFAULT_WEIGHT,
@@ -95,10 +95,16 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         cfg['ple_groups'] = list(ple_config.groups(cfg['ple_groups'] or ple_config.DEFAULT_GROUPS))
     elif cfg['ple_groups'] is not None:
         raise ValueError('ple_groups requires ple')
-    if cfg['optimizer'] not in (None, 'adafactor', 'lion'):
-        raise ValueError('Choose optimizer adafactor or lion')
-    if cfg['device'] == 'tpu' and cfg['optimizer'] == 'lion':
+    if cfg['optimizer'] not in (None, 'adafactor', 'lion', 'mix'):
+        raise ValueError('Choose optimizer adafactor, lion or mix')
+    if cfg['device'] == 'tpu' and cfg['optimizer'] in ('lion', 'mix'):
         raise ValueError('Full TPU training requires optimizer adafactor')
+    if cfg['optimizer'] == 'mix' and stage == 'rl':
+        raise ValueError('Mixed optimizer does not support RL')
+    if cfg['optimizer_mix'] is not None:
+        if cfg['optimizer'] != 'mix':
+            raise ValueError('optimizer_mix requires optimizer mix')
+        cfg['optimizer_mix'] = optimizer_mix.validate(cfg['optimizer_mix'])
     if cfg['learning_rate'] is None and not cfg['resume']:
         cfg['learning_rate'] = full.default_lr(stage, cfg['optimizer'] or 'adafactor')
     for source, path in [('from_dataset', 'data'), ('from_kernel', 'init_full')]:
@@ -383,6 +389,10 @@ def train_job(python, cfg, data, out, env):
     for key in ('device', 'max_steps', 'epochs', 'optimizer', 'learning_rate', 'warmup_steps', 'save_every', 'seed', 'mixed_precision', 'tf32'):
         if cfg[key] is not None:
             args.extend(('--' + key.replace('_', '-'), cfg[key]))
+    if cfg.get('optimizer_mix') is not None:
+        optimizer_config = out / 'optimizer-mix.json'
+        optimizer_config.write_text(json.dumps(cfg['optimizer_mix'], indent=2) + '\n', encoding='utf-8')
+        args.extend(('--optimizer-config', optimizer_config))
     execute([*command, *args, '--output', out / 'train'], env)
     required = ('run.json', 'summary.json', 'metrics.jsonl', 'checkpoint.pt')
     if missing := [f for f in required if not (out / 'train' / f).is_file()]:

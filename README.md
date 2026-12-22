@@ -109,7 +109,7 @@ Run the command printed under **Recommended usage**. The planner checks free VRA
 | `--gated-residual` | Include the layer-level Attention/GDN and MLP residual gates in estimates and trials (Dense or Loop). |
 | `--max-length N` | Set the token limit for each CPT window or SFT conversation. Shorten it if VRAM is tight. |
 | `--batch-size N` | Set how many examples each GPU processes at once. |
-| `--optimizer NAME` | Fix the optimizer, for example `adafactor` if memory is tight. |
+| `--optimizer NAME` | Fix the optimizer, for example `adafactor` if memory is tight; `mix` reads a [group config](docs/optimizers.md#mixed-optimizer). |
 | `--mixed-precision MODE` | Set compute precision explicitly, for example `bf16` on a compatible GPU. |
 | `--parallelism MODE` | Evaluate only the specified multi-GPU layout, such as `ddp` or `fsdp2`. |
 
@@ -134,7 +134,7 @@ To run training without the planner, specify the settings directly. An existing 
 | `--gated-residual` | Enable the [layer-level residual gates](#gated-residual); off by default. |
 | `--max-length N` | Set the token limit for each CPT window or SFT conversation. Shorten it if VRAM is tight. |
 | `--batch-size N` | Set how many examples each GPU processes at once. |
-| `--optimizer NAME` | Fix the optimizer, for example `adafactor` if memory is tight. |
+| `--optimizer NAME` | Fix the optimizer, for example `adafactor` if memory is tight; `mix` reads a [group config](docs/optimizers.md#mixed-optimizer). |
 | `--mixed-precision MODE` | Set compute precision explicitly, for example `bf16` on a compatible GPU. |
 | `--parallelism MODE` | Choose a specific multi-GPU layout, such as `ddp` or `fsdp2`. |
 | `--gradient-accumulation N` | Combine more batches per optimizer update without increasing the per-GPU batch size. |

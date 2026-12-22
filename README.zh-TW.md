@@ -109,7 +109,7 @@ export WANDB_PROJECT=YOUR_PROJECT
 | `--gated-residual` | 讓規劃與短測包含每層的 Attention／GDN 和 MLP 殘差閘門；可搭配 Dense 或 Loop。 |
 | `--max-length N` | 設定每個 CPT 視窗或 SFT 對話的 token 上限；顯存不足時可以縮短。 |
 | `--batch-size N` | 設定每張 GPU 一次處理幾筆。 |
-| `--optimizer NAME` | 指定優化器，例如顯存吃緊時可選 `adafactor`。 |
+| `--optimizer NAME` | 指定優化器，例如顯存吃緊時可選 `adafactor`；`mix` 依[配置檔](docs/optimizers.zh-TW.md#mixed-optimizer)分組。 |
 | `--mixed-precision MODE` | 指定運算精度，例如 GPU 支援時可選 `bf16`。 |
 | `--parallelism MODE` | 只評估指定的多卡模式，例如 `ddp` 或 `fsdp2`。 |
 
@@ -134,7 +134,7 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 | `--gated-residual` | 啟用 24 層的[殘差閘門](#gated-residual)，預設關閉。 |
 | `--max-length N` | 設定每個 CPT 視窗或 SFT 對話的 token 上限；顯存不足時可以縮短。 |
 | `--batch-size N` | 設定每張 GPU 一次處理幾筆。 |
-| `--optimizer NAME` | 指定優化器，例如顯存吃緊時可選 `adafactor`。 |
+| `--optimizer NAME` | 指定優化器，例如顯存吃緊時可選 `adafactor`；`mix` 依[配置檔](docs/optimizers.zh-TW.md#mixed-optimizer)分組。 |
 | `--mixed-precision MODE` | 指定運算精度，例如 GPU 支援時可選 `bf16`。 |
 | `--parallelism MODE` | 指定多卡模式，例如 `ddp` 或 `fsdp2`。 |
 | `--gradient-accumulation N` | 增加每次權重更新累積的批次數，不必加大每卡 batch。 |

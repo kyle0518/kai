@@ -19,7 +19,8 @@
 | `--loop` | 關閉（Dense） | 規劃並產生採用 Loop 的訓練指令。 |
 | `--gated-residual` | 關閉 | 在 Dense 或 Loop 使用初始化不改輸出的殘差閘門。 |
 | `--ple`／`--ple-groups 1,3,5` | 關閉／1,3,5 | 計入 N-gram 表與各組讀取器；雙卡分層只試序列 MP。 |
-| `--optimizer {auto,adafactor,adamw,muon,lion}` | `auto` | 同一配置放得下時，CPT 在原生 BF16 卡上偏好 Muon，SFT 偏好 AdamW；顯存吃緊時可選 Adafactor。指定名稱就固定。 |
+| `--optimizer {auto,adafactor,adamw,muon,lion,mix}` | `auto` | 同一配置放得下時，CPT 在原生 BF16 卡上偏好 Muon，SFT 偏好 AdamW；顯存吃緊時可選 Adafactor。指定名稱就固定。 |
+| `--optimizer-config JSON` | 內建預設配置 | 搭配 `--optimizer mix` 自訂每組優化器、weight decay、學習率。 |
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | 有原生 BF16 優先使用。沒有就先估 FP32；CPT 只有在較穩健的配置都放不下時才建議 FP16 並警告。SFT 要手動選 FP16。 |
 | `--tf32 {auto,on,off}` | `auto` | 選用的顯卡支援時，預設允許適用的 FP32 運算用 TF32；與混合精度獨立。 |
 | `--goal {fit,throughput}` | `fit` | **`fit`：** 不確定設定跑不跑得動，或想少用 GPU，先用這個。**`throughput`：** 有多張可用的卡、想縮短長訓練時用；DDP 放得下就會實際短測；同精度下，其他放得下而且更快的配置也可能勝出。 |
@@ -64,6 +65,7 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--batch-size` | 每卡 `1` 筆 | `--batch-size 2` 每卡一次處理兩筆。 |
 | `--gradient-accumulation` | 累積 `16` 批 | `--gradient-accumulation 32` 會把每次更新累積的批次加倍，不必增加每卡 batch。 |
 | `--optimizer` | 全量用 `adafactor` | 可改 `--optimizer lion`、`--optimizer muon` 或 `--optimizer adamw`。見[優化器怎麼選](optimizers.zh-TW.md)。 |
+| `--optimizer-config JSON` | 內建預設配置 | 搭配 `--optimizer mix` 自訂每組優化器、weight decay、學習率。 |
 | `--mixed-precision`、`--tf32` | 省略時保留原行為 | 照抄 `plan` 給的設定。要使用 FP32 且不用 TF32，就同時加 `--mixed-precision off --tf32 off`。 |
 | `--learning-rate` | 全量 CPT：Adafactor 相對步長上限 `3e-4`；Muon／AdamW `2e-5` | 例如 `--optimizer adamw --learning-rate 1e-5`。見[各階段預設](optimizers.zh-TW.md#learning-rate)。 |
 | `--warmup` | 關閉 | 依準備好的訓練資料、全域 batch、梯度累積、epochs 和更新上限，自動選 warmup 步數並顯示比例。 |

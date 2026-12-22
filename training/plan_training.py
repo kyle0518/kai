@@ -124,7 +124,7 @@ def model_revision(model, requested):
 
 def model_budget(args, torch):
     from transformers import AutoConfig, Qwen3_5ForCausalLM, Qwen3_5TextConfig
-    from . import full
+    from . import full, optimizer_mix
     from kai_model.architecture import compose_model
     from kai_model.architecture_config import architecture_settings
 
@@ -167,11 +167,16 @@ def model_budget(args, torch):
         matrices = hidden_matrices(model)
     by_optimizer = {}
     for kind in choices:
-        _, single = full.plan(model, 1, settings, kind)
-        cut, split = full.plan(model, 2, settings, kind) if len(model.model.layers) > 1 else (None, ())
+        mix_config = getattr(args, 'optimizer_mix', None)
+        _, single = full.plan(model, 1, settings, kind, mix_config=mix_config)
+        cut, split = (full.plan(model, 2, settings, kind, mix_config=mix_config)
+                      if len(model.model.layers) > 1 else (None, ()))
+        methods = optimizer_mix.methods_for(model, mix_config) if kind == 'mix' else None
         muon_masks = tuple(id(p) in matrices for p in params) if kind == 'muon' else None
         by_optimizer[kind] = dict(single=single[0], split=tuple(split), cut=cut,
                                   shapes=shapes, muon_masks=muon_masks, shape=shape,
+                                  optimizer_methods=tuple(methods[id(p)] for p in params) if methods else None,
+                                  requires_muon=optimizer_mix.requires_muon(kind, mix_config),
                                   config=config.to_dict(), parameters=sum(p.numel() for p in params),
                                   context_limit=config.max_position_embeddings,
                                   mtp_depth=args.mtp_depth if getattr(args, 'mtp', False) else 0)
@@ -204,7 +209,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                              mixed, enabled, pipelined)
 
     def usable(card):
-        return ((optimizer != 'muon' or card.bf16)
+        return ((not budget.get('requires_muon', optimizer == 'muon') or card.bf16)
                 and (mixed_precision != 'bf16' or card.bf16)
                 and (mixed_precision != 'fp16' or card.fp16)
                 and (tf32 != 'on' or card.tf32))
@@ -232,7 +237,8 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             for count in counts:
                 if count > len(compatible):
                     continue
-                state = fsdp_state(budget['shapes'], count, optimizer, muon_masks=budget.get('muon_masks'))
+                state = fsdp_state(budget['shapes'], count, optimizer, muon_masks=budget.get('muon_masks'),
+                                   optimizer_methods=budget.get('optimizer_methods'))
                 yield from make('fsdp2', compatible[:count], (state,) * count)
 
 
@@ -300,6 +306,8 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
                        tf32=layout.tf32, mp_pipeline=layout.mp_pipeline, microbatches=microbatches,
                        startup_timeout=startup_timeout,
                        measurement_timeout=measurement_timeout)
+        if args.optimizer == 'mix':
+            payload['optimizer_mix'] = args.optimizer_mix
         if getattr(args, 'gated_residual', False):
             payload['gated_residual'] = True
         if getattr(args, 'mtp', False):
@@ -422,6 +430,8 @@ def command(args, revision, layout, count, original_visibility):
              '--max-length', str(args.max_length),
              '--batch-size', str(args.batch_size), '--data', args.data if args.data is not None else f'data/{args.stage}',
              '--output', unused_output(args.output, args.stage)]
+    if args.optimizer == 'mix' and getattr(args, 'optimizer_config', None) is not None:
+        flags.extend(('--optimizer-config', str(args.optimizer_config)))
     for name, default in (('epochs', 1), ('max_steps', None), ('gradient_accumulation', None),
                           ('seed', plan_eta.TRAIN_SEED)):
         value = getattr(args, name, default)
@@ -563,8 +573,13 @@ def report(args, torch, *, progress=None):
         if args.parallelism == 'fsdp2' and args.mixed_precision == 'fp16':
             result['reason'] = precision.FSDP_FP16
             return result
+    from .optimizer_mix import requires_muon
+
     muon_available = hasattr(getattr(torch, 'optim', None), 'Muon')
-    if args.optimizer == 'muon' and not muon_available:
+    needs_muon = requires_muon(args.optimizer, getattr(args, 'optimizer_mix', None))
+    if args.optimizer == 'mix':
+        result['optimizer_mix'] = args.optimizer_mix
+    if needs_muon and not muon_available:
         result['reason'] = 'Muon is unavailable in this PyTorch build; run the documented environment setup.'
         return result
     if args.mixed_precision == 'bf16' and not any(g.bf16 for g in cards):
@@ -700,7 +715,7 @@ def report(args, torch, *, progress=None):
                                        'then rerun ./kai plan.')
         if len({gpu.bf16 for gpu in cards}) > 1:
             result['notes'].append('A multi-GPU layout uses devices with matching native BF16 support.')
-        if args.optimizer == 'muon' and not any(g.bf16 for g in cards):
+        if needs_muon and not any(g.bf16 for g in cards):
             result['notes'].append('Muon needs native BF16 GPUs.')
         if progress is not None:
             progress.finish('No layout fits the requested settings.', status='WARN')
@@ -873,7 +888,8 @@ def print_report(result, *, details=False, default_data=False):
             else:
                 print('No smaller window or batch checked here fits. Free VRAM or try a smaller '
                       'compatible model with --model and omit --loop, then re-run plan.')
-        elif result['optimizer'] == 'muon' and gpus and not any(g['bf16'] for g in gpus.values()):
+        elif gpus and not any(g['bf16'] for g in gpus.values()) and (result['optimizer'] == 'muon' or
+                any(g['optimizer'] == 'muon' for g in result.get('optimizer_mix', {}).get('groups', {}).values())):
             print('Muon needs a GPU with native BF16 support.')
             print('Use a native BF16 GPU, or choose a different --optimizer and re-run plan.')
         else:
@@ -915,6 +931,9 @@ def main(argv=None):
     add_loop_option(parser)
     parser.add_argument('--optimizer', choices=plan_choices.OPTIMIZERS, default='auto',
                         help='picks by stage and GPU fit (default: auto); any named optimizer is fixed')
+    from . import optimizer_mix
+
+    optimizer_mix.add_option(parser)
     parser.add_argument('--goal', choices=('fit', 'throughput'), default='fit',
                         help='fit: check if the run fits using fewer GPUs; throughput: try to finish '
                              'sooner with DDP when at least two GPUs can each fit a replica (default: fit)')
@@ -945,6 +964,7 @@ def main(argv=None):
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
     wsd.check_args(parser, args)
+    optimizer_mix.check_args(parser, args)
     mtp_config.check_args(parser, args)
     if args.ple_groups is not None:
         try:

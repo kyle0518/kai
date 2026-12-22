@@ -339,6 +339,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             mtp.attach(model, mtp.Predictor(model.config).to(dtype=dtype), payload['mtp_weight'], depth)
         return model
 
+    args.optimizer_mix = payload.get('optimizer_mix')
     with ExitStack() as stack:
         phase('Starting CUDA')
         group = distributed.Group.open('cuda', stack) if mode in ('ddp', 'fsdp2') else None
@@ -374,7 +375,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 wrapper = group.wrap(model, device)
             parallel = (group, wrapper, tokens, examples[:count])
         lr = full.default_lr(args.stage, args.optimizer)
-        optimizer = full.optimizer(model, lr, args.optimizer)
+        mix = dict(mix_config=args.optimizer_mix, stage=args.stage) if args.optimizer == 'mix' else {}
+        optimizer = full.optimizer(model, lr, args.optimizer, **mix)
         scaler = torch.amp.GradScaler('cuda', enabled=(dtype == torch.float16))
         times = []
         local_devices = (0, 1) if mode == 'split' else (device,)

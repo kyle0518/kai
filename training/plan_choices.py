@@ -2,8 +2,8 @@
 from dataclasses import dataclass
 
 CONTEXT_TARGET = 2048
-OPTIMIZERS = ('auto', 'adafactor', 'adamw', 'muon', 'lion')
-OPTIMIZER_LABELS = {'adafactor': 'Adafactor', 'adamw': 'AdamW', 'muon': 'Muon', 'lion': 'Lion'}
+OPTIMIZERS = ('auto', 'adafactor', 'adamw', 'muon', 'lion', 'mix')
+OPTIMIZER_LABELS = {'adafactor': 'Adafactor', 'adamw': 'AdamW', 'muon': 'Muon', 'lion': 'Lion', 'mix': 'Mix'}
 OPTIMIZER_REASONS = {
     'adafactor': 'factored state keeps the full-model run within the available VRAM',
     'adamw': 'the SFT baseline fits the chosen precision and GPU layout',

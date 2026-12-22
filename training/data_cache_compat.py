@@ -416,11 +416,36 @@ def before_wsd_lion(current):
     return dict(current, source_sha256={**src, **{name: WSD_LION[name][0] for name in changed}})
 
 
+# Mixing is opt-in. These exact source pairs keep existing optimizer states resumable.
+MIX_OPTIMIZER = {
+    'train.py': ('1d6b1314b464c3afb197a488c42aad2bbdbe98978e7dc48cf16a5b886ded4cd9',
+                  '7638c1e4a2e6f9b20d461e6ba8ca13551182953d3d19569d1c7e436002365597'),
+    'full.py': ('fbc4784d62ef198a805e6327cf64bb0844ef0a9aac8f35754b994ef2c3be386b',
+                 'fa62abd65c9baf0e82eac6a7e252941030e2165117c4ee38ddaa03a4a2cc514c'),
+    'precision.py': ('ac1ca92bfefecc7d948aa03f5092a444b6b82eac440063eca1253c76376b7774',
+                      '08022baa1e245a3f8e010c3e94c003a7dac148e699a5f1bf1d2a107c0f0f9233'),
+}
+
+
+def before_mix_optimizer(current):
+    if current.get('optimizer') == 'kai-mixed-optimizer-fp32-v1':
+        return None
+    src = current.get('source_sha256', {})
+    changed = MIX_OPTIMIZER.keys() & src.keys()
+    if not changed or any(src[name] != MIX_OPTIMIZER[name][1] for name in changed):
+        return None
+    return dict(current, source_sha256={**src, **{name: MIX_OPTIMIZER[name][0] for name in changed}})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    prior_mix = before_mix_optimizer(current)
+    if prior_mix is not None and (resume_matches(previous, prior_mix)
+                                  or pre_cpt_tokens_match(previous, prior_mix)):
+        return True
     prior_optim = before_wsd_lion(current)
     if prior_optim is not None and (resume_matches(previous, prior_optim)
                                    or pre_cpt_tokens_match(previous, prior_optim)):

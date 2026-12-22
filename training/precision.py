@@ -110,7 +110,9 @@ def runtime(torch, args, device, hardware, *, group=None):
     else:
         local = capable(torch, device.index if device.index is not None else torch.cuda.current_device())
         caps = merge([Capabilities.from_bits(bits) for bits in group.numbers(local.bits(), device)]) if group else local
-    if getattr(args, 'optimizer', None) == 'muon' and not caps.bf16:
+    from .optimizer_mix import requires_muon
+
+    if not caps.bf16 and requires_muon(getattr(args, 'optimizer', None), getattr(args, 'optimizer_mix', None)):
         raise ValueError('CUDA Muon needs native BF16 on every selected GPU; use Adafactor or AdamW.')
     # Omitted flags retain the old trainer policy; plan always emits explicit values.
     if mixed is None:

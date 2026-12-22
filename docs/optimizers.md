@@ -18,6 +18,29 @@ Muon is available for full CPT, SFT and QAT on CPU and CUDA GPUs with native BF1
 
 [FSDP2](multi-gpu.md#fsdp2-shard-weights-gradients-and-optimizer-state) supports all four built-in optimizers for full CPT/SFT. Lion updates each shard locally without gathering weights or momentum. Adafactor combines the factored statistics across shards. Muon keeps momentum sharded but gathers one matrix at a time for orthogonalization, so its update needs extra communication and temporary VRAM. Third-party optimizers need their own DTensor support or a cross-shard update.
 
+<a id="mixed-optimizer"></a>
+## Mixed optimizer (`--optimizer mix`)
+
+```bash
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-mix --optimizer mix
+```
+
+| Parameters | Optimizer | Weight decay | CPT peak LR | SFT peak LR |
+| --- | --- | ---: | ---: | ---: |
+| Attention and DeltaNet linear matrices | Muon | 0.1 | `2e-5` | `1e-5` |
+| MLP matrices | Muon | 0.1 | `2e-5` | `1e-5` |
+| MTP internal linear matrices | Muon | 0.1 | `2e-5` | `1e-5` |
+| PLE gate and writeback matrices | Muon | 0.1 | `2e-5` | `1e-5` |
+| Token embeddings and LM head | Lion | 0 | `5e-6` | `3e-6` |
+| PLE bigram and trigram tables (new) | Lion | 0 | `2.5e-5` | `1.5e-5` |
+| PLE bigram and trigram tables (transferred) | Lion | 0 | `5e-6` | `3e-6` |
+| Loop gates, norms, biases, residual gates and remaining parameters | Lion | 0 | `5e-6` | `3e-6` |
+| Conv1D | Lion | 0 | `5e-6` | `3e-6` |
+
+Copy [`training/optimizer_mix.json`](../training/optimizer_mix.json), set each group's `optimizer`, `weight_decay`, and stage-specific `learning_rate`, then pass `--optimizer-config path.json`. The optional `ple_ngrams.trained_learning_rate` is selected only when `--init-full` carries over an existing PLE table. Missing stage rates use the stage's global rate. An explicit `--learning-rate` scales the group peaks by its ratio to the stage's default global rate. Warmup and WSD preserve the group ratios. The run records every active group's peak rate, and the checkpoint stores the effective config so resuming does not require the original JSON.
+
+`plan` and `bench-train` accept the same flags. The normal default is unchanged. A config using Muon requires native BF16 on CUDA; for T4 use a Muon-free config or a different optimizer. Mix does not support TPU, RL or FSDP CPU offload. It does not enable model features.
+
 <a id="learning-rate"></a>
 ## Learning-rate defaults
 

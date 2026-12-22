@@ -30,7 +30,10 @@ def parser():
                    help='omit to use --parallelism for the baseline too')
     p.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
     p.add_argument('--stage', choices=('cpt', 'sft'), default='cpt')
-    p.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon', 'lion'), default='adafactor')
+    from training import optimizer_mix
+
+    p.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon', 'lion', 'mix'), default='adafactor')
+    optimizer_mix.add_option(p)
     p.add_argument('--mixed-precision', choices=('off', 'auto', 'bf16', 'fp16'))
     p.add_argument('--tf32', choices=('auto', 'on', 'off'))
     p.add_argument('--batch-size', type=positive, default=1)
@@ -99,7 +102,7 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
         raise ValueError('--max-length exceeds the model context')
     mp_pipeline.configure(model, options, hw)
     lr = full.default_lr(args.stage, args.optimizer)
-    opt = full.optimizer(model, lr, args.optimizer)
+    opt = full.optimizer(model, lr, args.optimizer, mix_config=getattr(args, 'optimizer_mix', None), stage=args.stage)
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
     cards = tuple(p['device'] for p in hw['partitions']) if device.type == 'cuda' else ()
     samples, loss, depths, peaks = [], [], [], dict.fromkeys(cards, 0)
@@ -157,6 +160,7 @@ def run(args):
     ratio = candidate['median_ms'] / baseline['median_ms']
     return dict(schema_version=1, workload='full optimizer updates on matched synthetic batches; sequential sessions',
                 model=args.model, revision=revision, stage=args.stage, optimizer=args.optimizer, seed=args.seed,
+                **({'optimizer_mix': args.optimizer_mix} if args.optimizer == 'mix' else {}),
                 torch=str(torch.__version__), cuda=torch.version.cuda, cpu_threads=torch.get_num_threads(),
                 max_length=args.max_length, batch_size=args.batch_size, accumulation=args.gradient_accumulation,
                 warmup_steps=args.warmup, measured_steps=args.repeats, baseline=baseline, candidate=candidate,
@@ -166,9 +170,11 @@ def run(args):
 
 def main(argv=None):
     from training.arguments import check_attention_options
+    from training import optimizer_mix
 
     p = parser()
     args = p.parse_args(argv)
+    optimizer_mix.check_args(p, args)
     check_attention_options(p, args)
     mtp_config.check_args(p, args)
     if args.mtp and args.max_length - prompt_length(args) <= args.mtp_depth:

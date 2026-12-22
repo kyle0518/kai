@@ -7,14 +7,15 @@ from contextlib import nullcontext
 import json
 from pathlib import Path
 
-from . import lineage, prepare_sft, qwen
+from . import lineage, optimizer_mix, prepare_sft, qwen
 from kai_model.architecture_config import RECURRENT, architecture_settings
 
 # torch.optim.Adafactor uses a *relative* step size, not AdamW's absolute LR.
 LR = {'cpt': 3e-4, 'sft': 2e-4, 'rl': 2e-5, 'qat': 5e-5}
 OPTIMIZER = 'torch-adafactor-fp32-v1'
 OPTIMIZER_IDS = {'adafactor': OPTIMIZER, 'adamw': 'torch-adamw-fp32-v1',
-                 'muon': 'torch-muon-adamw-rms-fp32-v1', 'lion': 'kai-lion-fp32-v1'}
+                 'muon': 'torch-muon-adamw-rms-fp32-v1', 'lion': 'kai-lion-fp32-v1',
+                 'mix': optimizer_mix.ID}
 # Starting points for continued training of a pretrained model, not pretraining from scratch.
 ADAM_STYLE_LR = {'cpt': 2e-5, 'sft': 1e-5, 'qat': 5e-6}
 LION_LR = {'cpt': 5e-6, 'sft': 3e-6, 'rl': 5e-6, 'qat': 1.5e-6}
@@ -46,7 +47,7 @@ def cost(p):
     return 8 * p.numel() + 4 * factors
 
 
-def plan(model, devices, settings, optimizer_kind='adafactor'):
+def plan(model, devices, settings, optimizer_kind='adafactor', *, mix_config=None):
     """Pick a contiguous split, counting tied input/output only once.
 
     Leave room for the largest single-tensor optimizer update on each device.
@@ -77,14 +78,17 @@ def plan(model, devices, settings, optimizer_kind='adafactor'):
         from .optimizers import hidden_matrices
         muon_weights = hidden_matrices(model)
 
+    mixed = optimizer_mix.methods_for(model, mix_config) if optimizer_kind == 'mix' else {}
+
     def optimizer_bytes(p):
-        if optimizer_kind == 'adafactor':
+        kind = mixed.get(id(p), optimizer_kind)
+        if kind == 'adafactor':
             return cost(p), 4 * p.numel()
-        if optimizer_kind == 'lion':
+        if kind == 'lion':
             from .lion import scratch_bytes
 
             return 12 * p.numel(), scratch_bytes(p.shape)
-        if id(p) in muon_weights:
+        if mixed.get(id(p)) == 'muon' or id(p) in muon_weights:
             # FP32 param/grad/momentum; transient Newton-Schulz BF16 matrices and Gram products.
             return 12 * p.numel(), 8 * (p.numel() + min(p.shape) ** 2)
         # FP32 param/grad and two AdamW moment tensors, with foreach explicitly off.
@@ -149,7 +153,8 @@ def create(args, dtype, device, hardware):
     compose_model(model, settings, ple_index=ple_index, mtp_setup=mtp_setup)
     model.requires_grad_(True)
     optimizer_kind = getattr(args, 'optimizer', None) or 'adafactor'
-    split, memory = plan(model, count, settings, optimizer_kind)
+    mix_config = getattr(args, 'optimizer_mix', None)
+    split, memory = plan(model, count, settings, optimizer_kind, mix_config=mix_config)
     parts = []
     for i, (static, temporary) in enumerate(memory):
         part = dict(first_layer=0 if not i else split,
@@ -157,7 +162,7 @@ def create(args, dtype, device, hardware):
                     parameters_gradients_state_bytes=static, largest_update_bytes=temporary)
         if device.type == 'cuda' and not sharded:
             gpu = device.index if device.index is not None else i
-            if optimizer_kind == 'muon':
+            if optimizer_mix.requires_muon(optimizer_kind, mix_config):
                 with torch.cuda.device(gpu):
                     if not torch.cuda.is_bf16_supported(including_emulation=False):
                         raise RuntimeError(f'cuda:{gpu} needs native BF16 for Muon; use Adafactor on this GPU')
@@ -272,10 +277,15 @@ def zero_grad(model, optimizer):
         model.zero_grad(set_to_none=True)
 
 
-def optimizer(model, lr, kind='adafactor'):
+def optimizer(model, lr, kind='adafactor', *, mix_config=None, stage=None, pretrained_ple=False):
     import torch
     params = list(weights(model).values())
     sharded = getattr(model, '_kai_fsdp2', False)
+    if kind == 'mix':
+        from .mixed_optimizer import MixedOptimizer
+
+        return MixedOptimizer(model, lr=lr, stage=stage, reference_lr=default_lr(stage, kind) if stage else lr,
+                              config=mix_config, sharded=sharded, pretrained_ple=pretrained_ple)
     if kind == 'muon':
         from .optimizers import MuonAdamW, hidden_matrices
         matrices = hidden_matrices(model)
@@ -304,6 +314,8 @@ def signature(args):
     ple = getattr(args, '_kai_ple_index', None)
     kind = getattr(args, 'optimizer', None) or 'adafactor'
     return dict(optimizer=OPTIMIZER_IDS[kind], storage_dtype='float32', architecture=args.architecture_config,
+                **({'optimizer_mix': args.optimizer_mix, 'optimizer_mix_ple_pretrained': args.pretrained_ple}
+                   if kind == 'mix' else {}),
                 **({'placement': 'bf16-replica-fp32-host-v1'} if args.device == 'tpu' else {}),
                 **({'placement': 'cuda-two-gpu-layer-split-v1'} if getattr(args, 'split_model', False) else {}),
                 **({'mtp': mtp_config.from_args(args)} if getattr(args, 'mtp', False) else {}),

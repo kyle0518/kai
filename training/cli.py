@@ -23,7 +23,7 @@ COMMANDS = {
 
 
 def smoke(argv):
-    from . import full, prepare_sft, train, qwen
+    from . import full, optimizer_mix, prepare_sft, train, qwen
     from kai_model import mtp_config, ple_config
     from kai_model.architecture_config import add_gated_residual_option
     from .model_flags import add_loop_option, loop_flags
@@ -44,12 +44,14 @@ def smoke(argv):
     add_gated_residual_option(p)
     p.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
     p.add_argument('--optimizer', choices=tuple(full.OPTIMIZER_IDS))
+    optimizer_mix.add_option(p)
     p.add_argument('--wsd', action='store_true', help='exercise WSD in the one-update smoke run')
     p.add_argument('--nproc', type=int, metavar='N', help='smoke-test N data-parallel ranks on the same synthetic split')
     mtp_config.add_options(p)
     ple_config.add_options(p)
     args = p.parse_args(argv)
     mtp_config.check_args(p, args)
+    optimizer_mix.check_args(p, args)
     check_model_split(p, args, full=True, ddp=args.nproc is not None)
     if args.parallelism is not None and args.split_model:
         p.error('--parallelism cannot be combined with --split-model')
@@ -64,6 +66,7 @@ def smoke(argv):
         return train.main(['--data', str(data), '--output', str(args.output),
                            '--model', args.model, '--device', args.device, '--max-steps', '1',
                            *(['--optimizer', args.optimizer] if args.optimizer else []),
+                           *(['--optimizer-config', str(args.optimizer_config)] if args.optimizer_config else []),
                            *(['--wsd'] if args.wsd else []),
                            *loop_flags(args.architecture),
                            *(['--gated-residual'] if args.gated_residual else []),

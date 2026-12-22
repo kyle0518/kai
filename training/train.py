@@ -328,6 +328,7 @@ def train(args, stack):
     if getattr(args, 'mtp', False) and args.device == 'tpu':
         raise ValueError('MTP is supported for full-parameter CPT/SFT/QAT on CPU/CUDA only')
     from kai_model import mtp_config
+    from . import optimizer_mix
 
     saved = None
     if args.resume:
@@ -343,6 +344,7 @@ def train(args, stack):
         mtp_config.inherit_resume_depth(args, saved)
         full.restore_lion(args, saved)
         del saved_state
+    optimizer_mix.resolve_training(args, saved)
     if args.stage == 'qat' and not args.init_full:
         raise ValueError('QAT needs an SFT or RL --init-full')
     if args.stage == 'cpt':
@@ -450,7 +452,16 @@ def train(args, stack):
     if args.stage == 'qat':
         from . import qat
         scheme = qat.enable_full(model)
-    optimizer = full.optimizer(model, args.learning_rate, args.optimizer)
+    args.pretrained_ple = (saved.get('optimizer_mix_ple_pretrained', False) if saved is not None else
+                           bool(args.ple and parent and parent.get('ple')))
+    optimizer = full.optimizer(model, args.learning_rate, args.optimizer,
+                               mix_config=getattr(args, 'optimizer_mix', None), stage=args.stage,
+                               pretrained_ple=args.pretrained_ple)
+    if args.optimizer == 'mix':
+        hardware['optimizer_groups'] = {g['kai_role']: dict(optimizer=g['kai_update'], weight_decay=g['weight_decay'],
+                                                            peak_lr=g['kai_peak_lr'],
+                                                            parameters=sum(p.numel() for p in g['params']))
+                                        for g in optimizer.param_groups}
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
     pad = tokenizer.pad_token_id
     distribution = 'fsdp2' if sharded else 'ddp'
@@ -496,9 +507,15 @@ def train(args, stack):
     if args.optimizer == 'muon':
         from . import optimizers
         signature['source_sha256']['optimizers.py'] = prepare_sft.file_hash(Path(optimizers.__file__))
-    if args.optimizer == 'lion':
+    if args.optimizer in ('lion', 'mix'):
         from . import lion
         signature['source_sha256']['lion.py'] = prepare_sft.file_hash(Path(lion.__file__))
+    if args.optimizer == 'mix':
+        from . import mixed_optimizer
+
+        for module in (mixed_optimizer, optimizer_mix, wsd, wsd.lr_schedule):
+            path = Path(module.__file__)
+            signature['source_sha256'][path.name] = prepare_sft.file_hash(path)
     if args.device == 'tpu':
         from . import tpu_full
         signature['source_sha256']['tpu_full.py'] = prepare_sft.file_hash(Path(tpu_full.__file__))
@@ -530,7 +547,7 @@ def train(args, stack):
         if sharded:
             signature['fsdp_cpu_offload'] = args.fsdp_cpu_offload
             signature['source_sha256']['fsdp2.py'] = prepare_sft.file_hash(Path(fsdp2.__file__))
-            if args.optimizer in ('adafactor', 'muon'):
+            if args.optimizer in ('adafactor', 'muon', 'mix'):
                 from . import fsdp_optimizers
 
                 signature['source_sha256']['fsdp_optimizers.py'] = prepare_sft.file_hash(Path(fsdp_optimizers.__file__))
@@ -602,7 +619,8 @@ def train(args, stack):
                 else:
                     examples = [train[i] for i in indices]
                     n = token_count(examples)
-                lr_metrics = wsd.apply(optimizer, args.learning_rate, schedule, step)
+                apply_schedule = optimizer_mix.apply_schedule if args.optimizer == 'mix' else wsd.apply
+                lr_metrics = apply_schedule(optimizer, args.learning_rate, schedule, step)
                 mtp_depth = mtp_config.sample_depth(args, step)
                 objectives = {} if mtp_depth is not None else None
                 loss, norm = update(model, optimizer, scaler, examples, args.batch_size, pad, device,
@@ -692,7 +710,10 @@ def main(argv=None, *, stage=None, prog=None):
     add_gated_residual_option(p)
     ple_config.add_options(p)
     p.add_argument('--optimizer', choices=tuple(full.OPTIMIZER_IDS),
-                   help='default: Adafactor (FSDP2: AdamW); Lion and Muon require CPU/CUDA')
+                   help='default: Adafactor (FSDP2: AdamW); mix uses configurable parameter groups')
+    from . import optimizer_mix
+
+    optimizer_mix.add_option(p)
     p.add_argument('--learning-rate', type=float)
     wsd.add_options(p)
     p.add_argument('--max-length', type=int,
@@ -704,6 +725,7 @@ def main(argv=None, *, stage=None, prog=None):
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
     wsd.check_args(p, args)
+    optimizer_mix.check_args(p, args)
     args._optimizer_explicit = args.optimizer is not None
     args._lr_explicit = args.learning_rate is not None
     apply_training_parallelism(p, args, stage=args.stage)

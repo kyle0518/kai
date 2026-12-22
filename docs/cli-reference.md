@@ -19,7 +19,8 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--loop` | Off (Dense) | Enable the two repeated groups for the plan and suggested command. |
 | `--gated-residual` | off | Apply identity-initialized residual gates on Dense or Loop. |
 | `--ple` / `--ple-groups 1,3,5` | off / 1,3,5 | Estimate the shared N-gram tables and per-group read-outs; recommend serial MP rather than MP pipeline. |
-| `--optimizer {auto,adafactor,adamw,muon,lion}` | `auto` | Prefers Muon for CPT on native BF16 or AdamW for SFT when the same layout fits; can choose Adafactor to save memory. A named optimizer is fixed. |
+| `--optimizer {auto,adafactor,adamw,muon,lion,mix}` | `auto` | Prefers Muon for CPT on native BF16 or AdamW for SFT when the same layout fits; can choose Adafactor to save memory. A named optimizer is fixed. |
+| `--optimizer-config JSON` | Built-in config | With `--optimizer mix`, set the optimizer, weight decay and learning rates per group. |
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | Use native BF16 when available. Otherwise prefer FP32; CPT can fall back to FP16 with a warning if needed to fit. For SFT, FP16 is opt-in. |
 | `--tf32 {auto,on,off}` | `auto` | Independently allow TF32 for eligible FP32 CUDA operations when the selected GPUs support it. |
 | `--goal {fit,throughput}` | `fit` | **`fit`:** Start here if you’re not sure the run fits or want to use fewer GPUs. **`throughput`:** Use this for a long run when multiple GPUs are available and you want to finish sooner. An eligible DDP layout actually runs a short training trial; other fitting layouts at the same precision can win if faster. |
@@ -63,6 +64,7 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--batch-size` | `1` per GPU | `--batch-size 2` processes two windows at a time per GPU. |
 | `--gradient-accumulation` | `16` batches | `--gradient-accumulation 32` doubles the number of batches per update without raising `--batch-size`. |
 | `--optimizer` | `adafactor` for full training | `--optimizer lion`, `--optimizer muon`, or `--optimizer adamw`. See [optimizer settings](optimizers.md). |
+| `--optimizer-config JSON` | Built-in config | With `--optimizer mix`, set the optimizer, weight decay and learning rates per group. |
 | `--mixed-precision`, `--tf32` | Existing behavior when omitted | Copy the planner's explicit settings. For FP32 without TF32, pass `--mixed-precision off --tf32 off`. |
 | `--learning-rate` | CPT: `3e-4` Adafactor relative cap, `2e-5` Muon/AdamW | `--optimizer adamw --learning-rate 1e-5` overrides the AdamW rate. See [defaults by stage](optimizers.md#learning-rate). |
 | `--warmup` | Off | Pick a warmup length from prepared data, global batch, accumulation, epochs and the update cap. Logs the chosen length and ratio. |

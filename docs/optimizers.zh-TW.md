@@ -18,6 +18,29 @@ Muon 支援 CPU 和能原生運算 BF16 的 CUDA GPU 上的全量 CPT、SFT、QA
 
 全量 CPT／SFT 的 [FSDP2](multi-gpu.zh-TW.md) 支援四種內建優化器。Lion 在各卡分片上各自更新，不必收齊權重或動量。Adafactor 會跨卡整合因子統計；Muon 的動量仍分片，但正交化時一次要收齊一張矩陣，所以有額外通訊和暫存顯存。第三方優化器若不支援 DTensor 或沒有自己的跨分片更新，不能直接套用。
 
+<a id="mixed-optimizer"></a>
+## 混合優化器（`--optimizer mix`）
+
+```bash
+./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-mix --optimizer mix
+```
+
+| 參數 | 優化器 | Weight decay | CPT 峰值 LR | SFT 峰值 LR |
+| --- | --- | ---: | ---: | ---: |
+| Attention、DeltaNet 線性矩陣 | Muon | 0.1 | `2e-5` | `1e-5` |
+| MLP 矩陣 | Muon | 0.1 | `2e-5` | `1e-5` |
+| MTP 內部線性矩陣 | Muon | 0.1 | `2e-5` | `1e-5` |
+| PLE Gate、Writeback 矩陣 | Muon | 0.1 | `2e-5` | `1e-5` |
+| Token Embedding、LM Head | Lion | 0 | `5e-6` | `3e-6` |
+| PLE Bigram、Trigram（新初始化） | Lion | 0 | `2.5e-5` | `1.5e-5` |
+| PLE Bigram、Trigram（繼承已訓練的表） | Lion | 0 | `5e-6` | `3e-6` |
+| Loop Gate、Norm、Bias（含 Gated Residual 與其餘非矩陣參數） | Lion | 0 | `5e-6` | `3e-6` |
+| Conv1D | Lion | 0 | `5e-6` | `3e-6` |
+
+預設讀取 [`training/optimizer_mix.json`](../training/optimizer_mix.json)。複製一份 JSON 後，修改每組的 `optimizer`、`weight_decay` 或各階段 `learning_rate`，並加 `--optimizer-config 路徑.json`。`ple_ngrams.trained_learning_rate` 只在 `--init-full` 繼承已有 PLE 的前一階段時使用。未設定某階段的組別 LR 時，以該階段的全域 LR 為準。另傳 `--learning-rate` 會按相對於階段預設的比例等比縮放所有組別，warmup 和 WSD 也保留組間比例。每組峰值 LR 寫入 `run.json`，續跑使用 checkpoint 裡的配置，不必保留原始 JSON。
+
+`plan`、`bench-train` 也接受相同兩個旗標。未加 `--optimizer mix` 時，原有的預設不變。只要配置中有 Muon，CUDA 需原生 BF16；雙 T4 請改用不含 Muon 的自訂配置或其他優化器。混合模式不支援 TPU、RL 或 FSDP CPU offload，也不會自動啟用任何模型功能。
+
 <a id="learning-rate"></a>
 ## 學習率預設
 

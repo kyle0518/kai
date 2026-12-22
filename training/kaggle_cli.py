@@ -14,7 +14,7 @@ import shutil
 from tempfile import TemporaryDirectory
 
 from .progress_style import NOTEBOOK_PREFIX
-from . import prepare_sft, prepare_stage
+from . import optimizer_mix, prepare_sft, prepare_stage
 from kai_model.architecture_config import add_gated_residual_option
 from .model_flags import add_loop_option
 
@@ -24,6 +24,7 @@ ACCELERATORS = {'cuda': ('NvidiaTeslaT4', 'NvidiaL4', 'NvidiaL4X1', 'NvidiaTesla
                 'tpu': ('TpuV5E8', 'TpuV6E8')}
 # Do not package .git, auth files, fixtures, notebooks, arbitrary input data, or user outputs.
 RUNTIME = (
+    'training/optimizer_mix.py', 'training/optimizer_mix.json', 'training/mixed_optimizer.py',
     'training/timebox.py', 'training/lr_schedule.py', 'training/wsd.py', 'training/lion.py', 'training/arguments.py', 'training/precision.py', 'training/progress.py', 'training/progress_style.py', 'training/data_progress.py', 'training/data_preview.py', 'training/acceleration.py', 'training/gpu_kernels.py', 'training/wandb_monitor.py', 'training/distributed.py', 'training/fsdp2.py', 'training/mp_pipeline.py', 'training/mp_dual.py', 'training/plan_memory.py', 'training/fsdp_optimizers.py', 'kai_model/mtp.py', 'kai_model/mtp_config.py', 'training/optimizers.py', 'training/tpu_full.py', 'training/tpu_probe.py', 'training/full.py', 'training/prepare_stage.py', 'training/cpt.py', 'training/cpt_tokens.py', 'training/rl.py', 'training/qat.py',
     'training/kaggle_job.py', 'training/model_flags.py', 'kai_model/architecture.py', 'kai_model/architecture_config.py', 'kai_model/loop_cache.py', 'kai_model/dual_loop.py', 'kai_model/gated_residual.py',
     'kai_model/__init__.py', 'kai_model/inference_ops.py', 'kai_model/_triton_gates.py', 'kai_model/generation.py', 'kai_model/forward.py', 'kai_model/ple_config.py', 'kai_model/ple.py',
@@ -274,6 +275,7 @@ def build(args):
                     max_steps=args.max_steps, max_length=args.max_length, epochs=args.epochs,
                     gradient_accumulation=args.gradient_accumulation, batch_size=args.batch_size,
                     learning_rate=args.learning_rate, optimizer=args.optimizer, warmup=args.warmup,
+                    optimizer_mix=getattr(args, 'optimizer_mix', None),
                     warmup_steps=args.warmup_steps, wsd=args.wsd,
                     save_every=args.save_every, seed=args.seed, evaluate=args.evaluate, split_model=args.split_model,
                     parallelism=args.parallelism,
@@ -479,7 +481,8 @@ def main(argv=None):
     nb.add_argument('--evaluate', action='store_true', help='include paired Qwen evaluation on CUDA only')
     add_loop_option(nb)
     add_gated_residual_option(nb)
-    nb.add_argument('--optimizer', choices=('adafactor', 'lion'))
+    nb.add_argument('--optimizer', choices=('adafactor', 'lion', 'mix'))
+    optimizer_mix.add_option(nb)
     nb.add_argument('--learning-rate', type=float)
     from . import wsd
 
@@ -503,6 +506,8 @@ def main(argv=None):
     data.add_argument('--license-description', required=True, help='actual redistribution/use rights; never add secrets')
     data.set_defaults(function=stage_data)
     args = p.parse_args(argv)
+    if args.function is build:
+        optimizer_mix.check_args(p, args)
     try:
         return args.function(args)
     except (ValueError, FileExistsError) as exc:

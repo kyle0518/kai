@@ -57,13 +57,14 @@ class Shape:
                    bool(getattr(model, '_kai_architecture', {}).get('gated_residual')), ple_layers)
 
 
-def fsdp_state(shapes, count, optimizer='adamw', *, muon_masks=None):
+def fsdp_state(shapes, count, optimizer='adamw', *, muon_masks=None, optimizer_methods=None):
     # DTensor shards dimension 0; use the largest (possibly rounded-up) shard.
     static, update = 0, 0
     for index, shape in enumerate(shapes):
+        kind = optimizer_methods[index] if optimizer_methods is not None else optimizer
         local_shape = ((shape[0] + count - 1) // count, *shape[1:]) if shape else ()
         local = prod(local_shape)
-        if optimizer == 'adafactor':
+        if kind == 'adafactor':
             if len(shape) == 2:
                 # Row factor is sharded, column factor is replicated.
                 moments = local_shape[0] + shape[1]
@@ -75,12 +76,12 @@ def fsdp_state(shapes, count, optimizer='adamw', *, muon_masks=None):
                 moments, workspace = local, 8 * local
             static += 8 * local + 4 * moments
             update = max(update, workspace)
-        elif optimizer == 'lion':
+        elif kind == 'lion':
             from .lion import scratch_bytes
 
             static += 12 * local
             update = max(update, scratch_bytes(local_shape))
-        elif optimizer == 'muon' and (muon_masks[index] if muon_masks is not None else len(shape) == 2):
+        elif kind == 'muon' and (muon_masks[index] if muon_masks is not None else len(shape) == 2):
             static += 12 * local
             # Full FP32 gathered direction plus BF16 Newton-Schulz matrices and Gram products.
             update = max(update, 4 * local + 16 * prod(shape) + 8 * min(shape) ** 2)

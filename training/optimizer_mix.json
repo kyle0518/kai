@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "groups": {
+    "attention": {
+      "optimizer": "muon",
+      "weight_decay": 0.1,
+      "learning_rate": {
+        "cpt": 0.00002,
+        "sft": 0.00001
+      }
+    },
+    "mlp": {
+      "optimizer": "muon",
+      "weight_decay": 0.1,
+      "learning_rate": {
+        "cpt": 0.00002,
+        "sft": 0.00001
+      }
+    },
+    "mtp": {
+      "optimizer": "muon",
+      "weight_decay": 0.1,
+      "learning_rate": {
+        "cpt": 0.00002,
+        "sft": 0.00001
+      }
+    },
+    "ple_readers": {
+      "optimizer": "muon",
+      "weight_decay": 0.1,
+      "learning_rate": {
+        "cpt": 0.00002,
+        "sft": 0.00001
+      }
+    },
+    "token_embedding_head": {
+      "optimizer": "lion",
+      "weight_decay": 0,
+      "learning_rate": {
+        "cpt": 0.000005,
+        "sft": 0.000003
+      }
+    },
+    "ple_ngrams": {
+      "optimizer": "lion",
+      "weight_decay": 0,
+      "learning_rate": {
+        "cpt": 0.000025,
+        "sft": 0.000015
+      },
+      "trained_learning_rate": {
+        "cpt": 0.000005,
+        "sft": 0.000003
+      }
+    },
+    "gates_norm_bias": {
+      "optimizer": "lion",
+      "weight_decay": 0,
+      "learning_rate": {
+        "cpt": 0.000005,
+        "sft": 0.000003
+      }
+    },
+    "conv1d": {
+      "optimizer": "lion",
+      "weight_decay": 0,
+      "learning_rate": {
+        "cpt": 0.000005,
+        "sft": 0.000003
+      }
+    }
+  }
+}
