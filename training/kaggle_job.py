@@ -26,7 +26,7 @@ OPTIONAL_POSITIVE = ('max_steps', 'max_length', 'gradient_accumulation')
 PATHS = ('data', 'model', 'resume', 'wheelhouse', 'init_full')
 STAGE_LR = full.LR
 DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None,
-                learning_rate=None, warmup=False, warmup_steps=None, stage='sft', group_size=None, max_new_tokens=None, revision=None,
+                learning_rate=None, optimizer=None, warmup=False, warmup_steps=None, wsd=False, stage='sft', group_size=None, max_new_tokens=None, revision=None,
                 from_kernel=None, from_dataset=None, seed=42, evaluate=False, install_dependencies=True, split_model=False, parallelism=None,
                 architecture='dense', architecture_layers=None, gated_residual=False, mixed_precision=None, tf32=None,
                 mtp=False, mtp_depth=None, mtp_min_depth=None, mtp_max_depth=None, mtp_weight=mtp_config.DEFAULT_WEIGHT,
@@ -95,8 +95,12 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         cfg['ple_groups'] = list(ple_config.groups(cfg['ple_groups'] or ple_config.DEFAULT_GROUPS))
     elif cfg['ple_groups'] is not None:
         raise ValueError('ple_groups requires ple')
-    if cfg['learning_rate'] is None:
-        cfg['learning_rate'] = STAGE_LR[stage]
+    if cfg['optimizer'] not in (None, 'adafactor', 'lion'):
+        raise ValueError('Choose optimizer adafactor or lion')
+    if cfg['device'] == 'tpu' and cfg['optimizer'] == 'lion':
+        raise ValueError('Full TPU training requires optimizer adafactor')
+    if cfg['learning_rate'] is None and not cfg['resume']:
+        cfg['learning_rate'] = full.default_lr(stage, cfg['optimizer'] or 'adafactor')
     for source, path in [('from_dataset', 'data'), ('from_kernel', 'init_full')]:
         if cfg[source] is not None:
             if not isinstance(cfg[source], str) or not re.fullmatch(
@@ -122,13 +126,15 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         raise ValueError('Use group_size and max_new_tokens only for RL')
     if cfg['architecture'] is None and not parent:
         cfg['architecture'] = 'dense'
-    if type(cfg['warmup']) is not bool or (cfg['warmup'] and cfg['warmup_steps'] is not None):
-        raise ValueError('warmup must be a boolean and cannot be combined with warmup_steps')
+    if type(cfg['warmup']) is not bool or type(cfg['wsd']) is not bool:
+        raise ValueError('warmup and wsd must be booleans')
+    if (cfg['warmup'] or cfg['wsd']) and cfg['warmup_steps'] is not None:
+        raise ValueError('warmup and wsd cannot be combined with warmup_steps')
     if cfg['warmup_steps'] is not None and (type(cfg['warmup_steps']) is not int or cfg['warmup_steps'] < 0):
         raise ValueError('warmup_steps must be a nonnegative integer')
     if cfg['mode'] == 'probe':
-        if cfg['warmup'] or cfg['warmup_steps']:
-            raise ValueError('probe does not support LR warmup; use smoke to customize training')
+        if cfg['wsd'] or cfg['warmup'] or cfg['warmup_steps']:
+            raise ValueError('probe does not support LR warmup or WSD; use smoke to customize training')
         if cfg['mixed_precision'] is not None or cfg['tf32'] is not None:
             raise ValueError('TPU probe has a fixed precision policy.')
         if cfg['device'] != 'tpu' or stage != 'sft' or cfg['evaluate']:
@@ -163,7 +169,7 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     if type(cfg['seed']) is not int or not 0 <= cfg['seed'] < 2**32:
         raise ValueError('seed must be a nonnegative 32-bit integer')
     lr = cfg['learning_rate']
-    if type(lr) not in (int, float) or not 0 < lr < math.inf:
+    if lr is not None and (type(lr) not in (int, float) or not 0 < lr < math.inf):
         raise ValueError('learning_rate must be positive and finite')
     working, inputs = root / 'working', root / 'input'
     mode = cfg['mode']
@@ -370,9 +376,11 @@ def train_job(python, cfg, data, out, env):
                 args.extend(('--' + key.replace('_', '-'), cfg[key]))
     if cfg['ple']:
         args.extend(('--ple', '--ple-groups', ','.join(map(str, cfg['ple_groups']))))
-    if cfg['warmup']:
+    if cfg['wsd']:
+        args.append('--wsd')
+    elif cfg['warmup']:
         args.append('--warmup')
-    for key in ('device', 'max_steps', 'epochs', 'learning_rate', 'warmup_steps', 'save_every', 'seed', 'mixed_precision', 'tf32'):
+    for key in ('device', 'max_steps', 'epochs', 'optimizer', 'learning_rate', 'warmup_steps', 'save_every', 'seed', 'mixed_precision', 'tf32'):
         if cfg[key] is not None:
             args.extend(('--' + key.replace('_', '-'), cfg[key]))
     execute([*command, *args, '--output', out / 'train'], env)

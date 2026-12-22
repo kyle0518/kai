@@ -394,11 +394,37 @@ def before_model_feature_defaults(current):
     return dict(current, source_sha256={**src, **{name: MODEL_FEATURE_DEFAULTS[name][0] for name in changed}})
 
 
+# WSD and Lion are opt-in. For checkpoints that use neither, the exact
+# preceding sources used the same schedule and optimizer, including warmup.
+WSD_LION = {
+    'train.py': ('12b767f605f48cec9bec82f56fdb6259d4f1d140c6131004d395d5fcada4e9dc',
+                 '1d6b1314b464c3afb197a488c42aad2bbdbe98978e7dc48cf16a5b886ded4cd9'),
+    'rl.py': ('e9494bb59ba4251aaf2395f34a324cfdd0ede7873ee31ae49570184bafeeba48',
+              '4a89b5c5970e35199b9bfdb7fbd41b220411e0046dfe6cd415e8eb20491827f7'),
+    'full.py': ('024dbb9cc7b4b4532099ab892b2b1e865c8b6fd1ca5f21c2b3e95cf3166f600b',
+                'fbc4784d62ef198a805e6327cf64bb0844ef0a9aac8f35754b994ef2c3be386b'),
+}
+
+
+def before_wsd_lion(current):
+    src = current.get('source_sha256', {})
+    changed = WSD_LION.keys() & src.keys()
+    if (current.get('lr_schedule') is not None or current.get('optimizer') == 'kai-lion-fp32-v1'
+            or not {'train.py', 'full.py'} <= changed
+            or any(src[name] != WSD_LION[name][1] for name in changed)):
+        return None
+    return dict(current, source_sha256={**src, **{name: WSD_LION[name][0] for name in changed}})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    prior_optim = before_wsd_lion(current)
+    if prior_optim is not None and (resume_matches(previous, prior_optim)
+                                   or pre_cpt_tokens_match(previous, prior_optim)):
+        return True
     prior_features = before_model_feature_defaults(current)
     if prior_features is not None and (resume_matches(previous, prior_features)
                                        or pre_cpt_tokens_match(previous, prior_features)):

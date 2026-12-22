@@ -23,7 +23,7 @@ COMMANDS = {
 
 
 def smoke(argv):
-    from . import prepare_sft, train, qwen
+    from . import full, prepare_sft, train, qwen
     from kai_model import mtp_config, ple_config
     from kai_model.architecture_config import add_gated_residual_option
     from .model_flags import add_loop_option, loop_flags
@@ -43,6 +43,8 @@ def smoke(argv):
     add_loop_option(p)
     add_gated_residual_option(p)
     p.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
+    p.add_argument('--optimizer', choices=tuple(full.OPTIMIZER_IDS))
+    p.add_argument('--wsd', action='store_true', help='exercise WSD in the one-update smoke run')
     p.add_argument('--nproc', type=int, metavar='N', help='smoke-test N data-parallel ranks on the same synthetic split')
     mtp_config.add_options(p)
     ple_config.add_options(p)
@@ -61,6 +63,8 @@ def smoke(argv):
         prepare_sft.main(['--output', str(data)])
         return train.main(['--data', str(data), '--output', str(args.output),
                            '--model', args.model, '--device', args.device, '--max-steps', '1',
+                           *(['--optimizer', args.optimizer] if args.optimizer else []),
+                           *(['--wsd'] if args.wsd else []),
                            *loop_flags(args.architecture),
                            *(['--gated-residual'] if args.gated_residual else []),
                            '--gradient-accumulation', '2' if args.parallelism == 'mp-pipeline' else '1',

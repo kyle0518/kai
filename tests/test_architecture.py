@@ -36,8 +36,8 @@ class PackageCompatibilityTests(unittest.TestCase):
 
         root = Path(__file__).resolve().parents[1]
         expected = {
-            'training/train.py': '12b767f605f48cec9bec82f56fdb6259d4f1d140c6131004d395d5fcada4e9dc',
-            'training/rl.py': 'e9494bb59ba4251aaf2395f34a324cfdd0ede7873ee31ae49570184bafeeba48',
+            'training/train.py': '1d6b1314b464c3afb197a488c42aad2bbdbe98978e7dc48cf16a5b886ded4cd9',
+            'training/rl.py': '4a89b5c5970e35199b9bfdb7fbd41b220411e0046dfe6cd415e8eb20491827f7',
             'training/lr_schedule.py': 'd4a53930da32859b408f1f345d8df27521df30892025087bb37c7a45bb93c33d',
             'training/distributed.py': '5b1af7755bde92930483d0f373ba1e71c8dd4bd7f234802d3bc9d842bca407fa',
             'kai_model/mtp.py': '8f0aca7be36f506f891098f85a90881707f3ba7c36a7a815bc4d03a3697a7ea6',

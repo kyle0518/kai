@@ -10,7 +10,7 @@ from pathlib import Path
 import random
 from time import perf_counter
 
-from . import data_cache, full, lineage, lr_schedule, prepare_sft, prepare_stage, qwen, wandb_monitor
+from . import data_cache, full, lineage, prepare_sft, prepare_stage, qwen, wandb_monitor, wsd
 from . import train as sft
 
 
@@ -174,13 +174,14 @@ def train(args, stack):
         state = torch.load(args.resume, map_location='cpu', weights_only=True, mmap=True)
         saved = state['signature']
         del state
+        full.restore_lion(args, saved)
     # Mixed-reward groups are unknowable before rollout. This is the upper
     # bound on updates; skipped groups do not consume any warmup steps.
     planned = min(args.max_steps, args.epochs * len(train))
-    warmup_steps, warmup_budget = lr_schedule.select(args, planned, saved)
+    schedule = wsd.select(args, planned, saved)
     counts = dict(train_prompts=len(train), validation_prompts=len(valid))
-    if args.dry_run and warmup_budget is not None:
-        counts['warmup'] = lr_schedule.describe(warmup_steps, warmup_budget)
+    if args.dry_run:
+        counts.update(wsd.preview(schedule))
     print(json.dumps(counts), flush=True)
     if args.dry_run:
         return
@@ -199,7 +200,7 @@ def train(args, stack):
     if getattr(model.config, 'attention_dropout', 0):
         raise ValueError('On-policy re-scoring requires disabled dropout')
     full.initialize(model, args.init_full, parent)
-    optimizer = full.optimizer(model, args.learning_rate)
+    optimizer = full.optimizer(model, args.learning_rate, getattr(args, 'optimizer', 'adafactor'))
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
     signature = dict(stage='rl', objective='rloo-exact-v1', parent=parent, model=args.model,
                      revision=args.revision, dtype=str(dtype), snapshots=snaps,
@@ -220,7 +221,10 @@ def train(args, stack):
             signature['source_sha256']['precision.py'] = prepare_sft.file_hash(Path(precision.__file__))
     from kai_model import architecture, architecture_config, forward
     signature.update(full.signature(args))
-    lr_schedule.record(signature, warmup_steps, warmup_budget)
+    wsd.record(signature, schedule)
+    if getattr(args, 'optimizer', None) == 'lion':
+        from . import lion
+        signature['source_sha256']['lion.py'] = prepare_sft.file_hash(Path(lion.__file__))
     signature['source_sha256'].update({Path(f).name: prepare_sft.file_hash(Path(f))
                                         for f in (full.__file__, architecture.__file__, architecture_config.__file__, forward.__file__)})
     if args.device == 'tpu':
@@ -285,14 +289,13 @@ def train(args, stack):
                     skipped += 1
                     current.update(skipped='equal_rewards')
                 else:
-                    rate = lr_schedule.apply(optimizer, args.learning_rate, warmup_steps, step)
+                    lr_metrics = wsd.apply(optimizer, args.learning_rate, schedule, step)
                     loss, norm = policy_step(model, optimizer, scaler, prompt, samples, rewards,
                                              tok.pad_token_id, device)
                     step += 1
                     tokens += current['sampled_tokens']
                     current.update(policy_loss=loss, grad_norm=norm)
-                    if rate is not None:
-                        current['learning_rate'] = rate
+                    current.update(lr_metrics)
                     full.zero_grad(model, optimizer)
                     if step % args.save_every == 0 or step == args.max_steps:
                         sft.checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer,
@@ -351,13 +354,20 @@ def main(argv=None, *, prog=None):
     p.add_argument('--init-full', type=Path, required=True, help='completed full Dense SFT run directory')
     add_runtime(p)
     data_cache.add_options(p)
+    p.add_argument('--optimizer', choices=('adafactor', 'lion'))
     p.add_argument('--learning-rate', type=float)
-    lr_schedule.add_option(p)
+    wsd.add_options(p)
     for name, default in [('max-steps', 100), ('epochs', 1), ('max-length', 512),
                           ('max-new-tokens', 32), ('group-size', 4), ('save-every', 10),
                           ('validation-prompts', 32)]:
         p.add_argument('--' + name, type=int, default=default)
     args = p.parse_args(argv)
+    wsd.check_args(p, args)
+    args._optimizer_explicit = args.optimizer is not None
+    args._lr_explicit = args.learning_rate is not None
+    args.optimizer = args.optimizer or 'adafactor'
+    if args.device == 'tpu' and args.optimizer != 'adafactor':
+        p.error('Full TPU training requires --optimizer adafactor')
     apply_training_parallelism(p, args, stage='rl')
     check_model_split(p, args, full=True)
     check_attention_options(p, args)
@@ -367,7 +377,7 @@ def main(argv=None, *, prog=None):
     args.backup_repo, args.budget = configure(p, args, started)
     require_model_source(p, args)
     if args.learning_rate is None:
-        args.learning_rate = full.LR['rl']
+        args.learning_rate = full.default_lr('rl', args.optimizer)
     if not args.output and not args.dry_run:
         p.error('--output is required unless --dry-run')
     if args.group_size < 2 or args.max_new_tokens < 2 or args.max_new_tokens >= args.max_length:

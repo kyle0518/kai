@@ -75,6 +75,11 @@ def fsdp_state(shapes, count, optimizer='adamw', *, muon_masks=None):
                 moments, workspace = local, 8 * local
             static += 8 * local + 4 * moments
             update = max(update, workspace)
+        elif optimizer == 'lion':
+            from .lion import scratch_bytes
+
+            static += 12 * local
+            update = max(update, scratch_bytes(local_shape))
         elif optimizer == 'muon' and (muon_masks[index] if muon_masks is not None else len(shape) == 2):
             static += 12 * local
             # Full FP32 gathered direction plus BF16 Newton-Schulz matrices and Gram products.

@@ -84,14 +84,14 @@ def _defaults(path, stage, argv):
     for key, flag in [('seed', '--seed'), ('lr', '--learning-rate'),
                       ('max_length', '--max-length'), ('attention_backend', '--attention-backend')]:
         set_if_omitted(flag, sig.get(key))
+    if sig.get('optimizer') in OPTIMIZER_IDS.values():
+        set_if_omitted('--optimizer', {v:k for k,v in OPTIMIZER_IDS.items()}[sig['optimizer']])
     if stage == 'rl':
         for key in ('group_size', 'max_new_tokens', 'validation_prompts'):
             set_if_omitted('--'+key.replace('_', '-'), sig.get(key))
     else:
         for key in ('batch_size', 'gradient_accumulation'):
             set_if_omitted('--'+key.replace('_', '-'), sig.get(key))
-        if sig.get('optimizer') in OPTIMIZER_IDS.values():
-            set_if_omitted('--optimizer', {v:k for k,v in OPTIMIZER_IDS.items()}[sig['optimizer']])
         arch = sig.get('architecture') or {}
         from kai_model.architecture_config import ARCHITECTURES
 

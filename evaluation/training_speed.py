@@ -30,7 +30,7 @@ def parser():
                    help='omit to use --parallelism for the baseline too')
     p.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
     p.add_argument('--stage', choices=('cpt', 'sft'), default='cpt')
-    p.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon'), default='adafactor')
+    p.add_argument('--optimizer', choices=('adafactor', 'adamw', 'muon', 'lion'), default='adafactor')
     p.add_argument('--mixed-precision', choices=('off', 'auto', 'bf16', 'fp16'))
     p.add_argument('--tf32', choices=('auto', 'on', 'off'))
     p.add_argument('--batch-size', type=positive, default=1)
@@ -98,7 +98,7 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     if args.max_length > model.config.max_position_embeddings:
         raise ValueError('--max-length exceeds the model context')
     mp_pipeline.configure(model, options, hw)
-    lr = (full.LR if args.optimizer == 'adafactor' else full.ADAM_STYLE_LR)[args.stage]
+    lr = full.default_lr(args.stage, args.optimizer)
     opt = full.optimizer(model, lr, args.optimizer)
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
     cards = tuple(p['device'] for p in hw['partitions']) if device.type == 'cuda' else ()
