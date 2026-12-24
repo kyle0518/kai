@@ -231,16 +231,33 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
         if getattr(model, '_kai_full', False):
             full.check_gradients(model)
         scaler.unscale_(optimizer)
-        norm = torch.nn.utils.clip_grad_norm_(
-            full.gradient_parameters(model), 1.,
-            foreach=False, error_if_nonfinite=False)
-        if not scaler.is_enabled():
-            finite = bool(torch.isfinite(norm).item())
-            if parallel:
-                # Every rank must make the same skip/abort decision before optimizer collectives.
-                finite = not any(parallel[0].numbers(0 if finite else 1, device))
-            if not finite:
+        parameters = full.gradient_parameters(model)
+        # Separate the norm check from clipping: a NaN clipping coefficient contaminates
+        # otherwise finite gradients, and an infinite norm can silently turn them to zero.
+        norm = torch.nn.utils.get_total_norm(
+            [p.grad for p in parameters if p.grad is not None], foreach=False)
+        finite = bool(torch.isfinite(norm).item())
+        if parallel:
+            # All ranks must abort/retry/step together, including in AMP.
+            finite = not any(parallel[0].numbers(0 if finite else 1, device))
+        if not finite:
+            if not scaler.is_enabled():
                 raise NonFiniteLoss('Non-finite gradient norm')
+            # GradScaler checks elementwise Inf/NaN, not overflow in the aggregate norm.
+            # Never call optimizer.step() for a non-finite norm, even if every element is finite.
+            next_scale = scaler.get_scale() * scaler.get_backoff_factor()
+            if next_scale <= 0:
+                scaler.update(new_scale=scaler.get_scale())
+                raise NonFiniteLoss('FP16 gradient scale exhausted; no optimizer step completed')
+            scaler.update(new_scale=next_scale)
+            # An explicit scale override does not reset the growth tracker as normal
+            # overflow backoff does. Keep the next successful update from immediately
+            # undoing the overflow reduction.
+            scale_state = scaler.state_dict()
+            scale_state['_growth_tracker'] = 0
+            scaler.load_state_dict(scale_state)
+            continue
+        torch.nn.utils.clip_grads_with_norm_(parameters, 1., norm, foreach=False)
         old_scale = scaler.get_scale()
         scaler.step(optimizer)
         scaler.update()
@@ -254,18 +271,70 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
     raise NonFiniteLoss('Persistent FP16 overflow; no optimizer step completed')
 
 
-def non_finite_gradients(model, limit=20):
-    """Names of parameters whose gradient is not finite, for a failure report."""
+def non_finite_gradients(model, limit=20, *, group=None, device=None):
+    """Bound diagnostic memory and combine DTensor shard results across ranks."""
     import torch
 
-    names = []
-    for name, parameter in model.named_parameters():
-        gradient = parameter.grad
-        if gradient is not None and not torch.isfinite(gradient).all():
-            names.append(name)
-            if len(names) >= limit:
-                break
-    return names
+    parameters = dict(model.named_parameters())
+    # Native TPU training clips host master gradients; a loss failure may occur
+    # before those gradients have been transferred, so also inspect live gradients.
+    masters = full.weights(model) if hasattr(model, '_kai_host_weights') else {}
+    flags = []
+    found = 0
+    for index, (name, parameter) in enumerate(parameters.items()):
+        if found >= limit:
+            # Later local names cannot enter the first limit names of the union.
+            flags.extend([False] * (len(parameters) - index))
+            break
+        master = masters.get(name)
+        gradient = master.grad if master is not None and master.grad is not None else parameter.grad
+        if gradient is not None:
+            from torch.distributed.tensor import DTensor
+            local = gradient.to_local() if isinstance(gradient, DTensor) else gradient
+            # Scan at most one million elements at a time, even for the embedding table.
+            if local.is_contiguous():
+                chunks = local.detach().view(-1).split(1 << 20)
+            else:
+                chunks = local.detach().split(1, dim=0) if local.ndim else (local.detach(),)
+            bad = any(not bool(torch.isfinite(chunk).all().item()) for chunk in chunks)
+        else:
+            bad = False
+        flags.append(bad)
+        found += int(bad)
+    if group:
+        import torch.distributed as dist
+        reduced = torch.tensor(flags, dtype=torch.int32, device=device)
+        dist.all_reduce(reduced, op=dist.ReduceOp.MAX)
+        flags = reduced.tolist()
+    return [name for name, bad in zip(parameters, flags) if bad][:limit]
+
+
+BAD_BATCH_CONSECUTIVE_LIMIT = 3
+BAD_BATCH_RATIO_LIMIT = .05
+BAD_BATCH_RATIO_GRACE = 20
+
+
+def bad_batch_policy(args):
+    if not getattr(args, 'skip_bad_batch', False):
+        return {'enabled': False}
+    return dict(enabled=True,
+                max_consecutive=getattr(args, 'max_consecutive_bad_batches', None) or BAD_BATCH_CONSECUTIVE_LIMIT,
+                max_ratio=(getattr(args, 'max_bad_batch_ratio', None)
+                           if getattr(args, 'max_bad_batch_ratio', None) is not None else BAD_BATCH_RATIO_LIMIT),
+                ratio_grace_attempts=BAD_BATCH_RATIO_GRACE)
+
+
+def bad_batch_stop(policy, step, next_attempt, next_streak):
+    """Reject the next failed attempt without consuming it if a safety limit is reached."""
+    if not policy['enabled']:
+        return 'fail_fast'
+    if next_streak >= policy['max_consecutive']:
+        return 'consecutive_bad_batch_limit'
+    # A grace denominator allows one early outlier at the default 5% cap instead
+    # of immediately treating the first failed attempt as 100% of a long run.
+    if (next_attempt - step) / max(next_attempt, policy['ratio_grace_attempts']) > policy['max_ratio']:
+        return 'bad_batch_ratio_limit'
+    return None
 
 
 class NonFiniteLoss(FloatingPointError):
@@ -449,9 +518,10 @@ def train(args, stack):
     stop = min(attempt_limit, args.max_steps or math.inf)
     # WSD and --max-steps count successful updates; attempt_limit bounds data cursor advancement.
     schedule = wsd.select(args, stop, saved)
+    policy = bad_batch_policy(args)
     if args.dry_run:
         splits.update(wsd.preview(schedule))
-        splits.update(attempt_limit=attempt_limit, planned_optimizer_steps=stop)
+        splits.update(attempt_limit=attempt_limit, planned_optimizer_steps=stop, bad_batch_policy=policy)
     if lead:
         print(json.dumps(splits), flush=True)
     if args.dry_run:
@@ -590,8 +660,10 @@ def train(args, stack):
                    tracking=tracking, lead=lead) if args.resume else 0
     # Legacy checkpoints had no skipped attempts, so their data cursor equals the optimizer step.
     start_attempt = cursor.get('attempt', start) if args.resume else 0
+    start_streak = cursor.get('consecutive_bad_batches', 0)
     if (type(start) is not int or type(start_attempt) is not int or
-            not 0 <= start <= start_attempt or start_attempt > attempt_limit):
+            not 0 <= start <= start_attempt or start_attempt > attempt_limit or
+            type(start_streak) is not int or not 0 <= start_streak <= start_attempt - start):
         raise ValueError('Invalid checkpoint progress cursor')
     wrapper = model if sharded else group.wrap(model, device) if group else None
     if start_attempt >= attempt_limit or start >= stop:
@@ -603,6 +675,7 @@ def train(args, stack):
         monitor = wandb_monitor.start(args, out, args.stage, tracking.get('wandb'), stack)
     info = dict(signature=signature, hardware=hardware, start_step=start, stop_step=stop,
                 start_attempt=start_attempt, attempt_limit=attempt_limit,
+                start_consecutive_bad_batches=start_streak, bad_batch_policy=policy,
                 epochs=args.epochs, max_length=args.max_length, manifest=manifest,
                 versions={name: version(name) for name in ('torch', 'transformers', 'accelerate')})
     if budget:
@@ -617,6 +690,8 @@ def train(args, stack):
     # DDP validates only on the unwrapped rank-0 replica. FSDP2 validation
     # requires every rank to enter the same collectives and forward batches.
     step, attempt, tokens, longest_update, saved = start, start_attempt, 0, 0., None
+    streak = start_streak
+    last_failure = None
 
     def done():
         return attempt >= attempt_limit or step >= stop
@@ -626,7 +701,8 @@ def train(args, stack):
         if not (lead or sharded):
             return
         checkpoint(path, signature, step, model, optimizer, scaler,
-                   extra=dict(cursor, attempt=attempt), wandb=monitor.identity, lead=lead)
+                   extra=dict(cursor, attempt=attempt, consecutive_bad_batches=streak),
+                   wandb=monitor.identity, lead=lead)
         saved = (step, attempt)
 
     def save_for_attempt(successful):
@@ -683,25 +759,40 @@ def train(args, stack):
                     loss, norm = update(model, optimizer, scaler, examples, args.batch_size, pad, device,
                                         parallel=parallel, loss_metrics=objectives, mtp_depth=mtp_depth)
                 except NonFiniteLoss as error:
-                    # The weights and successful-step scheduler stay unchanged. Only the data cursor advances
-                    # when the operator explicitly asks to skip this non-finite attempt.
-                    failure = dict(attempt=attempt + 1, step=step, next_optimizer_step=step + 1,
+                    # Never change weights, the LR schedule, or MTP depth on a failed update.
+                    # Only explicitly permitted skips advance the dataset cursor.
+                    next_attempt, next_streak = attempt + 1, streak + 1
+                    stop_reason = bad_batch_stop(policy, step, next_attempt, next_streak)
+                    failure = dict(attempt=next_attempt, step=step, next_optimizer_step=step + 1,
                                    epoch=epoch + 1, reason=str(error), supervised_tokens=n,
-                                   learning_rate=lr_metrics.get('learning_rate'),
-                                   non_finite_parameters=non_finite_gradients(model))
+                                   prepared_indices=indices, index_kind='cpt_window' if kind == 'cpt' else 'prepared_example',
+                                   learning_rate=lr_metrics.get('learning_rate', args.learning_rate),
+                                   mtp_depth=mtp_depth, consecutive_bad_batches=next_streak,
+                                   non_finite_parameters=non_finite_gradients(model, group=group, device=device))
+                    last_failure = failure
                     full.zero_grad(model, optimizer)
-                    if not getattr(args, 'skip_bad_batch', False):
-                        if lead:
-                            write_json(out / 'failure.json', failure)
-                        raise NonFiniteLoss(
-                            f'{error} at attempt {attempt + 1} (next optimizer step {step + 1}). '
-                            f'No optimizer step was applied. Details: {out / "failure.json"}. '
-                            'Re-run with --skip-bad-batch to skip such batches, or resume from the '
-                            'latest checkpoint with a fixed dataset.') from error
-                    attempt += 1
                     seconds = perf_counter() - t0
                     longest_update = max(longest_update, seconds)
-                    row = dict(seconds=seconds, skipped=True, **failure)
+                    if stop_reason:
+                        failure.update(stop_reason=stop_reason, checkpoint_attempt=attempt,
+                                       skipped_batches_total=attempt - step, bad_batch_policy=policy)
+                        if lead:
+                            write_json(out / 'failure.json', failure)
+                            monitor.mark(failure_reason=stop_reason, skipped_batches_total=attempt - step,
+                                         optimizer_step=step, attempt=attempt)
+                        # Persist the latest successful state, but deliberately do not consume
+                        # the offending attempt; it may be retried after investigating the cause.
+                        if saved != (step, attempt):
+                            save_checkpoint(out / 'checkpoint.pt')
+                        raise NonFiniteLoss(
+                            f'{error} at attempt {next_attempt} (next optimizer step {step + 1}); '
+                            f'{stop_reason}. No optimizer step was applied. '
+                            f'Checkpoint: {out / "checkpoint.pt"}. Details: {out / "failure.json"}. ' +
+                            ('Investigate the non-finite loss/gradient before resuming.' if policy['enabled'] else
+                             'Investigate the cause, or explicitly opt in to --skip-bad-batch.')
+                            ) from error
+                    attempt, streak = next_attempt, next_streak
+                    row = dict(seconds=seconds, skipped=True, skipped_batches_total=attempt-step, **failure)
                     print(json.dumps(row, allow_nan=False), file=log, flush=True)
                     if lead:
                         print(json.dumps(row), flush=True)
@@ -716,8 +807,10 @@ def train(args, stack):
                 longest_update = max(longest_update, seconds)
                 attempt += 1
                 step += 1
+                streak = 0
                 tokens += n
                 row = dict(step=step, attempt=attempt, epoch=epoch + 1, loss=loss, grad_norm=norm,
+                           skipped_batches_total=attempt-step, consecutive_bad_batches=streak,
                            supervised_tokens=n, seconds=seconds, supervised_tokens_per_second=n / seconds)
                 row.update(lr_metrics)
                 if objectives is not None:
@@ -752,7 +845,11 @@ def train(args, stack):
             write_json(out / 'failure.json', dict(
                 reason='no_successful_updates', start_step=start, step=step,
                 start_attempt=start_attempt, attempt=attempt,
-                skipped_batches_this_run=attempt - start_attempt))
+                skipped_batches_this_run=attempt - start_attempt,
+                skipped_batches_total=attempt-step, consecutive_bad_batches=streak,
+                bad_batch_policy=policy, last_failure=last_failure))
+            monitor.mark(failure_reason='no_successful_updates', skipped_batches_total=attempt-step,
+                         optimizer_step=step, attempt=attempt)
         raise RuntimeError('No successful optimizer updates in this run; increase --epochs or --max-steps '
                            'after fixing the non-finite batches. See failure.json; no summary was published.')
     after = validate(model, valid, args.batch_size, pad, device, budget=budget) if lead or sharded else None
@@ -765,19 +862,23 @@ def train(args, stack):
     state = torch.load(out / 'checkpoint.pt', map_location='cpu', weights_only=True, mmap=True)
     checkpoint_step = state.get('step')
     checkpoint_attempt = (state.get('extra') or {}).get('attempt', checkpoint_step)
+    checkpoint_streak = (state.get('extra') or {}).get('consecutive_bad_batches', 0)
     del state
-    if checkpoint_step != step or checkpoint_attempt != attempt:
+    if (checkpoint_step, checkpoint_attempt, checkpoint_streak) != (step, attempt, streak):
         raise RuntimeError(
             f'Refusing to publish summary: checkpoint progress mismatch '
-            f'(checkpoint step/attempt {checkpoint_step}/{checkpoint_attempt}, '
-            f'summary step/attempt {step}/{attempt})')
+            f'(checkpoint step/attempt/streak {checkpoint_step}/{checkpoint_attempt}/{checkpoint_streak}, '
+            f'summary step/attempt/streak {step}/{attempt}/{streak})')
     artifact = full.result(out)
     summary = dict(start_step=start, step=step, start_attempt=start_attempt, attempt=attempt,
                    skipped_batches_this_run=(attempt - start_attempt) - (step - start),
+                   skipped_batches_total=attempt-step, consecutive_bad_batches=streak,
+                   stop_reason='epoch_limit' if attempt >= attempt_limit else 'max_steps',
                    supervised_tokens_this_run=tokens, **artifact,
                    validation_loss_before=before, validation_loss_after=after)
     write_json(out / 'summary.json', summary)
-    monitor.mark(validation_loss_after=after)
+    monitor.mark(validation_loss_after=after, optimizer_step=step, attempt=attempt,
+                 skipped_batches_total=attempt-step, skipped_batches_this_run=summary['skipped_batches_this_run'])
     if backup_repo:
         from .timebox import complete
         complete(out, backup_repo, step)
@@ -835,8 +936,19 @@ def main(argv=None, *, stage=None, prog=None):
                           ('save-every', 50)]:
         p.add_argument('--' + name, type=int, default=default)
     p.add_argument('--skip-bad-batch', action='store_true',
-                   help='log and skip a non-finite attempt without consuming a successful optimizer step')
+                   help='optionally skip non-finite attempts within safety limits; default: fail fast')
+    p.add_argument('--max-consecutive-bad-batches', type=int,
+                   help='abort at this consecutive failure count (default: 3; requires --skip-bad-batch)')
+    p.add_argument('--max-bad-batch-ratio', type=float,
+                   help='maximum cumulative skipped fraction (default: 0.05; first 20 attempts use a grace denominator)')
     args = p.parse_args(argv)
+    limits = (args.max_consecutive_bad_batches, args.max_bad_batch_ratio)
+    if any(value is not None for value in limits) and not args.skip_bad_batch:
+        p.error('bad batch limits require --skip-bad-batch')
+    if args.max_consecutive_bad_batches is not None and args.max_consecutive_bad_batches < 1:
+        p.error('--max-consecutive-bad-batches must be positive')
+    if args.max_bad_batch_ratio is not None and not 0 < args.max_bad_batch_ratio <= 1:
+        p.error('--max-bad-batch-ratio must be in (0, 1]')
     wsd.check_args(p, args)
     optimizer_mix.check_args(p, args)
     args._optimizer_explicit = args.optimizer is not None

@@ -70,6 +70,9 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--warmup` | Off | Pick a warmup length from prepared data, global batch, accumulation, epochs and the update cap. Logs the chosen length and ratio. |
 | `--warmup-steps N` | `0` (off) | Linearly raise LR from `LR/N` on update 1 to full LR on update `N`, then keep it there. Counts optimizer updates, not microbatches. For Adafactor, this ramps its relative-step cap. Omit on `--resume` to continue the checkpoint schedule. |
 | `--wsd` | Off | Automatically plan warmup, stable LR and final decay. No manual percentages required. |
+| `--skip-bad-batch` | Off (fail fast) | Discard an entire non-finite optimizer attempt, including all accumulated microbatches. Never advance weights, LR or MTP schedule for it. |
+| `--max-consecutive-bad-batches N` | `3` | Abort at the Nth consecutive non-finite attempt. Requires `--skip-bad-batch`. |
+| `--max-bad-batch-ratio R` | `0.05` | Refuse a skip if cumulative skipped attempts including it exceed R × max(20, total attempts including it). Requires `--skip-bad-batch`; R is in (0, 1]. |
 | `--save-every` | `50` optimizer updates | `--save-every 100` writes the rolling checkpoint every 100 updates. The run still saves at the end. |
 | `--loop` | Off (Dense) | Enable Loop Transformer. |
 | `--ple` | Off | Enable N-gram gated injection; set reader sites with `--ple-groups`. |
@@ -87,6 +90,8 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--upload-buffer` | With a timer, the smaller of 15 minutes and 20% of the time limit | `--upload-buffer 20m` reserves 20 minutes for saving and uploading. |
 
 With `--warmup`, 100 planned updates use 10 warmup updates, and 1,000 use 55. The fraction tapers as the plan gets longer, with a cap of 1,000 warmup updates. A one-update run uses its normal learning rate. Use `--warmup --dry-run` to preview the choice; `--resume` keeps the original warmup even if you extend the run.
+
+Non-finite loss/gradient normally stops training and saves diagnostics and the latest checkpoint without consuming the failed attempt. FP16 overflow first retries the same examples at lower scale. With `--skip-bad-batch`, a permitted skip consumes a data attempt only. At a safety-limit stop the offending attempt remains unconsumed; investigate `failure.json` (prepared row/window indices and non-finite parameter names) before resuming. Skipped counts and consecutive skips persist in new checkpoints; when resuming an older skip-enabled checkpoint, the unknown previous streak starts at zero, while cumulative skipped count remains intact. W&B uses attempt as the history index, with `optimizer_step`, `skipped` and cumulative skipped counts as separate metrics. If all attempts were skipped, training fails rather than publishing completion. Do not use this option to hide systematic numerical instability.
 
 ## Training records and resumption
 

@@ -56,13 +56,25 @@ class Monitor:
     def log(self, row):
         if self.run is None:
             return
-        step = row['step']
+        # CPT/SFT/QAT use absolute data attempts as the monotonic history cursor:
+        # a skipped attempt has no optimizer step of its own. RL keeps its existing schema.
+        attempt = row.get('attempt')
+        step = attempt if type(attempt) is int else row['step']
         # A hard shutdown may leave the remote history ahead of the saved weights.
         # Do not rewind or overwrite history; append only when reaching a new step.
         if step < self.next_step:
             return
         try:
             metrics = {k: v for k, v in row.items() if type(v) in (int, float) and k != 'step'}
+            if type(attempt) is int:
+                skipped = row.get('skipped') is True
+                metrics.update(optimizer_step=row['step'], skipped=int(skipped))
+                if skipped:
+                    # A skipped attempt has no successful LR/MTP/token measurement;
+                    # do not plot its planned values against the previous optimizer step.
+                    for key in ('learning_rate', 'mtp_depth', 'supervised_tokens'):
+                        if key in metrics:
+                            metrics['attempt_'+key] = metrics.pop(key)
             self.run.log(metrics, step=step, commit=True)
             self.next_step = step + 1
         except Exception as exc:
@@ -112,6 +124,12 @@ def start(args, out, stage, saved, stack):
                 or (entity is not None and actual['entity'] != entity) or actual['id'] != run_id):
             raise RuntimeError('W&B returned a different run identity')
         monitor.identity = actual
+        if stage in ('cpt', 'sft', 'qat'):
+            # W&B's history index follows attempts, but training objective curves
+            # still use actual optimizer updates. Skip counters retain the attempt axis.
+            run.define_metric('optimizer_step')
+            for metric in ('loss', 'ntp_loss', 'mtp_loss', 'grad_norm', 'learning_rate', 'supervised_tokens_per_second'):
+                run.define_metric(metric, step_metric='optimizer_step')
         # The SDK's .step is a synchronous RPC; read starting_step once instead.
         monitor.next_step = run.starting_step
         stack.callback(monitor.finish)

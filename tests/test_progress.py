@@ -73,6 +73,24 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(json.loads((output / 'metrics.jsonl').read_text()), self.metrics)
         return stream.getvalue()
 
+    def test_bad_batch_attempt_progress_completes_at_data_limit(self):
+        stream = io.StringIO()
+        display = progress.TerminalProgress(stream, 'cpt', live=False)
+        display.run = {'stop_step': 3, 'attempt_limit': 3}
+        rows = [dict(step=1, attempt=1, loss=1., seconds=1.),
+                dict(step=1, attempt=2, seconds=1., skipped=True, skipped_batches_total=1,
+                     reason='Non-finite gradient norm'),
+                dict(step=2, attempt=3, seconds=1., loss=1., skipped_batches_total=1),
+                dict(step=2, attempt=3, validation_loss_before=2., validation_loss_after=1.,
+                     skipped_batches_this_run=1, stop_reason='epoch_limit')]
+        for row in rows:
+            display.line(json.dumps(row))
+        output = stream.getvalue()
+        for expected in ('Attempt 2', 'optimizer step 1 unchanged', '3/3 attempts', '100%',
+                         '1 skipped updates this run', 'data exhausted'):
+            self.assertIn(expected, output)
+        self.assertNotIn('"skipped": true', output)
+
     def test_public_cli_uses_live_progress_in_a_terminal(self):
         out = self.dispatch(FakeTerminal())
         for expected in ('CPT', '60/100', '60%', '500 tok/s', 'loss 2.5000', 'Train 3 windows',

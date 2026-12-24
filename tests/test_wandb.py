@@ -90,6 +90,25 @@ class FakeWandb(ModuleType):
 
 
 class WandbEnvironmentTests(unittest.TestCase):
+    def test_skips_are_recorded_without_overwriting_successful_optimizer_steps(self):
+        fake = FakeWandb()
+        run = fake.init(project='p', id='test', resume='never')
+        monitor = wandb_monitor.Monitor(run)
+        monitor.log(dict(step=1, attempt=1, loss=2.))
+        monitor.log(dict(step=1, attempt=2, skipped=True, skipped_batches_total=1,
+                         learning_rate=.01, supervised_tokens=8, mtp_depth=2))
+        monitor.log(dict(step=2, attempt=3, loss=1., skipped_batches_total=1))
+        self.assertEqual([step for _,step,_ in fake.events], [1,2,3])
+        self.assertEqual([m['optimizer_step'] for _,_,m in fake.events], [1,1,2])
+        self.assertEqual([m['skipped'] for _,_,m in fake.events], [0,1,0])
+        skipped = fake.events[1][2]
+        self.assertNotIn('learning_rate', skipped)
+        self.assertNotIn('supervised_tokens', skipped)
+        self.assertEqual((skipped['attempt_learning_rate'],skipped['attempt_supervised_tokens'],
+                          skipped['attempt_mtp_depth']), (.01, 8, 2))
+        monitor.log(dict(step=1, attempt=2, skipped=True))
+        self.assertEqual(len(fake.events), 3)
+
     def test_standard_names_and_flag_precedence(self):
         args = SimpleNamespace()
         with patch.dict(os.environ, {'WANDB_PROJECT': 'ambient', 'WANDB_ENTITY': 'ambient-team'}, clear=True):

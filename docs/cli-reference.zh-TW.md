@@ -71,6 +71,9 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--warmup` | 關閉 | 依準備好的訓練資料、全域 batch、梯度累積、epochs 和更新上限，自動選 warmup 步數並顯示比例。 |
 | `--warmup-steps N` | `0`（關閉） | 第 1 次更新用 `目標 LR/N`，線性加到第 `N` 次的目標 LR，之後維持。計的是 optimizer 更新，不是微批。Adafactor 會暖身相對步長上限；續跑可省略這個旗標，會接續原設定。 |
 | `--wsd` | 關閉 | 自動安排暖身、維持和衰減，不用指定各階段的比例。 |
+| `--skip-bad-batch` | 關閉（遇異常即報錯） | 放棄整次異常 optimizer 更新嘗試，包含其累積的所有微批；不往前推進權重、LR 或 MTP 排程。 |
+| `--max-consecutive-bad-batches N` | `3` | 連續第 N 次異常時停止，須搭配 `--skip-bad-batch`。 |
+| `--max-bad-batch-ratio R` | `0.05` | 若包含本次的累積跳過數超過 R × max(20, 含本次的總嘗試次數)，即停止；須搭配 `--skip-bad-batch`，R 介於 (0, 1]。 |
 | `--save-every` | 每 `50` 次權重更新 | `--save-every 100` 改為每 100 次更新存一次。訓練結束仍會存。 |
 | `--loop` | 關閉（Dense） | 開啟 Loop Transformer。 |
 | `--ple` | 關閉 | 注入 N-gram 查表特徵；用 `--ple-groups` 控制注入位置。 |
@@ -88,6 +91,8 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--upload-buffer` | 有設限時時，取 `15m` 和總時間 `20%` 中較短者 | `--upload-buffer 20m` 會預留最後 20 分鐘存檔與上傳。 |
 
 例如計畫更新 100 次，`--warmup` 會用前 10 次；計畫更新 1,000 次，會用前 55 次。訓練越長，暖身占比越低，上限是 1,000 步。只更新一次就用原本的學習率。可加 `--warmup --dry-run` 預覽；`--resume` 就算延長訓練，也會沿用啟動時選好的步數。
+
+遇到非有限 loss 或梯度時預設停止，保存診斷與最新 checkpoint，不消耗異常嘗試；FP16 溢位先以較低 scale 重試同一批資料。開啟 `--skip-bad-batch` 後，只在安全限額內消耗資料嘗試，不消耗成功更新步數；超限則停止且保留異常嘗試以供再試。先查看 `failure.json` 的資料列／視窗索引及非有限梯度參數，再決定續跑。累積跳過與連續異常次數存入新 checkpoint；舊版 checkpoint 若未記錄連續次數，從零重新記錄，但累積跳過數仍保留。W&B 以 attempt 為歷史索引，另外記錄 `optimizer_step`、`skipped` 與累積跳過數。若整個此次訓練都未成功更新，會報錯而非顯示完成。請勿用此選項掩蓋系統性的數值不穩定。
 
 ## 訓練記錄與續跑
 

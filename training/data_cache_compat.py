@@ -481,11 +481,29 @@ def before_skip_bad_batch(current):
     return dict(current, source_sha256={**sources, 'train.py': old})
 
 
+BAD_BATCH_SAFETY = {
+    'train.py': (SKIP_BAD_BATCH['train.py'][1],
+                 '2acd67a5dfb3b1d0710e16e6104a6c174c21230cb015a51ddfcf945076e2428a'),
+}
+
+
+def before_bad_batch_safety(current):
+    sources = current.get('source_sha256', {})
+    old, new = BAD_BATCH_SAFETY['train.py']
+    if sources.get('train.py') != new:
+        return None
+    return dict(current, source_sha256={**sources, 'train.py': old})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    prior_safety = before_bad_batch_safety(current)
+    if prior_safety is not None and (resume_matches(previous, prior_safety)
+                                     or pre_cpt_tokens_match(previous, prior_safety)):
+        return True
     prior_skip = before_skip_bad_batch(current)
     if prior_skip is not None and (resume_matches(previous, prior_skip)
                                    or pre_cpt_tokens_match(previous, prior_skip)):

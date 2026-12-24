@@ -4,6 +4,8 @@ from importlib.util import find_spec
 import io
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -85,6 +87,7 @@ class SkipBadBatchTests(unittest.TestCase):
         state = torch.load(folder / 'checkpoint.pt', map_location='cpu', weights_only=True)
         self.assertEqual(state['step'], summary['step'])
         self.assertEqual((state.get('extra') or {})['attempt'], summary['attempt'])
+        self.assertEqual(state['extra']['consecutive_bad_batches'], summary['consecutive_bad_batches'])
         self.assertEqual(summary['checkpoint_sha256'], prepare_sft.file_hash(folder / 'checkpoint.pt'))
 
     def test_trailing_skip_saves_matching_checkpoint_and_summary(self):
@@ -97,10 +100,14 @@ class SkipBadBatchTests(unittest.TestCase):
         rows = self.read_metrics(folder)
         self.assertEqual([(row['step'], row['attempt']) for row in rows], [(1, 1), (1, 2)])
         self.assertTrue(rows[-1]['skipped'])
+        self.assertTrue(rows[-1]['prepared_indices'])
+        self.assertEqual(summary['consecutive_bad_batches'], 1)
+        self.assertEqual(summary['stop_reason'], 'epoch_limit')
 
     def test_all_skipped_attempts_never_publish_completion(self):
         with self.assertRaisesRegex(RuntimeError, 'No successful optimizer updates'):
-            self.run_train('all-bad', '--epochs', '1', '--skip-bad-batch', update=self.fail_at({1, 2, 3, 4}))
+            self.run_train('all-bad', '--epochs', '1', '--skip-bad-batch',
+                           '--max-bad-batch-ratio', '1', update=self.fail_at({1, 2, 3, 4}))
         folder = self.work / 'all-bad'
         self.assertFalse((folder / 'summary.json').exists())
         self.assertTrue((folder / 'failure.json').is_file())
@@ -136,6 +143,183 @@ class SkipBadBatchTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'checkpoint progress mismatch'):
             self.run_train('wrong-checkpoint', '--max-steps', '1', checkpoint=wrong_step)
         self.assertFalse((self.work / 'wrong-checkpoint' / 'summary.json').exists())
+
+    def test_fail_fast_preserves_latest_weights_and_does_not_consume_attempt(self):
+        import torch
+
+        reference, _ = self.run_train('reference', '--max-steps', '1')
+        with self.assertRaisesRegex(trainer.NonFiniteLoss, 'fail_fast'):
+            self.run_train('fail-fast', '--epochs', '2', update=self.fail_at({2}))
+        folder = self.work / 'fail-fast'
+        failure = self.read_json(folder, 'failure.json')
+        self.assertEqual((failure['attempt'], failure['checkpoint_attempt'], failure['step']), (2, 1, 1))
+        self.assertEqual(failure['stop_reason'], 'fail_fast')
+        self.assertFalse((folder / 'summary.json').exists())
+        actual = torch.load(folder/'checkpoint.pt', map_location='cpu', weights_only=True)
+        prior = torch.load(reference/'checkpoint.pt', map_location='cpu', weights_only=True)
+        self.assertEqual((actual['step'], actual['extra']['attempt']), (1, 1))
+        for name in actual['full']:
+            torch.testing.assert_close(actual['full'][name], prior['full'][name], atol=0, rtol=0)
+
+    def test_default_ratio_guard_refuses_second_early_failure(self):
+        import torch
+
+        with self.assertRaisesRegex(trainer.NonFiniteLoss, 'bad_batch_ratio_limit'):
+            self.run_train('ratio', '--epochs', '2', '--skip-bad-batch', update=self.fail_at({1, 3}))
+        out = self.work / 'ratio'
+        failure = self.read_json(out, 'failure.json')
+        self.assertEqual((failure['attempt'], failure['checkpoint_attempt'], failure['step']), (3, 2, 1))
+        self.assertEqual(failure['skipped_batches_total'], 1)
+        state = torch.load(out/'checkpoint.pt', map_location='cpu', weights_only=True)
+        self.assertEqual((state['step'], state['extra']['attempt']), (1, 2))
+        self.assertEqual(state['extra']['consecutive_bad_batches'], 0)
+        self.assertFalse((out/'summary.json').exists())
+
+    def test_consecutive_limit_is_preserved_across_resume(self):
+        import torch
+
+        first, _ = self.run_train('streak-first', '--skip-bad-batch', update=self.fail_at({2}))
+        with self.assertRaisesRegex(trainer.NonFiniteLoss, 'consecutive_bad_batch_limit'):
+            self.run_train('streak-resume', '--epochs', '2', '--resume', str(first/'checkpoint.pt'),
+                           '--skip-bad-batch', '--max-consecutive-bad-batches', '2',
+                           '--max-bad-batch-ratio', '1', update=self.fail_at({1}))
+        out = self.work/'streak-resume'
+        failure = self.read_json(out, 'failure.json')
+        self.assertEqual(failure['consecutive_bad_batches'], 2)
+        saved = torch.load(out/'checkpoint.pt', map_location='cpu', weights_only=True)
+        self.assertEqual((saved['step'], saved['extra']['attempt'], saved['extra']['consecutive_bad_batches']),
+                         (1, 2, 1))
+        self.assertFalse((out/'summary.json').exists())
+
+    def test_skip_preserves_lr_and_mtp_sampling_step(self):
+        import shutil
+        import torch
+        from safetensors.torch import load_file, save_file
+        from kai_model import mtp
+
+        snapshot = self.work/'tiny-mtp'
+        shutil.copytree(self.snapshot, snapshot)
+        config_file = snapshot/'config.json'
+        config = json.loads(config_file.read_text())
+        config['text_config'].update(mtp_num_hidden_layers=1, mtp_use_dedicated_embeddings=False)
+        config_file.write_text(json.dumps(config))
+        initial = qwen.load_model(str(snapshot), dtype=torch.float32)
+        official = mtp.Predictor(initial.config)
+        shard = next(snapshot.glob('*.safetensors'))
+        tensors = load_file(shard)
+        save_file({**tensors, **{'mtp.'+k:v.contiguous() for k,v in official.state_dict().items()}},
+                  shard, metadata={'format':'pt'})
+        recorded = []
+        def update(*args, **kwargs):
+            recorded.append(kwargs.get('mtp_depth'))
+            if len(recorded) == 2:
+                raise trainer.NonFiniteLoss('injected')
+            return self.real_update(*args, **kwargs)
+        folder, summary = self.run_train('schedule', '--epochs', '2', '--max-steps', '2',
+                                         '--model', str(snapshot), '--wsd', '--mtp',
+                                         '--skip-bad-batch', update=update)
+        rows = self.read_metrics(folder)
+        self.assertEqual(summary['step'], 2)
+        self.assertEqual(rows[1]['learning_rate'], rows[2]['learning_rate'])
+        self.assertEqual(recorded[1], recorded[2])
+
+    def test_bad_batch_limit_cli_requires_opt_in(self):
+        with self.assertRaises(SystemExit):
+            self.run_train('bad-cli', '--max-consecutive-bad-batches', '2')
+        with self.assertRaises(SystemExit):
+            self.run_train('bad-ratio', '--skip-bad-batch', '--max-bad-batch-ratio', '1.1')
+
+    def test_nan_gradient_diagnostics_do_not_contaminate_healthy_parameters(self):
+        import torch
+
+        model = torch.nn.Linear(2, 1)
+        optimizer = torch.optim.SGD(model.parameters(), lr=.1)
+        scaler = torch.amp.GradScaler('cuda', enabled=False)
+        before = {name: p.detach().clone() for name, p in model.named_parameters()}
+        model.bias.register_hook(lambda grad: torch.full_like(grad, float('nan')))
+        with patch.object(trainer, 'loss_sum', side_effect=lambda *a, **k: model.weight.sum()+model.bias.sum()):
+            with self.assertRaisesRegex(trainer.NonFiniteLoss, 'Non-finite gradient norm'):
+                trainer.update(model, optimizer, scaler, [trainer.Example([1], [2])],
+                               1, 0, torch.device('cpu'))
+        self.assertEqual(trainer.non_finite_gradients(model), ['bias'])
+        self.assertTrue(torch.isfinite(model.weight.grad).all())
+        for name, parameter in model.named_parameters():
+            torch.testing.assert_close(parameter, before[name], atol=0, rtol=0)
+
+    def test_amp_never_steps_when_aggregate_norm_is_infinite(self):
+        import torch
+
+        model = torch.nn.Linear(2, 1)
+        optimizer = torch.optim.SGD(model.parameters(), lr=.1)
+        scaler = torch.amp.GradScaler('cpu', init_scale=16.)
+        before = {name: p.detach().clone() for name, p in model.named_parameters()}
+        # Finite constituent gradients may overflow the aggregate norm. GradScaler
+        # alone does not reject that case; exercise its real CPU implementation.
+        with (patch.object(trainer, 'loss_sum', side_effect=lambda *a, **k: model.weight.sum()+model.bias.sum()),
+              patch.object(torch.nn.utils, 'get_total_norm', return_value=torch.tensor(float('inf'))),
+              patch.object(optimizer, 'step', wraps=optimizer.step) as step):
+            with self.assertRaisesRegex(trainer.NonFiniteLoss, 'Persistent FP16 overflow'):
+                trainer.update(model, optimizer, scaler, [trainer.Example([1], [2])],
+                               1, 0, torch.device('cpu'))
+        step.assert_not_called()
+        self.assertLess(scaler.get_scale(), 16.)
+        self.assertEqual(trainer.non_finite_gradients(model), [])
+        for name, parameter in model.named_parameters():
+            torch.testing.assert_close(parameter, before[name], atol=0, rtol=0)
+
+    @unittest.skipUnless(os.environ.get('GITHUB_ACTIONS') == 'true' or
+                         os.environ.get('KAI_TEST_DISTRIBUTED') == '1',
+                         'requires a runner allowing Gloo sockets')
+    def test_two_rank_ddp_and_fsdp_agree_on_skip_and_checkpoint(self):
+        import torch
+
+        worker = self.work/'worker.py'
+        worker.write_text("""
+import os, sys, torch
+from unittest.mock import patch
+from training import train
+original = torch.nn.utils.get_total_norm
+calls = 0
+def bad_norm(*args, **kwargs):
+    global calls
+    calls += 1
+    norm = original(*args, **kwargs)
+    # Rank 1 is the only rank to report an overflow on the first attempt.
+    if calls == 1:
+        # Materialize the real norm on *both* ranks before the fault injection;
+        # rank-local DTensor arithmetic must not introduce unmatched collectives.
+        value = norm.item()
+        return torch.tensor(float('nan') if os.environ.get('RANK') == '1' else value,
+                            device=norm.device, dtype=norm.dtype)
+    return norm
+with patch.object(torch.nn.utils, 'get_total_norm', side_effect=bad_norm):
+    train.main(sys.argv[1:])
+""", encoding='utf-8')
+        repo = Path(__file__).resolve().parents[1]
+        for mode in ('ddp', 'fsdp2'):
+            with self.subTest(mode=mode):
+                out = self.work/mode
+                args = self.argv + ['--batch-size','1','--gradient-accumulation','1',
+                                    '--parallelism',mode,'--optimizer','adamw','--skip-bad-batch',
+                                    '--max-steps','2','--output',str(out)]
+                command = [sys.executable,'-m','torch.distributed.run','--standalone',
+                           '--nnodes=1','--local-addr=127.0.0.1','--nproc-per-node=2',str(worker),*args]
+                env = {**os.environ,'OMP_NUM_THREADS':'1','MKL_NUM_THREADS':'1',
+                       'GLOO_SOCKET_IFNAME':'lo',
+                       'PYTHONPATH':os.pathsep.join([str(repo), os.environ.get('PYTHONPATH','')])}
+                result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=100)
+                if result.returncode and 'gloo/transport/tcp/device.cc' in result.stderr and (
+                        'Operation not permitted' in result.stderr):
+                    self.skipTest('Environment disallows local Gloo sockets')
+                self.assertEqual(result.returncode,0,result.stdout[-3000:]+result.stderr[-7000:])
+                rows = self.read_metrics(out)
+                self.assertEqual([(r['step'],r['attempt']) for r in rows],[(0,1),(1,2),(2,3)])
+                self.assertTrue(rows[0]['skipped'])
+                info = self.read_json(out,'summary.json')
+                self.assertEqual(info['skipped_batches_this_run'],1)
+                self.assert_checkpoint_matches_summary(out,info)
+                state = torch.load(out/'checkpoint.pt', map_location='cpu', weights_only=True)
+                self.assertEqual(state['signature']['world_size'],2)
 
     def test_nonfinite_gradient_with_disabled_scaler_uses_controlled_error(self):
         import torch

@@ -200,6 +200,10 @@ class TerminalProgress:
                 lr_note.append(f'LR warmup {sig["warmup_steps"]:,} updates')
             self.section('Model', '  |  '.join([clean(x) for x in model if x] + lr_note))
 
+        policy = run.get('bad_batch_policy') or {}
+        if policy.get('enabled'):
+            self.section('Bad batch', f'Skip enabled | stop on {policy["max_consecutive"]} consecutive failures'
+                         f' | cumulative limit {policy["max_ratio"]:.1%} (grace denominator {policy["ratio_grace_attempts"]})')
         if before_validation and type(run.get('start_step')) is int:
             self.phase('Initial validation', run['start_step'])
 
@@ -244,6 +248,12 @@ class TerminalProgress:
             cells.append(f'{tokens:,} tokens this run')
         if numeric(row.get('skipped_this_run')):
             cells.append(f'{row["skipped_this_run"]:,} skipped groups')
+        if numeric(row.get('skipped_batches_this_run')) and row['skipped_batches_this_run']:
+            cells.append(f'{row["skipped_batches_this_run"]:,} skipped updates this run')
+            if numeric(row.get('attempt')):
+                cells.append(f'{row["attempt"]:,} attempts total')
+            if row.get('stop_reason') == 'epoch_limit' and self.bounds() and step < self.bounds():
+                cells.append('data exhausted before planned successful updates')
         self.section('Complete', '  |  '.join(cells))
         if self.output:
             self.section('Files', f'{clean(self.output)}/  (metrics.jsonl, summary.json, checkpoint.pt)')
@@ -289,7 +299,11 @@ class TerminalProgress:
             self.section('Prepared', f'{train} training examples  |  {valid} validation examples')
         elif ('name' in row or 'device' in row) and any(k in row for k in ('dtype', 'attention_backend', 'devices')):
             self.runtime(row)
-        elif type(step) is int and numeric(row.get('seconds')) and ('loss' in row or 'attempts' in row):
+        elif type(step) is int and numeric(row.get('seconds')) and (
+                'loss' in row or 'attempts' in row or row.get('skipped') is True):
+            if row.get('skipped') is True:
+                self.section('Skipped', f'Attempt {number(row.get("attempt"))}: {clean(row.get("reason", "non-finite"))}'
+                             f'  |  optimizer step {step:,} unchanged')
             self.draw(row, step)
         elif type(step) is int and (
                 'validation_loss_after' in row or isinstance(row.get('validation_after'), dict)):
@@ -304,27 +318,41 @@ class TerminalProgress:
 
     def draw(self, row, step):
         limit = self.bounds()
+        count, unit = step, 'updates'
+        attempt, attempt_limit = row.get('attempt'), self.metadata().get('attempt_limit')
+        # Training ends at either the successful-step cap or exhaustion of data attempts.
+        # Use whichever is nearer, without labeling skipped work as an optimizer update.
+        if (type(attempt) is int and type(attempt_limit) is int and attempt_limit > 0
+                and (limit is None or attempt / attempt_limit > step / limit)):
+            count, limit, unit = attempt, attempt_limit, 'attempts'
         width = max(26, get_terminal_size(fallback=(100, 24)).columns - 1) if self.animated else None
-        ratio = min(1., max(0., step / limit)) if limit else 0.
+        ratio = min(1., max(0., count / limit)) if limit else 0.
         if limit:
-            plain, rendered = self.style.meter(self.label, ratio, f'{step:,}', f'{limit:,}', 'updates',
+            plain, rendered = self.style.meter(self.label, ratio, f'{count:,}', f'{limit:,}', unit,
                                                columns=width)
             if width is not None and len(plain) > width:
-                plain, rendered = self.style.meter(self.stage, ratio, f'{step:,}', f'{limit:,}', 'updates',
+                plain, rendered = self.style.meter(self.stage, ratio, f'{count:,}', f'{limit:,}', unit,
                                                    columns=width)
                 if len(plain) > width:
-                    counter = self.style.counter(ratio, f'{step:,}', f'{limit:,}')
+                    counter = self.style.counter(ratio, f'{count:,}', f'{limit:,}')
                     plain = rendered = f'{self.stage}  {counter}'
         else:
             plain = rendered = f'{self.label}  step {step:,}'
         extras = []
+        if type(attempt) is int and attempt != step:
+            if unit == 'attempts':
+                extras.append(f'{step:,} successful updates')
+            else:
+                extras.append(f'attempt {attempt:,}')
+            if numeric(row.get('skipped_batches_total')):
+                extras.append(f'{row["skipped_batches_total"]:,} skipped')
         loss = row.get('loss', row.get('policy_loss'))
         ntp, mtp = row.get('ntp_loss'), row.get('mtp_loss')
         split = numeric(ntp) and numeric(mtp)
         if split:
             pair = self.separator.join((f'NTP loss {ntp:.4f}', f'MTP loss {mtp:.4f}'))
             if width is not None and len(plain + self.separator + pair) > width:
-                counter = self.style.counter(ratio, f'{step:,}', f'{limit:,}') if limit else f'step {step:,}'
+                counter = self.style.counter(ratio, f'{count:,}', f'{limit:,}') if limit else f'step {step:,}'
                 plain = rendered = f'{self.stage}  {counter}'
                 if len(plain + self.separator + pair) > width:
                     pair = f'NTP {ntp:.4f} MTP {mtp:.4f}'
@@ -349,10 +377,10 @@ class TerminalProgress:
                 extras.append(f'exact {row["exact"]:.0%}')
             if row.get('skipped') == 'equal_rewards':
                 extras.append('no update: equal rewards')
-        elif limit and step < limit:
+        elif limit and count < limit:
             seconds = row['seconds']
             self.mean_seconds = seconds if self.mean_seconds is None else (.2 * seconds + .8 * self.mean_seconds)
-            extras.append(f'ETA {duration((limit - step) * self.mean_seconds)}')
+            extras.append(f'ETA {duration((limit - count) * self.mean_seconds)}')
         peak = row.get('peak_allocated_per_gpu') or [row.get('peak_allocated_bytes')]
         sizes = [size for size in peak if numeric(size)] if isinstance(peak, (list, tuple)) else []
         if sizes:
@@ -361,7 +389,7 @@ class TerminalProgress:
             extras.append(f'TPU {row["peak_allocated_tpu_bytes"] / 2**30:.1f} GiB')
         if numeric(row.get('epoch')):
             extras.append(f'epoch {row["epoch"]:,}')
-        if limit and step >= limit:
+        if limit and count >= limit:
             extras.insert(0, 'saving and validating')
         for value in extras:
             item = self.separator + value
@@ -372,7 +400,7 @@ class TerminalProgress:
             if self.notebook_row is not None:
                 now = monotonic()
                 if (self.last_snapshot is not None and now - self.last_snapshot < .15
-                        and (not limit or step < limit)):
+                        and (not limit or count < limit)):
                     return
                 self.last_snapshot = now
             self.last_progress = rendered
@@ -388,7 +416,7 @@ class TerminalProgress:
             if self.notebook_child:
                 now = monotonic()
                 if (self.last_snapshot is not None and now - self.last_snapshot < 2.
-                        and (not limit or step < limit)):
+                        and (not limit or count < limit)):
                     return
                 self.last_snapshot = now
             self.static(rendered)
