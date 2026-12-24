@@ -12,6 +12,7 @@ COMMANDS = {
     'plan': 'recommend a GPU layout before starting full CPT or SFT',
     'clean': 'clean your TXT folder: clean --input TXT_DIR --output JSONL',
     'prepare': 'prepare or verify a split: prepare {cpt,sft,rl,qat} [options]',
+    'sft-data': 'generate and review multi-turn SFT dialogues with external API credentials',
     'smoke': 'run one full SFT update using synthetic examples',
     'train': 'train a stage: train {cpt,sft,rl,qat} --data DIR --output NEW_DIR [options]',
     'eval': 'compare a completed run against the base model',
@@ -116,6 +117,9 @@ def main(argv=None, *, started=None):
     if command == 'upload-checkpoint':
         from .timebox import retry
         return retry(tail)
+    if command == 'sft-data':
+        from sft_studio.cli import main as sft_data_main
+        return sft_data_main(tail)
     if command == 'smoke':
         from .progress import training_display
         with training_display('sft', tail):

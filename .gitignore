@@ -10,6 +10,11 @@ kaggle.json
 *.key
 secrets/
 credentials*.json
+# SFT Studio secrets must also live outside the checkout; ignoring is only defense in depth.
+sft-studio.env
+*.secrets
+*.secrets.json
+*.jsonl.manifest.json
 
 # Model files, local builds and experiment outputs
 models/

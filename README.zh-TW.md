@@ -2,7 +2,7 @@
 
 **用你自己的資料，把語言模型調成台灣繁體中文。**
 
-[English](README.md) · **繁體中文** · [快速上手](#快速上手) · [常用參數](#常用參數) · [操作指南](#詳細指南) · [模型開關](#model-switches)
+[English](README.md) · **繁體中文** · [快速上手](#快速上手) · [CPT](#cpt) · [SFT](#sft) · [RL](#rl) · [常用參數](#常用參數) · [操作指南](#詳細指南) · [模型開關](#model-switches)
 
 KAI 是開源的語言模型訓練工具，以 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B)的文字主幹為起點。用文章做正文續訓（CPT），用審閱過的對話做微調（SFT），再和原始模型比較。規劃與訓練預設走原版 Dense 主幹；加上 `--loop` 才開 [Loop](#loop)，兩種都更新完整文字主幹的權重。這裡提供工具，不附 KAI 成品權重或語料。
 
@@ -88,6 +88,25 @@ export WANDB_PROJECT=YOUR_PROJECT
 
 `clean --preview` 看原文清掉了什麼；`prepare --preview` 分開顯示訓練集與驗證集的樣本。重跑要覆蓋產物才加 `--overwrite`；只檢查既有產物用 `--check`。已有 JSONL 可以跳過 `clean`，格式見[資料準備指南](docs/data-formats.zh-TW.md)。
 
+<a id="sft-studio"></a>
+### 2A. 選用：用 SFT Studio 產生並審核對話
+
+`sft-data` 可搭配 OpenAI、Mistral 或 Gemini，以 KAI 人設及選用的 SillyTavern V2／V3 角色卡產生多輪對話。密鑰與工作區預設放在 Git checkout 外：`~/.config/kai/sft-studio.env`（權限 `600`）及 `~/.local/share/kai/sft-studio`；同名環境變數優先於密鑰檔。
+
+```bash
+./kai sft-data init
+# 編輯外部密鑰檔，並在 config.json 選擇帳號可用的模型。
+./kai sft-data doctor
+./kai sft-data estimate --budget-tokens 50000
+./kai sft-data generate --budget-tokens 50000 --limit 2 --concurrency 2
+./kai sft-data review
+./kai sft-data export --output "$HOME/.local/share/kai/sft-studio/approved.jsonl"
+./kai prepare sft --input "$HOME/.local/share/kai/sft-studio/approved.jsonl" \
+  --reviewed --output data/sft-generated
+```
+
+用 `./kai sft-data import-card /path/to/card.png` 匯入 SillyTavern JSON 或 PNG 角色卡。`first_mes` 會保留為角色資料，提示詞覆蓋欄位不會匯入，且每段生成對話都必須經過人工審核。預算是保守的輸入＋輸出 **token** 上限，不是美元額度，也不能取代 provider 帳單。設定、角色卡、續跑與匯出細節見 [SFT Studio 完整指南](docs/sft-studio.zh-TW.md)。
+
 <a id="常用參數"></a>
 ### 3. 規劃並執行訓練
 
@@ -143,6 +162,122 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 | `--init-full RUN_DIR` | [接續已完成的 CPT 做 SFT](docs/training-stages.zh-TW.md#sft)，沿用文字權重；重新選擇模型功能，並建立新的優化器。 |
 
 預設值和其他選項見[命令參考](docs/cli-reference.zh-TW.md)。
+
+## 工作流程
+
+先完成上方環境安裝，並從 repo 根目錄執行。以下範例統一使用 `D="$PWD/work"`；請換成有足夠空間的持久路徑，只使用有訓練許可的資料，並保留來源、版本與審核紀錄。共用參數見上方「規劃並執行訓練」及[命令參考](docs/cli-reference.zh-TW.md)。`plan` 只支援全新 CPT／SFT；RL 直接從完成的 SFT run 接續。每個階段都依「資料準備 → 預檢 → 訓練 → 同題評估」執行；CPT 與 RL 是可選實驗，不是為了跑完流程就必須執行。
+
+<a id="cpt"></a>
+## CPT：正文續訓（Continued Pretraining）
+
+**目的**：讓模型熟悉台灣繁體中文正文，不是對話微調；不一定要先做 CPT，才能執行 SFT。
+
+**1. 準備並檢查資料。** 每個 UTF-8 TXT 放一本書或一篇文章，檔名唯一，至少有兩個獨立來源家族；已有 JSONL 可直接提供不重複的 `doc_id` 與 `text`。同一本書的章節要共用 `family_id`，避免訓練／驗證集洩漏。
+
+```bash
+D="$PWD/work"
+mkdir -p "$D/data" "$D/runs"
+./kai clean --input "/path/to/your/txt-folder" \
+  --output "$D/data/books.jsonl" --manifest "$D/data/books-clean.json" --preview
+./kai prepare cpt --input "$D/data/books.jsonl" \
+  --output "$D/data/cpt" --preview
+./kai prepare cpt --check --output "$D/data/cpt"
+./kai train cpt --dry-run --data "$D/data/cpt" \
+  --model Qwen/Qwen3.5-2B --no-hf-upload
+```
+
+`clean --preview` 及 `prepare --preview` 分別檢查清理結果與切分樣本；`--check` 只讀取既有產物。CPT 預設每段為 2,048 tokens，長文會切窗且不跨窗保留上下文。
+
+**2. 規劃並訓練。** 優先採用 `plan` 印出的建議命令；下面是可直接修改的手動範例，輸出目錄必須是新的：
+
+```bash
+./kai plan cpt --data "$D/data/cpt"
+./kai train cpt --model Qwen/Qwen3.5-2B \
+  --data "$D/data/cpt" --output "$D/runs/cpt" --epochs 1
+```
+
+**3. 驗收與交接。** 確認 loss 有限、checkpoint 可重載，並保留 `run.json`、`summary.json`、`metrics.jsonl` 與 `checkpoint.pt`。要進入 SFT 時，對**實際完成的 CPT run 目錄**使用 `--init-full`，不要用 `--resume` 接不同階段；同時保留直接 SFT 對照，才能判斷 CPT 是否真的帶來增益。細節見 [CPT 階段說明](docs/training-stages.zh-TW.md#cpt)與[資料格式](docs/data-formats.zh-TW.md)。
+
+<a id="sft"></a>
+## SFT：示範對話微調（Supervised Fine-Tuning）
+
+**目的**：用高品質示範教模型如何回答、追問及修正，而不只是背誦正文。
+
+**1. 準備審核過的對話。** 每行是一段對話的 JSON 物件，包含 `family_id` 與 `messages`；可有開頭的 `system`，之後必須交替 `user`／`assistant` 並以 assistant 結尾。只有最後一則 assistant 回答計算 loss，超過 `--max-length` 的資料會被退回，不會悄悄截斷。
+
+```json
+{"family_id":"meeting","messages":[{"role":"user","content":"會議改到四點了，請幫我重述。"},{"role":"assistant","content":"會議改到下午四點。"}]}
+```
+
+**2. 切分、檢查與預檢。** `--reviewed` 代表你已完成人工審核，不是自動審核；同來源改寫題要共用 `family_id`，訓練與驗證集不得混用家族。
+
+```bash
+D="$PWD/work"
+./kai prepare sft --input "$D/private/dialogues.jsonl" \
+  --reviewed --output "$D/data/sft" --preview
+./kai prepare sft --check --output "$D/data/sft"
+./kai train sft --dry-run --data "$D/data/sft" \
+  --model Qwen/Qwen3.5-2B --no-hf-upload
+```
+
+若資料來自 SFT Studio，先依 [SFT Studio 流程](#sft-studio)完成 `init → doctor → estimate → generate → review → export`，再把**核准匯出**的 `approved.jsonl` 傳給上面的 `prepare sft --input`；生成後仍須人工審核。角色卡與 API 密鑰的完整設定見 [SFT Studio 指南](docs/sft-studio.zh-TW.md)。
+
+**3. 規劃並訓練。** 接 CPT 時使用 `--init-full`；若要建立直接 SFT 對照，省略它、改加 `--model Qwen/Qwen3.5-2B`，並換一個新的輸出目錄。
+
+```bash
+./kai plan sft --data "$D/data/sft"
+./kai train sft --data "$D/data/sft" \
+  --init-full "$D/runs/cpt" --output "$D/runs/sft" \
+  --max-length 2048 --epochs 1
+```
+
+**4. 續跑與評估。** 同階段續跑要保持資料、底模、架構與超參數一致，傳上一輪的 `checkpoint.pt`；步數是絕對上限，跑完一輪後要提高 `--epochs`。切換階段才用 `--init-full`。
+
+```bash
+./kai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" \
+  --output "$D/runs/sft-resumed" \
+  --resume "$D/runs/sft/checkpoint.pt" --max-length 2048 --epochs 2
+./kai eval --device cuda --full-run "$D/runs/sft" \
+  --output "$D/runs/eval-sft"
+```
+
+以相同題目、解碼設定比較原版、直接 SFT 與 CPT＋SFT，並進行人工盲評；不要只看訓練 loss。完整契約與驗收見 [SFT 階段說明](docs/training-stages.zh-TW.md#sft)及[對話資料與評估](docs/sft-data-eval.md)。
+
+<a id="rl"></a>
+## RL：可驗證答案的 RLOO／RLVR
+
+**目的**：只對有客觀真值、可獨立重算的答案給獎勵；開放式角色扮演或價值判斷不適合直接套用這個 reward。
+
+**1. 準備可驗證任務。** 每行包含 `prompt`、精確 `answer` 與 `family_id`；相關變體共用家族，評估題不得混入訓練。模型回答會在去除首尾空白後與 `answer` 完全比對計分，因此先測試判定器的正例、反例與格式邊界。
+
+```json
+{"family_id":"arithmetic","prompt":"只回覆 19 加 24 的阿拉伯數字結果。","answer":"43"}
+```
+
+**2. 切分、檢查與預檢。** RL 沒有 `plan` 子命令；`--init-full` 必須指向完成的全參數 Dense SFT run，dry-run 也會檢查這個父 run 與 tokenizer。
+
+```bash
+D="$PWD/work"
+./kai prepare rl --input "$D/private/rl.jsonl" \
+  --output "$D/data/rl" --preview
+./kai prepare rl --check --output "$D/data/rl"
+./kai train rl --dry-run --data "$D/data/rl" \
+  --init-full "$D/runs/sft" --no-hf-upload
+```
+
+**3. 先小步驟試跑，再評估。** 下例最多更新 20 次，每題取 4 個樣本；正式實驗再依預算調整。全對或全錯的抽樣組不會更新，`no_signal` 不算完成訓練。
+
+```bash
+./kai train rl --data "$D/data/rl" \
+  --init-full "$D/runs/sft" --output "$D/runs/rl" \
+  --max-steps 20 --group-size 4
+./kai eval --device cuda --full-run "$D/runs/rl" \
+  --output "$D/runs/eval-rl"
+```
+
+分別以相同題目與解碼設定評估 SFT 和 RL，比較未見家族的正確率、格式與人工盲評，並保留同預算的 SFT 對照。reward 上升不代表真實品質上升；若可讀性、誠實度或一般對話退步，應退回 SFT。細節見 [RL 階段說明](docs/training-stages.zh-TW.md#rl)與[後訓練分支](docs/stages/03-post-training.md)。
+
+三階段都應保留完整 run 與評估紀錄；正式交付前再依[跨階段評估與回歸](docs/stages/04-evaluation.zh-TW.md)檢查未見題、隱私、誠實度及一般能力，不要把私人資料、權重或憑證提交到 Git。
 
 <a id="model-switches"></a>
 ## 四個新增的改進
