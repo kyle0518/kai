@@ -227,13 +227,20 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
                 total = total + loss.detach()
                 scaler.scale(loss).backward()
         if not torch.isfinite(total).item():
-            raise FloatingPointError('Non-finite train loss')
+            raise NonFiniteLoss('Non-finite train loss')
         if getattr(model, '_kai_full', False):
             full.check_gradients(model)
         scaler.unscale_(optimizer)
         norm = torch.nn.utils.clip_grad_norm_(
             full.gradient_parameters(model), 1.,
-            foreach=False, error_if_nonfinite=not scaler.is_enabled())
+            foreach=False, error_if_nonfinite=False)
+        if not scaler.is_enabled():
+            finite = bool(torch.isfinite(norm).item())
+            if parallel:
+                # Every rank must make the same skip/abort decision before optimizer collectives.
+                finite = not any(parallel[0].numbers(0 if finite else 1, device))
+            if not finite:
+                raise NonFiniteLoss('Non-finite gradient norm')
         old_scale = scaler.get_scale()
         scaler.step(optimizer)
         scaler.update()
@@ -244,7 +251,25 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
                 loss_metrics.update(ntp_loss=ntp, mtp_loss=mtp / depth, mtp_depth=depth)
             return total.item(), norm.item()
         # An FP16 overflow skipped the update. Retry exactly the same examples at lower scale.
-    raise FloatingPointError('Persistent FP16 overflow; no optimizer step completed')
+    raise NonFiniteLoss('Persistent FP16 overflow; no optimizer step completed')
+
+
+def non_finite_gradients(model, limit=20):
+    """Names of parameters whose gradient is not finite, for a failure report."""
+    import torch
+
+    names = []
+    for name, parameter in model.named_parameters():
+        gradient = parameter.grad
+        if gradient is not None and not torch.isfinite(gradient).all():
+            names.append(name)
+            if len(names) >= limit:
+                break
+    return names
+
+
+class NonFiniteLoss(FloatingPointError):
+    """A loss or gradient that is not finite; this update must not be applied."""
 
 
 def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None, wandb=None, lead=True):
@@ -420,10 +445,13 @@ def train(args, stack):
     world = group.size if group else 1
     group_size = world * args.batch_size * args.gradient_accumulation
     steps_per_epoch = math.ceil(len(train) / group_size)
-    stop = min(args.epochs * steps_per_epoch, args.max_steps or math.inf)
+    attempt_limit = args.epochs * steps_per_epoch
+    stop = min(attempt_limit, args.max_steps or math.inf)
+    # WSD and --max-steps count successful updates; attempt_limit bounds data cursor advancement.
     schedule = wsd.select(args, stop, saved)
     if args.dry_run:
         splits.update(wsd.preview(schedule))
+        splits.update(attempt_limit=attempt_limit, planned_optimizer_steps=stop)
     if lead:
         print(json.dumps(splits), flush=True)
     if args.dry_run:
@@ -557,10 +585,16 @@ def train(args, stack):
 
                 signature['source_sha256']['fsdp_optimizers.py'] = prepare_sft.file_hash(Path(fsdp_optimizers.__file__))
     tracking = {} if lead else None
-    start = resume(args.resume, signature, model, optimizer, scaler, tracking=tracking,
-                   lead=lead) if args.resume else 0
+    cursor = {}
+    start = resume(args.resume, signature, model, optimizer, scaler, extra=cursor,
+                   tracking=tracking, lead=lead) if args.resume else 0
+    # Legacy checkpoints had no skipped attempts, so their data cursor equals the optimizer step.
+    start_attempt = cursor.get('attempt', start) if args.resume else 0
+    if (type(start) is not int or type(start_attempt) is not int or
+            not 0 <= start <= start_attempt or start_attempt > attempt_limit):
+        raise ValueError('Invalid checkpoint progress cursor')
     wrapper = model if sharded else group.wrap(model, device) if group else None
-    if start >= stop:
+    if start_attempt >= attempt_limit or start >= stop:
         raise ValueError('Nothing to resume: increase --epochs or --max-steps (absolute step cap)')
     out = args.output
     monitor = wandb_monitor.Monitor()
@@ -568,6 +602,7 @@ def train(args, stack):
         out.mkdir(parents=True)
         monitor = wandb_monitor.start(args, out, args.stage, tracking.get('wandb'), stack)
     info = dict(signature=signature, hardware=hardware, start_step=start, stop_step=stop,
+                start_attempt=start_attempt, attempt_limit=attempt_limit,
                 epochs=args.epochs, max_length=args.max_length, manifest=manifest,
                 versions={name: version(name) for name in ('torch', 'transformers', 'accelerate')})
     if budget:
@@ -581,15 +616,29 @@ def train(args, stack):
         print(json.dumps(hardware), flush=True)
     # DDP validates only on the unwrapped rank-0 replica. FSDP2 validation
     # requires every rank to enter the same collectives and forward batches.
-    step, tokens, longest_update, saved = start, 0, 0., None
+    step, attempt, tokens, longest_update, saved = start, start_attempt, 0, 0., None
+
+    def done():
+        return attempt >= attempt_limit or step >= stop
+
+    def save_checkpoint(path):
+        nonlocal saved
+        if not (lead or sharded):
+            return
+        checkpoint(path, signature, step, model, optimizer, scaler,
+                   extra=dict(cursor, attempt=attempt), wandb=monitor.identity, lead=lead)
+        saved = (step, attempt)
+
+    def save_for_attempt(successful):
+        if done() or (successful and step % args.save_every == 0):
+            save_checkpoint(out / 'checkpoint.pt')
 
     def pause_if_due(estimate=0.):
         if not budget or not budget.requested(group, device, estimate=estimate):
             return False
         if lead:
-            budget.pause(out, start, step, lambda path: checkpoint(path, signature, step, model, optimizer, scaler,
-                                                                  wandb=monitor.identity),
-                         already_saved=saved == step)
+            budget.pause(out, start, step, save_checkpoint,
+                         already_saved=saved == (step, attempt))
         return True
 
     if pause_if_due():
@@ -601,11 +650,13 @@ def train(args, stack):
         print(json.dumps(dict(step=start, validation_loss=before)), flush=True)
         monitor.mark(validation_loss_before=before)
     with ((out / 'metrics.jsonl').open('x', encoding='utf-8') if lead else open(os.devnull, 'w')) as log:
-        for epoch in range(start // steps_per_epoch, args.epochs):
+        for epoch in range(start_attempt // steps_per_epoch, args.epochs):
             rows = list(range(len(train)))
             random.Random(args.seed + epoch).shuffle(rows)
             for index, indices in enumerate(batches(rows, group_size)):
-                if epoch * steps_per_epoch + index < start:
+                if done():
+                    break
+                if epoch * steps_per_epoch + index < attempt:
                     continue
                 if pause_if_due(longest_update):
                     return
@@ -628,13 +679,45 @@ def train(args, stack):
                 lr_metrics = apply_schedule(optimizer, args.learning_rate, schedule, step)
                 mtp_depth = mtp_config.sample_depth(args, step)
                 objectives = {} if mtp_depth is not None else None
-                loss, norm = update(model, optimizer, scaler, examples, args.batch_size, pad, device,
-                                    parallel=parallel, loss_metrics=objectives, mtp_depth=mtp_depth)
+                try:
+                    loss, norm = update(model, optimizer, scaler, examples, args.batch_size, pad, device,
+                                        parallel=parallel, loss_metrics=objectives, mtp_depth=mtp_depth)
+                except NonFiniteLoss as error:
+                    # The weights and successful-step scheduler stay unchanged. Only the data cursor advances
+                    # when the operator explicitly asks to skip this non-finite attempt.
+                    failure = dict(attempt=attempt + 1, step=step, next_optimizer_step=step + 1,
+                                   epoch=epoch + 1, reason=str(error), supervised_tokens=n,
+                                   learning_rate=lr_metrics.get('learning_rate'),
+                                   non_finite_parameters=non_finite_gradients(model))
+                    full.zero_grad(model, optimizer)
+                    if not getattr(args, 'skip_bad_batch', False):
+                        if lead:
+                            write_json(out / 'failure.json', failure)
+                        raise NonFiniteLoss(
+                            f'{error} at attempt {attempt + 1} (next optimizer step {step + 1}). '
+                            f'No optimizer step was applied. Details: {out / "failure.json"}. '
+                            'Re-run with --skip-bad-batch to skip such batches, or resume from the '
+                            'latest checkpoint with a fixed dataset.') from error
+                    attempt += 1
+                    seconds = perf_counter() - t0
+                    longest_update = max(longest_update, seconds)
+                    row = dict(seconds=seconds, skipped=True, **failure)
+                    print(json.dumps(row, allow_nan=False), file=log, flush=True)
+                    if lead:
+                        print(json.dumps(row), flush=True)
+                        monitor.log(row)
+                    save_for_attempt(False)
+                    if pause_if_due():
+                        return
+                    if done():
+                        break
+                    continue
                 seconds = perf_counter() - t0
                 longest_update = max(longest_update, seconds)
+                attempt += 1
                 step += 1
                 tokens += n
-                row = dict(step=step, epoch=epoch + 1, loss=loss, grad_norm=norm,
+                row = dict(step=step, attempt=attempt, epoch=epoch + 1, loss=loss, grad_norm=norm,
                            supervised_tokens=n, seconds=seconds, supervised_tokens_per_second=n / seconds)
                 row.update(lr_metrics)
                 if objectives is not None:
@@ -653,22 +736,45 @@ def train(args, stack):
                 if lead:
                     print(json.dumps(row), flush=True)
                     monitor.log(row)
-                if (lead or sharded) and (step % args.save_every == 0 or step == stop):
-                    checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer, scaler,
-                               wandb=monitor.identity, lead=lead)
-                    saved = step
+                save_for_attempt(True)
                 if pause_if_due():
                     return
-                if step == stop:
+                if done():
                     break
-            if step == stop:
+            if done():
                 break
     full.zero_grad(model, optimizer)
+    if step == start:
+        # Preserve the data cursor for a later resume, but never publish a completed run with no real update.
+        if saved != (step, attempt):
+            save_checkpoint(out / 'checkpoint.pt')
+        if lead:
+            write_json(out / 'failure.json', dict(
+                reason='no_successful_updates', start_step=start, step=step,
+                start_attempt=start_attempt, attempt=attempt,
+                skipped_batches_this_run=attempt - start_attempt))
+        raise RuntimeError('No successful optimizer updates in this run; increase --epochs or --max-steps '
+                           'after fixing the non-finite batches. See failure.json; no summary was published.')
     after = validate(model, valid, args.batch_size, pad, device, budget=budget) if lead or sharded else None
-    if pause_if_due() or not lead:
+    if pause_if_due():
         return
+    if saved != (step, attempt):
+        save_checkpoint(out / 'checkpoint.pt')
+    if not lead:
+        return
+    state = torch.load(out / 'checkpoint.pt', map_location='cpu', weights_only=True, mmap=True)
+    checkpoint_step = state.get('step')
+    checkpoint_attempt = (state.get('extra') or {}).get('attempt', checkpoint_step)
+    del state
+    if checkpoint_step != step or checkpoint_attempt != attempt:
+        raise RuntimeError(
+            f'Refusing to publish summary: checkpoint progress mismatch '
+            f'(checkpoint step/attempt {checkpoint_step}/{checkpoint_attempt}, '
+            f'summary step/attempt {step}/{attempt})')
     artifact = full.result(out)
-    summary = dict(start_step=start, step=step, supervised_tokens_this_run=tokens, **artifact,
+    summary = dict(start_step=start, step=step, start_attempt=start_attempt, attempt=attempt,
+                   skipped_batches_this_run=(attempt - start_attempt) - (step - start),
+                   supervised_tokens_this_run=tokens, **artifact,
                    validation_loss_before=before, validation_loss_after=after)
     write_json(out / 'summary.json', summary)
     monitor.mark(validation_loss_after=after)
@@ -728,6 +834,8 @@ def main(argv=None, *, stage=None, prog=None):
                           ('batch-size', 1), ('gradient-accumulation', 16),
                           ('save-every', 50)]:
         p.add_argument('--' + name, type=int, default=default)
+    p.add_argument('--skip-bad-batch', action='store_true',
+                   help='log and skip a non-finite attempt without consuming a successful optimizer step')
     args = p.parse_args(argv)
     wsd.check_args(p, args)
     optimizer_mix.check_args(p, args)

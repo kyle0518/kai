@@ -465,11 +465,31 @@ def before_muon_fp32(current):
 
 
 
+# Skipping is opt-in; without it attempt == step and optimizer/data order are unchanged.
+# Bridge only the exact reviewed trainer fingerprint; the saved attempt cursor is additive.
+SKIP_BAD_BATCH = {
+    'train.py': (MUON_FP32['train.py'][1],
+                 '440d5bc019f4b8b95d28fc144033f3c4dae31ce9d8f1c6c6095775f4b1e64b48'),
+}
+
+
+def before_skip_bad_batch(current):
+    sources = current.get('source_sha256', {})
+    old, new = SKIP_BAD_BATCH['train.py']
+    if sources.get('train.py') != new:
+        return None
+    return dict(current, source_sha256={**sources, 'train.py': old})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    prior_skip = before_skip_bad_batch(current)
+    if prior_skip is not None and (resume_matches(previous, prior_skip)
+                                   or pre_cpt_tokens_match(previous, prior_skip)):
+        return True
     prior_fp32 = before_muon_fp32(current)
     if prior_fp32 is not None and (resume_matches(previous, prior_fp32)
                                    or pre_cpt_tokens_match(previous, prior_fp32)):
