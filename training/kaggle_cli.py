@@ -277,7 +277,8 @@ def build(args):
                     learning_rate=args.learning_rate, optimizer=args.optimizer, warmup=args.warmup,
                     optimizer_mix=getattr(args, 'optimizer_mix', None),
                     warmup_steps=args.warmup_steps, wsd=args.wsd,
-                    save_every=args.save_every, seed=args.seed, evaluate=args.evaluate, split_model=args.split_model,
+                    save_every=args.save_every, seed=args.seed, evaluate=args.evaluate,
+                    finalize_only=getattr(args, 'finalize_only', False), split_model=args.split_model,
                     parallelism=args.parallelism,
                     mixed_precision=args.mixed_precision, tf32=args.tf32,
                     mtp=args.mtp, mtp_depth=args.mtp_depth, mtp_min_depth=args.mtp_min_depth,
@@ -480,6 +481,8 @@ def main(argv=None):
     nb.add_argument('--no-install', action='store_true', help='trust preinstalled runtime dependencies')
     nb.add_argument('--wheelhouse', help='mounted folder of compatible dependencies for offline install')
     nb.add_argument('--evaluate', action='store_true', help='include paired Qwen evaluation on CUDA only')
+    nb.add_argument('--finalize-only', action='store_true',
+                    help='with --resume at the epoch/step limit: finish validation and summary without new updates')
     add_loop_option(nb)
     add_loop_layers_option(nb)
     add_gated_residual_option(nb)

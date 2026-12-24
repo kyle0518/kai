@@ -233,39 +233,78 @@ def train(args, stack):
     cursor, tracking = {}, {}
     step = start = sft.resume(args.resume, signature, model, optimizer, scaler,
                               extra=cursor, tracking=tracking) if args.resume else 0
+    attempt_limit = args.epochs * len(train)
+    if type(start) is not int or start < 0:
+        raise ValueError('Invalid checkpoint progress cursor')
+    if args.resume and start > 0 and 'attempts' not in cursor:
+        raise ValueError('RL checkpoint has no attempts cursor; refusing to infer it from optimizer step. '
+                         'Restore the original checkpoint/receipt; --finalize-only cannot guess it')
+    # RL already had skipped groups, so only a zero-step legacy cursor may default to zero.
     offset = cursor.get('attempts', 0)
-    if offset >= args.epochs * len(train) or start >= args.max_steps:
-        raise ValueError('No remaining attempts: increase --epochs or the absolute --max-steps cap')
+    if type(offset) is not int or not start <= offset <= attempt_limit:
+        raise ValueError('Invalid checkpoint progress cursor')
+    at_stop = offset >= attempt_limit or start >= args.max_steps
+    from .timebox import finalization_mode
+    finalize_only = finalization_mode(args, cursor, at_stop)
     out.mkdir(parents=True)
     monitor = wandb_monitor.start(args, out, 'rl', tracking.get('wandb'), stack)
     sft.write_json(out / 'run.json', dict(
         signature=signature, hardware=hardware, start_step=start, epochs=args.epochs,
-        max_steps=args.max_steps, manifest=manifest, **({'budget': budget.info()} if budget else {}),
+        max_steps=args.max_steps, start_attempt=offset, attempt_limit=attempt_limit,
+        finalize_only=finalize_only, manifest=manifest, **({'budget': budget.info()} if budget else {}),
         **({'hf_backup_repo': backup_repo} if backup_repo else {}),
         **({'wandb': monitor.identity} if monitor.identity is not None else {}), versions={
             name: version(name) for name in ('torch', 'transformers', 'accelerate')}))
     attempts, skipped, tokens, longest_attempt = offset, 0, 0, 0.
-    saved_attempt = None
+    saved = None
+
+    def done():
+        return attempts >= attempt_limit or step >= args.max_steps
+
+    def save_checkpoint(path, *, published=False):
+        nonlocal saved
+        source_phase = cursor.get('phase')
+        eligible = step > start or (finalize_only and step > 0
+                                    and source_phase in (None, 'finalize', 'publish'))
+        if published and not eligible:
+            raise RuntimeError('Refusing to publish a checkpoint without a successful optimizer update')
+        phase = ('publish' if published else
+                 'finalize' if done() and eligible else
+                 'no_updates' if done() else 'train')
+        extra = dict(cursor, attempts=attempts, phase=phase)
+        sft.checkpoint(path, signature, step, model, optimizer, scaler,
+                       extra=extra, wandb=monitor.identity)
+        saved = (step, attempts, phase)
 
     def pause_if_due(estimate=0.):
+        if done():
+            return False  # Terminal no-signal handling must run; never upload it as paused work.
         if budget and budget.due(estimate):
-            budget.pause(out, start, step, lambda path: sft.checkpoint(path, signature, step, model, optimizer,
-                         scaler, extra={'attempts': attempts}, wandb=monitor.identity), already_saved=saved_attempt == attempts)
+            budget.pause(out, start, step, save_checkpoint,
+                         already_saved=saved == (step, attempts, 'train'))
             return True
         return False
 
-    if pause_if_due():
-        return
-    before = evaluate(model, tok, valid, device, args.max_new_tokens, clock=budget)
-    if pause_if_due():
-        return
-    print(json.dumps(dict(step=start, validation=before)), flush=True)
-    monitor.mark(validation_before=before)
+    before = None
+    if not finalize_only:
+        if pause_if_due():
+            return
+        before = evaluate(model, tok, valid, device, args.max_new_tokens, clock=budget)
+        if pause_if_due():
+            return
+        print(json.dumps(dict(step=start, validation=before)), flush=True)
+        monitor.mark(validation_before=before)
     with (out / 'metrics.jsonl').open('x', encoding='utf-8') as log:
+        if finalize_only:
+            row = dict(finalize_only=True, step=step, attempts=attempts)
+            print(json.dumps(row), file=log, flush=True)
+            print(json.dumps(row), flush=True)
         for epoch in range(offset // len(train), args.epochs):
             order = list(range(len(train)))
             random.Random(args.seed + epoch).shuffle(order)
             for position, index in enumerate(order):
+                if done():
+                    break
                 if epoch * len(train) + position < offset:
                     continue
                 if pause_if_due(longest_attempt):
@@ -297,11 +336,10 @@ def train(args, stack):
                     current.update(policy_loss=loss, grad_norm=norm)
                     current.update(lr_metrics)
                     full.zero_grad(model, optimizer)
-                    if step % args.save_every == 0 or step == args.max_steps:
-                        sft.checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer,
-                                       scaler, extra={'attempts': attempts}, wandb=monitor.identity)
-                        saved_attempt = attempts
                 current.update(step=step, seconds=perf_counter() - began)
+                if (('policy_loss' in current and step % args.save_every == 0)
+                        or (done() and step > start)):
+                    save_checkpoint(out / 'checkpoint.pt')
                 longest_attempt = max(longest_attempt, current['seconds'])
                 if device.type == 'tpu':
                     current['peak_allocated_tpu_bytes'] = torch.accelerator.max_memory_allocated()
@@ -313,27 +351,41 @@ def train(args, stack):
                 print(line, flush=True)
                 if 'policy_loss' in current:
                     monitor.log(current)
+                if done():
+                    break
                 if pause_if_due():
                     return
-                if step == args.max_steps:
-                    break
-            if step == args.max_steps:
+            if done():
                 break
-    if step == start:
-        sft.write_json(out / 'summary.json', dict(start_step=start, step=step, attempts=attempts,
-                                                 skipped_this_run=skipped, validation_before=before,
-                                                 status='no_signal'))
+    if (step == start and not finalize_only) or (finalize_only and step == 0):
+        sft.write_json(out / 'summary.json', dict(
+            start_step=start, step=step, attempts=attempts, skipped_this_run=skipped,
+            validation_before=before, status='no_signal',
+            **({'finalize_only': True} if finalize_only else {})))
         raise RuntimeError('No mixed-reward groups; check task difficulty, format or length. No RL weights written.')
-    if saved_attempt != attempts:
-        sft.checkpoint(out / 'checkpoint.pt', signature, step, model, optimizer, scaler,
-                       extra={'attempts': attempts})
-    saved_attempt = attempts
-    after = evaluate(model, tok, valid, device, args.max_new_tokens, clock=budget)
-    if pause_if_due():
-        return
+    # As in full training, terminal evaluation belongs to publication and cannot be
+    # interrupted by the training budget. Each phase is checkpointed before proceeding.
+    if saved != (step, attempts, 'finalize'):
+        save_checkpoint(out / 'checkpoint.pt')
+    after = evaluate(model, tok, valid, device, args.max_new_tokens)
+    if saved != (step, attempts, 'publish'):
+        save_checkpoint(out / 'checkpoint.pt', published=True)
+    state = torch.load(out / 'checkpoint.pt', map_location='cpu', weights_only=True, mmap=True)
+    checkpoint_step = state.get('step')
+    extra = state.get('extra') or {}
+    checkpoint_attempts = extra.get('attempts')
+    published = extra.get('phase') == 'publish'
+    del state
+    if checkpoint_step != step or checkpoint_attempts != attempts or not published:
+        raise RuntimeError(
+            f'Refusing to publish summary: checkpoint progress mismatch '
+            f'(checkpoint step/attempts {checkpoint_step}/{checkpoint_attempts}, '
+            f'summary step/attempts {step}/{attempts})')
     artifact = full.result(out)
     result = dict(start_step=start, step=step, attempts=attempts, skipped_this_run=skipped,
-                  policy_tokens_this_run=tokens, validation_before=before, validation_after=after, **artifact)
+                  policy_tokens_this_run=tokens, training_complete=True,
+                  **({'finalize_only': True} if finalize_only else {}),
+                  validation_before=before, validation_after=after, **artifact)
     sft.write_json(out / 'summary.json', result)
     monitor.mark(validation_after=after)
     if backup_repo:

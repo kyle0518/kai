@@ -25,6 +25,9 @@ def add_runtime(parser):
                         help='default: cuda; no automatic CPU fallback')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--resume', type=Path, help='trusted local checkpoint.pt, or OWNER/PRIVATE_REPO via kai train')
+    parser.add_argument('--finalize-only', action='store_true',
+                        help='with --resume at the epoch/step limit: finish validation and summary without new updates '
+                             '(finalize-phase resumes automatically; publish-phase and legacy checkpoints require this flag)')
     parser.add_argument('--dry-run', action='store_true', help='verify data/tokenization without loading weights')
 
 

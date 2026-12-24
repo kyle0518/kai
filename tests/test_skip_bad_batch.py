@@ -115,6 +115,24 @@ class SkipBadBatchTests(unittest.TestCase):
         state = torch.load(folder / 'checkpoint.pt', map_location='cpu', weights_only=True)
         self.assertEqual(state['step'], 0)
         self.assertEqual((state.get('extra') or {})['attempt'], 2)
+        self.assertEqual((state.get('extra') or {})['phase'], 'no_updates')
+
+    def test_resumed_all_skipped_attempts_cannot_auto_finalize(self):
+        first, first_summary = self.run_train('successful', '--epochs', '1', '--max-steps', '1')
+        self.assertEqual(first_summary['step'], 1)
+        with self.assertRaisesRegex(RuntimeError, 'No successful optimizer updates'):
+            self.run_train('none', '--epochs', '2', '--skip-bad-batch',
+                           '--max-consecutive-bad-batches', '10', '--max-bad-batch-ratio', '1',
+                           '--resume', str(first / 'checkpoint.pt'), update=self.fail_at({1, 2, 3, 4}))
+        folder = self.work / 'none'
+        self.assertFalse((folder / 'summary.json').exists())
+        import torch
+        state = torch.load(folder / 'checkpoint.pt', map_location='cpu', weights_only=True)
+        self.assertEqual((state['step'], state['extra']['attempt']), (1, 4))
+        self.assertEqual(state['extra']['phase'], 'no_updates')
+        with self.assertRaisesRegex(ValueError, 'no successful optimizer updates'):
+            self.run_train('auto', '--epochs', '2', '--resume', str(folder / 'checkpoint.pt'))
+        self.assertFalse((self.work / 'auto' / 'summary.json').exists())
 
     def test_resume_uses_attempt_cursor_and_successful_step(self):
         first, first_summary = self.run_train('first', '--epochs', '1', '--save-every', '1',

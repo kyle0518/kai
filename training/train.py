@@ -410,7 +410,8 @@ def resume(path, signature, model, optimizer, scaler, *, extra=None, tracking=No
 
 
 def write_json(path, obj):
-    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+    from .timebox import atomic_json
+    atomic_json(path, obj, allow_nan=False)
 
 
 def run(args):
@@ -686,15 +687,30 @@ def train(args, stack):
             type(start_streak) is not int or not 0 <= start_streak <= start_attempt - start):
         raise ValueError('Invalid checkpoint progress cursor')
     wrapper = model if sharded else group.wrap(model, device) if group else None
-    if start_attempt >= attempt_limit or start >= stop:
-        raise ValueError('Nothing to resume: increase --epochs or --max-steps (absolute step cap)')
+    at_stop = start_attempt >= attempt_limit or start >= stop
+    from .timebox import finalization_mode
+    local_error = None
+    try:
+        finalize_only = finalization_mode(args, cursor, at_stop)
+    except ValueError as error:
+        local_error, finalize_only = error, False
+    if group:
+        # All ranks must take the same branch even if a local receipt is missing or stale.
+        modes = group.numbers(-1 if local_error else int(finalize_only), device)
+        if -1 in modes or len(set(modes)) != 1:
+            if local_error:
+                raise local_error
+            raise ValueError('Distributed checkpoint finalization state mismatch')
+        finalize_only = bool(modes[0])
+    elif local_error:
+        raise local_error
     out = args.output
     monitor = wandb_monitor.Monitor()
     if lead:
         out.mkdir(parents=True)
         monitor = wandb_monitor.start(args, out, args.stage, tracking.get('wandb'), stack)
     info = dict(signature=signature, hardware=hardware, start_step=start, stop_step=stop,
-                start_attempt=start_attempt, attempt_limit=attempt_limit,
+                start_attempt=start_attempt, attempt_limit=attempt_limit, finalize_only=finalize_only,
                 start_consecutive_bad_batches=start_streak, bad_batch_policy=policy,
                 epochs=args.epochs, max_length=args.max_length, manifest=manifest,
                 versions={name: version(name) for name in ('torch', 'transformers', 'accelerate')})
@@ -716,36 +732,53 @@ def train(args, stack):
     def done():
         return attempt >= attempt_limit or step >= stop
 
-    def save_checkpoint(path):
+    def save_checkpoint(path, *, published=False):
         nonlocal saved
         if not (lead or sharded):
             return
+        source_phase = cursor.get('phase')
+        eligible = step > start or (finalize_only and step > 0
+                                    and source_phase in (None, 'finalize', 'publish'))
+        if published and not eligible:
+            raise RuntimeError('Refusing to publish a checkpoint without a successful optimizer update')
+        phase = ('publish' if published else
+                 'finalize' if done() and eligible else
+                 'no_updates' if done() else 'train')
+        extra = dict(cursor, attempt=attempt, consecutive_bad_batches=streak, phase=phase)
         checkpoint(path, signature, step, model, optimizer, scaler,
-                   extra=dict(cursor, attempt=attempt, consecutive_bad_batches=streak),
-                   wandb=monitor.identity, lead=lead)
-        saved = (step, attempt)
+                   extra=extra, wandb=monitor.identity, lead=lead)
+        saved = (step, attempt, phase)
 
     def save_for_attempt(successful):
         if done() or (successful and step % args.save_every == 0):
             save_checkpoint(out / 'checkpoint.pt')
 
     def pause_if_due(estimate=0.):
+        if done():
+            return False  # Terminal no-update handlers must run; never upload them as paused work.
         if not budget or not budget.requested(group, device, estimate=estimate):
             return False
         if lead:
             budget.pause(out, start, step, save_checkpoint,
-                         already_saved=saved == (step, attempt))
+                         already_saved=saved == (step, attempt, 'train'))
         return True
 
-    if pause_if_due():
-        return
-    before = validate(model, valid, args.batch_size, pad, device, budget=budget) if lead or sharded else None
-    if pause_if_due():
-        return
-    if lead:
-        print(json.dumps(dict(step=start, validation_loss=before)), flush=True)
-        monitor.mark(validation_loss_before=before)
+    before = None
+    if not finalize_only:
+        if pause_if_due():
+            return
+        before = validate(model, valid, args.batch_size, pad, device, budget=budget) if lead or sharded else None
+        if pause_if_due():
+            return
+        if lead:
+            print(json.dumps(dict(step=start, validation_loss=before)), flush=True)
+            monitor.mark(validation_loss_before=before)
     with ((out / 'metrics.jsonl').open('x', encoding='utf-8') if lead else open(os.devnull, 'w')) as log:
+        if finalize_only:
+            row = dict(finalize_only=True, step=step, attempt=attempt)
+            print(json.dumps(row), file=log, flush=True)
+            if lead:
+                print(json.dumps(row), flush=True)
         for epoch in range(start_attempt // steps_per_epoch, args.epochs):
             rows = list(range(len(train)))
             random.Random(args.seed + epoch).shuffle(rows)
@@ -802,7 +835,7 @@ def train(args, stack):
                                          optimizer_step=step, attempt=attempt)
                         # Persist the latest successful state, but deliberately do not consume
                         # the offending attempt; it may be retried after investigating the cause.
-                        if saved != (step, attempt):
+                        if saved != (step, attempt, 'train'):
                             save_checkpoint(out / 'checkpoint.pt')
                         raise NonFiniteLoss(
                             f'{error} at attempt {next_attempt} (next optimizer step {step + 1}); '
@@ -818,10 +851,10 @@ def train(args, stack):
                         print(json.dumps(row), flush=True)
                         monitor.log(row)
                     save_for_attempt(False)
-                    if pause_if_due():
-                        return
                     if done():
                         break
+                    if pause_if_due():
+                        return
                     continue
                 seconds = perf_counter() - t0
                 longest_update = max(longest_update, seconds)
@@ -850,17 +883,16 @@ def train(args, stack):
                     print(json.dumps(row), flush=True)
                     monitor.log(row)
                 save_for_attempt(True)
-                if pause_if_due():
-                    return
                 if done():
                     break
+                if pause_if_due():
+                    return
             if done():
                 break
     full.zero_grad(model, optimizer)
-    if step == start:
+    if (step == start and not finalize_only) or (finalize_only and step == 0):
         # Preserve the data cursor for a later resume, but never publish a completed run with no real update.
-        if saved != (step, attempt):
-            save_checkpoint(out / 'checkpoint.pt')
+        save_checkpoint(out / 'checkpoint.pt')
         if lead:
             write_json(out / 'failure.json', dict(
                 reason='no_successful_updates', start_step=start, step=step,
@@ -872,19 +904,24 @@ def train(args, stack):
                          optimizer_step=step, attempt=attempt)
         raise RuntimeError('No successful optimizer updates in this run; increase --epochs or --max-steps '
                            'after fixing the non-finite batches. See failure.json; no summary was published.')
-    after = validate(model, valid, args.batch_size, pad, device, budget=budget) if lead or sharded else None
-    if pause_if_due():
-        return
-    if saved != (step, attempt):
+    # Terminal validation is part of publication, not another training-time pause point.
+    # The unpublished terminal checkpoint lets a crash resume finalize without new updates.
+    if saved != (step, attempt, 'finalize'):
         save_checkpoint(out / 'checkpoint.pt')
+    after = validate(model, valid, args.batch_size, pad, device) if lead or sharded else None
+    if saved != (step, attempt, 'publish'):
+        save_checkpoint(out / 'checkpoint.pt', published=True)
     if not lead:
         return
     state = torch.load(out / 'checkpoint.pt', map_location='cpu', weights_only=True, mmap=True)
     checkpoint_step = state.get('step')
-    checkpoint_attempt = (state.get('extra') or {}).get('attempt', checkpoint_step)
-    checkpoint_streak = (state.get('extra') or {}).get('consecutive_bad_batches', 0)
+    extra = state.get('extra') or {}
+    checkpoint_attempt = extra.get('attempt', checkpoint_step)
+    checkpoint_streak = extra.get('consecutive_bad_batches', 0)
+    published = extra.get('phase') == 'publish'
     del state
-    if (checkpoint_step, checkpoint_attempt, checkpoint_streak) != (step, attempt, streak):
+    if ((checkpoint_step, checkpoint_attempt, checkpoint_streak) != (step, attempt, streak)
+            or not published):
         raise RuntimeError(
             f'Refusing to publish summary: checkpoint progress mismatch '
             f'(checkpoint step/attempt/streak {checkpoint_step}/{checkpoint_attempt}/{checkpoint_streak}, '
@@ -894,7 +931,8 @@ def train(args, stack):
                    skipped_batches_this_run=(attempt - start_attempt) - (step - start),
                    skipped_batches_total=attempt-step, consecutive_bad_batches=streak,
                    stop_reason='epoch_limit' if attempt >= attempt_limit else 'max_steps',
-                   supervised_tokens_this_run=tokens, **artifact,
+                   supervised_tokens_this_run=tokens, training_complete=True,
+                   **({'finalize_only': True} if finalize_only else {}), **artifact,
                    validation_loss_before=before, validation_loss_after=after)
     write_json(out / 'summary.json', summary)
     monitor.mark(validation_loss_after=after, optimizer_step=step, attempt=attempt,

@@ -10,7 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from . import full, optimizer_mix
+from . import full, optimizer_mix, prepare_sft
 from kai_model import mtp_config, ple_config
 from kai_model.architecture_config import RECURRENT, architecture_settings, public_architecture, validate_loop_layers
 from .qwen import MODEL_ID, MODEL_REVISION, REVISIONS, SHAPES, size_key
@@ -27,7 +27,8 @@ PATHS = ('data', 'model', 'resume', 'wheelhouse', 'init_full')
 STAGE_LR = full.LR
 DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None,
                 learning_rate=None, optimizer=None, optimizer_mix=None, warmup=False, warmup_steps=None, wsd=False, stage='sft', group_size=None, max_new_tokens=None, revision=None,
-                from_kernel=None, from_dataset=None, seed=42, evaluate=False, install_dependencies=True, split_model=False, parallelism=None,
+                from_kernel=None, from_dataset=None, seed=42, evaluate=False, finalize_only=False,
+                install_dependencies=True, split_model=False, parallelism=None,
                 architecture='dense', architecture_layers=None, loop_layers=None,
                 gated_residual=False, mixed_precision=None, tf32=None,
                 mtp=False, mtp_depth=None, mtp_min_depth=None, mtp_max_depth=None, mtp_weight=mtp_config.DEFAULT_WEIGHT,
@@ -181,9 +182,11 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
     cfg.update(architecture_layers=(arch['layers']
                                     if arch['architecture'] != 'dense'
                                     and (had_architecture_layers or job_depth(cfg) is not None) else None))
-    for key in ('evaluate', 'install_dependencies'):
+    for key in ('evaluate', 'install_dependencies', 'finalize_only'):
         if type(cfg[key]) is not bool:
             raise ValueError(f'{key} must be a boolean')
+    if cfg['finalize_only'] and not cfg['resume']:
+        raise ValueError('finalize_only requires resume')
     if cfg['evaluate'] and cfg['device'] == 'tpu':
         raise ValueError('Run paired evaluation separately on CUDA/CPU for TPU outputs')
     if cfg['wheelhouse'] is not None and not cfg['install_dependencies']:
@@ -389,6 +392,45 @@ from transformers import Qwen3_5ForCausalLM
     execute([python, '-c', check, cfg['device'], REQ], env)
 
 
+def verifiable_summary(summary, *, rl, out):
+    """Accept normal updates or a verified, fully validated recovery artifact."""
+    recovery = summary.get('finalize_only') is True
+    progress = summary['step'] - summary['start_step']
+    finalized = (recovery and summary.get('training_complete') is True
+                 and progress == 0 and summary['step'] > 0)
+
+    def finite(value):
+        return type(value) in (int, float) and math.isfinite(value)
+
+    def valid_rate(row):
+        return isinstance(row, dict) and finite(row.get('exact')) and 0 <= row['exact'] <= 1
+
+    if rl:
+        before, after = summary['validation_before'], summary['validation_after']
+        metrics_ok = valid_rate(after) and (valid_rate(before) or (finalized and before is None))
+        tokens = summary['policy_tokens_this_run']
+    else:
+        before = summary['validation_loss_before']
+        after = summary['validation_loss_after']
+        metrics_ok = finite(after) and (finite(before) or (finalized and before is None))
+        tokens = summary['supervised_tokens_this_run']
+    if ((recovery and not finalized) or not (progress > 0 or finalized)
+            or not metrics_ok or not (tokens > 0 or finalized)):
+        return False
+    checkpoint = out / 'checkpoint.pt'
+    if summary.get('checkpoint_sha256') != prepare_sft.file_hash(checkpoint):
+        return False
+    if not finalized:
+        return True
+
+    import torch
+    state = torch.load(checkpoint, map_location='cpu', weights_only=True, mmap=True)
+    extra = state.get('extra') or {}
+    attempt_key = 'attempts' if rl else 'attempt'
+    return (type(summary.get(attempt_key)) is int and state.get('step') == summary['step']
+            and extra.get('phase') == 'publish' and extra.get(attempt_key) == summary[attempt_key])
+
+
 def train_job(python, cfg, data, out, env):
     rl = cfg['stage'] == 'rl'
     if cfg['init_full']:
@@ -438,6 +480,8 @@ def train_job(python, cfg, data, out, env):
         args.append('--wsd')
     elif cfg['warmup']:
         args.append('--warmup')
+    if cfg.get('finalize_only'):
+        args.append('--finalize-only')
     for key in ('device', 'max_steps', 'epochs', 'optimizer', 'learning_rate', 'warmup_steps', 'save_every', 'seed', 'mixed_precision', 'tf32'):
         if cfg[key] is not None:
             args.extend(('--' + key.replace('_', '-'), cfg[key]))
@@ -489,13 +533,7 @@ def train_job(python, cfg, data, out, env):
     if cfg['ple'] and (not run['signature'].get('ple') or (cfg['ple_groups'] is not None
             and run['signature']['ple']['groups'] != cfg['ple_groups'])):
         raise RuntimeError('Full training did not produce the expected PLE groups')
-    if rl:
-        verified = summary['policy_tokens_this_run'] > 0 and all(
-            0 <= summary[k]['exact'] <= 1 for k in ('validation_before', 'validation_after'))
-    else:
-        verified = summary['supervised_tokens_this_run'] > 0 and all(
-            math.isfinite(summary[k]) for k in ('validation_loss_before', 'validation_loss_after'))
-    if not (summary['step'] > summary['start_step'] and verified):
+    if not verifiable_summary(summary, rl=rl, out=out / 'train'):
         raise RuntimeError('Training completed without a verifiable update')
     return summary
 

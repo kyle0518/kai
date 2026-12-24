@@ -58,14 +58,14 @@ class PackageCompatibilityTests(unittest.TestCase):
 
         root = Path(__file__).resolve().parents[1]
         expected = {
-            'training/train.py': 'a02b78d4358ff77e56c8f40c86533b9dc6565034e5be959f403bcbf7b4636da4',
-            'training/rl.py': '4a89b5c5970e35199b9bfdb7fbd41b220411e0046dfe6cd415e8eb20491827f7',
+            'training/train.py': '59a9a4126bd870f9b865a1152fc06ab70c176f378c6f910c81061a4d20f21764',
+            'training/rl.py': '012bc554cf0775d4ea67041230fd604454bba253cbcd32df351e29cd2a66ff70',
             'training/lr_schedule.py': 'd4a53930da32859b408f1f345d8df27521df30892025087bb37c7a45bb93c33d',
             'training/distributed.py': '5b1af7755bde92930483d0f373ba1e71c8dd4bd7f234802d3bc9d842bca407fa',
             'kai_model/mtp.py': '8f0aca7be36f506f891098f85a90881707f3ba7c36a7a815bc4d03a3697a7ea6',
             'kai_model/ple.py': 'fd7003febabcd433880d14ee688c58852094bad654e1753900018194aed0e3e7',
             'kai_model/ple_config.py': '06d3a863cb0e9ee30b323096c3ad54d68bb6d0662720cff39221516f34e6dc2d',
-            'training/full.py': '86005a3c1a6736bf7d061d96f59488f4fe43332b102f4c1fdb743b32cde144a2',
+            'training/full.py': '74d29e149cae117ea88d6cbd63e117f152523992eec2f1fb59df3770d2c3121b',
             'kai_model/architecture.py': '8d10f5f5f66b0e9cebba709c3a4e5683473468f9b3011f70c26e26fc7b5d89e0',
             'kai_model/architecture_config.py': '9ccb0367d0eb361436759a4e062702035a8ccbe3f51ad9f8cef08d08ca2f1232',
             'kai_model/dual_loop.py': 'd8cf24e66ad8f93516f95c584534dad50b83899502030486468ec289e5830cc8',

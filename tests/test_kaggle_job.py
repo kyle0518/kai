@@ -124,6 +124,58 @@ class KaggleJobTests(unittest.TestCase):
             job.run(cfg, self.root)
         self.assertEqual(job.read_settings(out / 'job.json'), rec)
 
+    def test_finalize_only_setting_requires_resume_and_is_forwarded(self):
+        data = str(self.root / 'input/kai-reviewed/data')
+        with self.assertRaisesRegex(ValueError, 'finalize_only requires resume'):
+            self.config(mode='train', data=data, model=job.MODEL_ID, finalize_only=True)
+        cfg = self.config(mode='train', data=data, finalize_only=True,
+                          resume=str(self.root / 'input/old/checkpoint.pt'))
+        with (patch.object(job, 'execute', side_effect=RuntimeError('stop after argv')) as executed,
+              self.assertRaisesRegex(RuntimeError, 'stop after argv')):
+            job.train_job('python', cfg, Path(data), self.root / 'working/recover', {})
+        self.assertIn('--finalize-only', executed.call_args.args[0])
+
+    def test_finalize_only_summary_contract(self):
+        import torch
+        from training import prepare_sft
+
+        out = self.root / 'artifact'
+        out.mkdir()
+        checkpoint = out / 'checkpoint.pt'
+        full = dict(step=1, start_step=1, attempt=1, supervised_tokens_this_run=0,
+                    validation_loss_before=None, validation_loss_after=1.25,
+                    finalize_only=True, training_complete=True)
+        torch.save(dict(step=1, extra=dict(phase='publish', attempt=1)), checkpoint)
+        full['checkpoint_sha256'] = prepare_sft.file_hash(checkpoint)
+        self.assertTrue(job.verifiable_summary(full, rl=False, out=out))
+        self.assertFalse(job.verifiable_summary(dict(full, finalize_only=False), rl=False, out=out))
+        self.assertFalse(job.verifiable_summary(dict(full, validation_loss_after=None), rl=False, out=out))
+        self.assertFalse(job.verifiable_summary(dict(full, checkpoint_sha256='0' * 64), rl=False, out=out))
+        self.assertFalse(job.verifiable_summary(dict(full, step=0, start_step=0, attempt=0), rl=False, out=out))
+
+        torch.save(dict(step=1, extra=dict(phase='no_updates', attempt=1)), checkpoint)
+        full['checkpoint_sha256'] = prepare_sft.file_hash(checkpoint)
+        self.assertFalse(job.verifiable_summary(full, rl=False, out=out))
+
+        normal = dict(full, step=2, start_step=1, attempt=2, supervised_tokens_this_run=5,
+                      validation_loss_before=1.5, finalize_only=False)
+        torch.save(dict(step=2, extra=dict(phase='publish', attempt=2)), checkpoint)
+        normal['checkpoint_sha256'] = prepare_sft.file_hash(checkpoint)
+        self.assertTrue(job.verifiable_summary(normal, rl=False, out=out))
+
+        rl_out = self.root / 'rl-artifact'
+        rl_out.mkdir()
+        rl_checkpoint = rl_out / 'checkpoint.pt'
+        rl = dict(step=1, start_step=1, attempts=2, policy_tokens_this_run=0,
+                  validation_before=None, validation_after=dict(n=1, exact=.5, ended=1.),
+                  finalize_only=True, training_complete=True)
+        torch.save(dict(step=1, extra=dict(phase='publish', attempts=2)), rl_checkpoint)
+        rl['checkpoint_sha256'] = prepare_sft.file_hash(rl_checkpoint)
+        self.assertTrue(job.verifiable_summary(rl, rl=True, out=rl_out))
+        self.assertFalse(job.verifiable_summary(dict(rl, finalize_only=False), rl=True, out=rl_out))
+        self.assertFalse(job.verifiable_summary(
+            dict(rl, validation_after=dict(n=1, exact=2., ended=1.)), rl=True, out=rl_out))
+
     @unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers')),
                          'install SFT requirements to run the offline integration case')
     def test_worker_runs_real_training_and_evaluation_offline(self):

@@ -493,6 +493,33 @@ def before_bad_batch_safety(current):
     if sources.get('train.py') != new:
         return None
     return dict(current, source_sha256={**sources, 'train.py': old})
+
+
+# Terminal phase metadata is additive; ordinary updates and optimizer state are unchanged.
+# Bridge only the exact reviewed source pairs, including RL's independent attempt cursor.
+FINALIZE_RECOVERY = {
+    'train.py': ('a02b78d4358ff77e56c8f40c86533b9dc6565034e5be959f403bcbf7b4636da4',
+                 '59a9a4126bd870f9b865a1152fc06ab70c176f378c6f910c81061a4d20f21764'),
+    'full.py': ('86005a3c1a6736bf7d061d96f59488f4fe43332b102f4c1fdb743b32cde144a2',
+                '74d29e149cae117ea88d6cbd63e117f152523992eec2f1fb59df3770d2c3121b'),
+    'rl.py': ('4a89b5c5970e35199b9bfdb7fbd41b220411e0046dfe6cd415e8eb20491827f7',
+              '012bc554cf0775d4ea67041230fd604454bba253cbcd32df351e29cd2a66ff70'),
+}
+
+
+def before_finalize_recovery(current):
+    sources = current.get('source_sha256', {})
+    changed = sources.keys() & FINALIZE_RECOVERY.keys()
+    # RL records rl.py/sft.py rather than the full trainer's train.py key.
+    # Every recognized source that is present must match the exact reviewed new
+    # hash; the caller additionally requires an exact signature match or another
+    # established compatibility chain, so a partial/unknown change is not ignored.
+    if not changed or any(sources[name] != FINALIZE_RECOVERY[name][1] for name in changed):
+        return None
+    return dict(current, source_sha256={**sources, **{
+        name: FINALIZE_RECOVERY[name][0] for name in changed}})
+
+
 # Configurable Loop width and fresh Dense PLE boundaries must not make an
 # older checkpoint silently change its serialized interval or reader sites.
 # These are exact reviewed source pairs, not a blanket hash ignore. Every
@@ -587,6 +614,11 @@ def pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    prior_finalize = before_finalize_recovery(current)
+    if prior_finalize is not None and (previous == prior_finalize
+                                       or resume_matches(previous, prior_finalize)
+                                       or pre_cpt_tokens_match(previous, prior_finalize)):
+        return True
     for prior in (before_rebase_loop_parent(current), before_rebase_upstream_parent(current)):
         if prior is not None and (previous == prior or resume_matches(previous, prior)
                                   or pre_cpt_tokens_match(previous, prior)):

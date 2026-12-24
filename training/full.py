@@ -379,8 +379,23 @@ def inspect(folder, stage, model, revision, tokenizer, snapshots):
         raise ValueError('Loop supports full CPT/SFT and unquantized evaluation only; stock GGUF/QAT/RL is not supported')
     if sig.get('ple') and (stage not in ('cpt', 'sft', 'eval') or arch['architecture'] not in ('dense', 'dualloop')):
         raise ValueError('PLE supports full Dense/Loop CPT/SFT and unquantized evaluation, not GGUF/QAT/RL')
-    if (summary['step'] <= summary['start_step'] or
-            summary['checkpoint_sha256'] != prepare_sft.file_hash(folder / 'checkpoint.pt')):
+    progress = summary['step'] - summary['start_step']
+    recovery = summary.get('finalize_only') is True
+    attempt_key = 'attempts' if sig['stage'] == 'rl' else 'attempt'
+    finalized = (recovery and summary.get('training_complete') is True
+                 and progress == 0 and summary['step'] > 0
+                 and type(summary.get(attempt_key)) is int
+                 and (summary.get('validation_loss_after') is not None
+                      or summary.get('validation_after') is not None))
+    if finalized:
+        import torch
+        state = torch.load(folder / 'checkpoint.pt', map_location='cpu', weights_only=True, mmap=True)
+        extra = state.get('extra') or {}
+        finalized = (state.get('step') == summary['step'] and extra.get('phase') == 'publish'
+                     and extra.get(attempt_key) == summary[attempt_key])
+        del state
+    if (progress < 0 or (recovery and not finalized) or (progress == 0 and not finalized)
+            or summary['checkpoint_sha256'] != prepare_sft.file_hash(folder / 'checkpoint.pt')):
         raise ValueError('Previous full run is incomplete or its checkpoint changed')
     return dict(stage=sig['stage'], architecture=arch, loop_init=sig['loop_init'],
                 **({'mtp': sig['mtp']} if 'mtp' in sig else {}),

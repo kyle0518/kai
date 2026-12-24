@@ -30,7 +30,9 @@ def seconds(raw):
 
 
 def add_options(p):
-    p.add_argument('--time-limit', type=seconds, metavar='4h', help='wall time from command startup; requires a private Hub repo')
+    p.add_argument('--time-limit', type=seconds, metavar='4h',
+                   help='wall time from command startup; terminal validation/publication may finish; '
+                        'requires a private Hub repo')
     p.add_argument('--upload-buffer', type=seconds, metavar='15m', help='reserve for saving and uploading (default: min(15m, 20%% of limit))')
     p.add_argument('--hf-repo', metavar='OWNER/PRIVATE_MODEL_REPO',
                    help='back up to this private Hugging Face model repo (overrides HF_CHECKPOINT_REPO)')
@@ -39,6 +41,10 @@ def add_options(p):
 
 
 def configure(p, args, started):
+    if getattr(args, 'finalize_only', False) and not getattr(args, 'resume', None):
+        p.error('--finalize-only requires --resume')
+    if getattr(args, 'finalize_only', False) and args.dry_run:
+        p.error('--finalize-only cannot be combined with --dry-run')
     if args.hf_repo is not None and args.no_hf_upload:
         p.error('--hf-repo and --no-hf-upload are mutually exclusive')
     if args.dry_run and any(v is not None for v in (args.time_limit, args.upload_buffer, args.hf_repo)):
@@ -69,10 +75,28 @@ def private_api(repo, *, with_info=False):
     return (api, info) if with_info else api
 
 
-def atomic_json(path, obj):
+def _fsync_directory(path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
+def atomic_json(path, obj, *, allow_nan=True):
+    payload = json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=allow_nan) + '\n'
     tmp = path.with_suffix('.json.tmp')
-    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False)+'\n', encoding='utf-8')
+    with tmp.open('w', encoding='utf-8') as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
     tmp.replace(path)
+    _fsync_directory(path.parent)
 
 
 def upload(checkpoint, repo, path_in_repo):
@@ -174,6 +198,45 @@ class Budget:
             save(out / 'checkpoint.pt')
         return _publish(out, self.repo, 'pause.json', dict(start_step=start, step=step, **self.info()),
                         stage=stage, uploaded_status='paused_uploaded', elapsed=self.elapsed)
+
+
+def finalization_mode(args, cursor, at_stop):
+    """Classify a terminal resume without risking duplicate publication or new updates.
+
+    Phases are ``train``, ``finalize``, ``publish`` and ``no_updates``. Legacy
+    checkpoints have no phase and require an explicit choice because a Hub download
+    does not include the local pause/summary receipts that could disambiguate them.
+    """
+    requested = getattr(args, 'finalize_only', False)
+    resume = getattr(args, 'resume', None)
+    if resume is None:
+        if requested:
+            raise ValueError('--finalize-only requires --resume')
+        return False
+    if not at_stop:
+        if requested:
+            raise ValueError('--finalize-only requires a checkpoint at the current epoch/step limit')
+        return False
+
+    source = Path(resume).parent
+    if (source / 'summary.json').is_file():
+        raise ValueError('Nothing to resume: the source run already has summary.json; '
+                         'increase --epochs or --max-steps to continue training')
+    phase = cursor.get('phase')
+    if phase not in (None, 'train', 'finalize', 'publish', 'no_updates'):
+        raise ValueError(f'Invalid checkpoint finalization phase: {phase!r}')
+    if phase == 'train':
+        raise ValueError('Checkpoint is not terminal; increase --epochs or --max-steps to continue training')
+    if phase == 'no_updates':
+        raise ValueError('Checkpoint has no successful optimizer updates to publish; '
+                         'fix the data or increase --epochs or --max-steps')
+    if requested or phase == 'finalize':
+        return True
+    if phase == 'publish':
+        raise ValueError('Checkpoint is ready for publication but its source summary is missing; '
+                         'use --finalize-only only to repair that crash window without new updates')
+    raise ValueError('Nothing to resume: increase --epochs or --max-steps, or use --finalize-only '
+                     'to finish a terminal paused run without new updates')
 
 
 def retry(argv):

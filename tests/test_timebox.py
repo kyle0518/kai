@@ -29,6 +29,105 @@ class Hub:
         return [SimpleNamespace(path=paths[0], size=self.source.stat().st_size)]
 
 
+class FinalizationModeTests(unittest.TestCase):
+    def test_phase_markers_legacy_and_no_update_guards(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            checkpoint = root / 'checkpoint.pt'
+            checkpoint.write_bytes(b'checkpoint')
+
+            def args(finalize=False):
+                return SimpleNamespace(resume=checkpoint, finalize_only=finalize)
+
+            self.assertTrue(timebox.finalization_mode(args(), {'phase': 'finalize'}, True))
+            with self.assertRaisesRegex(ValueError, 'ready for publication'):
+                timebox.finalization_mode(args(), {'phase': 'publish'}, True)
+            self.assertTrue(timebox.finalization_mode(args(True), {'phase': 'publish'}, True))
+            for flag in (False, True):
+                with self.assertRaisesRegex(ValueError, 'no successful optimizer updates'):
+                    timebox.finalization_mode(args(flag), {'phase': 'no_updates'}, True)
+            with self.assertRaisesRegex(ValueError, 'not terminal'):
+                timebox.finalization_mode(args(), {'phase': 'train'}, True)
+            with self.assertRaisesRegex(ValueError, '--finalize-only'):
+                timebox.finalization_mode(args(), {}, True)
+            self.assertTrue(timebox.finalization_mode(args(True), {}, True))
+
+            # A larger horizon remains a normal extension even beside an old summary.
+            (root / 'summary.json').write_text('{}\n', encoding='utf-8')
+            self.assertFalse(timebox.finalization_mode(args(), {'phase': 'publish'}, False))
+            with self.assertRaisesRegex(ValueError, 'already has summary.json'):
+                timebox.finalization_mode(args(), {'phase': 'finalize'}, True)
+
+    def test_summary_write_is_atomic_and_recovers_after_crash(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            summary = root / 'summary.json'
+            checkpoint = root / 'checkpoint.pt'
+            checkpoint.write_bytes(b'checkpoint')
+            with (patch.object(timebox.os, 'fsync', side_effect=RuntimeError('crash before rename')),
+                  self.assertRaisesRegex(RuntimeError, 'crash before rename')):
+                train.write_json(summary, {'step': 1})
+            self.assertFalse(summary.exists())
+            args = SimpleNamespace(resume=checkpoint, finalize_only=True)
+            self.assertTrue(timebox.finalization_mode(args, {'phase': 'publish'}, True))
+            train.write_json(summary, {'step': 1})
+            self.assertEqual(json.loads(summary.read_text(encoding='utf-8')), {'step': 1})
+
+    def test_finalize_recovery_hash_bridge_matches_real_stage_signature_shapes(self):
+        from training import data_cache_compat as compat
+        from training.prepare_sft import file_hash
+
+        root = Path(__file__).resolve().parents[1]
+        for name, (_, new) in compat.FINALIZE_RECOVERY.items():
+            self.assertEqual(file_hash(root / 'training' / name), new, name)
+
+        for stage, names in (('sft', ('train.py', 'full.py')),
+                             ('rl', ('rl.py', 'full.py', 'sft.py'))):
+            with self.subTest(stage=stage):
+                sources = {name: 'unchanged-' + name for name in names}
+                for name, (_, new) in compat.FINALIZE_RECOVERY.items():
+                    if name in sources:
+                        sources[name] = new
+                current = dict(stage=stage, seed=42, source_sha256=sources)
+                previous = dict(current, source_sha256=dict(sources))
+                for name, (old, _) in compat.FINALIZE_RECOVERY.items():
+                    if name in previous['source_sha256']:
+                        previous['source_sha256'][name] = old
+                self.assertIsNotNone(compat.before_finalize_recovery(current))
+                self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+
+                changed_data = dict(previous, seed=43)
+                self.assertFalse(compat.pre_cpt_tokens_match(changed_data, current))
+                changed_source = dict(previous, source_sha256=dict(previous['source_sha256']))
+                changed_source['source_sha256']['qwen.py'] = 'unexpected'
+                self.assertFalse(compat.pre_cpt_tokens_match(changed_source, current))
+
+    def test_finalize_bridge_connects_immediate_rebased_parents(self):
+        from training import data_cache_compat as compat
+
+        names = set(compat.FINALIZE_RECOVERY) | set(compat.REBASE_UPSTREAM_PARENT)
+        sources = {name: (compat.FINALIZE_RECOVERY[name][1] if name in compat.FINALIZE_RECOVERY
+                          else compat.REBASE_UPSTREAM_PARENT[name][1]) for name in names}
+        current = dict(stage='cpt', data='same-prepared-data', seed=42, source_sha256=sources)
+        base = dict(current, source_sha256=dict(sources))
+        for name, (old, _) in compat.FINALIZE_RECOVERY.items():
+            if name in base['source_sha256']:
+                base['source_sha256'][name] = old
+        self.assertTrue(compat.pre_cpt_tokens_match(base, current))
+
+        loop = dict(base, source_sha256=dict(base['source_sha256']))
+        loop['source_sha256']['train.py'] = compat.REBASE_LOOP_PARENT['train.py'][0]
+        self.assertTrue(compat.pre_cpt_tokens_match(loop, current))
+
+        upstream = dict(base, source_sha256=dict(base['source_sha256']))
+        for name, (old, _) in compat.REBASE_UPSTREAM_PARENT.items():
+            if name in upstream['source_sha256']:
+                upstream['source_sha256'][name] = old
+        self.assertTrue(compat.pre_cpt_tokens_match(upstream, current))
+        self.assertFalse(compat.pre_cpt_tokens_match(dict(upstream, seed=43), current))
+        self.assertFalse(compat.pre_cpt_tokens_match(dict(upstream, data='different-data'), current))
+
+
 class BudgetTests(unittest.TestCase):
     def assert_stage_path(self, path, stage):
         self.assertRegex(path, rf'^kai-checkpoints/{stage}/latest/{stage}-checkpoint\.pt$')
@@ -326,6 +425,382 @@ class BudgetTests(unittest.TestCase):
             self.assertFalse((root/'no-signal/backup.json').exists())
             self.assertEqual(json.loads((root/'no-signal/summary.json').read_text())['status'],'no_signal')
 
+    @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'needs training dependencies')
+    def test_terminal_budget_and_finalize_only_full_recovery(self):
+        import math
+        import shutil
+        import torch
+        from training import full, lineage, prepare_sft, qwen
+        from .test_sft import tiny_model
+
+        with TemporaryDirectory() as td, ExitStack() as stack:
+            root = Path(td)
+            tiny_model(root / 'tiny')
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(patch.dict(os.environ, HF_HUB_OFFLINE='1', KAI_LOG_FORMAT='json'))
+            os.environ.pop('HF_CHECKPOINT_REPO', None)
+            cli.main(['prepare', 'sft', '--output', str(root / 'split')])
+            base = ['train', 'sft', '--device', 'cpu', '--model', str(root / 'tiny'),
+                    '--data', str(root / 'split'), '--gradient-accumulation', '1']
+            hub = Hub()
+            now = [1000.]
+            stack.enter_context(patch.object(timebox, 'private_api', return_value=hub))
+            stack.enter_context(patch.object(timebox, 'monotonic', side_effect=lambda: now[0]))
+            real_update = train.update
+
+            def expire_after_update(*args, **kwargs):
+                result = real_update(*args, **kwargs)
+                now[0] = 1093.
+                return result
+
+            with patch.object(train, 'update', side_effect=expire_after_update):
+                result = cli.main([*base, '--max-steps', '1', '--output', str(root / 'terminal'),
+                                   '--time-limit', '100s', '--upload-buffer', '10s',
+                                   '--hf-repo', 'org/private'], started=1000.)
+            self.assertEqual(result['step'], 1)
+            self.assertTrue((root / 'terminal/summary.json').is_file())
+            self.assertFalse((root / 'terminal/pause.json').exists())
+            self.assertEqual(json.loads((root / 'terminal/backup.json').read_text())['status'],
+                             'completed_uploaded')
+
+            # A terminal all-skipped attempt is an error, never a successful pause/upload.
+            def fail_expired_update(*args, **kwargs):
+                now[0] = 1093.
+                raise train.NonFiniteLoss('injected terminal bad batch')
+
+            uploads = len(hub.calls)
+            now[0] = 1000.
+            with (patch.object(train, 'update', side_effect=fail_expired_update),
+                  self.assertRaisesRegex(RuntimeError, 'No successful optimizer updates')):
+                cli.main([*base, '--epochs', '1', '--batch-size', '100', '--skip-bad-batch',
+                          '--output', str(root / 'no-updates'), '--time-limit', '100s',
+                          '--upload-buffer', '10s', '--hf-repo', 'org/private'], started=1000.)
+            self.assertEqual(len(hub.calls), uploads)
+            self.assertFalse((root / 'no-updates/summary.json').exists())
+            self.assertFalse((root / 'no-updates/pause.json').exists())
+            self.assertFalse((root / 'no-updates/backup.json').exists())
+            self.assertTrue((root / 'no-updates/failure.json').is_file())
+            state = torch.load(root / 'no-updates/checkpoint.pt', weights_only=True, map_location='cpu')
+            self.assertEqual(state['extra']['phase'], 'no_updates')
+            now[0] = 1000.
+
+            # Interrupt final validation after the terminal, unpublished checkpoint is durable.
+            real_validate = train.validate
+            validation_calls = [0]
+            def interrupt_final_validation(*args, **kwargs):
+                validation_calls[0] += 1
+                if validation_calls[0] == 2:
+                    raise RuntimeError('final validation interrupted')
+                return real_validate(*args, **kwargs)
+
+            interrupted = root / 'interrupted'
+            with (patch.object(train, 'validate', side_effect=interrupt_final_validation),
+                  self.assertRaisesRegex(RuntimeError, 'final validation interrupted')):
+                cli.main([*base, '--max-steps', '1', '--output', str(interrupted)])
+            self.assertFalse((interrupted / 'summary.json').exists())
+            state = torch.load(interrupted / 'checkpoint.pt', weights_only=True, map_location='cpu')
+            self.assertEqual((state['step'], state['extra']['attempt']), (1, 1))
+            self.assertEqual(state['extra']['phase'], 'finalize')
+            source_state = state
+            source_bytes = (interrupted / 'checkpoint.pt').read_bytes()
+
+            # A marked terminal checkpoint resumes directly into finalization: one validation,
+            # no initial validation and no optimizer update.
+            recovered = root / 'recovered'
+            with (patch.object(train, 'update', side_effect=AssertionError('unexpected update')),
+                  patch.object(train, 'validate', side_effect=real_validate) as validated):
+                recovered_summary = cli.main([*base, '--max-steps', '1', '--output', str(recovered),
+                                              '--resume', str(interrupted / 'checkpoint.pt'),
+                                              '--hf-repo', 'org/private'])
+            self.assertEqual(validated.call_count, 1)
+            self.assertTrue(recovered_summary['finalize_only'])
+            self.assertTrue(recovered_summary['training_complete'])
+            self.assertEqual((recovered_summary['start_step'], recovered_summary['step']), (1, 1))
+            self.assertEqual(recovered_summary['supervised_tokens_this_run'], 0)
+            self.assertIsNone(recovered_summary['validation_loss_before'])
+            self.assertTrue(math.isfinite(recovered_summary['validation_loss_after']))
+            recovered_state = torch.load(recovered / 'checkpoint.pt', weights_only=True, map_location='cpu')
+            self.assertEqual(recovered_state['extra']['phase'], 'publish')
+            torch.testing.assert_close(recovered_state['full'], source_state['full'], rtol=0, atol=0)
+            torch.testing.assert_close(recovered_state['optimizer'], source_state['optimizer'], rtol=0, atol=0)
+            self.assertEqual(recovered_state['scaler'], source_state['scaler'])
+            self.assertEqual((interrupted / 'checkpoint.pt').read_bytes(), source_bytes)
+            self.assertFalse((interrupted / 'summary.json').exists())
+            tok = qwen.load_tokenizer(str(root / 'tiny'))
+            parent = full.inspect(recovered, 'qat', str(root / 'tiny'), None, tok,
+                                  lineage.snapshot(str(root / 'tiny')))
+            self.assertEqual(parent['step'], 1)
+            state = torch.load(recovered / 'checkpoint.pt', weights_only=True, map_location='cpu')
+            state['extra']['phase'] = 'no_updates'
+            torch.save(state, recovered / 'checkpoint.pt')
+            tampered = json.loads((recovered / 'summary.json').read_text(encoding='utf-8'))
+            tampered['checkpoint_sha256'] = prepare_sft.file_hash(recovered / 'checkpoint.pt')
+            train.write_json(recovered / 'summary.json', tampered)
+            with self.assertRaisesRegex(ValueError, 'incomplete'):
+                full.inspect(recovered, 'qat', str(root / 'tiny'), None, tok,
+                             lineage.snapshot(str(root / 'tiny')))
+
+            # The explicit flag is rejected when updates remain.
+            with self.assertRaisesRegex(ValueError, 'current epoch/step limit'):
+                cli.main([*base, '--max-steps', '2', '--finalize-only', '--output', str(root / 'invalid'),
+                          '--resume', str(interrupted / 'checkpoint.pt')])
+
+            # A crash after the publish-phase checkpoint but before summary.json is
+            # explicitly recoverable, never automatically published twice.
+            real_write_json = train.write_json
+            def crash_summary(path, obj):
+                if path.name == 'summary.json':
+                    raise RuntimeError('summary write interrupted')
+                return real_write_json(path, obj)
+
+            publish_crash = root / 'publish-crash'
+            with (patch.object(train, 'write_json', side_effect=crash_summary),
+                  self.assertRaisesRegex(RuntimeError, 'summary write interrupted')):
+                cli.main([*base, '--max-steps', '1', '--output', str(publish_crash)])
+            state = torch.load(publish_crash / 'checkpoint.pt', weights_only=True, map_location='cpu')
+            self.assertEqual(state['extra']['phase'], 'publish')
+            with self.assertRaisesRegex(ValueError, 'ready for publication'):
+                cli.main([*base, '--max-steps', '1', '--output', str(root / 'publish-auto'),
+                          '--resume', str(publish_crash / 'checkpoint.pt')])
+            with patch.object(train, 'update', side_effect=AssertionError('unexpected update')):
+                publish_summary = cli.main([*base, '--max-steps', '1', '--finalize-only',
+                                            '--output', str(root / 'publish-recovered'),
+                                            '--resume', str(publish_crash / 'checkpoint.pt')])
+            self.assertTrue(publish_summary['finalize_only'])
+
+            # Legacy checkpoints have no phase markers and therefore require an explicit choice.
+            legacy = root / 'legacy'
+            legacy.mkdir()
+            shutil.copyfile(interrupted / 'run.json', legacy / 'run.json')
+            state = torch.load(interrupted / 'checkpoint.pt', weights_only=True, map_location='cpu')
+            state['extra'] = {k: v for k, v in state['extra'].items()
+                              if k not in ('phase', 'attempt')}
+            torch.save(state, legacy / 'checkpoint.pt')
+            with self.assertRaisesRegex(ValueError, '--finalize-only'):
+                cli.main([*base, '--max-steps', '1', '--output', str(root / 'legacy-auto'),
+                          '--resume', str(legacy / 'checkpoint.pt')])
+            with patch.object(train, 'update', side_effect=AssertionError('unexpected update')):
+                legacy_summary = cli.main([*base, '--max-steps', '1', '--finalize-only',
+                                           '--output', str(root / 'legacy-recovered'),
+                                           '--resume', str(legacy / 'checkpoint.pt'),
+                                           '--hf-repo', 'org/private'])
+            self.assertTrue(legacy_summary['finalize_only'])
+            self.assertEqual(legacy_summary['step'], 1)
+
+            # Every full-training stage uses the same zero-update recovery path.
+            cli.main(['prepare', 'cpt', '--smoke', '--output', str(root / 'cpt')])
+            stage_bases = {
+                'cpt': ['train', 'cpt', '--device', 'cpu', '--model', str(root / 'tiny'),
+                        '--data', str(root / 'cpt'), '--max-length', '32',
+                        '--gradient-accumulation', '1', '--max-steps', '1'],
+                'qat': ['train', 'qat', '--device', 'cpu', '--model', str(root / 'tiny'),
+                        '--data', str(root / 'split'), '--init-full', str(root / 'terminal'),
+                        '--gradient-accumulation', '1', '--max-steps', '1'],
+            }
+            for stage, stage_base in stage_bases.items():
+                with self.subTest(stage=stage):
+                    validation_calls[0] = 0
+                    stage_interrupted = root / f'{stage}-interrupted'
+                    with (patch.object(train, 'validate', side_effect=interrupt_final_validation),
+                          self.assertRaisesRegex(RuntimeError, 'final validation interrupted')):
+                        cli.main([*stage_base, '--output', str(stage_interrupted)])
+                    stage_state = torch.load(stage_interrupted / 'checkpoint.pt', weights_only=True,
+                                             map_location='cpu')
+                    self.assertEqual(stage_state['extra']['phase'], 'finalize')
+                    with patch.object(train, 'update', side_effect=AssertionError('unexpected update')):
+                        stage_summary = cli.main([
+                            *stage_base, '--output', str(root / f'{stage}-recovered'), '--resume',
+                            str(stage_interrupted / 'checkpoint.pt'),
+                        ])
+                    self.assertTrue(stage_summary['finalize_only'])
+                    self.assertEqual(stage_summary['step'], 1)
+                    recovered_state = torch.load(root / f'{stage}-recovered' / 'checkpoint.pt',
+                                                 weights_only=True, map_location='cpu')
+                    self.assertEqual(recovered_state['extra']['phase'], 'publish')
+                    self.assertEqual(recovered_state['signature']['stage'], stage)
+                    if stage == 'qat':
+                        self.assertIn('quantization', recovered_state['signature'])
+
+            self.assertEqual(len(hub.calls), 3)
+
+    @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'needs training dependencies')
+    def test_terminal_budget_and_finalize_only_rl_recovery(self):
+        import shutil
+        import torch
+        from training import full, lineage, prepare_sft, prepare_stage, qwen, rl, sft
+        from .test_sft import tiny_model
+
+        with TemporaryDirectory() as td, ExitStack() as stack:
+            root = Path(td)
+            snapshot = root / 'snapshot'
+            tiny_model(snapshot)
+            tok = qwen.load_tokenizer(str(snapshot))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(patch.dict(os.environ, HF_HUB_OFFLINE='1', KAI_LOG_FORMAT='json'))
+            os.environ.pop('HF_CHECKPOINT_REPO', None)
+            source = root / 'raw.jsonl'
+            source.write_text(''.join(json.dumps(dict(prompt=q, answer='7')) + '\n'
+                                      for q in ('一週幾天？', '七是幾？', '五加二？', '四加三？')))
+            tasks = root / 'tasks'
+            prepare_stage.prepare('rl', tasks, [source])
+            split = root / 'split'
+            prepare_sft.main(['--output', str(split)])
+            parent = root / 'parent'
+            sft.main(['--model', str(snapshot), '--device', 'cpu',
+                      '--train', str(split / 'train.jsonl'), '--validation', str(split / 'validation.jsonl'),
+                      '--gradient-accumulation', '1', '--max-steps', '1', '--output', str(parent)])
+            base = ['train', 'rl', '--device', 'cpu', '--model', str(snapshot), '--data', str(tasks),
+                    '--init-full', str(parent), '--max-new-tokens', '3', '--group-size', '2', '--epochs', '2']
+            yes, no = [tok.encode(s, add_special_tokens=False) + [tok.eos_token_id] for s in '78']
+            replies = iter(())
+            def mixed(model, tokenizer, prompt, device, budget, *, sample):
+                return next(replies) if sample else yes
+
+            hub = Hub()
+            now = [1000.]
+            stack.enter_context(patch.object(timebox, 'private_api', return_value=hub))
+            stack.enter_context(patch.object(timebox, 'monotonic', side_effect=lambda: now[0]))
+            real_policy = rl.policy_step
+            def expire_after_policy(*args, **kwargs):
+                result = real_policy(*args, **kwargs)
+                now[0] = 1093.
+                return result
+
+            replies = iter([no, no] + [yes, no] * 8)
+            with (patch.object(rl, 'rollout', side_effect=mixed),
+                  patch.object(rl, 'policy_step', side_effect=expire_after_policy)):
+                result = cli.main([*base, '--max-steps', '1', '--output', str(root / 'terminal'),
+                                   '--time-limit', '100s', '--upload-buffer', '10s',
+                                   '--hf-repo', 'org/private'], started=1000.)
+            self.assertEqual((result['step'], result['attempts']), (1, 2))
+            self.assertTrue((root / 'terminal/summary.json').is_file())
+            self.assertFalse((root / 'terminal/pause.json').exists())
+
+            uploads = len(hub.calls)
+            rollout_calls = [0]
+            def equal_reward_until_deadline(model, tokenizer, prompt, device, budget, *, sample):
+                if not sample:
+                    return yes
+                rollout_calls[0] += 1
+                if rollout_calls[0] == 6:
+                    now[0] = 1093.
+                return no
+
+            now[0] = 1000.
+            with (patch.object(rl, 'rollout', side_effect=equal_reward_until_deadline),
+                  self.assertRaisesRegex(RuntimeError, 'No mixed-reward groups')):
+                cli.main([*base, '--epochs', '1', '--max-steps', '1', '--output', str(root / 'no-signal'),
+                          '--time-limit', '100s', '--upload-buffer', '10s',
+                          '--hf-repo', 'org/private'], started=1000.)
+            self.assertEqual(len(hub.calls), uploads)
+            self.assertFalse((root / 'no-signal/pause.json').exists())
+            self.assertFalse((root / 'no-signal/backup.json').exists())
+            self.assertFalse((root / 'no-signal/checkpoint.pt').exists())
+            self.assertEqual(json.loads((root / 'no-signal/summary.json').read_text())['status'], 'no_signal')
+            now[0] = 1000.
+
+            real_evaluate = rl.evaluate
+            evaluation_calls = [0]
+            def interrupt_final_evaluation(*args, **kwargs):
+                evaluation_calls[0] += 1
+                if evaluation_calls[0] == 2:
+                    raise RuntimeError('final evaluation interrupted')
+                return real_evaluate(*args, **kwargs)
+
+            interrupted = root / 'interrupted'
+            replies = iter([no, no] + [yes, no] * 8)
+            with (patch.object(rl, 'rollout', side_effect=mixed),
+                  patch.object(rl, 'evaluate', side_effect=interrupt_final_evaluation),
+                  self.assertRaisesRegex(RuntimeError, 'final evaluation interrupted')):
+                cli.main([*base, '--max-steps', '1', '--output', str(interrupted)])
+            state = torch.load(interrupted / 'checkpoint.pt', weights_only=True, map_location='cpu')
+            self.assertEqual((state['step'], state['extra']['attempts']), (1, 2))
+            self.assertEqual(state['extra']['phase'], 'finalize')
+            source_state = state
+            source_bytes = (interrupted / 'checkpoint.pt').read_bytes()
+
+            metric = dict(n=1, exact=1., ended=1.)
+            recovered = root / 'recovered'
+            with (patch.object(rl, 'evaluate', return_value=metric) as evaluated,
+                  patch.object(rl, 'rollout', side_effect=AssertionError('unexpected rollout')),
+                  patch.object(rl, 'policy_step', side_effect=AssertionError('unexpected policy update')),
+                  patch.object(rl.wsd, 'apply', side_effect=AssertionError('unexpected schedule advance'))):
+                recovered_summary = cli.main([*base, '--max-steps', '1', '--output', str(recovered),
+                                              '--resume', str(interrupted / 'checkpoint.pt'),
+                                              '--hf-repo', 'org/private'])
+            self.assertEqual(evaluated.call_count, 1)
+            self.assertTrue(recovered_summary['finalize_only'])
+            self.assertEqual((recovered_summary['start_step'], recovered_summary['step']), (1, 1))
+            self.assertEqual(recovered_summary['attempts'], 2)
+            self.assertEqual(recovered_summary['policy_tokens_this_run'], 0)
+            self.assertIsNone(recovered_summary['validation_before'])
+            self.assertEqual(recovered_summary['validation_after'], metric)
+            recovered_state = torch.load(recovered / 'checkpoint.pt', weights_only=True, map_location='cpu')
+            self.assertEqual(recovered_state['extra']['phase'], 'publish')
+            torch.testing.assert_close(recovered_state['full'], source_state['full'], rtol=0, atol=0)
+            torch.testing.assert_close(recovered_state['optimizer'], source_state['optimizer'], rtol=0, atol=0)
+            self.assertEqual(recovered_state['scaler'], source_state['scaler'])
+            self.assertEqual((interrupted / 'checkpoint.pt').read_bytes(), source_bytes)
+            self.assertFalse((interrupted / 'summary.json').exists())
+            parent_info = full.inspect(recovered, 'qat', str(snapshot), None, tok,
+                                       lineage.snapshot(str(snapshot)))
+            self.assertEqual(parent_info['step'], 1)
+
+            # RL has the same explicit publish-phase crash recovery path.
+            real_write_json = rl.sft.write_json
+            def crash_rl_summary(path, obj):
+                if path.name == 'summary.json':
+                    raise RuntimeError('RL summary write interrupted')
+                return real_write_json(path, obj)
+
+            publish_crash = root / 'publish-crash'
+            replies = iter([no, no] + [yes, no] * 8)
+            with (patch.object(rl, 'rollout', side_effect=mixed),
+                  patch.object(rl.sft, 'write_json', side_effect=crash_rl_summary),
+                  self.assertRaisesRegex(RuntimeError, 'RL summary write interrupted')):
+                cli.main([*base, '--max-steps', '1', '--output', str(publish_crash)])
+            state = torch.load(publish_crash / 'checkpoint.pt', weights_only=True, map_location='cpu')
+            self.assertEqual(state['extra']['phase'], 'publish')
+            with self.assertRaisesRegex(ValueError, 'ready for publication'):
+                cli.main([*base, '--max-steps', '1', '--output', str(root / 'publish-auto'),
+                          '--resume', str(publish_crash / 'checkpoint.pt')])
+            with (patch.object(rl, 'evaluate', return_value=metric),
+                  patch.object(rl, 'rollout', side_effect=AssertionError('unexpected rollout')),
+                  patch.object(rl, 'policy_step', side_effect=AssertionError('unexpected policy update'))):
+                publish_summary = cli.main([*base, '--max-steps', '1', '--finalize-only',
+                                            '--output', str(root / 'publish-recovered'),
+                                            '--resume', str(publish_crash / 'checkpoint.pt')])
+            self.assertTrue(publish_summary['finalize_only'])
+            self.assertEqual(publish_summary['attempts'], 2)
+
+            # Legacy RL is recoverable only when its independent attempts cursor survives.
+            legacy = root / 'legacy'
+            legacy.mkdir()
+            shutil.copyfile(interrupted / 'run.json', legacy / 'run.json')
+            state = torch.load(interrupted / 'checkpoint.pt', weights_only=True, map_location='cpu')
+            state['extra'].pop('phase')
+            torch.save(state, legacy / 'checkpoint.pt')
+            with self.assertRaisesRegex(ValueError, '--finalize-only'):
+                cli.main([*base, '--max-steps', '1', '--output', str(root / 'legacy-auto'),
+                          '--resume', str(legacy / 'checkpoint.pt')])
+            with (patch.object(rl, 'evaluate', return_value=metric),
+                  patch.object(rl, 'rollout', side_effect=AssertionError('unexpected rollout')),
+                  patch.object(rl, 'policy_step', side_effect=AssertionError('unexpected policy update'))):
+                legacy_summary = cli.main([*base, '--max-steps', '1', '--finalize-only',
+                                           '--output', str(root / 'legacy-recovered'),
+                                           '--resume', str(legacy / 'checkpoint.pt')])
+            self.assertTrue(legacy_summary['finalize_only'])
+            self.assertEqual(legacy_summary['attempts'], 2)
+
+            state = torch.load(legacy / 'checkpoint.pt', weights_only=True, map_location='cpu')
+            state['extra'].pop('attempts')
+            torch.save(state, legacy / 'checkpoint.pt')
+            with self.assertRaisesRegex(ValueError, 'no attempts cursor'):
+                cli.main([*base, '--max-steps', '1', '--finalize-only',
+                          '--output', str(root / 'legacy-no-cursor'),
+                          '--resume', str(legacy / 'checkpoint.pt')])
+            self.assertEqual(len(hub.calls), 2)
+
     @unittest.skipUnless(os.environ.get('GITHUB_ACTIONS') == 'true', 'requires a runner allowing Gloo sockets')
     def test_real_ddp_only_rank_zero_uploads_at_pause_or_completion(self):
         from .test_sft import tiny_model
@@ -360,15 +835,18 @@ class BudgetTests(unittest.TestCase):
                 train.update = clocked
                 train.main(sys.argv[1:], stage='sft')
             """))
-            for name, budget, receipt_file, status, step in (
+            for name, budget, receipt_file, status, step, max_steps, completed in (
                     ('paused', ['--time-limit','100','--upload-buffer','10'],
-                     'pause.json', 'paused_uploaded', 1),
-                    ('completed', [], 'backup.json', 'completed_uploaded', 2)):
+                     'pause.json', 'paused_uploaded', 1, 2, False),
+                    ('completed', [], 'backup.json', 'completed_uploaded', 2, 2, True),
+                    ('terminal-budget', ['--time-limit','100','--upload-buffer','10'],
+                     'backup.json', 'completed_uploaded', 1, 1, True)):
                 with self.subTest(name=name):
                     proc = subprocess.run([sys.executable, '-m', 'torch.distributed.run',
                         '--standalone', '--nproc-per-node=2', str(worker), '--ddp', '--device', 'cpu',
                         '--model', 'tiny', '--data', 'data', '--output', name, *budget,
-                        '--hf-repo','org/private', '--gradient-accumulation','1', '--max-steps','2'],
+                        '--hf-repo','org/private', '--gradient-accumulation','1',
+                        '--max-steps',str(max_steps)],
                         cwd=root, env={**os.environ, 'HF_HUB_OFFLINE':'1', 'OMP_NUM_THREADS':'1',
                                        'PYTHONPATH':str(Path(__file__).resolve().parents[1])},
                         capture_output=True, text=True, timeout=180)
@@ -377,7 +855,7 @@ class BudgetTests(unittest.TestCase):
                     receipt = json.loads((root/name/receipt_file).read_text())
                     self.assertEqual((receipt['status'],receipt['step'],receipt['stage']),(status,step,'sft'))
                     self.assert_stage_path(receipt['remote']['path'], 'sft')
-                    self.assertEqual((root/name/'summary.json').exists(), name=='completed')
+                    self.assertEqual((root/name/'summary.json').exists(), completed)
 
 
 if __name__=='__main__':
