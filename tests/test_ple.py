@@ -99,6 +99,26 @@ class PLETests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'requires eval mode'):
                         model(ids, use_cache=True)
 
+    def test_dense_defaults_and_wide_core_interior_readers(self):
+        for depth, width, expected in ((24, 8, (0, 8, 16)), (32, 8, (0, 12, 20)),
+                                       (64, 8, (0, 28, 36)), (32, 16, (0, 8, 24))):
+            with self.subTest(depth=depth, width=width):
+                self.assertEqual(ple_config.layers(ple_config.default_dense_groups(depth, width)), expected)
+        # The no-width helper remains the legacy/MoE placement path.
+        self.assertEqual(ple_config.layers(ple_config.default_groups(64)), (0, 20, 44))
+
+        model = qwen.load_model(str(self.source), dtype=torch.float32).eval()
+        apply_architecture(model, 'loop', loop_layers=12)
+        index = dict(version=2, groups=[1, 2, 3, 4, 5], excluded=[0],
+                     bigram=[key(1, 2)], trigram=[key(1, 2, 3)])
+        ple.attach(model, index)
+        events = []
+        with torch.no_grad():
+            for name, reader in model.model.kai_ple.readers.items():
+                reader.register_forward_hook(lambda *_args, name=name: events.append('PLE' + name))
+            model(torch.tensor([[1, 2, 3, 4]]), use_cache=False)
+        self.assertEqual(events, ['PLE0', 'PLE4', 'PLE8', 'PLE12', 'PLE16'])
+
     def test_cached_ple_matches_nonzero_dense_and_loop_at_causal_boundaries(self):
         for variant in ('dense', 'dualloop'):
             with self.subTest(variant=variant), torch.no_grad():

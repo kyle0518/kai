@@ -82,9 +82,11 @@ def attach(model, index):
     from .forward import CachelessBackbone
 
     decoder = model.model
-    if (len(decoder.layers) != 24
-            or list(decoder.config.layer_types) != (['linear_attention'] * 3 + ['full_attention']) * 6):
-        raise ValueError('PLE needs six stock Qwen3.5 hybrid groups of 3 DeltaNet + 1 full attention')
+    from .architecture_config import hybrid_depth
+
+    depth = hybrid_depth(decoder)
+    if max(settings.groups(index['groups'])) > depth // 4:
+        raise ValueError(f'PLE group exceeds the {depth // 4} groups of this backbone')
     if hasattr(decoder, 'kai_ple'):
         raise ValueError('PLE has already been attached')
     if not isinstance(decoder, CachelessBackbone):

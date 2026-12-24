@@ -15,16 +15,57 @@ VERSION = 2
 ROWS_BY_VERSION = {1: 65_536, VERSION: ROWS}
 
 
+def default_groups(depth, width=None):
+    """Return one-based PLE groups.
+
+    With no ``width`` this retains the historical nearest-thirds placement
+    used by old callers and MoE checkpoints. Fresh Dense callers pass the
+    resolved Loop width (or use :func:`default_dense_groups`) to place readers
+    at the input, thinking-core start, and thinking-core end boundaries.
+    """
+    if depth < 24 or depth % 4:
+        raise ValueError('PLE requires at least 24 layers in complete 3+1 groups')
+    if width is None:
+        count = depth // 4
+        return tuple(1 + (i * count + 1) // 3 for i in range(3))
+    from .architecture_config import loop_boundaries
+
+    return tuple(1 + layer // 4 for layer in loop_boundaries(depth, width))
+
+
+def default_dense_groups(depth, width=8, layers=None):
+    """Fresh Dense three-stage placement; saved indexes never use this helper.
+
+    If an explicit serialized interval is supplied, its actual boundaries are
+    used rather than recentering a noncanonical but valid saved layout.
+    """
+    if layers is not None:
+        from .architecture_config import cores_from_layers
+
+        cores = cores_from_layers(layers, depth)
+        selected = [layer for core in cores for layer in core]
+        boundaries = (0, selected[0], selected[-1] + 1)
+        return tuple(1 + layer // 4 for layer in boundaries)
+    return default_groups(depth, width)
+
+
+def default_for_model(depth, model_type=None, width=8, layers=None):
+    """Keep MoE's legacy default while giving Dense the three-stage rule."""
+    if model_type == 'qwen3_5_moe_text':
+        return default_groups(depth)
+    return default_dense_groups(depth, width, layers=layers)
+
+
 def groups(value):
     if isinstance(value, str):
         try:
             value = tuple(int(part) for part in value.split(','))
         except ValueError as error:
-            raise ValueError('PLE groups must be comma-separated integers from 1 to 6') from error
+            raise ValueError('PLE groups must be comma-separated integers from 1 to 16') from error
     if (not isinstance(value, (list, tuple)) or not value
-            or any(type(i) is not int or not 1 <= i <= 6 for i in value)
+            or any(type(i) is not int or not 1 <= i <= 16 for i in value)
             or tuple(value) != tuple(sorted(set(value)))):
-        raise ValueError('PLE groups must be distinct ascending integers from 1 to 6')
+        raise ValueError('PLE groups must be distinct ascending integers from 1 to 16')
     return tuple(value)
 
 
@@ -38,7 +79,7 @@ def add_options(parser):
     parser.add_argument('--ple', action='store_true',
                         help='add KAI exact bigram/trigram embeddings and gated PLE for full CPT/SFT')
     parser.add_argument('--ple-groups', default=None,
-                        help='one-based groups receiving PLE after the first DeltaNet (default: 1,3,5)')
+                        help='one-based groups receiving PLE after the first DeltaNet (default: automatic three-stage Dense boundaries)')
 
 
 def build(rows, tokenizer, selected):
@@ -129,7 +170,15 @@ def resolve(args, rows, tokenizer, parent, group=None):
     args.mp_pipeline = False
     if saved is not None:
         return saved
-    selected = groups(selected if selected is not None else DEFAULT_GROUPS)
+    depth = args._kai_depth
+    architecture = args.architecture_config
+    width = (len(architecture.get('layers', ()))
+             if architecture.get('architecture') == 'dualloop' else 8)
+    default = default_for_model(depth, getattr(args, '_kai_model_type', None), width,
+                                architecture.get('layers') if architecture.get('architecture') == 'dualloop' else None)
+    selected = groups(selected if selected is not None else default)
+    if max(selected) > depth // 4:
+        raise ValueError(f'PLE group exceeds the {depth // 4} groups of this backbone')
     if group is None:
         return build(rows, tokenizer, selected)
     import torch.distributed as dist

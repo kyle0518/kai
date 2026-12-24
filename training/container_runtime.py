@@ -54,15 +54,17 @@ def setup(argv):
 
 def doctor(argv):
     from .arguments import add_gdn_options
-    from .model_flags import add_loop_option
+    from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
     from .progress_style import CommandProgress
 
     p = argparse.ArgumentParser(prog='kai doctor', description='Check the actual training Python and visible GPUs.')
     add_gdn_options(p)
-    add_loop_option(p, help='also probe the Loop gate and report its fixed schedule')
+    add_loop_option(p, help='also probe the Loop gate and its configured schedule')
+    add_loop_layers_option(p)
     p.add_argument('--gdn-compile-workers', type=int, metavar='N',
                    help='CPU workers for cold Triton autotune candidates (default: all available CPUs; 1 = serial)')
     args = p.parse_args(argv)
+    check_loop_layers(p, args)
     check_python(p)
     if args.gdn_compile_workers is not None and args.gdn_compile_workers < 1:
         p.error('--gdn-compile-workers must be a positive integer')
@@ -178,7 +180,7 @@ def check_environment(args, progress):
         fail('Training import failed.', f'Training import failed: {error}. {UV_SETUP_HINT}')
     progress.finish('Training packages imported.')
     if getattr(args, 'architecture', 'dense') in ('loop', 'dualloop'):
-        print('Loop gate backward OK: L8–L11 ×2, L12–L15 ×2, 32 logical layer visits.')
+        print('Loop gate backward OK. Two central groups run twice.')
     if not hasattr(torch.optim, 'Muon'):
         print('Optional Muon unavailable in this PyTorch build; Adafactor and AdamW are available.')
     print('GPU environment checks passed. Training will recheck and select local kernels automatically. '

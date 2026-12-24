@@ -83,6 +83,6 @@ Compare the original model and the trained checkpoint using the [same prompts an
 <a id="loop"></a>
 ## Dense and Loop
 
-Omit `--loop` for the stock control or pass it for the two independent repeated groups. Use `--init-full` to transfer weights into SFT. See [Loop training and speed](dual-loop.md) and [Gated Residual, PLE and MTP comparisons](architecture-lab.md).
+Omit `--loop` for the stock control or pass it for the two independent repeated cores (8 layers by default; adjust a fresh run with `--loop-layers N`). Use `--init-full` to transfer weights into SFT; same-type transfer inherits the saved interval, and an explicit conflicting width is rejected. See [Loop training and speed](dual-loop.md) and [Gated Residual, PLE and MTP comparisons](architecture-lab.md).
 
 **Further reading:** [Roadmap](../ROADMAP.en.md). Use only material you created or are authorized to train on. Do not commit private texts, weights or credentials.

@@ -151,10 +151,12 @@ KAI adds four optional improvements to the Qwen3.5 text backbone. Add the flags 
 
 | Improvement | What it does | Flag |
 | --- | --- | --- |
-| <a id="ple"></a>[N-gram PLE](docs/architecture-lab.md#n-gram-ple-placement) | Uses shared two- and three-token lookups to add local phrase information after groups 1, 3, and 5 by default. | `--ple` |
+| <a id="ple"></a>[N-gram PLE](docs/architecture-lab.md#n-gram-ple-placement) | Uses shared two- and three-token lookups at the input, thinking-core start, and thinking-core end boundaries. | `--ple` |
 | <a id="gated-residual"></a>[Gated Residual](docs/architecture-lab.md) | Gives the DeltaNet/Attention and MLP branches separate gates to control how much each writes back to the backbone. | `--gated-residual` |
-| <a id="loop"></a>[Loop Transformer](docs/dual-loop.md) | Runs groups 3 and 4 one extra time each with shared weights. Each group has its own gate for the second pass. | `--loop` |
+| <a id="loop"></a>[Loop Transformer](docs/dual-loop.md) | Runs two central cores one extra time each with shared weights and independent second-pass gates. | `--loop`; optional `--loop-layers N` |
 | [MTP](docs/mtp.md) | Trains the model to predict later tokens as well as the next token. It does not enable speculative decoding. | `--mtp` |
+
+Loop defaults to an 8-layer central core and adapts its position to the model config (24, 32, and 64 layers are supported). `--loop-layers N` changes a fresh run's width in complete four-layer groups; execution remains A→A→B→B with two gates and uses D+N visits/cache slots. Fresh Dense PLE follows the resulting three segment boundaries. Resume and evaluation restore the exact saved interval and PLE index rather than applying new defaults.
 
 **Measure training cost.** Compare stock Dense with the selected features on the same base model. Drop any flag to leave that feature off.
 

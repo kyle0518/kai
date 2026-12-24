@@ -2,7 +2,7 @@
 
 [首頁](../README.zh-TW.md) · [English](multi-gpu.md) · **繁體中文**
 
-[Loop](dual-loop.zh-TW.md) 讓每個四層核心和閘門留在同一張卡，支援專用分階段流水線。用 `kai bench-train` 在同一台機器比較序列 MP。
+[Loop](dual-loop.zh-TW.md) 讓每個可變長度核心和閘門留在同一張卡，支援專用分階段流水線。用 `kai bench-train` 在同一台機器比較序列 MP；比較兩邊請使用相同的 `--loop-layers N`。
 
 
 KAI 預設只用第一張可見 GPU。就算環境看得到兩張或更多，也不會自動拆模型或開啟 DDP。用 `CUDA_VISIBLE_DEVICES` 挑卡，用下列參數選訓練模式。
@@ -27,7 +27,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
   --parallelism ddp --nproc 2 --gradient-accumulation 8
 ```
 
-- 分層和 DDP 不能同時用。Loop 的兩個四層核心各自留在同一張卡，切分點在核心以外。自行用 `torchrun --standalone --nproc-per-node=2 ./kai train cpt --parallelism ddp …` 時不加 `--nproc`；若另指定 Hub 版本，請傳完整 commit SHA。
+- 分層和 DDP 不能同時用。Loop 的兩個可變長度核心各自留在同一張卡，切分點在核心以外。自行用 `torchrun --standalone --nproc-per-node=2 ./kai train cpt --parallelism ddp …` 時不加 `--nproc`；若另指定 Hub 版本，請傳完整 commit SHA。
 - DDP 的每次更新批次是卡數 × 每卡 batch × 累積步數。上面用 2 卡各累積 8 次，對齊單卡累積 16 次。
 - 在 `run.json` 中，分層記錄為 `signature.placement=cuda-two-gpu-layer-split-v1`；DDP 記錄 `hardware.backend=nccl` 和 `signature.world_size`。`metrics.jsonl` 有每卡峰值；只有 rank 0 存 checkpoint。要精確續跑，保留原本的訓練模式和卡數。
 

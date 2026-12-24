@@ -21,9 +21,15 @@ def compose_model(base, settings, *, ple_index=None, mtp_setup=None):
     return base
 
 
-def apply_architecture(base, architecture='dense', layers=None, repeats=None, experts=None, *, gated_residual=False):
-    """Apply a research architecture to a freshly loaded stock Qwen3.5 causal LM."""
-    settings = architecture_settings(architecture, layers, repeats, experts, gated_residual=gated_residual)
+def apply_architecture(base, architecture='dense', layers=None, repeats=None, experts=None, *,
+                       gated_residual=False, loop_layers=None):
+    """Apply a research architecture to a freshly loaded stock Qwen3.5 causal LM.
+
+    ``layers`` is the serialized, authoritative interval when restoring a
+    checkpoint. ``loop_layers`` is only a fresh-layout input.
+    """
+    settings = architecture_settings(architecture, layers, repeats, experts, gated_residual=gated_residual,
+                                     depth=len(base.model.layers), loop_layers=loop_layers)
     if hasattr(base, '_kai_architecture'):
         raise ValueError('Architecture already applied; load a fresh stock base')
     architecture = settings['architecture']
@@ -41,7 +47,7 @@ def apply_architecture(base, architecture='dense', layers=None, repeats=None, ex
         raise ValueError(f'architecture layer {layers[-1]} outside {len(decoder.layers)} decoder layers')
     from .dual_loop import DualLoopBackbone
 
-    base.model = DualLoopBackbone(decoder)
+    base.model = DualLoopBackbone(decoder, layers=layers)
     base.config.use_cache = False
     if base.generation_config is not None:
         base.generation_config.use_cache = False

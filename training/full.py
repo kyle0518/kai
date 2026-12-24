@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from . import lineage, optimizer_mix, prepare_sft, qwen
-from kai_model.architecture_config import RECURRENT, architecture_settings
+from kai_model.architecture_config import DEFAULT_LOOP_LAYERS, RECURRENT, architecture_settings
 
 # torch.optim.Adafactor uses a *relative* step size, not AdamW's absolute LR.
 LR = {'cpt': 3e-4, 'sft': 2e-4, 'rl': 2e-5, 'qat': 5e-5}
@@ -57,7 +57,7 @@ def plan(model, devices, settings, optimizer_kind='adafactor', *, mix_config=Non
     blocks = [list(layer.parameters()) for layer in layers]
     cores = tuple(getattr(model.model, 'cores', ()))
     if cores:
-        # A gate follows the device of the final layer of its four-layer core.
+        # A gate follows the device of the final layer of its variable-length core.
         for core, gate in zip(cores, model.model.loop_gates, strict=True):
             blocks[core[-1]].extend(gate.parameters())
     memory = getattr(model.model, 'kai_ple', None)
@@ -136,6 +136,33 @@ def placement_count(device, split_model=False):
     return 2
 
 
+def resolve_architecture(args, depth):
+    """Resolve a fresh width once, or validate an exact saved layout.
+
+    The non-serialized marker belongs to the runtime args, not the checkpoint
+    schema. It prevents a second construction pass from recentering saved
+    layers while still letting legacy synthetic callers learn model depth.
+    """
+    settings = args.architecture_config
+    if settings['architecture'] not in RECURRENT:
+        return settings
+    if getattr(args, '_kai_architecture_resolved', False) or getattr(args, 'resume', None):
+        # Even a direct full.create(resume=...) caller must not recenter a
+        # checkpoint's interval before the resume signature is checked.
+        layers, width = settings['layers'], None
+    else:
+        layers = None
+        width = getattr(args, 'loop_layers', None)
+        if width is None:
+            width = len(settings.get('layers', ())) or DEFAULT_LOOP_LAYERS
+    args.architecture_config = settings = architecture_settings(
+        settings['architecture'], layers=layers, repeats=settings.get('repeats'),
+        experts=settings.get('experts'), gated_residual=settings.get('gated_residual', False),
+        depth=depth, loop_layers=width)
+    args._kai_architecture_resolved = True
+    return settings
+
+
 def create(args, dtype, device, hardware):
     import torch
     from kai_model.architecture import compose_model
@@ -147,7 +174,9 @@ def create(args, dtype, device, hardware):
                             attention_backend=getattr(args, 'attention_backend', 'eager'))
     from kai_model.mtp_config import DEFAULT_DEPTH
 
-    settings = args.architecture_config
+    # Synthetic trials may only learn the selected model's depth here. An
+    # already resolved/saved interval is validated and preserved exactly.
+    settings = resolve_architecture(args, len(model.model.layers))
     ple_index = getattr(args, '_kai_ple_index', None)
     mtp_setup = ((args.model, args.revision, args.mtp_weight, getattr(args, 'mtp_depth', DEFAULT_DEPTH))
                  if getattr(args, 'mtp', False) else None)
@@ -451,6 +480,19 @@ def resolve(args, tokenizer, snapshots):
         return None
     parent = inspect(args.init_full, args.stage, args.model, args.revision, tokenizer, snapshots)
     prior, target = parent['architecture'], args.architecture_config
+    if prior['architecture'] == target['architecture'] and prior['architecture'] in RECURRENT:
+        # Gates are tied to core boundaries even though their tensor shapes do
+        # not change. Inherit the exact saved interval when width is omitted;
+        # never silently reuse gates after an explicit width change.
+        requested = getattr(args, 'loop_layers', None)
+        saved_width = len(prior['layers'])
+        if requested is not None and requested != saved_width:
+            raise ValueError('Cannot change Loop width during stage transfer; initialize fresh gates explicitly')
+        target = args.architecture_config = architecture_settings(
+            prior['architecture'], layers=prior['layers'], repeats=prior['repeats'],
+            experts=prior['experts'], gated_residual=target.get('gated_residual', False),
+            depth=getattr(args, '_kai_depth', None))
+        args._kai_architecture_resolved = True
     if args.stage != 'sft':
         if prior != target:
             raise ValueError('Architecture mismatch with the previous full run')

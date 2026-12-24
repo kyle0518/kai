@@ -2,7 +2,7 @@
 
 [Home](../README.md) · **English** · [繁體中文](multi-gpu.zh-TW.md)
 
-[Loop](dual-loop.md) keeps each four-layer core and its gate on one device and can use a dedicated stage pipeline. Compare it with serial MP using `kai bench-train` on your GPUs.
+[Loop](dual-loop.md) keeps each variable-length core and its gate on one device and can use a dedicated stage pipeline. Compare it with serial MP using `kai bench-train` on your GPUs; use the same `--loop-layers N` on both sides of a comparison.
 
 
 KAI uses the first visible GPU by default. It does not split the model or turn on DDP merely because more GPUs are visible. Choose the devices with `CUDA_VISIBLE_DEVICES`, then choose a training mode:
@@ -27,7 +27,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
   --parallelism ddp --nproc 2 --gradient-accumulation 8
 ```
 
-- Layer splitting and DDP are mutually exclusive. Each repeated four-layer core in Loop stays on one GPU; split only outside those cores. For a custom launcher use `torchrun --standalone --nproc-per-node=2 ./kai train cpt --parallelism ddp …` without `--nproc`. Use an exact commit SHA for a custom Hub revision under torchrun.
+- Layer splitting and DDP are mutually exclusive. Each repeated variable-length core in Loop stays on one GPU; split only outside those cores. For a custom launcher use `torchrun --standalone --nproc-per-node=2 ./kai train cpt --parallelism ddp …` without `--nproc`. Use an exact commit SHA for a custom Hub revision under torchrun.
 - The DDP batch per update is GPUs × per-GPU batch × accumulation steps. The example uses two GPUs with eight accumulation steps each to match one GPU with 16.
 - In `run.json`, layer splitting records `signature.placement=cuda-two-gpu-layer-split-v1`. DDP records `hardware.backend=nccl` and `signature.world_size`; `metrics.jsonl` also reports per-GPU peaks. Only rank 0 saves checkpoints. For an exact resume, keep the same mode and number of GPUs.
 

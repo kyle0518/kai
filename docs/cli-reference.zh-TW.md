@@ -16,9 +16,10 @@
 | `--output DIR` | `runs/cpt-01` 或 `runs/sft-01` | 未指定時依序找未使用的編號。有指定就保留該路徑；若已存在，會請你換一個。 |
 | `--model MODEL` | 固定版 `Qwen/Qwen3.5-2B`（指令版） | 要從 Base 起跑可指定 `Qwen/Qwen3.5-2B-Base`，也可選其他相容的 Qwen3.5 Hub 模型或本機權重。 |
 | `--revision REF` | 內建模型沿用固定版本；其他 Hub 模型用預設分支最新 commit | 可用 Hub commit、標籤或分支覆寫；建議指令會帶入解析後的 SHA。本機權重不用填。 |
-| `--loop` | 關閉（Dense） | 規劃並產生採用 Loop 的訓練指令。 |
+| `--loop` | 關閉（Dense） | 規劃並產生採用 Loop 中間雙核心的訓練指令。 |
+| `--loop-layers N` | 搭配 `--loop` 時為 `8` | 設定全新中央寬度。N 需為 4 的倍數且至少 8，並前後保留完整組；規劃與產生的指令使用相同寬度。 |
 | `--gated-residual` | 關閉 | 在 Dense 或 Loop 使用初始化不改輸出的殘差閘門。 |
-| `--ple`／`--ple-groups 1,3,5` | 關閉／1,3,5 | 計入 N-gram 表與各組讀取器；雙卡分層只試序列 MP。 |
+| `--ple`／`--ple-groups 1,3,5` | 關閉／依深度自動選擇 | 計入 N-gram 表與各組讀取器；雙卡分層只試序列 MP。 |
 | `--optimizer {auto,adafactor,adamw,muon,lion,mix}` | `auto` | 同一配置放得下時，CPT 在原生 BF16 卡上偏好 Muon，SFT 偏好 AdamW；顯存吃緊時可選 Adafactor。指定名稱就固定。 |
 | `--optimizer-config JSON` | 內建預設配置 | 搭配 `--optimizer mix` 自訂每組優化器、weight decay、學習率。 |
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | 有原生 BF16 優先使用。沒有就先估 FP32；CPT 只有在較穩健的配置都放不下時才建議 FP16 並警告。SFT 要手動選 FP16。 |
@@ -55,7 +56,7 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | 常用參數 | 預設值 | 怎麼改 |
 | --- | --- | --- |
 | `--model MODEL` | 無；新訓練必填 | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。從 checkpoint 或上一階段接續時不必填。 |
-| `--revision REF` | 內建 Qwen 模型自動用固定 commit | `Qwen/Qwen3.5-2B-Base`、`Qwen/Qwen3.5-2B` 和本機權重不用填。要改用別的版本或另選 Hub 模型時再填。續訓沿用已記錄的版本。 |
+| `--revision REF` | 內建 Qwen 模型自動用固定 commit | 內建 Dense Qwen3.5 模型和本機權重不用填。要改用別的版本或另選 Hub 模型時再填。續訓沿用已記錄的版本。 |
 | `--resume CHECKPOINT_OR_REPO` | 不設定 | `--resume runs/cpt-01/checkpoint.pt` 或 `--resume OWNER/PRIVATE_MODEL_REPO` 用已記錄的模型版本接續**同一階段**和優化器狀態。沿用原設定。若 `--output` 已存在，這次續跑會寫入新的 `resume-NNNN/` 子目錄。 |
 | `--init-full RUN_DIR` | 不設定 | `./kai train sft … --init-full runs/cpt-01` 用 CPT 權重和原底模版本開始**新階段**，優化器重新初始化。 |
 | `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |
@@ -76,6 +77,7 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--max-bad-batch-ratio R` | `0.05` | 若包含本次的累積跳過數超過 R × max(20, 含本次的總嘗試次數)，即停止；須搭配 `--skip-bad-batch`，R 介於 (0, 1]。 |
 | `--save-every` | 每 `50` 次權重更新 | `--save-every 100` 改為每 100 次更新存一次。訓練結束仍會存。 |
 | `--loop` | 關閉（Dense） | 開啟 Loop Transformer。 |
+| `--loop-layers N` | 全新 Loop 為 `8`；續跑時繼承舊值 | 調整中央寬度（4 的倍數、至少 8）。resume 與同類型轉移省略它就保留確切的舊區間；明確指定衝突寬度會被拒絕。 |
 | `--ple` | 關閉 | 注入 N-gram 查表特徵；用 `--ple-groups` 控制注入位置。 |
 | `--gated-residual` | 關閉 | 開啟每層內的殘差閘門。 |
 | `--mtp` | 關閉 | 重用原廠 Qwen3.5 MTP block 做多步輔助預測。見 [MTP 設定](mtp.zh-TW.md)。 |

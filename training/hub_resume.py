@@ -97,6 +97,10 @@ def _defaults(path, stage, argv):
 
         if arch and arch.get('architecture') not in ARCHITECTURES:
             raise ValueError('Unsupported checkpoint architecture; this version trains Dense and Loop')
+        if arch.get('architecture') == 'dualloop' and arch.get('layers'):
+            # Make the inherited width explicit in the reconstructed Hub
+            # command; the trainer still verifies it against the checkpoint.
+            set_if_omitted('--loop-layers', len(arch['layers']))
         if arch.get('architecture') == 'dualloop' and sig.get('placement') == 'cuda-two-gpu-layer-split-v1':
             if not any(_has(argv, flag) for flag in ('--parallelism', '--split-model',
                                                     '--mp-pipeline', '--no-mp-pipeline')):

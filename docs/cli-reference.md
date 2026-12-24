@@ -16,9 +16,10 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--output DIR` | `runs/cpt-01` or `runs/sft-01` | If omitted, suggests the first free numbered directory. If supplied, uses that exact path and warns if it already exists. |
 | `--model MODEL` | Pinned `Qwen/Qwen3.5-2B` (Instruct) | Specify `Qwen/Qwen3.5-2B-Base` for the base model, another compatible Qwen3.5 Hub model, or a local snapshot. |
 | `--revision REF` | Built-ins stay pinned; other Hub models use their latest default-branch commit | A Hub commit, tag, or branch can override this. The planner prints the resolved SHA for training. Omit for local snapshots. |
-| `--loop` | Off (Dense) | Enable the two repeated groups for the plan and suggested command. |
+| `--loop` | Off (Dense) | Enable the two repeated central cores for the plan and suggested command. |
+| `--loop-layers N` | `8` with `--loop` | Set the fresh central width. N is a multiple of 4, at least 8, and leaves complete groups on both sides; the planner and emitted command use the same width. |
 | `--gated-residual` | off | Apply identity-initialized residual gates on Dense or Loop. |
-| `--ple` / `--ple-groups 1,3,5` | off / 1,3,5 | Estimate the shared N-gram tables and per-group read-outs; recommend serial MP rather than MP pipeline. |
+| `--ple` / `--ple-groups 1,3,5` | off / automatic by depth | Estimate the shared N-gram tables and per-group read-outs; recommend serial MP rather than MP pipeline. |
 | `--optimizer {auto,adafactor,adamw,muon,lion,mix}` | `auto` | Prefers Muon for CPT on native BF16 or AdamW for SFT when the same layout fits; can choose Adafactor to save memory. A named optimizer is fixed. |
 | `--optimizer-config JSON` | Built-in config | With `--optimizer mix`, set the optimizer, weight decay and learning rates per group. |
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | Use native BF16 when available. Otherwise prefer FP32; CPT can fall back to FP16 with a warning if needed to fit. For SFT, FP16 is opt-in. |
@@ -54,7 +55,7 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | Option | Default | How to change it |
 | --- | --- | --- |
 | `--model MODEL` | None; required for a fresh run | Pick a compatible Qwen3.5 Hub model or a local snapshot directory. Omit when continuing from a KAI checkpoint or a parent run. |
-| `--revision REF` | Built-in Qwen models use their pinned commit | Omit for `Qwen/Qwen3.5-2B-Base`, `Qwen/Qwen3.5-2B`, and local snapshots. Use it to override a pin or select a revision of another Hub model. Continuing runs inherit their pin. |
+| `--revision REF` | Built-in Qwen models use their pinned commit | Omit for the built-in Dense Qwen3.5 models and local snapshots. Use it to override a pin or select a revision of another Hub model. Continuing runs inherit their pin. |
 | `--resume CHECKPOINT_OR_REPO` | Unset | `--resume runs/cpt-01/checkpoint.pt` or `--resume OWNER/PRIVATE_MODEL_REPO` resumes the **same stage and optimizer state** with the recorded model version. Use the original settings. An existing `--output` directory gets a new `resume-NNNN/` child. |
 | `--init-full RUN_DIR` | Unset | `./kai train sft … --init-full runs/cpt-01` starts a **new stage** with the prior weights and recorded base revision, but a fresh optimizer. |
 | `--epochs` | `1` full pass | `--epochs 2` runs two passes. |
@@ -75,6 +76,7 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--max-bad-batch-ratio R` | `0.05` | Refuse a skip if cumulative skipped attempts including it exceed R × max(20, total attempts including it). Requires `--skip-bad-batch`; R is in (0, 1]. |
 | `--save-every` | `50` optimizer updates | `--save-every 100` writes the rolling checkpoint every 100 updates. The run still saves at the end. |
 | `--loop` | Off (Dense) | Enable Loop Transformer. |
+| `--loop-layers N` | `8` for a fresh Loop; inherited on resume | Adjust the central width (multiple of 4, minimum 8). Resume and same-type transfer omit it to keep the exact saved interval; an explicit conflicting width is rejected. |
 | `--ple` | Off | Enable N-gram gated injection; set reader sites with `--ple-groups`. |
 | `--gated-residual` | Off | Enable layer-level residual gates. |
 | `--mtp` | Off | Reuse the pretrained Qwen3.5 MTP block for sequential future-token losses. [MTP settings](mtp.md). |

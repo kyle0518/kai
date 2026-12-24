@@ -425,6 +425,7 @@ def train(args, stack):
     from . import optimizer_mix
 
     saved = None
+    resume_architecture = {}
     if args.resume:
         import torch
         from .model_flags import check_resume_switches
@@ -435,6 +436,12 @@ def train(args, stack):
             raise ValueError('--resume requires a KAI checkpoint from the same training stage')
         check_resume_switches(saved, {'architecture': args.architecture_config,
                                      'ple': getattr(args, 'ple', False), 'mtp': getattr(args, 'mtp', False)})
+        resume_architecture = saved.get('architecture') or {}
+        if resume_architecture.get('architecture') in RECURRENT:
+            saved_width = len(resume_architecture.get('layers', ()))
+            requested_width = getattr(args, 'loop_layers', None)
+            if requested_width is not None and requested_width != saved_width:
+                raise ValueError('Cannot change Loop width on resume; omit --loop-layers to inherit the checkpoint')
         mtp_config.inherit_resume_depth(args, saved)
         full.restore_lion(args, saved)
         del saved_state
@@ -478,6 +485,19 @@ def train(args, stack):
     args.model, args.revision = lineage.training_model(args, args.stage)
     tokenizer = qwen.load_tokenizer(args.model, args.revision)
     local_files = lineage.snapshot(args.model) if args.init_full or not args.dry_run else {}
+    if args.architecture_config['architecture'] in RECURRENT or getattr(args, 'ple', False):
+        config = qwen.config_for_model(args.model, args.revision)
+        args._kai_depth = config.num_hidden_layers
+        args._kai_model_type = config.model_type
+        if resume_architecture.get('architecture') in RECURRENT:
+            # Resume from the serialized interval, never from today's default.
+            args.architecture_config = architecture_settings(
+                resume_architecture['architecture'], layers=resume_architecture['layers'],
+                repeats=resume_architecture['repeats'], experts=resume_architecture['experts'],
+                gated_residual=resume_architecture.get('gated_residual', False), depth=args._kai_depth)
+            args._kai_architecture_resolved = True
+        else:
+            full.resolve_architecture(args, args._kai_depth)
     parent = full.resolve(args, tokenizer, local_files)
     settings = args.architecture_config
     if settings.get('gated_residual') and (args.stage not in ('cpt', 'sft') or args.device not in ('cpu', 'cuda')):
@@ -911,9 +931,10 @@ def main(argv=None, *, stage=None, prog=None):
                    help='with --parallelism fsdp2 on CUDA and AdamW, keep shards on host CPU')
     p.add_argument('--nproc', type=int, metavar='N',
                    help='local workers with --parallelism ddp or fsdp2 (default: 2)')
-    from .model_flags import add_loop_option
+    from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
 
     add_loop_option(p)
+    add_loop_layers_option(p)
     p.set_defaults(method='full')
     from kai_model import mtp_config, ple_config
     from kai_model.architecture_config import add_gated_residual_option
@@ -949,6 +970,7 @@ def main(argv=None, *, stage=None, prog=None):
         p.error('--max-consecutive-bad-batches must be positive')
     if args.max_bad_batch_ratio is not None and not 0 < args.max_bad_batch_ratio <= 1:
         p.error('--max-bad-batch-ratio must be in (0, 1]')
+    check_loop_layers(p, args)
     wsd.check_args(p, args)
     optimizer_mix.check_args(p, args)
     args._optimizer_explicit = args.optimizer is not None
@@ -1033,7 +1055,7 @@ def main(argv=None, *, stage=None, prog=None):
         p.error('Training sizes and learning rate must be positive and finite')
     try:
         args.architecture_config = architecture_settings(
-            args.architecture, gated_residual=args.gated_residual)
+            args.architecture, gated_residual=args.gated_residual, loop_layers=args.loop_layers)
     except ValueError as e:
         p.error(str(e))
     return run(args)

@@ -58,7 +58,7 @@ class DualLoopTests(unittest.TestCase):
         self.assertEqual(tuple(x[0] for x in shape.checkpoint_groups), expected)
         self.assertEqual(sum(p.numel() for p in m.parameters()) - count, m.config.hidden_size * 4)
         self.assertEqual(architecture_settings('dualloop')['layers'], list(range(8, 16)))
-        with self.assertRaisesRegex(ValueError, 'independent cores'):
+        with self.assertRaisesRegex(ValueError, r'two central 3\+1 groups'):
             architecture_settings('dualloop', repeats=3)
         for optimizer in ('adafactor', 'adamw', 'muon'):
             cut, _ = full.plan(m, 2, m._kai_architecture, optimizer)
@@ -110,6 +110,35 @@ class DualLoopTests(unittest.TestCase):
                                         eos_token_id=None, pad_token_id=0)
                 got = m.generate(ids, attention_mask=mask, generation_config=conf)
                 self.assertEqual(got.shape[1], ids.shape[1] + 3)
+
+    def test_custom_asymmetric_width_uses_cumulative_cache_slots(self):
+        import torch
+        from kai_model.architecture import apply_architecture
+
+        model = self.load('dense').eval()
+        apply_architecture(model, 'loop', loop_layers=12)
+        backbone = model.model
+        self.assertEqual(backbone.cores, (tuple(range(4, 8)), tuple(range(8, 16))))
+        expected = (*range(4), *range(4, 8), *range(4, 8),
+                    *range(8, 16), *range(8, 16), *range(16, 24))
+        self.assertEqual(backbone.schedule, expected)
+        ids = torch.tensor([[3, 5, 13, 34, 25, 18]])
+        with torch.no_grad():
+            backbone.loop_gates[0].bias.fill_(.25)
+            backbone.loop_gates[1].gain.fill_(.15)
+            reference = model(ids, use_cache=False).logits
+            prefill = model(ids[:, :4], use_cache=True)
+            cache = prefill.cache
+            self.assertEqual(len(cache.layers), 36)
+            # B's second visit starts at D + len(A) = 28, not D + len(B) = 32.
+            self.assertIsNot(cache.layers[28], cache.layers[8])
+            self.assertIsNot(cache.layers[35], cache.layers[15])
+            for i in range(4, ids.shape[1]):
+                out = model(ids[:, i:i+1], cache=cache, use_cache=True)
+                torch.testing.assert_close(out.logits[:, -1], reference[:, i], rtol=2e-4, atol=3e-5)
+        model.train()
+        model(ids, use_cache=False).logits.square().mean().backward()
+        self.assertTrue(all(gate.bias.grad is not None for gate in backbone.loop_gates))
 
     def test_pipeline_detached_boundary_keeps_gradients_and_update_equivalent(self):
         import torch
@@ -313,6 +342,17 @@ class DualLoopTests(unittest.TestCase):
         self.assertEqual(job_architecture(cfg), architecture_settings('dualloop'))
         self.assertEqual(architecture_args(cfg),
                          ['--loop'])
+
+    def test_kaggle_job_forwards_custom_loop_width(self):
+        from training.kaggle_job import architecture_args, normalize_settings
+
+        cfg = normalize_settings(dict(architecture='loop', loop_layers=12))
+        self.assertEqual(architecture_args(cfg), ['--loop', '--loop-layers', '12'])
+        self.assertEqual(normalize_settings(cfg), cfg)
+        resumed = normalize_settings(dict(architecture='loop', resume='/kaggle/input/prior/checkpoint.pt'))
+        self.assertIsNone(resumed['loop_layers'])
+        self.assertIsNone(resumed['architecture_layers'])
+        self.assertEqual(architecture_args(resumed), ['--loop'])
 
     def test_previous_dense_checkpoint_fingerprints_are_not_dualloop(self):
         from training.data_cache_compat import DUAL_LOOP_INTRO, pre_cpt_tokens_match

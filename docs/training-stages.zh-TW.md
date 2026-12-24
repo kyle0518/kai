@@ -82,6 +82,6 @@ D="$PWD/work"
 <a id="loop"></a>
 ## Dense 與 Loop
 
-不加 `--loop` 跑原版對照；加上它才開啟兩組獨立迴圈。下一階段以 `--init-full` 轉入權重。見 [Loop 訓練與測速](dual-loop.zh-TW.md)及 [Gated Residual、PLE、MTP 對照](architecture-lab.zh-TW.md)。
+不加 `--loop` 跑原版對照；加上它才開啟兩個獨立迴圈核心（預設共 8 層，全新訓練可用 `--loop-layers N` 調整）。下一階段以 `--init-full` 轉入權重；同類型轉移會繼承舊區間，明確指定衝突寬度則會被拒絕。見 [Loop 訓練與測速](dual-loop.zh-TW.md)及 [Gated Residual、PLE、MTP 對照](architecture-lab.zh-TW.md)。
 
 **延伸閱讀**：[路線圖](../ROADMAP.md)。使用自製或已取得許可的語料，不要提交私人文本、權重或憑證。

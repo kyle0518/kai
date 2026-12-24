@@ -493,6 +493,93 @@ def before_bad_batch_safety(current):
     if sources.get('train.py') != new:
         return None
     return dict(current, source_sha256={**sources, 'train.py': old})
+# Configurable Loop width and fresh Dense PLE boundaries must not make an
+# older checkpoint silently change its serialized interval or reader sites.
+# These are exact reviewed source pairs, not a blanket hash ignore. Every
+# other signature field (especially architecture.layers and PLE metadata)
+# remains part of the comparison. The second pair covers the short-lived
+# pre-review draft as well as the last dynamic-layout handoff state.
+LOOP_WIDTH = {
+    'train.py': ('f31b598d41f4788d83f854e030c786604e618db6f87ccf142a4ba0802c67e04b',
+                 'ab6d034a4889081ccdd387b3990f300be75005447a04e8079aa35c09c3de6b96'),
+    'full.py': ('67c061e60ba07a7f051b03e8e2dd73f217caa1ec967b4e8dbea21ed3bd72eedc',
+                 '86005a3c1a6736bf7d061d96f59488f4fe43332b102f4c1fdb743b32cde144a2'),
+    'architecture.py': ('046a316fbca80007c118464c86841ba3d4842067846e0c3a9f64113bc1b37bb4',
+                 '8d10f5f5f66b0e9cebba709c3a4e5683473468f9b3011f70c26e26fc7b5d89e0'),
+    'architecture_config.py': ('a0d88bc2b86ad07c0226aebb31bb0b0790aa19cdb587a8dc1791664ae43d8031',
+                 '9ccb0367d0eb361436759a4e062702035a8ccbe3f51ad9f8cef08d08ca2f1232'),
+    'dual_loop.py': ('dc2f6a6c680e9c5a67a16732dbc6e1172781226f086aa918ad0268c2848aab37',
+                 'd8cf24e66ad8f93516f95c584534dad50b83899502030486468ec289e5830cc8'),
+    'ple_config.py': ('48718c50f6a3724f54e594a3e9a435368a0d967695f083fd225ede130f73eb42',
+                 '06d3a863cb0e9ee30b323096c3ad54d68bb6d0662720cff39221516f34e6dc2d'),
+}
+LOOP_WIDTH_DRAFT = dict(LOOP_WIDTH, **{
+    'architecture_config.py': ('55091ce2070643251c9144ed3759fb0071e35408201ab951682ae1b16395d366',
+                               LOOP_WIDTH['architecture_config.py'][1]),
+})
+
+# The scoped patch based on the current HEAD also includes the minimal
+# Dense depth/config prerequisites. Keep a separate exact pair for that base
+# so their source hashes are migrated rather than ignored.
+LOOP_WIDTH_BASE = {
+    'train.py': ('440d5bc019f4b8b95d28fc144033f3c4dae31ce9d8f1c6c6095775f4b1e64b48',
+                 'ab6d034a4889081ccdd387b3990f300be75005447a04e8079aa35c09c3de6b96'),
+    'qwen.py': ('ae19c66761bfaaf9be478269f1dc19c692d69f90563af6b550337aa595bbb9f5',
+                 'e51325c170521a43c3741fa41e16fe9ad00a6786ea1752f5d32e2a35a7be2ace'),
+    'full.py': ('7b41dc2e6cf61ea9cbe327356bc0179b67d0b7dcd5abde86b847cac172798d52',
+                 '86005a3c1a6736bf7d061d96f59488f4fe43332b102f4c1fdb743b32cde144a2'),
+    'architecture.py': ('762d8b0b1e723f21dcb6e7f937144915d9235ff03402ea812a6504c44f4dc784',
+                 '8d10f5f5f66b0e9cebba709c3a4e5683473468f9b3011f70c26e26fc7b5d89e0'),
+    'architecture_config.py': ('5eb7551585700a7a79fbc8aa19f3bfc6e9c8459606372d3063e54c23a79e4ee6',
+                 '9ccb0367d0eb361436759a4e062702035a8ccbe3f51ad9f8cef08d08ca2f1232'),
+    'dual_loop.py': ('f1d64776d8660d6915b273e2dea6f2785f80b8a94f76b545e5b09812ab55deab',
+                 'd8cf24e66ad8f93516f95c584534dad50b83899502030486468ec289e5830cc8'),
+    'ple.py': ('83911c92c92f2f01aa6252cc08ffcdb6558a28cf941f2f0cf8d1254bf01e4e58',
+                 'fd7003febabcd433880d14ee688c58852094bad654e1753900018194aed0e3e7'),
+    'ple_config.py': ('75e96d06d82601fa0344dc809c586e563b9301ab9d90eeaac60ca85c3e601068',
+                 '06d3a863cb0e9ee30b323096c3ad54d68bb6d0662720cff39221516f34e6dc2d'),
+    'gated_residual.py': ('34ec5374845ff8415841993dedfad5afa4c8f14e173c0932d2236028d3c24e81',
+                 '2467cbf5c31af77a0470df47528a78bca01e886a4d00f52064354645ab52f75c'),
+}
+
+# Exact immediate-parent bridges for the rebase that combined Loop/PLE with
+# upstream bad-batch safety. Keep the older reviewed chains above unchanged.
+REBASE_LOOP_PARENT = {
+    'train.py': ('ab6d034a4889081ccdd387b3990f300be75005447a04e8079aa35c09c3de6b96',
+                 'a02b78d4358ff77e56c8f40c86533b9dc6565034e5be959f403bcbf7b4636da4'),
+}
+REBASE_UPSTREAM_PARENT = dict(LOOP_WIDTH_BASE, **{
+    'train.py': ('2acd67a5dfb3b1d0710e16e6104a6c174c21230cb015a51ddfcf945076e2428a',
+                 REBASE_LOOP_PARENT['train.py'][1]),
+})
+
+
+def _before_loop_width(current, pairs):
+    sources = current.get('source_sha256', {})
+    changed = sources.keys() & pairs.keys()
+    if 'train.py' not in changed or any(sources[name] != pairs[name][1] for name in changed):
+        return None
+    return dict(current, source_sha256={**sources, **{name: pairs[name][0] for name in changed}})
+
+
+def before_loop_width(current):
+    return _before_loop_width(current, LOOP_WIDTH)
+
+
+def before_loop_width_draft(current):
+    return _before_loop_width(current, LOOP_WIDTH_DRAFT)
+
+
+def before_loop_width_base(current):
+    return _before_loop_width(current, LOOP_WIDTH_BASE)
+
+
+def before_rebase_loop_parent(current):
+    return _before_loop_width(current, REBASE_LOOP_PARENT)
+
+
+def before_rebase_upstream_parent(current):
+    return _before_loop_width(current, REBASE_UPSTREAM_PARENT)
 
 
 def pre_cpt_tokens_match(previous, current):
@@ -500,10 +587,19 @@ def pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    for prior in (before_rebase_loop_parent(current), before_rebase_upstream_parent(current)):
+        if prior is not None and (previous == prior or resume_matches(previous, prior)
+                                  or pre_cpt_tokens_match(previous, prior)):
+            return True
     prior_safety = before_bad_batch_safety(current)
     if prior_safety is not None and (resume_matches(previous, prior_safety)
                                      or pre_cpt_tokens_match(previous, prior_safety)):
         return True
+    for prior in (before_loop_width_base(current), before_loop_width(current),
+                  before_loop_width_draft(current)):
+        if prior is not None and (resume_matches(previous, prior)
+                                  or pre_cpt_tokens_match(previous, prior)):
+            return True
     prior_skip = before_skip_bad_batch(current)
     if prior_skip is not None and (resume_matches(previous, prior_skip)
                                    or pre_cpt_tokens_match(previous, prior_skip)):

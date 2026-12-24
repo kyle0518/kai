@@ -9,13 +9,87 @@ BASE_ID = 'Qwen/Qwen3.5-2B-Base'
 BASE_REVISION = 'b1485b2fa6dfa1287294f269f5fb618e03d52d7c'
 
 
+# Official Dense training snapshots.  These pins let planning and training
+# resolve depth without downloading weights; explicit overrides still use Hub.
+REVISIONS = {
+    'Qwen/Qwen3.5-0.8B': '2fc06364715b967f1860aea9cf38778875588b17',
+    'Qwen/Qwen3.5-0.8B-Base': 'dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68',
+    'Qwen/Qwen3.5-4B': '851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a',
+    'Qwen/Qwen3.5-4B-Base': '1001bb4d826a52d1f399e183466143f4da7b741b',
+    'Qwen/Qwen3.5-9B': 'c202236235762e1c871ad0ccb60c8ee5ba337b9a',
+    'Qwen/Qwen3.5-9B-Base': '68c46c4b3498877f3ef123c856ecfde50c39f404',
+    'Qwen/Qwen3.5-27B': '81a287ca484a5e71148f5beb7f367bb5286d70f9',
+    MODEL_ID: MODEL_REVISION,
+    BASE_ID: BASE_REVISION,
+}
+
+# Depth, hidden width, attention heads, KV heads, DeltaNet value heads,
+# dense FFN width; the final two compatibility fields remain zero here.
+SHAPES = {
+    '0.8B': (24, 1024, 8, 2, 16, 3584, 0, 0),
+    '2B': (24, 2048, 8, 2, 16, 6144, 0, 0),
+    '4B': (32, 2560, 16, 4, 32, 9216, 0, 0),
+    '9B': (32, 4096, 16, 4, 32, 12288, 0, 0),
+    '27B': (64, 5120, 24, 4, 48, 17408, 0, 0),
+}
+
+
+def size_key(model):
+    return str(model).removeprefix('Qwen/Qwen3.5-').removesuffix('-Base')
+
+
+def text_classes(model_type):
+    if model_type == 'qwen3_5_text':
+        from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+        return Qwen3_5TextConfig, Qwen3_5ForCausalLM
+    raise ValueError('This scoped trainer supports the Qwen3.5 Dense text backbone only')
+
+
+def pinned_text_config(model=MODEL_ID):
+    size = size_key(model)
+    depth, hidden, heads, kv, values, width, _reserved, _top = SHAPES[size]
+    config_cls, _ = text_classes('qwen3_5_text')
+    return config_cls(
+        vocab_size=248320, hidden_size=hidden, num_hidden_layers=depth, eos_token_id=248044,
+        full_attention_interval=4, mlp_only_layers=[], mamba_ssm_dtype='float32',
+        num_attention_heads=heads, num_key_value_heads=kv, head_dim=256,
+        layer_types=(['linear_attention'] * 3 + ['full_attention']) * (depth // 4),
+        linear_conv_kernel_dim=4, linear_key_head_dim=128, linear_value_head_dim=128,
+        linear_num_key_heads=16, linear_num_value_heads=values,
+        tie_word_embeddings=size in ('0.8B', '2B', '4B'),
+        max_position_embeddings=262144, attn_output_gate=True, rms_norm_eps=1e-6,
+        mtp_num_hidden_layers=1, mtp_use_dedicated_embeddings=False,
+        rope_parameters={'rope_type': 'default', 'rope_theta': 1e7, 'partial_rotary_factor': .25,
+                         'mrope_interleaved': True, 'mrope_section': [11, 11, 10]},
+        intermediate_size=width)
+
+
+def text_config(model, pin):
+    from transformers import AutoConfig
+
+    config = AutoConfig.from_pretrained(model, revision=pin, trust_remote_code=False)
+    text = config.get_text_config()
+    text_classes(text.model_type)
+    if getattr(config, 'quantization_config', None) or getattr(text, 'quantization_config', None):
+        raise ValueError('Full training needs original Qwen3.5 weights, not a prequantized snapshot')
+    return text
+
+
+def config_for_model(model, revision=None):
+    """Resolve the selected Dense model's text config for layout planning."""
+    pin = revision_for(model, revision)
+    if pin is not None and REVISIONS.get(str(model)) == pin:
+        return pinned_text_config(model)
+    return text_config(model, pin)
+
+
 def revision_for(model, revision=None):
     if Path(model).is_dir():
         if revision:
             raise ValueError('Use a local snapshot directory OR a Hub revision, not both')
         return None
-    if str(model) == MODEL_ID:
-        return revision or MODEL_REVISION
+    if str(model) in REVISIONS:
+        return revision or REVISIONS[str(model)]
     if not revision:
         raise ValueError('Specify --revision for other Hub models, or supply a local directory')
     return revision
@@ -47,7 +121,8 @@ def load_tokenizer(model=MODEL_ID, revision=None):
 
     pin = revision_for(model, revision)
     tokenizer = AutoTokenizer.from_pretrained(model, revision=pin, trust_remote_code=False)
-    if str(model) == BASE_ID and pin == BASE_REVISION:
+    if tokenizer.eos_token == '<|endoftext|>' and (
+            str(model).endswith('-Base') or Path(model).is_dir()):
         # The official Base uses the document EOS, but its existing chat template
         # closes assistant turns with im_end. Preserve the vocabulary and the PAD.
         if (tokenizer.convert_tokens_to_ids('<|endoftext|>') != 248044
@@ -65,11 +140,13 @@ def render_prompt(tokenizer, messages):
 
 
 def load_model(model=MODEL_ID, revision=None, *, dtype, attention_backend='eager'):
-    from transformers import Qwen3_5ForCausalLM
+    pin = revision_for(model, revision)
+    config = text_config(model, pin)
+    _, causal_lm = text_classes(config.model_type)
 
     # Load only the language backbone; never fetch executable kernels from the Hub.
-    base, info = Qwen3_5ForCausalLM.from_pretrained(
-        model, revision=revision_for(model, revision), dtype=dtype,
+    base, info = causal_lm.from_pretrained(
+        model, revision=pin, dtype=dtype,
         use_safetensors=True, use_kernels=False, attn_implementation=attention_backend,
         output_loading_info=True)
     for field in ('missing_keys', 'mismatched_keys', 'error_msgs'):

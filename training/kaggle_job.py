@@ -12,8 +12,8 @@ from tempfile import TemporaryDirectory
 
 from . import full, optimizer_mix
 from kai_model import mtp_config, ple_config
-from kai_model.architecture_config import RECURRENT, architecture_settings, public_architecture
-from .qwen import MODEL_ID, MODEL_REVISION
+from kai_model.architecture_config import RECURRENT, architecture_settings, public_architecture, validate_loop_layers
+from .qwen import MODEL_ID, MODEL_REVISION, REVISIONS, SHAPES, size_key
 from .model_flags import loop_flags
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,7 +28,8 @@ STAGE_LR = full.LR
 DEFAULTS = dict(version=1, mode='smoke', device='cuda', output=None,
                 learning_rate=None, optimizer=None, optimizer_mix=None, warmup=False, warmup_steps=None, wsd=False, stage='sft', group_size=None, max_new_tokens=None, revision=None,
                 from_kernel=None, from_dataset=None, seed=42, evaluate=False, install_dependencies=True, split_model=False, parallelism=None,
-                architecture='dense', architecture_layers=None, gated_residual=False, mixed_precision=None, tf32=None,
+                architecture='dense', architecture_layers=None, loop_layers=None,
+                gated_residual=False, mixed_precision=None, tf32=None,
                 mtp=False, mtp_depth=None, mtp_min_depth=None, mtp_max_depth=None, mtp_weight=mtp_config.DEFAULT_WEIGHT,
                 ple=False, ple_groups=None,
                 **POSITIVE, **dict.fromkeys((*PATHS, *OPTIONAL_POSITIVE)))
@@ -46,6 +47,13 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         raise ValueError(f'Unknown job settings: {", ".join(sorted(unknown))}')
     cfg = {**DEFAULTS, **raw}
     cfg['architecture'] = public_architecture(cfg['architecture'])
+    if cfg['loop_layers'] is not None:
+        try:
+            validate_loop_layers(cfg['loop_layers'])
+        except ValueError as error:
+            raise ValueError(str(error)) from error
+        if public_architecture(cfg['architecture'] or 'dense') != 'loop':
+            raise ValueError('loop_layers requires Loop')
     if type(cfg['version']) is not int or cfg['version'] != 1:
         raise ValueError('Expected settings version 1')
     if cfg['device'] not in ('cuda', 'tpu') or cfg['mode'] not in ('smoke', 'train', 'probe'):
@@ -92,7 +100,15 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         if (cfg['device'] != 'cuda' or stage not in ('cpt', 'sft')
                 or cfg['architecture'] not in (None, 'dense', 'loop')):
             raise ValueError('PLE requires full Dense/Loop CPT or SFT on CUDA')
-        cfg['ple_groups'] = list(ple_config.groups(cfg['ple_groups'] or ple_config.DEFAULT_GROUPS))
+        depth = job_depth(cfg)
+        if cfg['ple_groups'] is not None or depth:
+            width = cfg['loop_layers'] or (len(cfg['architecture_layers'])
+                                           if cfg['architecture_layers'] is not None else 8)
+            default = ple_config.default_for_model(
+                depth, job_model_type(cfg), width,
+                cfg['architecture_layers'] if public_architecture(cfg['architecture'] or 'dense') == 'loop'
+                else None)
+            cfg['ple_groups'] = list(ple_config.groups(cfg['ple_groups'] or default))
     elif cfg['ple_groups'] is not None:
         raise ValueError('ple_groups requires ple')
     if cfg['optimizer'] not in (None, 'adafactor', 'lion', 'mix'):
@@ -152,13 +168,19 @@ def normalize_settings(raw, root=KAGGLE_ROOT):
         if any(cfg[k] is not None and cfg[k] != val for k, val in fixed.items()):
             raise ValueError('probe has fixed synthetic inputs and one update; use smoke to customize training')
         cfg.update(fixed)
+    had_architecture_layers = cfg.get('architecture_layers') is not None
     arch = job_architecture(cfg)
     if cfg['mode'] == 'probe' and arch['architecture'] != 'dense':
         raise ValueError('TPU probe requires Dense')
     if arch['architecture'] in RECURRENT and (stage not in ('cpt', 'sft')
                                               or cfg['device'] != 'cuda'):
         raise ValueError(f"{arch['architecture']} Kaggle jobs require full CPT/SFT on CUDA")
-    cfg.update(architecture_layers=arch['layers'] if arch['architecture'] != 'dense' else None)
+    # Do not turn a provisional pre-config layout into a saved interval for
+    # local/resumed jobs. Known built-ins retain the historical normalized
+    # architecture_layers list; explicit lists remain authoritative.
+    cfg.update(architecture_layers=(arch['layers']
+                                    if arch['architecture'] != 'dense'
+                                    and (had_architecture_layers or job_depth(cfg) is not None) else None))
     for key in ('evaluate', 'install_dependencies'):
         if type(cfg[key]) is not bool:
             raise ValueError(f'{key} must be a boolean')
@@ -243,15 +265,34 @@ def resolve_mounts(cfg, root):
     return cfg
 
 
+
+def job_model_type(cfg):
+    """Return a built-in Dense text type without reading the Hub."""
+    model = cfg.get('model') or MODEL_ID
+    if model in REVISIONS and cfg.get('revision') in (None, REVISIONS[model]):
+        return 'qwen3_5_text'
+    return None
+
+
+def job_depth(cfg):
+    if cfg.get('resume') or cfg.get('init_full'):
+        return None  # Resolve inherited models and trained PLE indices in the worker.
+    model = cfg.get('model') or MODEL_ID
+    if model in REVISIONS and cfg.get('revision') in (None, REVISIONS[model]):
+        return SHAPES[size_key(model)][0]
+    return None
+
+
 def job_architecture(cfg):
-    return architecture_settings(cfg['architecture'] or 'dense', cfg['architecture_layers'],
+    return architecture_settings(cfg['architecture'] or 'dense', cfg.get('architecture_layers'),
+                                 depth=job_depth(cfg), loop_layers=cfg.get('loop_layers'),
                                  gated_residual=cfg.get('gated_residual', False))
 
 
 def architecture_args(cfg):
     # Forward only supported, mode-specific options into the ordinary trainer CLI.
     arch = job_architecture(cfg)
-    return [*loop_flags(arch['architecture']),
+    return [*loop_flags(arch['architecture'], cfg.get('loop_layers')),
             *(['--gated-residual'] if arch.get('gated_residual') else [])]
 
 
@@ -354,8 +395,17 @@ def train_job(python, cfg, data, out, env):
         previous = read_settings(Path(cfg['init_full']) / 'run.json')['signature']
         if previous['method'] != 'full':
             raise ValueError('Expected a full parent run, not an adapter')
-        if cfg['stage'] != 'sft' and job_architecture(cfg) != previous['architecture']:
-            raise ValueError('Architecture mismatch with the parent full run')
+        if cfg['stage'] != 'sft':
+            requested = job_architecture(cfg)
+            prior = previous['architecture']
+            same_recurrent = (requested['architecture'] == prior['architecture']
+                              and requested['architecture'] in RECURRENT)
+            if same_recurrent:
+                width = cfg.get('loop_layers')
+                if width is not None and width != len(prior['layers']):
+                    raise ValueError('Cannot change Loop width during stage transfer')
+            elif requested != prior:
+                raise ValueError('Architecture mismatch with the parent full run')
     command = [python, '-m', 'training.progress', cfg['stage']]
     if rl:
         args = ['--data', data, '--group-size', cfg['group_size'], '--max-new-tokens', cfg['max_new_tokens']]
@@ -381,7 +431,9 @@ def train_job(python, cfg, data, out, env):
             if cfg[key] is not None:
                 args.extend(('--' + key.replace('_', '-'), cfg[key]))
     if cfg['ple']:
-        args.extend(('--ple', '--ple-groups', ','.join(map(str, cfg['ple_groups']))))
+        args.append('--ple')
+        if cfg['ple_groups'] is not None:
+            args.extend(('--ple-groups', ','.join(map(str, cfg['ple_groups']))))
     if cfg['wsd']:
         args.append('--wsd')
     elif cfg['warmup']:
@@ -401,11 +453,41 @@ def train_job(python, cfg, data, out, env):
     summary = read_settings(out / 'train/summary.json')
     run = read_settings(out / 'train/run.json')
     hw = run['hardware']
-    if (run['signature']['method'] != 'full' or run['signature']['architecture'] != arch
+    actual = run['signature'].get('architecture')
+    architecture_ok = isinstance(actual, dict) and actual == arch
+    if arch['architecture'] in RECURRENT:
+        depth = hw['physical_layers']
+        fresh = not cfg.get('resume') and not cfg.get('init_full')
+        if fresh:
+            # Local models learn their depth in the worker. Re-resolve the
+            # expected fresh layout there instead of comparing with depth 24.
+            expected = architecture_settings(
+                arch['architecture'], layers=cfg.get('architecture_layers'),
+                repeats=arch.get('repeats'), experts=arch.get('experts'), depth=depth,
+                loop_layers=cfg.get('loop_layers') if cfg.get('architecture_layers') is None else None,
+                gated_residual=arch.get('gated_residual', False))
+            architecture_ok = actual == expected
+        else:
+            # Resume/transfer inherits the exact saved interval. Validate the
+            # actual artifact, and check only explicitly requested constraints.
+            try:
+                restored = architecture_settings(
+                    actual['architecture'], layers=actual['layers'], repeats=actual['repeats'],
+                    experts=actual['experts'], depth=depth,
+                    gated_residual=actual.get('gated_residual', False))
+                architecture_ok = restored == actual
+            except (KeyError, TypeError, ValueError):
+                architecture_ok = False
+            if cfg.get('architecture_layers') is not None and isinstance(actual, dict):
+                architecture_ok = architecture_ok and actual.get('layers') == cfg['architecture_layers']
+            if cfg.get('loop_layers') is not None and isinstance(actual, dict):
+                architecture_ok = architecture_ok and len(actual.get('layers', ())) == cfg['loop_layers']
+    if (run['signature']['method'] != 'full' or not architecture_ok
             or summary.get('format') != full.FORMAT or not summary.get('checkpoint_sha256')
             or not hw['total_parameters'] or hw['trainable_parameters'] != hw['total_parameters']):
         raise RuntimeError('Full training did not produce the expected model and architecture')
-    if cfg['ple'] and run['signature'].get('ple', {}).get('groups') != cfg['ple_groups']:
+    if cfg['ple'] and (not run['signature'].get('ple') or (cfg['ple_groups'] is not None
+            and run['signature']['ple']['groups'] != cfg['ple_groups'])):
         raise RuntimeError('Full training did not produce the expected PLE groups')
     if rl:
         verified = summary['policy_tokens_this_run'] > 0 and all(

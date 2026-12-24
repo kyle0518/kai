@@ -14,7 +14,7 @@ from kai_model import mtp_config, ple_config
 from .arguments import (LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS, add_parallelism_option,
                         default_model_revision)
 from kai_model.architecture_config import public_architecture
-from .model_flags import add_loop_option, loop_flags
+from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers, loop_flags
 from .plan_memory import GIB, Shape, estimate, fsdp_state
 from .progress_style import CommandProgress
 MODES = {
@@ -87,21 +87,7 @@ def detect(torch):
 
 
 def pinned_text_config():
-    # The two pinned Qwen3.5-2B configs have identical text dimensions and RoPE.
-    # This is for planning only, not for loading either set of weights or tokenizer.
-    from transformers import Qwen3_5TextConfig
-
-    return Qwen3_5TextConfig(
-        vocab_size=248320, hidden_size=2048, intermediate_size=6144,
-        num_hidden_layers=24, num_attention_heads=8, num_key_value_heads=2, head_dim=256,
-        layer_types=(['linear_attention'] * 3 + ['full_attention']) * 6,
-        linear_conv_kernel_dim=4, linear_key_head_dim=128, linear_value_head_dim=128,
-        linear_num_key_heads=16, linear_num_value_heads=16, tie_word_embeddings=True,
-        max_position_embeddings=262144, attn_output_gate=True, rms_norm_eps=1e-6,
-        mtp_num_hidden_layers=1, mtp_use_dedicated_embeddings=False,
-        rope_parameters={'rope_type': 'default', 'rope_theta': 1e7, 'partial_rotary_factor': .25,
-                         'mrope_interleaved': True, 'mrope_section': [11, 11, 10]},
-    )
+    return qwen.pinned_text_config()
 
 
 def model_revision(model, requested):
@@ -124,25 +110,22 @@ def model_revision(model, requested):
 
 
 def model_budget(args, torch):
-    from transformers import AutoConfig, Qwen3_5ForCausalLM, Qwen3_5TextConfig
     from . import full, optimizer_mix
     from kai_model.architecture import compose_model
     from kai_model.architecture_config import architecture_settings
 
     revision = model_revision(args.model, args.revision)
-    if (args.model, revision) in ((qwen.MODEL_ID, qwen.MODEL_REVISION), (qwen.BASE_ID, qwen.BASE_REVISION)):
-        config = pinned_text_config()
-    else:
-        config = AutoConfig.from_pretrained(args.model, revision=revision, trust_remote_code=False)
-        config = config.get_text_config()
-    if not isinstance(config, Qwen3_5TextConfig):
-        raise ValueError('The planner supports the Qwen3.5 text backbone only')
+    config = qwen.config_for_model(args.model, revision)
+    _, causal_lm = qwen.text_classes(config.model_type)
     if args.max_length is not None and args.max_length > config.max_position_embeddings:
         raise ValueError(f'--max-length exceeds the model context ({config.max_position_embeddings:,})')
-    settings = architecture_settings(args.architecture, gated_residual=getattr(args, 'gated_residual', False))
+    settings = architecture_settings(args.architecture, depth=config.num_hidden_layers,
+                                     gated_residual=getattr(args, 'gated_residual', False),
+                                     loop_layers=getattr(args, 'loop_layers', None))
+    selected_groups = None
     # Meta tensors provide shapes only. Never read safetensors or allocate model weights.
     with torch.device('meta'):
-        model = Qwen3_5ForCausalLM(config)
+        model = causal_lm(config)
         model.tie_weights()
         if getattr(args, 'mtp', False):
             from kai_model.mtp import Predictor
@@ -150,7 +133,12 @@ def model_budget(args, torch):
             model.mtp = Predictor(model.config)
         ple_index = None
         if getattr(args, 'ple', False):
-            selected = ple_config.groups(args.ple_groups or ple_config.DEFAULT_GROUPS)
+            width = len(settings['layers']) if settings['architecture'] == 'dualloop' else 8
+            default = ple_config.default_for_model(
+                config.num_hidden_layers, config.model_type, width,
+                settings['layers'] if settings['architecture'] == 'dualloop' else None)
+            selected = ple_config.groups(args.ple_groups or default)
+            selected_groups = selected
             ple_index = dict(version=ple_config.VERSION, groups=list(selected), excluded=[], bigram=[], trigram=[])
         compose_model(model, settings, ple_index=ple_index)
     if not all(p.is_meta for p in model.parameters()):
@@ -188,6 +176,7 @@ def model_budget(args, torch):
                                   requires_muon=uses_muon, fp32_muon=fp32,
                                   config=config.to_dict(), parameters=sum(p.numel() for p in params),
                                   context_limit=config.max_position_embeddings,
+                                  architecture=settings, ple_groups=selected_groups,
                                   mtp_depth=args.mtp_depth if getattr(args, 'mtp', False) else 0)
     return revision, dict(by_optimizer[choices[0]], by_optimizer=by_optimizer)
 
@@ -328,6 +317,13 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
                        tf32=layout.tf32, mp_pipeline=layout.mp_pipeline, microbatches=microbatches,
                        startup_timeout=startup_timeout,
                        measurement_timeout=measurement_timeout)
+        if budget.get('architecture') is not None:
+            payload['architecture_config'] = budget['architecture']
+        width = getattr(args, 'loop_layers', None)
+        if width is None and (budget.get('architecture') or {}).get('architecture') == 'dualloop':
+            width = len(budget['architecture']['layers'])
+        if width is not None:
+            payload['loop_layers'] = width
         if args.optimizer == 'mix':
             payload['optimizer_mix'] = args.optimizer_mix
         if getattr(args, 'gated_residual', False):
@@ -336,7 +332,13 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
             payload.update(mtp_depth=args.mtp_depth, mtp_min_depth=getattr(args, 'mtp_min_depth', args.mtp_depth),
                            mtp_weight=args.mtp_weight, seed=getattr(args, 'seed', plan_eta.TRAIN_SEED))
         if getattr(args, 'ple', False):
-            payload['ple_groups'] = ple_config.groups(args.ple_groups or ple_config.DEFAULT_GROUPS)
+            # Use the exact groups used for the meta-model shape estimate.
+            architecture = budget.get('architecture') or {}
+            config = budget['config']
+            default = ple_config.default_for_model(
+                config['num_hidden_layers'], config.get('model_type'), width or 8,
+                architecture.get('layers') if architecture.get('architecture') == 'dualloop' else None)
+            payload['ple_groups'] = budget.get('ple_groups') or ple_config.groups(args.ple_groups or default)
         if progress is None or not progress.enabled:
             timing = plan_benchmark.worker_command(layout, visible, payload=payload)
         else:
@@ -446,7 +448,8 @@ def unused_output(requested, stage):
 def command(args, revision, layout, count, original_visibility):
     indices = tuple(g.index for g in layout.cards)
     visible = selected_visibility(indices, count, original_visibility)
-    flags = ['./kai', 'train', args.stage, '--device', 'cuda', *loop_flags(args.architecture),
+    flags = ['./kai', 'train', args.stage, '--device', 'cuda',
+             *loop_flags(args.architecture, getattr(args, 'loop_layers', None)),
              '--model', args.model, '--optimizer', args.optimizer,
              '--mixed-precision', layout.mixed_precision, '--tf32', 'on' if layout.tf32 else 'off',
              '--max-length', str(args.max_length),
@@ -675,9 +678,14 @@ def report(args, torch, *, progress=None):
                   optimizer=args.optimizer, max_length=args.max_length)
     if public_architecture(args.architecture) == 'loop':
         counts = getattr(budget.get('shape'), 'checkpoint_groups', ())
-        result['architecture_work'] = dict(physical_layers=24, logical_layers=32,
-                                           delta_visits=24, attention_visits=8,
-                                           gate_updates=2, cores=[[8, 9, 10, 11], [12, 13, 14, 15]])
+        shape = budget['shape']
+        visits = [shape.layer_types[i] for group in counts for i in group]
+        result['architecture_work'] = dict(physical_layers=len(shape.layer_types), logical_layers=len(visits),
+                                           loop_layers=sum(len(core) for core in shape.dual_cores),
+                                           cache_slots=len(visits),
+                                           delta_visits=visits.count('linear_attention'),
+                                           attention_visits=visits.count('full_attention'),
+                                           gate_updates=len(shape.dual_cores), cores=list(map(list, shape.dual_cores)))
         if display_profile.get('cut') is not None and counts:
             left = sum(g[0] < display_profile['cut'] for g in counts)
             result['architecture_work']['split_layer_visits'] = [left, len(counts) - left]
@@ -952,6 +960,7 @@ def main(argv=None):
                         help='Hub commit, tag or branch; omitted: pinned built-ins, latest for other Hub models, '
                              'no revision for local folders')
     add_loop_option(parser)
+    add_loop_layers_option(parser)
     parser.add_argument('--optimizer', choices=plan_choices.OPTIMIZERS, default='auto',
                         help='picks by stage and GPU fit (default: auto); any named optimizer is fixed')
     from . import optimizer_mix
@@ -986,6 +995,7 @@ def main(argv=None):
     display.add_argument('--details', action='store_true', help='show per-GPU estimates and notes after the summary')
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
+    check_loop_layers(parser, args)
     wsd.check_args(parser, args)
     optimizer_mix.check_args(parser, args)
     mtp_config.check_args(parser, args)

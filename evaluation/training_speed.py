@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 from kai_model import mtp_config, ple_config
 from kai_model.architecture_config import add_gated_residual_option, architecture_settings
-from training.model_flags import add_loop_option
+from training.model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
 from .benchmark_utils import benchmark_revision, nonnegative, positive, synthetic_ple_index, timing_summary
 
 
@@ -20,7 +20,9 @@ def parser():
     p.add_argument('--model', required=True, help='Qwen3.5 Hub model or local snapshot to benchmark')
     p.add_argument('--revision', help='Hub commit, tag or branch; omitted: latest Hub revision or a local snapshot')
     add_loop_option(p)
+    add_loop_layers_option(p)
     add_loop_option(p, baseline=True, help='enable Loop on the comparison baseline too')
+    add_loop_layers_option(p, baseline=True)
     add_gated_residual_option(p)
     ple_config.add_options(p)
     mtp_config.add_options(p)
@@ -66,17 +68,20 @@ def synthetic_rows(config, args, iteration):
 
 
 def candidate_ple_index(args, revision):
-    from transformers import AutoConfig
+    from training import qwen
 
-    config = AutoConfig.from_pretrained(args.model, revision=revision, trust_remote_code=False).get_text_config()
+    config = qwen.config_for_model(args.model, revision)
     if args.max_length > config.max_position_embeddings:
         raise ValueError('--max-length exceeds the model context')
     rows = (row.prompt + row.target[:-1] for i in range(args.warmup + args.repeats)
             for row in synthetic_rows(config, args, i))
-    return synthetic_ple_index(rows, config.vocab_size, args.seed, args.ple_groups)
+    width = args.loop_layers or 8
+    default = ple_config.default_for_model(config.num_hidden_layers, config.model_type, width)
+    return synthetic_ple_index(rows, config.vocab_size, args.seed, args.ple_groups or default)
 
 
-def measure(torch, args, revision, architecture, parallelism, *, gated_residual=False, ple_index=None, mtp=False):
+def measure(torch, args, revision, architecture, parallelism, *, gated_residual=False, ple_index=None, mtp=False,
+            loop_layers=None):
     from training import full, mp_pipeline, precision, train
 
     split = parallelism != 'single'
@@ -92,7 +97,9 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     options.mtp = mtp
     options.split_model = split
     options.mp_pipeline = parallelism == 'mp-pipeline'
-    options.architecture_config = architecture_settings(architecture, gated_residual=gated_residual)
+    options.loop_layers = loop_layers
+    options.architecture_config = architecture_settings(
+        architecture, gated_residual=gated_residual, loop_layers=loop_layers)
     device, _, hw = train.configure_device(args.device)
     dtype = precision.runtime(torch, options, device, hw)
     torch.manual_seed(args.seed)
@@ -133,7 +140,10 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     result['effective_tokens_per_second'] = result.pop('input_tokens_per_second')
     if mtp:
         result['mtp_sampled_depths'] = depths
-    return dict(result, architecture=architecture, gated_residual=gated_residual, ple=hw.get('ple'),
+    return dict(result, architecture=architecture,
+                loop_layers=(len(options.architecture_config['layers'])
+                             if options.architecture_config['architecture'] == 'dualloop' else None),
+                gated_residual=gated_residual, ple=hw.get('ple'),
                 mtp=mtp_config.from_args(args) if mtp else None,
                 parallelism=parallelism, effective_tokens_per_update=tokens,
                 losses=loss, peak_allocated_bytes_by_device=peaks, hardware=hw)
@@ -148,14 +158,19 @@ def run(args):
         torch.set_num_threads(args.cpu_threads)
     revision = benchmark_revision(args.model, args.revision)
     ple_index = candidate_ple_index(args, revision) if args.ple else None
+    baseline_width = args.baseline_loop_layers
+    if args.baseline_architecture == 'loop' and baseline_width is None:
+        # A baseline Loop defaults to the candidate width for a matched comparison.
+        baseline_width = args.loop_layers if args.architecture == 'loop' else None
     baseline = measure(torch, args, revision, args.baseline_architecture,
                        args.baseline_parallelism or args.parallelism,
-                       gated_residual=args.baseline_gated_residual)
+                       gated_residual=args.baseline_gated_residual, loop_layers=baseline_width)
     gc.collect()
     if args.device == 'cuda':
         torch.cuda.empty_cache()
     candidate = measure(torch, args, revision, args.architecture, args.parallelism,
-                        gated_residual=args.gated_residual, ple_index=ple_index, mtp=args.mtp)
+                        gated_residual=args.gated_residual, ple_index=ple_index, mtp=args.mtp,
+                        loop_layers=args.loop_layers)
     rate = candidate['effective_tokens_per_second'] / baseline['effective_tokens_per_second']
     ratio = candidate['median_ms'] / baseline['median_ms']
     return dict(schema_version=1, workload='full optimizer updates on matched synthetic batches; sequential sessions',
@@ -174,6 +189,8 @@ def main(argv=None):
 
     p = parser()
     args = p.parse_args(argv)
+    check_loop_layers(p, args)
+    check_loop_layers(p, args, baseline=True)
     optimizer_mix.check_args(p, args)
     check_attention_options(p, args)
     mtp_config.check_args(p, args)
@@ -181,9 +198,9 @@ def main(argv=None):
         p.error('--max-length must provide at least one supervised target at each MTP depth')
     if args.ple_groups is not None and not args.ple:
         p.error('--ple-groups requires --ple')
-    if args.ple:
+    if args.ple_groups is not None:
         try:
-            args.ple_groups = ple_config.groups(ple_config.DEFAULT_GROUPS if args.ple_groups is None else args.ple_groups)
+            args.ple_groups = ple_config.groups(args.ple_groups)
         except ValueError as error:
             p.error(str(error))
     if args.parallelism == 'mp-pipeline' and (args.ple or args.mtp):

@@ -130,7 +130,7 @@ B、C 對齊監督 token 數、更新步數和解碼設定。報告答錯轉答�
 
 **優先試 Loop，保留不改架構的強對照。** [There Is No Free Loop，表 2 至 4](https://arxiv.org/html/2610.42030v1) 提供循環深度、解碼方式與訓練量的比較方法。KAI 的 2B 需要重新測試數學和繁中多輪對話，不能沿用論文的效果。
 
-1. 先用小模型核對 Loop 的 32 次層執行、快取解碼一致性與全參數 checkpoint 交接。正式 2B 仍用未見繁中測試驗收。
+1. 先用小模型核對 Loop 預設 2B 的 32 次層執行、其他深度／`--loop-layers N` 的 D+N 次執行、快取解碼一致性與全參數 checkpoint 交接。正式 2B 仍用未見繁中測試驗收。
 2. Gated Residual、PLE、MTP 分開測，固定底模、切分和 GPU 時間。
 3. 單項改善且通過記憶體、速度與通用品質檢查後，再合併實驗。[架構對照](docs/architecture-lab.zh-TW.md)。
 

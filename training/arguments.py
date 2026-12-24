@@ -29,12 +29,12 @@ def add_runtime(parser):
 
 
 def default_model_revision(model):
-    """The two built-in Hub checkpoints need no user-provided revision."""
+    """The built-in Hub checkpoints need no user-provided revision."""
     from . import qwen
 
     if model is None or Path(model).is_dir():
         return None
-    return {qwen.BASE_ID: qwen.BASE_REVISION, qwen.MODEL_ID: qwen.MODEL_REVISION}.get(model)
+    return qwen.REVISIONS.get(str(model))
 
 
 def require_model_source(parser, args):

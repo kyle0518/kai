@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from .progress_style import NOTEBOOK_PREFIX
 from . import optimizer_mix, prepare_sft, prepare_stage
 from kai_model.architecture_config import add_gated_residual_option
-from .model_flags import add_loop_option
+from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
 
 ROOT = Path(__file__).resolve().parents[1]
 CODE_FILE = 'kai-training.ipynb'
@@ -284,7 +284,8 @@ def build(args):
                     mtp_max_depth=args.mtp_max_depth, mtp_weight=args.mtp_weight,
                     ple=args.ple, ple_groups=args.ple_groups,
                     install_dependencies=not args.no_install, wheelhouse=args.wheelhouse,
-                    architecture=args.architecture, gated_residual=args.gated_residual)
+                    architecture=args.architecture, loop_layers=args.loop_layers,
+                    gated_residual=args.gated_residual)
     # Normalize once locally to catch bad options without registering a Kaggle job.
     job = normalize_settings(settings)
     files = sources()
@@ -480,6 +481,7 @@ def main(argv=None):
     nb.add_argument('--wheelhouse', help='mounted folder of compatible dependencies for offline install')
     nb.add_argument('--evaluate', action='store_true', help='include paired Qwen evaluation on CUDA only')
     add_loop_option(nb)
+    add_loop_layers_option(nb)
     add_gated_residual_option(nb)
     nb.add_argument('--optimizer', choices=('adafactor', 'lion', 'mix'))
     optimizer_mix.add_option(nb)
@@ -507,6 +509,7 @@ def main(argv=None):
     data.set_defaults(function=stage_data)
     args = p.parse_args(argv)
     if args.function is build:
+        check_loop_layers(p, args)
         optimizer_mix.check_args(p, args)
     try:
         return args.function(args)

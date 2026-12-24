@@ -976,7 +976,7 @@ class RealModelPlan(unittest.TestCase):
         from transformers import AutoConfig
         from training import distributed, train
 
-        repo = 'Qwen/Qwen3.5-0.8B'
+        repo = 'fixture/other'
         sha = 'a' * 40
         config = plan.pinned_text_config()
         config.hidden_size, config.intermediate_size = 1024, 3584

@@ -24,7 +24,7 @@ def smoke(argv):
     from . import full, optimizer_mix, prepare_sft, train, qwen
     from kai_model import mtp_config, ple_config
     from kai_model.architecture_config import add_gated_residual_option
-    from .model_flags import add_loop_option, loop_flags
+    from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers, loop_flags
     from .arguments import (add_attention_options, add_model_split, add_parallelism_option,
                             check_attention_options, check_model_split)
     from .progress import add_options as add_log_options
@@ -39,6 +39,7 @@ def smoke(argv):
     p.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B; or a local snapshot')
     p.add_argument('--revision')
     add_loop_option(p)
+    add_loop_layers_option(p)
     add_gated_residual_option(p)
     p.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
     p.add_argument('--optimizer', choices=tuple(full.OPTIMIZER_IDS))
@@ -48,6 +49,7 @@ def smoke(argv):
     mtp_config.add_options(p)
     ple_config.add_options(p)
     args = p.parse_args(argv)
+    check_loop_layers(p, args)
     mtp_config.check_args(p, args)
     optimizer_mix.check_args(p, args)
     check_model_split(p, args, full=True, ddp=args.nproc is not None)
@@ -66,7 +68,7 @@ def smoke(argv):
                            *(['--optimizer', args.optimizer] if args.optimizer else []),
                            *(['--optimizer-config', str(args.optimizer_config)] if args.optimizer_config else []),
                            *(['--wsd'] if args.wsd else []),
-                           *loop_flags(args.architecture),
+                           *loop_flags(args.architecture, args.loop_layers),
                            *(['--gated-residual'] if args.gated_residual else []),
                            '--gradient-accumulation', '2' if args.parallelism == 'mp-pipeline' else '1',
                            '--save-every', '1',

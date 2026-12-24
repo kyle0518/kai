@@ -300,9 +300,10 @@ def worker_command(layout, visible, *, payload, timeout=None, startup_timeout=No
 
 
 def random_model(config, dtype, attention_backend):
-    from transformers import Qwen3_5ForCausalLM
+    from .qwen import text_classes
 
-    model = Qwen3_5ForCausalLM._from_config(config, dtype=dtype, attn_implementation=attention_backend)
+    _, causal_lm = text_classes(config.model_type)
+    model = causal_lm._from_config(config, dtype=dtype, attn_implementation=attention_backend)
     model.tie_weights()
     return model
 
@@ -310,7 +311,6 @@ def random_model(config, dtype, attention_backend):
 def train_trial(payload, *, phase=lambda _name, **_state: None):
     phase('Importing training packages')
     import torch
-    from transformers import Qwen3_5TextConfig
 
     from . import distributed, fsdp2, full, mp_pipeline, precision, qwen, train
     from kai_model import mtp, mtp_config
@@ -320,15 +320,29 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     mode = payload['mode']
     is_fsdp = mode == 'fsdp2'
     microbatches = payload.get('microbatches', MICROBATCHES)
+    saved_architecture = payload.get('architecture_config')
+    if saved_architecture is not None:
+        settings = architecture_settings(
+            saved_architecture['architecture'], layers=saved_architecture['layers'],
+            repeats=saved_architecture.get('repeats'), experts=saved_architecture.get('experts'),
+            depth=payload['config']['num_hidden_layers'],
+            gated_residual=saved_architecture.get('gated_residual', False))
+    else:
+        settings = architecture_settings(
+            payload['architecture'], depth=payload['config']['num_hidden_layers'],
+            gated_residual=payload.get('gated_residual', False),
+            loop_layers=payload.get('loop_layers'))
     args = SimpleNamespace(stage=payload['stage'], model=payload['model'], revision=None, device='cuda',
-                           method='full', architecture_config=architecture_settings(
-                               payload['architecture'], gated_residual=payload.get('gated_residual', False)),
+                           method='full', architecture_config=settings,
+                           loop_layers=payload.get('loop_layers'),
                            attention_backend='sdpa', split_model=mode == 'split', fsdp2=is_fsdp,
                            mixed_precision=payload['mixed_precision'], tf32='on' if payload['tf32'] else 'off',
                            optimizer=payload['optimizer'], mp_pipeline=payload.get('mp_pipeline', False),
                            batch_size=payload['batch_size'], max_length=payload['max_length'],
                            gradient_accumulation=microbatches)
-    config = Qwen3_5TextConfig.from_dict(payload['config'])
+    args._kai_architecture_resolved = saved_architecture is not None
+    config_cls, _ = qwen.text_classes(payload['config']['model_type'])
+    config = config_cls.from_dict(payload['config'])
 
     def random_backbone(*_, dtype, attention_backend, **__):
         # The real trainer's FP32 master layout, checkpointing and GDN routing are

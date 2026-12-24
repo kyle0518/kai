@@ -38,9 +38,12 @@ class GatedQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
 
 
 def enable(decoder):
+    from .architecture_config import hybrid_depth
+
     layers = decoder.layers
-    if len(layers) != 24 or any(type(layer) is not Qwen3_5DecoderLayer for layer in layers):
-        raise ValueError('--gated-residual requires 24 stock Qwen3.5 decoder layers')
+    hybrid_depth(decoder)
+    if any(type(layer) is not Qwen3_5DecoderLayer for layer in layers):
+        raise ValueError('--gated-residual requires stock Qwen3.5 decoder layers')
     for layer in layers:
         layer.__class__ = GatedQwen3_5DecoderLayer
         layer.kai_attn_residual = ResidualGate(layer.input_layernorm.weight).train(layer.training)

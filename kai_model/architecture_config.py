@@ -3,28 +3,64 @@
 ARCHITECTURES = ('dense', 'dualloop')
 PUBLIC_ARCHITECTURES = ('dense', 'loop')
 PUBLIC_RECURRENT = ('loop',)
+DEFAULT_LOOP_LAYERS = 8
+LOOP_GROUP_SIZE = 4
 
 
 def public_architecture(value):
     # Hidden spelling compatibility for existing commands; help only shows Loop.
     return 'loop' if value == 'dualloop' else value
 
-DUAL_LOOP_CORES = (tuple(range(8, 12)), tuple(range(12, 16)))
-DUAL_LOOP_LAYERS = (*DUAL_LOOP_CORES[0], *DUAL_LOOP_CORES[1])
-DUAL_LOOP_STEPS = 2
-RECURRENT = ('dualloop',)
+
+def validate_loop_layers(value):
+    """Validate the public central Loop width before a model depth is known."""
+    if type(value) is not int or value < 8 or value % LOOP_GROUP_SIZE:
+        raise ValueError('Loop layers must be an integer multiple of 4 and at least 8')
+    return value
 
 
-def architecture_settings(architecture='dense', layers=None, repeats=None, experts=None, *, gated_residual=False):
-    if type(gated_residual) is not bool:
-        raise ValueError('Invalid gated residual setting')
-    if architecture == 'loop':
-        architecture = 'dualloop'
-    if architecture not in ARCHITECTURES:
-        raise ValueError(f'architecture must be one of {PUBLIC_ARCHITECTURES}')
-    if layers is None:
-        layers = DUAL_LOOP_LAYERS if architecture == 'dualloop' else ()
-    elif isinstance(layers, str):
+def _split_width(width):
+    """Split a width into complete groups; B gets an odd extra group.
+
+    There are always exactly two cores (and therefore two gates).  Keeping
+    this rule in one place is important because the historical flat
+    ``layers`` serialization does not store a separate A/B boundary.
+    """
+    groups = width // LOOP_GROUP_SIZE
+    a_groups = max(1, groups // 2)
+    return a_groups * LOOP_GROUP_SIZE, width - a_groups * LOOP_GROUP_SIZE
+
+
+def loop_cores(depth, width=DEFAULT_LOOP_LAYERS):
+    """Return two contiguous central cores made of complete 3+1 groups.
+
+    The pre/post segments differ by at most one group; ties place the core
+    towards the input. A and B are both variable-length cores. If the width
+    has an odd number of groups, B receives the extra group. The default
+    width reproduces the original 8-layer (4+4) layout.
+    """
+    if type(depth) is not int or depth < 24 or depth % LOOP_GROUP_SIZE:
+        raise ValueError('Loop requires at least 24 layers in complete 3+1 groups')
+    width = validate_loop_layers(width)
+    if width > depth - 2 * LOOP_GROUP_SIZE:
+        raise ValueError('Loop core must leave at least one 3+1 group before and after it')
+    start = ((depth - width) // (2 * LOOP_GROUP_SIZE)) * LOOP_GROUP_SIZE
+    a_width, _ = _split_width(width)
+    a_end = start + a_width
+    return tuple(range(start, a_end)), tuple(range(a_end, start + width))
+
+
+def _flatten(cores):
+    return sum(cores, ())
+
+
+# Compatibility aliases for callers of the original fixed-depth API.
+DUAL_LOOP_CORES = loop_cores(24)
+DUAL_LOOP_LAYERS = _flatten(DUAL_LOOP_CORES)
+
+
+def _coerce_layers(layers):
+    if isinstance(layers, str):
         fields = layers.split(',')
         if not all(field.strip().isdigit() and field.strip().isascii() for field in fields):
             raise ValueError('architecture layers must be comma-separated nonnegative indices')
@@ -34,6 +70,78 @@ def architecture_settings(architecture='dense', layers=None, repeats=None, exper
     layers = list(layers)
     if layers != sorted(set(layers)):
         raise ValueError('architecture layers must be distinct and ascending')
+    return layers
+
+
+def cores_from_layers(layers, depth=None):
+    """Deserialize saved layers structurally, without applying new defaults.
+
+    A checkpoint's selected interval is authoritative. In particular, resume
+    must not silently move an old interval just because fresh defaults have
+    changed. Only the deterministic A/B split is reconstructed from its width.
+    """
+    layers = _coerce_layers(layers)
+    width = len(layers)
+    valid = (width >= 8 and width % LOOP_GROUP_SIZE == 0
+             and bool(layers) and layers[0] >= LOOP_GROUP_SIZE
+             and layers[0] % LOOP_GROUP_SIZE == 0
+             and layers == list(range(layers[0], layers[0] + width)))
+    if valid and depth is not None:
+        if type(depth) is not int or depth < 24 or depth % LOOP_GROUP_SIZE:
+            valid = False
+        else:
+            # Keep non-empty, complete-group prefix and suffix segments. Do
+            # not require the saved interval to equal a newly generated one.
+            valid = layers[-1] < depth - LOOP_GROUP_SIZE
+    if not valid:
+        raise ValueError('Loop needs two central 3+1 groups, with two passes each')
+    a_width, _ = _split_width(width)
+    return tuple(layers[:a_width]), tuple(layers[a_width:])
+
+
+def loop_boundaries(depth, width=DEFAULT_LOOP_LAYERS):
+    """Return zero-based PLE boundaries: input, core start, and core end+1."""
+    cores = loop_cores(depth, width)
+    return 0, cores[0][0], cores[-1][-1] + 1
+
+
+DUAL_LOOP_STEPS = 2
+RECURRENT = ('dualloop',)
+
+
+def hybrid_depth(decoder):
+    depth = len(decoder.layers)
+    group = ['linear_attention'] * 3 + ['full_attention']
+    if depth < 24 or depth % 4 or list(decoder.config.layer_types) != group * (depth // 4):
+        raise ValueError('Expected at least 24 stock Qwen3.5 layers in complete 3+1 hybrid groups')
+    return depth
+
+
+def architecture_settings(architecture='dense', layers=None, repeats=None, experts=None, *,
+                          gated_residual=False, depth=None, loop_layers=None):
+    if type(gated_residual) is not bool:
+        raise ValueError('Invalid gated residual setting')
+    if architecture == 'loop':
+        architecture = 'dualloop'
+    if architecture not in ARCHITECTURES:
+        raise ValueError(f'architecture must be one of {PUBLIC_ARCHITECTURES}')
+    if loop_layers is not None:
+        loop_layers = validate_loop_layers(loop_layers)
+        if architecture != 'dualloop':
+            raise ValueError('--loop-layers requires Loop')
+    if layers is None:
+        if architecture == 'dualloop':
+            width = DEFAULT_LOOP_LAYERS if loop_layers is None else loop_layers
+            # A provisional depth lets CLI parsing precede model config loading.
+            # The trainer re-resolves this layout with the actual depth later.
+            layout_depth = depth if depth is not None else max(24, width + 2 * LOOP_GROUP_SIZE)
+            layers = list(_flatten(loop_cores(layout_depth, width)))
+        else:
+            layers = []
+    else:
+        layers = _coerce_layers(layers)
+        if loop_layers is not None and len(layers) != loop_layers:
+            raise ValueError('Loop layers and --loop-layers width disagree')
     if architecture == 'dense' and layers:
         raise ValueError('dense does not take architecture layers')
     if architecture != 'dense' and not layers:
@@ -44,8 +152,10 @@ def architecture_settings(architecture='dense', layers=None, repeats=None, exper
         experts = 1
     if type(repeats) is not int or (architecture not in RECURRENT and repeats != 1):
         raise ValueError('Only recurrent architectures repeat layers; other architectures use one pass')
-    if architecture == 'dualloop' and (tuple(layers), repeats) != (DUAL_LOOP_LAYERS, DUAL_LOOP_STEPS):
-        raise ValueError('Loop fixes two independent cores 8–11 and 12–15, with two passes each')
+    if architecture == 'dualloop':
+        if repeats != DUAL_LOOP_STEPS:
+            raise ValueError('Loop needs two central 3+1 groups, with two passes each')
+        cores_from_layers(layers, depth)
     if type(experts) is not int or experts != 1:
         raise ValueError('Dense and Loop do not use multiple experts')
     settings = dict(version=1, architecture=architecture, layers=layers, repeats=repeats, experts=experts)
@@ -57,4 +167,4 @@ def architecture_settings(architecture='dense', layers=None, repeats=None, exper
 
 def add_gated_residual_option(parser):
     parser.add_argument('--gated-residual', action='store_true',
-                        help='gate the Attention/GDN and MLP residual writebacks in all 24 Qwen3.5 layers')
+                        help='gate the Attention/GDN and MLP residual writebacks in all Qwen3.5 layers')

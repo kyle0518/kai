@@ -131,7 +131,7 @@ GPU 配置怎麼選，見[多卡規劃](docs/multi-gpu.zh-TW.md#plan-before-trai
 | `--output DIR` | 輸出目錄已存在時，新訓練寫到新的 `run-NNNN/` 子目錄，`--resume` 寫到新的 `resume-NNNN/` 子目錄，不覆蓋舊結果。 |
 | `--model MODEL` | 改用其他相容的 Qwen3.5 模型或本機權重。 |
 | `--loop` | 開啟 Loop；不加就是原版 Dense。 |
-| `--gated-residual` | 啟用 24 層的[殘差閘門](#gated-residual)，預設關閉。 |
+| `--gated-residual` | 啟用每層的[殘差閘門](#gated-residual)，預設關閉。 |
 | `--max-length N` | 設定每個 CPT 視窗或 SFT 對話的 token 上限；顯存不足時可以縮短。 |
 | `--batch-size N` | 設定每張 GPU 一次處理幾筆。 |
 | `--optimizer NAME` | 指定優化器，例如顯存吃緊時可選 `adafactor`；`mix` 依[配置檔](docs/optimizers.zh-TW.md#mixed-optimizer)分組。 |
@@ -151,10 +151,12 @@ KAI 在 Qwen3.5 文字主幹上加了四項改進。把想用的參數加到 `./
 
 | 改進 | 做什麼 | 開啟參數 |
 | --- | --- | --- |
-| <a id="ple"></a>[N-gram PLE](docs/architecture-lab.zh-TW.md#n-gram-ple-接線) | 用共用的 2／3-token 組合表補充相鄰詞組資訊，預設在第 1、3、5 組寫回主幹。 | `--ple` |
+| <a id="ple"></a>[N-gram PLE](docs/architecture-lab.zh-TW.md#n-gram-ple-接線) | 用共用的 2／3-token 組合表，在輸入、思考核心起點與核心終點三個段落邊界補充詞組資訊。 | `--ple` |
 | <a id="gated-residual"></a>[Gated Residual](docs/architecture-lab.zh-TW.md) | 在每層替 DeltaNet／Attention 和 MLP 各加一道閘門，調整各分支寫回主幹的幅度。 | `--gated-residual` |
-| <a id="loop"></a>[Loop Transformer](docs/dual-loop.zh-TW.md) | 第 3、4 組各多跑一輪，共用原本權重，再由各組的閘門決定第二輪要寫回多少。 | `--loop` |
+| <a id="loop"></a>[Loop Transformer](docs/dual-loop.zh-TW.md) | 中間兩個核心各多跑一輪，共用原本權重，並以獨立閘門控制第二輪寫回。 | `--loop`；可加 `--loop-layers N` |
 | [MTP](docs/mtp.zh-TW.md) | 除了下一個 token，訓練時也預測後面幾個 token；不會開啟推測解碼。 | `--mtp` |
+
+Loop 預設使用 8 層中央核心，並依模型 config 自動調整位置（支援 24、32、64 層）。`--loop-layers N` 可按完整四層組調整全新訓練的寬度；執行仍為 A→A→B→B、兩個閘門，並使用 D+N 次執行／快取槽。全新 Dense PLE 跟著三個段落邊界配置。resume 與評估會還原確切的舊區間及 PLE 索引，不套用新預設。
 
 **量測訓練成本。** 用同一個底模比較原版 Dense 與下列四項功能全開的設定。只想測某項功能，就只保留那項旗標。
 
