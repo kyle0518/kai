@@ -4,7 +4,6 @@ from importlib.util import find_spec
 import io
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,6 +13,7 @@ from unittest.mock import patch
 from training import prepare_sft, qwen, sft
 from training import train as trainer
 
+from .process_utils import run_command
 from .test_sft import tiny_model
 
 
@@ -122,7 +122,6 @@ class SkipBadBatchTests(unittest.TestCase):
         self.assertEqual(first_summary['step'], 1)
         with self.assertRaisesRegex(RuntimeError, 'No successful optimizer updates'):
             self.run_train('none', '--epochs', '2', '--skip-bad-batch',
-                           '--max-consecutive-bad-batches', '10', '--max-bad-batch-ratio', '1',
                            '--resume', str(first / 'checkpoint.pt'), update=self.fail_at({1, 2, 3, 4}))
         folder = self.work / 'none'
         self.assertFalse((folder / 'summary.json').exists())
@@ -325,7 +324,7 @@ with patch.object(torch.nn.utils, 'get_total_norm', side_effect=bad_norm):
                 env = {**os.environ,'OMP_NUM_THREADS':'1','MKL_NUM_THREADS':'1',
                        'GLOO_SOCKET_IFNAME':'lo',
                        'PYTHONPATH':os.pathsep.join([str(repo), os.environ.get('PYTHONPATH','')])}
-                result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=100)
+                result = run_command(command, env=env, text=True, capture_output=True, timeout=100)
                 if result.returncode and 'gloo/transport/tcp/device.cc' in result.stderr and (
                         'Operation not permitted' in result.stderr):
                     self.skipTest('Environment disallows local Gloo sockets')

@@ -20,7 +20,12 @@ class Predictor(nn.Module):
     """
     def __init__(self, config):
         super().__init__()
-        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5RMSNorm
+        if config.model_type == 'qwen3_5_moe_text':
+            from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+                Qwen3_5MoeDecoderLayer as Decoder, Qwen3_5MoeRMSNorm as Norm)
+        else:
+            from transformers.models.qwen3_5.modeling_qwen3_5 import (
+                Qwen3_5DecoderLayer as Decoder, Qwen3_5RMSNorm as Norm)
 
         if (getattr(config, 'mtp_num_hidden_layers', None) != 1
                 or getattr(config, 'mtp_use_dedicated_embeddings', False)):
@@ -30,10 +35,10 @@ class Predictor(nn.Module):
         self.config.layer_types = ['full_attention']
         hidden = config.hidden_size
         self.fc = nn.Linear(2 * hidden, hidden, bias=False)
-        self.layers = nn.ModuleList([Qwen3_5DecoderLayer(self.config, 0)])
-        self.norm = Qwen3_5RMSNorm(hidden, eps=config.rms_norm_eps)
-        self.pre_fc_norm_hidden = Qwen3_5RMSNorm(hidden, eps=config.rms_norm_eps)
-        self.pre_fc_norm_embedding = Qwen3_5RMSNorm(hidden, eps=config.rms_norm_eps)
+        self.layers = nn.ModuleList([Decoder(self.config, 0)])
+        self.norm = Norm(hidden, eps=config.rms_norm_eps)
+        self.pre_fc_norm_hidden = Norm(hidden, eps=config.rms_norm_eps)
+        self.pre_fc_norm_embedding = Norm(hidden, eps=config.rms_norm_eps)
 
     def forward(self, hidden, embedding, attention_mask, rotary, hop):
         # State after hop-1 and e_{t+hop} predict x_{t+hop+1}.
@@ -88,6 +93,23 @@ def load_weights(module, model, revision, dtype):
                 tensors[name] = f.get_tensor(key).to(dtype)
     if not tensors:
         raise ValueError('No official mtp.* weights found; MTP is not randomly initialized')
+    # Qwen distributes each expert separately. Transformers uses two packed parameters.
+    prefix = 'layers.0.mlp.experts.'
+    if any(name.startswith(prefix + '0.') for name in tensors):
+        try:
+            for dest, parts in [('gate_up_proj', ('gate_proj', 'up_proj')), ('down_proj', ('down_proj',))]:
+                packed = torch.empty_like(module.state_dict()[prefix + dest], device='cpu', dtype=dtype)
+                for i, expert in enumerate(packed):
+                    for row, part in zip(expert.chunk(len(parts)), parts, strict=True):
+                        value = tensors.pop(f'{prefix}{i}.{part}.weight')
+                        if value.shape != row.shape:
+                            raise ValueError(f'Invalid MTP expert shape at {i}.{part}')
+                        row.copy_(value)
+                if prefix + dest in tensors:
+                    raise ValueError('Mixed packed and unpacked MTP experts')
+                tensors[prefix + dest] = packed
+        except KeyError as exc:
+            raise ValueError(f'Missing MTP expert tensor {exc}') from exc
     module.load_state_dict(tensors, strict=True)
 
 

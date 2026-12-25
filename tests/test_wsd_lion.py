@@ -34,8 +34,8 @@ class Schedule(unittest.TestCase):
         self.assertEqual(wsd.factor(wsd.plan(1), 0), (1., 'stable'))
 
     def test_restore_wsd_but_do_not_change_other_checkpoints(self):
-        saved = {'lr_schedule': wsd.plan(100)}
-        self.assertIs(wsd.select(SimpleNamespace(), 5_000, saved), saved['lr_schedule'])
+        saved = {'lr_schedule': wsd.plan(100), 'step': 0}
+        self.assertIs(wsd.select(SimpleNamespace(), 100, saved), saved['lr_schedule'])
         with self.assertRaisesRegex(ValueError, 'cannot change'):
             wsd.select(SimpleNamespace(wsd=True), 100, {'warmup_steps': 20})
         with self.assertRaisesRegex(ValueError, 'omit --warmup-steps'):
@@ -43,6 +43,29 @@ class Schedule(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Invalid WSD'):
             wsd.select(SimpleNamespace(), 100, {'lr_schedule': dict(wsd.plan(100), stable_steps=999)})
         self.assertEqual(wsd.select(SimpleNamespace(warmup=True), 100), (10, 100))
+
+    def test_resume_extends_the_horizon_instead_of_decaying_at_the_old_one(self):
+        saved = {'lr_schedule': wsd.plan(100), 'step': 50}
+        extended = wsd.select(SimpleNamespace(), 200, saved)
+        self.assertEqual(extended, wsd.replan(saved['lr_schedule'], 200, 50))
+        self.assertEqual((extended['warmup_steps'], extended['planned_updates']), (10, 200))
+        # Steps that used to sit at the floor LR now stay on the plateau, then reach it at the new end.
+        self.assertEqual(wsd.factor(extended, 150), (1., 'stable'))
+        self.assertEqual(wsd.factor(extended, 199), (.1, 'decay'))
+        self.assertTrue(wsd.valid(extended))
+        # A run that already started decaying cannot be extended.
+        with self.assertRaisesRegex(ValueError, 'already decaying'):
+            wsd.select(SimpleNamespace(), 200, {'lr_schedule': wsd.plan(100), 'step': 95})
+        with self.assertRaisesRegex(ValueError, 'shorter than that'):
+            wsd.select(SimpleNamespace(), 5, {'lr_schedule': wsd.plan(100), 'step': 50})
+
+    def test_schedule_only_resume_signature(self):
+        before = dict(stage='sft', lr_schedule=wsd.plan(100))
+        after = dict(stage='sft', lr_schedule=wsd.replan(wsd.plan(100), 200, 50))
+        self.assertEqual(wsd.compatible_signature(before, after, 50), after)
+        self.assertIsNone(wsd.compatible_signature(before, dict(after, stage='cpt'), 50))
+        self.assertIsNone(wsd.compatible_signature(before, before, 50))
+        self.assertIsNone(wsd.compatible_signature(before, dict(after, lr_schedule=wsd.plan(200)), 50))
 
     def test_legacy_compatibility_only_for_unchanged_optimizer_and_schedule(self):
         from training import data_cache_compat as compat, full, prepare_sft, rl, train

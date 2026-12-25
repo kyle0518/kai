@@ -2,15 +2,25 @@
 
 **Adapt a language model to Taiwanese Traditional Chinese with your own data.**
 
-**English** · [繁體中文](README.zh-TW.md) · [Quick start](#quick-start) · [CPT](#cpt) · [SFT](#sft) · [RL](#rl) · [Common options](#common-options) · [Guides](#guides) · [Model switches](#model-switches)
+**English** · [繁體中文](README.zh-TW.md) · [Setup and shared options](#setup-and-shared-options) · [CPT](#cpt) · [SFT](#sft) · [RL](#rl) · [Model switches](#model-switches) · [Guides](#guides)
 
-KAI is an open-source training toolkit built on the text backbone of the [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B). Use articles for continued pretraining (CPT), reviewed conversations for supervised fine-tuning (SFT), then compare against the original model. Dense is the default backbone for both planning and training. Use `--loop` to opt into [Loop](#loop). Both architectures train all text weights. This repository ships tools, not KAI weights or a corpus.
+KAI is an open-source training toolkit built on the text backbone of the [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B). It divides training into three stages:
+
+| Stage | Best for | Input data | Prerequisite |
+| --- | --- | --- | --- |
+| [CPT](#cpt) | Teach the model Taiwanese Traditional Chinese prose, terminology, and written style | Articles, books, and other continuous text | None |
+| [SFT](#sft) | Teach dialogue, instruction following, persona, and response format | Reviewed conversations | None; may follow CPT |
+| [RL](#rl) | Improve correctness with verifiable answers | Tasks with exact answers | A completed SFT run |
+
+**Start with SFT, then add CPT or RL only when needed.** CPT and RL are optional experiments, not mandatory steps. Planning and training use the stock Dense backbone by default; add `--loop` to opt into [Loop](#model-switches). Both architectures train all text weights. This repository ships tools, not KAI weights or a corpus.
+
+[Qwen3.5 family and layer placement](docs/architecture-lab.md) covers Dense and MoE text backbones from 0.8B to 397B-A17B.
 
 ![KAI workflow: prepare data, train and evaluate](docs/assets/kai-workflow.svg)
 
-## Quick start
+## Setup and shared options
 
-### 1. Set up the environment
+### 1. Install the environment
 
 Use Bash on a Linux machine with an NVIDIA GPU. If you don't have uv, use the [official installer](https://docs.astral.sh/uv/getting-started/installation/):
 
@@ -24,24 +34,15 @@ git clone https://github.com/kyle0518/kai.git
 cd kai
 ```
 
-**Choose one install route.** If you have a causal-conv1d wheel, go to A. You can also [prebuild it](#build-causal-wheel) and then use A. For a direct install without a wheel, use B.
+**Choose one install route.** Use A when you have a causal-conv1d wheel. Use B for a direct install without a wheel.
 
 #### A. Install with a prebuilt wheel
-
-If you already have the wheel, skip the build. Pass its file path, not a directory. KAI-exported wheels can be renamed and installed directly from read-only storage: setup checks compatibility inside the archive and uses a temporary filename for the installer. Keep the matching JSON alongside the wheel if you have it so setup can verify the checksum. Official wheels that carry compatibility details only in their release filenames must keep those names.
 
 ```bash
 bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
-<a id="build-causal-wheel"></a>
-**Don't have a wheel and want to build it first?** On the build machine, enter the KAI checkout and activate a Python and CUDA PyTorch environment matching the training machine. You also need a compatible `nvcc` and C++ compiler. You don't need to run full KAI setup before building.
-
-```bash
-python -m training.build_causal_conv1d_wheel --output wheelhouse
-```
-
-Use `--jobs N` to limit parallel compiler processes (for example, `--jobs 4`). If RAM is tight, use `--jobs 1`. If omitted, the script uses `MAX_JOBS` when set and 2 otherwise. Save the `.whl` and `.whl.json` on persistent storage, then copy both to the training checkout's `wheelhouse/` and run the install command above. Other dependencies still install normally; you don't need a fully offline wheelhouse.
+KAI-exported wheels can be renamed and installed from read-only storage: setup checks compatibility inside the archive and uses a temporary filename for the installer. Keep the matching `.whl.json` beside the wheel when available so setup can verify its checksum.
 
 #### B. Install without a prebuilt wheel
 
@@ -49,240 +50,380 @@ Use `--jobs N` to limit parallel compiler processes (for example, `--jobs 4`). I
 bash training/setup-uv.sh
 ```
 
-Setup creates a Python 3.12 `.venv`, selects the CUDA PyTorch build, and installs the [required CUDA packages](docs/attention.md). If there is no matching official wheel, it compiles causal-conv1d with local `nvcc`, which can take a while.
+Setup creates a Python 3.12 `.venv`, selects the CUDA PyTorch build, and installs dependencies. If no compatible official wheel is available, it compiles causal-conv1d with local `nvcc`, which can take a while.
+
+To build the wheel first, run this in the KAI checkout on the build machine:
+
+```bash
+python -m training.build_causal_conv1d_wheel --output wheelhouse
+```
+
+Use `--jobs N` to limit parallel compiler processes; use `--jobs 1` when RAM is tight. Save the `.whl` and `.whl.json` on persistent storage, then copy both to the training machine's `wheelhouse/`.
 
 #### Check the environment
 
 ```bash
-source .venv/bin/activate && ./kai doctor
+source .venv/bin/activate
+./kai doctor
 ```
 
-Continue after `GPU environment checks passed`. To require working Gated DeltaNet acceleration, use `./kai doctor --require-gdn-kernels`. In a new terminal, activate `.venv` again; no reinstall is needed.
-
-#### Optional: checkpoint backups and training metrics
-
-**Hugging Face backups.** Create a private model repo. In the same terminal you use for training, sign in with a token that has write access and set the repo as the backup destination:
+Continue after `GPU environment checks passed`. To require working Gated DeltaNet acceleration:
 
 ```bash
+./kai doctor --require-gdn-kernels
+```
+
+#### Optional: backups and metrics
+
+```bash
+# Private Hugging Face checkpoint backups
 hf auth login
 export HF_CHECKPOINT_REPO=YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO
-```
 
-**Weights & Biases metrics.** With `.venv` active, install the optional dependency, sign in, and set the project that should receive your training metrics:
-
-```bash
+# Weights & Biases
 uv pip install -r training/requirements-wandb.txt
 wandb login
 export WANDB_PROJECT=YOUR_PROJECT
-# For a team project, optionally set: export WANDB_ENTITY=YOUR_TEAM
 ```
 
-### 2. Prepare data
+### 2. Shared directories and training concepts
 
-Start with UTF-8 articles or books from at least two independent sources, with one uniquely named `.txt` file per document. Replace the input path with your TXT folder:
-
-```bash
-./kai clean --input "/path/to/your/txt-folder" --output data/corpus.jsonl --preview
-./kai prepare cpt --input data/corpus.jsonl --output data/cpt --preview
-```
-
-`clean --preview` shows what was removed; `prepare --preview` shows examples from both splits. Add `--overwrite` only to rebuild existing outputs, or `--check` to verify them. If you already have JSONL, skip cleaning and see the [data formats guide](docs/data-formats.md).
-
-<a id="sft-studio"></a>
-### 2A. Optional: generate reviewed SFT dialogues
-
-`sft-data` generates multi-turn conversations with OpenAI, Mistral, or Gemini, using KAI's character and an optional SillyTavern V2/V3 card. Keep credentials and the workspace outside the Git checkout. The defaults are `~/.config/kai/sft-studio.env` (mode `600`) and `~/.local/share/kai/sft-studio`; environment variables override the secrets file.
-
-```bash
-./kai sft-data init
-# Edit the external secrets file and select models available to your accounts.
-./kai sft-data doctor
-./kai sft-data estimate --budget-tokens 50000
-./kai sft-data generate --budget-tokens 50000 --limit 2 --concurrency 2
-./kai sft-data review
-./kai sft-data export --output "$HOME/.local/share/kai/sft-studio/approved.jsonl"
-./kai prepare sft --input "$HOME/.local/share/kai/sft-studio/approved.jsonl" \
-  --reviewed --output data/sft-generated
-```
-
-Use `./kai sft-data import-card /path/to/card.png` for a SillyTavern JSON or PNG card. `first_mes` stays character data, prompt-override fields are ignored, and every generated conversation requires human review. The budget is a conservative input+output **token** limit, not a dollar guarantee. See the [SFT Studio guide](docs/sft-studio.zh-TW.md) for configuration, budgeting, card import, resume, and export details.
-
-<a id="common-options"></a>
-### 3. Plan and start training
-
-#### Plan the run
-
-Run the command printed under **Recommended usage**. The planner checks free VRAM on the visible GPUs and defaults to the pinned Qwen3.5-2B instruction model with the stock Dense backbone. Add `--loop` to plan Loop. It does not start a persistent training run. It uses short synthetic trials for throughput and, when prepared data is available, counts the real training tokens to estimate time for each timed layout.
-
-```bash
-./kai plan cpt --data data/cpt
-```
-
-| Option | When to use it |
-| --- | --- |
-| `--goal fit` / `--goal throughput` | Use `fit` (default) to see what runs with fewer GPUs. Use `throughput` when several GPUs are free and you want a shorter run; it prefers DDP if at least two compatible GPUs can each hold a full training replica. |
-| `--data DIR` | Set the prepared data path in the recommended command, such as `data/cpt`. |
-| `--output DIR` | Name the run directory. Leave it out of `plan` to get the first unused numbered path, such as `runs/cpt-01`. |
-| `--model MODEL` | Start from a different compatible Qwen3.5 model or a local snapshot. |
-| `--loop` | Estimate Loop; omit for the stock Dense backbone. |
-| `--gated-residual` | Include the layer-level Attention/GDN and MLP residual gates in estimates and trials (Dense or Loop). |
-| `--max-length N` | Set the token limit for each CPT window or SFT conversation. Shorten it if VRAM is tight. |
-| `--batch-size N` | Set how many examples each GPU processes at once. |
-| `--optimizer NAME` | Fix the optimizer, for example `adafactor` if memory is tight; `mix` reads a [group config](docs/optimizers.md#mixed-optimizer). |
-| `--mixed-precision MODE` | Set compute precision explicitly, for example `bf16` on a compatible GPU. |
-| `--parallelism MODE` | Evaluate only the specified multi-GPU layout, such as `ddp` or `fsdp2`. |
-
-See the [GPU planner guide](docs/multi-gpu.md#plan-before-training) for how KAI chooses a layout.
-
-#### Set training options manually
-
-To run training without the planner, specify the settings directly. An existing output directory can be reused:
-
-```bash
-./kai train cpt --model Qwen/Qwen3.5-2B --loop \
-  --data data/cpt --output runs/cpt-01 --optimizer adafactor \
-  --max-length 1024 --mixed-precision auto
-```
-
-| Option | When to use it |
-| --- | --- |
-| `--data DIR` | Use the directory created by `prepare`, such as `data/cpt`. |
-| `--output DIR` | If this path exists as a directory, a fresh run writes to a new `run-NNNN/` child and `--resume` writes to a new `resume-NNNN/` child. Previous files are untouched. |
-| `--model MODEL` | Start from a different compatible Qwen3.5 model or a local snapshot. |
-| `--loop` | Use Loop; omit for the stock Dense backbone. |
-| `--gated-residual` | Enable the [layer-level residual gates](#gated-residual); off by default. |
-| `--max-length N` | Set the token limit for each CPT window or SFT conversation. Shorten it if VRAM is tight. |
-| `--batch-size N` | Set how many examples each GPU processes at once. |
-| `--optimizer NAME` | Fix the optimizer, for example `adafactor` if memory is tight; `mix` reads a [group config](docs/optimizers.md#mixed-optimizer). |
-| `--mixed-precision MODE` | Set compute precision explicitly, for example `bf16` on a compatible GPU. |
-| `--parallelism MODE` | Choose a specific multi-GPU layout, such as `ddp` or `fsdp2`. |
-| `--gradient-accumulation N` | Combine more batches per optimizer update without increasing the per-GPU batch size. |
-| `--epochs N` / `--max-steps N` | Set full passes through the data and, optionally, a cap on total optimizer updates. |
-| `--resume CHECKPOINT_OR_REPO` | Continue the same stage from a local checkpoint or private Hugging Face repo, keeping optimizer state. [Resume guide](docs/time-limits.md) |
-| `--init-full RUN_DIR` | Start [SFT from a completed CPT run](docs/training-stages.md#sft), keeping the text weights and starting a fresh optimizer; choose the model switches again. |
-
-See the [command reference](docs/cli-reference.md) for defaults and other options.
-
-## Complete workflows
-
-Complete the environment setup above and run these commands from the repository root. The examples use `D="$PWD/work"`; replace it with persistent storage that has enough space. Use only data you are authorized to train on, and retain source, version, and review records. See the common options above and the [command reference](docs/cli-reference.md). `plan` supports fresh CPT and SFT only; RL starts from a completed SFT run. For each stage, follow **data preparation → preflight → training → evaluation on the same questions**. CPT and RL are optional experiments, not steps that must be run merely to complete the pipeline.
-
-<a id="cpt"></a>
-## CPT: continued pretraining on Traditional Chinese text
-
-**Purpose:** help the model become familiar with Taiwanese Traditional Chinese prose. This is not dialogue fine-tuning, and SFT does not always require CPT first.
-
-**1. Prepare and check the data.** Use one UTF-8 TXT file per book or article, with unique filenames and at least two independent source families. Existing JSONL can instead provide a unique `doc_id` and `text` on each line. Chapters from the same book must share a `family_id` so they cannot leak across the train/validation split.
+The examples below use:
 
 ```bash
 D="$PWD/work"
 mkdir -p "$D/data" "$D/runs"
+```
+
+Replace `D` with persistent storage that has enough space. Use only data you are authorized to train on, and retain source, version, and review records.
+
+All three stages follow the same rhythm:
+
+```text
+Prepare data → split and check with prepare → dry-run preflight → plan/train → evaluate on the same questions
+```
+
+Shared options:
+
+| Option | Purpose |
+| --- | --- |
+| `--data DIR` | Use the directory created by `prepare` |
+| `--output DIR` | Set the run directory; an existing directory gets a new `run-NNNN/` child |
+| `--model MODEL` | Select the base model or local weights |
+| `--max-length N` | Token limit for each CPT window or SFT conversation |
+| `--validation-windows N` | Maximum deterministic, length-stratified validation rows (default: 128) |
+| `--batch-size N` | Examples processed at once per GPU |
+| `--gradient-accumulation N` | Accumulate multiple batches before each optimizer update |
+| `--optimizer NAME` | For example `adafactor`, `adamw`, `muon`, `lion`, or `mix` |
+| `--mixed-precision MODE` | For example `bf16`; use `auto` when compatibility is uncertain |
+| `--parallelism MODE` | Multi-GPU mode such as `ddp` or `fsdp2` |
+| `--epochs N` / `--max-steps N` | Full passes through the data or a cap on total optimizer updates |
+| `--eval-every N|auto` | Periodic validation interval; `auto` calibrates to about 5% overhead, `0` keeps only initial/final validation |
+| `--save-best` | Keep a verified best checkpoint; optionally smooth selection with `--best-loss-ema` |
+| `--resume CHECKPOINT` | Continue the same stage with optimizer state |
+| `--init-full RUN_DIR` | Continue from another stage's weights with a fresh optimizer |
+
+See the [command reference](docs/cli-reference.md) for defaults and all options.
+
+<a id="cpt"></a>
+
+## 1. CPT: continued pretraining on Traditional Chinese text
+
+**Purpose:** expose the model to large amounts of Taiwanese Traditional Chinese prose so it can learn language distribution, terminology, written style, and domain knowledge. CPT does not use a chat template and is not dialogue fine-tuning.
+
+**Use CPT when:**
+
+- The model is not familiar enough with Taiwanese Traditional Chinese.
+- You have a large authorized collection of articles, books, or domain documents.
+- SFT data is limited but the model lacks background language data.
+
+If the goal is only to improve dialogue behavior, start with direct SFT instead.
+
+### 1.1 Prepare the text data
+
+Use one UTF-8 TXT file per book or article, with unique filenames and at least two independent source families. Existing JSONL can instead provide a unique `doc_id` and `text` on each line. Chapters from the same book must share a `family_id`.
+
+```bash
 ./kai clean --input "/path/to/your/txt-folder" \
-  --output "$D/data/books.jsonl" --manifest "$D/data/books-clean.json" --preview
+  --output "$D/data/books.jsonl" \
+  --manifest "$D/data/books-clean.json" --preview
+
 ./kai prepare cpt --input "$D/data/books.jsonl" \
   --output "$D/data/cpt" --preview
+```
+
+- `clean --preview`: inspect what was removed from the source text.
+- `prepare --preview`: inspect train and validation samples.
+- `--overwrite`: explicitly replace existing outputs.
+- `--check`: verify existing outputs without rebuilding.
+
+CPT defaults to 2,048-token windows. Long documents are split into consecutive windows, and context does not carry across windows.
+
+### 1.2 Preflight
+
+```bash
 ./kai prepare cpt --check --output "$D/data/cpt"
+
 ./kai train cpt --dry-run --data "$D/data/cpt" \
   --model Qwen/Qwen3.5-2B --no-hf-upload
 ```
 
-`clean --preview` and `prepare --preview` inspect cleaning and split samples; `--check` only reads existing outputs. CPT defaults to 2,048-token windows, and context does not carry across windows.
-
-**2. Plan and train.** Prefer the command printed by `plan`; the following is a manual example and requires a new output directory:
+### 1.3 Plan and train
 
 ```bash
 ./kai plan cpt --data "$D/data/cpt"
+
 ./kai train cpt --model Qwen/Qwen3.5-2B \
-  --data "$D/data/cpt" --output "$D/runs/cpt" --epochs 1
+  --data "$D/data/cpt" \
+  --output "$D/runs/cpt" \
+  --epochs 1
 ```
 
-**3. Validate and hand off.** Check for finite loss and a reloadable checkpoint, and retain `run.json`, `summary.json`, `metrics.jsonl`, and `checkpoint.pt`. To move to SFT, pass the **actual completed CPT run directory** with `--init-full`, not `--resume`, which is for the same stage. Keep a direct-SFT baseline so you can tell whether CPT actually helps. See the [CPT stage guide](docs/training-stages.md#cpt) and [data formats](docs/data-formats.md).
+Prefer the command printed by `plan`. The planner uses visible GPU memory and the prepared data to estimate viable training configurations.
 
-<a id="sft"></a>
-## SFT: supervised fine-tuning on demonstrations
+### 1.4 Validate and hand off to SFT
 
-**Purpose:** teach the model how to answer, ask follow-up questions, and correct itself using high-quality demonstrations rather than memorizing prose.
+Check for finite loss and a reloadable checkpoint, and retain:
 
-**1. Prepare reviewed conversations.** Use one JSONL conversation per line with `family_id` and `messages`. An optional opening `system` message is allowed; subsequent `user` and `assistant` messages must alternate and the conversation must end with `assistant`. Only the final assistant answer contributes to loss. Overlength examples are rejected rather than silently truncated.
-
-```json
-{"family_id":"meeting","messages":[{"role":"user","content":"會議改到四點了，請幫我重述。"},{"role":"assistant","content":"會議改到下午四點。"}]}
+```text
+run.json
+summary.json
+metrics.jsonl
+checkpoint.pt
 ```
 
-**2. Split, check, and preflight.** `--reviewed` means that you performed human review; it is not an automatic review. Related rewrites should share a `family_id`, and train/validation families must remain disjoint.
+Once the SFT dataset is ready, pass the actual completed CPT run directory:
 
 ```bash
-D="$PWD/work"
+./kai train sft --data "$D/data/sft" \
+  --init-full "$D/runs/cpt" \
+  --output "$D/runs/sft-from-cpt"
+```
+
+Use `--init-full` when changing stages. Use `--resume` only to continue the same stage. Keep a direct-SFT baseline so you can tell whether CPT actually helps.
+
+See the [CPT stage guide](docs/training-stages.md#cpt) and [data formats](docs/data-formats.md) for details.
+
+<a id="sft"></a>
+
+## 2. SFT: supervised fine-tuning on demonstrations
+
+**Purpose:** teach the model how to answer, ask follow-up questions, correct itself, follow formats, and maintain a persona with high-quality demonstrations. SFT is KAI's main dialogue-training stage.
+
+**Use SFT when:**
+
+- You want more natural Taiwanese Traditional Chinese dialogue.
+- You want to establish or adjust KAI's persona.
+- You want fewer refusals, evasions, format errors, or character breaks.
+- You want to teach a specific response style.
+
+### 2.1 Prepare reviewed conversations
+
+Use one JSONL conversation per line with `family_id` and `messages`. An optional opening `system` message is allowed; subsequent `user` and `assistant` messages must alternate, and the conversation must end with `assistant`.
+
+```json
+{"family_id":"meeting-01","messages":[{"role":"user","content":"會議改到四點了，請幫我重述。"},{"role":"assistant","content":"會議改到下午四點。"}]}
+```
+
+Notes:
+
+- Provide clean `messages` only. **Do not add** Qwen special tokens such as `<|im_start|>` or `<|im_end|>` yourself; KAI applies the official chat template through the tokenizer.
+- Only the final assistant answer and EOS contribute to loss.
+- Overlength examples are rejected rather than silently truncated.
+- Related rewrites should share a `family_id`, and train/validation families must remain disjoint.
+
+### 2.2 Data route A: use your own conversations
+
+```bash
 ./kai prepare sft --input "$D/private/dialogues.jsonl" \
   --reviewed --output "$D/data/sft" --preview
+
 ./kai prepare sft --check --output "$D/data/sft"
+```
+
+`--reviewed` means that you performed human review; it is not an automatic review. Record sources, versions, and usage permission separately.
+
+### 2.3 Data route B: generate conversations with SFT Studio
+
+SFT Studio generates multi-turn conversations with OpenAI, Mistral, or Gemini, using KAI's character and an optional SillyTavern V2/V3 card. Credentials and the workspace stay outside the Git checkout by default:
+
+- `~/.config/kai/sft-studio.env`, which must have mode `600`
+- `~/.local/share/kai/sft-studio`
+
+```bash
+./kai sft-data init
+
+# Edit the external secrets file and select models available to your accounts.
+./kai sft-data doctor
+./kai sft-data estimate
+./kai sft-data generate --limit 2 --concurrency 2
+./kai sft-data budget
+./kai sft-data status
+./kai sft-data quality
+./kai sft-data review
+./kai sft-data export \
+  --output "$HOME/.local/share/kai/sft-studio/approved.jsonl" \
+  --min-families 2 --max-family-share 0.5 \
+  --max-repeated-assistant-turns 0
+
+./kai prepare sft \
+  --input "$HOME/.local/share/kai/sft-studio/approved.jsonl" \
+  --reviewed --output "$D/data/sft-canary"
+./kai prepare sft --check --output "$D/data/sft-canary"
+```
+
+Import a character card:
+
+```bash
+./kai sft-data import-card /path/to/card.png
+```
+
+`first_mes` stays character data, and prompt-override fields are not imported. Every generated conversation still requires human review. OpenAI usage is constrained by persistent input+output **token** quotas using KAI's stable local model-family policy: Astra/Sol models, including GPT-6.3 Astra and GPT-6.2 Sol, share 250,000; Terra/Luna models, including GPT-6 Luna and GPT-6.1 Terra, share 2,500,000. This local grouping is intentionally decoupled from the official Data Sharing model list; provider eligibility and billing remain authoritative. Mistral and Gemini are not subject to these quotas. Usage accumulates until manually reset with `./kai sft-data budget --reset ...`. This is not a dollar guarantee and only tracks calls recorded by KAI. See the [SFT Studio guide](docs/sft-studio.zh-TW.md) for full configuration.
+
+Generator and user-simulator prompt rules are separate under `policy.generator.extra_rules` and `policy.user_simulator.extra_rules`; core safety policy remains shared and cannot be disabled.
+
+Provider-exposed reasoning text/summaries and reasoning token counts are stored separately in the SQLite `calls` ledger and shown during `review`; they never enter SFT `messages` or exports. OpenAI Chat Completions generally exposes token counts, not raw chain-of-thought.
+
+The first real canary is exactly **2 human-approved conversations from 2 independent families**. With the existing splitter this yields 1 train and 1 validation row. Export uses the strict v3 manifest and quality gate; `prepare sft` revalidates its checksum, provenance, reviewers, and gate. Training signatures bind the prepared manifest and Studio export hashes. Before release, seal the evaluation protocol, run paired `base/full` evaluation with `--prepared-data`, complete every blind-review label, then use `./kai release verify/approve/check`. The immutable release receipt is the final human approval marker; it does not deploy anything automatically. See the [SFT Studio guide](docs/sft-studio.zh-TW.md) for the complete canary and release commands.
+
+### 2.4 Preflight
+
+```bash
 ./kai train sft --dry-run --data "$D/data/sft" \
   --model Qwen/Qwen3.5-2B --no-hf-upload
 ```
 
-For generated data, first follow the [SFT Studio workflow](#sft-studio): `init → doctor → estimate → generate → review → export`. Pass only the approved `approved.jsonl` export to `prepare sft --input`; generation does not replace human review. See the [SFT Studio guide (Traditional Chinese)](docs/sft-studio.zh-TW.md) for credentials, cards, budgets, and export details.
+For SFT Studio data, replace `--data` with `$D/data/sft-canary`.
 
-**3. Plan and train.** Use `--init-full` to start from CPT. For a direct-SFT baseline, omit it, add `--model Qwen/Qwen3.5-2B`, and choose a different new output directory.
+### 2.5 Plan and train
+
+Keep at least two versions when possible: a direct-SFT baseline and an optional CPT+SFT run.
 
 ```bash
 ./kai plan sft --data "$D/data/sft"
-./kai train sft --data "$D/data/sft" \
-  --init-full "$D/runs/cpt" --output "$D/runs/sft" \
+```
+
+**Direct SFT:**
+
+```bash
+./kai train sft --model Qwen/Qwen3.5-2B \
+  --data "$D/data/sft" \
+  --output "$D/runs/sft-direct" \
   --max-length 2048 --epochs 1
 ```
 
-**4. Resume and evaluate.** Same-stage resumption requires the same data, base model, architecture, and hyperparameters; pass the previous `checkpoint.pt`. Step limits are absolute, so increase `--epochs` after completing an epoch. Use `--init-full`, not `--resume`, when changing stages.
+**CPT + SFT:**
 
 ```bash
-./kai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" \
-  --output "$D/runs/sft-resumed" \
-  --resume "$D/runs/sft/checkpoint.pt" --max-length 2048 --epochs 2
-./kai eval --device cuda --full-run "$D/runs/sft" \
-  --output "$D/runs/eval-sft"
+./kai train sft --data "$D/data/sft" \
+  --init-full "$D/runs/cpt" \
+  --output "$D/runs/sft-from-cpt" \
+  --max-length 2048 --epochs 1
 ```
 
-Compare the stock model, direct SFT, and CPT+SFT with identical prompts and decoding settings, followed by human blind review; training loss alone is not acceptance. See the [SFT stage guide](docs/training-stages.md#sft) and [dialogue data and evaluation](docs/paired-evaluation.md).
+### 2.6 Resume and evaluate
+
+Same-stage resumption requires the same data, base model, architecture, and hyperparameters. Pass the previous `checkpoint.pt`:
+
+```bash
+./kai train sft --data "$D/data/sft" \
+  --init-full "$D/runs/cpt" \
+  --output "$D/runs/sft-resumed" \
+  --resume "$D/runs/sft-from-cpt/checkpoint.pt" \
+  --max-length 2048 --epochs 2
+```
+
+Evaluate:
+
+```bash
+./kai eval --device cuda --full-run "$D/runs/sft-direct" \
+  --output "$D/runs/eval-sft-direct"
+
+./kai eval --device cuda --full-run "$D/runs/sft-from-cpt" \
+  --output "$D/runs/eval-sft-from-cpt"
+```
+
+Compare the stock model, direct SFT, and CPT+SFT with identical prompts and decoding settings, followed by human blind review. Training loss alone is not acceptance.
+
+For a Studio canary, preregister the protocol and bind evaluation to the exact prepared data:
+
+```bash
+./kai eval --write-seal "$D/runs/eval-canary-seal.json" --profile quick
+./kai eval --device cuda --full-run "$D/runs/sft-canary" \
+  --prepared-data "$D/data/sft-canary" \
+  --seal "$D/runs/eval-canary-seal.json" --profile quick \
+  --output "$D/runs/eval-sft-canary"
+```
+
+Complete all labels in `review.jsonl`, rerun with `--report-only`, then verify and approve the artifact chain with `./kai release`.
+
+See the [SFT stage guide](docs/training-stages.md#sft) and [dialogue data and evaluation](docs/paired-evaluation.md) for details.
 
 <a id="rl"></a>
-## RL: RLOO/RLVR with verifiable answers
 
-**Purpose:** reward only answers with an objective, independently reproducible ground truth. Open-ended role-play and value judgments are not suitable for this reward directly.
+## 3. RL: RLOO/RLVR with verifiable answers
 
-**1. Prepare verifiable tasks.** Each line contains `prompt`, an exact `answer`, and `family_id`. Related variants share a family, and evaluation questions must not enter training. Answers are scored by exact comparison after trimming surrounding whitespace, so test the verifier with positive, negative, and formatting edge cases first.
+**Purpose:** reward only answers with objective, independently reproducible ground truth, then use that signal to improve correctness. Open-ended role-play and value judgments are not suitable for this reward directly.
+
+**Use RL when:**
+
+- You already have a working SFT model.
+- Tasks have unique or clearly verifiable answers.
+- Examples include arithmetic, format extraction, rule checks, or exact-answer QA.
+
+If the problem is unnatural dialogue or an unstable persona, return to SFT data instead of adding RL.
+
+### 3.1 Prepare verifiable tasks
+
+Each line contains `prompt`, an exact `answer`, and `family_id`:
 
 ```json
-{"family_id":"arithmetic","prompt":"只回覆 19 加 24 的阿拉伯數字結果。","answer":"43"}
+{"family_id":"arithmetic-01","prompt":"只回覆 19 加 24 的阿拉伯數字結果。","answer":"43"}
 ```
 
-**2. Split, check, and preflight.** RL has no `plan` subcommand. `--init-full` must point to a completed full-parameter Dense SFT run; dry-run also checks that parent run and the tokenizer.
+Related variants share a family, and evaluation questions must not enter training. Answers are scored by exact comparison after trimming surrounding whitespace, so test the verifier with positive, negative, and formatting edge cases first.
+
+### 3.2 Split, check, and preflight
+
+RL has no `plan` subcommand. `--init-full` must point to a completed full-parameter Dense SFT run.
 
 ```bash
-D="$PWD/work"
 ./kai prepare rl --input "$D/private/rl.jsonl" \
   --output "$D/data/rl" --preview
+
 ./kai prepare rl --check --output "$D/data/rl"
+
 ./kai train rl --dry-run --data "$D/data/rl" \
-  --init-full "$D/runs/sft" --no-hf-upload
+  --init-full "$D/runs/sft-direct" --no-hf-upload
 ```
 
-**3. Start with a small run, then evaluate.** This example caps updates at 20 and samples four answers per prompt; adjust for a real experiment. Groups whose samples are all correct or all incorrect produce no update, and `no_signal` is not completed training.
+### 3.3 Start with a small run
 
 ```bash
 ./kai train rl --data "$D/data/rl" \
-  --init-full "$D/runs/sft" --output "$D/runs/rl" \
+  --init-full "$D/runs/sft-direct" \
+  --output "$D/runs/rl" \
   --max-steps 20 --group-size 4
+```
+
+This example caps updates at 20 and samples four answers per prompt. Groups whose samples are all correct or all incorrect produce no update, and `no_signal` is not completed training.
+
+### 3.4 Evaluate and know when to roll back
+
+```bash
 ./kai eval --device cuda --full-run "$D/runs/rl" \
   --output "$D/runs/eval-rl"
 ```
 
-Evaluate SFT and RL separately with identical prompts and decoding settings. Compare unseen-family accuracy, formatting, and human blind review, and retain an equal-budget SFT control. Higher reward does not necessarily mean better quality; roll back to SFT if readability, honesty, or general dialogue regresses. See the [RL stage guide](docs/training-stages.md#rl) and [post-training branches](docs/stages/03-post-training.md).
+Evaluate SFT and RL separately with identical prompts and decoding settings. Compare unseen-family accuracy, formatting, and human blind review, and retain an equal-budget SFT control.
 
-For all three stages, retain complete run and evaluation records. Before delivery, use the [cross-stage evaluation and regression guide](docs/stages/04-evaluation.md) to check unseen questions, privacy, honesty, and general capability. Do not commit private data, weights, or credentials.
+Higher reward does not necessarily mean better quality. Roll back to SFT if readability, honesty, or general dialogue regresses. See the [RL stage guide](docs/training-stages.md#rl) and [post-training branches](docs/stages/03-post-training.md) for details.
 
 <a id="model-switches"></a>
-## Four model improvements
 
-KAI adds four optional improvements to the Qwen3.5 text backbone. Add the flags you want to `./kai plan` or `./kai train`; you can combine them.
+## Model switches
+
+KAI provides four optional improvements on the Qwen3.5 text backbone. Add the flags you want to `./kai plan` or `./kai train`; you can combine them.
 
 | Improvement | What it does | Flag |
 | --- | --- | --- |
@@ -291,27 +432,25 @@ KAI adds four optional improvements to the Qwen3.5 text backbone. Add the flags 
 | <a id="loop"></a>[Loop Transformer](docs/dual-loop.md) | Runs two central cores one extra time each with shared weights and independent second-pass gates. | `--loop`; optional `--loop-layers N` |
 | [MTP](docs/mtp.md) | Trains the model to predict later tokens as well as the next token. It does not enable speculative decoding. | `--mtp` |
 
-Loop defaults to an 8-layer central core and adapts its position to the model config (24, 32, and 64 layers are supported). `--loop-layers N` changes a fresh run's width in complete four-layer groups; execution remains A→A→B→B with two gates and uses D+N visits/cache slots. Fresh Dense PLE follows the resulting three segment boundaries. Resume and evaluation restore the exact saved interval and PLE index rather than applying new defaults.
+Loop defaults to an 8-layer central core and adapts its position to the model config. `--loop-layers N` changes a fresh run's width in complete four-layer groups. Resume and evaluation restore the exact saved interval and PLE index rather than applying new defaults.
 
-**Measure training cost.** Compare stock Dense with the selected features on the same base model. Drop any flag to leave that feature off.
+**Measure training cost:**
 
 ```bash
-# Training: compare complete optimizer updates with all four features on.
 ./kai bench-train --model Qwen/Qwen3.5-2B --device cuda \
   --loop --ple --gated-residual --mtp \
   --max-length 128 --gradient-accumulation 2 --warmup 1 --repeats 3
 ```
 
-Training reports the percentage change in time per update and supervised tokens/s on matched synthetic batches.
-
 For the implementation, start with [the transformer forward pass](kai_model/forward.py) or the [repository map](docs/codebase.md).
 
 <a id="guides"></a>
 
-## Detailed guides
+## Guides
 
 - **Environment:** [Linux GPU setup](docs/environment.md) · [CUDA kernels and wheels](docs/attention.md)
-- **Training:** [Data formats](docs/data-formats.md) · [CPT, SFT, RL and QAT](docs/training-stages.md) · [Commands and flags](docs/cli-reference.md)
+- **Data:** [Data formats](docs/data-formats.md) · [SFT Studio](docs/sft-studio.zh-TW.md) · [Dialogue data and evaluation](docs/paired-evaluation.md)
+- **Training:** [CPT, SFT, RL and QAT](docs/training-stages.md) · [Commands and flags](docs/cli-reference.md)
 - **Evaluation:** [Compare with the original model](docs/stages/04-evaluation.md)
 - **Performance:** [Multi-GPU and precision](docs/multi-gpu.md) · [Optimizers and learning rates](docs/optimizers.md) · [MTP](docs/mtp.md)
 - **Long runs:** [Private backups, time limits and resume](docs/time-limits.md) · [Weights & Biases](docs/wandb.md)

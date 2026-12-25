@@ -33,7 +33,7 @@ class CachelessBackbone(nn.Module):
 
     def forward(self, input_ids=None, attention_mask=None, position_ids=None,
                 cache=None, inputs_embeds=None, use_cache=None, **kwargs):
-        from transformers.modeling_outputs import BaseModelOutputWithPast
+        from transformers.modeling_outputs import BaseModelOutputWithPast, MoeModelOutputWithPast
 
         cache = self.decode_cache(cache, kwargs.pop('past_key_values', None), use_cache)
         if kwargs.pop('output_attentions', False) or kwargs.pop('output_hidden_states', False):
@@ -43,7 +43,8 @@ class CachelessBackbone(nn.Module):
         values = self._ple_values(input_ids, attention_mask, positions, cache)
         hidden = self.run_decoder(hidden, (rotary, masks, positions), kwargs, cache, values)
         hidden = self.norm(hidden.to(self.norm.weight.device))
-        return BaseModelOutputWithPast(last_hidden_state=hidden, cache=cache)
+        output = MoeModelOutputWithPast if self.config.model_type == 'qwen3_5_moe_text' else BaseModelOutputWithPast
+        return output(last_hidden_state=hidden, cache=cache)
 
     hidden_dump_error = 'Cacheless backbone currently returns logits, not per-pass attention/hidden dumps'
 

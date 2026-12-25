@@ -8,9 +8,10 @@ import math
 import os
 from pathlib import Path
 import random
+import sys
 from time import perf_counter
 
-from . import data_cache, full, lineage, prepare_sft, qwen, wandb_monitor, wsd
+from . import data_cache, full, lineage, prepare_sft, qwen, validation_sampling, wandb_monitor, wsd
 from kai_model.architecture_config import RECURRENT, architecture_settings
 
 LOCAL_MAX_LENGTH = 2048
@@ -162,9 +163,12 @@ def create_model(args, dtype, device, hardware):
         devices = [torch.device('cuda', i if device.index is None else device.index) for i in range(count)]
         mode = getattr(args, 'gdn_kernels', 'auto')
         packages, dispatch = acceleration.gdn_plan(torch, devices, dtype, mode=mode,
-                                                   required=getattr(args, 'require_gdn_kernels', False))
+                                                   required=getattr(args, 'require_gdn_kernels', False),
+                                                   model=args.model, revision=args.revision)
         from transformers.models.qwen3_5 import modeling_qwen3_5
+        from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
         acceleration.route_gdn(modeling_qwen3_5, dispatch)
+        acceleration.route_gdn(modeling_qwen3_5_moe, dispatch)
         acceleration.report_gdn(dispatch)
         hardware.update(gdn_kernel_packages=packages, gdn_kernel_dispatch=dispatch, gdn_mode=mode)
         if getattr(args, 'require_gdn_kernels', False):
@@ -176,19 +180,82 @@ def token_count(examples):
     return sum(len(e.target) for e in examples)
 
 
-def validate(model, examples, batch_size, pad, device, budget=None):
+AUTO_VALIDATION_OVERHEAD = .05
+AUTO_CALIBRATION_UPDATES = 3
+DEFAULT_VALIDATION_INTERVAL = 50
+
+
+def parse_eval_every(value):
+    if value == 'auto':
+        return value
+    try:
+        interval = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError('--eval-every must be a non-negative integer or auto') from error
+    if interval < 0:
+        raise argparse.ArgumentTypeError('--eval-every must be a non-negative integer or auto')
+    return interval
+
+
+def automatic_validation_interval(validation_seconds, update_seconds):
+    """Budget recurring validation at about 5% of optimizer-update time."""
+    if (not math.isfinite(validation_seconds) or not math.isfinite(update_seconds)
+            or update_seconds <= 0):
+        return DEFAULT_VALIDATION_INTERVAL
+    interval = validation_seconds / (update_seconds * AUTO_VALIDATION_OVERHEAD)
+    return max(1, math.ceil(interval)) if math.isfinite(interval) else DEFAULT_VALIDATION_INTERVAL
+
+
+def calibration_seconds(samples, method='median'):
+    """Aggregate measured update times without trusting one cold or noisy update."""
+    values = [float(value) for value in samples
+              if type(value) in (int, float) and math.isfinite(value) and value > 0]
+    if not values:
+        return 0.
+    if method == 'median':
+        ordered = sorted(values)
+        middle = len(ordered) // 2
+        return (ordered[middle] if len(ordered) % 2
+                else (ordered[middle - 1] + ordered[middle]) / 2)
+    if method == 'ema':
+        # A short, fixed-alpha EMA keeps early calibration responsive while
+        # rejecting a single unusually slow first update.
+        result = values[0]
+        for value in values[1:]:
+            result = .5 * value + .5 * result
+        return result
+    raise ValueError(f'Unknown calibration method: {method}')
+
+
+def smoothed_validation_score(previous, value, alpha):
+    """Return the raw score when smoothing is disabled, otherwise an EMA score."""
+    if not math.isfinite(value):
+        raise FloatingPointError('Non-finite validation loss')
+    if alpha == 0 or previous is None:
+        return value
+    return alpha * value + (1 - alpha) * previous
+
+
+def validate(model, examples, batch_size, pad, device, budget=None, group=None):
     import torch
 
     model.eval()
     with torch.no_grad():
-        total = 0.
+        # Match the previous Python-float accumulation order while avoiding one
+        # host/device synchronization per batch. Float64 also avoids float32
+        # rounding changes in validation scores and best-checkpoint selection.
+        # Keep the scalar path on accelerators without reliable float64 support.
+        accumulate_on_device = device.type in ('cpu', 'cuda')
+        total = torch.zeros((), dtype=torch.float64, device=device) if accumulate_on_device else 0.
         for rows in batches(examples, batch_size):
-            if budget and budget.due():
+            if budget and budget.requested(group, device):
                 return None  # Caller checkpoints instead of publishing a partial validation loss.
-            total += loss_sum(model, rows, pad, device).item()
-    if not math.isfinite(total):
+            value = loss_sum(model, rows, pad, device)
+            total += value.to(dtype=torch.float64) if accumulate_on_device else value.item()
+        value = total.item() if accumulate_on_device else total
+    if not math.isfinite(value):
         raise FloatingPointError('Non-finite validation loss')
-    return total / token_count(examples)
+    return value / token_count(examples)
 
 
 def update(model, optimizer, scaler, examples, batch_size, pad, device, *, parallel=None, loss_metrics=None,
@@ -239,7 +306,7 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
         finite = bool(torch.isfinite(norm).item())
         if parallel:
             # All ranks must abort/retry/step together, including in AMP.
-            finite = not any(parallel[0].numbers(0 if finite else 1, device))
+            finite = parallel[0].all_finite(finite, device)
         if not finite:
             if not scaler.is_enabled():
                 raise NonFiniteLoss('Non-finite gradient norm')
@@ -341,7 +408,230 @@ class NonFiniteLoss(FloatingPointError):
     """A loss or gradient that is not finite; this update must not be applied."""
 
 
-def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None, wandb=None, lead=True):
+def previous_checkpoint(path):
+    """The rotated copy kept beside a checkpoint (checkpoint.pt -> checkpoint.prev.pt)."""
+    path = Path(path)
+    return path.with_name(f'{path.stem}.prev{path.suffix}')
+
+
+def _fsync_directory(path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY)
+    except OSError:
+        return  # Directories that cannot be opened still keep the file-level fsync.
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
+def resolve_checkpoint(path):
+    """Return the newest readable checkpoint file, falling back to the rotated copy.
+
+    rename(2) protects against a killed process, not against power loss: the directory
+    entry can outlive the data. The previous good save is kept beside the primary so a
+    truncated file costs one interval instead of the whole run.
+    """
+    import torch
+
+    path = Path(path)
+    try:
+        torch.load(path, map_location='cpu', weights_only=True, mmap=True)
+        return path
+    except Exception as error:  # noqa: BLE001 - a truncated archive raises many types
+        fallback = previous_checkpoint(path)
+        if not fallback.is_file():
+            raise
+        print(f'KAI | {path} is unreadable ({type(error).__name__}: {error}); '
+              f'falling back to {fallback}', file=sys.stderr, flush=True)
+        torch.load(fallback, map_location='cpu', weights_only=True, mmap=True)
+        return fallback
+
+
+BEST_CHECKPOINT_FORMAT = 'kai-best-checkpoint-v1'
+
+
+def best_metadata_path(path):
+    """Return the sidecar path for a best checkpoint (checkpoint.best.pt -> .json)."""
+    return Path(path).with_suffix('.json')
+
+
+def _validate_best_metadata(metadata):
+    if not isinstance(metadata, dict) or metadata.get('format') != BEST_CHECKPOINT_FORMAT:
+        raise ValueError('Invalid best checkpoint metadata format')
+    if type(metadata.get('step')) is not int or metadata['step'] < 0:
+        raise ValueError('Invalid best checkpoint metadata step')
+    loss = metadata.get('loss')
+    if isinstance(loss, bool) or not isinstance(loss, (int, float)) or not math.isfinite(loss):
+        raise ValueError('Invalid best checkpoint metadata loss')
+    score = metadata.get('score')
+    if score is not None and (isinstance(score, bool) or not isinstance(score, (int, float))
+                              or not math.isfinite(score)):
+        raise ValueError('Invalid best checkpoint metadata score')
+    if type(metadata.get('bytes')) is not int or metadata['bytes'] < 0:
+        raise ValueError('Invalid best checkpoint metadata size')
+    if not isinstance(metadata.get('phase'), str) or not metadata['phase']:
+        raise ValueError('Invalid best checkpoint metadata phase')
+    digest = metadata.get('sha256')
+    if not isinstance(digest, str) or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+        raise ValueError('Invalid best checkpoint metadata checksum')
+    return metadata
+
+
+def _read_best_metadata(path):
+    path = best_metadata_path(path)
+    if not path.is_file():
+        return None  # Legacy best checkpoints predate the sidecar.
+    try:
+        metadata = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise ValueError(f'Invalid best checkpoint metadata: {path}') from error
+    return _validate_best_metadata(metadata)
+
+
+def verify_best_checkpoint(path, *, step=None, loss=None, phase=None, signature=None,
+                           require_optimizer=False, check_sidecar=True):
+    """Verify a best checkpoint's bytes and metadata without running the model.
+
+    The sidecar is optional for compatibility with older best checkpoints. When present,
+    its size and SHA-256 must match before the archive is opened. The returned state is
+    memory-mapped and may contain optimizer state, but callers such as restore_best()
+    below deliberately ignore it.
+    """
+    import torch
+
+    path = Path(path)
+    metadata = _read_best_metadata(path) if check_sidecar else None
+    digest = prepare_sft.file_hash(path)
+    size = path.stat().st_size
+    if metadata is not None and (metadata['sha256'] != digest or metadata['bytes'] != size):
+        raise ValueError(f'Best checkpoint checksum or size mismatch: {path}')
+    try:
+        state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
+    except Exception as error:  # noqa: BLE001 - corrupt archives raise several exception types
+        raise ValueError(f'Unreadable best checkpoint: {path} ({type(error).__name__}: {error})') from error
+    if not isinstance(state, dict) or not isinstance(state.get('full'), dict):
+        raise ValueError(f'Best checkpoint has no full-parameter weights: {path}')
+    if type(state.get('step')) is not int or state['step'] < 0:
+        raise ValueError(f'Best checkpoint has an invalid step: {path}')
+    if step is not None and state['step'] != step:
+        raise ValueError(f'Best checkpoint step mismatch: {state["step"]} != {step}')
+    if signature is not None and state.get('signature') != signature:
+        raise ValueError('Best checkpoint signature mismatch')
+    if require_optimizer and not isinstance(state.get('optimizer'), dict):
+        raise ValueError('Best checkpoint has no optimizer state')
+    extra = state.get('extra')
+    if loss is not None or phase is not None:
+        if not isinstance(extra, dict):
+            raise ValueError('Best checkpoint has no validation metadata')
+        if loss is not None and extra.get('best_validation_loss') != loss:
+            raise ValueError('Best checkpoint validation loss mismatch')
+        if step is not None and extra.get('best_step') != step:
+            raise ValueError('Best checkpoint validation step mismatch')
+        if phase is not None and extra.get('phase') != phase:
+            raise ValueError('Best checkpoint phase mismatch')
+    if metadata is not None:
+        if metadata['step'] != state['step']:
+            raise ValueError('Best checkpoint sidecar step mismatch')
+        if (not isinstance(extra, dict) or metadata['loss'] != extra.get('best_validation_loss')
+                or metadata['phase'] != extra.get('phase')):
+            raise ValueError('Best checkpoint sidecar validation metadata mismatch')
+        if metadata.get('score') is not None and metadata['score'] != extra.get('best_score'):
+            raise ValueError('Best checkpoint sidecar score mismatch')
+    return state, digest, size
+
+
+def _resolve_best_checkpoint(path):
+    """Verify the primary best checkpoint, falling back to its rotated copy if corrupt."""
+    path = Path(path)
+    failures = []
+    for candidate in (path, previous_checkpoint(path)):
+        if not candidate.is_file():
+            failures.append(f'{candidate}: missing')
+            continue
+        try:
+            state, _, _ = verify_best_checkpoint(candidate)
+        except Exception as error:  # noqa: BLE001 - any unreadable/corrupt best may fall back
+            failures.append(f'{candidate}: {error}')
+            continue
+        if candidate != path:
+            print(f'KAI | {path} is unreadable ({failures[0].split(": ", 1)[-1]}); '
+                  f'falling back to {candidate}', file=sys.stderr, flush=True)
+        return candidate, state
+    raise ValueError('No readable best checkpoint; ' + '; '.join(failures))
+
+
+def restore_best(path, model):
+    """Load only full-parameter weights from a best checkpoint into an existing model.
+
+    Unlike resume(), this never reads or requires optimizer, scaler, cursor, or tracking
+    state. A corrupt primary falls back to checkpoint.best.prev.pt when one was retained.
+    """
+    import torch
+
+    _, state = _resolve_best_checkpoint(path)
+    params = full.weights(model)
+    saved = state['full']
+    if params.keys() != saved.keys():
+        raise ValueError('Best checkpoint parameters do not match')
+    with torch.no_grad():
+        for name, parameter in params.items():
+            value = saved[name]
+            if parameter.shape != value.shape or parameter.dtype != value.dtype:
+                raise ValueError(f'Best checkpoint parameters do not match: {name}')
+            parameter.copy_(value)
+    full.refreshed(model)
+    return state['step']
+
+
+def _rotate_best_metadata(path):
+    path = best_metadata_path(path)
+    rotated = best_metadata_path(previous_checkpoint(path))
+    if path.is_file():
+        os.replace(path, rotated)
+    elif rotated.exists():
+        rotated.unlink()
+    _fsync_directory(path.parent)
+
+
+def _checkpoint_identity(path):
+    """Identify the current primary so rollback can tell whether it was rotated."""
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return None
+    return stat.st_dev, stat.st_ino
+
+
+def _restore_best_metadata(path, metadata):
+    """Restore a sidecar for a primary that is known not to have changed."""
+    path = best_metadata_path(path)
+    if metadata is None:
+        if path.exists():
+            path.unlink()
+    else:
+        write_json(path, metadata)
+    _fsync_directory(path.parent)
+
+
+def _restore_best_previous(path):
+    path = Path(path)
+    previous = previous_checkpoint(path)
+    if previous.is_file():
+        os.replace(previous, path)
+    metadata = best_metadata_path(path)
+    previous_metadata = best_metadata_path(previous)
+    if previous_metadata.is_file():
+        os.replace(previous_metadata, metadata)
+    elif metadata.exists():
+        metadata.unlink()
+    _fsync_directory(path.parent)
+
+
+def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None, wandb=None, lead=True,
+               rotate=True):
     import torch
 
     if signature.get('distribution') == 'fsdp2':
@@ -361,11 +651,21 @@ def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None, w
     if (ple is None) != (signature.get('ple') is None):
         raise ValueError('KAI PLE checkpoint signature and module disagree')
     tmp = path.with_suffix('.tmp')
-    torch.save(dict(signature=signature, step=step, **weights,
-                    optimizer=state, scaler=scaler.state_dict(), extra=extra,
-                    **({'ple_index': ple.index} if ple is not None else {}),
-                    **({'wandb': wandb} if wandb is not None else {})), tmp)
-    tmp.replace(path)
+    payload = dict(signature=signature, step=step, **weights,
+                   optimizer=state, scaler=scaler.state_dict(), extra=extra,
+                   **({'ple_index': ple.index} if ple is not None else {}),
+                   **({'wandb': wandb} if wandb is not None else {}))
+    # Flush the new file before it replaces the old one: rename(2) is atomic, but the
+    # data is only durable after fsync and a host crash otherwise leaves a truncated file.
+    with tmp.open('wb') as handle:
+        torch.save(payload, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    rotated = previous_checkpoint(path)
+    if rotate and path.exists():
+        os.replace(path, rotated)
+    os.replace(tmp, path)
+    _fsync_directory(path.parent)
 
 
 def resume(path, signature, model, optimizer, scaler, *, extra=None, tracking=None, lead=True):
@@ -378,9 +678,16 @@ def resume(path, signature, model, optimizer, scaler, *, extra=None, tracking=No
     check_resume_switches(state['signature'], signature)
 
     from .mp_pipeline import serial_resume
-    if not (data_cache.resume_matches(state['signature'], signature)
-            or pre_cpt_tokens_match(state['signature'], signature)
-            or serial_resume(state['signature'], signature, data_cache.resume_matches)):
+    previous = state['signature']
+    extended = wsd.compatible_signature(previous, signature, state['step'])
+    if extended is not None:
+        print(f'KAI | resuming with a re-planned WSD horizon: '
+              f'{previous["lr_schedule"]["planned_updates"]} -> '
+              f'{signature["lr_schedule"]["planned_updates"]} updates', file=sys.stderr, flush=True)
+        previous = extended
+    if not (data_cache.resume_matches(previous, signature)
+            or pre_cpt_tokens_match(previous, signature)
+            or serial_resume(previous, signature, data_cache.resume_matches)):
         raise ValueError('Resume mismatch: model, data or training settings changed')
     if signature.get('ple'):
         from kai_model.ple_config import from_checkpoint
@@ -426,15 +733,20 @@ def train(args, stack):
     from . import optimizer_mix
 
     saved = None
+    saved_step = None
     resume_architecture = {}
+    checkpoint_seconds_estimate = 0.
     if args.resume:
         import torch
         from .model_flags import check_resume_switches
 
+        # A host crash can truncate the primary file; use the rotated copy when it cannot open.
+        args.resume = resolve_checkpoint(args.resume)
         saved_state = torch.load(args.resume, map_location='cpu', weights_only=True, mmap=True)
         saved = saved_state.get('signature') if isinstance(saved_state, dict) else None
         if not isinstance(saved, dict) or saved.get('stage') != args.stage:
             raise ValueError('--resume requires a KAI checkpoint from the same training stage')
+        saved_step = saved_state.get('step', 0)
         check_resume_switches(saved, {'architecture': args.architecture_config,
                                      'ple': getattr(args, 'ple', False), 'mtp': getattr(args, 'mtp', False)})
         resume_architecture = saved.get('architecture') or {}
@@ -519,30 +831,46 @@ def train(args, stack):
         if kind == 'cpt':
             train = cpt.Corpus(args.train, tokenizer, args.max_length)
             stack.callback(train.close)
-            valid = cpt.Corpus(args.validation, tokenizer, args.max_length, cap=args.validation_windows)
+            valid = cpt.Corpus(args.validation, tokenizer, args.max_length)
             stack.callback(valid.close)
         else:
             train, valid = [read_split(path, tokenizer, args.max_length)
                             for path in (args.train, args.validation)]
+    # Older checkpoints scored a bounded CPT prefix or the complete SFT split.
+    # Reproduce that exact view on resume; new runs use reproducible stratification.
+    saved_validation = ((saved or {}).get('data') or {}).get('validation') or {}
+    legacy_sampling = saved is not None and kind in ('cpt', 'sft') and 'sampling' not in saved_validation
+    if legacy_sampling and kind == 'cpt':
+        selection_cap = saved_validation.get('used_windows', args.validation_windows)
+        selection_method = 'prefix'
+    elif legacy_sampling:
+        selection_cap, selection_method = len(valid), 'stratified'
+    else:
+        selection_cap, selection_method = args.validation_windows, 'stratified'
+    valid = validation_sampling.select_validation(
+        valid, cap=selection_cap, seed=args.seed, kind=kind, method=selection_method)
     splits = {}
     for name, rows in [('train', train), ('validation', valid)]:
-        cached_counts = cached is not None or kind == 'cpt'
         splits[name] = dict(**manifest['files'][name],
-                            supervised_tokens=rows.supervised if cached_counts else token_count(rows),
-                            max_tokens=rows.longest if cached_counts else max(e.length for e in rows))
+                            supervised_tokens=rows.supervised if hasattr(rows, 'supervised') else token_count(rows),
+                            max_tokens=rows.longest if hasattr(rows, 'longest') else max(e.length for e in rows))
         if kind == 'cpt':
             splits[name]['used_windows'] = len(rows)
+        if name == 'validation':
+            splits[name]['sampling'] = rows.spec
     world = group.size if group else 1
     group_size = world * args.batch_size * args.gradient_accumulation
     steps_per_epoch = math.ceil(len(train) / group_size)
     attempt_limit = args.epochs * steps_per_epoch
     stop = min(attempt_limit, args.max_steps or math.inf)
     # WSD and --max-steps count successful updates; attempt_limit bounds data cursor advancement.
-    schedule = wsd.select(args, stop, saved)
+    schedule_saved = dict(saved, step=saved_step) if saved is not None else None
+    schedule = wsd.select(args, stop, schedule_saved)
     policy = bad_batch_policy(args)
     if args.dry_run:
         splits.update(wsd.preview(schedule))
-        splits.update(attempt_limit=attempt_limit, planned_optimizer_steps=stop, bad_batch_policy=policy)
+        splits.update(attempt_limit=attempt_limit, planned_optimizer_steps=stop, bad_batch_policy=policy,
+                      eval_every=args.eval_every, save_best=args.save_best)
     if lead:
         print(json.dumps(splits), flush=True)
     if args.dry_run:
@@ -562,6 +890,11 @@ def train(args, stack):
     mp_pipeline.configure(model, args, hardware)
     if parent:
         full.initialize(model, args.init_full, parent)
+    if getattr(args, 'restore_best', None) is not None:
+        # This is a fresh run initialized from weights only. It must not inherit the
+        # best checkpoint's optimizer, scaler, data cursor, or resume signature.
+        # Restore before FSDP2 wrapping so parameters are ordinary local tensors.
+        restore_best(args.restore_best, model)
     if sharded:
         from . import fsdp2
         fsdp2.wrap(model, device, group, dtype, args.fsdp_cpu_offload)
@@ -590,10 +923,15 @@ def train(args, stack):
     # their actual weights and tokenizer as well as the train and validation checksums.
     signature = dict(stage=args.stage, parent=parent, model=args.model, revision=args.revision, dtype=str(dtype), snapshots=local_files,
                      source_sha256={Path(f).name: prepare_sft.file_hash(Path(f))
-                                    for f in (__file__, qwen.__file__, data_cache.__file__)},
+                                    for f in (__file__, qwen.__file__, data_cache.__file__, validation_sampling.__file__)},
                      template_sha256=lineage.template_hash(tokenizer),
                      data=splits, seed=args.seed, batch_size=args.batch_size,
                      gradient_accumulation=args.gradient_accumulation, method='full',
+                     data_lineage=dict(
+                         prepared_manifest_sha256=prepare_sft.file_hash(args.train.parent / 'manifest.json'),
+                         studio=manifest.get('studio'),
+                         studio_exports=[source['studio_export'] for source in manifest['sources']
+                                         if 'studio_export' in source]),
                      lr=args.learning_rate, attention_backend=hardware['attention_backend'],
                      gdn_kernel_packages=hardware.get('gdn_kernel_packages', {}))
     if getattr(model, '_kai_mp_pipeline', None) is not None:
@@ -713,6 +1051,12 @@ def train(args, stack):
                 start_attempt=start_attempt, attempt_limit=attempt_limit, finalize_only=finalize_only,
                 start_consecutive_bad_batches=start_streak, bad_batch_policy=policy,
                 epochs=args.epochs, max_length=args.max_length, manifest=manifest,
+                eval_every=args.eval_every, save_best=args.save_best,
+                keep_best_previous=getattr(args, 'keep_best_previous', False),
+                best_loss_ema=getattr(args, 'best_loss_ema', 0.),
+                calibration_method=getattr(args, 'calibration_method', 'median'),
+                **({'restore_best': str(args.restore_best)}
+                   if getattr(args, 'restore_best', None) is not None else {}),
                 versions={name: version(name) for name in ('torch', 'transformers', 'accelerate')})
     if budget:
         info['budget'] = budget.info()
@@ -728,14 +1072,24 @@ def train(args, stack):
     step, attempt, tokens, longest_update, saved = start, start_attempt, 0, 0., None
     streak = start_streak
     last_failure = None
+    validation_seconds_total = 0.
+    training_seconds_total = 0.
+    checkpoint_seconds_total = 0.
+    validation_deferred_total = 0
+    best_checkpoint_deferred = False
+    validation_tokens = token_count(valid)
+    calibration_updates = []
+    calibration_validation_seconds = []
+    calibration_resolved = False
+    calibration_recalibrated = False
 
     def done():
         return attempt >= attempt_limit or step >= stop
 
     def save_checkpoint(path, *, published=False):
-        nonlocal saved
+        nonlocal saved, checkpoint_seconds_estimate, checkpoint_seconds_total
         if not (lead or sharded):
-            return
+            return 0.
         source_phase = cursor.get('phase')
         eligible = step > start or (finalize_only and step > 0
                                     and source_phase in (None, 'finalize', 'publish'))
@@ -745,34 +1099,237 @@ def train(args, stack):
                  'finalize' if done() and eligible else
                  'no_updates' if done() else 'train')
         extra = dict(cursor, attempt=attempt, consecutive_bad_batches=streak, phase=phase)
-        checkpoint(path, signature, step, model, optimizer, scaler,
-                   extra=extra, wandb=monitor.identity, lead=lead)
+        started = perf_counter()
+        try:
+            checkpoint(path, signature, step, model, optimizer, scaler,
+                       extra=extra, wandb=monitor.identity, lead=lead)
+        finally:
+            elapsed = perf_counter() - started
+            if lead:
+                checkpoint_seconds_total += elapsed
+                checkpoint_seconds_estimate = max(checkpoint_seconds_estimate, elapsed)
         saved = (step, attempt, phase)
+        return elapsed if lead else 0.
 
     def save_for_attempt(successful):
         if done() or (successful and step % args.save_every == 0):
-            save_checkpoint(out / 'checkpoint.pt')
+            return save_checkpoint(out / 'checkpoint.pt')
+        return 0.
+
+    # Best-checkpoint state is local to this output run. A resumed run starts a
+    # fresh metrics stream, so do not advertise a best file that was not copied
+    # from the source run.
+    cursor.pop('best_validation_loss', None)
+    cursor.pop('best_step', None)
+    cursor.pop('best_score', None)
+    best_loss = None
+    best_step = None
+    best_score = None
+    smoothed_loss = None
+
+    def record_validation_score(validation_loss):
+        nonlocal smoothed_loss
+        if validation_loss is None:
+            return None
+        smoothed_loss = smoothed_validation_score(
+            smoothed_loss, validation_loss, getattr(args, 'best_loss_ema', 0.))
+        return smoothed_loss
+
+    def save_best_checkpoint(validation_step, validation_loss, validation_score, *, phase):
+        nonlocal best_loss, best_step, best_score, checkpoint_seconds_estimate, checkpoint_seconds_total
+        if not args.save_best or validation_loss is None or not (lead or sharded):
+            return 0.
+        if best_score is not None and validation_score >= best_score:
+            return 0.
+        extra = dict(cursor, attempt=attempt, consecutive_bad_batches=streak, phase=phase,
+                     best_validation_loss=validation_loss, best_step=validation_step,
+                     best_score=validation_score)
+        path = out / 'checkpoint.best.pt'
+        # Every FSDP2 rank must enter portable_state() collectives, even though
+        # only rank 0 writes and verifies files. Non-leads still advance the
+        # synchronized in-memory best score after participating.
+        if not lead:
+            checkpoint(path, signature, validation_step, model, optimizer, scaler,
+                       extra=extra, wandb=monitor.identity, lead=False, rotate=False)
+            cursor.update(best_validation_loss=validation_loss, best_step=validation_step,
+                          best_score=validation_score)
+            best_loss, best_step, best_score = validation_loss, validation_step, validation_score
+            return 0.
+        metadata_path = best_metadata_path(path)
+        keep_previous = getattr(args, 'keep_best_previous', False)
+        rotated = keep_previous and path.exists()
+        previous_metadata = _read_best_metadata(path) if path.exists() else None
+        previous_identity = _checkpoint_identity(path) if rotated else None
+        rotated_metadata = None
+        if rotated:
+            try:
+                rotated_metadata = _read_best_metadata(previous_checkpoint(path))
+            except ValueError:
+                rotated_metadata = None
+        best_started = perf_counter()
+        try:
+            # Rotate/remove the old sidecar before replacing its checkpoint.
+            # A crash then leaves either a valid legacy checkpoint or a valid
+            # rotated pair, never new bytes paired with an old checksum.
+            if rotated:
+                _rotate_best_metadata(path)
+            elif metadata_path.exists():
+                metadata_path.unlink()
+                _fsync_directory(out)
+            checkpoint(path, signature, validation_step, model, optimizer, scaler,
+                       extra=extra, wandb=monitor.identity, lead=lead, rotate=keep_previous)
+            _, digest, size = verify_best_checkpoint(
+                path, step=validation_step, loss=validation_loss, phase=phase,
+                signature=signature, require_optimizer=True, check_sidecar=False)
+            write_json(metadata_path, dict(format=BEST_CHECKPOINT_FORMAT, sha256=digest, bytes=size,
+                                           step=validation_step, loss=validation_loss,
+                                           score=validation_score, phase=phase))
+        except Exception:
+            # Never advertise a best score for an unverified write. A failure
+            # before checkpoint() rotates the primary leaves the current best
+            # untouched; restore both sidecars rather than overwriting it with
+            # the stale previous primary. Once the primary rotates, the previous
+            # pair is the last verified state and must be restored as a pair.
+            if rotated:
+                if _checkpoint_identity(path) == previous_identity:
+                    _restore_best_metadata(path, previous_metadata)
+                    _restore_best_metadata(previous_checkpoint(path), rotated_metadata)
+                elif (previous_checkpoint(path).is_file() or best_metadata_path(
+                        previous_checkpoint(path)).is_file()):
+                    _restore_best_previous(path)
+            elif not rotated:
+                if previous_metadata is not None and path.is_file():
+                    try:
+                        _, old_digest, old_size = verify_best_checkpoint(path, check_sidecar=False)
+                    except ValueError:
+                        pass
+                    else:
+                        if (old_digest == previous_metadata['sha256']
+                                and old_size == previous_metadata['bytes']):
+                            write_json(metadata_path, previous_metadata)
+                if metadata_path.exists() and previous_metadata is None:
+                    metadata_path.unlink()
+            raise
+        finally:
+            # Include post-write hashing/loading, sidecar publication and any
+            # rollback in both the timebox estimate and reported overhead.
+            best_elapsed = perf_counter() - best_started
+            checkpoint_seconds_total += best_elapsed
+            checkpoint_seconds_estimate = max(checkpoint_seconds_estimate, best_elapsed)
+        cursor.update(best_validation_loss=validation_loss, best_step=validation_step,
+                      best_score=validation_score)
+        best_loss, best_step, best_score = validation_loss, validation_step, validation_score
+        return best_elapsed
+
+    def best_write_deferred_by_budget():
+        if budget is None:
+            return False
+        # Before the first completed checkpoint write there is no trustworthy
+        # duration estimate. Defer optionally rather than guessing and risking
+        # the upload reserve; the collective still keeps every rank aligned.
+        estimate = checkpoint_seconds_estimate if checkpoint_seconds_estimate > 0 else math.inf
+        return budget.requested(group, device, estimate=estimate)
+
+    def synchronize_validation(value, seconds):
+        if not group:
+            return value, seconds
+        # DDP validates only on rank 0; FSDP2 validates on every rank. Broadcast the
+        # authoritative loss and slowest-rank duration so scheduling, calibration,
+        # metrics, and best selection make the same decision on every worker.
+        import torch.distributed as dist
+
+        shared = torch.tensor([value is not None, value if value is not None else 0.,
+                               seconds if seconds is not None else 0.],
+                              dtype=torch.float64, device=device)
+        dist.broadcast(shared, src=0)
+        if sharded:
+            duration = torch.tensor([seconds if seconds is not None else 0.],
+                                    dtype=torch.float64, device=device)
+            dist.all_reduce(duration, op=dist.ReduceOp.MAX)
+            shared[2] = duration[0]
+        return (float(shared[1]) if shared[0].item() else None), float(shared[2])
+
+    def resolve_auto_interval(*, validation_seconds):
+        nonlocal eval_every, calibration_resolved, calibration_recalibrated
+        if not auto_eval_every or len(calibration_updates) < AUTO_CALIBRATION_UPDATES:
+            return False
+        update_seconds = calibration_seconds(
+            calibration_updates, getattr(args, 'calibration_method', 'median'))
+        proposed = (automatic_validation_interval(validation_seconds, update_seconds)
+                    if lead else 0)
+        if group:
+            # DDP and FSDP2 ranks must agree on the schedule. In particular, an
+            # FSDP2 rank must not skip a validation collective chosen by rank 0.
+            import torch.distributed as dist
+
+            shared = torch.tensor([proposed], dtype=torch.int64, device=device)
+            dist.broadcast(shared, src=0)
+            eval_every = int(shared.item())
+        else:
+            eval_every = proposed
+        if not calibration_resolved:
+            calibration_resolved = True
+        else:
+            calibration_recalibrated = True
+        if lead:
+            write_json(out / 'run.json', dict(
+                info, eval_every_interval=eval_every,
+                calibration=dict(
+                    method=getattr(args, 'calibration_method', 'median'),
+                    update_count=len(calibration_updates),
+                    update_seconds=list(calibration_updates),
+                    update_estimate=update_seconds,
+                    validation_seconds=list(calibration_validation_seconds),
+                    resolved=calibration_resolved, recalibrated=calibration_recalibrated)))
+        return True
 
     def pause_if_due(estimate=0.):
         if done():
             return False  # Terminal no-update handlers must run; never upload them as paused work.
         if not budget or not budget.requested(group, device, estimate=estimate):
             return False
-        if lead:
+        if lead or sharded:
+            # DDP can leave non-leads immediately because rank 0 owns a complete
+            # replica. FSDP2 must gather its sharded state on every rank; Budget
+            # keeps the workers alive through rank-0 publication and synchronizes
+            # upload failures. Checkpoint-collective failures close the group so
+            # peers fail instead of hanging in mismatched collectives.
             budget.pause(out, start, step, save_checkpoint,
-                         already_saved=saved == (step, attempt, 'train'))
+                         already_saved=saved == (step, attempt, 'train'),
+                         group=group if sharded else None)
         return True
 
+    requested_eval_every = args.eval_every
+    # Auto scheduling stays pending until three successful updates provide a
+    # stable update-time sample. None cannot accidentally satisfy a modulo test.
+    eval_every = None if requested_eval_every == 'auto' else requested_eval_every
+    auto_eval_every = requested_eval_every == 'auto'
+    initial_validation_seconds = None
     before = None
     if not finalize_only:
         if pause_if_due():
             return
-        before = validate(model, valid, args.batch_size, pad, device, budget=budget) if lead or sharded else None
+        validation_started = perf_counter()
+        before = validate(model, valid, args.batch_size, pad, device, budget=budget,
+                          group=group if sharded else None) if lead or sharded else None
+        validation_elapsed = perf_counter() - validation_started if lead or sharded else None
+        before, initial_validation_seconds = synchronize_validation(before, validation_elapsed)
+        validation_seconds_total += initial_validation_seconds or 0.
+        if initial_validation_seconds is not None:
+            calibration_validation_seconds.append(initial_validation_seconds)
         if pause_if_due():
             return
         if lead:
-            print(json.dumps(dict(step=start, validation_loss=before)), flush=True)
-            monitor.mark(validation_loss_before=before)
+            initial_row = dict(step=start, validation_loss=before,
+                               validation_seconds=initial_validation_seconds,
+                               validation_tokens=validation_tokens,
+                               validation_kind='initial')
+            if initial_validation_seconds and initial_validation_seconds > 0:
+                initial_row['validation_tokens_per_second'] = validation_tokens / initial_validation_seconds
+            print(json.dumps(initial_row), flush=True)
+            monitor.mark(validation_loss_before=before,
+                         validation_seconds_initial=initial_validation_seconds,
+                         validation_tokens=validation_tokens)
     with ((out / 'metrics.jsonl').open('x', encoding='utf-8') if lead else open(os.devnull, 'w')) as log:
         if finalize_only:
             row = dict(finalize_only=True, step=step, attempt=attempt)
@@ -857,6 +1414,15 @@ def train(args, stack):
                         return
                     continue
                 seconds = perf_counter() - t0
+                if group:
+                    # Calibration and ETA must use the slowest worker, not a
+                    # potentially faster rank-0 replica.
+                    import torch.distributed as dist
+
+                    shared_seconds = torch.tensor([seconds], dtype=torch.float64, device=device)
+                    dist.all_reduce(shared_seconds, op=dist.ReduceOp.MAX)
+                    seconds = float(shared_seconds[0])
+                training_seconds_total += seconds
                 longest_update = max(longest_update, seconds)
                 attempt += 1
                 step += 1
@@ -878,11 +1444,91 @@ def train(args, stack):
                         row['peak_allocated_per_gpu'] = group.numbers(row['peak_allocated_bytes'], device)
                     else:
                         row['peak_allocated_per_gpu'] = full.peaks(hardware)
+                # Keep the normal save schedule, but make a due save durable before
+                # optional validation can fail or hit the time budget.
+                checkpoint_elapsed = save_for_attempt(True)
+                if auto_eval_every:
+                    calibration_updates.append(seconds)
+                    update_estimate = calibration_seconds(
+                        calibration_updates, getattr(args, 'calibration_method', 'median'))
+                    row.update(calibration_update_count=len(calibration_updates),
+                               calibration_update_estimate=update_estimate,
+                               calibration_method=getattr(args, 'calibration_method', 'median'),
+                               calibration_complete=len(calibration_updates) >= AUTO_CALIBRATION_UPDATES)
+                    if len(calibration_updates) <= AUTO_CALIBRATION_UPDATES:
+                        row.update(calibration_update_seconds=list(calibration_updates),
+                                   calibration_validation_seconds=list(calibration_validation_seconds))
+                    if len(calibration_updates) == AUTO_CALIBRATION_UPDATES:
+                        resolve_auto_interval(validation_seconds=calibration_seconds(
+                            calibration_validation_seconds, getattr(args, 'calibration_method', 'median')))
+                        row['eval_every_interval'] = eval_every
+                periodic_loss = None
+                periodic_seconds = None
+                updates_this_run = step - start
+                schedule_step = updates_this_run if auto_eval_every else step
+                periodic_due = (not done() and isinstance(eval_every, int) and eval_every > 0
+                                and schedule_step % eval_every == 0)
+                validation_deferred = False
+                if periodic_due:
+                    validation_estimate = max(calibration_validation_seconds or [0.])
+                    # This collective is intentionally outside any rank-local loss
+                    # branch: every DDP/FSDP2 worker must make the same defer decision.
+                    if budget and budget.requested(group, device, estimate=validation_estimate):
+                        validation_deferred = True
+                        validation_deferred_total += 1
+                        row.update(validation_kind='periodic_deferred',
+                                   validation_seconds_estimate=validation_estimate)
+                    else:
+                        # Match the gradient-free initial/final validation path. Besides
+                        # lowering peak memory, this keeps auto calibration comparable.
+                        full.zero_grad(model, optimizer)
+                        if lead or sharded:
+                            validation_started = perf_counter()
+                            periodic_loss = validate(model, valid, args.batch_size, pad, device, budget=budget,
+                                                     group=group if sharded else None)
+                            validation_elapsed = perf_counter() - validation_started
+                            periodic_loss, periodic_seconds = synchronize_validation(
+                                periodic_loss, validation_elapsed)
+                        else:
+                            periodic_loss, periodic_seconds = synchronize_validation(None, None)
+                        row['validation_seconds'] = periodic_seconds
+                        row['validation_tokens'] = validation_tokens
+                        if periodic_seconds and periodic_seconds > 0:
+                            row['validation_tokens_per_second'] = validation_tokens / periodic_seconds
+                        validation_seconds_total += periodic_seconds or 0.
+                        if periodic_loss is None:
+                            row['validation_kind'] = 'periodic_incomplete'
+                        else:
+                            row.update(validation_loss=periodic_loss, validation_kind='periodic')
+                            if not calibration_recalibrated:
+                                calibration_validation_seconds.append(periodic_seconds or 0.)
+                                if auto_eval_every and calibration_resolved:
+                                    resolve_auto_interval(validation_seconds=calibration_seconds(
+                                        calibration_validation_seconds,
+                                        getattr(args, 'calibration_method', 'median')))
+                                    row.update(calibration_recalibrated=True,
+                                               calibration_update_seconds=list(calibration_updates),
+                                               calibration_validation_seconds=list(calibration_validation_seconds),
+                                               eval_every_interval=eval_every)
+                score = record_validation_score(periodic_loss) if periodic_loss is not None else None
+                best_deferred = False
+                if args.save_best and periodic_loss is not None:
+                    best_deferred = best_write_deferred_by_budget()
+                    if best_deferred:
+                        best_checkpoint_deferred = True
+                    row['best_checkpoint_deferred'] = best_deferred
+                best_elapsed = 0.
+                if periodic_loss is not None and not best_deferred:
+                    best_elapsed = save_best_checkpoint(step, periodic_loss, score, phase='train')
+                row['checkpoint_seconds'] = checkpoint_elapsed + best_elapsed
+                row['wall_seconds'] = perf_counter() - t0
+                row['validation_overhead_seconds'] = periodic_seconds or 0.
+                if row['wall_seconds'] > 0:
+                    row['validation_overhead_fraction'] = row['validation_overhead_seconds'] / row['wall_seconds']
                 print(json.dumps(row, allow_nan=False), file=log, flush=True)
                 if lead:
                     print(json.dumps(row), flush=True)
                     monitor.log(row)
-                save_for_attempt(True)
                 if done():
                     break
                 if pause_if_due():
@@ -908,7 +1554,17 @@ def train(args, stack):
     # The unpublished terminal checkpoint lets a crash resume finalize without new updates.
     if saved != (step, attempt, 'finalize'):
         save_checkpoint(out / 'checkpoint.pt')
+    validation_started = perf_counter()
     after = validate(model, valid, args.batch_size, pad, device) if lead or sharded else None
+    validation_elapsed = perf_counter() - validation_started if lead or sharded else None
+    after, final_validation_seconds = synchronize_validation(after, validation_elapsed)
+    validation_seconds_total += final_validation_seconds or 0.
+    final_score = record_validation_score(after)
+    final_best_deferred = bool(args.save_best and after is not None and best_write_deferred_by_budget())
+    if final_best_deferred:
+        best_checkpoint_deferred = True
+    elif after is not None:
+        save_best_checkpoint(step, after, final_score, phase='finalize')
     if saved != (step, attempt, 'publish'):
         save_checkpoint(out / 'checkpoint.pt', published=True)
     if not lead:
@@ -933,10 +1589,53 @@ def train(args, stack):
                    stop_reason='epoch_limit' if attempt >= attempt_limit else 'max_steps',
                    supervised_tokens_this_run=tokens, training_complete=True,
                    **({'finalize_only': True} if finalize_only else {}), **artifact,
-                   validation_loss_before=before, validation_loss_after=after)
+                   eval_every=requested_eval_every,
+                   eval_every_interval=eval_every if isinstance(eval_every, int) else None,
+                   validation_loss_before=before, validation_loss_after=after,
+                   validation_seconds_initial=initial_validation_seconds,
+                   validation_seconds_final=final_validation_seconds,
+                   validation_seconds_total=validation_seconds_total,
+                   validation_tokens=validation_tokens,
+                   validation_deferred_total=validation_deferred_total,
+                   best_checkpoint_deferred=best_checkpoint_deferred,
+                   training_seconds_total=training_seconds_total,
+                   checkpoint_seconds_total=checkpoint_seconds_total,
+                   calibration=dict(
+                       method=getattr(args, 'calibration_method', 'median'),
+                       update_count=len(calibration_updates),
+                       update_seconds=list(calibration_updates),
+                       update_estimate=calibration_seconds(
+                           calibration_updates, getattr(args, 'calibration_method', 'median')),
+                       validation_seconds=list(calibration_validation_seconds),
+                       resolved=calibration_resolved, recalibrated=calibration_recalibrated),
+                   **({'best_loss_ema': getattr(args, 'best_loss_ema', 0.)} if args.save_best else {}))
+    accounted_seconds = training_seconds_total + validation_seconds_total + checkpoint_seconds_total
+    summary['validation_overhead_fraction'] = (
+        validation_seconds_total / accounted_seconds if accounted_seconds > 0 else 0.)
+    if args.save_best:
+        summary.update(best_validation_loss=best_loss, best_step=best_step, best_score=best_score,
+                       best_checkpoint='checkpoint.best.pt' if best_step is not None else None)
     write_json(out / 'summary.json', summary)
     monitor.mark(validation_loss_after=after, optimizer_step=step, attempt=attempt,
-                 skipped_batches_total=attempt-step, skipped_batches_this_run=summary['skipped_batches_this_run'])
+                 skipped_batches_total=attempt-step, skipped_batches_this_run=summary['skipped_batches_this_run'],
+                 validation_seconds_initial=initial_validation_seconds,
+                 validation_seconds_final=final_validation_seconds,
+                 validation_seconds_total=validation_seconds_total,
+                 validation_tokens=validation_tokens,
+                 validation_overhead_fraction=summary['validation_overhead_fraction'],
+                 validation_deferred_total=validation_deferred_total,
+                 best_checkpoint_deferred=best_checkpoint_deferred,
+                 training_seconds_total=training_seconds_total,
+                 checkpoint_seconds_total=checkpoint_seconds_total,
+                 calibration_method=summary['calibration']['method'],
+                 calibration_update_count=summary['calibration']['update_count'],
+                 calibration_update_estimate=summary['calibration']['update_estimate'],
+                 calibration_update_seconds=summary['calibration']['update_seconds'],
+                 calibration_validation_seconds=summary['calibration']['validation_seconds'],
+                 calibration_resolved=summary['calibration']['resolved'],
+                 calibration_recalibrated=summary['calibration']['recalibrated'],
+                 **({k: summary[k] for k in ('best_validation_loss', 'best_step', 'best_score')
+                    if summary.get(k) is not None}))
     if backup_repo:
         from .timebox import complete
         complete(out, backup_repo, step)
@@ -956,7 +1655,7 @@ def main(argv=None, *, stage=None, prog=None):
     else:
         p.set_defaults(stage=stage)
     p.add_argument('--init-full', type=Path, help='previous full run directory, with checkpoint.pt + run/summary')
-    p.add_argument('--validation-windows', type=int, default=128, help='bounded CPT validation sample')
+    p.add_argument('--validation-windows', type=int, default=128, help='maximum validation rows selected by supervised-length quartiles')
     add_split(p, directory_only=stage is not None)
     add_runtime(p)
     from . import mp_pipeline
@@ -994,6 +1693,24 @@ def main(argv=None, *, stage=None, prog=None):
                           ('batch-size', 1), ('gradient-accumulation', 16),
                           ('save-every', 50)]:
         p.add_argument('--' + name, type=int, default=default)
+    p.add_argument('--eval-every', type=parse_eval_every, default='auto', metavar='N|auto',
+                   help='validate after every N successful optimizer updates; auto budgets periodic '
+                        'validation at about 5%% of update time (default: auto); 0 disables periodic validation')
+    p.add_argument('--calibration-method', choices=('median', 'ema'), default='median',
+                   help='aggregate the first three successful update times for auto validation; '
+                        'ema uses a fixed 0.5 smoothing factor (default: median)')
+    p.add_argument('--best-loss-ema', type=float, default=0., metavar='ALPHA',
+                   help='with --save-best, select checkpoints by an EMA of validation loss; '
+                        '0 disables smoothing, 1 is equivalent to raw loss (default: 0)')
+    p.add_argument('--save-best', action='store_true',
+                   help='write checkpoint.best.pt when periodic or final validation loss improves; '
+                        'requires --eval-every > 0 or auto')
+    p.add_argument('--keep-best-previous', action='store_true',
+                   help='with --save-best, retain the replaced checkpoint as checkpoint.best.prev.pt '
+                        'with its metadata sidecar; default: replace without rotation')
+    p.add_argument('--restore-best', type=Path, metavar='PATH',
+                   help='start a fresh run from checkpoint.best.pt weights only; never restores optimizer, '
+                        'scaler, cursor, or resume state (cannot be combined with --resume or --init-full)')
     p.add_argument('--skip-bad-batch', action='store_true',
                    help='optionally skip non-finite attempts within safety limits; default: fail fast')
     p.add_argument('--max-consecutive-bad-batches', type=int,
@@ -1001,6 +1718,8 @@ def main(argv=None, *, stage=None, prog=None):
     p.add_argument('--max-bad-batch-ratio', type=float,
                    help='maximum cumulative skipped fraction (default: 0.05; first 20 attempts use a grace denominator)')
     args = p.parse_args(argv)
+    if args.validation_windows < 1:
+        p.error('--validation-windows must be positive')
     limits = (args.max_consecutive_bad_batches, args.max_bad_batch_ratio)
     if any(value is not None for value in limits) and not args.skip_bad_batch:
         p.error('bad batch limits require --skip-bad-batch')
@@ -1008,6 +1727,21 @@ def main(argv=None, *, stage=None, prog=None):
         p.error('--max-consecutive-bad-batches must be positive')
     if args.max_bad_batch_ratio is not None and not 0 < args.max_bad_batch_ratio <= 1:
         p.error('--max-bad-batch-ratio must be in (0, 1]')
+    if args.save_best and args.eval_every == 0:
+        p.error('--save-best requires --eval-every > 0 or auto')
+    if not math.isfinite(args.best_loss_ema) or not 0 <= args.best_loss_ema <= 1:
+        p.error('--best-loss-ema must be in [0, 1]')
+    if args.best_loss_ema and not args.save_best:
+        p.error('--best-loss-ema requires --save-best')
+    if args.keep_best_previous and not args.save_best:
+        p.error('--keep-best-previous requires --save-best')
+    if args.restore_best is not None:
+        if args.resume or args.init_full:
+            p.error('--restore-best cannot be combined with --resume or --init-full')
+        if args.dry_run:
+            p.error('--restore-best cannot be combined with --dry-run')
+        if not args.restore_best.is_file():
+            p.error(f'--restore-best checkpoint does not exist: {args.restore_best}')
     check_loop_layers(p, args)
     wsd.check_args(p, args)
     optimizer_mix.check_args(p, args)
@@ -1046,8 +1780,6 @@ def main(argv=None, *, stage=None, prog=None):
     if args.fsdp2:
         if args.stage not in ('cpt', 'sft') or args.device not in ('cpu', 'cuda') or args.dry_run:
             p.error('--fsdp2 supports full Dense/Loop CPT and SFT on CUDA/CPU, without --dry-run')
-        if args.budget:
-            p.error('--fsdp2 does not support --time-limit yet; use --max-steps and --save-every')
         if getattr(args, 'nproc', None) is None and 'LOCAL_RANK' not in os.environ:
             p.error('--fsdp2 needs --nproc N (N >= 2) or an external torchrun launcher')
         args.optimizer = args.optimizer or 'adamw'
@@ -1089,7 +1821,8 @@ def main(argv=None, *, stage=None, prog=None):
     if not args.dry_run and not args.output:
         p.error('--output is required unless --dry-run')
     if any(value <= 0 or not math.isfinite(value) for key, value in vars(args).items()
-           if type(value) in (int, float) and key not in ('seed', 'warmup_steps')):
+           if type(value) in (int, float) and key not in (
+                'seed', 'warmup_steps', 'eval_every', 'best_loss_ema')):
         p.error('Training sizes and learning rate must be positive and finite')
     try:
         args.architecture_config = architecture_settings(

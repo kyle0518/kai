@@ -2,7 +2,7 @@
 
 [README](../README.md) · [繁體中文](dual-loop.zh-TW.md)
 
-See the [Dense layout table](architecture-lab.md) for 24, 32 and 64 layers. In the 2B example with the default `--loop-layers 8`, Loop keeps all 24 pretrained Qwen3.5-2B text layers. It runs L0–L7, L8–L11 twice, gate A, L12–L15 twice, gate B, then L16–L23 (zero-based). Each four-layer group has three Gated DeltaNet layers and one full-attention layer. L15 is visited exactly twice.
+See the [family layout table](architecture-lab.md) for all sizes. In the 2B example with the default `--loop-layers 8`, Loop keeps all 24 pretrained Qwen3.5-2B text layers. It runs L0–L7, L8–L11 twice, gate A, L12–L15 twice, gate B, then L16–L23 (zero-based). Each four-layer group has three Gated DeltaNet layers and one full-attention layer. L15 is visited exactly twice.
 
 The ordinary layer residuals are retained. A gate writes back the difference between the first and second visits: x + tanh(a+b⊙RMSNorm(y−x))⊙(y−x). Its two channel-wise vectors start at zero. There are two independent gates and no new attention over depth. Both visits still run at initialization and in inference; the gate does not skip compute. The gates add 8,192 parameters on the 2B backbone. With the default width, appended decode slots 24–27 and 28–31 hold separate second-visit histories: six extra DeltaNet state slots and two extra full-attention KV slots, not extra weight copies.
 

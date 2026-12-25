@@ -163,8 +163,9 @@ class Windows:
     """An O(documents) index over mmap'd raw IDs; allocate tokens only for a requested window."""
 
     def __init__(self, stack, data, index, limit, eod, *, cap=None):
-        if limit < 2 or cap is not None and cap < 1:
-            raise ValueError('CPT needs at least two tokens per window and one validation window')
+        # ``cap`` remains accepted for internal compatibility; readers are complete.
+        if limit < 2:
+            raise ValueError('CPT needs at least two tokens per window')
         self.limit, self.eod = limit, eod
         self.data = stack.enter_context(mmap.mmap(stack.enter_context(data.open('rb')).fileno(),
                                                   0, access=mmap.ACCESS_READ))
@@ -185,15 +186,27 @@ class Windows:
                 raise ValueError('CPT document offsets are not strictly increasing')
             left = right
             planned = (n + 1 + stride - 1) // stride
-            take = planned if cap is None else min(planned, cap - self.ends[-1])
-            if take == 0:
-                break
-            self.ends.append(self.ends[-1] + take)
-            self.supervised += min(n + 1, take * stride)
+            self.ends.append(self.ends[-1] + planned)
+            self.supervised += min(n + 1, planned * stride)
             self.longest = max(self.longest, min(n + 2, limit))
 
     def __len__(self):
         return self.ends[-1]
+
+    def example_lengths(self):
+        """Window lengths from document offsets, without reading mmap'd tokens."""
+        stride = self.limit - 1
+        lengths = []
+        for doc in range(len(self.offsets) - 1):
+            n = self.offsets[doc + 1] - self.offsets[doc]
+            planned = (n + 1 + stride - 1) // stride
+            lengths.extend(min(self.limit, n + 2 - start)
+                           for start in range(0, planned * stride, stride))
+        return tuple(lengths)
+
+    def supervised_lengths(self):
+        """Supervised-target lengths from document offsets, without reading tokens."""
+        return tuple(length - 1 for length in self.example_lengths())
 
     def __getitem__(self, i):
         from .train import Example
@@ -223,6 +236,7 @@ class Windows:
 
 def load(args, stack, folder, tok, *, cap=None, group=None):
     """Verify once on rank zero, then map the same immutable token files on each rank."""
+    # ``cap`` remains accepted for internal compatibility; sampling is a runtime view.
     if getattr(args, 'no_data_cache', False):
         return None
     lead = group is None or group.rank == 0
@@ -250,8 +264,8 @@ def load(args, stack, folder, tok, *, cap=None, group=None):
         raise ValueError(f'CPT window --max-length {args.max_length} exceeds the tokenizer limit {tok.model_max_length}')
     _, paths, dataset = info[0]
     eod = _eod(tok)
-    return dataset, *[Windows(stack, paths[f'{s}.u32'], paths[f'{s}.idx.u64'], args.max_length, eod,
-                              cap=cap if s == 'validation' else None) for s in SPLITS]
+    return dataset, *[Windows(stack, paths[f'{s}.u32'], paths[f'{s}.idx.u64'], args.max_length, eod)
+                      for s in SPLITS]
 
 
 def portable_files(folder):

@@ -8,9 +8,9 @@ PRE_CACHE = {
     'rl.py': '5742301590d860eae8b3c9e8b2b69428d23c8d47dc9a8ee5303f88758de93395',
 }
 TESTED = {
-    'train.py': '19e01dd4f875a327cb460eb396514bafe7c44e76638b71f69f6a7e821a30acee',
+    'train.py': 'e4c8159ad189c1eaed7610a3d52d2e92da6c019981e344503ef58080ff3e254d',
     'rl.py': 'd46b06c55872209cb0a6ee8b3860d7b6abfd4b8c88cd434c3732df3937f25995',
-    'data_cache.py': 'cb51225b206f5460901435a7cca182c5f191cf5ec2462e56aef834f6a8d2ab22',
+    'data_cache.py': '1f027baeab25aa5fbf57a5a3eac08fdb74dd0bb00105c8876bd0505cde1ebd84',
 }
 
 # Training and token reader files whose output was verified against the earlier reader.
@@ -498,10 +498,10 @@ def before_bad_batch_safety(current):
 # Terminal phase metadata is additive; ordinary updates and optimizer state are unchanged.
 # Bridge only the exact reviewed source pairs, including RL's independent attempt cursor.
 FINALIZE_RECOVERY = {
-    'train.py': ('a02b78d4358ff77e56c8f40c86533b9dc6565034e5be959f403bcbf7b4636da4',
-                 '59a9a4126bd870f9b865a1152fc06ab70c176f378c6f910c81061a4d20f21764'),
+    'train.py': ('667d502a606c671c9ddc50f08f42e7c6a40a09ba057895302d2d7f2c492d679f',
+                 'c23b02da8bc36c6d63681a9dbf27aa10136623b38c2fd244a2a488e29950fe6f'),
     'full.py': ('86005a3c1a6736bf7d061d96f59488f4fe43332b102f4c1fdb743b32cde144a2',
-                '74d29e149cae117ea88d6cbd63e117f152523992eec2f1fb59df3770d2c3121b'),
+                'ebf782ff2cacbfd8c1e9681a0973ee3e09c42b21452a75d5adac7add80971636'),
     'rl.py': ('4a89b5c5970e35199b9bfdb7fbd41b220411e0046dfe6cd415e8eb20491827f7',
               '012bc554cf0775d4ea67041230fd604454bba253cbcd32df351e29cd2a66ff70'),
 }
@@ -518,6 +518,107 @@ def before_finalize_recovery(current):
         return None
     return dict(current, source_sha256={**sources, **{
         name: FINALIZE_RECOVERY[name][0] for name in changed}})
+
+
+# Periodic validation and best-checkpoint selection do not change optimizer
+# updates or data order. Bridge only the exact reviewed trainer fingerprint.
+PERIODIC_VALIDATION = {
+    'train.py': ('4664e86e8d44fcc1b9d7fca76e6c1491e458474ce3eb88fabfc70bb971feea5d',
+                 '3dc73af84459cb617e6d925e4233fa3f2c92cb84da6d8f1e40029ad3ca01fcfc'),
+}
+
+
+def before_periodic_validation(current):
+    sources = current.get('source_sha256', {})
+    old, new = PERIODIC_VALIDATION['train.py']
+    if sources.get('train.py') != new:
+        return None
+    return dict(current, source_sha256={**sources, 'train.py': old})
+
+
+# Automatic validation scheduling only changes when validation runs, not
+# optimizer updates or data order. Bridge the exact reviewed trainer pair.
+AUTO_VALIDATION = {
+    'train.py': (PERIODIC_VALIDATION['train.py'][1],
+                 '5160ed6b098a0874f394b0c63f7ebf3c34398e3281c2d05de6f47274f7d17b5f'),
+}
+
+
+def before_auto_validation(current):
+    sources = current.get('source_sha256', {})
+    old, new = AUTO_VALIDATION['train.py']
+    if sources.get('train.py') != new:
+        return None
+    return dict(current, source_sha256={**sources, 'train.py': old})
+
+
+# Validation now accumulates on CPU/CUDA and reads once, and the distributed
+# finite check uses one scalar MAX reduction. Optimizer updates and data order
+# are unchanged; float64 validation accumulation preserves the prior Python
+# double addition order. Bridge only these exact reviewed source pairs.
+CPU_SYNC_OPTIMIZATIONS = {
+    'train.py': ('e65a1a3b3b3fb9be0675769e5582d88fffbafc2a16bde061139c4503e4e9f103',
+                 'e4c8159ad189c1eaed7610a3d52d2e92da6c019981e344503ef58080ff3e254d'),
+    'distributed.py': ('894f8d1add8b3fc55cae7d865dbed923a40fc272efd855972c226a013ded749c',
+                       '41f6bb548a9bf976dfffadeb890b3f5efaa135153fb6746bbec5656985925d0d'),
+}
+
+
+def before_cpu_sync_optimizations(current):
+    sources = current.get('source_sha256', {})
+    changed = sources.keys() & CPU_SYNC_OPTIMIZATIONS.keys()
+    if 'train.py' not in changed or any(
+            sources[name] != CPU_SYNC_OPTIMIZATIONS[name][1] for name in changed):
+        return None
+    return dict(current, source_sha256={
+        **sources, **{name: CPU_SYNC_OPTIMIZATIONS[name][0] for name in changed}})
+
+
+# Runtime validation sampling changes the scored view, not optimizer updates or
+# data order. Legacy resumes deliberately reconstruct the old CPT prefix or full
+# SFT view in train(), so remove sampling metadata and restore the exact reader pins.
+VALIDATION_SAMPLING = {
+    'train.py': (AUTO_VALIDATION['train.py'][1],
+                 'e4c8159ad189c1eaed7610a3d52d2e92da6c019981e344503ef58080ff3e254d'),
+    'validation_sampling.py': (None,
+                               '9f8054058caecd87ed154ce798e412963634ee5b366007211280414d91170c7d'),
+    'data_cache.py': ('cb51225b206f5460901435a7cca182c5f191cf5ec2462e56aef834f6a8d2ab22',
+                      '1f027baeab25aa5fbf57a5a3eac08fdb74dd0bb00105c8876bd0505cde1ebd84'),
+    'cpt.py': ('0bd9129f92d8870077131c56677b411a37382d08fd5b7a66861b1cafe19e2311',
+               'f0977e31a8eb2464fddc2b46a5da7b8e67b9cdc43bf5c090ac1ce80d4251c798'),
+    'cpt_tokens.py': ('5606e88793d0dfab23dd5730346a9f240154373eb31743c75e3d69cc348f6569',
+                      'aa0de16a8bdc3206bde22db5cf0b258ae4aa24b58031e2139575f6fab79a831f'),
+}
+
+
+def before_validation_sampling(current):
+    sources = current.get('source_sha256', {})
+    if current.get('stage') not in ('cpt', 'sft', 'qat'):
+        return None
+    readers = ('cpt.py', 'cpt_tokens.py')
+    required = ('train.py', 'data_cache.py', 'validation_sampling.py')
+    required += readers if current.get('stage') == 'cpt' else tuple(
+        name for name in readers if name in sources)
+    train_hashes = {VALIDATION_SAMPLING['train.py'][1], CPU_SYNC_OPTIMIZATIONS['train.py'][0]}
+    if (sources.get('train.py') not in train_hashes
+            or any(sources.get(name) != VALIDATION_SAMPLING[name][1]
+                   for name in required if name != 'train.py')):
+        return None
+    data = current.get('data')
+    validation = data.get('validation') if isinstance(data, dict) else None
+    if not isinstance(validation, dict) or not isinstance(validation.get('sampling'), dict):
+        return None
+    legacy_data = dict(data)
+    legacy_validation = dict(validation)
+    legacy_validation.pop('sampling', None)
+    legacy_data['validation'] = legacy_validation
+    legacy_sources = {name: digest for name, digest in sources.items() if name != 'validation_sampling.py'}
+    legacy_sources['train.py'] = VALIDATION_SAMPLING['train.py'][0]
+    legacy_sources['data_cache.py'] = VALIDATION_SAMPLING['data_cache.py'][0]
+    for name in readers:
+        if name in legacy_sources:
+            legacy_sources[name] = VALIDATION_SAMPLING[name][0]
+    return dict(current, data=legacy_data, source_sha256=legacy_sources)
 
 
 # Configurable Loop width and fresh Dense PLE boundaries must not make an
@@ -614,6 +715,26 @@ def pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    prior_sync = before_cpu_sync_optimizations(current)
+    if prior_sync is not None and (previous == prior_sync
+                                   or resume_matches(previous, prior_sync)
+                                   or pre_cpt_tokens_match(previous, prior_sync)):
+        return True
+    prior_sampling = before_validation_sampling(current)
+    if prior_sampling is not None and (previous == prior_sampling
+                                       or resume_matches(previous, prior_sampling)
+                                       or pre_cpt_tokens_match(previous, prior_sampling)):
+        return True
+    prior_auto = before_auto_validation(current)
+    if prior_auto is not None and (previous == prior_auto
+                                   or resume_matches(previous, prior_auto)
+                                   or pre_cpt_tokens_match(previous, prior_auto)):
+        return True
+    prior_validation = before_periodic_validation(current)
+    if prior_validation is not None and (previous == prior_validation
+                                        or resume_matches(previous, prior_validation)
+                                        or pre_cpt_tokens_match(previous, prior_validation)):
+        return True
     prior_finalize = before_finalize_recovery(current)
     if prior_finalize is not None and (previous == prior_finalize
                                        or resume_matches(previous, prior_finalize)

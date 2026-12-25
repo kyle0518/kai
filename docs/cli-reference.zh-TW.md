@@ -13,7 +13,7 @@
 | --- | --- | --- |
 | `cpt` 或 `sft` | `cpt` | 選擇要新開的全量訓練階段。做 CPT 可省略。 |
 | `--data DIR` | `data/cpt` 或 `data/sft` | 設定備好的資料路徑；各配置短測成功後，依這裡的實際監督 token 數估算訓練更新時間。 |
-| `--output DIR` | `runs/cpt-01` 或 `runs/sft-01` | 未指定時依序找未使用的編號。有指定就保留該路徑；若已存在，會請你換一個。 |
+| `--output DIR` | `runs/cpt-01` 或 `runs/sft-01` | 未指定時依序找未使用的編號。有指定且尚未存在就保留該路徑；已存在時，規劃 `kai train` 會使用的 `run-NNNN` 子目錄。 |
 | `--model MODEL` | 固定版 `Qwen/Qwen3.5-2B`（指令版） | 要從 Base 起跑可指定 `Qwen/Qwen3.5-2B-Base`，也可選其他相容的 Qwen3.5 Hub 模型或本機權重。 |
 | `--revision REF` | 內建模型沿用固定版本；其他 Hub 模型用預設分支最新 commit | 可用 Hub commit、標籤或分支覆寫；建議指令會帶入解析後的 SHA。本機權重不用填。 |
 | `--loop` | 關閉（Dense） | 規劃並產生採用 Loop 中間雙核心的訓練指令。 |
@@ -56,7 +56,7 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | 常用參數 | 預設值 | 怎麼改 |
 | --- | --- | --- |
 | `--model MODEL` | 無；新訓練必填 | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。從 checkpoint 或上一階段接續時不必填。 |
-| `--revision REF` | 內建 Qwen 模型自動用固定 commit | 內建 Dense Qwen3.5 模型和本機權重不用填。要改用別的版本或另選 Hub 模型時再填。續訓沿用已記錄的版本。 |
+| `--revision REF` | 內建 Qwen 模型自動用固定 commit | [內建 Qwen3.5 模型](architecture-lab.zh-TW.md)和本機權重不用填。要改用別的版本或另選 Hub 模型時再填。續訓沿用已記錄的版本。 |
 | `--resume CHECKPOINT_OR_REPO` | 不設定 | `--resume runs/cpt-01/checkpoint.pt` 或 `--resume OWNER/PRIVATE_MODEL_REPO` 用已記錄的模型版本接續**同一階段**和優化器狀態。沿用原設定。若 `--output` 已存在，這次續跑會寫入新的 `resume-NNNN/` 子目錄。 |
 | `--init-full RUN_DIR` | 不設定 | `./kai train sft … --init-full runs/cpt-01` 用 CPT 權重和原底模版本開始**新階段**，優化器重新初始化。 |
 | `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |
@@ -76,6 +76,13 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--max-consecutive-bad-batches N` | `3` | 連續第 N 次異常時停止，須搭配 `--skip-bad-batch`。 |
 | `--max-bad-batch-ratio R` | `0.05` | 若包含本次的累積跳過數超過 R × max(20, 含本次的總嘗試次數)，即停止；須搭配 `--skip-bad-batch`，R 介於 (0, 1]。 |
 | `--save-every` | 每 `50` 次權重更新 | `--save-every 100` 改為每 100 次更新存一次。訓練結束仍會存。 |
+| `--validation-windows N` | `128` | CPT、SFT 與 QAT 的最多驗證列數。新訓練依監督目標長度分四位群，以 SHA-256 排序並按最大餘數法配置比例，最後恢復原始順序分批。上限、seed、分層、所選列 ID 摘要與所選監督 token 數都會進入續跑簽章。舊 CPT 續跑保留原本前綴；舊 SFT 續跑保留完整切分。 |
+| `--eval-every N` / `--eval-every auto` | `auto` | `auto` 量測初始驗證與前三次成功權重更新，以 `median`（或 `ema`）聚合，再選出讓週期性驗證時間約佔訓練更新時間 `5%` 的間隔（最小為 1）。第一次週期性驗證完成後會重新校準一次。間隔從本次輸出的成功更新開始計算；若大於剩餘訓練，只會做初始與最終驗證。`--eval-every 100` 每 100 次更新驗證一次；`--eval-every 0` 關閉週期性驗證。開始與結束仍會驗證。校準輸入與算出的間隔會記錄在 metrics、`run.json` 和 `summary.json`；週期性驗證列包含 `validation_loss`、時間、額外開銷與 `validation_kind="periodic"`。 |
+| `--calibration-method {median,ema}` | `median` | 自動校準的聚合方式。`ema` 使用固定 `0.5` 平滑係數；兩種方法都會等三次成功更新後才計算。 |
+| `--save-best` | 關閉 | `--save-best` 在選用的驗證分數改善時，寫入經寫入後核對的 `checkpoint.best.pt` 與原子式 `checkpoint.best.json` 校驗旁檔。須搭配 `--eval-every > 0` 或 `auto`；`summary.json` 記錄原始 `best_validation_loss`／`best_step` 與選用分數 `best_score`。最佳狀態只屬於本次輸出目錄。 |
+| `--best-loss-ema ALPHA` | `0` | 搭配 `--save-best`，以驗證 loss 的 EMA 選 checkpoint。`0` 使用原始 loss，`1` 等同原始 loss；中間值只平滑挑選分數。最佳原始 loss 與步數仍以實際值為準。須搭配 `--save-best`。 |
+| `--keep-best-previous` | 關閉 | 搭配 `--save-best`，把被替換的最佳 checkpoint 與旁檔輪轉為 `checkpoint.best.prev.pt`／`.json`。主檔損壞時可回退到前一份已核對的最佳結果。 |
+| `--restore-best PATH` | 未設定 | 只從 `checkpoint.best.pt` 載入權重並開始新訓練。不會還原優化器、scaler、資料游標或續跑簽章；不可與 `--resume`、`--init-full` 或 `--dry-run` 同用。 |
 | `--loop` | 關閉（Dense） | 開啟 Loop Transformer。 |
 | `--loop-layers N` | 全新 Loop 為 `8`；續跑時繼承舊值 | 調整中央寬度（4 的倍數、至少 8）。resume 與同類型轉移省略它就保留確切的舊區間；明確指定衝突寬度會被拒絕。 |
 | `--ple` | 關閉 | 注入 N-gram 查表特徵；用 `--ple-groups` 控制注入位置。 |
@@ -98,7 +105,13 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 
 ## 訓練記錄與續跑
 
-- 每個更新的指標在輸出資料夾的 `metrics.jsonl`，結束時的驗證比較在 `summary.json`。若腳本需要機器可讀的主控台輸出，用 `--log-format json` 或 `KAI_LOG_FORMAT=json`。
+- 每個更新的指標在輸出資料夾的 `metrics.jsonl`，結束時的驗證比較在 `summary.json`。驗證列會記錄監督 token 數、tokens／秒、經過時間、checkpoint 時間、wall time 與額外開銷；可延後的選用工作會標成 `periodic_deferred` 或 `best_checkpoint_deferred`。`summary.json` 總計驗證／checkpoint 時間，並記錄校準輸入、延後次數與最佳分數。若腳本需要機器可讀的主控台輸出，用 `--log-format json` 或 `KAI_LOG_FORMAT=json`。
 - 若 CPT 設為 2,048 tokens、每卡 1 筆、累積 16 批，視窗填滿時每張卡約處理 32K tokens／更新；以 `metrics.jsonl` 的實際數量為準。
 - [備份與續跑](time-limits.zh-TW.md#重試或續跑)說明同階段續跑、資料指紋與 Hugging Face 備份。切換到 SFT 則用 [`--init-full`](training-stages.zh-TW.md#sft)，不是 `--resume`。
 - 若要記錄曲線，見 [Weights & Biases](wandb.zh-TW.md)；測試本機環境則見 [GPU 安裝指南](environment.zh-TW.md)。
+
+## 評估與人工發版
+
+`./kai eval` 接受 `--full-run`、選用的 `--prepared-data` 與預先封存的 `--seal`。`--write-seal PATH` 只寫入目前 benchmark／解碼協定，不載入 Torch 或模型。Studio canary 必須使用 `base/full` 配對評估、綁定實際 prepared manifest，並在發版前填完所有 blind-review labels。
+
+`./kai release verify|approve|check` 會離線驗證從 strict 兩段對話 `kai_sft_export_v3` export、prepared 資料、完成的 SFT training、checkpoint checksum、sealed evaluation 到人工 review 的整條鏈。`approve` 寫入新的不可覆寫 receipt；`check` 會拒絕與 approved receipt 不一致的產物鏈。完整指令見 [SFT Studio 指南](sft-studio.zh-TW.md)。

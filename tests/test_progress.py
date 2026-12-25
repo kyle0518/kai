@@ -100,6 +100,61 @@ class ProgressTests(unittest.TestCase):
         self.assertIn('\r\x1b[2K', out)
         self.assertNotIn('"supervised_tokens_per_second"', out)
 
+    def test_periodic_validation_loss_is_visible_on_the_training_row(self):
+        stream = io.StringIO()
+        display = progress.TerminalProgress(stream, 'cpt', live=False)
+        display.run = {'stop_step': 100, 'attempt_limit': 100}
+        display.draw({**self.metrics, 'validation_kind': 'periodic', 'validation_loss': 2.25}, 60)
+        self.assertIn('val loss 2.2500', stream.getvalue())
+
+    def test_periodic_validation_time_and_checkpoint_overhead_are_visible(self):
+        stream = io.StringIO()
+        display = progress.TerminalProgress(stream, 'cpt', live=False)
+        display.run = {'stop_step': 100, 'attempt_limit': 100}
+        display.draw({**self.metrics, 'validation_kind': 'periodic', 'validation_loss': 2.25,
+                      'validation_seconds': 1.5, 'validation_overhead_fraction': .1,
+                      'checkpoint_seconds': .2}, 60)
+        output = stream.getvalue()
+        self.assertIn('val 1.50s', output)
+        self.assertIn('val overhead 10.0%', output)
+        self.assertIn('ckpt 0.20s', output)
+
+    def test_deferred_validation_and_best_write_are_visible(self):
+        stream = io.StringIO()
+        display = progress.TerminalProgress(stream, 'cpt', live=False)
+        display.run = {'stop_step': 100, 'attempt_limit': 100}
+        display.draw({**self.metrics, 'validation_kind': 'periodic_deferred'}, 60)
+        display.draw({**self.metrics, 'validation_kind': 'periodic', 'validation_loss': 2.,
+                      'best_checkpoint_deferred': True}, 61)
+        output = stream.getvalue()
+        self.assertIn('val deferred', output)
+        self.assertIn('best ckpt deferred', output)
+
+    def test_summary_shows_best_checkpoint_and_deferrals(self):
+        stream = io.StringIO()
+        display = progress.TerminalProgress(stream, 'cpt', live=False)
+        display.summary({**self.summary, 'validation_deferred_total': 2,
+                         'best_checkpoint_deferred': True, 'best_step': 7,
+                         'best_validation_loss': 1.25}, 100)
+        output = stream.getvalue()
+        self.assertIn('2 validations deferred', output)
+        self.assertIn('best checkpoint deferred', output)
+        self.assertIn('best step 7 / loss 1.2500', output)
+
+    def test_eta_uses_wall_time_including_validation_and_checkpoints(self):
+        stream = io.StringIO()
+        display = progress.TerminalProgress(stream, 'cpt', live=False)
+        display.run = {'stop_step': 100, 'attempt_limit': 100}
+        display.draw({**self.metrics, 'seconds': 3., 'wall_seconds': 12.}, 60)
+        self.assertIn('ETA 08:00', stream.getvalue())
+
+    def test_incomplete_periodic_validation_is_visible_on_the_training_row(self):
+        stream = io.StringIO()
+        display = progress.TerminalProgress(stream, 'cpt', live=False)
+        display.run = {'stop_step': 100, 'attempt_limit': 100}
+        display.draw({**self.metrics, 'validation_kind': 'periodic_incomplete'}, 60)
+        self.assertIn('val incomplete', stream.getvalue())
+
     def test_split_mtp_losses_are_visible_in_narrow_terminal_and_notebook(self):
         self.metrics.update(ntp_loss=2.2, mtp_loss=1.0)
         config = json.loads(self.run_info)

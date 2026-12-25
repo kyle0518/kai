@@ -1,10 +1,10 @@
-# Qwen3.5 Dense architecture comparisons
+# Qwen3.5 architecture comparisons
 
 [Home](../README.md) · **English** · [繁體中文](architecture-lab.zh-TW.md) · [Loop](dual-loop.md)
 
 ## Depth-aware Qwen3.5 layouts
 
-KAI trains the [official Qwen3.5 Dense text backbones](https://huggingface.co/collections/Qwen/qwen35) from 0.8B through 27B. The instruction checkpoints and the 0.8B, 2B, 4B and 9B Base checkpoints are pinned. The planner can inspect these shapes offline. Use the original weights; prequantized FP8, GPTQ, GGUF and vision training are outside this path. The internal `dense` setting means a single pass through the native backbone.
+KAI trains the text backbone of the [official Qwen3.5 family](https://huggingface.co/collections/Qwen/qwen35). All eight original instruction checkpoints are pinned. Append `-Base` for 0.8B, 2B, 4B, 9B or 35B-A3B. The planner can inspect these shapes offline. Use the original weights. Prequantized FP8, GPTQ, GGUF and vision training are outside this path. The internal `dense` setting means a single pass through the native backbone. MoE retains the router and all experts, and the memory budget includes every expert.
 
 ```bash
 ./kai plan cpt --model Qwen/Qwen3.5-4B --loop --ple --gated-residual --mtp
@@ -18,6 +18,9 @@ For fresh Dense layouts, PLE writes once per site after the first visit at the t
 | --- | ---: | --- | --- | --- | ---: |
 | 0.8B / 2B | 24 | 8–11 | 12–15 | 0, 8, 16 | 32 |
 | 4B / 9B | 32 | 12–15 | 16–19 | 0, 12, 20 | 40 |
+| 35B-A3B | 40 | 16–19 | 20–23 | 0, 12, 28 | 48 |
+| 122B-A10B | 48 | 20–23 | 24–27 | 0, 16, 32 | 56 |
+| 397B-A17B | 60 | 24–27 | 28–31 | 0, 20, 40 | 68 |
 | 27B | 64 | 28–31 | 32–35 | 0, 28, 36 | 72 |
 
 For example, `--model Qwen/Qwen3.5-4B --loop --loop-layers 16 --ple` selects A=L8–L15 and B=L16–L23, fresh PLE sites L0/L8/L24, and 48 logical visits. The table shows the default width N=8; it is not a per-size manual table required from the user.

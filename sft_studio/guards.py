@@ -1,5 +1,29 @@
-"""Exact configured-secret detection without including secret values in errors."""
+"""Exact configured-secret and private/control content guards."""
 from __future__ import annotations
+
+import re
+
+
+CONTROL = re.compile(r'<\||\|>|</?think>|\ufffd|[\x00-\x08\x0b-\x1f\ud800-\udfff]', re.I)
+PRIVATE = re.compile(
+    r'[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}'
+    r'|(?<!\d)(?:09|\+886[- ]?9)\d{2}[- ]?\d{3}[- ]?\d{3}(?!\d)'
+    r'|\b(?:sk-|gh[pousr]_|github_pat_|hf_|AIza)[a-zA-Z0-9_-]{12,}'
+    r'|BEGIN [^\n]*PRIVATE KEY'
+)
+
+
+def content_errors(text):
+    """Return non-sensitive categories for text that must not enter SFT data."""
+    errors = []
+    if not isinstance(text, str) or not text:
+        errors.append('empty turn')
+        return errors
+    if CONTROL.search(text):
+        errors.append('control token')
+    if PRIVATE.search(text):
+        errors.append('possible private data or credential')
+    return errors
 
 
 class SecretDetected(ValueError):

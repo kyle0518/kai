@@ -116,11 +116,13 @@ def _defaults(path, stage, argv):
             set_if_omitted('--mtp-weight', mtp.get('weight'))
         if sig.get('ple', {}).get('groups'):
             set_if_omitted('--ple-groups', ','.join(map(str, sig['ple']['groups'])))
-        if stage == 'cpt':
-            # Preserving the observed number of validation windows reproduces the
-            # original signature even when the original cap was reached exactly.
-            valid = sig.get('data', {}).get('validation', {})
-            set_if_omitted('--validation-windows', valid.get('used_windows'))
+        # New checkpoints record the requested cap in the sampling spec. Older
+        # CPT checkpoints stored the observed prefix length in used_windows.
+        valid = sig.get('data', {}).get('validation', {})
+        sampling = valid.get('sampling') if isinstance(valid, dict) else None
+        cap = sampling.get('cap') if isinstance(sampling, dict) else valid.get('used_windows')
+        if cap is not None:
+            set_if_omitted('--validation-windows', cap)
     if sig.get('distribution') == 'fsdp2':
         if not (_has(argv, '--fsdp2') or _has(argv, '--parallelism')):
             extra.extend(('--parallelism', 'fsdp2'))

@@ -17,6 +17,8 @@ export WANDB_PROJECT=YOUR_PRIVATE_PROJECT
 
 You can instead pass `--wandb-project YOUR_PRIVATE_PROJECT` and `--wandb-entity YOUR_TEAM` for one run. With no project configured, a new run writes only the local `metrics.jsonl`. Monitoring sends loss, gradient magnitude, throughput and validation summaries to W&B. DDP logs only from the main process. KAI does not send the corpus or checkpoint to W&B; model backups go separately to Hugging Face.
 
+Validation charts include `validation_loss`, `validation_tokens`, `validation_tokens_per_second`, `validation_seconds`, `checkpoint_seconds`, `wall_seconds` and `validation_overhead_fraction` when available. Run summaries add total validation/checkpoint time, overhead fraction, calibration inputs, deferral counts and best-checkpoint score/step. The terminal ETA uses wall time, so validation and checkpoint work is not hidden from the projected finish.
+
 ## Resume the same chart
 
 For the same stage, use `--resume OWNER/PRIVATE_MODEL_REPO` or `--resume runs/cpt-01/checkpoint.pt` with a new output directory. Keep the original data, training settings and KAI revision. On another machine, install W&B and sign in to the authorized account. The checkpoint already records the original project and run ID.

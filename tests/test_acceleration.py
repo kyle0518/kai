@@ -28,6 +28,39 @@ class AutoAcceleration(unittest.TestCase):
         self.assertEqual(packages, PACKAGES)
         self.assertEqual(rows, [{'device': 'cuda:0', 'backend': 'fla+causal-conv1d', 'reason': None}])
 
+    def test_probe_receives_selected_model_and_revision(self):
+        model, revision = 'Qwen/Qwen3.5-27B', 'c' * 40
+        with patch.object(acceleration.qwen, 'gdn_kernel_versions', return_value=PACKAGES), \
+                patch.object(acceleration.qwen, 'probe_gdn_kernels') as probe:
+            acceleration.gdn_plan(self.torch, ['cuda:0'], 'bf16', model=model, revision=revision)
+        probe.assert_called_once_with('cuda:0', 'bf16', None, model=model, revision=revision)
+
+    @unittest.skipUnless(importlib.util.find_spec('transformers'), 'requires pinned Transformers')
+    def test_dense_probe_shapes_are_config_driven_and_offline(self):
+        expected = {
+            '0.8B': (24, 16, 6144), '2B': (24, 16, 6144),
+            '4B': (32, 32, 8192), '9B': (32, 32, 8192), '27B': (64, 48, 10240),
+        }
+        with patch('transformers.AutoConfig.from_pretrained', side_effect=AssertionError('Hub read')):
+            for model in acceleration.qwen.REVISIONS:
+                size = acceleration.qwen.size_key(model)
+                if size not in expected:
+                    continue
+                with self.subTest(model=model):
+                    depth, value_heads, channels = expected[size]
+                    config = acceleration.qwen.config_for_model(model)
+                    shapes = acceleration.qwen.gdn_probe_shapes(config)
+                    self.assertEqual(config.num_hidden_layers, depth)
+                    self.assertEqual(shapes['query'], (1, 64, 16, 128))
+                    self.assertEqual(shapes['key'], (1, 64, 16, 128))
+                    self.assertEqual(shapes['value'], (1, 64, value_heads, 128))
+                    self.assertEqual(shapes['gates'], (1, 64, value_heads))
+                    self.assertEqual(shapes['beta'], (1, 64, value_heads))
+                    self.assertEqual(shapes['conv'], (1, 64, channels))
+                    self.assertEqual(shapes['weight'], (channels, 4))
+        with self.assertRaisesRegex(ValueError, 'text config'):
+            acceleration.qwen.gdn_probe_shapes(SimpleNamespace())
+
     def test_auto_falls_back_for_missing_and_incompatible_kernels(self):
         (_, rows), calls = self.plan(package_versions={})
         self.assertEqual(calls, 0)

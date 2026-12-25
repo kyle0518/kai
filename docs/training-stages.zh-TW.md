@@ -47,7 +47,9 @@ D="$PWD/work"
   --resume "$D/runs/sft/checkpoint.pt" --max-length 2048 --epochs 2
 ```
 
-保留 `run.json`、`summary.json`、`metrics.jsonl` 和 `checkpoint.pt`。舊版程式製作的 checkpoint 可能因原始碼簽章不同而無法精確續跑，請用當時的 checkout 完成該階段。全量 2B checkpoint 約 7 GiB；原子替換需要容得下兩份，再另外預留模型快取空間。
+保留 `run.json`、`summary.json`、`metrics.jsonl` 和 `checkpoint.pt`。訓練預設使用 `--eval-every auto`：量測初始驗證與前三次成功更新，以 `median` 聚合更新時間（或改用 `--calibration-method ema`，固定 alpha `0.5`），再選出 `ceil(validation_seconds / (update_seconds * 0.05))`，最小為 1、fallback 為 50。第一次週期性驗證完成後會重新校準一次。間隔從本次輸出的成功更新開始計算；可用 `--eval-every N` 手動指定，或用 `--eval-every 0` 關閉週期性驗證。開始與結束仍會驗證。校準輸入、算出的間隔，以及驗證／checkpoint 時間、額外開銷與延後情況都會記錄在 metrics 與摘要中。
+
+驗證列數由 `--validation-windows`（預設 128）限制。新訓練依監督目標長度分四位群，使用 run seed、SHA-256 排序與最大餘數法配置比例，最後恢復原始順序分批。選樣規格與摘要屬於續跑簽章的一部分；舊 CPT 續跑重現原本前綴，舊 SFT 續跑保留完整切分。加 `--save-best` 會保留經核對的 `checkpoint.best.pt` 與 `checkpoint.best.json` 校驗旁檔；`--best-loss-ema ALPHA` 平滑挑選分數，但最佳原始 loss／步數仍以實際值為準。`--keep-best-previous` 保留一份已核對的備援；`--restore-best PATH` 只從權重開始新訓練，不還原優化器或資料游標。最佳 checkpoint 的狀態只屬於本次輸出目錄；續跑會重新挑選本次的最佳結果。舊版程式製作的 checkpoint 可能因原始碼簽章不同而無法精確續跑，請用當時的 checkout 完成該階段。全量 2B checkpoint 約 7 GiB；原子替換可能需要兩份 checkpoint 的空間。加上 `--save-best` 後，還要預留另一份完整 checkpoint 及其暫存檔，且不包含模型快取。
 
 <a id="rl"></a>
 ## 03 · RL：只獎勵可以驗證的答案

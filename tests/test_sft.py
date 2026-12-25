@@ -113,6 +113,42 @@ class SFTTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'one training.prepare_sft'):
             sft.verify_inputs(self.data / 'train.jsonl', self.data / 'train.jsonl')
 
+    def test_hub_resume_reconstructs_sft_validation_cap(self):
+        from training import hub_resume
+
+        with redirect_stdout(io.StringIO()):
+            sft.main(self.argv + ['--output', str(self.root / 'hub-source'),
+                                  '--max-steps', '1', '--eval-every', '0',
+                                  '--validation-windows', '1'])
+        flags = hub_resume._defaults(self.root / 'hub-source/checkpoint.pt', 'sft', [])
+        self.assertIn('--validation-windows', flags)
+        self.assertEqual(flags[flags.index('--validation-windows') + 1], '1')
+
+    def test_legacy_sft_resume_keeps_the_complete_validation_view(self):
+        import torch
+        from training.data_cache_compat import AUTO_VALIDATION, VALIDATION_SAMPLING
+
+        def train(folder, *extra):
+            with redirect_stdout(io.StringIO()):
+                return sft.main(self.argv + ['--output', str(self.root / folder), *extra])
+
+        train('legacy-source', '--max-steps', '1', '--eval-every', '0')
+        state = torch.load(self.root / 'legacy-source/checkpoint.pt',
+                           weights_only=True, map_location='cpu')
+        state['signature']['data']['validation'].pop('sampling')
+        state['signature']['source_sha256'].pop('validation_sampling.py')
+        state['signature']['source_sha256']['train.py'] = AUTO_VALIDATION['train.py'][1]
+        state['signature']['source_sha256']['data_cache.py'] = VALIDATION_SAMPLING['data_cache.py'][0]
+        legacy = self.root / 'legacy-sft.pt'
+        torch.save(state, legacy)
+        train('legacy-resumed', '--max-steps', '2', '--eval-every', '0',
+              '--validation-windows', '1', '--resume', str(legacy))
+        resumed = torch.load(self.root / 'legacy-resumed/checkpoint.pt',
+                             weights_only=True, map_location='cpu')
+        sampling = resumed['signature']['data']['validation']['sampling']
+        self.assertGreaterEqual(sampling['selected_count'], 1)
+        self.assertEqual(sampling['selected_count'], sampling['row_count'])
+
     def test_end_to_end_checkpoint_resume_equals_uninterrupted(self):
         import torch
         from training import full, lineage

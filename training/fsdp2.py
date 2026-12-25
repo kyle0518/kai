@@ -38,6 +38,19 @@ def portable_state(model, optimizer, lead):
     return ({name: weights[name] for name, _ in model.named_parameters()}, optim) if lead else (None, None)
 
 
+def verify_optimizer_state(model, optimizer, saved):
+    """Every trainable parameter must end up with optimizer state, or AdamW silently restarts."""
+    if not isinstance(saved, dict) or not saved.get('state'):
+        return
+    names = {id(parameter): name for name, parameter in model.named_parameters()}
+    missing = [names.get(id(parameter), '<unused parameter>')
+               for group in optimizer.param_groups for parameter in group['params']
+               if not optimizer.state.get(parameter)]
+    if missing:
+        raise RuntimeError('FSDP2 failed to restore optimizer state for: '
+                           + ', '.join(sorted(missing)[:10]))
+
+
 def restore_state(model, optimizer, state, lead):
     from torch.distributed.checkpoint.state_dict import (
         StateDictOptions, set_model_state_dict, set_optimizer_state_dict,
@@ -58,3 +71,4 @@ def restore_state(model, optimizer, state, lead):
     if incompat.unexpected_keys or set(incompat.missing_keys) & set(aliases):
         raise RuntimeError('FSDP2 failed to restore all parameter aliases')
     set_optimizer_state_dict(model, optimizer, state['optimizer'] if lead else {}, options=options)
+    verify_optimizer_state(model, optimizer, state['optimizer'])

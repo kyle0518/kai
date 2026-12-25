@@ -2,6 +2,7 @@
 import torch
 from torch import nn
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer
+from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeDecoderLayer
 from transformers.utils.deprecation import deprecate_kwarg
 
 
@@ -19,7 +20,7 @@ class ResidualGate(nn.Module):
         return torch.addcmul(residual.float(), update.float(), scale).to(torch.result_type(residual, update))
 
 
-class GatedQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
+class _GatedForward:
     # Match the pinned Transformers decoder's mixer/cache and MLP calls; only
     # the two residual writebacks change. Keep GradientCheckpointingLayer's
     # __call__ and all pretrained child modules/parameter names intact.
@@ -34,18 +35,31 @@ class GatedQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
                                        cache=cache, position_embeddings=position_embeddings, **kwargs)
         hidden_states = self.kai_attn_residual(hidden_states, normed, update)
         normed = self.post_attention_layernorm(hidden_states)
-        return self.kai_mlp_residual(hidden_states, normed, self.mlp(normed))
+        update = self.mlp(normed)
+        if isinstance(update, tuple):
+            update = update[0]
+        return self.kai_mlp_residual(hidden_states, normed, update)
+
+
+class GatedQwen3_5DecoderLayer(_GatedForward, Qwen3_5DecoderLayer):
+    pass
+
+
+class GatedQwen3_5MoeDecoderLayer(_GatedForward, Qwen3_5MoeDecoderLayer):
+    pass
 
 
 def enable(decoder):
+    layers = decoder.layers
     from .architecture_config import hybrid_depth
 
-    layers = decoder.layers
     hybrid_depth(decoder)
-    if any(type(layer) is not Qwen3_5DecoderLayer for layer in layers):
+    classes = {Qwen3_5DecoderLayer: GatedQwen3_5DecoderLayer,
+               Qwen3_5MoeDecoderLayer: GatedQwen3_5MoeDecoderLayer}
+    if any(type(layer) not in classes for layer in layers):
         raise ValueError('--gated-residual requires stock Qwen3.5 decoder layers')
     for layer in layers:
-        layer.__class__ = GatedQwen3_5DecoderLayer
+        layer.__class__ = classes[type(layer)]
         layer.kai_attn_residual = ResidualGate(layer.input_layernorm.weight).train(layer.training)
         layer.kai_mlp_residual = ResidualGate(layer.post_attention_layernorm.weight).train(layer.training)
 

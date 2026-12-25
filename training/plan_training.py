@@ -422,11 +422,25 @@ def selected_visibility(indices, count, original):
     return ','.join(mapping[i].strip() for i in indices)
 
 
+def next_child(root, prefix='run'):
+    """Mirror `kai train`: an existing output directory receives a numbered child."""
+    for number in range(1, 1_000_000):
+        path = root / f'{prefix}-{number:04d}'
+        if path.exists() or path.is_symlink() or (root / f'.{path.name}.pending').exists():
+            continue
+        return path
+    raise ValueError(f'No available {prefix} directory under {root}')
+
+
 def unused_output(requested, stage):
     if requested is not None:
         path = Path(requested)
         if path.exists() or path.is_symlink():
-            raise ValueError(f'Output already exists: {requested}. Choose a new --output path.')
+            # `kai train` never overwrites: it claims a numbered child under this path, so plan
+            # the same child instead of refusing to plan the run the user is about to continue.
+            if not path.is_dir():
+                raise ValueError(f'Output exists but is not a directory: {requested}')
+            return str(next_child(path))
         return requested
     base = Path(f'runs/{stage}-01')
     prefix, _, suffix = base.name.rpartition('-')
@@ -579,10 +593,13 @@ def report(args, torch, *, progress=None):
                   notes=list(errors), recommendation=None)
     if args.output is not None:
         try:
-            unused_output(args.output, args.stage)
+            planned_output = unused_output(args.output, args.stage)
         except ValueError as error:
             result['reason'] = str(error)
             return result
+        if str(planned_output) != str(args.output):
+            result['notes'].append(f'{args.output} already exists; this run will train into '
+                                   f'{planned_output}, the same child kai train would claim.')
     if not cards:
         result['reason'] = ('Could not read free memory on any CUDA GPU. Check that CUDA GPUs are visible, '
                             'then run ./kai doctor to diagnose the environment.')

@@ -1,10 +1,28 @@
 """Single-node launch and token-weighted reduction shared by DDP and FSDP2."""
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import timedelta
 import os
 from pathlib import Path
 import subprocess
 import sys
+
+# Rank 0 builds the token cache and the PLE index inside the process group while the other
+# ranks wait in a broadcast, which can take far longer than the NCCL watchdog default.
+DEFAULT_TIMEOUT_MINUTES = 60
+
+
+def timeout_minutes():
+    raw = os.environ.get('KAI_PG_TIMEOUT_MINUTES')
+    if raw is None:
+        return DEFAULT_TIMEOUT_MINUTES
+    try:
+        value = float(raw)
+    except ValueError as error:
+        raise ValueError('KAI_PG_TIMEOUT_MINUTES must be a number of minutes') from error
+    if not 0 < value <= 24 * 60:
+        raise ValueError('KAI_PG_TIMEOUT_MINUTES must be between 0 and 1440 minutes')
+    return value
 
 
 def launch(stage, argv, count, device, *, fsdp2=False):
@@ -60,8 +78,16 @@ class Group:
         elif device != 'cpu':
             raise ValueError('DDP supports CUDA/NCCL and CPU/Gloo only')
         backend = 'nccl' if device == 'cuda' else 'gloo'
-        dist.init_process_group(backend=backend)
-        stack.callback(dist.destroy_process_group)
+        timeout = timedelta(minutes=timeout_minutes())
+        dist.init_process_group(backend=backend, timeout=timeout)
+
+        def close():
+            # A timed FSDP2 pause may already have closed the group to unblock
+            # peers after a checkpoint-collective failure.
+            if dist.is_initialized():
+                dist.destroy_process_group()
+
+        stack.callback(close)
         return cls(dist.get_rank(), dist.get_world_size(), local, backend)
 
     def wrap(self, model, device):
@@ -79,6 +105,15 @@ class Group:
         output = [torch.empty_like(x) for _ in range(self.size)]
         dist.all_gather(output, x)
         return [item.item() for item in output]
+
+    def all_finite(self, finite, device):
+        """Reduce one flag instead of gathering one integer from every rank."""
+        import torch
+        import torch.distributed as dist
+
+        flag = torch.tensor([0 if finite else 1], dtype=torch.int64, device=device)
+        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        return flag.item() == 0
 
 
 def backward(wrapper, local_batches, fallback, group, global_tokens, scaler, pad, device, *,

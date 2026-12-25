@@ -6,12 +6,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from training import cpt, cpt_tokens, data_cache, kaggle_cli, prepare_stage, qwen
+from training import cpt, cpt_tokens, data_cache, kaggle_cli, prepare_stage, qwen, validation_sampling
 
 
 @unittest.skipUnless(find_spec('tokenizers') and find_spec('transformers'), 'needs the pinned tokenizer packages')
@@ -90,9 +91,13 @@ class DocumentTokenTests(unittest.TestCase):
         self.assertEqual(len(list(staged.glob(cpt_tokens.PREFIX + '*'))), 5)
         with ExitStack() as stack, patch.object(data_cache, 'ids', side_effect=AssertionError('retokenized staged')):
             args = SimpleNamespace(max_length=32)
-            _, train, valid = cpt_tokens.load(args, stack, staged, qwen.load_tokenizer(str(self.model)), cap=4)
+            tok = qwen.load_tokenizer(str(self.model))
+            _, train, valid = cpt_tokens.load(args, stack, staged, tok, cap=4)
+            expected = cpt.Corpus(staged / 'validation.jsonl', tok, 32)
+            stack.callback(expected.close)
             self.assertGreater(train.supervised, 0)
-            self.assertEqual(len(valid), 4)
+            self.assertEqual(len(valid), len(expected))
+            self.assertEqual(valid[:], expected[:])
 
     def test_overwriting_cpt_rebuilds_or_removes_the_previous_token_artifact(self):
         self.create()
@@ -149,7 +154,7 @@ class DocumentTokenTests(unittest.TestCase):
         cli = Path(__file__).resolve().parents[1] / 'kai'
         cache = self.root / 'unexpected-cache'
         for limit in (16, 113):
-            result = subprocess.run([str(cli), 'train', 'cpt', '--dry-run', '--no-hf-upload', '--data',
+            result = subprocess.run([sys.executable, str(cli), 'train', 'cpt', '--dry-run', '--no-hf-upload', '--data',
                                      str(self.data), '--model', str(self.model), '--max-length', str(limit),
                                      '--validation-windows', '3', '--data-cache-dir', str(cache)],
                                     env={**os.environ, 'HF_HUB_OFFLINE': '1'}, text=True, capture_output=True)
@@ -157,9 +162,11 @@ class DocumentTokenTests(unittest.TestCase):
             stats = json.loads(result.stdout)
             tok = qwen.load_tokenizer(str(self.model))
             for split in cpt_tokens.SPLITS:
-                corpus = cpt.Corpus(self.data / f'{split}.jsonl', tok, limit, cap=3 if split == 'validation' else None)
+                corpus = cpt.Corpus(self.data / f'{split}.jsonl', tok, limit)
                 try:
-                    self.assertEqual((len(corpus), corpus.supervised, corpus.longest),
+                    rows = (validation_sampling.select_validation(
+                        corpus, cap=3, seed=42, kind='cpt') if split == 'validation' else corpus)
+                    self.assertEqual((len(rows), rows.supervised, rows.longest),
                                      tuple(stats[split][k] for k in ('used_windows', 'supervised_tokens', 'max_tokens')))
                 finally:
                     corpus.close()

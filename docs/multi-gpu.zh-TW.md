@@ -78,7 +78,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./kai train cpt --model Qwen/Qwen3.5-2B \
   --parallelism fsdp2 --nproc 2 --optimizer adamw
 ```
 
-- 支援 Dense／Loop 全量 CPT、SFT。FSDP2 支援 AdamW（未指定時的預設）、Adafactor、Muon、Lion 和 Mix。顯卡都支援原生 BF16 時，模型才預設用 BF16；否則預設用 FP32。只要有一張卡不支援原生 BF16，Muon 的正交化也會自動改用 FP32。FSDP2 目前不提供未驗證跨卡 GradScaler 的 FP16 路徑。全量 CPT/SFT 可加[遞迴 MTP](mtp.zh-TW.md)。不能混用 `--parallelism mp` 或 `--time-limit`；可用 `--max-steps` 與 `--save-every` 控制步數和存檔頻率。
+- 支援 Dense／Loop 全量 CPT、SFT。FSDP2 支援 AdamW（未指定時的預設）、Adafactor、Muon、Lion 和 Mix。顯卡都支援原生 BF16 時，模型才預設用 BF16；否則預設用 FP32。只要有一張卡不支援原生 BF16，Muon 的正交化也會自動改用 FP32。FSDP2 目前不提供未驗證跨卡 GradScaler 的 FP16 路徑。全量 CPT/SFT 可加[遞迴 MTP](mtp.zh-TW.md)。不能混用 `--parallelism mp`；已支援 `--time-limit`：所有 rank 一起匯集分片 checkpoint，並等到 rank 0 完成寫入與上傳，再接收同步的上傳結果。若 checkpoint 集體通訊失敗，會關閉分散式程序群組，讓其他 rank 一起失敗而不是卡住；每個 rank 也會在輸出目錄寫下 `pause-failure-<start>-<step>-rank-<rank>.json`，讓所有 rank 的錯誤都包含原始例外。仍可用 `--save-every` 與 `--max-steps` 控制存檔頻率與訓練長度。
 - 用 AdamW 時，若顯存仍不夠且主機 RAM 有餘裕，再加 `--fsdp-cpu-offload`。權重分片、梯度和優化器狀態會在主機與 GPU 間搬移，通常較慢。
 - 啟動時會顯示模式。看 `run.json` 裡的 `hardware.distribution=fsdp2` 和 `hardware.sharded_parameters_per_rank`，再看 `metrics.jsonl` 的逐卡峰值。完整訓練會產生 `summary.json` 和 `checkpoint.pt`。匯集 checkpoint 也需要主機 RAM 和磁碟。
 - 同階段續訓要保留同一版程式、優化器、模式、卡數與 offload 設定。FSDP2 完成的全量 CPT 可用 `--init-full` 交給新的 SFT，只移轉權重。

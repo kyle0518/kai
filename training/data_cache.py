@@ -15,7 +15,7 @@ from zlib import crc32
 
 from . import prepare_sft as audit, prep_workers
 
-SCHEMA = 'kai-token-cache-v1'
+SCHEMA = 'kai-token-cache-v2'
 EXPECTED = {'cpt': 'kai-cpt-v1', 'rl': 'kai-rlvr-v1', 'sft': 'kai-chat-sft-v1'}
 SPLITS = ('train', 'validation')
 PORTABLE_PREFIX = 'kai-token-cache-'
@@ -101,24 +101,20 @@ def _examples(path, kind, tok, length, *, cap=None, budget=None):
     from .train import chat_parts
     from . import cpt, qwen
 
+    # ``cap`` remains accepted for internal compatibility; cache complete splits.
     if kind == 'cpt':
         if length > getattr(tok, 'model_max_length', length):
             raise ValueError(f'CPT window --max-length {length} exceeds the tokenizer limit {tok.model_max_length}')
         eod = tok.convert_tokens_to_ids('<|endoftext|>')
         if not isinstance(eod, int) or tok.convert_ids_to_tokens(eod) != '<|endoftext|>':
             raise ValueError('Missing Qwen document separator')
-        used = 0
-        # Validation usually covers just the beginning of the split; do not batch-read past the cap.
-        rows = 1 if cap else 64
-        for group in prep_workers.chunked(_records(path), lambda r: len(r[1]), max_rows=rows):
+        # Validation is cached in full; deterministic sampling happens at runtime.
+        for group in prep_workers.chunked(_records(path), lambda r: len(r[1]), max_rows=64):
             for tokens in ids(tok, [json.loads(raw)['text'] for _, raw in group]):
                 if not tokens or eod in tokens:
                     raise ValueError('Empty document or unexpected document separator')
                 for block in cpt.windows([eod, *tokens, eod], length):
                     yield [block[0]], block[1:], ''
-                    used += 1
-                    if cap is not None and used == cap:
-                        return
         return
     for group in prep_workers.chunked(_records(path), lambda r: len(r[1]), max_rows=64):
         pairs, answers = [], []
@@ -176,6 +172,18 @@ class CachedSplit:
 
     def __len__(self):
         return self.rows
+
+    def example_lengths(self):
+        """Total example lengths from SQLite BLOB sizes, without unpacking tokens."""
+        itemsize = array('I').itemsize
+        rows = self.db.execute(f'SELECT length(prompt)+length(target) FROM {self.name} ORDER BY id')
+        return tuple(size // itemsize for (size,) in rows)
+
+    def supervised_lengths(self):
+        """Supervised-target lengths from SQLite BLOB sizes, without unpacking tokens."""
+        itemsize = array('I').itemsize
+        rows = self.db.execute(f'SELECT length(target) FROM {self.name} ORDER BY id')
+        return tuple(size // itemsize for (size,) in rows)
 
     def __getitem__(self, index):
         if isinstance(index, slice):
@@ -272,8 +280,7 @@ def _build(target, key, paths, kind, tok, length, cap, budget, manifest_hash):
 
             def records():
                 nonlocal rows, supervised, longest
-                for prompt, target, answer in _examples(source, kind, tok, length,
-                                                       cap=cap if name == 'validation' else None, budget=budget):
+                for prompt, target, answer in _examples(source, kind, tok, length, budget=budget):
                     idx = rows
                     rows += 1
                     supervised += len(target)
@@ -290,13 +297,14 @@ def _build(target, key, paths, kind, tok, length, cap, budget, manifest_hash):
 
 def _load(args, stack, folder, kind, tok, verify, *, cap=None, budget=None):
     """Return a verified manifest and cached splits, or None to use the reference reader."""
+    # ``cap`` remains accepted for internal compatibility and is not cache identity.
     cache = location(args)
     identity = tokenizer_key(tok) if cache is not None else None
     if identity is None:
         return None
     manifest_hash, manifest, paths, unchanged = _inputs(folder, kind)
     key = audit.digest(dict(schema=SCHEMA, manifest=manifest_hash, tokenizer=identity,
-                            kind=kind, length=args.max_length, cap=cap, budget=budget,
+                            kind=kind, length=args.max_length, budget=budget,
                             holdout=audit.Holdout().sha256, code=_validator_key(kind)))
     target = cache / (key + '.sqlite3')
     portable = folder.resolve() / 'token-cache' / target.name

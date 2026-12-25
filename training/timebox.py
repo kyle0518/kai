@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import time
 from time import monotonic
 
 ORIGIN = 'KAI_SCRIPT_START_MONOTONIC'
@@ -166,6 +167,60 @@ def complete(out, repo, step, *, stage=None):
                     stage=stage, uploaded_status='completed_uploaded')
 
 
+_PAUSE_FAILURE_WAIT_SECONDS = 5.
+_PAUSE_FAILURE_PEER_MARKERS = (
+    'connection closed by peer', 'socket closed', 'connection reset',
+    'broken pipe', 'connection refused', 'collective operation',
+    'process group has been destroyed',
+)
+
+
+def _pause_failure_path(out, start, step, rank):
+    return out / f'pause-failure-{start}-{step}-rank-{rank}.json'
+
+
+def _record_pause_failure(out, start, step, rank, error):
+    try:
+        atomic_json(_pause_failure_path(out, start, step, rank),
+                    dict(rank=rank, error=f'{type(error).__name__}: {error}'))
+    except Exception:
+        # Diagnostics must never prevent the process-group teardown that unblocks peers.
+        pass
+
+
+def _read_pause_failures(out, start, step, size):
+    """Collect rank-local failure reports from the shared single-node filesystem."""
+    deadline = time.monotonic() + _PAUSE_FAILURE_WAIT_SECONDS
+    failures = {}
+    while True:
+        for rank in range(size):
+            if rank in failures:
+                continue
+            try:
+                report = json.loads(_pause_failure_path(out, start, step, rank).read_text(encoding='utf-8'))
+            except (FileNotFoundError, OSError, ValueError, TypeError):
+                continue
+            if isinstance(report, dict) and report.get('rank') == rank and isinstance(report.get('error'), str):
+                failures[rank] = report['error']
+        if len(failures) == size or time.monotonic() >= deadline:
+            return failures
+        time.sleep(.02)
+
+
+def _pause_failure_message(rank, local_error, failures):
+    local_text = f'{type(local_error).__name__}: {local_error}'
+    if not failures:
+        return f'Checkpoint pause failed on rank {rank}: {local_text}'
+    peer_failures = {
+        source: message for source, message in failures.items()
+        if not any(marker in message.lower() for marker in _PAUSE_FAILURE_PEER_MARKERS)
+    }
+    source, message = min((peer_failures or failures).items())
+    reports = '; '.join(f'rank {source}: {message}' for source, message in sorted(failures.items()))
+    return (f'Checkpoint pause failed on rank {rank}: {local_text}; '
+            f'originating rank {source}: {message}; rank reports: {reports}')
+
+
 @dataclass
 class Budget:
     started: float
@@ -193,11 +248,65 @@ class Budget:
         dist.broadcast(flag, src=0)
         return bool(flag.item())
 
-    def pause(self, out, start, step, save, *, stage=None, already_saved=False):
+    def pause(self, out, start, step, save, *, stage=None, already_saved=False, group=None):
+        if group is None:
+            if not already_saved:
+                save(out / 'checkpoint.pt')
+            return _publish(out, self.repo, 'pause.json', dict(start_step=start, step=step, **self.info()),
+                            stage=stage, uploaded_status='paused_uploaded', elapsed=self.elapsed)
+
+        # FSDP2 state is sharded, so every rank must enter the checkpoint state
+        # collectives. Rank 0 alone writes and uploads, but the other ranks must
+        # stay alive until it has finished and the result is broadcast back.
+        import torch.distributed as dist
+
+        def error_text(error):
+            return f'{type(error).__name__}: {error}'
+
+        def fail(error):
+            # A rank can fail before or inside portable_state()'s collectives.
+            # Entering another collective then would mismatch the peers' sequence
+            # and can hang until the process-group timeout. Closing the group
+            # unblocks those peers with a collective error instead. Rank-local
+            # reports share the single-node output directory so every worker can
+            # include the originating exception rather than only "connection closed".
+            _record_pause_failure(out, start, step, group.rank, error)
+            try:
+                dist.destroy_process_group()
+            except Exception:
+                pass
+            failures = _read_pause_failures(out, start, step, group.size)
+            raise RuntimeError(_pause_failure_message(group.rank, error, failures)) from error
+
         if not already_saved:
-            save(out / 'checkpoint.pt')
-        return _publish(out, self.repo, 'pause.json', dict(start_step=start, step=step, **self.info()),
-                        stage=stage, uploaded_status='paused_uploaded', elapsed=self.elapsed)
+            try:
+                save(out / 'checkpoint.pt')
+            except Exception as error:
+                fail(error)
+        try:
+            # Only reached after every rank has exited the checkpoint gather.
+            # This keeps rank 0 from publishing while a peer is still saving.
+            dist.barrier()
+        except Exception as error:
+            fail(error)
+
+        result = None
+        failure = None
+        if group.rank == 0:
+            try:
+                result = _publish(out, self.repo, 'pause.json',
+                                  dict(start_step=start, step=step, **self.info()),
+                                  stage=stage, uploaded_status='paused_uploaded', elapsed=self.elapsed)
+            except Exception as error:
+                failure = error
+        published = [None if failure is None else error_text(failure)]
+        try:
+            dist.broadcast_object_list(published, src=0)
+        except Exception as error:
+            fail(error)
+        if published[0] is not None:
+            raise RuntimeError(f'Checkpoint pause upload failed: {published[0]}')
+        return result
 
 
 def finalization_mode(args, cursor, at_stop):

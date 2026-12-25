@@ -24,9 +24,11 @@ CPT、SFT、RL 或 QAT 正常完成後，會上傳最後一份本機 `checkpoint
 
 範例使用上一節的 repo；環境變數未設定時，改傳 `--hf-repo`。計時從啟動訓練指令開始，不是從第一次權重更新開始。另開指令完成的事前安裝不算在這個時限內，`--nproc` 則會將原始啟動時間傳給各訓練程序。支援 `7200`、`90s`、`20m`、`4h`、`1:30:00` 等格式；預設預留總時限 20% 或 15 分鐘，取較短者。
 
-接近預留時間時，KAI 不再開始新的工作，以原子方式儲存可續跑的 `checkpoint.pt`，再上傳一次。限時暫停不等於該階段完成；若提前正常跑完，則上傳最後的 checkpoint。DDP 只有 rank 0 儲存與上傳。限時暫停看 `pause.json`，正常完成看 `backup.json`。KAI 只有在核對遠端 commit、檔案路徑和大小後，才會寫入 `remote` 欄位。
+接近預留時間時，KAI 不再開始新的工作，以原子方式儲存可續跑的 `checkpoint.pt`，再上傳一次。限時暫停不等於該階段完成；若提前正常跑完，則上傳最後的 checkpoint。DDP 只有 rank 0 儲存與上傳；FSDP2 則由所有 rank 一起匯集分片狀態，並等到 rank 0 完成寫入與上傳，再接收同步的上傳結果。若 checkpoint 集體通訊失敗，KAI 會關閉分散式程序群組，讓其他 rank 一起失敗而不是卡住。每個 rank 會在輸出目錄寫下 `pause-failure-<start>-<step>-rank-<rank>.json`，讓所有 rank 都能同時報告原始例外與本機的集體通訊錯誤。限時暫停看 `pause.json`，正常完成看 `backup.json`。KAI 只有在核對遠端 commit、檔案路徑和大小後，才會寫入 `remote` 欄位。
 
 正在運算的步驟、啟動或下載模型、以及很慢的磁碟作業，都不能安全強制中斷。KAI 在更新步驟之間（也在驗證批次或 RL 抽樣之間）檢查時限，並參考先前步驟的時間，避免太晚開始。如果第一次更新或上傳本身就比預留時間長，無法保證準時終了。建議先快取模型並實測上傳速率；以持續 100 Mbit/s 上傳 7 GiB，光傳輸約需十分鐘，還沒算存檔與驗證。
+
+選用的週期性驗證與最佳 checkpoint 寫入也會在所有 DDP／FSDP2 rank 一致檢查時間預算。若實測估計放不進去，KAI 會標成 `periodic_deferred` 或 `best_checkpoint_deferred` 並繼續訓練；只是估計放不進去，不會單獨造成暫停。在還沒有 checkpoint 寫入時間樣本前，選用的最佳 checkpoint 會先延後，不冒險猜測。一般與終端 checkpoint 儲存流程不變。最終驗證不屬於訓練時間預算的強制檢查範圍，但選用的最終最佳 checkpoint 寫入仍可延後。
 
 ## 重試或續跑
 
@@ -46,6 +48,6 @@ hf auth login
   --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
 ```
 
-`--resume` 的 repo 預設也是這次的備份目的地，不需重填 `--hf-repo`。它會先鎖定該 repo 的最新 commit，再抓對應訓練階段的檔案，讀出底模、架構、優化器與目前步數。`--max-steps` 是累計上限；原本的階段有父模型時，仍要提供相同的 `--init-full`。裝置／DDP、未記錄的自訂參數和資料由你提供；設定不同時，KAI 會拒絕精確續訓。若本次有時限，再傳 `--time-limit`。不想更新 HF 可加 `--no-hf-upload`。
+`--resume` 的 repo 預設也是這次的備份目的地，不需重填 `--hf-repo`。它會先鎖定該 repo 的最新 commit，再抓對應訓練階段的檔案，讀出底模、架構、優化器與目前步數。`--max-steps` 是累計上限；原本的階段有父模型時，仍要提供相同的 `--init-full`。請選擇相容的裝置與 DDP／FSDP2 設定，並重填未記錄的自訂參數；設定不同時，KAI 會拒絕精確續訓。若本次有時限，再傳 `--time-limit`。不想更新 HF 可加 `--no-hf-upload`。
 
 要回到更早的備份，依收據的 `remote.repo`、`remote.path` 和 `remote.revision` 執行 `hf download OWNER/REPO CHECKPOINT_PATH --revision COMMIT --local-dir restored`，再用 `--resume LOCAL_CHECKPOINT`。請使用產生該 checkpoint 的程式版本。新版入口不會自動搜尋舊備份目錄。只使用信任的私人 repo；不會上傳語料或 Git 程式碼。

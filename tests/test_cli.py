@@ -22,11 +22,13 @@ class EntryTests(unittest.TestCase):
     def setUp(self):
         self.work = Path(self.enterContext(TemporaryDirectory(prefix='kai container ')))
 
-    def command(self, *args, success=True):
+    def command(self, *args, success=True, env=None):
+        environment = {**os.environ, 'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'],
+                       'HF_HUB_OFFLINE': '1', 'KAI_LOG_FORMAT': 'json', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'}
+        if env:
+            environment.update(env)
         result = subprocess.run([str(ENTRY), *map(str, args)], cwd=self.work, text=True,
-            env={**os.environ, 'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'],
-                 'HF_HUB_OFFLINE': '1', 'KAI_LOG_FORMAT': 'json', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'},
-            capture_output=True)
+            env=environment, capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result
 
@@ -162,6 +164,21 @@ class EntryTests(unittest.TestCase):
                 self.assertIsNone(args.nproc)
                 self.assertIs(args.ddp, mode == 'ddp')
                 self.assertIs(args.fsdp2, mode == 'fsdp2')
+
+    def test_fsdp2_time_limit_is_accepted_and_forwarded(self):
+        from training import train
+
+        base = ['train', 'cpt', '--data', 'unused', '--output', 'new-run', '--model', 'fixture',
+                '--parallelism', 'fsdp2', '--nproc', '2', '--time-limit', '100',
+                '--upload-buffer', '10', '--hf-repo', 'org/private']
+        with (patch('training.distributed.launch') as launch,
+              patch.object(train.lineage, 'training_model', return_value=('fixture', 'a' * 40))):
+            cli.main(base)
+        worker = launch.call_args.args[1]
+        self.assertEqual(worker[worker.index('--time-limit') + 1], '100')
+        self.assertEqual(worker[worker.index('--upload-buffer') + 1], '10')
+        self.assertEqual(worker[worker.index('--hf-repo') + 1], 'org/private')
+        self.assertTrue(launch.call_args.kwargs['fsdp2'])
 
     def test_parallelism_rejects_conflicts_before_model_load(self):
         for opts, message in (
@@ -550,11 +567,17 @@ class EntryTests(unittest.TestCase):
                      '--output', 'data/cpt')
         base = ['train', 'cpt', '--data', 'data/cpt', '--device', 'cpu', '--model', 'tiny',
                 '--optimizer', 'muon', '--gradient-accumulation', '1', '--epochs', '2']
-        self.command(*base, '--output', 'one', '--max-steps', '1')
-        self.command(*base, '--output', 'resumed', '--resume', 'one/checkpoint.pt')
-        self.command(*base, '--output', 'reference')
+        # oneDNN's CPU convolution backward is not bitwise reproducible across a
+        # fresh process and a resumed process when causal_conv1d is unavailable.
+        # Keep the exact-resume assertions, but use the deterministic CPU path.
+        (self.work / 'sitecustomize.py').write_text(
+            'import torch\ntorch.backends.mkldnn.enabled = False\n', encoding='utf-8')
+        env = {'PYTHONPATH': str(self.work) + os.pathsep + os.environ.get('PYTHONPATH', '')}
+        self.command(*base, '--output', 'one', '--max-steps', '1', env=env)
+        self.command(*base, '--output', 'resumed', '--resume', 'one/checkpoint.pt', env=env)
+        self.command(*base, '--output', 'reference', env=env)
         mismatch = self.command(*base, '--optimizer', 'adamw', '--output', 'wrong',
-                                '--resume', 'one/checkpoint.pt', success=False)
+                                '--resume', 'one/checkpoint.pt', success=False, env=env)
         self.assertIn('Resume mismatch', mismatch.stderr)
 
         def load(name):

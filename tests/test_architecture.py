@@ -58,19 +58,21 @@ class PackageCompatibilityTests(unittest.TestCase):
 
         root = Path(__file__).resolve().parents[1]
         expected = {
-            'training/train.py': '59a9a4126bd870f9b865a1152fc06ab70c176f378c6f910c81061a4d20f21764',
+            'training/train.py': 'e4c8159ad189c1eaed7610a3d52d2e92da6c019981e344503ef58080ff3e254d',
+            'training/data_cache.py': '1f027baeab25aa5fbf57a5a3eac08fdb74dd0bb00105c8876bd0505cde1ebd84',
+            'training/validation_sampling.py': '9f8054058caecd87ed154ce798e412963634ee5b366007211280414d91170c7d',
             'training/rl.py': '012bc554cf0775d4ea67041230fd604454bba253cbcd32df351e29cd2a66ff70',
             'training/lr_schedule.py': 'd4a53930da32859b408f1f345d8df27521df30892025087bb37c7a45bb93c33d',
-            'training/distributed.py': '5b1af7755bde92930483d0f373ba1e71c8dd4bd7f234802d3bc9d842bca407fa',
-            'kai_model/mtp.py': '8f0aca7be36f506f891098f85a90881707f3ba7c36a7a815bc4d03a3697a7ea6',
+            'training/distributed.py': '41f6bb548a9bf976dfffadeb890b3f5efaa135153fb6746bbec5656985925d0d',
+            'kai_model/mtp.py': 'b95d946d903cdaf5b65871a32ba46e17ba326f8355cacade457c05f96aee417d',
             'kai_model/ple.py': 'fd7003febabcd433880d14ee688c58852094bad654e1753900018194aed0e3e7',
             'kai_model/ple_config.py': '06d3a863cb0e9ee30b323096c3ad54d68bb6d0662720cff39221516f34e6dc2d',
-            'training/full.py': '74d29e149cae117ea88d6cbd63e117f152523992eec2f1fb59df3770d2c3121b',
+            'training/full.py': 'ebf782ff2cacbfd8c1e9681a0973ee3e09c42b21452a75d5adac7add80971636',
             'kai_model/architecture.py': '8d10f5f5f66b0e9cebba709c3a4e5683473468f9b3011f70c26e26fc7b5d89e0',
             'kai_model/architecture_config.py': '9ccb0367d0eb361436759a4e062702035a8ccbe3f51ad9f8cef08d08ca2f1232',
             'kai_model/dual_loop.py': 'd8cf24e66ad8f93516f95c584534dad50b83899502030486468ec289e5830cc8',
-            'training/qwen.py': 'e51325c170521a43c3741fa41e16fe9ad00a6786ea1752f5d32e2a35a7be2ace',
-            'kai_model/gated_residual.py': '2467cbf5c31af77a0470df47528a78bca01e886a4d00f52064354645ab52f75c',
+            'training/qwen.py': '8196f291d193410ac8ac6bcb09be2dda105662b0ef11994b89495462e1ca74d9',
+            'kai_model/gated_residual.py': 'd6b497134dfe8a59b9cc16c23fd1b30174027b928506108c5168773cc95a5af3',
         }
         for path, digest in expected.items():
             self.assertEqual(file_hash(root / path), digest, path)
@@ -87,6 +89,43 @@ class PackageCompatibilityTests(unittest.TestCase):
         self.assertFalse(pre_cpt_tokens_match(dict(previous, data='different-data'), current))
         self.assertFalse(pre_cpt_tokens_match(previous, dict(current, source_sha256={
             **current['source_sha256'], 'forward.py': 'different-digest'})))
+
+    def test_validation_sampling_bridge_is_exact_and_preserves_legacy_data(self):
+        from training.data_cache_compat import VALIDATION_SAMPLING, pre_cpt_tokens_match
+
+        current = dict(stage='cpt', seed=42,
+                       data={'validation': {'used_windows': 2,
+                                            'sampling': {'method': 'prefix', 'cap': 2}}},
+                       source_sha256={name: pair[1] for name, pair in VALIDATION_SAMPLING.items()})
+        previous = dict(current, data={'validation': {'used_windows': 2}},
+                        source_sha256={name: pair[0] for name, pair in VALIDATION_SAMPLING.items()
+                                        if pair[0] is not None})
+        self.assertTrue(pre_cpt_tokens_match(previous, current))
+        self.assertFalse(pre_cpt_tokens_match(
+            dict(previous, data={'validation': {'used_windows': 3}}), current))
+        self.assertFalse(pre_cpt_tokens_match(previous, dict(current, source_sha256={
+            **current['source_sha256'], 'validation_sampling.py': 'unreviewed'})))
+        self.assertFalse(pre_cpt_tokens_match(previous, dict(current, source_sha256={
+            **current['source_sha256'], 'data_cache.py': 'unreviewed'})))
+        self.assertFalse(pre_cpt_tokens_match(previous, dict(current, source_sha256={
+            **current['source_sha256'], 'cpt.py': 'unreviewed'})))
+        self.assertFalse(pre_cpt_tokens_match(previous, dict(current, source_sha256={
+            **current['source_sha256'], 'cpt_tokens.py': 'unreviewed'})))
+
+    def test_cpu_sync_optimization_bridge_is_exact(self):
+        from training.data_cache_compat import CPU_SYNC_OPTIMIZATIONS, pre_cpt_tokens_match
+
+        for distributed in (False, True):
+            with self.subTest(distributed=distributed):
+                names = ('train.py', 'distributed.py') if distributed else ('train.py',)
+                current = dict(stage='sft', seed=42,
+                               source_sha256={name: CPU_SYNC_OPTIMIZATIONS[name][1] for name in names})
+                previous = dict(current, source_sha256={
+                    name: CPU_SYNC_OPTIMIZATIONS[name][0] for name in names})
+                self.assertTrue(pre_cpt_tokens_match(previous, current))
+                changed = dict(current, source_sha256={
+                    **current['source_sha256'], 'qwen.py': 'unexpected'})
+                self.assertFalse(pre_cpt_tokens_match(previous, changed))
 
     def test_loop_width_bridge_never_normalizes_layout_or_ple(self):
         from training.data_cache_compat import LOOP_WIDTH, pre_cpt_tokens_match

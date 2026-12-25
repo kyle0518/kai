@@ -11,6 +11,10 @@ from time import perf_counter
 from training import full, qwen
 from kai_model.architecture_config import RECURRENT, public_architecture
 from training.prepare_sft import digest, file_hash
+from training.release import (
+    evaluation_protocol, load_evaluation_seal, public_prepared_info,
+    verify_prepared_data, write_evaluation_seal,
+)
 from training.zh_tw import HAN, SIMPLIFIED
 from . import suite
 from .benchmarks.sft import cases
@@ -152,14 +156,35 @@ def review_items(records):
                             labels=dict.fromkeys(mapping), note='')
 
 
-def review(folder, records):
+def load_records(folder, cfg):
+    """Load and validate case artifacts without rewriting any report files."""
+    if digest(list(cases())) != cfg['benchmark_sha256']:
+        raise ValueError('Benchmark changed since generation')
+    records = {}
+    for name in cfg['variants']:
+        records[name] = {}
+        for i, (question, grade) in enumerate(cases()):
+            path = folder / name / 'cases' / f'{i:03}.json'
+            row = json.loads(path.read_text(encoding='utf-8'))
+            if (row['id'] != question['id'] or len(row['answers']) != len(question['turns'])
+                    or len(row['calls']) != len(question['turns'])):
+                raise ValueError('Incomplete or mismatched result')
+            records[name][row['id']] = diagnose(question, grade, row)
+    return records
+
+
+def checked_review(folder, records, *, require_labels=False):
+    """Validate blind review rows, optionally requiring every label, without writing files."""
     path = folder / 'review.jsonl'
     queue = list(review_items(records))
     if not path.exists():
+        if require_labels:
+            raise ValueError('Evaluation review is missing')
         with path.open('x', encoding='utf-8') as f:
             for _, row in queue:
                 f.write(json.dumps(row, ensure_ascii=False) + '\n')
-        return
+        return 0
+    reviewed = 0
     with path.open(encoding='utf-8') as f:
         for (mapping, expected), line in zip(queue, f, strict=True):
             row = json.loads(line)
@@ -169,11 +194,20 @@ def review(folder, records):
             if not isinstance(labels, dict) or set(labels) != set(expected.pop('labels')) or row != expected:
                 raise ValueError('Review questions or answers were modified')
             for side, label in labels.items():
-                if label is not None and label not in row['choices']:
+                if label is None:
+                    if require_labels:
+                        raise ValueError('Evaluation review contains unreviewed labels')
+                elif label not in row['choices']:
                     raise ValueError('Unknown review label')
-                if label in ('直答', '恰當處理') and not row['answers'][side].strip():
+                elif label in ('直答', '恰當處理') and not row['answers'][side].strip():
                     raise ValueError('Cannot pass an empty answer')
                 records[mapping[side]][row['id']]['label'] = label
+            reviewed += 1
+    return reviewed
+
+
+def review(folder, records):
+    return checked_review(folder, records)
 
 
 def summarize(rows):
@@ -210,19 +244,8 @@ TITLES = {
 
 def report(folder):
     cfg = json.loads((folder / 'config.json').read_text(encoding='utf-8'))
-    if digest(list(cases())) != cfg['benchmark_sha256']:
-        raise ValueError('Benchmark changed since generation')
-    records = {}
-    for name in cfg['variants']:
-        records[name] = {}
-        for i, (question, grade) in enumerate(cases()):
-            path = folder / name / 'cases' / f'{i:03}.json'
-            row = json.loads(path.read_text(encoding='utf-8'))
-            if (row['id'] != question['id'] or len(row['answers']) != len(question['turns'])
-                    or len(row['calls']) != len(question['turns'])):
-                raise ValueError('Incomplete or mismatched result')
-            records[name][row['id']] = diagnose(question, grade, row)
-    review(folder, records)
+    records = load_records(folder, cfg)
+    checked_review(folder, records)
     for name, items in records.items():
         with (folder / name / 'details.jsonl').open('w', encoding='utf-8') as stream:
             for row in items.values():
@@ -285,14 +308,27 @@ def run(engine, args):
     variants = ['base']
     if getattr(args, 'full_run', None):
         variants.append('full')
+    if args.resume:
+        if not (folder / 'seal.json').is_file() and getattr(args, 'seal', None):
+            raise ValueError('Evaluation seal is missing from the resumed run')
+    else:
+        folder.mkdir(parents=True, exist_ok=False)
+        if getattr(args, 'seal', None):
+            write_evaluation_seal(folder / 'seal.json', args._evaluation_seal['protocol'])
     config = dict(engine=engine.info, benchmark_sha256=digest(list(cases())), variants=variants,
                   profile=args.profile, max_new_tokens=args.max_new_tokens, seed=42,
                   decoding='greedy', enable_thinking=False)
+    if getattr(args, '_prepared_lineage', None) is not None:
+        config['prepared_data'] = public_prepared_info(args._prepared_lineage)
+    if getattr(args, 'seal', None):
+        config['evaluation_seal'] = {
+            'sha256': file_hash(folder / 'seal.json'),
+            'protocol': json.loads((folder / 'seal.json').read_text(encoding='utf-8')),
+        }
     if args.resume:
         if json.loads((folder / 'config.json').read_text(encoding='utf-8')) != config:
             raise ValueError('Changed run configuration: choose a new output directory')
     else:
-        folder.mkdir(parents=True, exist_ok=False)
         suite.save(folder / 'config.json', config)
     for name in variants:
         dest = folder / name
@@ -328,8 +364,12 @@ def run(engine, args):
 def main(argv=None, *, engine_type=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', default=qwen.MODEL_ID)
-    parser.add_argument('--revision', help='Hub revision (default pinned for Qwen/Qwen3.5-2B)')
+    parser.add_argument('--revision', help='Hub revision (pinned by default for built-in Qwen3.5 models)')
     parser.add_argument('--full-run', type=Path, help='completed KAI full run directory')
+    parser.add_argument('--prepared-data', type=Path,
+                        help='reviewed prepared SFT directory to bind against --full-run')
+    parser.add_argument('--seal', type=Path,
+                        help='preregistered evaluation protocol seal to copy into this run')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     parser.add_argument('--use-cache', action=argparse.BooleanOptionalAction, default=True,
@@ -340,9 +380,21 @@ def main(argv=None, *, engine_type=None):
     mode.add_argument('--resume', action='store_true')
     mode.add_argument('--report-only', action='store_true', help='recompute metrics after blind review')
     mode.add_argument('--dry-run', action='store_true', help='print counts without model or torch')
+    mode.add_argument('--write-seal', type=Path, metavar='PATH',
+                      help='write a new protocol seal and exit without model or torch')
     args = parser.parse_args(argv)
     if args.max_new_tokens <= 0:
         parser.error('--max-new-tokens must be positive')
+    if args.prepared_data and not args.full_run:
+        parser.error('--prepared-data requires --full-run')
+    if args.write_seal:
+        protocol = evaluation_protocol(max_new_tokens=args.max_new_tokens, profile=args.profile)
+        try:
+            path = write_evaluation_seal(args.write_seal, protocol)
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
+        print(path)
+        return
     if args.dry_run:
         items = list(cases())
         print(f"{len(items)} cases, {sum(len(q['turns']) for q, _ in items)} turns per model, no inference")
@@ -357,6 +409,14 @@ def main(argv=None, *, engine_type=None):
         parser.error('Output already exists: choose a new directory or pass --resume')
     if args.resume and not (args.output / 'config.json').is_file():
         parser.error('No run to resume')
+    try:
+        if args.prepared_data:
+            args._prepared_lineage = verify_prepared_data(args.full_run, args.prepared_data)
+        if args.seal:
+            protocol = evaluation_protocol(max_new_tokens=args.max_new_tokens, profile=args.profile)
+            args._evaluation_seal = load_evaluation_seal(args.seal, protocol)
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
     import torch
 
     torch.manual_seed(42)

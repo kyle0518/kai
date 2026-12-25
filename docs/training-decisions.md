@@ -15,7 +15,7 @@
 | PTQ、QAT → PTQ 與 Q8_0 | 同一父權重、同一量化器 SHA、同一主機、同一解碼設定，分離量化與訓練效果 | 保留較好的 PTQ 或 Q8_0 |
 | Loop 與 dense | 同資料、同模型；既比同更新量，也比同延遲或同 FLOPs | 若得不償失，不換架構 |
 
-**CPT。** 此處是指令模型的領域續訓，不是從零預訓練。[Replay on Demand](https://arxiv.org/abs/2609.40089)提醒不要只看適應新資料的能力，也要看舊能力遺忘。因此用新文章驗證 loss 加固定聊天與一般能力回歸共同決定。現行程式用獨立文章與固定切分，沒有冒稱實作論文的動態重播。用 `--validation-windows` 限制驗證成本時請固定資料順序，正式驗收要涵蓋不同來源。
+**CPT。** 此處是指令模型的領域續訓，不是從零預訓練。[Replay on Demand](https://arxiv.org/abs/2609.40089)提醒不要只看適應新資料的能力，也要看舊能力遺忘。因此用新文章驗證 loss 加固定聊天與一般能力回歸共同決定。現行程式用獨立文章與固定切分，沒有冒稱實作論文的動態重播。`--validation-windows` 會依監督目標長度分層、以 seed 與 SHA-256 可重現選樣；正式驗收仍應涵蓋不同來源。
 
 **全量更新。** FP32 主權重、FP32 梯度與 [PyTorch Adafactor](https://docs.pytorch.org/docs/2.9/generated/torch.optim.Adafactor.html) 的分解二階統計，不存 Adam 的兩份全尺寸 moments。`foreach=False` 限制 optimizer 暫存。`--learning-rate` 是相對步長上限，不能與 AdamW 的絕對步長直接比較。CPT／SFT／RL／QAT 起始值分別為 `3e-4 / 2e-4 / 2e-5 / 5e-5`，不是品質最優保證。
 

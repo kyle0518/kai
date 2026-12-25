@@ -49,7 +49,10 @@ class Shape:
         if memory is not None:
             elements = tuple(n + (sum(p.numel() for p in memory.readers[str(i)].parameters())
                                   if i in ple_layers else 0) for i, n in enumerate(elements))
-        return cls(config.hidden_size, config.intermediate_size, config.vocab_size,
+        intermediate = (config.moe_intermediate_size * config.num_experts_per_tok
+                        + config.shared_expert_intermediate_size
+                        if getattr(config, 'model_type', None) == 'qwen3_5_moe_text' else config.intermediate_size)
+        return cls(config.hidden_size, intermediate, config.vocab_size,
                    config.num_attention_heads, config.head_dim, config.linear_num_value_heads,
                    config.linear_key_head_dim, config.linear_value_head_dim,
                    model.lm_head.weight.numel(), sum(p.numel() for p in model.parameters()) - sum(elements),

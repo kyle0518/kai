@@ -66,10 +66,15 @@ class PlanTests(unittest.TestCase):
             self.assertIn('--warmup', flags)
             self.assertNotIn('--warmup-steps', flags)
             Path(custom).mkdir()
-            denied = raw('cpt', '--output',custom)
-            self.assertNotIn('recommended_usage', denied)
-            self.assertIn('Output already exists:', denied['reason'])
-            self.assertTrue(Path(custom).is_dir())
+            reused = raw('cpt', '--output',custom)
+            child = str(Path(custom)/'run-0001')
+            self.assertEqual(shlex.split(reused['recommended_usage'])[shlex.split(reused['recommended_usage']).index('--output')+1], child)
+            self.assertTrue(any(child in note for note in reused['notes']))
+            self.assertFalse((Path(custom)/'run-0001').exists())
+            (Path(custom)/'run-0001').mkdir()
+            (Path(custom)/'run-0002').mkdir()
+            (Path(custom)/'.run-0003.pending').touch()
+            self.assertEqual(plan.unused_output(custom, 'cpt'), str(Path(custom)/'run-0004'))
 
     def test_only_unspecified_context_can_be_shortened(self):
         gpu = [card(0, 23)]

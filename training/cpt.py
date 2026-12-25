@@ -17,6 +17,7 @@ def windows(tokens, limit):
 class Corpus:
     """Index compact token blocks in a scratch file, not Python ints for the whole corpus."""
     def __init__(self, path, tokenizer, limit, *, cap=None):
+        # ``cap`` remains accepted for internal compatibility; readers are complete.
         model_limit = getattr(tokenizer, 'model_max_length', limit)
         if limit > model_limit:
             raise ValueError(f'CPT window --max-length {limit} exceeds the tokenizer limit {model_limit}')
@@ -41,11 +42,19 @@ class Corpus:
                     self._offsets.append(self._data.tell())
                     self.supervised += len(block) - 1
                     self.longest = max(self.longest, len(block))
-                    if cap is not None and len(self) == cap:
-                        return
 
     def __len__(self):
         return len(self._offsets) - 1
+
+    def example_lengths(self):
+        """Window lengths from byte offsets, without decoding token payloads."""
+        itemsize = array('I').itemsize
+        return tuple((self._offsets[i + 1] - self._offsets[i]) // itemsize
+                     for i in range(len(self)))
+
+    def supervised_lengths(self):
+        """Supervised-target lengths from byte offsets, without decoding tokens."""
+        return tuple(length - 1 for length in self.example_lengths())
 
     def __getitem__(self, i):
         if isinstance(i, slice):

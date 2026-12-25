@@ -222,7 +222,12 @@ class TerminalProgress:
         else:
             loss = number(row['validation_loss'], '.4f')
             metric = 'NTP loss' if self.metadata().get('signature', {}).get('mtp') else 'loss'
-            self.section('Validate', f'initial validation {metric} {loss}  |  starting at step {step:,}')
+            timing = ''
+            if numeric(row.get('validation_seconds')):
+                timing = f'  |  {row["validation_seconds"]:.2f}s'
+                if numeric(row.get('validation_tokens')):
+                    timing += f'  |  {row["validation_tokens"]:,} supervised tokens'
+            self.section('Validate', f'initial validation {metric} {loss}{timing}  |  starting at step {step:,}')
 
         if self.notebook_live:
             self.phase('Training', step)
@@ -243,6 +248,17 @@ class TerminalProgress:
             after = number(row['validation_loss_after'], '.4f')
             metric = 'NTP loss' if self.metadata().get('signature', {}).get('mtp') else 'loss'
             cells.append(f'validation {metric} {before} {self.arrow} {after}')
+        if numeric(row.get('validation_seconds_total')):
+            cells.append(f'validation {row["validation_seconds_total"]:.1f}s '
+                         f'({number(row.get("validation_overhead_fraction"), ".1%")} overhead)')
+        if numeric(row.get('checkpoint_seconds_total')):
+            cells.append(f'checkpoints {row["checkpoint_seconds_total"]:.1f}s')
+        if numeric(row.get('validation_deferred_total')) and row['validation_deferred_total']:
+            cells.append(f'{row["validation_deferred_total"]:,} validations deferred')
+        if row.get('best_checkpoint_deferred'):
+            cells.append('best checkpoint deferred')
+        if numeric(row.get('best_step')):
+            cells.append(f'best step {row["best_step"]:,} / loss {number(row.get("best_validation_loss"), ".4f")}')
         tokens = row.get('supervised_tokens_this_run', row.get('policy_tokens_this_run'))
         if numeric(tokens):
             cells.append(f'{tokens:,} tokens this run')
@@ -369,6 +385,20 @@ class TerminalProgress:
             extras.append(f'LR {row["learning_rate"]:.4g}{tag}')
         if numeric(loss):
             extras.append(f'{"total loss" if split else "loss"} {loss:.4f}')
+        if row.get('validation_kind') == 'periodic' and numeric(row.get('validation_loss')):
+            extras.append(f'val loss {row["validation_loss"]:.4f}')
+            if numeric(row.get('validation_seconds')):
+                extras.append(f'val {row["validation_seconds"]:.2f}s')
+            if numeric(row.get('validation_overhead_fraction')):
+                extras.append(f'val overhead {row["validation_overhead_fraction"]:.1%}')
+        elif row.get('validation_kind') == 'periodic_incomplete':
+            extras.append('val incomplete')
+        elif row.get('validation_kind') == 'periodic_deferred':
+            extras.append('val deferred')
+        if numeric(row.get('checkpoint_seconds')) and row['checkpoint_seconds'] > 0:
+            extras.append(f'ckpt {row["checkpoint_seconds"]:.2f}s')
+        if row.get('best_checkpoint_deferred') is True:
+            extras.append('best ckpt deferred')
         if numeric(row.get('supervised_tokens_per_second')):
             extras.append(f'{row["supervised_tokens_per_second"]:,.0f} tok/s')
         if numeric(row.get('attempts')):
@@ -378,7 +408,9 @@ class TerminalProgress:
             if row.get('skipped') == 'equal_rewards':
                 extras.append('no update: equal rewards')
         elif limit and count < limit:
-            seconds = row['seconds']
+            seconds = row.get('wall_seconds', row['seconds'])
+            if not numeric(seconds) or seconds <= 0:
+                seconds = row['seconds']
             self.mean_seconds = seconds if self.mean_seconds is None else (.2 * seconds + .8 * self.mean_seconds)
             extras.append(f'ETA {duration((limit - count) * self.mean_seconds)}')
         peak = row.get('peak_allocated_per_gpu') or [row.get('peak_allocated_bytes')]

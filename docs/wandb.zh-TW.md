@@ -17,6 +17,8 @@ export WANDB_PROJECT=YOUR_PRIVATE_PROJECT
 
 也可單次加 `--wandb-project YOUR_PRIVATE_PROJECT` 與 `--wandb-entity YOUR_TEAM`。不指定專案，新的訓練只寫本機 `metrics.jsonl`。啟用後會將每次權重更新的 loss、梯度大小、吞吐量等數值和驗證摘要傳到 W&B。DDP 只由主程序寫一次。KAI 不會把語料或 checkpoint 傳給 W&B，模型備份仍獨立走 Hugging Face。
 
+驗證圖表會視情況包含 `validation_loss`、`validation_tokens`、`validation_tokens_per_second`、`validation_seconds`、`checkpoint_seconds`、`wall_seconds` 與 `validation_overhead_fraction`。Run 摘要另記驗證／checkpoint 總時間、額外開銷比例、校準輸入、延後次數與最佳 checkpoint 分數／步數。終端機 ETA 使用 wall time，不會把驗證與 checkpoint 工作從預計完成時間中隱藏。
+
 ## 續接同一張圖
 
 同一階段用 `--resume OWNER/PRIVATE_MODEL_REPO` 或 `--resume runs/cpt-01/checkpoint.pt`，換新的輸出目錄，沿用同一份資料、訓練設定和 KAI 版本。換機時安裝 W&B 套件並登入有權限的帳號；原專案和 run ID 已寫在 checkpoint，不必重填。

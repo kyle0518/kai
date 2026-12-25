@@ -298,6 +298,39 @@ class CacheTests(unittest.TestCase):
                         tampered = dict(current, source_sha256={**current['source_sha256'], name: 'unreviewed'})
                         self.assertFalse(compat.pre_cpt_tokens_match(previous, tampered))
 
+    def test_periodic_validation_hash_bridge_is_exact(self):
+        from training import data_cache_compat as compat
+
+        old, new = compat.PERIODIC_VALIDATION['train.py']
+        current = dict(stage='cpt', data={'train': 'abc'},
+                       source_sha256={'train.py': new, 'full.py': 'same'})
+        previous = dict(current, source_sha256={'train.py': old, 'full.py': 'same'})
+        self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+        self.assertFalse(compat.pre_cpt_tokens_match(dict(previous, data={'train': 'different'}), current))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            previous, dict(current, source_sha256={'train.py': new, 'full.py': 'different'})))
+
+    def test_auto_validation_hash_bridge_is_exact_and_chains(self):
+        from training import data_cache_compat as compat
+        from training.prepare_sft import file_hash
+
+        old, new = compat.AUTO_VALIDATION['train.py']
+        root = Path(__file__).resolve().parents[1]
+        current_hash = compat.VALIDATION_SAMPLING['train.py'][1]
+        self.assertEqual(current_hash, file_hash(root / 'training/train.py'))
+        self.assertEqual(compat.TESTED['train.py'], current_hash)
+        self.assertEqual(compat.VALIDATION_SAMPLING['train.py'][0], new)
+        current = dict(stage='cpt', data={'train': 'abc'},
+                       source_sha256={'train.py': new, 'full.py': 'same'})
+        previous = dict(current, source_sha256={'train.py': old, 'full.py': 'same'})
+        self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+        legacy = dict(previous, source_sha256={
+            'train.py': compat.PERIODIC_VALIDATION['train.py'][0], 'full.py': 'same'})
+        self.assertTrue(compat.pre_cpt_tokens_match(legacy, current))
+        self.assertFalse(compat.pre_cpt_tokens_match(dict(previous, data={'train': 'different'}), current))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            previous, dict(current, source_sha256={'train.py': new, 'full.py': 'different'})))
+
     def test_fsdp_optimizer_addition_only_bridges_unchanged_updates(self):
         from training import data_cache_compat as compat
 

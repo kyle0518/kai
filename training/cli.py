@@ -16,6 +16,7 @@ COMMANDS = {
     'smoke': 'run one full SFT update using synthetic examples',
     'train': 'train a stage: train {cpt,sft,rl,qat} --data DIR --output NEW_DIR [options]',
     'eval': 'compare a completed run against the base model',
+    'release': 'verify or approve a reviewed SFT Studio canary/release chain',
     'bench-train': 'measure full-update speed for two architecture and MP configurations',
     'upload-checkpoint': 'retry one checkpoint backup to an explicitly named private Hugging Face repo',
 }
@@ -117,6 +118,9 @@ def main(argv=None, *, started=None):
     if command == 'upload-checkpoint':
         from .timebox import retry
         return retry(tail)
+    if command == 'release':
+        from . import release
+        return release.main(tail)
     if command == 'sft-data':
         from sft_studio.cli import main as sft_data_main
         return sft_data_main(tail)

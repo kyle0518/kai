@@ -400,6 +400,7 @@ def inspect(folder, stage, model, revision, tokenizer, snapshots):
     return dict(stage=sig['stage'], architecture=arch, loop_init=sig['loop_init'],
                 **({'mtp': sig['mtp']} if 'mtp' in sig else {}),
                 **({'ple': sig['ple']} if 'ple' in sig else {}),
+                data_lineage=sig.get('data_lineage'),
                 checkpoint_sha256=summary['checkpoint_sha256'], step=summary['step'])
 
 

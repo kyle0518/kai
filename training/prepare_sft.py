@@ -1,9 +1,11 @@
 """Prepare audited, disjoint zh-TW chat splits. Offline stdlib by default; optional Qwen token check."""
 import argparse
 from collections import Counter, defaultdict
+from datetime import datetime
 from functools import partial
 import hashlib
 import json
+import math
 from pathlib import Path
 import random
 import re
@@ -26,6 +28,47 @@ CONTROL = re.compile(r'<\||\|>|</?think>|\ufffd|[\x00-\x08\x0b-\x1f\ud800-\udfff
 PRIVATE = re.compile(r'[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}|(?<!\d)(?:09|\+886[- ]?9)\d{2}[- ]?\d{3}[- ]?\d{3}(?!\d)'
                      r'|\b(?:sk-|gh[pousr]_|github_pat_|hf_)[a-zA-Z0-9_-]{16,}|BEGIN [^\n]*PRIVATE KEY')
 ALIASES = {'human': 'user', 'gpt': 'assistant'}
+STUDIO_MARKERS = frozenset({
+    'session_id', 'scenario_id', 'run_id', 'run_key', 'root_run_key', 'pipeline_version',
+    'prompt_version', 'config_fingerprint', 'scenario_sha256', 'source_sha256', 'card_fingerprint',
+    'import_report_sha256',
+})
+STUDIO_FIELDS = (
+    'session_id', 'scenario_id', 'family_id', 'run_id', 'run_key', 'root_run_key',
+    'pipeline_version', 'prompt_version', 'normalization_version', 'config_fingerprint',
+    'scenario_sha256', 'source_sha256', 'source_format', 'card_schema', 'card_fingerprint',
+    'import_report_sha256', 'reviewer', 'reviewed_at', 'generator', 'user_simulator',
+    'quality', 'export_schema',
+)
+STUDIO_HASH_FIELDS = frozenset({
+    'config_fingerprint', 'scenario_sha256', 'source_sha256', 'card_fingerprint',
+    'import_report_sha256',
+})
+STUDIO_VERSION_FIELDS = frozenset({'pipeline_version', 'prompt_version', 'normalization_version'})
+STUDIO_OBJECT_FIELDS = frozenset({'generator', 'user_simulator', 'quality'})
+STUDIO_REQUIRED_V3 = frozenset({
+    'session_id', 'scenario_id', 'family_id', 'run_id', 'run_key', 'root_run_key',
+    'pipeline_version', 'prompt_version', 'config_fingerprint', 'scenario_sha256',
+    'card_fingerprint', 'reviewer', 'reviewed_at', 'generator', 'user_simulator',
+})
+STUDIO_SUMMARY_FIELDS = {
+    'export_schema': 'export_schemas',
+    'run_id': 'run_ids',
+    'run_key': 'run_keys',
+    'root_run_key': 'root_run_keys',
+    'pipeline_version': 'pipeline_versions',
+    'prompt_version': 'prompt_versions',
+    'config_fingerprint': 'config_fingerprints',
+    'source_sha256': 'source_sha256s',
+    'scenario_sha256': 'scenario_sha256s',
+    'card_fingerprint': 'card_fingerprints',
+    'import_report_sha256': 'import_report_sha256s',
+    'reviewer': 'reviewers',
+}
+STUDIO_MAX_TEXT = 512
+STUDIO_MAX_BYTES = 16 * 1024
+STUDIO_SUMMARY_LIMIT = 128
+STUDIO_EXPORT_SCHEMA = re.compile(r'kai_sft_export_[A-Za-z0-9._-]{1,64}')
 
 
 def digest(value):
@@ -131,6 +174,180 @@ def messages(row):
     return result
 
 
+def _studio_text(value, name, *, limit=STUDIO_MAX_TEXT):
+    if (not isinstance(value, str) or len(value) > limit or CONTROL.search(value)
+            or PRIVATE.search(value)):
+        raise ValueError('bad_studio_metadata')
+    return value
+
+
+def _studio_json_value(value, depth=0):
+    """Copy bounded JSON data while rejecting private text and non-finite numbers."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if not -(2 ** 63) <= value < 2 ** 63:
+            raise ValueError('bad_studio_metadata')
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError('bad_studio_metadata')
+        return value
+    if isinstance(value, str):
+        return _studio_text(value, 'quality', limit=256)
+    if depth >= 4:
+        raise ValueError('bad_studio_metadata')
+    if isinstance(value, list):
+        if len(value) > 64:
+            raise ValueError('bad_studio_metadata')
+        return [_studio_json_value(item, depth + 1) for item in value]
+    if isinstance(value, dict):
+        if len(value) > 64:
+            raise ValueError('bad_studio_metadata')
+        result = {}
+        for key, item in value.items():
+            if not isinstance(key, str) or len(key) > 64:
+                raise ValueError('bad_studio_metadata')
+            _studio_text(key, 'quality_key', limit=64)
+            result[key] = _studio_json_value(item, depth + 1)
+        return result
+    raise ValueError('bad_studio_metadata')
+
+
+def _studio_object(value, *, strict=False):
+    if not isinstance(value, dict):
+        raise ValueError('bad_studio_metadata')
+    if strict and any(name not in STUDIO_FIELDS for name in value):
+        raise ValueError('bad_studio_metadata')
+    result = {}
+    for name in STUDIO_FIELDS:
+        if name not in value:
+            continue
+        item = value[name]
+        if item is None:
+            result[name] = None
+        elif name in STUDIO_HASH_FIELDS:
+            if not isinstance(item, str) or re.fullmatch(r'[a-f0-9]{64}', item) is None:
+                raise ValueError('bad_studio_metadata')
+            result[name] = item
+        elif name in STUDIO_VERSION_FIELDS:
+            if isinstance(item, bool):
+                raise ValueError('bad_studio_metadata')
+            if isinstance(item, int):
+                if not 0 <= item < 2 ** 31:
+                    raise ValueError('bad_studio_metadata')
+            elif isinstance(item, str):
+                _studio_text(item, name, limit=64)
+            else:
+                raise ValueError('bad_studio_metadata')
+            result[name] = item
+        elif name == 'reviewed_at':
+            _studio_text(item, name, limit=64)
+            try:
+                datetime.fromisoformat(item[:-1] + '+00:00' if item.endswith('Z') else item)
+            except ValueError:
+                raise ValueError('bad_studio_metadata') from None
+            result[name] = item
+        elif name == 'export_schema':
+            if not isinstance(item, str) or STUDIO_EXPORT_SCHEMA.fullmatch(item) is None:
+                raise ValueError('bad_studio_metadata')
+            result[name] = item
+        elif name in STUDIO_OBJECT_FIELDS:
+            if not isinstance(item, dict):
+                raise ValueError('bad_studio_metadata')
+            result[name] = _studio_json_value(item)
+        else:
+            result[name] = _studio_text(item, name)
+    try:
+        raw = json.dumps(result, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode()
+    except (TypeError, ValueError, UnicodeEncodeError):
+        raise ValueError('bad_studio_metadata') from None
+    if len(raw) > STUDIO_MAX_BYTES:
+        raise ValueError('bad_studio_metadata')
+    return result
+
+
+def _studio_lineage(row):
+    """Return safe Studio metadata, verifying prepared-record lineage checksums."""
+    if 'studio_sha256' in row:
+        studio = _studio_object(row.get('studio'), strict=True)
+        if row['studio_sha256'] != digest(studio):
+            raise ValueError('Studio lineage checksum mismatch')
+        return studio
+    if (isinstance(row.get('studio'), dict)
+            and not STUDIO_MARKERS.isdisjoint(row['studio'])):
+        raise ValueError('bad_studio_metadata')
+    metadata = row.get('metadata')
+    if not isinstance(metadata, dict) or STUDIO_MARKERS.isdisjoint(metadata):
+        return None
+    return _studio_object(metadata)
+
+
+def _studio_export_info(path):
+    """Validate a conventional Studio sidecar and bind it to the payload."""
+    sidecar = path.with_name(path.name + '.manifest.json')
+    try:
+        if (not sidecar.is_file() or sidecar.is_symlink()
+                or sidecar.stat().st_size > 1024 * 1024):
+            return None
+        value = json.loads(sidecar.read_text(encoding='utf-8'))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    schema = value.get('schema')
+    if not isinstance(schema, str) or STUDIO_EXPORT_SCHEMA.fullmatch(schema) is None:
+        return None
+    info = dict(schema=schema, manifest_sha256=file_hash(sidecar))
+    if schema != 'kai_sft_export_v3':
+        return info
+
+    payload_sha256 = value.get('sha256')
+    rows = value.get('rows')
+    if not isinstance(payload_sha256, str) or re.fullmatch(r'[a-f0-9]{64}', payload_sha256) is None:
+        raise ValueError('Invalid Studio export payload checksum')
+    if payload_sha256 != file_hash(path):
+        raise ValueError('Studio export payload checksum mismatch')
+    if isinstance(rows, bool) or not isinstance(rows, int) or rows < 1:
+        raise ValueError('Invalid Studio export row count')
+    if value.get('mixed_provenance') is not False:
+        raise ValueError('Mixed Studio provenance is not allowed for training')
+    quality_gate = value.get('quality_gate')
+    if not isinstance(quality_gate, dict) or quality_gate.get('passed') is not True:
+        raise ValueError('Studio export quality gate has not passed')
+    reviewers = value.get('reviewers')
+    if (not isinstance(reviewers, list) or not reviewers
+            or any(not isinstance(reviewer, str) or not reviewer.strip()
+                   or len(reviewer) > 200 or CONTROL.search(reviewer) or PRIVATE.search(reviewer)
+                   for reviewer in reviewers)):
+        raise ValueError('Invalid Studio export reviewers')
+    info.update(payload_sha256=payload_sha256, rows=rows, mixed_provenance=False,
+                quality_gate_passed=True)
+    return info
+
+
+def _studio_source_path(path):
+    text = str(path.resolve())
+    if len(text) <= 4096 and not PRIVATE.search(text) and not CONTROL.search(text):
+        return dict(path=text)
+    return dict(path_sha256=hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest())
+
+
+def _studio_summary(rows):
+    studio_rows = [row for row in rows if 'studio' in row]
+    if not studio_rows:
+        return None
+    result = dict(rows=len(studio_rows))
+    for field, name in STUDIO_SUMMARY_FIELDS.items():
+        values = {row['studio'][field] for row in studio_rows
+                  if field in row['studio'] and row['studio'][field] not in (None, '')}
+        ordered = sorted(values, key=lambda value: json.dumps(value, ensure_ascii=False, sort_keys=True))
+        result[name] = ordered[:STUDIO_SUMMARY_LIMIT]
+        if len(ordered) > STUDIO_SUMMARY_LIMIT:
+            result[name + '_omitted'] = len(ordered) - STUDIO_SUMMARY_LIMIT
+    return result
+
+
 def read_rows(path, limit, seed, source, *, progress=False, label='Read input'):
     """Hash and stream JSONL. Reservoir sampling bounds memory for large source files."""
     h = hashlib.sha256()
@@ -192,6 +409,7 @@ def screen_dialogue(reserved, item):
     try:
         row = json.loads(raw) if isinstance(raw, bytes) else raw
         turns = messages(row)
+        studio = _studio_lineage(row)
         label = row.get('family_id')
         if label is not None and (not isinstance(label, str) or not label.strip() or CONTROL.search(label)):
             raise ValueError('bad_family')
@@ -205,7 +423,7 @@ def screen_dialogue(reserved, item):
             and isinstance(row.get('source'), int) and isinstance(row.get('row'), int)):
         origin = {k: row[k] for k in ('id', 'source', 'row')}
     return line, None, (turns, label, digest(['prompt', prompts[0]]),
-                        reserved.overlaps(prompts), digest(turns), origin)
+                        reserved.overlaps(prompts), digest(turns), origin, studio)
 
 
 def checked_lengths(results, length_batch):
@@ -226,11 +444,13 @@ def checked_lengths(results, length_batch):
 def collect(paths, limit, seed, *, tw=False, length_check=None, jobs=None, length_batch=None,
             progress=False):
     sources, kept, counts = [], {}, Counter()
+    export_infos = []
     reserved = Holdout()
     families, blocked = Families(), set()
     for index, path in enumerate(paths):
         source = dict(file=path.name)
         sources.append(source)
+        export_infos.append(_studio_export_info(path))
         workers = prep_workers.select(jobs, min(path.stat().st_size, limit * 1024) if limit else path.stat().st_size)
         work = partial(screen_dialogue, reserved)
         raw = read_rows(path, limit, seed, source, progress=progress,
@@ -241,7 +461,15 @@ def collect(paths, limit, seed, *, tw=False, length_check=None, jobs=None, lengt
             if reason:
                 counts[reason] += 1
                 continue
-            turns, label, family, is_blocked, uid, origin = result
+            turns, label, family, is_blocked, uid, origin, studio = result
+            export_info = export_infos[index]
+            if export_info is not None and export_info['schema'] == 'kai_sft_export_v3':
+                if (studio is None
+                        or any(studio.get(name) in (None, '', {}, []) for name in STUDIO_REQUIRED_V3)
+                        or label != studio.get('family_id')
+                        or studio.get('export_schema', export_info['schema']) != export_info['schema']):
+                    counts['bad_studio_metadata'] += 1
+                    continue
             if label:
                 families.link(family, digest(['family', label.strip()]))
             if is_blocked:
@@ -254,10 +482,19 @@ def collect(paths, limit, seed, *, tw=False, length_check=None, jobs=None, lengt
             if uid in kept:
                 counts['duplicate'] += 1
                 continue
+            if studio is not None and export_infos[index] is not None:
+                studio = dict(studio)
+                studio.setdefault('export_schema', export_infos[index]['schema'])
             record = dict(id=uid, family_id=family, source=index, row=line, messages=turns)
             if origin is not None:
                 record['origin'] = origin
+            if studio is not None:
+                record['studio'] = studio
+                record['studio_sha256'] = digest(studio)
             kept[uid] = record
+        if export_infos[index] is not None and 'rows' in export_infos[index] \
+                and source['rows'] != export_infos[index]['rows']:
+            raise ValueError('Studio export row count does not match manifest')
         if tw and source['sha256'] != TW['sha256']:
             raise ValueError('Unexpected tw-instruct file; verify the version and SHA-256')
         if source['sha256'] == TW['sha256']:
@@ -275,8 +512,18 @@ def collect(paths, limit, seed, *, tw=False, length_check=None, jobs=None, lengt
     if not rows:
         raise ValueError('No usable dialogs: ' + str(dict(counts)))
     rows.sort(key=lambda r: digest([seed, r['id']]))
-    return rows, dict(sources=sources, counts=dict(counts, accepted=len(rows)),
-                      seed=seed, sample_size=limit, held_out_sha256=reserved.sha256)
+    for row in rows:
+        if 'studio' in row:
+            source = sources[row['source']]
+            source.update(_studio_source_path(paths[row['source']]))
+            if export_infos[row['source']] is not None:
+                source['studio_export'] = export_infos[row['source']]
+    manifest = dict(sources=sources, counts=dict(counts, accepted=len(rows)),
+                    seed=seed, sample_size=limit, held_out_sha256=reserved.sha256)
+    studio = _studio_summary(rows)
+    if studio is not None:
+        manifest['studio'] = studio
+    return rows, manifest
 
 
 def split(rows, seed, fraction):
@@ -294,6 +541,9 @@ def split(rows, seed, fraction):
 def verify_dialogue(reserved, line):
     row = json.loads(line)
     turns = messages(row)
+    studio = _studio_lineage(row)
+    if studio is not None and row.get('studio_sha256') != digest(studio):
+        raise ValueError('Studio lineage checksum mismatch')
     uid = digest(turns)
     prompts = [key(t['content']) for t in turns if t['role'] == 'user']
     if uid != row['id'] or reserved.overlaps(prompts):

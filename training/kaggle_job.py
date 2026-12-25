@@ -268,12 +268,11 @@ def resolve_mounts(cfg, root):
     return cfg
 
 
-
 def job_model_type(cfg):
-    """Return a built-in Dense text type without reading the Hub."""
+    """Return a built-in's text type without reading the Hub during validation."""
     model = cfg.get('model') or MODEL_ID
     if model in REVISIONS and cfg.get('revision') in (None, REVISIONS[model]):
-        return 'qwen3_5_text'
+        return 'qwen3_5_moe_text' if SHAPES[size_key(model)][6] else 'qwen3_5_text'
     return None
 
 

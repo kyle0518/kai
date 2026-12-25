@@ -1,10 +1,10 @@
-# Qwen3.5 Dense 架構對照
+# Qwen3.5 架構對照
 
 [首頁](../README.zh-TW.md) · [English](architecture-lab.md) · **繁體中文** · [Loop](dual-loop.zh-TW.md)
 
 ## 依 Qwen3.5 深度選層
 
-KAI 以[官方 Qwen3.5 Dense 文字主幹](https://huggingface.co/collections/Qwen/qwen35)做全參數訓練，支援 0.8B 到 27B。指令版本及 0.8B、2B、4B、9B 的 Base 版本都已鎖定 revision，規劃時可離線建立這些形狀。請使用原始權重；預量化 FP8、GPTQ、GGUF 和視覺訓練不在此支援範圍。內部的 `dense` 設定表示單次通過原始主幹。
+KAI 以[官方 Qwen3.5](https://huggingface.co/collections/Qwen/qwen35) 的文字主幹做全參數訓練。表中 8 種尺寸的原始指令權重都已鎖定版本。0.8B、2B、4B、9B 和 35B-A3B 也可加上 `-Base`。規劃時可以離線建立這些模型的形狀。請使用原始權重，預量化 FP8、GPTQ、GGUF 和視覺訓練不在此支援範圍。MoE 會保留路由器與所有專家，規劃顯存時須計入全部參數。內部的 `dense` 設定表示單次通過原始主幹，MoE 仍為 MoE。
 
 ```bash
 ./kai plan cpt --model Qwen/Qwen3.5-4B --loop --ple --gated-residual --mtp
@@ -18,6 +18,9 @@ KAI 以[官方 Qwen3.5 Dense 文字主幹](https://huggingface.co/collections/Qw
 | --- | ---: | --- | --- | --- | ---: |
 | 0.8B / 2B | 24 | 8–11 | 12–15 | 0, 8, 16 | 32 |
 | 4B / 9B | 32 | 12–15 | 16–19 | 0, 12, 20 | 40 |
+| 35B-A3B | 40 | 16–19 | 20–23 | 0, 12, 28 | 48 |
+| 122B-A10B | 48 | 20–23 | 24–27 | 0, 16, 32 | 56 |
+| 397B-A17B | 60 | 24–27 | 28–31 | 0, 20, 40 | 68 |
 | 27B | 64 | 28–31 | 32–35 | 0, 28, 36 | 72 |
 
 例如 `--model Qwen/Qwen3.5-4B --loop --loop-layers 16 --ple` 會選 A=L8–L15、B=L16–L23，全新 PLE 位置為 L0／L8／L24，共 48 次邏輯層執行。表格展示的是預設 N=8，使用者不需要依尺寸手工維護選層表。

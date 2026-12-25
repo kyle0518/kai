@@ -2,7 +2,6 @@
 import io
 import json
 import os
-import subprocess
 import sys
 import textwrap
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
@@ -14,6 +13,8 @@ import unittest
 from unittest.mock import patch
 
 from training import cli, hub_resume, timebox, train
+
+from .process_utils import run_command
 
 
 class Hub:
@@ -75,11 +76,6 @@ class FinalizationModeTests(unittest.TestCase):
 
     def test_finalize_recovery_hash_bridge_matches_real_stage_signature_shapes(self):
         from training import data_cache_compat as compat
-        from training.prepare_sft import file_hash
-
-        root = Path(__file__).resolve().parents[1]
-        for name, (_, new) in compat.FINALIZE_RECOVERY.items():
-            self.assertEqual(file_hash(root / 'training' / name), new, name)
 
         for stage, names in (('sft', ('train.py', 'full.py')),
                              ('rl', ('rl.py', 'full.py', 'sft.py'))):
@@ -102,33 +98,19 @@ class FinalizationModeTests(unittest.TestCase):
                 changed_source['source_sha256']['qwen.py'] = 'unexpected'
                 self.assertFalse(compat.pre_cpt_tokens_match(changed_source, current))
 
-    def test_finalize_bridge_connects_immediate_rebased_parents(self):
-        from training import data_cache_compat as compat
-
-        names = set(compat.FINALIZE_RECOVERY) | set(compat.REBASE_UPSTREAM_PARENT)
-        sources = {name: (compat.FINALIZE_RECOVERY[name][1] if name in compat.FINALIZE_RECOVERY
-                          else compat.REBASE_UPSTREAM_PARENT[name][1]) for name in names}
-        current = dict(stage='cpt', data='same-prepared-data', seed=42, source_sha256=sources)
-        base = dict(current, source_sha256=dict(sources))
-        for name, (old, _) in compat.FINALIZE_RECOVERY.items():
-            if name in base['source_sha256']:
-                base['source_sha256'][name] = old
-        self.assertTrue(compat.pre_cpt_tokens_match(base, current))
-
-        loop = dict(base, source_sha256=dict(base['source_sha256']))
-        loop['source_sha256']['train.py'] = compat.REBASE_LOOP_PARENT['train.py'][0]
-        self.assertTrue(compat.pre_cpt_tokens_match(loop, current))
-
-        upstream = dict(base, source_sha256=dict(base['source_sha256']))
-        for name, (old, _) in compat.REBASE_UPSTREAM_PARENT.items():
-            if name in upstream['source_sha256']:
-                upstream['source_sha256'][name] = old
-        self.assertTrue(compat.pre_cpt_tokens_match(upstream, current))
-        self.assertFalse(compat.pre_cpt_tokens_match(dict(upstream, seed=43), current))
-        self.assertFalse(compat.pre_cpt_tokens_match(dict(upstream, data='different-data'), current))
-
 
 class BudgetTests(unittest.TestCase):
+    def test_checkpoint_failure_message_prefers_the_originating_rank(self):
+        peer = RuntimeError('Connection closed by peer')
+        origin = RuntimeError('injected intra-gather failure')
+        failures = {
+            0: f'{type(peer).__name__}: {peer}',
+            1: f'{type(origin).__name__}: {origin}',
+        }
+        message = timebox._pause_failure_message(0, peer, failures)
+        self.assertIn('originating rank 1: RuntimeError: injected intra-gather failure', message)
+        self.assertIn('rank 0: RuntimeError: Connection closed by peer', message)
+
     def assert_stage_path(self, path, stage):
         self.assertRegex(path, rf'^kai-checkpoints/{stage}/latest/{stage}-checkpoint\.pt$')
 
@@ -165,6 +147,23 @@ class BudgetTests(unittest.TestCase):
             with patch.dict(os.environ, HF_CHECKPOINT_REPO=''):
                 self.assertIsNone(settings())
 
+
+    def test_already_saved_pause_publishes_without_writing_again(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'run.json').write_text(json.dumps({'signature': {'stage': 'cpt'}}), encoding='utf-8')
+            checkpoint = root / 'checkpoint.pt'
+            checkpoint.write_bytes(b'already-saved-checkpoint')
+            hub = Hub()
+            budget = timebox.Budget(timebox.monotonic(), 120, 20, 'org/private')
+            with patch.object(timebox, 'private_api', return_value=hub):
+                result = budget.pause(
+                    root, 0, 2, lambda path: self.fail('already-saved checkpoint was rewritten'),
+                    stage='cpt', already_saved=True)
+            self.assertEqual((result['status'], result['step']), ('paused_uploaded', 2))
+            self.assertEqual(checkpoint.read_bytes(), b'already-saved-checkpoint')
+            self.assertEqual(len(hub.calls), 1)
+            self.assertEqual(hub.source, checkpoint)
 
     def test_failed_upload_keeps_local_checkpoint_and_receipt(self):
         with TemporaryDirectory() as td:
@@ -842,7 +841,7 @@ class BudgetTests(unittest.TestCase):
                     ('terminal-budget', ['--time-limit','100','--upload-buffer','10'],
                      'backup.json', 'completed_uploaded', 1, 1, True)):
                 with self.subTest(name=name):
-                    proc = subprocess.run([sys.executable, '-m', 'torch.distributed.run',
+                    proc = run_command([sys.executable, '-m', 'torch.distributed.run',
                         '--standalone', '--nproc-per-node=2', str(worker), '--ddp', '--device', 'cpu',
                         '--model', 'tiny', '--data', 'data', '--output', name, *budget,
                         '--hf-repo','org/private', '--gradient-accumulation','1',

@@ -13,7 +13,7 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | --- | --- | --- |
 | `cpt` or `sft` | `cpt` | Choose a fresh full-weight training stage. You can omit `cpt`. |
 | `--data DIR` | `data/cpt` or `data/sft` | Set the prepared data path. For each successful timed trial, count the supervised tokens here and estimate training-update time. |
-| `--output DIR` | `runs/cpt-01` or `runs/sft-01` | If omitted, suggests the first free numbered directory. If supplied, uses that exact path and warns if it already exists. |
+| `--output DIR` | `runs/cpt-01` or `runs/sft-01` | If omitted, suggests the first free numbered directory. If supplied and free, uses that exact path; if it already exists, plans the `run-NNNN` child that `kai train` would claim. |
 | `--model MODEL` | Pinned `Qwen/Qwen3.5-2B` (Instruct) | Specify `Qwen/Qwen3.5-2B-Base` for the base model, another compatible Qwen3.5 Hub model, or a local snapshot. |
 | `--revision REF` | Built-ins stay pinned; other Hub models use their latest default-branch commit | A Hub commit, tag, or branch can override this. The planner prints the resolved SHA for training. Omit for local snapshots. |
 | `--loop` | Off (Dense) | Enable the two repeated central cores for the plan and suggested command. |
@@ -55,7 +55,7 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | Option | Default | How to change it |
 | --- | --- | --- |
 | `--model MODEL` | None; required for a fresh run | Pick a compatible Qwen3.5 Hub model or a local snapshot directory. Omit when continuing from a KAI checkpoint or a parent run. |
-| `--revision REF` | Built-in Qwen models use their pinned commit | Omit for the built-in Dense Qwen3.5 models and local snapshots. Use it to override a pin or select a revision of another Hub model. Continuing runs inherit their pin. |
+| `--revision REF` | Built-in Qwen models use their pinned commit | Omit for [built-in Qwen3.5 models](architecture-lab.md) and local snapshots. Use it to override a pin or select a revision of another Hub model. Continuing runs inherit their pin. |
 | `--resume CHECKPOINT_OR_REPO` | Unset | `--resume runs/cpt-01/checkpoint.pt` or `--resume OWNER/PRIVATE_MODEL_REPO` resumes the **same stage and optimizer state** with the recorded model version. Use the original settings. An existing `--output` directory gets a new `resume-NNNN/` child. |
 | `--init-full RUN_DIR` | Unset | `./kai train sft … --init-full runs/cpt-01` starts a **new stage** with the prior weights and recorded base revision, but a fresh optimizer. |
 | `--epochs` | `1` full pass | `--epochs 2` runs two passes. |
@@ -75,6 +75,13 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--max-consecutive-bad-batches N` | `3` | Abort at the Nth consecutive non-finite attempt. Requires `--skip-bad-batch`. |
 | `--max-bad-batch-ratio R` | `0.05` | Refuse a skip if cumulative skipped attempts including it exceed R × max(20, total attempts including it). Requires `--skip-bad-batch`; R is in (0, 1]. |
 | `--save-every` | `50` optimizer updates | `--save-every 100` writes the rolling checkpoint every 100 updates. The run still saves at the end. |
+| `--validation-windows N` | `128` | Maximum validation rows for CPT, SFT and QAT. New runs use deterministic supervised-length quartiles, SHA-256 ordering and proportional largest-remainder allocation, then batch in original row order. The cap, seed, strata, selected-ID digest and selected supervised-token count are part of the resume signature. Legacy CPT resumes keep their saved prefix; legacy SFT resumes keep the complete split. |
+| `--eval-every N` / `--eval-every auto` | `auto` | `auto` measures initial validation and the first three successful optimizer updates, aggregates them with `median` (or `ema`), then chooses an interval targeting about 5% recurring-validation overhead (minimum interval: 1). It recalibrates once after the first completed periodic validation. The interval counts successful updates since the current run started; if it exceeds the remaining run, only initial/final validation runs. `--eval-every 100` validates every 100 updates; `--eval-every 0` disables periodic validation. Initial and final validation still run. Calibration inputs and the resolved interval are recorded in metrics, `run.json` and `summary.json`; periodic rows include `validation_loss`, timing, overhead and `validation_kind="periodic"`. |
+| `--calibration-method {median,ema}` | `median` | Aggregate auto-calibration samples. `ema` uses a fixed smoothing factor of `0.5`; both methods wait for three successful updates. |
+| `--save-best` | Off | `--save-best` writes a post-write-verified `checkpoint.best.pt` and atomic `checkpoint.best.json` checksum sidecar when the selected validation score improves. Requires `--eval-every > 0` or `auto`; `summary.json` records raw `best_validation_loss`/`best_step` and the selection `best_score`. Best state is local to each output run. |
+| `--best-loss-ema ALPHA` | `0` | With `--save-best`, select by an EMA of validation loss. `0` uses raw loss and `1` is equivalent to raw loss; values between smooth selection only. Raw best loss and step remain authoritative. Requires `--save-best`. |
+| `--keep-best-previous` | Off | With `--save-best`, rotate the replaced best checkpoint and sidecar to `checkpoint.best.prev.pt` / `.json`. A corrupt primary can then fall back to the previous verified best. |
+| `--restore-best PATH` | Unset | Start a fresh run from `checkpoint.best.pt` weights only. Never restores optimizer, scaler, data cursor or resume signature; cannot be combined with `--resume`, `--init-full` or `--dry-run`. |
 | `--loop` | Off (Dense) | Enable Loop Transformer. |
 | `--loop-layers N` | `8` for a fresh Loop; inherited on resume | Adjust the central width (multiple of 4, minimum 8). Resume and same-type transfer omit it to keep the exact saved interval; an explicit conflicting width is rejected. |
 | `--ple` | Off | Enable N-gram gated injection; set reader sites with `--ple-groups`. |
@@ -97,7 +104,13 @@ Non-finite loss/gradient normally stops training and saves diagnostics and the l
 
 ## Training records and resumption
 
-- The output directory contains per-update `metrics.jsonl` and final validation results in `summary.json`. For machine-readable console output, use `--log-format json` or `KAI_LOG_FORMAT=json`.
+- The output directory contains per-update `metrics.jsonl` and final validation results in `summary.json`. Validation rows report supervised tokens, tokens/second, elapsed time, checkpoint time, wall time and overhead; deferred optional work is marked `periodic_deferred` or `best_checkpoint_deferred`. `summary.json` totals validation/checkpoint time and records calibration inputs, deferrals and the best score. For machine-readable console output, use `--log-format json` or `KAI_LOG_FORMAT=json`.
 - With full 2,048-token CPT windows, batch size 1, and 16 accumulated batches, each GPU processes about 32K tokens per update. Check `metrics.jsonl` for the actual counts.
 - [Backups and resume](time-limits.md#retry-or-resume) covers same-stage resume, data checks, and Hugging Face backups. To start SFT from CPT, use [`--init-full`](training-stages.md#sft), not `--resume`.
 - For curves, see [Weights & Biases](wandb.md); for a local runtime check, see [GPU setup](environment.md).
+
+## Evaluation and reviewed release
+
+`./kai eval` accepts `--full-run`, optional `--prepared-data`, and an optional preregistered `--seal`. `--write-seal PATH` writes the current benchmark/decoding protocol without loading Torch or a model. A sealed Studio canary must use paired `base/full` variants, bind the exact prepared manifest, and complete every blind-review label before release.
+
+`./kai release verify|approve|check` verifies the offline chain from a strict two-conversation `kai_sft_export_v3` export through prepared data, completed SFT training, checkpoint checksum, sealed evaluation, and human review. `approve` writes a new immutable receipt; `check` rejects any artifact chain that does not match an approved receipt. See the [SFT Studio guide](sft-studio.zh-TW.md) for full commands.

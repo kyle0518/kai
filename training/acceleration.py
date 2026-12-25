@@ -12,7 +12,8 @@ _FATAL_CUDA = ('illegal memory access', 'device-side assert', 'unspecified launc
                'context is destroyed', 'misaligned address')
 
 
-def gdn_plan(torch, devices, dtype, *, mode='auto', required=False):
+def gdn_plan(torch, devices, dtype, *, mode='auto', required=False,
+             model=qwen.MODEL_ID, revision=None, config=None):
     """Probe both local operators on the GPUs actually selected for this job."""
     packages = qwen.gdn_kernel_versions()
     rows = []
@@ -24,7 +25,7 @@ def gdn_plan(torch, devices, dtype, *, mode='auto', required=False):
             reason = 'local flash-linear-attention and causal-conv1d are both required'
         else:
             try:
-                qwen.probe_gdn_kernels(device, dtype)
+                qwen.probe_gdn_kernels(device, dtype, config, model=model, revision=revision)
             except (ImportError, OSError, RuntimeError, ValueError) as error:
                 detail = str(error)
                 if any(mark in detail.lower() for mark in _FATAL_CUDA):
