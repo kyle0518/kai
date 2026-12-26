@@ -61,6 +61,8 @@ def print_details(result, planned, gpus):
         for item in candidates:
             name = option_name(item['mode'], item['mp_pipeline'])
             ce = plan_search.label(item['linear_ce'])
+            if item.get('batching'):
+                ce += ' ' + item['batching']
             needs = ', '.join(f'cuda:{i} {gib(need)}' for i, need in zip(item['gpus'], item['required_bytes']))
             status = 'fits' if item['status'] == 'eligible' else 'skipped, insufficient VRAM'
             print(f'    {name} {ce} ({precision.LABELS[item["mixed_precision"]]}): {needs} ({status})')
@@ -95,6 +97,8 @@ def print_training_time(report, *, details=False):
         name = option_name(row['mode'], row['mp_pipeline'])
         if row.get('linear_ce') and details:
             name += ' ' + plan_search.label(row['linear_ce'])
+        if details and row.get('batching'):
+            name += ' ' + row['batching']
         if 'estimated_training_seconds' not in row:
             print(f"  {name}: unavailable ({row['trial_status']})")
             continue
@@ -108,7 +112,7 @@ def print_training_time(report, *, details=False):
     if report['trial_microbatches'] != report['gradient_accumulation']:
         print(f"  Trial uses {report['trial_microbatches']} microbatches/update; "
               f"training uses {report['gradient_accumulation']}. "
-              'Set --global-batch-size to match trial and training batches.')
+              'Training time is projected from supervised tokens/s.')
 
 
 def print_report(result, *, details=False, default_data=False):
@@ -132,11 +136,16 @@ def print_report(result, *, details=False, default_data=False):
                 print(f"Token plan (epoch {metrics['epoch']}): {metrics['packed_batches']:,} microbatches, "
                       f"{metrics['valid_tokens']:,} valid tokens, padding {metrics['padding_ratio']:.1%}, "
                       f"packing utilization {metrics['packing_utilization']:.1%}.")
+                if metrics.get('sequences_per_batch'):
+                    print(f"Epoch average | {metrics['sequences_per_batch']:.2f} sequences/microbatch")
             elif metrics.get('reason'):
                 print(f"Token plan unavailable: {metrics['reason']}")
-        if 'global_batch_size' in result:
-            print(f"Global batch: {result['global_batch_size']} examples/update "
-                  f"({result['gradient_accumulation']} microbatches per rank).")
+        if 'global_batch_size' in result or 'batching' in result:
+            if 'global_batch_size' in result:
+                print(f"Global batch: {result['global_batch_size']} examples/update "
+                      f"({result['gradient_accumulation']} microbatches per rank).")
+            else:
+                print(f"Variable batch | {batching['gradient_accumulation']} microbatches per rank per update")
             if 'tokens_per_second' in result:
                 print(f"Measured {result['tokens_per_second']:,.0f} supervised tokens/s "
                       f"with {result['trial_global_batch_size']} examples per trial update.")
@@ -188,13 +197,20 @@ def print_report(result, *, details=False, default_data=False):
             print('Warning: ' + warning)
         kind = result['benchmark']['runs'][0].get('workload', 'fixed-synthetic')
         print(f'Synthetic trials (* recommended) | {kind} | random weights and token IDs')
-        print('  Layout         CE             GPUs  Global batch  Tokens/s')
+        if sample := result['benchmark'].get('sample'):
+            print(f"Matched rows | {sample['examples']} examples | length {sample['min_length']}–{sample['max_length']} "
+                  f"| mean {sample['mean_length']:.1f} | {sample['supervised_tokens']:,} supervised tokens")
+        print('  Layout         CE             GPUs  Trial rows  Tokens/s   Batching   Rows/µB     Pad   Attn/GDN')
         for trial in result['benchmark']['runs']:
             name = option_name(trial['mode'], trial['mp_pipeline'])
             ce = plan_search.label(trial.get('linear_ce'))
             rate = f"{trial['tokens_per_second']:,.1f}" if trial['status'] == 'passed' else trial['status']
             marker = '*' if trial.get('selected') else ' '
-            print(f"{marker} {name:<14} {ce:<14} {len(trial['gpus']):>4}  {trial['trial_global_batch_size']:>12}  {rate:>8}")
+            paths = trial.get('varlen') or {}
+            kernels = '/'.join(paths.get(k, {}).get('backend', '-') for k in ('attention', 'gdn'))
+            print(f"{marker} {name:<14} {ce:<14} {len(trial['gpus']):>4}  {trial['trial_global_batch_size']:>10}  "
+                  f"{rate:>8}   {trial.get('batching', '-'):<9} {trial.get('sequences_per_batch', 0):7.2f}  "
+                  f"{trial.get('padding_ratio', 0):6.1%}   {kernels}")
             if trial.get('measured_peak_bytes'):
                 peaks = ', '.join(gib(value) for value in trial['measured_peak_bytes'])
                 print(f"  valid {trial['trial_effective_tokens']:,} | supervised "

@@ -46,7 +46,7 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--loss-backend` / `--logit-chunk-size` | `auto` | `throughput` compares standard and chunked CE. Pin a backend or a chunk size to narrow the search. |
 | `--compare-fused` | Off | With `--goal throughput`, add Liger fused CE to the synthetic trials when its optional dependencies are installed. The recommended train command carries the measured winner. |
 | `--batch-size N` | `1` per GPU | Set examples per batch per device. |
-| `--packing {off,bfd}` | `off` | Opt in to Best-Fit Decreasing sequence packing. `bfd` requires `--token-budget`; a budget without `bfd` plans padded token batches. |
+| `--packing {off,bucket,bfd}` | Automatic | Throughput can compare bucketing and packing on prepared lengths. Both `bucket` and `bfd` require `--token-budget`. [Grouping rules](variable-length.md) |
 | `--token-budget N` | Unset | Set decoder tokens per microbatch and choose its example count automatically. |
 | `--token-budget-scope {rank,global}` | `rank` | `global` divides the requested budget by data-parallel ranks and gradient accumulation. |
 | `--packing-shuffle` / `--no-packing-shuffle` | On | Control seeded per-epoch repacking and bin shuffling. |
@@ -90,7 +90,7 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--logit-chunk-size N` | `auto` | Up to 256 supervised positions per projection, or 128 with MTP. Available with `auto` and `chunked`. |
 | `--attention-backend` | `auto` (SDPA on CUDA) | `--attention-backend eager` uses the reference full-attention path. See [CUDA training kernels](../attention.md) for DeltaNet kernel checks. |
 | `--batch-size` | `1` per GPU | `--batch-size 2` processes two windows at a time per GPU. |
-| `--packing {off,bfd}` | `off` | Opt in to Best-Fit Decreasing sequence packing. CPT/SFT keep samples isolated by default; `bfd` requires `--token-budget`. |
+| `--packing {off,bucket,bfd}` | Automatic | New runs with only a budget use buckets. Both `bucket` and `bfd` require `--token-budget`. [Grouping rules](variable-length.md) |
 | `--token-budget N` | Unset | Choose each microbatch's example count from decoder-token lengths. Without `bfd`, use padded token-budget batches. |
 | `--token-budget-scope {rank,global}` | `rank` | `global` treats the budget as one optimizer step and divides it by data-parallel ranks and gradient accumulation. |
 | `--packing-shuffle` / `--no-packing-shuffle` | On | Control seeded per-epoch repacking and bin shuffling. Resume inherits the recorded policy when omitted. |

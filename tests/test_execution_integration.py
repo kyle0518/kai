@@ -83,10 +83,12 @@ def test_packed_checkpoint_source_changes_are_atomic():
     c = data_cache_compat
     sources = {**c.INTEGRATED_EXECUTION, **{k: v for k, v in c.ENGINE_SPLIT.items() if k != 'rl.py'}}
     sources['varlen_gdn.py'] = c.PACKED_CONV_PROBE['varlen_gdn.py'][1]
+    sources.update({name: pair[1] for name, pair in c.LENGTH_BUCKETS.items()})
     signature = dict(stage='sft', batching={'seed': 42}, data='fixed',
                      packed_execution=dict(full_attention='segmented-sdpa', gated_delta_net='segmented-stock-forward'),
                      source_sha256=sources)
-    previous = dict(signature, source_sha256={**sources, 'varlen_gdn.py': c.INTEGRATED_EXECUTION['varlen_gdn.py']})
+    previous = dict(signature, source_sha256={**sources, **{k: v[0] for k, v in c.LENGTH_BUCKETS.items()},
+                                               'varlen_gdn.py': c.INTEGRATED_EXECUTION['varlen_gdn.py']})
     assert c.pre_cpt_tokens_match(previous, signature)
     assert not c.pre_cpt_tokens_match(previous, dict(signature, data='changed'))
     native = dict(signature['packed_execution'], gated_delta_net='native-varlen')

@@ -6,7 +6,7 @@ import random
 from .. import token_batching
 
 
-def workload(args, *, world, accumulation, microbatches, prepared=None):
+def workload(args, *, world, accumulation, microbatches, prepared=None, matched=False):
     policy = token_batching.policy_from_args(
         SimpleNamespace(**{**vars(args), 'gradient_accumulation': accumulation}), world)
     length = args.max_length
@@ -19,6 +19,10 @@ def workload(args, *, world, accumulation, microbatches, prepared=None):
         lengths, supervised = prepared
     if not lengths:
         raise ValueError('No training examples available for layout trials')
+    if matched:
+        # Measure every sampled row once, regardless of how many bins it takes.
+        cap = len(lengths)
+        microbatches = (cap + world - 1) // world
     if policy:
         dataset = SimpleNamespace(example_lengths=lambda: lengths, supervised_lengths=lambda: supervised)
         # Resolve the local budget with the real accumulation first. Only
@@ -33,14 +37,19 @@ def workload(args, *, world, accumulation, microbatches, prepared=None):
         size = args.batch_size
         bins = [order[i:i+size] for i in range(0, min(len(order), cap * size), size)]
         ranks = [bins[r::world] for r in range(world)]
-    # Use a stable example id for the synthetic token generator even if a
-    # different rank executes the sample. No dataset indices leave the planner.
-    ids = {index: pos for pos, index in enumerate(i for b in bins for i in b)}
+    # Matched indices refer only to positions in the private sample. Give
+    # each row identical token IDs even when its batch and rank change.
+    ids = {i: i for i in range(len(lengths))} if matched else {
+        index: pos for pos, index in enumerate(i for b in bins for i in b)}
     shapes = [[[[ids[i], lengths[i], supervised[i]] for i in b] for b in rank] for rank in ranks]
+    physical = sum(len(b) * max(lengths[i] - 1 for i in b) for b in bins)
+    valid = sum(lengths[i] - 1 for i in ids)
     return dict(kind='prepared-lengths' if prepared else 'fixed-synthetic',
+                microbatches=len(bins), sequences_per_batch=len(ids) / len(bins),
+                padding_ratio=0.0 if policy and policy.packing else 1 - valid / physical,
                 packing='bfd' if policy and policy.packing else 'off',
                 token_budget=policy.token_budget if policy else None, ranks=shapes,
-                examples=len(ids), effective_tokens=sum(lengths[i] - 1 for i in ids),
+                examples=len(ids), effective_tokens=valid,
                 supervised_tokens=sum(supervised[i] for i in ids))
 
 

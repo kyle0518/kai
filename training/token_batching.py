@@ -2,8 +2,9 @@
 
 The legacy trainer shuffles example indices and slices fixed-size batches.  The
 optional token planner keeps that path untouched, but plans complete optimizer
-steps from token lengths before reading any tokens.  Packed plans use BFD bins;
-unpacked token plans use the same bins as length-bucketed padded microbatches.
+steps from lengths before reading any tokens. Packed plans use BFD. Padded
+length buckets bound the physical rectangle. Explicit off with a budget
+retains the legacy padded BFD order for resume.
 """
 from __future__ import annotations
 
@@ -27,18 +28,22 @@ class TokenBatching:
     shuffle: bool
     seed: int
     accumulation: int
+    bucket: bool = False
 
     @property
     def enabled(self):
         return True
 
     def record(self):
-        return dict(mode='packed' if self.packing else 'padded-tokens',
+        result = dict(mode='packed' if self.packing else 'padded-tokens',
                     token_budget=self.token_budget, requested_token_budget=self.requested_token_budget,
                     token_budget_scope=self.scope,
                     shuffle=self.shuffle, seed=self.seed,
                     gradient_accumulation=self.accumulation,
                     automatic_microbatch_size=True)
+        if self.bucket:
+            result['grouping'] = 'length-v1'
+        return result
 
 
 @dataclass(frozen=True)
@@ -119,14 +124,14 @@ class EpochPlan:
 
 def policy_from_args(args, world):
     """Resolve the optional token policy; ``None`` selects the legacy path."""
-    packing = getattr(args, 'packing', 'off') or 'off'
     budget = getattr(args, 'token_budget', None)
-    if packing not in ('off', 'bfd'):
-        raise ValueError('--packing must be off or bfd')
-    if packing != 'bfd' and budget is None:
+    packing = getattr(args, 'packing', None) or ('bucket' if budget is not None else 'off')
+    if packing not in ('off', 'bucket', 'bfd'):
+        raise ValueError('--packing must be off, bucket or bfd')
+    if packing == 'off' and budget is None:
         return None
     if budget is None:
-        raise ValueError('--packing bfd requires --token-budget')
+        raise ValueError(f'--packing {packing} requires --token-budget')
     if type(budget) is not int or budget < 1:
         raise ValueError('--token-budget must be a positive integer')
     scope = getattr(args, 'token_budget_scope', 'rank') or 'rank'
@@ -142,7 +147,8 @@ def policy_from_args(args, world):
     else:
         local = budget
     shuffle = getattr(args, 'packing_shuffle', True)
-    return TokenBatching(packing=packing == 'bfd', token_budget=local, requested_token_budget=budget,
+    return TokenBatching(packing=packing == 'bfd', bucket=packing == 'bucket',
+                         token_budget=local, requested_token_budget=budget,
                          scope=scope, shuffle=True if shuffle is None else bool(shuffle),
                          seed=getattr(args, 'seed', 42), accumulation=accumulation)
 
@@ -198,6 +204,27 @@ def supervised_lengths(dataset, *, compact=False):
     return tuple(values)
 
 
+def length_buckets(lengths, budget, *, seed=0, shuffle=False):
+    """Sort once, then fill contiguous padded rectangles without splitting rows."""
+    if budget < 1:
+        raise ValueError('Token budget must be positive')
+    order = list(range(len(lengths)))
+    if shuffle:
+        random.Random(seed).shuffle(order)
+    order.sort(key=lengths.__getitem__, reverse=True)
+    offsets = array(unsigned_typecode(len(order)), [0])
+    start = 0
+    for pos, index in enumerate(order):
+        width = lengths[order[start]]
+        # Avoid filling a long row with extremely short tails even if space remains.
+        if pos > start and ((pos - start + 1) * width > budget or 2 * lengths[index] < width):
+            offsets.append(pos)
+            start = pos
+    if order:
+        offsets.append(len(order))
+    return CompactBins(UIntVector(order), UIntVector._from_array(offsets))
+
+
 def build_epoch_plan(dataset, policy, *, world, epoch):
     """Plan one epoch from lengths only, with deterministic per-epoch repacking."""
     if type(world) is not int or world < 1:
@@ -215,8 +242,8 @@ def build_epoch_plan(dataset, policy, *, world, epoch):
     if any(count > length for count, length in zip(supervised, lengths, strict=True)):
         raise ValueError('Supervised lengths must be between zero and decoder length')
     seed = policy.seed + epoch
-    bins = pack_indices_compact(lengths, policy.token_budget, seed=seed,
-                                shuffle=policy.shuffle)
+    group_rows = length_buckets if policy.bucket else pack_indices_compact
+    bins = group_rows(lengths, policy.token_budget, seed=seed, shuffle=policy.shuffle)
     if policy.shuffle and len(bins) > 1:
         # Shuffling bin positions is identical to shuffling the bin objects,
         # while letting CompactBins rebuild its CSR arrays without retaining a
@@ -237,7 +264,8 @@ def build_epoch_plan(dataset, policy, *, world, epoch):
         for bin_ in chunk:
             valid = sum(lengths[index] for index in bin_)
             targets = sum(supervised[index] for index in bin_)
-            costs.append((valid + targets, valid, targets))
+            physical = len(bin_) * lengths[bin_[0]] if policy.bucket else valid
+            costs.append((physical + targets, valid, targets))
 
         # Largest attention/supervision workload first, then stable chunk position.
         order = sorted(range(len(chunk)), key=lambda pos: (-costs[pos][0], -costs[pos][1],

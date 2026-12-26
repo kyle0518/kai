@@ -1,7 +1,8 @@
 """Estimate training-update time from prepared examples and measured throughput."""
 from array import array
 from collections.abc import Callable
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
+from copy import copy
 from dataclasses import dataclass
 from itertools import islice, repeat
 import json
@@ -68,7 +69,16 @@ def prepared_targets(args, revision):
             cached = cpt_tokens.load(options, stack, folder, tokenizer)
             if cached is not None:
                 _, rows, _ = cached
-                targets = Targets(len(rows), rows.supervised, lambda i: len(rows[i].target))
+                # Derive supervision directly from the document offsets. Avoid
+                # reading the mapped token payload for every training window.
+                stride = rows.limit - 1
+                counts = array('I')
+                for left, right in zip(rows.offsets, islice(rows.offsets, 1, None)):
+                    full, tail = divmod(right - left + 1, stride)
+                    counts.extend(repeat(stride, full))
+                    if tail:
+                        counts.append(tail)
+                targets = _array_targets(counts)
             else:
                 targets = _read_cpt_counts(folder, tokenizer, args.max_length)
         else:
@@ -109,23 +119,36 @@ def report(args, revision, benchmark):
         return dict(base, status='unavailable', reason=f'Prepared train.jsonl was not found in {folder}.')
     rows = []
     try:
-        with prepared_targets(args, revision) as data:
+        cached = getattr(args, '_kai_batching_lengths_cache', {}).get((revision, getattr(args, 'max_length', None)))
+        source = nullcontext(_array_targets(cached[1])) if cached else prepared_targets(args, revision)
+        with source as data:
             budgets = {}
             for trial in trials:
                 mode = trial['mode']
                 item = dict(mode=mode, mp_pipeline=trial['mp_pipeline'], gpus=trial['gpus'],
                             trial_status=trial['status'], linear_ce=trial.get('linear_ce'),
-                            selected=trial.get('selected', False),
+                            selected=trial.get('selected', False), batching=trial.get('batching'),
                             gradient_accumulation=trial.get('gradient_accumulation', accumulation))
                 if trial['status'] == 'passed':
                     rate = trial['tokens_per_second']
                     workers = len(trial['gpus']) if mode in ('ddp', 'fsdp2') else 1
-                    group_size = workers * args.batch_size * item['gradient_accumulation']
-                    item['global_batch_size'] = group_size
-                    if group_size not in budgets:
-                        budgets[group_size] = update_budget(data, epochs=epochs, step_cap=cap,
-                                                            group_size=group_size, seed=seed)
-                    updates, tokens = budgets[group_size]
+                    if trial.get('token_budget'):
+                        from .planning.batching import batching_policy, batching_update_budget
+
+                        options = copy(args)
+                        options.packing = trial['batching']
+                        options.token_budget = trial['token_budget']
+                        policy = batching_policy(options, world=workers, accumulation=item['gradient_accumulation'])
+                        key = workers, policy
+                        if key not in budgets:
+                            budgets[key] = batching_update_budget(options, revision, policy, world=workers)
+                    else:
+                        key = workers * trial.get('batch_size', args.batch_size) * item['gradient_accumulation']
+                        item['global_batch_size'] = key
+                        if key not in budgets:
+                            budgets[key] = update_budget(data, epochs=epochs, step_cap=cap,
+                                                         group_size=key, seed=seed)
+                    updates, tokens = budgets[key]
                     seconds = tokens / rate
                     if math.isfinite(seconds) and seconds > 0:
                         item.update(tokens_per_second=rate, updates=updates, supervised_tokens=tokens,

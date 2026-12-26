@@ -1,5 +1,5 @@
 """Exercise the checkout entry point from a separate working directory, including mounted paths."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 from importlib.util import find_spec
@@ -549,6 +549,7 @@ class EntryTests(unittest.TestCase):
             return {}, {}
 
         torch = SimpleNamespace(__version__='fixture', version=SimpleNamespace(cuda='13.0'),
+                                autograd=SimpleNamespace(set_multithreading_enabled=nullcontext),
                                 cuda=SimpleNamespace(is_available=lambda: True, device_count=lambda: 2,
                                                      mem_get_info=memory, get_device_capability=lambda _: (7, 5),
                                                      get_device_name=lambda _: 'fixture GPU'),

@@ -1,4 +1,6 @@
 """Read prepared lengths and estimate tokens and updates under the actual batching policy."""
+from array import array
+from collections import Counter
 from copy import copy
 from types import SimpleNamespace
 
@@ -34,15 +36,31 @@ def batching_lengths(args, revision, *, max_length=None):
         examples = read_split(folder / 'train.jsonl', tokenizer, length)
         if not examples:
             raise ValueError('The training split has no supervised tokens')
-        result = tuple(example.length for example in examples), tuple(len(example.target) for example in examples)
+        result = array('I', (e.length for e in examples)), array('I', (len(e.target) for e in examples))
     else:
         options = copy(args)
         options.max_length = length
         with plan_eta.prepared_targets(options, revision) as targets:
-            supervised = tuple(targets.count_at(index) for index in range(targets.examples))
-            result = tuple(value + 1 for value in supervised), supervised
+            supervised = array('I', (targets.count_at(index) for index in range(targets.examples)))
+            result = array('I', (value + 1 for value in supervised)), supervised
     cache[key] = result
     return result
+
+
+def bucket_row_limit(args, revision, length, budget):
+    """Upper bound the number of separate GDN states in a padded rectangle."""
+    if not plan_eta.has_training_file(args):
+        return budget
+    try:
+        lengths, _ = batching_lengths(args, revision, max_length=length)
+    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return budget
+    counts = Counter(lengths)
+    rows, bound = 0, 1
+    for width in sorted(counts):
+        rows += counts[width]
+        bound = max(bound, min(rows, budget // (width - 1)))
+    return bound
 
 
 def batching_update_budget(args, revision, policy, *, world):
@@ -51,15 +69,23 @@ def batching_update_budget(args, revision, policy, *, world):
 
     lengths, supervised = batching_lengths(args, revision)
     dataset = SimpleNamespace(example_lengths=lambda: lengths, supervised_lengths=lambda: supervised)
-    first = build_epoch_plan(dataset, policy, world=world, epoch=0)
-    steps_per_epoch = len(first)
+    # A whole update covers consecutive bins regardless of rank assignment.
+    # Reuse counts across CE, placement and replica counts for complete epochs.
+    counts = getattr(args, '_kai_bin_counts', {})
+    key = policy.packing, policy.bucket, policy.token_budget
+    first = None
+    if key not in counts:
+        first = build_epoch_plan(dataset, policy, world=world, epoch=0)
+        counts[key] = len(first.bins)
+    size = world * policy.accumulation
+    steps_per_epoch = (counts[key] + size - 1) // size
     epochs = getattr(args, 'epochs', 1)
     cap = getattr(args, 'max_steps', None)
     updates = min(epochs * steps_per_epoch, cap) if cap is not None else epochs * steps_per_epoch
     full, partial = divmod(updates, steps_per_epoch)
     tokens = full * sum(supervised)
     if partial:
-        plan = build_epoch_plan(dataset, policy, world=world, epoch=full)
+        plan = first if full == 0 and first is not None else build_epoch_plan(dataset, policy, world=world, epoch=full)
         tokens += sum(sum(plan.supervised[index] for index in plan.group_indices(group))
                       for group in range(partial))
     return updates, tokens
@@ -75,7 +101,10 @@ def batching_metrics(args, revision, policy, *, world, accumulation):
         lengths, supervised = batching_lengths(args, revision)
         dataset = SimpleNamespace(example_lengths=lambda: lengths, supervised_lengths=lambda: supervised)
         epoch = build_epoch_plan(dataset, policy, world=world, epoch=0)
+        if hasattr(args, '_kai_bin_counts'):
+            args._kai_bin_counts[policy.packing, policy.bucket, policy.token_budget] = len(epoch.bins)
         return dict(epoch_metrics(epoch), epoch=0, examples=len(lengths),
+                    sequences_per_batch=len(lengths) / len(epoch.bins),
                     optimizer_steps=len(epoch), world=world,
                     gradient_accumulation=accumulation)
     except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:

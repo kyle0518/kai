@@ -1,11 +1,10 @@
 """Recommend one CUDA layout for a fresh full CPT/SFT run."""
 import argparse
 from copy import copy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import gc
 from itertools import permutations
 import json
-import math
 import os
 from pathlib import Path
 
@@ -17,8 +16,10 @@ from kai_model.architecture_config import public_architecture
 from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
 from .plan_memory import GIB, Shape, estimate, fsdp_state
 from .progress_style import CommandProgress
-from .planning import choices as plan_choices
-from .planning.batching import batching_lengths, batching_metrics, batching_policy, batching_update_budget
+from .planning import batch_search, choices as plan_choices
+from .planning.batching import (
+    batching_lengths, batching_metrics, batching_policy, batching_update_budget, bucket_row_limit,
+)
 from .planning.commands import command, next_child, unused_output
 from .planning.display import gib, print_details, print_other_options, print_report, print_training_time
 from .planning.hardware import (
@@ -48,8 +49,11 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
         muon_compute_dtype = ('bf16' if caps.bf16 else 'fp32') if uses_muon else None
         profile = (budget.get('fp32_muon') or budget) if muon_compute_dtype == 'fp32' else budget
         layout_batch_size, layout_max_length = batch_size, max_length
+        envelope = {}
         if token_memory_shape is not None:
-            layout_batch_size, layout_max_length = token_memory_shape(mode, cards)
+            layout_batch_size, layout_max_length, *rows = token_memory_shape(mode, cards)
+            if rows:
+                envelope['padded_rows'] = rows[0]
         if mode == 'fsdp2':
             state = fsdp_state(budget['shapes'], len(cards), optimizer, muon_masks=budget.get('muon_masks'),
                                optimizer_methods=budget.get('optimizer_methods'), muon_compute_dtype=muon_compute_dtype)
@@ -69,7 +73,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                 yield Layout(mode, cards, estimate(shape, states, mode=mode, cut=profile['cut'],
                                                    batch_size=layout_batch_size, max_length=layout_max_length,
                                                    mixed_precision=mixed, mp_pipeline=pipelined, mtp_depth=mtp_depth,
-                                                   linear_ce=budget.get('linear_ce')),
+                                                   linear_ce=budget.get('linear_ce'), **envelope),
                              mixed, enabled, pipelined, muon_compute_dtype, budget.get('linear_ce'))
 
     def usable(card):
@@ -224,6 +228,8 @@ def report(args, torch, *, progress=None):
         return result
     args = copy(args)
     args._global_units = plan_search.global_units(args, cards)
+    args._kai_batching_lengths_cache = {}
+    args._kai_bin_counts = {}
     if args.parallelism is not None:
         required = args.nproc or 2
         if len(cards) < required:
@@ -277,7 +283,16 @@ def report(args, torch, *, progress=None):
     planning_goal = 'throughput' if args.parallelism == 'ddp' else args.goal
     memory_shapes = {}
 
-    def candidates_at(length, batch=args.batch_size):
+    def candidates_at(length, batch=None):
+        choices = batch_search.strategies(args, length, revision) if batch is None else ()
+        for batches in choices or (None,):
+            options = batches.options(args) if batches else args
+            for item in for_strategy(options, length, batch or options.batch_size):
+                if batches:
+                    item = replace(item, layout=replace(item.layout, batches=batches))
+                yield item
+
+    def for_strategy(args, length, batch):
         token_batching = args.packing == 'bfd' or args.token_budget is not None
 
         def token_shape(mode, layout_cards):
@@ -285,7 +300,10 @@ def report(args, torch, *, progress=None):
             accumulation = (max(1, args._global_units // replicas) if args._global_units else
                             args.gradient_accumulation or plan_eta.TRAIN_ACCUMULATION)
             policy = batching_policy(args, world=replicas, accumulation=accumulation)
-            key = (length, policy.token_budget, policy.packing)
+            key = (length, policy.token_budget, policy.packing, policy.bucket)
+            if policy.bucket and key not in memory_shapes:
+                rows = bucket_row_limit(args, revision, length, policy.token_budget)
+                memory_shapes[key] = (1, max(length, policy.token_budget), rows)
             if key not in memory_shapes:
                 memory_shapes[key] = batching_memory_shape(
                     length, policy.token_budget, packing=policy.packing,
@@ -295,7 +313,7 @@ def report(args, torch, *, progress=None):
         # CE policy search is layout-independent. Use the largest local-token
         # envelope (single rank) so global budgets remain conservative there,
         # while each actual layout gets its exact world-resolved shape below.
-        policy_batch, policy_length = (token_shape('single', ()) if token_batching else (batch, length))
+        policy_batch, policy_length = (token_shape('single', ())[:2] if token_batching else (batch, length))
         for kind in allowed:
             if kind not in budgets:
                 continue
@@ -336,7 +354,8 @@ def report(args, torch, *, progress=None):
     layout = best.layout if best else None
     if args.goal == 'throughput' and winner_or_closest:
         result['ce_candidates'] = [
-            dict(mode=x.mode, mp_pipeline=x.mp_pipeline, linear_ce=x.linear_ce, gpus=[g.index for g in x.cards],
+            dict(mode=x.mode, mp_pipeline=x.mp_pipeline, linear_ce=x.linear_ce,
+                 batching=x.batches.label if x.batches else None, gpus=[g.index for g in x.cards],
                  mixed_precision=x.mixed_precision, tf32=x.tf32, required_bytes=[p.required for p in x.peaks],
                  spare_bytes=x.spare, status='eligible' if x.spare >= 0 else 'insufficient_vram')
             for x in plan_search.representatives(candidates, winner_or_closest.layout, args.goal)]
@@ -397,10 +416,13 @@ def report(args, torch, *, progress=None):
     result['notes'].append('Shape-based VRAM estimate, not a CUDA measurement. Includes full-length training '
                            'backward (including logits/loss), optimizer update and extra safety margin. '
                            'Model/data access and runtime errors unrelated to VRAM are not checked.')
-    if args.packing == 'bfd' or args.token_budget is not None:
-        result['notes'].append('Token-batching VRAM uses prepared BFD-bin dimensions when available and a worst-case '
-                               'physical-token envelope otherwise. Timed updates use the selected token policy.')
+    if layout and layout.batches:
+        result['notes'].append('Throughput trials use the same length-stratified sample. '
+                               'Shortlisted placements use their measured CE when it fits.')
+    elif args.token_budget is not None and args.packing is None:
+        args.packing = 'bucket'
     comparison = None
+    chosen = {}
     if layout is not None:
         if progress is not None:
             progress.finish('Found a layout with enough estimated VRAM.')
@@ -421,20 +443,23 @@ def report(args, torch, *, progress=None):
             if layout is None:
                 result.pop('linear_ce', None)
                 result['reason'] = 'None of the tested layouts completed the synthetic training trial.'
+    if layout is not None and layout.batches:
+        args = layout.batches.options(args)
+        result['batch_size'] = args.batch_size
     if layout is not None and (args.goal == 'throughput' or args._global_units):
-        args.gradient_accumulation = plan_search.accumulation(args, layout)
+        args.gradient_accumulation = chosen.get('gradient_accumulation', plan_search.accumulation(args, layout))
         result.update(gradient_accumulation=args.gradient_accumulation,
                       global_batch_size=args.batch_size * layout.replicas * args.gradient_accumulation)
         if layout.linear_ce:
             result['linear_ce'] = layout.linear_ce
         if comparison:
-            winner = next(r for r in comparison['runs'] if r.get('selected'))
-            result['tokens_per_second'] = winner['tokens_per_second']
-            result['trial_global_batch_size'] = winner['trial_global_batch_size']
+            result['tokens_per_second'] = chosen['tokens_per_second']
+            result['trial_global_batch_size'] = chosen['trial_global_batch_size']
     if layout is not None:
-        accumulation = plan_search.accumulation(args, layout)
+        accumulation = args.gradient_accumulation or plan_search.accumulation(args, layout)
         policy = batching_policy(args, world=layout.replicas, accumulation=accumulation)
         if policy is not None:
+            result.pop('global_batch_size', None)
             result['batching'] = policy.record()
             metrics = batching_metrics(args, revision, policy, world=layout.replicas,
                                        accumulation=accumulation)
@@ -445,26 +470,6 @@ def report(args, torch, *, progress=None):
         if progress is not None and progress.stages >= 5:
             progress.stage(*eta_stage, 'Counting the prepared training tokens')
         result['training_time'] = plan_eta.report(args, revision, comparison)
-        if (args.packing == 'bfd' or args.token_budget is not None) and result['training_time']['status'] == 'estimated':
-            try:
-                budgets = {}
-                for item in result['training_time']['layouts']:
-                    if item['trial_status'] != 'passed':
-                        continue
-                    workers = len(item['gpus']) if item['mode'] in ('ddp', 'fsdp2') else 1
-                    local_accumulation = (args._global_units // workers if args._global_units else accumulation)
-                    if workers not in budgets:
-                        budgets[workers] = batching_update_budget(
-                            args, revision, batching_policy(args, world=workers, accumulation=local_accumulation),
-                            world=workers)
-                    updates, tokens = budgets[workers]
-                    seconds = tokens / item['tokens_per_second']
-                    if math.isfinite(seconds) and seconds > 0:
-                        item.update(updates=updates, supervised_tokens=tokens,
-                                    estimated_training_seconds=seconds)
-            except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
-                result['training_time'].update(status='unavailable', reason=str(error))
-                result['training_time'].pop('layouts', None)
         if progress is not None and progress.stages >= 5:
             estimated = result['training_time']['status'] == 'estimated'
             progress.finish('Estimated time from measured throughput.' if estimated else 'No time estimate available.',
@@ -566,8 +571,8 @@ def main(argv=None):
                         help='include Liger fused CE in throughput trials when Doctor-compatible dependencies are installed')
     parser.add_argument('--max-length', type=int, metavar='N',
                         help='fixed context length; omit to try 2048 and shorter windows as needed')
-    parser.add_argument('--batch-size', type=int, default=1, metavar='N',
-                        help='examples per batch per device (default: 1)')
+    parser.add_argument('--batch-size', type=int, metavar='N',
+                        help='fix examples per device (default: 1). Throughput can tune it using prepared lengths')
     add_token_batching_options(parser)
     execution.add_options(parser, runtime=True)
     parser.add_argument('--benchmark-cache', type=Path, metavar='DIR',
@@ -608,6 +613,9 @@ def main(argv=None):
     display.add_argument('--details', action='store_true', help='show per-GPU estimates and notes after the summary')
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
+    args._fixed_batch = args.batch_size is not None
+    if not args._fixed_batch:
+        args.batch_size = 1
     if args.validation_tokens is not None and args.validation_config is None:
         parser.error('--validation-tokens requires --validation-config')
     check_token_batching_args(parser, args)
