@@ -15,6 +15,7 @@ import math
 import os
 from pathlib import Path
 import re
+import statistics
 import tempfile
 import time
 from typing import Any, Callable, Mapping
@@ -296,7 +297,7 @@ def validate_measurement(measurement: Mapping[str, Any], *, now: float | None = 
         raise InvalidMeasurement('peak_method is required')
     # Effective/supervised counts are per optimizer step, as in plan_benchmark.
     # The aggregate throughput is always derived, never trusted from a caller.
-    step = sorted(steps)[len(steps) // 2] / 2 if len(steps) % 2 == 0 else sorted(steps)[len(steps) // 2]
+    step = statistics.median(steps)
     if not math.isfinite(step) or step <= 0:
         raise InvalidMeasurement('invalid median step time')
     value['median_step_seconds'] = step

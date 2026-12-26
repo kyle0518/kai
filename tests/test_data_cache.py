@@ -328,7 +328,8 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(compat.VARIABLE_LENGTH_LEGACY['train.py'][0], compat.UNIFIED_CE['train.py'][1])
         self.assertEqual(compat.MULTI_DATASET_VALIDATION['train.py'][0],
                          compat.VARIABLE_LENGTH_LEGACY['train.py'][1])
-        current_hash = compat.MULTI_DATASET_VALIDATION['train.py'][1]
+        self.assertEqual(compat.PRE_EXECUTION['train.py'], compat.MULTI_DATASET_VALIDATION['train.py'][1])
+        current_hash = compat.INTEGRATED_EXECUTION['train.py']
         self.assertEqual(compat.CLI_CLEANUP['train.py'][1], prior_lora)
         self.assertEqual(current_hash, file_hash(root / 'training/train.py'))
         self.assertEqual(compat.VALIDATION_SAMPLING['train.py'][1], prior)
@@ -385,6 +386,8 @@ class CacheTests(unittest.TestCase):
         paths = {name: root / ('kai_model' if name in ('projection.py', 'forward.py', 'mtp.py') else 'training') / name
                  for name in compat.MULTI_DATASET_VALIDATION_PRE_MERGE}
         current_sources = {name: file_hash(path) for name, path in paths.items()}
+        self.assertEqual(current_sources['train.py'], compat.INTEGRATED_EXECUTION['train.py'])
+        current_sources['train.py'] = compat.PRE_EXECUTION['train.py']
         self.assertEqual(current_sources,
                          {name: pair[1] for name, pair in compat.MULTI_DATASET_VALIDATION_PRE_MERGE.items()})
         current_sources['validation_sampling.py'] = file_hash(root / 'training/validation_sampling.py')

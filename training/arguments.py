@@ -139,6 +139,7 @@ def resolve_attention_backend(device, requested='auto'):
 
 def check_attention_options(parser, args):
     check_compile_workers(parser, args)
+    args._explicit_attention = args.attention_backend != 'auto'
     args.attention_backend = resolve_attention_backend(args.device, args.attention_backend)
     if args.require_gdn_kernels and args.device != 'cuda':
         parser.error('--require-gdn-kernels requires CUDA')

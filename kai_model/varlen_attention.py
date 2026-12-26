@@ -444,6 +444,10 @@ def _read_ranges(cu, total, maximum):
 def _validated_ranges(cu, total, maximum):
     """Validate once per immutable tensor version, avoiding per-layer CUDA sync."""
     identity = id(cu)
+    if isinstance(cu, torch.Tensor) and cu.is_inference():
+        # Inference tensors do not expose mutation counters. Never reuse
+        # unversioned boundaries after an in-place validation batch update.
+        return _read_ranges(cu, total, maximum)
     key = _cache_key(cu, total, maximum)
     cached = _BOUNDARY_CACHE.get(identity)
     if cached is not None and cached[0]() is cu and cached[1] == key:
@@ -518,7 +522,11 @@ def attention_packed(module, q, k, v, *, cu_seqlens, max_seqlen, dropout):
     scaling = float(scaling)
     training = bool(getattr(module, 'training', False))
     effective_dropout = dropout if training else 0.0
-    report = _inspect(module, q.device, q.dtype, training=training, dropout=effective_dropout)
+    report = getattr(module, '_kai_attention_probe', None)
+    if (report is None or str(q.device) != report.device or str(q.dtype).removeprefix('torch.') != report.dtype
+            or training and not report.training or effective_dropout and not report.dropout_checked
+            or getattr(module, 'kai_varlen_attention_backend', None) != 'native'):
+        report = _inspect(module, q.device, q.dtype, training=training, dropout=effective_dropout)
     if report.required and not report.native_available:
         raise RuntimeError(f'Native packed attention is required but unavailable: {report.reason}')
     if report.native_available:

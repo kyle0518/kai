@@ -160,6 +160,8 @@ class LegacyVariableLengthResumeTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         current_sources = {name: pair[1] for name, pair in pairs.items()}
         current_sources.update({name: pair[1] for name, pair in validation_pairs.items()})
+        current_sources.update({name: data_cache_compat.INTEGRATED_EXECUTION[name]
+                                for name in ('train.py', 'update_stream.py', 'prefetch.py')})
         for name, current_hash in current_sources.items():
             directory = 'kai_model' if name in ('forward.py', 'projection.py', 'mtp.py') else 'training'
             self.assertEqual(sha256((root / directory / name).read_bytes()).hexdigest(), current_hash, name)

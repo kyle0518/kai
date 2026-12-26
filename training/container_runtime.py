@@ -62,10 +62,12 @@ def doctor(argv):
 
     p = argparse.ArgumentParser(prog='kai doctor', description='Check the actual training Python and visible GPUs.')
     add_gdn_options(p)
+    add_token_batching_options(p)
+    from . import execution
+    execution.add_options(p)
     loss_config.add_options(p)
     p.add_argument('--check-ce', action='store_true',
                    help='check standard/chunked CE numerical parity and probe Liger fused CE when available')
-    add_token_batching_options(p)
     add_loop_option(p, help='also probe the Loop gate and its configured schedule')
     add_loop_layers_option(p, allow_lora=False)
     p.add_argument('--model', default=qwen.MODEL_ID,
@@ -74,6 +76,7 @@ def doctor(argv):
     args = p.parse_args(argv)
     check_loop_layers(p, args)
     check_token_batching_args(p, args)
+    execution.check(p, args)
     check_python(p)
     check_compile_workers(p, args)
     loss_config.check_args(p, args)
@@ -160,6 +163,10 @@ def check_environment(args, progress):
             print(f'{label}: prepared {compile_report.prepared} Triton autotune candidates '
                   f'with up to {compile_report.workers} CPU workers.', flush=True)
         acceleration.report_gdn(dispatch)
+        if getattr(args, 'packing', None) == 'bfd' or any(
+                getattr(args, name, None) for name in ('varlen_gdn', 'varlen_attention')):
+            from . import execution
+            print(f'{label}: packed {execution.describe(execution.doctor_probe(args, device, dtype))}', flush=True)
         if getattr(args, 'check_ce', False):
             from kai_model import ce
 

@@ -9,6 +9,7 @@ STAGES = ('cpt', 'sft', 'rl', 'qat')
 COMMANDS = {
     'setup': 'install pinned training dependencies without replacing the installed PyTorch',
     'doctor': 'check imports, CUDA visibility, memory, backward and optional CE parity',
+    'verify': 'compare loss, gradients, GPU memory and throughput on matched training updates',
     'plan': 'recommend a GPU layout before starting full CPT or SFT',
     'clean': 'clean your TXT folder: clean --input TXT_DIR --output JSONL',
     'prepare': 'prepare or verify a split: prepare {cpt,sft,rl,qat} [options]',
@@ -156,6 +157,9 @@ def main(argv=None, *, started=None):
     if command in ('setup', 'doctor'):
         from . import container_runtime
         return getattr(container_runtime, command)(tail)
+    if command == 'verify':
+        from . import verify
+        return verify.main(tail)
     if command == 'plan':
         from . import plan_training
         return plan_training.main(tail)
