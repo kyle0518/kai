@@ -306,6 +306,26 @@ class TokenBatchingResumeTests(unittest.TestCase):
         self.assertGreaterEqual(summary['batching_metrics']['padding_ratio'], 0.0)
         self.assertGreater(summary['batching_metrics']['valid_tokens'], 0)
 
+    def test_checkpoint_pins_scalable_packing_sources(self):
+        from copy import deepcopy
+        import torch
+        from training import prepare_sft
+
+        self.real_update = staticmethod(train.update)
+        output, _, _ = self.run_train('signature', '--max-steps', '1')
+        checkpoint = output / 'checkpoint.pt'
+        signature = torch.load(checkpoint, map_location='cpu', weights_only=True)['signature']
+        for name in ('variable.py', 'token_batching.py', 'plan_storage.py', 'varlen.py'):
+            with self.subTest(source=name):
+                path = Path(train.__file__).resolve().parent / name
+                if name == 'varlen.py':
+                    path = path.parents[1] / 'kai_model' / name
+                self.assertEqual(signature['source_sha256'][name], prepare_sft.file_hash(path))
+        changed = deepcopy(signature)
+        changed['source_sha256']['plan_storage.py'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'Resume mismatch'):
+            train.resume(checkpoint, changed, None, None, None)
+
     def test_bad_batch_attempt_cursor_resumes_the_same_deterministic_plan(self):
         self.real_update = staticmethod(train.update)
         first, first_summary, first_calls = self.run_train('first', '--max-steps', '1', fail_first=True)

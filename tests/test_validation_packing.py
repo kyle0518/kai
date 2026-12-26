@@ -99,11 +99,12 @@ class ValidationOnlyPackingSignatureTests(unittest.TestCase):
         self.assertNotIn('batching', self.signature)
         self.assertTrue(self.signature['validation']['config']['padding_free'])
         self.assertIn('variable.py', self.signature['source_sha256'])
+        self.assertIn('plan_storage.py', self.signature['source_sha256'])
         self.assertIn('varlen.py', self.signature['source_sha256'])
         self.assertTrue(self.signature['packed_execution'])
 
     def test_resume_rejects_changed_validation_packing_sources(self):
-        for name in ('variable.py', 'varlen.py'):
+        for name in ('variable.py', 'plan_storage.py', 'varlen.py'):
             with self.subTest(source=name):
                 changed = deepcopy(self.signature)
                 changed['source_sha256'][name] = '0' * 64

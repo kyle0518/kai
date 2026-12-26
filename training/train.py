@@ -1264,11 +1264,10 @@ def train(args, stack):
                      lr=args.learning_rate, attention_backend=hardware['attention_backend'],
                      gdn_kernel_packages=hardware.get('gdn_kernel_packages', {}))
     if batching_policy is not None:
-        from . import token_batching as batching_module
-        from . import variable
+        from . import plan_storage, token_batching as batching_module, variable
 
         signature['batching'] = batching_policy.record()
-        for module in (variable, batching_module):
+        for module in (variable, plan_storage, batching_module):
             path = Path(module.__file__)
             signature['source_sha256'][path.name] = prepare_sft.file_hash(path)
         if batching_policy.packing:
@@ -1303,10 +1302,10 @@ def train(args, stack):
                       for name, dataset in validation_datasets.items()})
         signature['source_sha256'].update(validation_source_hashes())
         if args.validation_config_obj.padding_free:
-            from . import variable
+            from . import plan_storage, variable
             from kai_model import varlen
 
-            for module in (variable, varlen):
+            for module in (variable, plan_storage, varlen):
                 path = Path(module.__file__)
                 signature['source_sha256'][path.name] = prepare_sft.file_hash(path)
             signature['packed_execution'] = varlen.describe(model)

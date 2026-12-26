@@ -377,6 +377,48 @@ class CacheTests(unittest.TestCase):
         self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, source_sha256={
             **current['source_sha256'], 'validation_sampling.py': 'unreviewed'})))
 
+    def test_scalable_packing_bridge_is_exact_and_chains(self):
+        from training import data_cache_compat as compat
+        from training.prepare_sft import file_hash
+
+        root = Path(__file__).resolve().parents[1]
+        current_sources = {
+            'train.py': compat.MULTI_DATASET_VALIDATION['train.py'][1],
+            'validation_sampling.py': compat.MULTI_DATASET_VALIDATION['validation_sampling.py'][1],
+            'variable.py': file_hash(root / 'training/variable.py'),
+            'token_batching.py': file_hash(root / 'training/token_batching.py'),
+            'plan_storage.py': file_hash(root / 'training/plan_storage.py'),
+            'varlen.py': file_hash(root / 'kai_model/varlen.py'),
+        }
+        self.assertEqual({name: current_sources[name] for name in compat.SCALABLE_PACKING},
+                         {name: pair[1] for name, pair in compat.SCALABLE_PACKING.items()})
+        current = dict(stage='cpt', data={'train': 'abc'}, batching={'mode': 'packed'},
+                       source_sha256=current_sources)
+        legacy_sources = {
+            **current_sources,
+            'train.py': compat.MULTI_DATASET_VALIDATION['train.py'][0],
+            'validation_sampling.py': compat.MULTI_DATASET_VALIDATION['validation_sampling.py'][0],
+            **{name: pair[0] for name, pair in compat.SCALABLE_PACKING.items()},
+        }
+        legacy_sources.pop('plan_storage.py')
+        legacy = dict(current, source_sha256=legacy_sources)
+        self.assertTrue(compat.pre_cpt_tokens_match(legacy, current))
+
+        # main@0eb7342 already used the new containers but predates the new pin.
+        main_sources = dict(legacy_sources)
+        main_sources.update({name: pair[1] for name, pair in compat.SCALABLE_PACKING.items()})
+        main_previous = dict(current, source_sha256=main_sources)
+        self.assertTrue(compat.pre_cpt_tokens_match(main_previous, current))
+
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            dict(legacy, data={'train': 'different'}), current))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            dict(legacy, batching={'mode': 'padded'}), current))
+        self.assertFalse(compat.pre_cpt_tokens_match(legacy, dict(current, source_sha256={
+            **current_sources, 'variable.py': 'unreviewed'})))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            dict(main_previous, source_sha256={**main_sources, 'plan_storage.py': 'unreviewed'}), current))
+
     def test_pre_merge_validation_branch_legacy_signature_bridges(self):
         from training import data_cache_compat as compat
         from training.prepare_sft import file_hash

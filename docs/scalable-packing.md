@@ -58,24 +58,14 @@ epoch_plan_cache.epoch_zero_metrics
 
 ## 簽章與相容性整合
 
-實際訓練 signature 目前只記錄 `variable.py` 與 `token_batching.py`。整合者必須在 `training/train.py` 的 batching signature 迴圈加入新模組：
-
-```python
-from . import plan_storage
-
-for module in (variable, plan_storage, batching_module):
-    path = Path(module.__file__)
-    signature['source_sha256'][path.name] = prepare_sft.file_hash(path)
-```
-
-需納入簽章/審核的檔案：
+訓練 signature 記錄 `variable.py`、`plan_storage.py` 與 `token_batching.py`；validation 的 padding-free 路徑也會記錄 `plan_storage.py`。需要納入簽章／審核的檔案：
 
 - `training/variable.py`
 - `training/plan_storage.py`
 - `training/token_batching.py`
 - 整合者的 `training/train.py`
 
-舊的 packed checkpoint 仍須通過既有 resume 相容性檢查。由於上述 source hash 會變，整合者應在 `training/data_cache_compat.py` 加入** exact old/new hash pair** 的 reviewed bridge；不得 blanket ignore hash，也不得改變 batching policy、seed、資料或 optimizer 欄位。本分支未修改共用 `train.py`、CLI、Plan 決策或 `data_cache_compat.py`。
+`training/data_cache_compat.py` 使用 `SCALABLE_PACKING` 的 exact old/new hash pair 橋接舊 packed checkpoint，並以 `before_plan_storage_signature` 相容已採用新容器、但尚未記錄 `plan_storage.py` 的 checkpoint。橋接不改變 batching policy、seed、資料或 optimizer 欄位；任一來源雜湊不符或政策／資料改動仍會拒絕續跑。
 
 ## 重現命令
 

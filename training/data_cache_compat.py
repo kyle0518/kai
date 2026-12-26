@@ -867,6 +867,41 @@ def before_variable_length(current, previous=None):
     return dict(current, source_sha256=prior_sources)
 
 
+# Scalable packing preserves the legacy BFD order and metrics while changing
+# the backing containers. Bridge only the exact reviewed sources; plan_storage.py
+# is a new dependency and was absent from every pre-integration signature.
+SCALABLE_PACKING = {
+    'variable.py': ('60ebd0d8cef8427d994c9c0425b60644a7badb98c670c8dde0f094be4792940d',
+                    '8f5a8db00aefc2c4f555cf2105bf6edeb69c4f75a1c6863161cfc4d04dbe3f2a'),
+    'token_batching.py': ('ab64e3d86a52f25546e628acc18022eb006cb5adf4e3a9959c272784f47cd772',
+                          '932549b7add76ea51de1e0ffad37a78d71d76d96070b073b4ae96fb7c1a9598d'),
+}
+
+
+def before_scalable_packing(current):
+    sources = current.get('source_sha256', {})
+    if (current.get('stage') not in ('cpt', 'sft', 'qat')
+            or not ('batching' in current or 'packed_execution' in current or 'variable.py' in sources)):
+        return None
+    changed = sources.keys() & SCALABLE_PACKING.keys()
+    if not changed or any(sources[name] != SCALABLE_PACKING[name][1] for name in changed):
+        return None
+    prior_sources = {**sources, **{name: SCALABLE_PACKING[name][0] for name in changed}}
+    prior_sources.pop('plan_storage.py', None)
+    return dict(current, source_sha256=prior_sources)
+
+
+def before_plan_storage_signature(current):
+    """Allow main@0eb7342 packed checkpoints that predate the new source pin."""
+    sources = current.get('source_sha256', {})
+    if (current.get('stage') not in ('cpt', 'sft', 'qat') or 'plan_storage.py' not in sources
+            or sources.get('variable.py') != SCALABLE_PACKING['variable.py'][1]):
+        return None
+    prior_sources = dict(sources)
+    prior_sources.pop('plan_storage.py')
+    return dict(current, source_sha256=prior_sources)
+
+
 def _before_source_change(current, pairs, *, anchor='train.py'):
     sources = current.get('source_sha256', {})
     changed = sources.keys() & pairs.keys()
@@ -900,7 +935,7 @@ def before_rebase_upstream_parent(current):
 # checkpoints that actually used validation.config must match exactly.
 MULTI_DATASET_VALIDATION = {
     'train.py': ('3935ecbc91bc81104a3635ae0667ddb7be833e4d4dac573a2f1fbb63f09057cc',
-                 '47c6ef0046a4890b156b3934448388b15f333fc6df8e265a8ec1cbd292c155ac'),
+                 '7c9265e0f5a6803f1109e4abe78fa0ea59695a570cb454e5ee4bd8516f3318eb'),
     'validation_sampling.py': ('9f8054058caecd87ed154ce798e412963634ee5b366007211280414d91170c7d',
                                '4ad7133a684ae561ab86a6defc3538f8c5a9fdb2acb2c717b6fff6b8afa9ab1d'),
 }
@@ -920,7 +955,7 @@ def before_multi_dataset_validation(current):
 # Validation-enabled checkpoints remain strict: their execution code changed.
 MULTI_DATASET_VALIDATION_PRE_MERGE = {
     'train.py': ('84292637ac6f9184b076b02f72437917b4f37ccee28754a2074e272cb9189556',
-                 '47c6ef0046a4890b156b3934448388b15f333fc6df8e265a8ec1cbd292c155ac'),
+                 '7c9265e0f5a6803f1109e4abe78fa0ea59695a570cb454e5ee4bd8516f3318eb'),
     'projection.py': ('3e6843ef80b11ab197c701aaf47470b79b0863f74312bb5e8f29acb967713570',
                       '363bd5f5878e047c4c23432f022cde0b1187f7a46012b3361712c1e6b9a05597'),
     'qwen.py': ('8196f291d193410ac8ac6bcb09be2dda105662b0ef11994b89495462e1ca74d9',
@@ -957,6 +992,12 @@ def pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    for bridge in (before_scalable_packing, before_plan_storage_signature):
+        prior_packing = bridge(current)
+        if prior_packing is not None and (previous == prior_packing
+                                          or resume_matches(previous, prior_packing)
+                                          or pre_cpt_tokens_match(previous, prior_packing)):
+            return True
     prior_pre_merge = before_multi_dataset_validation_pre_merge(current)
     if prior_pre_merge is not None and (previous == prior_pre_merge or resume_matches(previous, prior_pre_merge)
                                         or pre_cpt_tokens_match(previous, prior_pre_merge)):
