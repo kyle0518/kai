@@ -40,16 +40,56 @@ class Predictor(nn.Module):
         self.pre_fc_norm_hidden = Norm(hidden, eps=config.rms_norm_eps)
         self.pre_fc_norm_embedding = Norm(hidden, eps=config.rms_norm_eps)
 
-    def forward(self, hidden, embedding, attention_mask, rotary, hop):
+    def forward(self, hidden, embedding, attention_mask, rotary, hop, cu_seqlens=None, seq_ranges=None):
         # State after hop-1 and e_{t+hop} predict x_{t+hop+1}.
-        return self._predict(hidden, embedding, attention_mask, rotary, start=hop)
+        return self._predict(hidden, embedding, attention_mask, rotary, start=hop,
+                             cu_seqlens=cu_seqlens, seq_ranges=seq_ranges)
 
     def draft(self, hidden, embedding, rotary, cache):
         """Use the first pretrained MTP horizon with a request-local KV cache."""
         return self._predict(hidden, embedding, None, rotary, start=cache.get_seq_length() + 1, cache=cache)
 
-    def _predict(self, hidden, embedding, attention_mask, rotary, *, start, cache=None):
+    def _predict(self, hidden, embedding, attention_mask, rotary, *, start, cache=None,
+                 cu_seqlens=None, seq_ranges=None):
         from transformers.masking_utils import create_causal_mask
+
+        if cu_seqlens is not None or seq_ranges is not None:
+            if attention_mask is not None or cache is not None:
+                raise ValueError('Packed MTP requires cache-free, mask-free sample execution')
+            if hidden.shape != embedding.shape:
+                raise ValueError('Packed MTP hidden and embedding anchors must align')
+            if seq_ranges is None:
+                boundaries = cu_seqlens.tolist()
+                seq_ranges = tuple(zip(boundaries[:-1], boundaries[1:]))
+            else:
+                seq_ranges = tuple(tuple(item) for item in seq_ranges)
+                valid = bool(seq_ranges) and seq_ranges[0][0] == 0 and seq_ranges[-1][1] - start == hidden.size(1)
+                previous = 0
+                for left, end in seq_ranges:
+                    valid = valid and left == previous and end > left
+                    previous = end
+                if not valid:
+                    raise ValueError('Packed MTP sample ranges must cover the physical row exactly once')
+            # ``hidden`` and ``embedding`` have already been shifted by ``hop``
+            # in training_forward.  Execute each sample independently and keep
+            # zero tails so the next horizon retains physical packed offsets.
+            output = hidden * 0
+            connected = False
+            for left, right in seq_ranges:
+                stop = right - start
+                if stop <= left:
+                    continue
+                part = self._predict(hidden[:, left:stop], embedding[:, left:stop],
+                                     None, rotary, start=start)
+                output[:, left:stop] = part
+                connected = True
+            if not connected:
+                # DDP/FSDP still require every MTP parameter to participate when
+                # all samples are shorter than this horizon.  The dummy target is
+                # ignored, and multiplication by zero keeps its gradient zero.
+                dummy = self._predict(hidden[:, :1], embedding[:, :1], None, rotary, start=start)
+                output = output + dummy * 0
+            return output
 
         x = self.fc(torch.cat([self.pre_fc_norm_embedding(embedding),
                               self.pre_fc_norm_hidden(hidden)], dim=-1))
@@ -136,7 +176,7 @@ def projected_cross_entropy(head, hidden, labels, policy=None, lengths=None):
     if policy is None:
         # Pre-policy checkpoints projected the entire padded rectangle.
         policy = dict(backend='chunked', chunk_size=LOGIT_CHUNK)
-        lengths = (labels.shape[1],) * labels.shape[0]
+        lengths = None if labels.ndim == 1 else (labels.shape[1],) * labels.shape[0]
     return linear_ce(head, hidden, labels, policy, lengths, multiple_heads=True)
 
 
@@ -151,7 +191,10 @@ def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main
                                                 (mtp_targets is None or len(mtp_targets) != depth)):
         raise ValueError('MTP inputs must cover the sampled auxiliary horizons within the trained range')
     ids, mask = kwargs['input_ids'], kwargs['attention_mask']
-    hidden = base.model(input_ids=ids, attention_mask=mask, use_cache=False).last_hidden_state
+    model_kwargs = {key: value for key, value in kwargs.items()
+                    if key not in ('input_ids', 'attention_mask', 'use_cache', 'logits_to_keep',
+                                   'loss_mask', 'sample_ids', 'document_ids')}
+    hidden = base.model(input_ids=ids, attention_mask=mask, use_cache=False, **model_kwargs).last_hidden_state
     batch = torch.arange(ids.size(0), device=hidden.device)[:, None]
     main = hidden[batch, kwargs['logits_to_keep']]
     head = base.lm_head
@@ -159,21 +202,37 @@ def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main
     policy = getattr(base, '_kai_linear_ce', None)
     primary = projected_cross_entropy(head, main, mtp_main_labels, policy, mtp_lengths) if training_loss else head(main)
     auxiliary, logits = 0., []
+    cu_seqlens = kwargs.get('cu_seqlens', kwargs.get('kai_cu_seqlens'))
+    packed = cu_seqlens is not None
+    packed_ranges = kwargs.get('kai_seq_ranges') if packed else None
 
     # Every rank executes every hop even if its examples have no valid targets
     # there. One valid dummy key avoids an all-masked attention row for short
     # sequences; its target is still ignored and its gradient remains zero.
     pad = max(0, depth + 1 - ids.size(1))
-    if pad:
+    if pad and not packed:
         ids, mask = F.pad(ids, (0, pad)), F.pad(mask, (0, pad))
         hidden = F.pad(hidden, (0, 0, 0, pad))
     embedding = base.model.embed_tokens(ids)
     rotary = base.model.rotary_emb
+    physical_length = hidden.size(1)
     for hop, positions in enumerate(mtp_positions, 1):
-        step_mask = mask[:, hop:].clone()
-        step_mask[:, 0] = 1
-        step_args = (hidden[:, :-1], embedding[:, hop:], step_mask, rotary, hop)
-        hidden = checkpoint(base.mtp, *step_args, use_reentrant=False) if training_loss else base.mtp(*step_args)
+        step_mask = None if packed else mask[:, hop:].clone()
+        if step_mask is not None:
+            step_mask[:, 0] = 1
+        if packed and physical_length <= hop:
+            # A one-token packed sample has no anchor at a deeper horizon.  Run
+            # one isolated dummy prediction so every MTP parameter remains in
+            # the graph; its target is IGNORE_INDEX and contributes zero.
+            dummy = hidden[:, :1] * 0
+            hidden = base.mtp(dummy, dummy, None, rotary, hop)
+        else:
+            step_args = (hidden[:, :-hop], embedding[:, hop:], step_mask, rotary, hop)
+            if packed:
+                step_args = (*step_args, cu_seqlens, packed_ranges)
+            hidden = checkpoint(base.mtp, *step_args, use_reentrant=False) if training_loss else base.mtp(*step_args)
+            if hidden.size(1) < physical_length:
+                hidden = F.pad(hidden, (0, 0, 0, physical_length - hidden.size(1)))
         selected = hidden[batch, positions]
         if training_loss:
             lengths = tuple(max(0, n - hop) for n in mtp_lengths) if mtp_lengths is not None else None
@@ -202,6 +261,42 @@ def positions_and_labels(inputs, labels, depth):
         target = labels[:, hop:]
         valid = ((labels[:, :-hop] != -100) & (target != -100) &
                  (ntp[:, hop:] - anchor == hop))
+        positions.append(anchor.masked_fill(~valid, 0).clamp_max(max(0, inputs['input_ids'].size(1) - hop - 1)))
+        targets.append(target.masked_fill(~valid, -100))
+    return tuple(positions), tuple(targets)
+
+
+def packed_positions_and_labels(inputs, labels, depth):
+    """Build MTP targets without allowing a hop to cross a packed sample boundary."""
+    if labels.ndim != 1:
+        raise ValueError('Packed MTP labels must be flat')
+    cu = inputs.get('cu_seqlens', inputs.get('kai_cu_seqlens'))
+    if cu is None:
+        raise ValueError('Packed MTP requires cu_seqlens')
+    ranges = inputs.get('kai_seq_ranges')
+    total = ranges[-1][1] if ranges is not None else int(cu[-1])
+    # Auxiliary horizons are built over every physical decoder position, even
+    # when the primary NTP head compacts away ignored prompt logits.
+    ntp = torch.arange(total, device=labels.device)
+    if ranges is None:
+        boundaries = cu.tolist()
+        lengths = [right - left for left, right in zip(boundaries[:-1], boundaries[1:])]
+    else:
+        lengths = [end - start for start, end in ranges]
+    sample_index = torch.repeat_interleave(
+        torch.arange(len(lengths), device=labels.device),
+        torch.as_tensor(lengths, device=labels.device))
+    positions, targets = [], []
+    for hop in range(1, depth + 1):
+        if labels.numel() <= hop:
+            positions.append(torch.zeros_like(ntp[:1]))
+            targets.append(torch.full_like(labels[:1], -100))
+            continue
+        anchor = ntp[:-hop]
+        target = labels[hop:]
+        valid = ((labels[:-hop] != -100) & (target != -100) &
+                 (ntp[hop:] - anchor == hop) &
+                 (sample_index[:-hop] == sample_index[hop:]))
         positions.append(anchor.masked_fill(~valid, 0).clamp_max(max(0, inputs['input_ids'].size(1) - hop - 1)))
         targets.append(target.masked_fill(~valid, -100))
     return tuple(positions), tuple(targets)

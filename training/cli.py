@@ -22,6 +22,31 @@ COMMANDS = {
 }
 
 
+def add_token_batching_options(parser, *, prefix=''):
+    """Add the optional token planner flags shared by GPU-facing commands."""
+    parser.add_argument(f'--{prefix}packing', choices=('off', 'bfd'), default=None,
+                        help='opt-in Best-Fit Decreasing sequence packing; off keeps samples isolated')
+    parser.add_argument(f'--{prefix}token-budget', type=int, metavar='N', default=None,
+                        help='decoder-token budget per microbatch; automatically chooses its example count')
+    parser.add_argument(f'--{prefix}token-budget-scope', choices=('rank', 'global'), default=None,
+                        help='whether the token budget is per rank/microbatch or per optimizer step (default: rank)')
+    parser.add_argument(f'--{prefix}packing-shuffle', action=argparse.BooleanOptionalAction, default=None,
+                        help='seeded per-epoch repacking and bin shuffle (default: on)')
+
+
+def check_token_batching_args(parser, args, *, prefix='', allow_missing_budget=False):
+    """Validate planner flags without resolving their world-dependent budget."""
+    packing = getattr(args, prefix.replace('-', '_') + 'packing', None) or 'off'
+    budget = getattr(args, prefix.replace('-', '_') + 'token_budget', None)
+    scope = getattr(args, prefix.replace('-', '_') + 'token_budget_scope', None) or 'rank'
+    if budget is not None and budget < 1:
+        parser.error(f'--{prefix}token-budget must be positive')
+    if packing == 'bfd' and budget is None and not allow_missing_budget:
+        parser.error(f'--{prefix}packing bfd requires --{prefix}token-budget')
+    if scope not in ('rank', 'global'):
+        parser.error(f'--{prefix}token-budget-scope must be rank or global')
+
+
 def smoke(argv):
     from . import full, optimizer_mix, prepare_sft, train, qwen
     from kai_model import loss_config, mtp_config, ple_config
@@ -117,6 +142,16 @@ def main(argv=None, *, started=None):
         return
     command = parser.parse_args(args[:1]).command
     tail = args[1:]
+    if command in ('train', 'plan', 'doctor', 'bench-train'):
+        batching_flags = ('--packing', '--token-budget', '--token-budget-scope',
+                          '--packing-shuffle', '--no-packing-shuffle',
+                          '--baseline-packing', '--baseline-token-budget',
+                          '--baseline-token-budget-scope', '--baseline-packing-shuffle',
+                          '--baseline-no-packing-shuffle')
+        if (any(flag == '--global-batch-size' or flag.startswith('--global-batch-size=') for flag in tail)
+                and any(flag in batching_flags or any(flag.startswith(name + '=') for name in batching_flags)
+                        for flag in tail)):
+            parser.error('token batching cannot be combined with --global-batch-size')
     if command in ('setup', 'doctor'):
         from . import container_runtime
         return getattr(container_runtime, command)(tail)
@@ -159,6 +194,13 @@ def main(argv=None, *, started=None):
             try:
                 if stage == 'rl':
                     return import_module('training.rl').main(flags, prog='kai train rl')
+                if '-h' not in flags and '--help' not in flags:
+                    batching_parser = argparse.ArgumentParser(prog=f'kai train {stage}', add_help=False,
+                                                              allow_abbrev=False)
+                    add_token_batching_options(batching_parser)
+                    batching_args, _ = batching_parser.parse_known_args(flags)
+                    resuming = any(flag == '--resume' or flag.startswith('--resume=') for flag in flags)
+                    check_token_batching_args(batching_parser, batching_args, allow_missing_budget=resuming)
                 return import_module('training.train').main(flags, stage=stage, prog=f'kai train {stage}')
             except FileExistsError as error:
                 # The exclusive mkdir remains necessary in case a concurrent run wins after preflight.

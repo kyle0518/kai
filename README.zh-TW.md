@@ -113,6 +113,7 @@ mkdir -p "$D/data" "$D/runs"
 | `--max-length N` | CPT 視窗或 SFT 對話的 token 上限 |
 | `--validation-windows N` | 最多驗證列數；依監督長度分層並可重現選樣（預設 128） |
 | `--batch-size N` | 每張 GPU 一次處理的樣本數 |
+| `--packing {off,bfd}` / `--token-budget N` | 手動啟用隔離的變長序列打包或帶 padding 的 token 預算批次；見[打包指南](docs/variable-length.zh-TW.md) |
 | `--gradient-accumulation N` | 累積多個批次後才更新一次權重 |
 | `--optimizer NAME` | 例如 `adafactor`、`adamw`、`muon`、`lion`、`mix` |
 | `--mixed-precision MODE` | 例如 `bf16`；不相容時可用 `auto` |

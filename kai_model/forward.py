@@ -44,7 +44,8 @@ class CachelessBackbone(nn.Module):
             raise ValueError(self.hidden_dump_error)
         hidden, rotary, masks, positions = self.prepare_decoder(
             input_ids, attention_mask, position_ids, inputs_embeds, cache)
-        values = self._ple_values(input_ids, attention_mask, positions, cache)
+        values = self._ple_values(input_ids, None if isinstance(attention_mask, dict) else attention_mask,
+                                  positions, cache)
         hidden = self.run_decoder(hidden, (rotary, masks, positions), kwargs, cache, values)
         hidden = self.norm(hidden.to(self.norm.weight.device))
         output = MoeModelOutputWithPast if self.config.model_type == 'qwen3_5_moe_text' else BaseModelOutputWithPast

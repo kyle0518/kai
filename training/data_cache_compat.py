@@ -813,6 +813,48 @@ GDN_WARMUP = {
 }
 
 
+# Variable-length wrappers are inactive for legacy fixed batches. Bridge only
+# the exact reviewed sources when no token-batching policy was recorded, then
+# reuse the older CE/validation migrations above for pre-packing checkpoints.
+VARIABLE_LENGTH_LEGACY = {
+    'train.py': ('885795f0601ddd7d0f4e392020b1cca55a356f69296836c2a1f44f711ba32428',
+                 '3935ecbc91bc81104a3635ae0667ddb7be833e4d4dac573a2f1fbb63f09057cc'),
+    'qwen.py': ('8196f291d193410ac8ac6bcb09be2dda105662b0ef11994b89495462e1ca74d9',
+                '219722b7dd238310b916839e20b039f77df933d9115be3467035dad9d13b6036'),
+    'projection.py': ('c783807cdd4e43e312339c58828f75bdd24e036cb8f4b2fd9e63994914c7b621',
+                      '63b8a48bebe2ce5ec568b6d8fb14d3c064732a0f9979e5f6ce5dd1d0d2733f3b'),
+    'full.py': ('9c3d6db2101a615243afe73446d12fbb804e660a899cba9b1421a527e552367f',
+                '212345fd29f75ac3400b5c046fd25a566933c5e369ec975d3671ad8c3a7997bd'),
+    'forward.py': ('926be186d64b97e5c09cae2a0db1d4af0d44debbe2d09dadaeca8dfeef34655d',
+                   '4c2bd6a82af5b0ccef8eea8b133d0915c12fee85b3050afd2c77266e3c40b58a'),
+    'mtp.py': ('fdd53ad6ba372990e77f443ebc0dec64bb69efdc934a2ab77d0cee9db2261de4',
+               '6f26156e6d5fb7657953081b17bd34e91e4c8cac88b3cd5b25b10b6724d515ef'),
+    'distributed.py': ('41f6bb548a9bf976dfffadeb890b3f5efaa135153fb6746bbec5656985925d0d',
+                       '91266c10453767910d603c88729621f79666af8757376c5ddcf1543d5ea3f4f1'),
+}
+
+
+def before_variable_length(current, previous=None):
+    sources = current.get('source_sha256', {})
+    if ('batching' in current or 'packed_execution' in current or 'varlen.py' in sources):
+        return None
+    changed = sources.keys() & VARIABLE_LENGTH_LEGACY.keys()
+    if 'train.py' not in changed or any(
+            sources[name] != VARIABLE_LENGTH_LEGACY[name][1] for name in changed):
+        return None
+    prior_sources = dict(sources)
+    previous_sources = (previous or {}).get('source_sha256', {})
+    for name in changed:
+        # Some transitional checkpoints already contain an unchanged packing
+        # source (for example qwen.py). Preserve that exact reviewed hash while
+        # migrating the sources that actually differ from the older checkpoint.
+        if previous_sources.get(name) != sources[name]:
+            prior_sources[name] = VARIABLE_LENGTH_LEGACY[name][0]
+    if prior_sources == sources:
+        return None
+    return dict(current, source_sha256=prior_sources)
+
+
 def _before_source_change(current, pairs, *, anchor='train.py'):
     sources = current.get('source_sha256', {})
     changed = sources.keys() & pairs.keys()
@@ -846,6 +888,11 @@ def pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    prior_variable = before_variable_length(current, previous)
+    if prior_variable is not None and (previous == prior_variable
+                                       or resume_matches(previous, prior_variable)
+                                       or pre_cpt_tokens_match(previous, prior_variable)):
+        return True
     prior = _before_source_change(current, GDN_WARMUP)
     if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
         return True

@@ -78,6 +78,109 @@ class EntryTests(unittest.TestCase):
                 self.assertIn(error, result.stderr)
                 self.assertNotIn('Loading', result.stderr)
 
+    def test_token_batching_flags_are_shared_and_validated(self):
+        for prefix in (('train', 'cpt'), ('train', 'sft'), ('plan',), ('doctor',), ('bench-train',)):
+            with self.subTest(prefix=prefix):
+                help_text = self.command(*prefix, '--help').stdout
+                for flag in ('--packing', '--token-budget', '--token-budget-scope',
+                             '--packing-shuffle', '--no-packing-shuffle'):
+                    self.assertIn(flag, help_text)
+        for flags, message in (
+            (('doctor', '--packing', 'bfd'), '--packing bfd requires --token-budget'),
+            (('doctor', '--token-budget', '0'), '--token-budget must be positive'),
+            (('train', 'cpt', '--packing', 'bfd'), '--packing bfd requires --token-budget'),
+            (('train', 'sft', '--token-budget', '0'), '--token-budget must be positive'),
+            (('plan', '--packing', 'bfd'), '--packing bfd requires --token-budget'),
+            (('plan', '--packing', 'bfd', '--token-budget', '32', '--parallelism', 'mp-pipeline'),
+             'token batching does not support --parallelism mp-pipeline'),
+            (('plan', '--token-budget', '32', '--global-batch-size', '64'),
+             'token batching cannot be combined with --global-batch-size'),
+            (('bench-train', '--model', 'unused', '--baseline-packing', 'bfd'),
+             '--baseline-packing bfd requires --baseline-token-budget'),
+            (('bench-train', '--model', 'unused', '--lengths', '128', '--token-budget', '128'),
+             'token batching plans require paired full updates'),
+            (('bench-train', '--model', 'unused', '--chunks', '256', '--token-budget', '128'),
+             'token batching plans require paired full updates'),
+        ):
+            with self.subTest(flags=flags):
+                result = self.command(*flags, success=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+        with (patch.object(runtime, 'check_environment') as check,
+              redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO())):
+            runtime.doctor(['--packing', 'bfd', '--token-budget', '128',
+                            '--token-budget-scope', 'global', '--no-packing-shuffle'])
+        args = check.call_args.args[0]
+        self.assertEqual((args.packing, args.token_budget, args.token_budget_scope, args.packing_shuffle),
+                         ('bfd', 128, 'global', False))
+
+    def test_train_preserves_legacy_and_forwards_token_batching_policy(self):
+        from training.token_batching import policy_from_args
+
+        base = ['train', 'cpt', '--data', 'unused', '--model', 'fixture', '--dry-run']
+        with patch.object(train, 'run', side_effect=lambda args: args):
+            legacy = cli.main(base)
+            self.assertIsNone(policy_from_args(legacy, world=1))
+            planned = cli.main([*base, '--packing', 'bfd', '--token-budget', '128',
+                                '--token-budget-scope', 'global', '--gradient-accumulation', '4',
+                                '--no-packing-shuffle'])
+            packed_split = cli.main([*base, '--split-model', '--packing', 'bfd', '--token-budget', '128'])
+        self.assertFalse(packed_split.mp_pipeline)
+        policy = policy_from_args(planned, world=2)
+        self.assertEqual(policy.record(), dict(
+            mode='packed', token_budget=16, requested_token_budget=128,
+            token_budget_scope='global', shuffle=False, seed=42,
+            gradient_accumulation=4, automatic_microbatch_size=True))
+        with (patch('training.distributed.launch') as launch,
+              patch.object(train.lineage, 'training_model', return_value=('fixture', 'a' * 40))):
+            cli.main(['train', 'cpt', '--data', 'unused', '--output', 'new-run', '--model', 'fixture',
+                      '--parallelism', 'ddp', '--nproc', '2', '--packing', 'bfd',
+                      '--token-budget', '128', '--token-budget-scope', 'global',
+                      '--no-packing-shuffle'])
+        worker = launch.call_args.args[1]
+        for flag, value in (('--packing', 'bfd'), ('--token-budget', '128'),
+                            ('--token-budget-scope', 'global')):
+            self.assertEqual(worker[worker.index(flag) + 1], value)
+        self.assertIn('--no-packing-shuffle', worker)
+        with patch.object(train, 'main', side_effect=lambda argv, **_kwargs: argv) as resumed_main:
+            resumed = cli.main(['train', 'cpt', '--data', 'unused', '--model', 'fixture',
+                                '--resume=checkpoint.pt', '--packing', 'bfd', '--dry-run'])
+        self.assertIn('--resume=checkpoint.pt', resumed)
+        resumed_main.assert_called_once()
+
+    def test_bench_train_records_candidate_and_baseline_batching_plans(self):
+        from evaluation import training_speed as speed
+        from training.token_batching import policy_from_args
+
+        config = SimpleNamespace(vocab_size=64)
+        args = speed.parse_args(['--model', 'unused', '--device', 'cpu', '--max-length', '16',
+                                 '--batch-size', '2', '--gradient-accumulation', '2',
+                                 '--baseline-token-budget', '8',
+                                 '--packing', 'bfd', '--token-budget', '16'])
+        policy, metrics = speed.batching_report(args, config)
+        self.assertEqual((policy['mode'], policy['token_budget'], policy['automatic_microbatch_size']),
+                         ('packed', 16, True))
+        self.assertEqual((metrics['packed_batches'], metrics['valid_tokens'], metrics['padding_ratio']),
+                         (4, 60, 0.0))
+        self.assertAlmostEqual(metrics['packing_utilization'], 60 / 64)
+        legacy = speed.parse_args(['--model', 'unused', '--device', 'cpu'])
+        self.assertIsNone(speed.batching_report(legacy, config))
+
+        def measure(_torch, measured, *_args, **_kwargs):
+            policy = policy_from_args(measured, world=1)
+            return dict(effective_tokens_per_second=100, median_ms=1,
+                        **({'batching': policy.record()} if policy else {}))
+
+        with (patch.object(speed, 'benchmark_revision', return_value='a' * 40),
+              patch.object(speed, 'measure', side_effect=measure) as measured):
+            report = speed.run(args)
+        self.assertEqual(report['baseline']['batching']['mode'], 'padded-tokens')
+        self.assertEqual(report['candidate']['batching']['mode'], 'packed')
+        self.assertIsNone(measured.call_args_list[0].args[1].packing)
+        self.assertEqual(measured.call_args_list[0].args[1].token_budget, 8)
+        self.assertEqual(measured.call_args_list[1].args[1].packing, 'bfd')
+
     def test_train_rejects_files_and_symlinks_as_output(self):
         checkpoint = self.work / 'checkpoint.pt'
         checkpoint.write_bytes(b'old-checkpoint')

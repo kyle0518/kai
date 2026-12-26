@@ -55,11 +55,13 @@ def setup(argv):
 def doctor(argv):
     from . import qwen
     from .arguments import add_gdn_options, check_compile_workers
+    from .cli import add_token_batching_options, check_token_batching_args
     from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
     from .progress_style import CommandProgress
 
     p = argparse.ArgumentParser(prog='kai doctor', description='Check the actual training Python and visible GPUs.')
     add_gdn_options(p)
+    add_token_batching_options(p)
     add_loop_option(p, help='also probe the Loop gate and its configured schedule')
     add_loop_layers_option(p, allow_lora=False)
     p.add_argument('--model', default=qwen.MODEL_ID,
@@ -67,6 +69,7 @@ def doctor(argv):
     p.add_argument('--revision', help='Hub revision for --model; built-in Qwen pins are automatic')
     args = p.parse_args(argv)
     check_loop_layers(p, args)
+    check_token_batching_args(p, args)
     check_python(p)
     check_compile_workers(p, args)
     if args.require_gdn_kernels and args.gdn_kernels == 'off':

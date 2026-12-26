@@ -113,6 +113,7 @@ Shared options:
 | `--max-length N` | Token limit for each CPT window or SFT conversation |
 | `--validation-windows N` | Maximum deterministic, length-stratified validation rows (default: 128) |
 | `--batch-size N` | Examples processed at once per GPU |
+| `--packing {off,bfd}` / `--token-budget N` | Opt in to isolated variable-length packing or padded token-budget batches; see [the packing guide](docs/variable-length.md) |
 | `--gradient-accumulation N` | Accumulate multiple batches before each optimizer update |
 | `--optimizer NAME` | For example `adafactor`, `adamw`, `muon`, `lion`, or `mix` |
 | `--mixed-precision MODE` | For example `bf16`; use `auto` when compatibility is uncertain |
