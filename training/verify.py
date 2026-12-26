@@ -163,9 +163,18 @@ def cuda_setup(args, torch, count):
 
 
 def run(args, torch):
+    from .verify_weights import snapshot
+
+    with snapshot() as path:
+        return _run(args, torch, path)
+
+
+def _run(args, torch, snapshot_path):
     from . import execution, plan_benchmark, plan_training, qwen
     from kai_model import ce
 
+    focus = getattr(args, 'focus', 'all')
+    long_ce = focus == 'long-ce'
     cpu = args.device == 'cpu'
     count = 1 if cpu else torch.cuda.device_count()
     if not count:
@@ -185,6 +194,8 @@ def run(args, torch):
         if args.max_length > config['max_position_embeddings']:
             raise ValueError('Requested length exceeds the model context')
         rows = shapes(args, revision)
+        if long_ce:
+            rows = rows[:1]  # First synthetic example uses the full context.
     worlds = [1, len(indices)] if len(indices) > 1 else [1]
     precision = args.mixed_precision
     if precision == 'auto':
@@ -193,7 +204,7 @@ def run(args, torch):
     if cpu and precision != 'off':
         raise ValueError('CPU verification requires FP32')
     budget = args.token_budget or args.max_length * 5 // 4
-    if len(rows) < 2:
+    if len(rows) < 2 and not long_ce:
         raise ValueError('At least two training rows are required')
     if budget < max(n - 1 for _, n, _ in rows):
         raise ValueError('Increase --token-budget to cover the longest decoder input')
@@ -201,12 +212,14 @@ def run(args, torch):
                   torch=str(torch.__version__), cuda=torch.version.cuda,
                   devices=['cpu'] if cpu else [torch.cuda.get_device_name(i) for i in indices],
                   cuda_indices=[] if cpu else indices, gpu_memory=inventory, minimum_replica_bytes=minimum,
-                  shapes='sampled prepared lengths' if args.data else 'synthetic mixed lengths', seed=319,
+                  focus=focus, shapes=('single full-length sequence' if long_ce else
+                                       'sampled prepared lengths' if args.data else 'synthetic mixed lengths'), seed=319,
                   samples=args.repeats, warmup=1, runs=[])
     print(f"KAI verify | {args.model} | {args.stage} | {precision} | {report['devices']}")
     if not cpu:
         print('Selected ' + ', '.join(f'cuda:{i}' for i in indices) + f' | single-GPU control on cuda:{indices[0]}')
-    print(f"{report['shapes']} | random weights & token IDs | {len(rows)} examples/update | "
+    print(f"{report['shapes']} | max length {args.max_length} | random weights & token IDs | "
+          f"{len(rows)} example{'s' if len(rows) != 1 else ''}/update | "
           f"1 warmup + {args.repeats} timed updates | no timing cache", flush=True)
     report.update(budget_seconds=args.budget_seconds, examples=len(rows),
                   max_length=args.max_length, chunk_size=args.chunk_size, optimizer=args.optimizer)
@@ -220,6 +233,7 @@ def run(args, torch):
     standard = dict(backend='standard')
     results = {}
     costs = []
+    reuse_snapshot = False
     failures = []
     controls = {}
     recipes = {}
@@ -228,15 +242,41 @@ def run(args, torch):
         report['runs'].append(dict(name=name, status='skipped', reason=reason))
         print(f'  {name} SKIP | {reason}', flush=True)
 
+    def best_pair():
+        wins = [r for name, r in results.items() if name == r['name']
+                and r['comparison']['verdict'] == 'FASTER']
+        if not wins:
+            return None
+        # A large gain over a slow intermediate control can still be slow overall.
+        winner = max(wins, key=lambda r: r['tokens_per_second'])
+        return winner, results[winner['control']]
+
+    def cost(row):
+        # Only the first successful publisher pays for random initialization and saving.
+        saved = row.get('initialization_seconds', 0) if row.get('snapshot_status') == 'saved' else 0
+        return max(0, row['elapsed_seconds'] - saved)
+
+    def optional_deadline():
+        pair = best_pair()
+        if not pair or focus == 'packing':
+            return end_by
+        return end_by - 1.05 * sum(map(cost, pair))
+
     def trial(name, control, *, policy=chunk, world=1, grouped=False, packed=False,
               attention='segmented', gdn='segmented', repeat=False):
-        nonlocal gdn_mode
-        remaining = end_by - perf_counter()
-        minimum = min(costs) * .85 if costs else 0
-        if remaining < max(1, minimum):
-            return skip(name, 'insufficient remaining budget')
+        nonlocal gdn_mode, reuse_snapshot
         if control and control not in results:
             return skip(name, 'no completed control')
+        deadline = optional_deadline() if (packed or grouped) and not repeat else end_by
+        remaining = deadline - perf_counter()
+        minimum = min(costs) * .85 if costs else 0
+        if gdn == 'auto' and focus != 'packing':
+            minimum += probe_seconds
+        if remaining < max(1, minimum):
+            reason = 'insufficient budget after reserving recheck' if deadline < end_by else 'insufficient remaining budget'
+            if gdn == 'auto' and focus != 'packing':
+                reason += ' | try --focus packing'
+            return skip(name, reason)
         mode = 'single' if world == 1 else 'ddp'
         layout = SimpleNamespace(mode=mode, cards=indices[:world])
         visible = '' if cpu else plan_training.selected_visibility(
@@ -251,21 +291,24 @@ def run(args, torch):
                                  attention=attention, gdn=gdn)
         payload = dict(stage=args.stage, model=args.model, revision=revision, config=config, architecture='dense',
                        optimizer=args.optimizer, mode=mode, device=args.device, mixed_precision=precision,
-                       tf32=False, batch_size=2, max_length=args.max_length, linear_ce=policy,
+                       tf32=False, batch_size=1 if long_ce else 2, max_length=args.max_length, linear_ce=policy,
                        microbatches=max(map(len, spec['ranks'])), samples=args.repeats,
                        varlen_attention=attention, varlen_gdn=gdn, workload=spec, verify=True,
-                       end_by=end_by, gdn_kernels=gdn_mode,
+                       end_by=deadline, gdn_kernels=gdn_mode,
                        probe_seconds=probe_seconds if not cpu and gdn_mode == 'auto' else None)
+        if snapshot_path:
+            payload.update(snapshot_path=snapshot_path, reuse_snapshot=reuse_snapshot)
         if attention == 'auto' or gdn == 'auto':
             payload['probe_kind'] = 'attention' if attention == 'auto' else 'gdn'
-        print(f'{name:<20} vs {control or "base":<16} | {remaining:.0f}s left', flush=True)
+        reserved = f' | {end_by-deadline:.0f}s reserved for recheck' if deadline < end_by else ''
+        print(f'{name:<20} vs {control or "base":<16} | {remaining:.0f}s available{reserved}', flush=True)
         started = perf_counter()
 
         def progress(message, *, count=None):
             if count:
                 done, total, unit = count
                 message += f' | {done}/{total} {unit}'
-            print(f'  {message} | {max(0, end_by - perf_counter()):.0f}s left', flush=True)
+            print(f'  {message} | {max(0, deadline - perf_counter()):.0f}s left', flush=True)
 
         row = plan_benchmark.worker_command(layout, visible, payload=payload, timeout=args.timeout,
                                             startup_timeout=args.timeout, show_progress=progress)
@@ -291,7 +334,11 @@ def run(args, torch):
             return
         if row.get('gdn_dispatch'):
             print('  GDN | ' + ', '.join(row['gdn_dispatch']), flush=True)
-        costs.append(row['elapsed_seconds'])
+        if status := row.get('snapshot_status'):
+            print(f"  Initial weights | {status} in {row['initialization_seconds']:.2f}s", flush=True)
+            if status == 'saved':
+                reuse_snapshot = True
+        costs.append(cost(row))
         if not repeat:
             results[name] = row
             controls[name] = spec
@@ -317,6 +364,10 @@ def run(args, torch):
             failures.append(name)
             if not repeat:
                 results.pop(name, None)
+        if control and check['parity'] and 'standard' in results:
+            baseline = compare(results['standard'], row, precision)
+            if baseline['parity']:
+                row['vs_standard'] = baseline['speed_delta']
         if packed:
             print('  ' + execution.describe(row['varlen']), flush=True)
         peaks = ', '.join(f'{b / 2**30:.2f}' for b in row['measured_peak_bytes']) or 'n/a'
@@ -327,17 +378,19 @@ def run(args, torch):
               f"| gradient sample rel-L2 {check['gradient_rel_l2']:.3g}", flush=True)
         return row
 
-    trial('standard', None, policy=standard)
+    if focus != 'packing':
+        trial('standard', None, policy=standard)
     trial('chunked', 'standard' if 'standard' in results else None)
     if len(worlds) > 1:
         if len(rows) < 2 * max(worlds):
-            skip('ddp', 'increase --examples to supply at least one full microbatch per rank')
+            for name in ('ddp-standard', 'ddp'):
+                skip(name, 'increase --examples to supply at least one full microbatch per rank')
         else:
+            trial('ddp-standard', 'standard', policy=standard, world=max(worlds))
             trial('ddp', 'chunked', world=max(worlds))
     elif args.parallelism == 'auto' and count > 1:
-        skip('ddp', 'not enough free memory on a second GPU for a full replica')
-    trial('bfd-padded', 'chunked', grouped=True)
-    trial('padding-free', 'bfd-padded', packed=True)
+        for name in ('ddp-standard', 'ddp'):
+            skip(name, 'not enough free memory on a second GPU for a full replica')
     if args.fused:
         avail = ce.fused_availability()
         if not avail['installed'] or cpu or precision == 'fp16':
@@ -345,31 +398,32 @@ def run(args, torch):
         else:
             trial('fused', 'standard' if 'standard' in results else 'chunked',
                   policy=dict(backend='fused', liger_version=avail['version']))
-    # The native probes run before each worker loads timed updates. A
-    # capability miss is never evidence for a kernel speedup.
-    if cpu or precision == 'off':
-        skip('attention', 'FlashAttention requires CUDA FP16/BF16')
-    else:
-        trial('attention', 'padding-free', packed=True, attention='auto')
-    if cpu:
-        skip('gdn', 'native packed GDN requires CUDA')
-    elif gdn_mode == 'off':
-        skip('gdn', 'using PyTorch GDN for this comparison')
-    elif 'torch' in results.get('padding-free', {}).get('gdn_dispatch', ()):
-        skip('gdn', 'local GDN operators unavailable in the packed control')
-    else:
-        trial('gdn', 'padding-free', packed=True, gdn='auto')
-    if all(key in results and results[key]['varlen'][key]['backend'] == 'native'
-           for key in ('attention', 'gdn')):
-        trial('both', 'attention', packed=True, attention='native', gdn='native')
+    if focus in ('all', 'packing'):
+        trial('bfd-padded', 'chunked', grouped=True)
+        trial('padding-free', 'bfd-padded', packed=True)
+        # The native probes run before each worker loads timed updates. A
+        # capability miss is never evidence for a kernel speedup.
+        if cpu or precision == 'off':
+            skip('attention', 'FlashAttention requires CUDA FP16/BF16')
+        else:
+            trial('attention', 'padding-free', packed=True, attention='auto')
+        if cpu:
+            skip('gdn', 'native packed GDN requires CUDA')
+        elif gdn_mode == 'off':
+            skip('gdn', 'using PyTorch GDN for this comparison')
+        elif 'torch' in results.get('padding-free', {}).get('gdn_dispatch', ()):
+            skip('gdn', 'local GDN operators unavailable in the packed control')
+        else:
+            trial('gdn', 'padding-free', packed=True, gdn='auto')
+        if all(key in results and results[key]['varlen'][key]['backend'] == 'native'
+               for key in ('attention', 'gdn')):
+            trial('both', 'attention', packed=True, attention='native', gdn='native')
 
-    # Repeat the strongest pair in reverse order. Never promote a single fast run.
-    wins = [r for name, r in results.items() if name == r['name']
-            and r['comparison']['verdict'] == 'FASTER']
-    if wins:
-        winner = max(wins, key=lambda r: r['comparison']['speed_delta'])
-        base = results[winner['control']]
-        needed = winner['elapsed_seconds'] + base['elapsed_seconds']
+    # Repeat the fastest winning pair in reverse order, with the full remaining budget.
+    pair = best_pair()
+    if pair:
+        winner, base = pair
+        needed = sum(map(cost, pair))
         if end_by - perf_counter() < needed:
             skip('recheck', 'insufficient time for a second pair')
         else:
@@ -385,15 +439,17 @@ def run(args, torch):
                     else:
                         winner['comparison']['verdict'] = ('CONFIRMED' if second['verdict'] == 'FASTER'
                                                            else 'INCONCLUSIVE')
-    print('\nAblation             Control           Speed     Peak saved    Result')
+    print('\nAblation             CE         Control             tok/s   vs ctrl   vs standard   Peak saved    Result')
     for row in report['runs']:
         row.pop('gradients', None)
         check = row.get('comparison')
-        if not check or not row.get('control') or row['name'].startswith('repeat-'):
+        if not check or row['name'].startswith('repeat-'):
             continue
-        memory = '-' if check['peak_saving'] is None else f"{check['peak_saving']:+.1%}"
-        delta = f"{check['speed_delta']:+.1%}"
-        print(f"{row['name']:<20} {row['control']:<17} {delta:>7} {memory:>14}    {check['verdict']}")
+        memory = '-' if not row['control'] or check['peak_saving'] is None else f"{check['peak_saving']:+.1%}"
+        delta = f"{check['speed_delta']:+.1%}" if row['control'] else '-'
+        baseline = f"{row['vs_standard']:+.1%}" if 'vs_standard' in row else '-'
+        print(f"{row['name']:<20} {row['policy']['backend']:<10} {row['control'] or '-':<16} "
+              f"{row['tokens_per_second']:>8.1f} {delta:>9} {baseline:>13} {memory:>12}    {check['verdict']}")
     incomplete = [r for r in report['runs'] if r['status'] != 'passed']
     if incomplete:
         print('Unmeasured | ' + ', '.join(f"{r['name']} {r['status']}" for r in incomplete))
@@ -426,8 +482,10 @@ def main(argv=None):
     p.add_argument('--nproc', type=int)
     p.add_argument('--mixed-precision', choices=['auto', 'off', 'bf16', 'fp16'], default='auto')
     p.add_argument('--optimizer', choices=['adafactor', 'adamw', 'lion'], default='adafactor')
-    p.add_argument('--max-length', type=int, default=512)
-    p.add_argument('--examples', type=int, default=4)
+    p.add_argument('--focus', choices=('all', 'ce', 'long-ce', 'packing'), default='all',
+                   help='ce includes DDP, long-ce uses one full sequence, packing prioritizes native kernels')
+    p.add_argument('--max-length', type=int, help='default 512, or 2048 for --focus long-ce')
+    p.add_argument('--examples', type=int, help='default 4, fixed at 1 for --focus long-ce')
     p.add_argument('--token-budget', type=int)
     p.add_argument('--chunk-size', type=int, default=256)
     p.add_argument('--fused', action='store_true')
@@ -441,7 +499,21 @@ def main(argv=None):
     p.add_argument('--json', type=Path, metavar='FILE', help='also save measurements to a new JSON file')
     args = p.parse_args(argv)
     args.started = started
-    if (args.budget_seconds < 1 or args.max_length < 4 or args.examples < 2 or args.repeats < 3 or args.timeout < 1
+    long_ce = args.focus == 'long-ce'
+    if args.focus in ('long-ce', 'packing'):
+        if args.parallelism == 'ddp' or args.nproc is not None:
+            p.error('DDP requires --focus all or --focus ce')
+        args.parallelism = 'single'
+    if long_ce and (args.data or args.examples not in (None, 1) or args.token_budget is not None):
+        p.error('--focus long-ce uses one synthetic sequence with --max-length')
+    if args.focus == 'packing' and args.fused:
+        p.error('--fused requires a CE comparison')
+    if args.max_length is None:
+        args.max_length = 2048 if long_ce else 512
+    if args.examples is None:
+        args.examples = 1 if long_ce else 4
+    if (args.budget_seconds < 1 or args.max_length < 4 or (not long_ce and args.examples < 2)
+            or args.repeats < 3 or args.timeout < 1
             or args.gdn_probe_seconds is not None and args.gdn_probe_seconds < 1
             or args.chunk_size < 1 or args.token_budget is not None and args.token_budget < 1):
         p.error('Use length >= 4, examples >= 2, repeats >= 3 and positive budgets, chunk size and timeout')

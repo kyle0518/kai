@@ -416,9 +416,14 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         # The real trainer's FP32 master layout, checkpointing and GDN routing are
         # used below; only the weights and inputs are synthetic.
         if payload.get('verify'):
-            torch.manual_seed(319)  # Keep probe RNG consumption out of the initial weights.
-        phase('Initializing synthetic weights on CPU')
-        model = random_model(config, dtype, attention_backend)
+            from .verify_weights import initialize
+            loading = perf_counter()
+            model, checks['snapshot_status'] = initialize(
+                torch, lambda: random_model(config, dtype, attention_backend), payload, phase)
+            checks['initialization_seconds'] = perf_counter() - loading
+        else:
+            phase('Initializing synthetic weights on CPU')
+            model = random_model(config, dtype, attention_backend)
         if depth := payload.get('mtp_depth'):
             # Synthetic trials never open original model or MTP weights.
             mtp.attach(model, mtp.Predictor(model.config).to(dtype=dtype), payload['mtp_weight'], depth)
@@ -481,9 +486,15 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                   probe_seconds=payload.get('probe_seconds'))
         with patch.object(qwen, 'load_model', random_backbone):
             model = train.create_model(args, dtype, device, hw)
-        phase('Checking packed execution backends')
-        execution.configure(model, args, dtype, device, hw, group=group)
         kind = payload.get('probe_kind')
+        with ExitStack() as probes:
+            if payload.get('verify') and target == 'cuda' and args.varlen_gdn in ('auto', 'native'):
+                from .triton_warmup import parallel_autotune
+                phase('Probing packed Gated DeltaNet forward/backward (may compile Triton)')
+                probes.enter_context(parallel_autotune(args.gdn_compile_workers))
+            else:
+                phase('Checking packed execution backends')
+            execution.configure(model, args, dtype, device, hw, group=group)
         if kind and hw['varlen'][kind]['backend'] != 'native':
             if not rank:
                 print(MARKER + json.dumps(dict(status='fallback', varlen=hw['varlen'],
@@ -541,7 +552,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                                       parallel=parallel, mtp_depth=depth)
             if payload.get('verify') and not step:
                 from .verify import sample_gradients
-                checks = dict(first_loss=loss, first_grad_norm=norm, gradients=sample_gradients(model))
+                checks.update(first_loss=loss, first_grad_norm=norm, gradients=sample_gradients(model))
             if group:
                 torch.cuda.synchronize(device)
                 elapsed = max(group.numbers(round((perf_counter() - start) * 1e6), device)) / 1e6
