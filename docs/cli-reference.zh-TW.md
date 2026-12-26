@@ -41,7 +41,8 @@
 | `--packing-shuffle` / `--no-packing-shuffle` | 開啟 | 控制每輪依 seed 重新打包與打亂批次順序。 |
 | `--epochs N` | `1` | 設定完整訓練輪數，並帶入建議指令。 |
 | `--max-steps N` | 不限制 | 以實際訓練更新數封頂；各配置每次更新的全域批數可能不同。 |
-| `--gradient-accumulation N` | 短測 `2`；正式訓練 `16` | 指定後短測、估算和建議指令都用同一個微批累積量；短測會更久。 |
+| `--global-batch-size N` | 自動 | 固定短測和正式訓練每次更新的總樣本數。只考慮能被每卡 batch 乘上資料平行副本數整除的配置。 |
+| `--gradient-accumulation N` | 依配置決定 | 固定每個 rank 累積的微批數。各配置的全域 batch 可能不同，不能和 `--global-batch-size` 同時使用。 |
 | `--warmup` | 關閉 | 建議訓練指令會帶上自動學習率 warmup，不會改變測速暖身。 |
 | `--wsd` | 關閉 | 在建議訓練指令帶上自動 WSD 排程。 |
 | `--seed N` | `42` | 有步數上限而只跑部分 epoch 時，按此種子模擬正式訓練的資料順序。 |

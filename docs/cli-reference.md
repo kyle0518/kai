@@ -41,7 +41,8 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--packing-shuffle` / `--no-packing-shuffle` | On | Control seeded per-epoch repacking and bin shuffling. |
 | `--epochs N` | `1` | Estimate these full passes and include the setting in the suggested command. |
 | `--max-steps N` | Unset | Cap optimizer updates. Layouts can process different token counts for the same cap. |
-| `--gradient-accumulation N` | `2` for the trial; `16` for training | Use the same accumulation in the trial, estimate and training command. Larger values take longer to test. |
+| `--global-batch-size N` | Automatic | Fix total examples per update in trials and training. Only layouts where N is divisible by batch size times data parallel replicas qualify. |
+| `--gradient-accumulation N` | Depends on layout | Pin microbatches per rank. Global batches can differ between layouts. Mutually exclusive with `--global-batch-size`. |
 | `--warmup` | Off | Pass automatic LR warmup to the recommended train command. Does not change benchmark warmup. |
 | `--seed N` | `42` | Match the training shuffle when estimating a capped, partial epoch. |
 | `--no-benchmark` | Off | Estimate VRAM and skip all synthetic trials. |

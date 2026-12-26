@@ -257,6 +257,12 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                 enough = tuple(g for g in replicas if g.free >= template.peaks[0].required)
                 # An explicit world size is fixed even when one replica fails.
                 selected = replicas if nproc is not None else (enough if len(enough) >= 2 else replicas[:2])
+                units = budget.get('global_units')
+                if units and nproc is None:
+                    size = next((n for n in range(len(selected), 1, -1) if units % n == 0), None)
+                    if size is None:
+                        continue
+                    selected = selected[:size]
                 if selected == replicas:
                     yield template
                 else:
@@ -309,10 +315,12 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
         progress.stage(4, 'Layout trials', f'{action} with synthetic training')
     reports = []
     startup_timeout = getattr(args, 'benchmark_startup_timeout', plan_benchmark.STARTUP_TIMEOUT)
-    microbatches = getattr(args, 'gradient_accumulation', None) or plan_benchmark.MICROBATCHES
-    default_timeout = plan_benchmark.TIMEOUT * max(1., microbatches / plan_benchmark.MICROBATCHES)
-    measurement_timeout = getattr(args, 'benchmark_timeout', None) or default_timeout
+    trial_units = plan_search.trial_units(args, profiles, plan_benchmark.MICROBATCHES)
     for position, layout in enumerate(profiles, 1):
+        microbatches = (trial_units // layout.replicas if trial_units else
+                        getattr(args, 'gradient_accumulation', None) or plan_benchmark.MICROBATCHES)
+        default_timeout = plan_benchmark.TIMEOUT * max(1., microbatches / plan_benchmark.MICROBATCHES)
+        measurement_timeout = getattr(args, 'benchmark_timeout', None) or default_timeout
         policy = layout.linear_ce or budget.get('linear_ce')
         indices = tuple(g.index for g in layout.cards)
         visible = selected_visibility(indices, count, os.environ.get('CUDA_VISIBLE_DEVICES'))
@@ -379,14 +387,22 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
             progress.finish(f'{trial}: {summary}.', status='OK' if status == 'passed' else 'WARN',
                             count=(plan_benchmark.SAMPLES, plan_benchmark.SAMPLES, 'timed updates')
                             if progress.animated and status == 'passed' else None)
+        train_accumulation = plan_search.accumulation(args, layout)
         reports.append(dict(mode=layout.mode, mixed_precision=layout.mixed_precision, tf32=layout.tf32,
                             gpus=list(indices), mp_pipeline=layout.mp_pipeline, linear_ce=policy,
                             microbatches_per_step=microbatches, measurement_timeout=measurement_timeout,
+                            trial_global_batch_size=args.batch_size * microbatches * layout.replicas,
+                            gradient_accumulation=train_accumulation,
+                            global_batch_size=args.batch_size * train_accumulation * layout.replicas,
                             required_bytes=[p.required for p in layout.peaks], **timing))
     winner, decision = plan_search.select_trial(profiles, reports, choose)
+    selected_run = next((r for r in reports if r.get('selected')), None)
+    measurement_timeout = max(r['measurement_timeout'] for r in reports)
     comparison = dict(runs=reports, warmup_steps=plan_benchmark.WARMUP, timed_steps=plan_benchmark.SAMPLES,
-                      microbatches_per_step=microbatches, startup_timeout=startup_timeout,
+                      microbatches_per_step=max(r['microbatches_per_step'] for r in reports), startup_timeout=startup_timeout,
                       measurement_timeout=measurement_timeout, per_layout_timeout=startup_timeout + measurement_timeout)
+    if selected_run:
+        comparison['microbatches_per_step'] = selected_run['microbatches_per_step']
     return winner, dict(comparison, decision=decision)
 
 
@@ -692,7 +708,11 @@ def layout_options(args, candidates, selected, comparison, *, nccl, cards):
             row.update(status='unavailable', reason='NCCL unavailable')
         elif mode == 'fsdp2' and args.mixed_precision == 'fp16':
             row.update(status='unavailable', reason='FSDP2 does not use FP16')
-        elif mode == 'split' and pipeline and getattr(args, 'gradient_accumulation', None) == 1:
+        elif (mode in ('ddp', 'fsdp2') and getattr(args, '_global_units', None) and len(cards) >= 2
+              and not any(args._global_units % n == 0 for n in range(2, len(cards) + 1))):
+            row.update(status='incompatible_batch', reason='global batch cannot be divided evenly among replicas')
+        elif mode == 'split' and pipeline and (getattr(args, 'gradient_accumulation', None) == 1
+                                              or getattr(args, '_global_units', None) == 1):
             row.update(status='not_requested', reason='pipeline needs at least two microbatches')
         elif mode == 'split' and pipeline and getattr(args, 'mtp', False):
             row.update(status='not_requested', reason='MTP uses serial layer splitting')
@@ -762,6 +782,7 @@ def report(args, torch, *, progress=None):
             result['notes'].append('This PyTorch build has no CUDA support. Use the README GPU environment setup.')
         return result
     args = copy(args)
+    args._global_units = plan_search.global_units(args, cards)
     if args.parallelism is not None:
         required = args.nproc or 2
         if len(cards) < required:
@@ -769,6 +790,10 @@ def report(args, torch, *, progress=None):
             return result
         if args.parallelism in ('ddp', 'fsdp2') and not nccl:
             result['reason'] = f'--parallelism {args.parallelism} requires NCCL for CUDA.'
+            return result
+        if (args.parallelism in ('ddp', 'fsdp2') and args._global_units
+                and not any(args._global_units % n == 0 for n in range(2, len(cards) + 1))):
+            result['reason'] = 'No available replica count divides --global-batch-size / --batch-size evenly.'
             return result
         if args.parallelism == 'fsdp2' and args.mixed_precision == 'fp16':
             result['reason'] = precision.FSDP_FP16
@@ -824,20 +849,31 @@ def report(args, torch, *, progress=None):
                     args=args, revision=revision)
             return memory_shapes[key]
 
+        # CE policy search is layout-independent. Use the largest local-token
+        # envelope (single rank) so global budgets remain conservative there,
+        # while each actual layout gets its exact world-resolved shape below.
+        policy_batch, policy_length = (token_shape('single', ()) if token_batching else (batch, length))
         for kind in allowed:
             if kind not in budgets:
                 continue
-            policy_batch, policy_length = (token_shape('single', ()) if token_batching else (batch, length))
+            units = args._global_units
+            if getattr(args, 'global_batch_size', None):
+                if args.global_batch_size % batch:
+                    continue
+                units = args.global_batch_size // batch
             for policy in plan_search.policies(args, budgets[kind].get('linear_ce'), policy_length, policy_batch):
-                profile = dict(budgets[kind], linear_ce=policy)
+                profile = dict(budgets[kind], linear_ce=policy, global_units=units)
                 for layout in layouts(cards, profile, goal=planning_goal, optimizer=kind, batch_size=batch,
                                       max_length=length, nccl=nccl, stage=args.stage,
                                       mixed_precision=args.mixed_precision, tf32=args.tf32, pipeline=args.mp_pipeline,
                                       parallelism=args.parallelism, nproc=args.nproc,
                                       token_batching=token_batching,
                                       token_memory_shape=token_shape if token_batching else None):
-                    if not layout.mp_pipeline or getattr(args, 'gradient_accumulation', None) != 1:
-                        yield plan_choices.Candidate(kind, layout)
+                    if units and units % layout.replicas:
+                        continue
+                    if layout.mp_pipeline and (units == 1 or getattr(args, 'gradient_accumulation', None) == 1):
+                        continue
+                    yield plan_choices.Candidate(kind, layout)
 
     lengths = plan_choices.context_lengths(args.max_length, metadata.get('context_limit', plan_choices.CONTEXT_TARGET))
     decision = plan_choices.select_windows(lengths, candidates_at, goal=planning_goal, preference=allowed,
@@ -932,25 +968,31 @@ def report(args, torch, *, progress=None):
             progress.finish(why, status='SKIP', stage=(4, 'Layout trials'))
         if comparison is not None:
             result['benchmark'] = comparison
+            if len({run['trial_global_batch_size'] for run in comparison['runs']}) > 1:
+                result['batch_warning'] = ('Fixed per-rank accumulation gives different global batches. '
+                                           'Use --global-batch-size for equal work per update.')
             if layout is None:
                 result.pop('linear_ce', None)
                 result['reason'] = 'None of the tested layouts completed the synthetic training trial.'
+    if layout is not None and (args.goal == 'throughput' or args._global_units):
+        args.gradient_accumulation = plan_search.accumulation(args, layout)
+        result.update(gradient_accumulation=args.gradient_accumulation,
+                      global_batch_size=args.batch_size * layout.replicas * args.gradient_accumulation)
+        if layout.linear_ce:
+            result['linear_ce'] = layout.linear_ce
+        if comparison:
+            winner = next(r for r in comparison['runs'] if r.get('selected'))
+            result['tokens_per_second'] = winner['tokens_per_second']
+            result['trial_global_batch_size'] = winner['trial_global_batch_size']
     if layout is not None:
-        accumulation = args.gradient_accumulation or 16
-        replicas = len(layout.cards) if layout.mode in ('ddp', 'fsdp2') else 1
-        policy = batching_policy(args, world=replicas, accumulation=accumulation)
+        accumulation = plan_search.accumulation(args, layout)
+        policy = batching_policy(args, world=layout.replicas, accumulation=accumulation)
         if policy is not None:
             result['batching'] = policy.record()
-            metrics = batching_metrics(args, revision, policy, world=replicas,
+            metrics = batching_metrics(args, revision, policy, world=layout.replicas,
                                        accumulation=accumulation)
             if metrics is not None:
                 result['batching_metrics'] = metrics
-        if args.goal == 'throughput':
-            if layout.linear_ce:
-                result['linear_ce'] = layout.linear_ce
-            if comparison:
-                winner = next(r for r in comparison['runs'] if r.get('selected'))
-                result['tokens_per_second'] = winner['tokens_per_second']
     eta_stage = (5, 'Training time')
     if comparison is not None:
         if progress is not None and progress.stages >= 5:
@@ -1145,7 +1187,7 @@ def print_training_time(report, *, details=False):
     if report['trial_microbatches'] != report['gradient_accumulation']:
         print(f"  Trial uses {report['trial_microbatches']} microbatches/update; "
               f"training uses {report['gradient_accumulation']}. "
-              'For a closer trial, set --gradient-accumulation explicitly.')
+              'Set --global-batch-size to match trial and training batches.')
 
 
 def print_report(result, *, details=False, default_data=False):
@@ -1159,10 +1201,6 @@ def print_report(result, *, details=False, default_data=False):
               'after the estimated peak and safety margin.')
         if policy := result.get('linear_ce'):
             print(f'Linear CE: {loss_config.describe(policy)}.')
-        if 'tokens_per_second' in result:
-            print(f"Measured {result['tokens_per_second']:,.0f} supervised tokens/s.")
-        elif result.get('goal') == 'throughput':
-            print('Estimate only. Throughput was not measured.')
         if batching := result.get('batching'):
             unit = 'tokens/microbatch' if batching['token_budget_scope'] == 'rank' else 'tokens/update'
             print(f"Token batching: {batching['mode']}; requested budget "
@@ -1175,6 +1213,14 @@ def print_report(result, *, details=False, default_data=False):
                       f"packing utilization {metrics['packing_utilization']:.1%}.")
             elif metrics.get('reason'):
                 print(f"Token plan unavailable: {metrics['reason']}")
+        if 'global_batch_size' in result:
+            print(f"Global batch: {result['global_batch_size']} examples/update "
+                  f"({result['gradient_accumulation']} microbatches per rank).")
+            if 'tokens_per_second' in result:
+                print(f"Measured {result['tokens_per_second']:,.0f} supervised tokens/s "
+                      f"with {result['trial_global_batch_size']} examples per trial update.")
+            elif result['goal'] == 'throughput':
+                print('Estimate only. Throughput was not measured.')
         if reason := result.get('optimizer_reason'):
             print(f'Optimizer: {plan_choices.OPTIMIZER_LABELS[result["optimizer"]]} (auto: {reason}).')
         if target := result.get('automatic_context_target'):
@@ -1215,14 +1261,16 @@ def print_report(result, *, details=False, default_data=False):
         else:
             print(result['reason'])
     if result.get('goal') == 'throughput' and result.get('benchmark'):
+        if warning := result.get('batch_warning'):
+            print('Warning: ' + warning)
         print('Synthetic trials (* recommended)')
-        print('  Layout         CE             GPUs  Tokens/s')
+        print('  Layout         CE             GPUs  Global batch  Tokens/s')
         for trial in result['benchmark']['runs']:
             name = option_name(trial['mode'], trial['mp_pipeline'])
             ce = plan_search.label(trial.get('linear_ce'))
             rate = f"{trial['tokens_per_second']:,.1f}" if trial['status'] == 'passed' else trial['status']
             marker = '*' if trial.get('selected') else ' '
-            print(f"{marker} {name:<14} {ce:<14} {len(trial['gpus']):>4}  {rate:>8}")
+            print(f"{marker} {name:<14} {ce:<14} {len(trial['gpus']):>4}  {trial['trial_global_batch_size']:>12}  {rate:>8}")
     print_other_options(result)
     if estimate := result.get('training_time'):
         print_training_time(estimate, details=details)
@@ -1285,8 +1333,11 @@ def main(argv=None):
     parser.add_argument('--epochs', type=int, default=1, metavar='N', help='full passes in the estimate (default: 1)')
     parser.add_argument('--max-steps', type=int, metavar='N', help='cap optimizer updates in the estimate and command')
     wsd.add_options(parser)
-    parser.add_argument('--gradient-accumulation', type=int, metavar='N',
-                        help='trial and training microbatches per update; omit for a short trial and the train default')
+    batches = parser.add_mutually_exclusive_group()
+    batches.add_argument('--gradient-accumulation', type=int, metavar='N',
+                         help='fix microbatches per rank for trials and training (global batch can vary by layout)')
+    batches.add_argument('--global-batch-size', type=int, metavar='N',
+                         help='fix examples per update across layouts for trials and training')
     parser.add_argument('--seed', type=int, default=plan_eta.TRAIN_SEED, metavar='N',
                         help='training shuffle seed (default: 42)')
     parser.add_argument('--output', metavar='DIR',
@@ -1326,6 +1377,8 @@ def main(argv=None):
         parser.error('--block-attnres requires serial MP, use --parallelism mp')
     if (args.packing == 'bfd' or args.token_budget is not None) and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):
         parser.error('token batching does not support --parallelism mp-pipeline; use single, DDP, FSDP2 or serial MP')
+    if (args.packing == 'bfd' or args.token_budget is not None) and args.global_batch_size is not None:
+        parser.error('token batching cannot be combined with --global-batch-size; use --gradient-accumulation')
     if args.esc and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):
         parser.error('--esc requires serial MP, use --parallelism mp')
     if args.ple and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):
@@ -1344,6 +1397,14 @@ def main(argv=None):
         parser.error('--nproc needs --parallelism ddp or fsdp2 and a value of at least 2')
     if (args.max_length is not None and args.max_length < 2) or args.batch_size < 1:
         parser.error('--max-length must be at least 2 and --batch-size must be positive')
+    if args.global_batch_size is not None:
+        if args.global_batch_size < 1 or args.global_batch_size % args.batch_size:
+            parser.error('--global-batch-size must be a positive multiple of --batch-size')
+        units = args.global_batch_size // args.batch_size
+        if args.nproc and units % args.nproc:
+            parser.error('--global-batch-size must be divisible by --batch-size times --nproc')
+        if units == 1 and (args.parallelism in ('ddp', 'fsdp2', 'mp-pipeline') or args.mp_pipeline):
+            parser.error('the requested parallelism needs at least two batches per global update')
     stages = 5 if not args.no_benchmark and plan_eta.has_training_file(args) else 4
     with CommandProgress('Plan', stages, enabled=not args.json, transient=True) as progress:
         progress.stage(1, 'Python & CUDA', 'Importing PyTorch')

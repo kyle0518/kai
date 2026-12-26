@@ -1,5 +1,9 @@
-"""Bound the planner's CE search and compare measured layouts."""
+"""Bound the planner's CE search and match work per update across layouts."""
+from math import lcm
+
 from kai_model import ce
+
+from . import plan_eta
 
 
 CHUNKS = (2048, 1024, 512, 256, 128)
@@ -46,6 +50,33 @@ def label(policy):
     if not policy:
         return ''
     return policy['backend'] + (f"/{policy['chunk_size']}" if 'chunk_size' in policy else '')
+
+
+def global_units(args, cards):
+    """Number of per-device batches in one global training update."""
+    if getattr(args, 'global_batch_size', None):
+        return args.global_batch_size // args.batch_size
+    if args.goal != 'throughput' or getattr(args, 'gradient_accumulation', None):
+        return None
+    # Round up to a multiple of the available world size, e.g. 18 for three GPUs.
+    ranks = getattr(args, 'nproc', None) or len(cards)
+    return ((plan_eta.TRAIN_ACCUMULATION + ranks - 1) // ranks) * ranks
+
+
+def accumulation(args, layout):
+    units = getattr(args, '_global_units', None)
+    if units is not None:
+        return units // layout.replicas
+    return getattr(args, 'gradient_accumulation', None) or plan_eta.TRAIN_ACCUMULATION
+
+
+def trial_units(args, profiles, minimum):
+    """Use a shorter but still matched batch unless the user specified the batch."""
+    units = getattr(args, '_global_units', None)
+    if units is None or getattr(args, 'global_batch_size', None):
+        return units
+    multiple = lcm(*(layout.replicas for layout in profiles))
+    return min(units, minimum * multiple)
 
 
 def representatives(candidates, selected, goal):

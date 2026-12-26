@@ -1190,7 +1190,7 @@ class RealModelPlan(unittest.TestCase):
     def test_throughput_selects_chunked_ddp_when_standard_exceeds_vram(self):
         def measure(layout, _, *, payload):
             self.assertEqual(payload['linear_ce'], layout.linear_ce)
-            self.assertEqual(payload['microbatches'], plan_benchmark.MICROBATCHES)
+            self.assertEqual(payload['microbatches'] * layout.replicas, 4)
             self.assertEqual(payload['mixed_precision'], 'off')
             self.assertGreaterEqual(layout.spare, 0)
             size = layout.linear_ce.get('chunk_size')
@@ -1202,7 +1202,8 @@ class RealModelPlan(unittest.TestCase):
         runs = doc['benchmark']['runs']
         self.assertEqual({(r['mode'], r['mp_pipeline']) for r in runs},
                          {('ddp', False), ('single', False), ('split', False), ('split', True), ('fsdp2', False)})
-        self.assertEqual({r['microbatches_per_step'] for r in runs}, {plan_benchmark.MICROBATCHES})
+        self.assertEqual({r['global_batch_size'] for r in runs}, {16})
+        self.assertEqual({r['trial_global_batch_size'] for r in runs}, {4})
         self.assertEqual({r['linear_ce']['chunk_size'] for r in runs if r['mode'] == 'ddp'}, {128, 256, 512})
         standard = next(row for row in doc['ce_candidates']
                         if row['mode'] == 'ddp' and row['linear_ce']['backend'] == 'standard')
@@ -1211,7 +1212,8 @@ class RealModelPlan(unittest.TestCase):
         self.assertEqual(doc['tokens_per_second'], 620)
         self.assertEqual(doc['linear_ce'], dict(backend='chunked', chunk_size=512))
         self.assertEqual([r['mode'] for r in runs if r.get('selected')], ['ddp'])
-        for flag in ('--parallelism ddp --nproc 2', '--loss-backend chunked --logit-chunk-size 512'):
+        for flag in ('--parallelism ddp --nproc 2', '--loss-backend chunked --logit-chunk-size 512',
+                     '--gradient-accumulation 8'):
             self.assertIn(flag, doc['recommended_usage'])
         out = io.StringIO()
         with redirect_stdout(out):
@@ -1221,22 +1223,22 @@ class RealModelPlan(unittest.TestCase):
         self.assertIn('* DDP', out.getvalue())
         self.assertIn('chunked/512', out.getvalue())
 
-    def test_throughput_compares_standard_mp_with_chunked_ddp_at_same_accumulation(self):
+    def test_throughput_compares_standard_mp_with_chunked_ddp_at_fixed_global_batch(self):
         def measure(layout, _, *, payload):
-            self.assertEqual(payload['microbatches'], plan_benchmark.MICROBATCHES)
+            self.assertEqual(payload['microbatches'] * layout.replicas, 6)
             if layout.mode == 'ddp' and layout.linear_ce.get('chunk_size') == 512:
                 return dict(status='oom')
             fast = layout.mode == 'split' and not layout.mp_pipeline and layout.linear_ce['backend'] == 'standard'
             return dict(status='passed', tokens_per_second=500 if fast else 400)
 
-        doc = self.dual_t4_plan(2048, measure)
+        doc = self.dual_t4_plan(2048, measure, '--global-batch-size', '6')
         self.assertEqual(doc['parallelism'], 'mp')
         self.assertEqual(doc['linear_ce'], dict(backend='standard'))
         self.assertIn('--loss-backend standard', doc['recommended_usage'])
         self.assertNotIn('--logit-chunk-size', doc['recommended_usage'])
-        self.assertNotIn('--gradient-accumulation', doc['recommended_usage'])
+        self.assertIn('--gradient-accumulation 6', doc['recommended_usage'])
         runs = doc['benchmark']['runs']
-        self.assertEqual({r['microbatches_per_step'] for r in runs}, {plan_benchmark.MICROBATCHES})
+        self.assertEqual({r['global_batch_size'] for r in runs}, {6})
         self.assertTrue(any(r['status'] == 'oom' for r in runs))
         self.assertFalse(any(r['mode'] == 'ddp' and r['linear_ce']['backend'] == 'standard' for r in runs))
 
@@ -1275,6 +1277,26 @@ class RealModelPlan(unittest.TestCase):
                 self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             self.dual_t4_plan(2048, AssertionError('invalid flags'),
                               '--parallelism', 'mp-pipeline', '--gradient-accumulation', '1')
+
+    def test_throughput_honors_pinned_ce_and_indivisible_batch(self):
+        def measure(layout, _, *, payload):
+            self.assertEqual(layout.replicas, 1)
+            self.assertEqual(payload['linear_ce'], dict(backend='chunked', chunk_size=192))
+            return dict(status='passed', tokens_per_second=450 if layout.mode == 'single' else 200)
+
+        flags = ('--global-batch-size', '3', '--logit-chunk-size', '192')
+        doc = self.dual_t4_plan(2048, measure, *flags)
+        self.assertEqual(doc['recommendation'], 'single')
+        self.assertEqual(doc['layout_options'][0]['status'], 'incompatible_batch')
+        self.assertEqual(doc['gradient_accumulation'], 3)
+        self.assertIn('--logit-chunk-size 192', doc['recommended_usage'])
+        rejected = self.dual_t4_plan(2048, AssertionError('unexpected trial'), '--parallelism', 'ddp', *flags)
+        self.assertIsNone(rejected['recommendation'])
+        self.assertIn('replica count', rejected['reason'])
+        for extra in (('--gradient-accumulation', '2'), ('--batch-size', '2'),
+                      ('--parallelism', 'fsdp2', '--nproc', '2')):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                self.dual_t4_plan(2048, AssertionError('invalid flags'), *flags, *extra)
 
     def test_kaggle_oom_replay_does_not_recommend_2048_but_1024_clears(self):
         cards = [plan.GPU(i, 'Tesla T4', int(14.46*GIB), int(14.56*GIB), False) for i in range(2)]
