@@ -388,7 +388,10 @@ def _probe_conv(ops, module, device, dtype, training, ranges):
     ).unsqueeze(0)
 
     def inputs():
-        x = _example((1, channels, total), device, dtype, start=-.2, end=.2, grad=training)
+        # Match in_proj_qkv(...).transpose(1, 2). seq_idx needs stride(1) == 1
+        # in the [batch, channels, time] view. Enable gradients on the leaf view.
+        x = _example((1, total, channels), device, dtype, start=-.2, end=.2, grad=False)
+        x = x.transpose(1, 2).requires_grad_(training)
         conv = torch.nn.Conv1d(
             channels, channels, kernel, groups=module.conv1d.groups,
             bias=module.conv1d.bias is not None, device='meta', dtype=weight_dtype).to_empty(
@@ -639,13 +642,17 @@ def probe(module, device, dtype, *, training, _execute=True):
         return report
 
     ranges = ((0, 5), (5, 8), (8, 10), (10, 11))
-    cu_cpu = torch.tensor([0, 5, 8, 10, 11], dtype=torch.int64)
-    cu_device = cu_cpu.to(device=device, dtype=torch.int32)
     try:
         context = torch.enable_grad() if training else torch.no_grad()
         rng_devices = [device.index] if device.index is not None else []
         with torch.random.fork_rng(devices=rng_devices), context, torch.cuda.device(device):
             conv = _probe_conv(ops, module, device, dtype, training, ranges)
+            if not conv['forward'] or (training and not conv['backward']):
+                skipped = dict(forward=False, backward=None, metrics={},
+                               reason='skipped after causal-conv1d check failed')
+                return _summarize(report, conv, skipped)
+            cu_cpu = torch.tensor([0, 5, 8, 10, 11], dtype=torch.int64)
+            cu_device = cu_cpu.to(device=device, dtype=torch.int32)
             gdn = _probe_gdn(ops, module, device, dtype, training, ranges, cu_device, cu_cpu)
     except (RuntimeError, ValueError, TypeError, NotImplementedError) as error:
         report['reason'] = _operator_error(error)

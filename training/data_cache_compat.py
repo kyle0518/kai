@@ -1050,6 +1050,14 @@ PRE_EXECUTION = {
 }
 
 
+# Only the synthetic convolution probe changed. Preserve the recorded
+# execution backend, training math, data and every other source pin.
+PACKED_CONV_PROBE = {
+    'varlen_gdn.py': (INTEGRATED_EXECUTION['varlen_gdn.py'],
+                      '3ca278d72d6a55fb32a499fe041e27803f98e7ef58e27ca46bbc7beab33bbf1f'),
+}
+
+
 # Exact transition from the monolithic trainer to training/engine. Every
 # extracted file is required, even for a resume from a much older checkpoint.
 ENGINE_SPLIT = {
@@ -1118,7 +1126,13 @@ def pre_cpt_tokens_match(previous, current):
         return False
     if current.get('source_sha256', {}).get('train.py') == ENGINE_SPLIT['train.py']:
         prior = before_engine_split(current)
-        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
+        if prior is None:
+            return False
+        if 'packed_execution' in current:
+            old_probe = _before_source_change(current, PACKED_CONV_PROBE, anchor='varlen_gdn.py')
+            if old_probe is not None:
+                return resume_matches(previous, old_probe) or pre_cpt_tokens_match(previous, old_probe)
+        return resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)
     prior = before_execution(previous, current)
     if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
         return True
