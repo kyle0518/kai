@@ -55,6 +55,7 @@ def setup(argv):
 def doctor(argv):
     from . import qwen
     from .arguments import add_gdn_options, check_compile_workers
+    from .cli import add_token_batching_options, check_token_batching_args
     from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
     from .progress_style import CommandProgress
     from kai_model import loss_config
@@ -64,6 +65,7 @@ def doctor(argv):
     loss_config.add_options(p)
     p.add_argument('--check-ce', action='store_true',
                    help='check standard/chunked CE numerical parity and probe Liger fused CE when available')
+    add_token_batching_options(p)
     add_loop_option(p, help='also probe the Loop gate and its configured schedule')
     add_loop_layers_option(p, allow_lora=False)
     p.add_argument('--model', default=qwen.MODEL_ID,
@@ -71,6 +73,7 @@ def doctor(argv):
     p.add_argument('--revision', help='Hub revision for --model; built-in Qwen pins are automatic')
     args = p.parse_args(argv)
     check_loop_layers(p, args)
+    check_token_batching_args(p, args)
     check_python(p)
     check_compile_workers(p, args)
     loss_config.check_args(p, args)

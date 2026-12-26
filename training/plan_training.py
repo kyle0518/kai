@@ -5,9 +5,11 @@ from dataclasses import asdict, dataclass, field
 import gc
 from itertools import permutations
 import json
+import math
 import os
 from pathlib import Path
 import shlex
+from types import SimpleNamespace
 
 from . import mp_pipeline, plan_choices, plan_eta, plan_search, precision, qwen
 from kai_model import ce, loss_config, mtp_config, ple_config
@@ -193,7 +195,8 @@ def model_budget(args, torch):
 
 
 def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
-            stage='cpt', mixed_precision='auto', tf32='auto', pipeline=None, parallelism=None, nproc=None):
+            stage='cpt', mixed_precision='auto', tf32='auto', pipeline=None, parallelism=None, nproc=None,
+            token_batching=False, token_memory_shape=None):
     shape = budget['shape']
     requested = PARALLEL_LAYOUTS.get(parallelism)
     mtp_depth = budget.get('mtp_depth', 0)
@@ -210,6 +213,9 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             return
         muon_compute_dtype = ('bf16' if caps.bf16 else 'fp32') if uses_muon else None
         profile = (budget.get('fp32_muon') or budget) if muon_compute_dtype == 'fp32' else budget
+        layout_batch_size, layout_max_length = batch_size, max_length
+        if token_memory_shape is not None:
+            layout_batch_size, layout_max_length = token_memory_shape(mode, cards)
         if mode == 'fsdp2':
             state = fsdp_state(budget['shapes'], len(cards), optimizer, muon_masks=budget.get('muon_masks'),
                                optimizer_methods=budget.get('optimizer_methods'), muon_compute_dtype=muon_compute_dtype)
@@ -224,10 +230,10 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             split_variants = ((requested[1],) if requested is not None and mode == 'split' else
                               (False, True) if pipeline is None else (pipeline,))
             for pipelined in (split_variants if mode == 'split' else (False,)):
-                if pipelined and (mtp_depth or shape.ple_layers or shape.esc or shape.block_attnres):
+                if pipelined and (token_batching or mtp_depth or shape.ple_layers or shape.esc or shape.block_attnres):
                     continue
                 yield Layout(mode, cards, estimate(shape, states, mode=mode, cut=profile['cut'],
-                                                   batch_size=batch_size, max_length=max_length,
+                                                   batch_size=layout_batch_size, max_length=layout_max_length,
                                                    mixed_precision=mixed, mp_pipeline=pipelined, mtp_depth=mtp_depth,
                                                    linear_ce=budget.get('linear_ce')),
                              mixed, enabled, pipelined, muon_compute_dtype, budget.get('linear_ce'))
@@ -468,6 +474,115 @@ def unused_output(requested, stage):
     raise ValueError(f'No unused training output name near {base}')
 
 
+def batching_memory_shape(length, budget, *, packing, args=None, revision=None):
+    """Return a physical-token envelope for a planned microbatch.
+
+    Packed rows contain at most ``budget`` decoder tokens (or one complete
+    over-budget sample). Padded rows can be much wider than their token sum:
+    ``[2048, 1]`` under a 2049-token budget occupies 4096 physical tokens.
+    Use the prepared lengths when available; otherwise bound every possible
+    positive-length bin rather than assuming a fixed padding multiplier.
+    """
+    if packing:
+        return 1, max(length, budget)
+    physical = None
+    if args is not None and plan_eta.has_training_file(args):
+        try:
+            lengths, _ = batching_lengths(args, revision, max_length=length)
+            decoder = tuple(value - 1 for value in lengths)
+            from .variable import pack_indices
+
+            bins = pack_indices(decoder, budget, seed=getattr(args, 'seed', 42), shuffle=False)
+            physical = max((len(bin_) * max(decoder[index] for index in bin_) for bin_ in bins),
+                           default=0)
+        except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+            physical = None
+    if physical is None:
+        # For n rows with maximum decoder length M, the smallest feasible token
+        # sum is M + n - 1. Maximizing n * min(length, budget - n + 1) over
+        # integer n gives an exact worst-case bound without iterating a huge budget.
+        candidates = {1, budget, (budget + 1) // 2, (budget + 2) // 2, budget - length + 1}
+        physical = max(n * min(length, budget - n + 1)
+                       for n in candidates if 1 <= n <= budget)
+    return 1, max(length, physical)
+
+
+def batching_policy(args, *, world, accumulation):
+    """Resolve the effective per-microbatch budget for one planned layout."""
+    from .token_batching import policy_from_args
+
+    options = copy(args)
+    options.gradient_accumulation = accumulation
+    return policy_from_args(options, world)
+
+
+def batching_lengths(args, revision, *, max_length=None):
+    """Return complete example and supervised lengths for the prepared split."""
+    length = args.max_length if max_length is None else max_length
+    cache = getattr(args, '_kai_batching_lengths_cache', None)
+    if cache is None:
+        cache = {}
+        setattr(args, '_kai_batching_lengths_cache', cache)
+    key = (revision, length)
+    if key in cache:
+        return cache[key]
+    if args.stage == 'sft':
+        from . import qwen, train
+
+        folder = plan_eta.folder_for(args)
+        tokenizer = qwen.load_tokenizer(args.model, revision)
+        train.verify_inputs(folder / 'train.jsonl', folder / 'validation.jsonl')
+        examples = train.read_split(folder / 'train.jsonl', tokenizer, length)
+        if not examples:
+            raise ValueError('The training split has no supervised tokens')
+        result = tuple(example.length for example in examples), tuple(len(example.target) for example in examples)
+    else:
+        options = copy(args)
+        options.max_length = length
+        with plan_eta.prepared_targets(options, revision) as targets:
+            supervised = tuple(targets.count_at(index) for index in range(targets.examples))
+            result = tuple(value + 1 for value in supervised), supervised
+    cache[key] = result
+    return result
+
+
+def batching_update_budget(args, revision, policy, *, world):
+    """Count optimizer updates and supervised tokens under the token plan."""
+    from .token_batching import build_epoch_plan
+
+    lengths, supervised = batching_lengths(args, revision)
+    dataset = SimpleNamespace(example_lengths=lambda: lengths, supervised_lengths=lambda: supervised)
+    first = build_epoch_plan(dataset, policy, world=world, epoch=0)
+    steps_per_epoch = len(first)
+    epochs = getattr(args, 'epochs', 1)
+    cap = getattr(args, 'max_steps', None)
+    updates = min(epochs * steps_per_epoch, cap) if cap is not None else epochs * steps_per_epoch
+    full, partial = divmod(updates, steps_per_epoch)
+    tokens = full * sum(supervised)
+    if partial:
+        plan = build_epoch_plan(dataset, policy, world=world, epoch=full)
+        tokens += sum(sum(plan.supervised[index] for index in plan.group_indices(group))
+                      for group in range(partial))
+    return updates, tokens
+
+
+def batching_metrics(args, revision, policy, *, world, accumulation):
+    """Plan epoch 0 from prepared lengths, without materializing training batches."""
+    if policy is None or not plan_eta.has_training_file(args):
+        return None
+    from .token_batching import build_epoch_plan, epoch_metrics
+
+    try:
+        lengths, supervised = batching_lengths(args, revision)
+        dataset = SimpleNamespace(example_lengths=lambda: lengths, supervised_lengths=lambda: supervised)
+        epoch = build_epoch_plan(dataset, policy, world=world, epoch=0)
+        return dict(epoch_metrics(epoch), epoch=0, examples=len(lengths),
+                    optimizer_steps=len(epoch), world=world,
+                    gradient_accumulation=accumulation)
+    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+        return dict(status='unavailable', reason=str(error))
+
+
 def command(args, revision, layout, count, original_visibility):
     indices = tuple(g.index for g in layout.cards)
     visible = selected_visibility(indices, count, original_visibility)
@@ -487,6 +602,14 @@ def command(args, revision, layout, count, original_visibility):
         value = getattr(args, name, default)
         if value != default:
             flags.extend(('--' + name.replace('_', '-'), str(value)))
+    if getattr(args, 'packing', None) is not None:
+        flags.extend(('--packing', args.packing))
+    if getattr(args, 'token_budget', None) is not None:
+        flags.extend(('--token-budget', str(args.token_budget)))
+    if getattr(args, 'token_budget_scope', None) is not None:
+        flags.extend(('--token-budget-scope', args.token_budget_scope))
+    if getattr(args, 'packing_shuffle', None) is not None:
+        flags.append('--packing-shuffle' if args.packing_shuffle else '--no-packing-shuffle')
     if getattr(args, 'wsd', False):
         flags.append('--wsd')
     elif getattr(args, 'warmup', False):
@@ -685,17 +808,34 @@ def report(args, torch, *, progress=None):
     budgets = metadata.get('by_optimizer', {allowed[0]: metadata})
 
     planning_goal = 'throughput' if args.parallelism == 'ddp' else args.goal
+    memory_shapes = {}
 
     def candidates_at(length, batch=args.batch_size):
+        token_batching = args.packing == 'bfd' or args.token_budget is not None
+
+        def token_shape(mode, layout_cards):
+            replicas = len(layout_cards) if mode in ('ddp', 'fsdp2') else 1
+            accumulation = args.gradient_accumulation or 16
+            policy = batching_policy(args, world=replicas, accumulation=accumulation)
+            key = (length, policy.token_budget, policy.packing)
+            if key not in memory_shapes:
+                memory_shapes[key] = batching_memory_shape(
+                    length, policy.token_budget, packing=policy.packing,
+                    args=args, revision=revision)
+            return memory_shapes[key]
+
         for kind in allowed:
             if kind not in budgets:
                 continue
-            for policy in plan_search.policies(args, budgets[kind].get('linear_ce'), length, batch):
+            policy_batch, policy_length = (token_shape('single', ()) if token_batching else (batch, length))
+            for policy in plan_search.policies(args, budgets[kind].get('linear_ce'), policy_length, policy_batch):
                 profile = dict(budgets[kind], linear_ce=policy)
                 for layout in layouts(cards, profile, goal=planning_goal, optimizer=kind, batch_size=batch,
                                       max_length=length, nccl=nccl, stage=args.stage,
                                       mixed_precision=args.mixed_precision, tf32=args.tf32, pipeline=args.mp_pipeline,
-                                      parallelism=args.parallelism, nproc=args.nproc):
+                                      parallelism=args.parallelism, nproc=args.nproc,
+                                      token_batching=token_batching,
+                                      token_memory_shape=token_shape if token_batching else None):
                     if not layout.mp_pipeline or getattr(args, 'gradient_accumulation', None) != 1:
                         yield plan_choices.Candidate(kind, layout)
 
@@ -778,6 +918,10 @@ def report(args, torch, *, progress=None):
     result['notes'].append('Shape-based VRAM estimate, not a CUDA measurement. Includes full-length training '
                            'backward (including logits/loss), optimizer update and extra safety margin. '
                            'Model/data access and runtime errors unrelated to VRAM are not checked.')
+    if args.packing == 'bfd' or args.token_budget is not None:
+        result['notes'].append('Token-batching VRAM uses prepared BFD-bin dimensions when available and a worst-case '
+                               'physical-token envelope otherwise. Layout trials still time legacy fixed batches '
+                               'and do not validate packed kernels.')
     comparison = None
     if layout is not None:
         if progress is not None:
@@ -791,17 +935,46 @@ def report(args, torch, *, progress=None):
             if layout is None:
                 result.pop('linear_ce', None)
                 result['reason'] = 'None of the tested layouts completed the synthetic training trial.'
-    if layout is not None and args.goal == 'throughput':
-        if layout.linear_ce:
-            result['linear_ce'] = layout.linear_ce
-        if comparison:
-            winner = next(r for r in comparison['runs'] if r.get('selected'))
-            result['tokens_per_second'] = winner['tokens_per_second']
+    if layout is not None:
+        accumulation = args.gradient_accumulation or 16
+        replicas = len(layout.cards) if layout.mode in ('ddp', 'fsdp2') else 1
+        policy = batching_policy(args, world=replicas, accumulation=accumulation)
+        if policy is not None:
+            result['batching'] = policy.record()
+            metrics = batching_metrics(args, revision, policy, world=replicas,
+                                       accumulation=accumulation)
+            if metrics is not None:
+                result['batching_metrics'] = metrics
+        if args.goal == 'throughput':
+            if layout.linear_ce:
+                result['linear_ce'] = layout.linear_ce
+            if comparison:
+                winner = next(r for r in comparison['runs'] if r.get('selected'))
+                result['tokens_per_second'] = winner['tokens_per_second']
     eta_stage = (5, 'Training time')
     if comparison is not None:
         if progress is not None and progress.stages >= 5:
             progress.stage(*eta_stage, 'Counting the prepared training tokens')
         result['training_time'] = plan_eta.report(args, revision, comparison)
+        if (args.packing == 'bfd' or args.token_budget is not None) and result['training_time']['status'] == 'estimated':
+            try:
+                budgets = {}
+                for item in result['training_time']['layouts']:
+                    if item['trial_status'] != 'passed':
+                        continue
+                    workers = len(item['gpus']) if item['mode'] in ('ddp', 'fsdp2') else 1
+                    if workers not in budgets:
+                        budgets[workers] = batching_update_budget(
+                            args, revision, batching_policy(args, world=workers, accumulation=accumulation),
+                            world=workers)
+                    updates, tokens = budgets[workers]
+                    seconds = tokens / item['tokens_per_second']
+                    if math.isfinite(seconds) and seconds > 0:
+                        item.update(updates=updates, supervised_tokens=tokens,
+                                    estimated_training_seconds=seconds)
+            except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+                result['training_time'].update(status='unavailable', reason=str(error))
+                result['training_time'].pop('layouts', None)
         if progress is not None and progress.stages >= 5:
             estimated = result['training_time']['status'] == 'estimated'
             progress.finish('Estimated time from measured throughput.' if estimated else 'No time estimate available.',
@@ -990,6 +1163,18 @@ def print_report(result, *, details=False, default_data=False):
             print(f"Measured {result['tokens_per_second']:,.0f} supervised tokens/s.")
         elif result.get('goal') == 'throughput':
             print('Estimate only. Throughput was not measured.')
+        if batching := result.get('batching'):
+            unit = 'tokens/microbatch' if batching['token_budget_scope'] == 'rank' else 'tokens/update'
+            print(f"Token batching: {batching['mode']}; requested budget "
+                  f"{batching['requested_token_budget']:,} {unit}, "
+                  f"effective {batching['token_budget']:,} tokens/microbatch; "
+                  f"shuffle {'on' if batching['shuffle'] else 'off'}.")
+            if 'packed_batches' in (metrics := result.get('batching_metrics', {})):
+                print(f"Token plan (epoch {metrics['epoch']}): {metrics['packed_batches']:,} microbatches, "
+                      f"{metrics['valid_tokens']:,} valid tokens, padding {metrics['padding_ratio']:.1%}, "
+                      f"packing utilization {metrics['packing_utilization']:.1%}.")
+            elif metrics.get('reason'):
+                print(f"Token plan unavailable: {metrics['reason']}")
         if reason := result.get('optimizer_reason'):
             print(f'Optimizer: {plan_choices.OPTIMIZER_LABELS[result["optimizer"]]} (auto: {reason}).')
         if target := result.get('automatic_context_target'):
@@ -1056,6 +1241,7 @@ def print_report(result, *, details=False, default_data=False):
 
 def main(argv=None):
     from . import wsd
+    from .cli import add_token_batching_options, check_token_batching_args
 
     parser = argparse.ArgumentParser(
         prog='kai plan', description='Detect visible CUDA GPUs and recommend a command for fresh full CPT/SFT.')
@@ -1093,6 +1279,7 @@ def main(argv=None):
                         help='fixed context length; omit to try 2048 and shorter windows as needed')
     parser.add_argument('--batch-size', type=int, default=1, metavar='N',
                         help='examples per batch per device (default: 1)')
+    add_token_batching_options(parser)
     parser.add_argument('--data', metavar='DIR',
                         help='prepared directory for trainee command and time estimate (default: data/<stage>)')
     parser.add_argument('--epochs', type=int, default=1, metavar='N', help='full passes in the estimate (default: 1)')
@@ -1115,6 +1302,7 @@ def main(argv=None):
     display.add_argument('--details', action='store_true', help='show per-GPU estimates and notes after the summary')
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
+    check_token_batching_args(parser, args)
     check_loop_layers(parser, args)
     check_compile_workers(parser, args)
     wsd.check_args(parser, args)
@@ -1136,6 +1324,8 @@ def main(argv=None):
             parser.error('--ple-groups requires --ple')
     if args.block_attnres and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):
         parser.error('--block-attnres requires serial MP, use --parallelism mp')
+    if (args.packing == 'bfd' or args.token_budget is not None) and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):
+        parser.error('token batching does not support --parallelism mp-pipeline; use single, DDP, FSDP2 or serial MP')
     if args.esc and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):
         parser.error('--esc requires serial MP, use --parallelism mp')
     if args.ple and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):

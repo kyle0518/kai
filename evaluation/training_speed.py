@@ -46,6 +46,14 @@ def parser():
     p.add_argument('--tf32', choices=('auto', 'on', 'off'))
     p.add_argument('--batch-size', type=positive, default=1)
     p.add_argument('--gradient-accumulation', type=positive, help='default: 16, or 1 for CE sweeps')
+    from training.cli import add_token_batching_options
+
+    batching = p.add_argument_group(
+        'token-budget batching plans',
+        'Record policy and epoch metrics for matched synthetic lengths; timed GPU updates keep the legacy fixed batches.')
+    add_token_batching_options(batching)
+    baseline_batching = p.add_argument_group('baseline token-budget batching plan')
+    add_token_batching_options(baseline_batching, prefix='baseline-')
     lengths = p.add_mutually_exclusive_group()
     lengths.add_argument('--max-length', type=positive, help='single sequence length (default: 128 for paired runs)')
     lengths.add_argument('--lengths', type=positive, nargs='+', metavar='N',
@@ -76,6 +84,17 @@ def synthetic_rows(config, args, iteration):
     rows = (tuple(rng.randrange(1, config.vocab_size) for _ in range(args.max_length))
             for _ in range(args.batch_size * args.gradient_accumulation))
     return [Example(list(seq[:prompt]), list(seq[prompt:])) for seq in rows]
+
+
+def batching_report(args, config):
+    """Return the policy and token-only epoch metrics for the synthetic workload."""
+    from training.token_batching import build_epoch_plan, epoch_metrics, policy_from_args
+
+    policy = policy_from_args(args, world=1)
+    if policy is None:
+        return None
+    epoch = build_epoch_plan(synthetic_rows(config, args, 0), policy, world=1, epoch=0)
+    return policy.record(), dict(epoch_metrics(epoch), optimizer_steps=len(epoch))
 
 
 def candidate_ple_index(args, revision):
@@ -165,6 +184,7 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     result['effective_tokens_per_second'] = result.pop('input_tokens_per_second')
     if mtp:
         result['mtp_sampled_depths'] = depths
+    batching = batching_report(options, model.config)
     return dict(result, architecture=architecture, linear_ce=options.linear_ce,
                 loop_layers=(len(options.architecture_config['layers'])
                              if options.architecture_config['architecture'] == 'dualloop' else None),
@@ -173,7 +193,8 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
                 mtp=mtp_config.from_args(args) if mtp else None,
                 parallelism=parallelism, effective_tokens_per_update=tokens,
                 setup_seconds=setup_seconds, warmup_seconds=warmup_seconds,
-                initial_loss=initial_loss, losses=loss, peak_allocated_bytes_by_device=peaks, hardware=hw)
+                initial_loss=initial_loss, losses=loss, peak_allocated_bytes_by_device=peaks, hardware=hw,
+                **({'batching': batching[0], 'batching_metrics': batching[1]} if batching else {}))
 
 
 def measure_candidate(torch, args, revision, ple_index):
@@ -197,6 +218,8 @@ def run(args):
         # A baseline Loop defaults to the candidate width for a matched comparison.
         baseline_width = args.loop_layers if args.architecture == 'loop' else None
     baseline_args = SimpleNamespace(**vars(args))
+    for name in ('packing', 'token_budget', 'token_budget_scope', 'packing_shuffle'):
+        setattr(baseline_args, name, getattr(args, 'baseline_' + name))
     if args.baseline_loss_backend is not None or args.baseline_logit_chunk_size is not None:
         baseline_args.loss_backend = args.baseline_loss_backend
         baseline_args.logit_chunk_size = args.baseline_logit_chunk_size
@@ -223,6 +246,7 @@ def run(args):
 
 def parse_args(argv):
     from training.arguments import check_attention_options
+    from training.cli import check_token_batching_args
     from training import optimizer_mix
 
     p = parser()
@@ -236,6 +260,13 @@ def parse_args(argv):
         args.gradient_accumulation = args.gradient_accumulation or 16
     check_loop_layers(p, args)
     check_loop_layers(p, args, baseline=True)
+    check_token_batching_args(p, args)
+    check_token_batching_args(p, args, prefix='baseline-')
+    if (args.lengths or args.chunks) and any(
+            getattr(args, prefix + name) is not None
+            for prefix in ('', 'baseline_')
+            for name in ('packing', 'token_budget', 'token_budget_scope', 'packing_shuffle')):
+        p.error('token batching plans require paired full updates; omit --lengths and --chunks')
     optimizer_mix.check_args(p, args)
     check_attention_options(p, args)
     mtp_config.check_args(p, args)
@@ -278,6 +309,12 @@ def main(argv=None):
         print(f"{label}: {row['architecture']}{features}/{row['parallelism']}: CE={loss_name}, {row['median_ms']:.2f} ms/step, "
               f"{row['effective_tokens_per_second']:.1f} effective tokens/s; "
               f"peak bytes: {row['peak_allocated_bytes_by_device'] or 'not a CUDA run'}")
+        if batching := row.get('batching'):
+            metrics = row['batching_metrics']
+            print(f"  batching plan: {batching['mode']}, requested budget {batching['requested_token_budget']:,} "
+                  f"({batching['token_budget_scope']}), effective {batching['token_budget']:,}/microbatch; "
+                  f"{metrics['packed_batches']:,} microbatches, padding {metrics['padding_ratio']:.1%}, "
+                  f"packing utilization {metrics['packing_utilization']:.1%}.")
     print(f"Step time change: {report['step_time_delta_percent']:+.1f}% | "
           f"effective TPS change: {report['effective_tps_delta_percent']:+.1f}% (synthetic batches)")
     if args.json:

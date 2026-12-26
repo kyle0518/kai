@@ -184,6 +184,9 @@ def create(args, dtype, device, hardware):
     mtp_setup = ((args.model, args.revision, args.mtp_weight, getattr(args, 'mtp_depth', DEFAULT_DEPTH))
                  if getattr(args, 'mtp', False) else None)
     compose_model(model, settings, ple_index=ple_index, mtp_setup=mtp_setup)
+    from kai_model import varlen
+
+    varlen.attach(model)
     model.requires_grad_(True)
     optimizer_kind = getattr(args, 'optimizer', None) or 'adafactor'
     mix_config = getattr(args, 'optimizer_mix', None)
