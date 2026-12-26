@@ -159,7 +159,7 @@ def worker_phases(output):
 
 
 def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, show_progress=None,
-                   samples=SAMPLES, end_by=None):
+                   samples=SAMPLES, end_by=None, trace=None):
     # Popen.communicate can be retried after TimeoutExpired without losing the
     # captured output. The worker and parent share the system monotonic clock.
     end_by = math.inf if end_by is None else end_by
@@ -169,6 +169,18 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
     current = None
     last_printed = None
     last_notice = started
+    forwarded = 0
+
+    def phases(output):
+        # communicate() returns cumulative output, including fast stages which
+        # started and finished between two polls. Forward each exactly once.
+        nonlocal forwarded
+        items = list(worker_phases(output))
+        if trace:
+            for item in items[forwarded:]:
+                trace(bounded_detail(item['name']))
+            forwarded = len(items)
+        return items
 
     def progress(now, *, final=False):
         nonlocal last_notice, last_printed
@@ -195,7 +207,7 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
             output, _ = worker.communicate(timeout=max(0, min(POLL_SECONDS, deadline - perf_counter())))
         except subprocess.TimeoutExpired as error:
             now = perf_counter()
-            for item in worker_phases(error.output):
+            for item in phases(error.output):
                 current = item
                 stamp = item.get('at')
                 if (not measuring and item.get('timing') is True and type(stamp) in (int, float)
@@ -213,7 +225,7 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
                 output = stop_worker() or error.output
                 # stdout may have advanced during cleanup; timeout_phase still
                 # names the deadline in force when the stop decision was made.
-                final = list(worker_phases(output))
+                final = phases(output)
                 if final:
                     current = final[-1]
                 name = bounded_detail(current['name']) if current else None
@@ -230,7 +242,7 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
                                   last_stage=name)
             progress(now)
         else:
-            final = list(worker_phases(output))
+            final = phases(output)
             if final:
                 current = final[-1]
                 progress(perf_counter(), final=True)
@@ -312,8 +324,10 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
                                'Check nvidia-smi before retrying.') from error
 
     try:
+        diagnostic = payload.get('gdn_diagnostic')
         output, failure = wait_for_trial(worker, stop_worker, started=started, startup_timeout=startup_timeout,
-                                         timeout=timeout, show_progress=show_progress,
+                                         timeout=timeout, show_progress=None if diagnostic else show_progress,
+                                         trace=show_progress if diagnostic else None,
                                          samples=payload.get('samples', SAMPLES), end_by=payload.get('end_by'))
     finally:
         # Also covers signals and progress callbacks inside timeout handling.
@@ -328,6 +342,11 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
         if worker.returncode == 0 and line.startswith(MARKER):
             try:
                 result = json.loads(line[len(MARKER):])
+                if diagnostic:
+                    if (result.get('status') == 'passed' and result.get('backend') == 'fla+causal-conv1d'
+                            and math.isfinite(result['probe_seconds']) and result['probe_seconds'] >= 0):
+                        return result
+                    continue
                 if payload.get('probe_kind') and result.get('status') == 'fallback':
                     return result
                 if all(math.isfinite(t) and t > 0 for t in result['step_seconds']) and len(result['step_seconds']) == payload.get('samples', SAMPLES):
@@ -450,6 +469,11 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         group = distributed.Group.open('cuda', stack) if mode in ('ddp', 'fsdp2') else None
         device, _, hw = train.configure_device(target, local_rank=group.local if group else None)
         dtype = precision.runtime(torch, args, device, hw, group=group)
+        if payload.get('gdn_diagnostic'):
+            from .verify_gdn import diagnose
+            result = diagnose(torch, args, dtype, config, phase, payload.get('probe_seconds'))
+            print(MARKER + json.dumps(result), flush=True)
+            return
         requested_ple = payload.get('ple_groups')
         count = payload['batch_size']
         length = payload['max_length']

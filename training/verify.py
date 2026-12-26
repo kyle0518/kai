@@ -168,6 +168,10 @@ def cuda_setup(args, torch, count):
 
 
 def run(args, torch):
+    if getattr(args, 'focus', None) == 'gdn':
+        from . import verify_gdn
+        return verify_gdn.run(args, torch)
+
     from .verify_weights import snapshot
 
     with snapshot() as path:
@@ -313,6 +317,7 @@ def _run(args, torch, snapshot_path):
                        microbatches=max(map(len, spec['ranks'])), samples=args.repeats,
                        varlen_attention=attention, varlen_gdn=gdn, workload=spec, verify=True,
                        end_by=deadline, gdn_kernels=gdn_mode,
+                       gdn_compile_workers=getattr(args, 'gdn_compile_workers', None),
                        probe_seconds=probe_seconds if not cpu and gdn_mode == 'auto' else None)
         if snapshot_path:
             payload.update(snapshot_path=snapshot_path, reuse_snapshot=reuse_snapshot)
@@ -495,6 +500,8 @@ def _run(args, torch, snapshot_path):
 
 
 def main(argv=None):
+    from .arguments import add_compile_workers, check_compile_workers
+
     started = perf_counter()
     p = argparse.ArgumentParser(prog='kai verify', description=__doc__)
     p.add_argument('stage', choices=['cpt', 'sft'], nargs='?', default='cpt')
@@ -507,25 +514,35 @@ def main(argv=None):
     p.add_argument('--nproc', type=int)
     p.add_argument('--mixed-precision', choices=['auto', 'off', 'bf16', 'fp16'], default='auto')
     p.add_argument('--optimizer', choices=['adafactor', 'adamw', 'lion'], default='adafactor')
-    p.add_argument('--focus', choices=('all', 'ce', 'long-ce', 'packing'), default='all',
-                   help='ce includes DDP, long-ce uses one full sequence, packing prioritizes native kernels')
+    p.add_argument('--focus', choices=('all', 'ce', 'long-ce', 'packing', 'gdn'), default='all',
+                   help='ce includes DDP, long-ce uses one full sequence, packing prioritizes native kernels, '
+                        'gdn diagnoses native startup twice without training')
     p.add_argument('--max-length', type=int, help='default 512, or 2048 for --focus long-ce')
     p.add_argument('--examples', type=int, help='default 4, fixed at 1 for --focus long-ce')
     p.add_argument('--token-budget', type=int)
     p.add_argument('--chunk-size', type=int, default=256)
     p.add_argument('--fused', action='store_true')
     p.add_argument('--budget-seconds', type=int, default=300, help='total verification budget (default 300)')
-    p.add_argument('--timeout', type=int, default=120, help='per-worker startup or measurement limit')
+    p.add_argument('--timeout', type=int, help='worker limit in seconds (120, or 240 for GDN diagnosis)')
+    add_compile_workers(p)
     p.add_argument('--gdn-kernels', choices=('auto', 'off'), default='auto',
                    help='use off to compare with PyTorch GDN without the local CUDA probe')
     p.add_argument('--gdn-probe-seconds', type=int,
-                   help='CUDA GDN probe limit (default 15%% of budget, at most 45s, within --timeout)')
+                   help='CUDA GDN probe limit (15%% of budget up to 45s, no extra cap for --focus gdn)')
     p.add_argument('--repeats', type=int, default=5)
     p.add_argument('--json', type=Path, metavar='FILE', help='also save measurements to a new JSON file')
     args = p.parse_args(argv)
     args.started = started
+    check_compile_workers(p, args)
+    if args.timeout is None:
+        args.timeout = 240 if args.focus == 'gdn' else 120
+    if args.focus == 'gdn':
+        if args.device != 'cuda' or args.gdn_kernels == 'off':
+            p.error('--focus gdn needs CUDA and enabled GDN kernels')
+        if args.data or args.token_budget is not None or args.fused:
+            p.error('--focus gdn only probes kernels and does not run training updates')
     long_ce = args.focus == 'long-ce'
-    if args.focus in ('long-ce', 'packing'):
+    if args.focus in ('long-ce', 'packing', 'gdn'):
         if args.parallelism == 'ddp' or args.nproc is not None:
             p.error('DDP requires --focus all or --focus ce')
         args.parallelism = 'single'

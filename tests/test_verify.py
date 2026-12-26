@@ -249,3 +249,98 @@ class VerifyTests(unittest.TestCase):
         self.assertIn('estimate', runs['bfd-padded']['reason'])
         self.assertEqual(runs['ddp-standard']['comparison']['verdict'], 'CONFIRMED')
         self.assertEqual(len(calls), 6)
+
+class GdnDiagnosticTests(unittest.TestCase):
+    def test_trace_keeps_short_phases_once_even_on_timeout(self):
+        now, seen = [0.], []
+
+        def poll(timeout):
+            now[0] += timeout
+            raise subprocess.TimeoutExpired('trial', timeout, output=output.encode())
+
+        output = ''.join(plan_benchmark.PHASE_MARKER + json.dumps(dict(name=name, at=0.)) + '\n'
+                         for name in ['import', 'forward', 'backward'])
+        with patch.object(plan_benchmark, 'perf_counter', side_effect=lambda: now[0]):
+            _, failure = plan_benchmark.wait_for_trial(
+                NS(communicate=poll), lambda: output, started=0., startup_timeout=5, timeout=10, trace=seen.append)
+        self.assertEqual(seen, ['import', 'forward', 'backward'])
+        self.assertEqual(failure['last_stage'], 'backward')
+        self.assertEqual(now[0], 5.)
+
+    def test_gdn_cli_uses_fresh_workers_same_precision_and_never_retries_on_torch(self):
+        import torch
+        from training import qwen
+
+        passed = dict(status='passed', probe_seconds=4., backend='fla+causal-conv1d')
+        timeout = dict(status='timeout', error='probe stopped')
+        for outcomes in ([passed.copy(), passed.copy()], [timeout]):
+            with (patch.object(torch.cuda, 'device_count', return_value=1),
+                  patch.object(torch.cuda, 'get_device_name', return_value='test'),
+                  patch.object(torch.cuda, 'get_device_capability', return_value=(7, 5)),
+                  patch.object(torch.cuda, 'mem_get_info', return_value=(10, 20)),
+                  patch.object(qwen, 'config_for_model', return_value=NS(to_dict=lambda: {})),
+                  patch.object(plan_benchmark, 'worker_command', side_effect=outcomes) as worker,
+                  patch.dict(os.environ, CUDA_VISIBLE_DEVICES='GPU-1'),
+                  redirect_stdout(io.StringIO())):
+                command = ['--focus', 'gdn', '--gdn-compile-workers', '1']
+                if len(outcomes) == 2:
+                    report = verify.main(command)
+                    self.assertTrue(report['ok'])
+                    self.assertEqual([row['name'] for row in report['runs']], ['initial', 'fresh-process'])
+                else:
+                    with self.assertRaises(SystemExit):
+                        verify.main(command)
+                self.assertEqual(worker.call_count, len(outcomes))
+                for call in worker.call_args_list:
+                    self.assertEqual(call.args[1], 'GPU-1')
+                    self.assertEqual(call.kwargs['startup_timeout'], 240)
+                    data = call.kwargs['payload']
+                    self.assertTrue(data['require_gdn_kernels'])
+                    self.assertEqual(data['gdn_compile_workers'], 1)
+                    self.assertEqual(data['mixed_precision'], 'off')
+                    self.assertIsNone(data['probe_seconds'])
+                    self.assertNotIn('snapshot_path', data)
+
+    def test_probe_instruments_real_call_boundaries_and_restores_hooks(self):
+        import sys
+        import torch
+        from training import qwen, triton_warmup, verify_gdn
+
+        class Tuner:
+            def _bench(self):
+                return 42
+
+            def check_disk_cache(self, key, configs, benchmark):
+                if not key:
+                    benchmark()
+                return bool(key)
+
+        def original():
+            return 1
+
+        modules = {'causal_conv1d': NS(causal_conv1d_fn=original),
+                   'fla.ops': NS(gated_delta_rule=NS(chunk_gated_delta_rule=original)),
+                   'triton': NS(__version__='test'), 'triton.runtime.autotuner': NS(Autotuner=Tuner)}
+        prior = (torch.Tensor.backward, Tuner._bench, Tuner.check_disk_cache, triton_warmup._warm_candidates)
+        seen = []
+        def phase(name, **kwargs):
+            seen.append((name, kwargs['probe_seconds']))
+
+        def probe(*args):
+            modules['fla.ops'].gated_delta_rule.chunk_gated_delta_rule()
+            modules['causal_conv1d'].causal_conv1d_fn()
+            torch.tensor(1., requires_grad=True).backward()
+            t = Tuner()
+            t.check_disk_cache(False, [1, 2], t._bench)
+            t.check_disk_cache(True, [1, 2], t._bench)
+            return {}, [dict(backend='fla+causal-conv1d')], NS(workers=1)
+
+        with (patch.dict(sys.modules, modules), patch.object(qwen, 'gdn_probe_shapes', return_value={}),
+              patch.object(triton_warmup, 'probe', side_effect=probe)):
+            result = verify_gdn.diagnose(torch, NS(), torch.float32, None, phase, 45)
+        self.assertEqual(prior, (torch.Tensor.backward, Tuner._bench, Tuner.check_disk_cache,
+                                 triton_warmup._warm_candidates))
+        self.assertEqual((result['hits'], result['misses'], result['main_trials']), (1, 1, 1))
+        self.assertTrue(all(a[1] >= b[1] for a, b in zip(seen, seen[1:])))
+        for label in ('FLA forward', 'causal-conv1d forward', 'combined backward'):
+            self.assertTrue(any(label in msg for msg, _ in seen))
