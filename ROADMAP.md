@@ -1,6 +1,6 @@
 # KAI 訓練與開發路線圖
 
-[五階段操作入口](README.zh-TW.md) · [English](ROADMAP.en.md) · **繁體中文** · [技術選擇與論文](docs/training-decisions.md) · [評測規格](docs/sft-data-eval.md)
+[五階段操作入口](README.zh-TW.md) · [English](ROADMAP.en.md) · **繁體中文** · [技術選擇與論文](docs/research/training-decisions.md) · [評測規格](docs/research/sft-data-eval.md)
 
 ## 四個候選模型
 
@@ -27,12 +27,12 @@ KAI 的目標是讓模型在本機 CPU 上流暢地進行台灣繁體中文對�
 
 | 階段 | 判斷依據 | 入口與交付 |
 |---|---|---|
-| 00 基準 | 先固定題庫、模板與解碼 | [配對評估](docs/stages/04-evaluation.zh-TW.md#可執行入口)：`python3 -m evaluation.sft --profile quick` 加 `--output`，不給 `--full-run`。 |
-| 01 [CPT](docs/training-stages.zh-TW.md#cpt) | 同一 SFT 後是否仍有額外收益 | `training.prepare_stage cpt` → `training.cpt`；從同一指令版開始全量更新文字權重，使用 JSONL 原文。[另測 Base 的方法](docs/stages/01-mid-training.md)。 |
-| 02 [SFT](docs/training-stages.zh-TW.md#sft) | 多輪修正、台灣語感、誤拒與誠實 | `training.prepare_sft` → `training.train`；直接 SFT 與接續 CPT 兩個版本都要保留。 |
-| 03 [RLVR](docs/training-stages.zh-TW.md#rl) | 有唯一正解、未見題改善、一般對話無退步 | `training.prepare_stage rl` → `training.rl`（RLOO）。[外部 DPO、蒸餾研究對照](docs/stages/03-post-training.md)。 |
-| 04 [QAT](docs/training-stages.zh-TW.md#qat) | 相同父權重及 Q4_0 配方下，能否修復 PTQ 的退步 | `training.train --stage qat --init-full …`，儲存全量浮點權重。 |
-| [Dense／Loop 與獨立開關](docs/architecture-lab.zh-TW.md) | 比較中段重算或額外輸入的效果 | 走全參數 CPT／SFT；Gated Residual、PLE、MTP 各自做對照。 |
+| 00 基準 | 先固定題庫、模板與解碼 | [配對評估](docs/research/stages/04-evaluation.zh-TW.md#可執行入口)：`python3 -m evaluation.sft --profile quick` 加 `--output`，不給 `--full-run`。 |
+| 01 [CPT](docs/guides/training-stages.zh-TW.md#cpt) | 同一 SFT 後是否仍有額外收益 | `training.prepare_stage cpt` → `training.cpt`；從同一指令版開始全量更新文字權重，使用 JSONL 原文。[另測 Base 的方法](docs/research/stages/01-mid-training.md)。 |
+| 02 [SFT](docs/guides/training-stages.zh-TW.md#sft) | 多輪修正、台灣語感、誤拒與誠實 | `training.prepare_sft` → `training.train`；直接 SFT 與接續 CPT 兩個版本都要保留。 |
+| 03 [RLVR](docs/guides/training-stages.zh-TW.md#rl) | 有唯一正解、未見題改善、一般對話無退步 | `training.prepare_stage rl` → `training.rl`（RLOO）。[外部 DPO、蒸餾研究對照](docs/research/stages/03-post-training.md)。 |
+| 04 [QAT](docs/guides/training-stages.zh-TW.md#qat) | 相同父權重及 Q4_0 配方下，能否修復 PTQ 的退步 | `training.train --stage qat --init-full …`，儲存全量浮點權重。 |
+| [Dense／Loop 與獨立開關](docs/reference/architecture-lab.zh-TW.md) | 比較中段重算或額外輸入的效果 | 走全參數 CPT／SFT；Gated Residual、PLE、MTP 各自做對照。 |
 
 先用 **SFT → 配對評估** 建立成本與品質對照。正式加入 CPT、RL 或 QAT 時，每次只引入一項變動；保留所有 run 的版本、資料 SHA、optimizer 及驗收結果。四段都以 Linux／CUDA 上的 `./kai train` 為主。另可用單晶片 TPU 做全量訓練：先做原生硬體 probe，再試 2B；八晶片分散式未實作。
 
@@ -46,10 +46,10 @@ KAI 的目標是讓模型在本機 CPU 上流暢地進行台灣繁體中文對�
 
 | 順序 | 工作 | 交付 |
 |---|---|---|
-| 1 | [準備繁中語料](docs/midtraining.md) | [十億正文 tokens 的繁中語料](docs/corpus-1b.md)混合百科和網頁，驗證集獨立保留。下一批優先補授權清楚的自然敘事與訪談 |
+| 1 | [準備繁中語料](docs/research/midtraining.md) | [十億正文 tokens 的繁中語料](docs/research/corpus-1b.md)混合百科和網頁，驗證集獨立保留。下一批優先補授權清楚的自然敘事與訪談 |
 | 2 | 需要時，用同一尺寸的 Qwen3.5 指令版做繁中 CPT | 可續跑的 checkpoint、驗證 loss、實際 tokens/s 與繁中生成抽查 |
 | 3 | 以教師 API 生成多輪對話示範，蒸餾 SFT | 能入戲、接續劇情與討論不同議題的候選模型 |
-| 4 | 用 [KAI Chat v0.3](docs/stages/04-evaluation.zh-TW.md) 驗收 0.8B 與 4B checkpoint | 與原始模型同題比較，保留可重現的評分紀錄 |
+| 4 | 用 [KAI Chat v0.3](docs/research/stages/04-evaluation.zh-TW.md) 驗收 0.8B 與 4B checkpoint | 與原始模型同題比較，保留可重現的評分紀錄 |
 
 後面的章節是按需查閱的設計和研究備案。SDFT、偏好最佳化、RLVR 與架構對照都是按需進行的研究，不列為每版必跑的工作。Loop 是目前的重算架構，保留 Dense 做對照。算力不足時優先完成同一模型的資料、訓練和評估流程。
 
@@ -66,9 +66,9 @@ KAI 的目標是讓模型在本機 CPU 上流暢地進行台灣繁體中文對�
 
 ## 1　先建立會抓錯的考卷
 
-**開發評測**　使用 [KAI Chat v0.3](docs/stages/04-evaluation.zh-TW.md)。先用角色扮演和開放討論各三分之一的三輪聊天測入戲與直答，再檢查一般聊天、角色一致性與長度截斷。常識題獨立監測退步。學術知識、數學與程式設計保留為選配，發版不要求跑完舊版 667 題。
+**開發評測**　使用 [KAI Chat v0.3](docs/research/stages/04-evaluation.zh-TW.md)。先用角色扮演和開放討論各三分之一的三輪聊天測入戲與直答，再檢查一般聊天、角色一致性與長度截斷。常識題獨立監測退步。學術知識、數學與程式設計保留為選配，發版不要求跑完舊版 667 題。
 
-**專項診斷**　對話追蹤出錯時，使用[84 題記憶測試](docs/benchmarks.md)檢查更名、取消與未知。開放討論出現迴避時，再做 20 組爭議與中性問法配對。以下用於擴充與封存測試。
+**專項診斷**　對話追蹤出錯時，使用[84 題記憶測試](docs/research/benchmarks.md)檢查更名、取消與未知。開放討論出現迴避時，再做 20 組爭議與中性問法配對。以下用於擴充與封存測試。
 
 - [ ] 為情境保留事件時間、是否生效、正解、依據及可接受的回答。以事件規則計算正解。評分器單獨測試，資料生成器與評分器不可共用同一個可能出錯的推理函式。
 - [ ] 先按情境家族分訓練、開發、封存測試。上述題目用於開發。另做至少 100 個獨立封存情境，同源改寫不跨集合，封存題不交給教師出教材。
@@ -141,13 +141,13 @@ B、C 對齊監督 token 數、更新步數和解碼設定。報告答錯轉答�
 
 ## 研究支線　何時值得改架構
 
-[架構實驗計畫](docs/architecture.md)逐項列出 L1–L3、E1–E2 和 H1 的改造位置、訓練參數、對照與停止條件。L1 可在第一個 SFT 基準可重載後啟動，不必等進階訓練全部結束。
+[架構實驗計畫](docs/research/architecture.md)逐項列出 L1–L3、E1–E2 和 H1 的改造位置、訓練參數、對照與停止條件。L1 可在第一個 SFT 基準可重載後啟動，不必等進階訓練全部結束。
 
 **優先試 Loop，保留不改架構的強對照。** [There Is No Free Loop，表 2 至 4](https://arxiv.org/html/2610.42030v1) 提供循環深度、解碼方式與訓練量的比較方法。KAI 的 4B 需要重新測試數學和繁中多輪對話，不能沿用論文的效果。
 
 1. 先用 0.8B 核對 Loop 的層執行次數、快取解碼一致性與全參數 checkpoint 交接。指定 `--loop-layers N` 時，深度 D 的模型應執行 D+N 次。再用未見繁中題驗收 4B。
 2. Gated Residual、PLE、MTP 分開測，固定底模、切分和 GPU 時間。
-3. 單項改善且通過記憶體、速度與通用品質檢查後，再合併實驗。[架構對照](docs/architecture-lab.zh-TW.md)。
+3. 單項改善且通過記憶體、速度與通用品質檢查後，再合併實驗。[架構對照](docs/reference/architecture-lab.zh-TW.md)。
 
 ## 工程交付與資源不足時的替代路徑
 

@@ -485,11 +485,12 @@ class PeriodicValidationTests(unittest.TestCase):
 
     def test_legacy_cpt_resume_uses_prefix_and_compatibility_bridge(self):
         import torch
-        from training.data_cache_compat import AUTO_VALIDATION, ESC_OFF, VALIDATION_SAMPLING
+        from training.data_cache_compat import AUTO_VALIDATION, ESC_OFF, VALIDATION_SAMPLING, before_engine_split
 
         self.train('source', '--eval-every', '0', '--validation-windows', '128',
                    '--loss-backend', 'standard', max_steps=1)
         state = torch.load(self.root / 'source/checkpoint.pt', weights_only=True, map_location='cpu')
+        state['signature'] = before_engine_split(state['signature'])
         state['signature']['data']['validation'].pop('sampling')
         state['signature']['source_sha256'].pop('validation_sampling.py')
         state['signature'].pop('linear_ce')

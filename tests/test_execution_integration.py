@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 import pytest
 
-from training import benchmark_cache, data_cache_compat, execution, plan_training, trial_workload, update_stream, verify
+from training import benchmark_cache, data_cache_compat, execution, plan_training, update_stream, verify
+from training.planning import workload as trial_workload
 
 
 def test_even_timing_cache_and_live_benchmark_use_the_same_median():
@@ -80,7 +81,7 @@ def test_disabled_stream_does_not_create_queue_or_collective():
 
 def test_packed_checkpoint_source_changes_are_atomic():
     c = data_cache_compat
-    sources = dict(c.INTEGRATED_EXECUTION)
+    sources = {**c.INTEGRATED_EXECUTION, **{k: v for k, v in c.ENGINE_SPLIT.items() if k != 'rl.py'}}
     signature = dict(stage='sft', batching={'seed': 42}, data='fixed',
                      packed_execution=dict(full_attention='segmented-sdpa', gated_delta_net='segmented-stock-forward'),
                      source_sha256=sources)
@@ -167,7 +168,7 @@ def test_ablation_confirms_only_when_the_reverse_pair_wins():
 
 
 def test_live_single_gpu_trial_cache_round_trip_and_memory_recheck(tmp_path):
-    from training import trial_cache
+    from training.planning import cache as trial_cache
 
     gpu = NS(name='test', major=8, minor=0, total_memory=4 << 30, uuid='stable')
     fake = NS(cuda=NS(get_device_properties=lambda _: gpu), version=NS(cuda='13'), __version__='test')
@@ -249,3 +250,27 @@ def test_layout_summary_rejects_a_fast_trial_without_memory_headroom():
     rows = [dict(mode='single', status='insufficient_vram', tokens_per_second=120),
             dict(mode='single', status='passed', tokens_per_second=100)]
     assert plan_search.best_runs(rows)['single', False] == rows[1]
+
+
+@pytest.mark.parametrize('stage', ['cpt', 'sft', 'qat', 'rl'])
+def test_engine_extraction_requires_all_reviewed_sources(stage):
+    from training import prepare_sft, rl, train
+    from training.engine.signature import engine_sources
+
+    modules = [train, rl] if stage == 'rl' else [train]
+    sources = {Path(m.__file__).name: prepare_sft.file_hash(Path(m.__file__)) for m in modules}
+    sources.update(engine_sources())
+    current = dict(stage=stage, source_sha256=sources, optimizer='unchanged')
+    old_sources = {'train.py': data_cache_compat.INTEGRATED_EXECUTION['train.py']}
+    if stage == 'rl':
+        old_sources['rl.py'] = '012bc554cf0775d4ea67041230fd604454bba253cbcd32df351e29cd2a66ff70'
+    previous = dict(current, source_sha256=old_sources)
+    match = data_cache_compat.pre_cpt_tokens_match
+    assert match(previous, current)
+    assert not match(previous, dict(current, optimizer='changed'))
+    for name in sources:
+        incomplete = dict(sources)
+        del incomplete[name]
+        assert not match(previous, dict(current, source_sha256=incomplete))
+        assert not match(previous, dict(current, source_sha256={**sources, name: 'changed'}))
+    assert not match(previous, dict(current, source_sha256={**sources, 'engine/extra.py': 'new'}))

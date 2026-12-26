@@ -1,6 +1,6 @@
 # KAI training and development roadmap
 
-[Home](README.md) · **English** · [繁體中文](ROADMAP.md) · [Evaluation protocol](docs/stages/04-evaluation.md)
+[Home](README.md) · **English** · [繁體中文](ROADMAP.md) · [Evaluation protocol](docs/research/stages/04-evaluation.md)
 
 ## Four candidate models
 
@@ -27,12 +27,12 @@ The trainer still defaults to Qwen3.5-2B for compatibility with existing example
 
 | Stage | Decision criterion | Entry point and artifact |
 |---|---|---|
-| 00 Baseline | Freeze the benchmark, template and decoding. | [Paired evaluation](docs/stages/04-evaluation.md#runnable-entry-points): `python3 -m evaluation.sft --profile quick` with `--output` and no `--full-run`. |
-| 01 [CPT](docs/training-stages.md#cpt) | Does it still add value after equal SFT? | `training.prepare_stage cpt` → `training.cpt`. Start from the same instruction-tuned model, update full text weights and use raw JSONL prose. |
-| 02 [SFT](docs/training-stages.md#sft) | Cross-turn corrections, Taiwanese phrasing, false refusals and honesty. | `training.prepare_sft` → `training.train`. Keep both direct SFT and SFT after CPT. |
-| 03 [RLVR](docs/training-stages.md#rl) | Unique verifiable answers, better unseen performance and no general-dialogue regression. | `training.prepare_stage rl` → `training.rl` (RLOO). |
-| 04 [QAT](docs/training-stages.md#qat) | Does it repair PTQ regressions with identical parent weights and Q4_0 recipe? | `training.train --stage qat --init-full …`; save full floating-point weights. |
-| [Dense/Loop and optional gates](docs/architecture-lab.md) | Isolate the effect of repeated groups or extra inputs. | Full CPT/SFT; compare Gated Residual, PLE and MTP separately. |
+| 00 Baseline | Freeze the benchmark, template and decoding. | [Paired evaluation](docs/research/stages/04-evaluation.md#runnable-entry-points): `python3 -m evaluation.sft --profile quick` with `--output` and no `--full-run`. |
+| 01 [CPT](docs/guides/training-stages.md#cpt) | Does it still add value after equal SFT? | `training.prepare_stage cpt` → `training.cpt`. Start from the same instruction-tuned model, update full text weights and use raw JSONL prose. |
+| 02 [SFT](docs/guides/training-stages.md#sft) | Cross-turn corrections, Taiwanese phrasing, false refusals and honesty. | `training.prepare_sft` → `training.train`. Keep both direct SFT and SFT after CPT. |
+| 03 [RLVR](docs/guides/training-stages.md#rl) | Unique verifiable answers, better unseen performance and no general-dialogue regression. | `training.prepare_stage rl` → `training.rl` (RLOO). |
+| 04 [QAT](docs/guides/training-stages.md#qat) | Does it repair PTQ regressions with identical parent weights and Q4_0 recipe? | `training.train --stage qat --init-full …`; save full floating-point weights. |
+| [Dense/Loop and optional gates](docs/reference/architecture-lab.md) | Isolate the effect of repeated groups or extra inputs. | Full CPT/SFT; compare Gated Residual, PLE and MTP separately. |
 
 Start with **SFT → paired evaluation** to establish cost and quality. Add CPT, RL or QAT one at a time and record data hashes, code revisions, optimizer and acceptance results. Linux/CUDA and `./kai train` are the main training path. The optional full single-chip TPU path requires a native hardware probe before 2B training; eight-chip distributed TPU training is not implemented.
 
@@ -46,7 +46,7 @@ Start with a reproducible training run and checkpoints that can be restored. Use
 
 | Order | Work | Deliverable |
 |---|---|---|
-| 1 | Prepare Traditional Chinese prose. | The [billion-token corpus notes (Traditional Chinese)](docs/corpus-1b.md) describe encyclopedia and web inputs with a separate validation set. Prioritize clearly licensed natural narratives and interviews next. |
+| 1 | Prepare Traditional Chinese prose. | The [billion-token corpus notes (Traditional Chinese)](docs/research/corpus-1b.md) describe encyclopedia and web inputs with a separate validation set. Prioritize clearly licensed natural narratives and interviews next. |
 | 2 | If needed, run CPT on the same Qwen3.5 instruction model. | Resumable checkpoint, validation loss, measured tokens/s and a Traditional Chinese generation spot check. |
 | 3 | Generate multi-turn examples through a permitted teacher API and use them for SFT. | A candidate that can enter roles, continue a scene and discuss multiple kinds of topics. |
 | 4 | Evaluate the 0.8B and 4B checkpoints with KAI Chat v0.3. | Compare the base model on the same cases and keep reproducible evaluation records. |
@@ -131,11 +131,11 @@ Evaluate verifiable reasoning and everyday dialogue separately. [DeepSeek-R1](ht
 
 ## Architecture comparisons
 
-See the [architecture guide](docs/architecture-lab.md). Prioritize the Loop Transformer and retain a strong unchanged baseline. [There Is No Free Loop, Tables 2–4](https://arxiv.org/html/2610.42030v1) suggests comparisons across recurrent depth, decoding and training budget; rerun reasoning and Traditional Chinese dialogue tests for KAI itself.
+See the [architecture guide](docs/reference/architecture-lab.md). Prioritize the Loop Transformer and retain a strong unchanged baseline. [There Is No Free Loop, Tables 2–4](https://arxiv.org/html/2610.42030v1) suggests comparisons across recurrent depth, decoding and training budget; rerun reasoning and Traditional Chinese dialogue tests for KAI itself.
 
 1. Verify the Loop schedule (D+N visits for depth D with `--loop-layers N`), cached decoding parity and full checkpoint handoff on 0.8B. Measure held-out Traditional Chinese quality on 4B.
 2. Compare Gated Residual, PLE and MTP separately against the same control. Hold the model, split and GPU time fixed.
-3. Combine options only if single-change evidence justifies the extra memory and compute. See [architecture comparisons](docs/architecture-lab.md).
+3. Combine options only if single-change evidence justifies the extra memory and compute. See [architecture comparisons](docs/reference/architecture-lab.md).
 
 ## Deliverables with limited resources
 

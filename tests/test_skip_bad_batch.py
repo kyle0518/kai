@@ -121,7 +121,9 @@ class SkipBadBatchTests(unittest.TestCase):
         first, first_summary = self.run_train('successful', '--epochs', '1', '--max-steps', '1')
         self.assertEqual(first_summary['step'], 1)
         with self.assertRaisesRegex(RuntimeError, 'No successful optimizer updates'):
+            # Exercise the no-update guard independently of the two early-stop limits.
             self.run_train('none', '--epochs', '2', '--skip-bad-batch',
+                           '--max-bad-batch-ratio', '1', '--max-consecutive-bad-batches', '4',
                            '--resume', str(first / 'checkpoint.pt'), update=self.fail_at({1, 2, 3, 4}))
         folder = self.work / 'none'
         self.assertFalse((folder / 'summary.json').exists())

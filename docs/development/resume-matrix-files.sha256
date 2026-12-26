@@ -1,0 +1,6 @@
+# SHA-256 checksums for the resume matrix. Run from the repository root.
+14bf6c419b9b90c20262a491806afe5b8e717d24b4455a7b0b966ea83ebe9ead  tests/test_resume_matrix.py
+84b83dfd63ae654b80c9c0161c433f7e0ff0d2af3044a014203bbccfc3d8deed  tests/resume_helpers.py
+c59d211bf2bdca135ff0664b8f5a65fd944f71c02835b0e840b2d625e28d7c87  tests/resume_matrix_worker.py
+aae52d4cdc1db481c955d6fc2a6da1161643dbd63195878a7a623864b1ef3fbe  docs/development/resume-matrix.md
+649cbc8c13a6de95d4276f58677a80b7364432f305c3789479a34b9b0fab2875  docs/development/resume-matrix-results.md

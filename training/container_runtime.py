@@ -55,7 +55,7 @@ def setup(argv):
 def doctor(argv):
     from . import qwen
     from .arguments import add_gdn_options, check_compile_workers
-    from .cli import add_token_batching_options, check_token_batching_args
+    from .arguments import add_token_batching_options, check_token_batching_args
     from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
     from .progress_style import CommandProgress
     from kai_model import loss_config

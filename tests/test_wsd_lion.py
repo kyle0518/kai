@@ -68,13 +68,16 @@ class Schedule(unittest.TestCase):
         self.assertIsNone(wsd.compatible_signature(before, dict(after, lr_schedule=wsd.plan(200)), 50))
 
     def test_legacy_compatibility_only_for_unchanged_optimizer_and_schedule(self):
-        from training import data_cache_compat as compat, full, prepare_sft, rl, train
+        from training import data_cache_compat as compat, full
 
-        for stage, modules in [('cpt', (full, train)), ('rl', (full, rl, train))]:
-            sources = {Path(m.__file__).name: prepare_sft.file_hash(Path(m.__file__)) for m in modules}
+        for stage, names in [('cpt', ('full.py', 'train.py')), ('rl', ('full.py', 'rl.py', 'train.py'))]:
+            sources = {key: compat.WSD_LION[key][1] for key in names}
             current = dict(stage=stage, optimizer=full.OPTIMIZER_IDS['adafactor'], source_sha256=sources)
             old = dict(current, source_sha256={key: compat.WSD_LION[key][0] for key in sources})
             self.assertTrue(compat.pre_cpt_tokens_match(old, current))
+            for name in names:
+                changed = dict(current, source_sha256={**sources, name: 'unknown'})
+                self.assertFalse(compat.pre_cpt_tokens_match(old, changed), name)
             self.assertFalse(compat.pre_cpt_tokens_match(old, dict(current, lr_schedule=wsd.plan(100))))
             self.assertFalse(compat.pre_cpt_tokens_match(old, dict(current, optimizer=full.OPTIMIZER_IDS['lion'])))
 

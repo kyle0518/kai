@@ -194,6 +194,7 @@ class PLETests(unittest.TestCase):
 
     def test_restore_best_keeps_cpt_keys_and_trained_rates_on_new_sft_data(self):
         from training import train
+        from training.engine import checkpoints
 
         def run(stage, name, *options):
             with redirect_stdout(io.StringIO()):
@@ -217,7 +218,7 @@ class PLETests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'same model architecture'):
                     run('sft', 'wrong-layout', '--restore-best', path, '--loop')
                 reference = run('sft', 'from-final', '--init-full', folder, '--optimizer', 'mix')
-                with patch.object(train, 'verify_best_checkpoint', wraps=train.verify_best_checkpoint) as verify:
+                with patch.object(checkpoints, 'verify_best_checkpoint', wraps=checkpoints.verify_best_checkpoint) as verify:
                     restored = run('sft', 'from-best', '--restore-best', path, '--optimizer', 'mix')
                     verify.assert_called_once_with(path)
             self.assertEqual(restored['start_step'], 0)

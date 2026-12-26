@@ -6,7 +6,6 @@ import json
 import math
 import os
 from pathlib import Path
-import random
 import re
 import signal
 import statistics
@@ -17,6 +16,8 @@ from time import perf_counter
 import traceback
 from types import SimpleNamespace
 from unittest.mock import patch
+
+from .planning.workload import synthetic_targets
 
 MARKER = 'KAI_PLAN_BENCHMARK '
 ERROR_MARKER = 'KAI_PLAN_BENCHMARK_ERROR '
@@ -363,12 +364,6 @@ def random_model(config, dtype, attention_backend):
     return model
 
 
-def synthetic_targets(index, length, vocab_size):
-    """The same global row has identical tokens regardless of the number of replicas."""
-    rng = random.Random(371 + index)
-    return [rng.randrange(1, vocab_size) for _ in range(length - 1)]
-
-
 def train_trial(payload, *, phase=lambda _name, **_state: None):
     started = perf_counter()
     phase('Importing training packages')
@@ -430,7 +425,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         phase('Placing model on ' + target)
         return model
 
-    from . import execution, trial_workload, trial_cache
+    from . import execution
+    from .planning import cache as trial_cache, workload as trial_workload
 
     spec = payload.get('workload')
     args.packing = spec['packing'] if spec else 'off'

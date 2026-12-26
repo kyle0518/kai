@@ -12,6 +12,7 @@ from time import perf_counter
 
 from . import data_cache, full, lineage, prepare_sft, prepare_stage, qwen, wandb_monitor, wsd
 from . import train as sft
+from .engine.signature import engine_sources
 
 
 def advantages(rewards):
@@ -212,6 +213,7 @@ def train(args, stack):
                      validation_prompts=args.validation_prompts,
                      source_sha256={Path(f).name: prepare_sft.file_hash(Path(f))
                                     for f in (__file__, qwen.__file__, sft.__file__, lineage.__file__, data_cache.__file__)})
+    signature['source_sha256'].update(engine_sources())
     if device.type == 'cuda':
         from . import acceleration
         signature.update(acceleration.gdn_signature(hardware))

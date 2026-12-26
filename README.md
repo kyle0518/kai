@@ -2,9 +2,9 @@
 
 **Adapt a language model to Taiwanese Traditional Chinese with your own data.**
 
-**English** · [繁體中文](README.zh-TW.md) · [Setup and shared options](#setup-and-shared-options) · [CPT](#cpt) · [SFT](#sft) · [RL](#rl) · [Model switches](#model-switches) · [Guides](#guides)
+**English** · [繁體中文](README.zh-TW.md) · [Documentation](docs/README.md) · [Setup and shared options](#setup-and-shared-options) · [CPT](#cpt) · [SFT](#sft) · [RL](#rl) · [Model switches](#model-switches) · [Guides](#guides)
 
-KAI is an open-source training toolkit built on the text backbone of the [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B). It divides training into three stages:
+KAI is an open-source training toolkit built on the text backbone of the [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B). CPT, SFT and RL cover language adaptation. For 4-bit deployment, [QAT](docs/guides/training-stages.md#qat) is an optional follow-up stage.
 
 | Stage | Best for | Input data | Prerequisite |
 | --- | --- | --- | --- |
@@ -16,7 +16,7 @@ KAI is an open-source training toolkit built on the text backbone of the [Qwen3.
 
 The [four candidate models](ROADMAP.en.md#four-candidate-models) serve two research tracks. Screen Dense changes on Qwen3.5-0.8B and weigh trade-offs on 4B. Explore the MoE capability ceiling with Qwen4-35B-A3B and evaluate LFM2.5-24B-A2B as a design reference and possible alternative.
 
-[Qwen3.5 family and layer placement](docs/architecture-lab.md) covers Dense and MoE text backbones from 0.8B to 397B-A17B.
+[Qwen3.5 family and layer placement](docs/reference/architecture-lab.md) covers Dense and MoE text backbones from 0.8B to 397B-A17B.
 
 ![KAI workflow: prepare data, train and evaluate](docs/assets/kai-workflow.svg)
 
@@ -114,9 +114,9 @@ Shared options:
 | `--model MODEL` | Select the base model or local weights |
 | `--max-length N` | Token limit for each CPT window or SFT conversation |
 | `--validation-windows N` | Maximum deterministic, length-stratified validation rows (default: 128) |
-| `--validation-config PATH` | Opt into [multi-level, multi-dataset validation](docs/validation.md) from YAML |
+| `--validation-config PATH` | Opt into [multi-level, multi-dataset validation](docs/reference/validation.md) from YAML |
 | `--batch-size N` | Examples processed at once per GPU |
-| `--packing {off,bfd}` / `--token-budget N` | Opt in to isolated variable-length packing or padded token-budget batches; see [the packing guide](docs/variable-length.md) |
+| `--packing {off,bfd}` / `--token-budget N` | Opt in to isolated variable-length packing or padded token-budget batches; see [the packing guide](docs/reference/variable-length.md) |
 | `--gradient-accumulation N` | Accumulate multiple batches before each optimizer update |
 | `--optimizer NAME` | For example `adafactor`, `adamw`, `muon`, `lion`, or `mix` |
 | `--mixed-precision MODE` | For example `bf16`; use `auto` when compatibility is uncertain |
@@ -127,7 +127,7 @@ Shared options:
 | `--resume CHECKPOINT` | Continue the same stage with optimizer state |
 | `--init-full RUN_DIR` | Continue from another stage's weights with a fresh optimizer |
 
-See the [command reference](docs/cli-reference.md) for defaults and all options.
+See the [command reference](docs/reference/cli-reference.md) for defaults and all options.
 
 <a id="cpt"></a>
 
@@ -206,7 +206,7 @@ Once the SFT dataset is ready, pass the actual completed CPT run directory:
 
 Use `--init-full` when changing stages. Use `--resume` only to continue the same stage. Keep a direct-SFT baseline so you can tell whether CPT actually helps.
 
-See the [CPT stage guide](docs/training-stages.md#cpt) and [data formats](docs/data-formats.md) for details.
+See the [CPT stage guide](docs/guides/training-stages.md#cpt) and [data formats](docs/data-formats.md) for details.
 
 <a id="sft"></a>
 
@@ -363,7 +363,7 @@ For a Studio canary, preregister the protocol and bind evaluation to the exact p
 
 Complete all labels in `review.jsonl`, rerun with `--report-only`, then verify and approve the artifact chain with `./kai release`.
 
-See the [SFT stage guide](docs/training-stages.md#sft) and [dialogue data and evaluation](docs/paired-evaluation.md) for details.
+See the [SFT stage guide](docs/guides/training-stages.md#sft) and [dialogue data and evaluation](docs/guides/paired-evaluation.md) for details.
 
 <a id="rl"></a>
 
@@ -423,7 +423,7 @@ This example caps updates at 20 and samples four answers per prompt. Groups whos
 
 Evaluate SFT and RL separately with identical prompts and decoding settings. Compare unseen-family accuracy, formatting, and human blind review, and retain an equal-budget SFT control.
 
-Higher reward does not necessarily mean better quality. Roll back to SFT if readability, honesty, or general dialogue regresses. See the [RL stage guide](docs/training-stages.md#rl) and [post-training branches](docs/stages/03-post-training.md) for details.
+Higher reward does not necessarily mean better quality. Roll back to SFT if readability, honesty, or general dialogue regresses. See the [RL stage guide](docs/guides/training-stages.md#rl) and [post-training branches](docs/research/stages/03-post-training.md) for details.
 
 <a id="model-switches"></a>
 
@@ -433,15 +433,15 @@ KAI provides five optional improvements on the Qwen3.5 text backbone. Add the fl
 
 | Improvement | What it does | Flag |
 | --- | --- | --- |
-| <a id="ple"></a>[N-gram PLE](docs/architecture-lab.md#n-gram-ple-placement) | Uses shared two- and three-token lookups at the input, thinking-core start, and thinking-core end boundaries. | `--ple` |
-| <a id="s0"></a>[S₀](docs/architecture-lab.md#s0) | Train one zero-initialized recurrent state per Gated DeltaNet layer alongside the backbone. | `--s0` |
-| <a id="block-attnres"></a>[Block AttnRes](docs/architecture-lab.md#block-attnres) | Read earlier group updates at four-layer boundaries with a zero-initialized gate. | `--block-attnres` |
-| <a id="esc"></a>[ESC](docs/architecture-lab.md#esc) | Add the normalized input embedding before each layer’s first visit using a separate scalar initialized to zero. | `--esc` |
-| <a id="gated-residual"></a>[Gated Residual](docs/architecture-lab.md) | Gives the DeltaNet/Attention and MLP branches separate gates to control how much each writes back to the backbone. | `--gated-residual` |
-| <a id="loop"></a>[Loop Transformer](docs/dual-loop.md) | Runs two central cores one extra time each with shared weights and independent second-pass gates. | `--loop`; optional `--loop-layers N` |
-| [MTP](docs/mtp.md) | Trains the model to predict later tokens as well as the next token. It does not enable speculative decoding. | `--mtp` |
+| <a id="ple"></a>[N-gram PLE](docs/reference/architecture-lab.md#n-gram-ple-placement) | Uses shared two- and three-token lookups at the input, thinking-core start, and thinking-core end boundaries. | `--ple` |
+| <a id="s0"></a>[S₀](docs/reference/architecture-lab.md#s0) | Train one zero-initialized recurrent state per Gated DeltaNet layer alongside the backbone. | `--s0` |
+| <a id="block-attnres"></a>[Block AttnRes](docs/reference/architecture-lab.md#block-attnres) | Read earlier group updates at four-layer boundaries with a zero-initialized gate. | `--block-attnres` |
+| <a id="esc"></a>[ESC](docs/reference/architecture-lab.md#esc) | Add the normalized input embedding before each layer’s first visit using a separate scalar initialized to zero. | `--esc` |
+| <a id="gated-residual"></a>[Gated Residual](docs/reference/architecture-lab.md) | Gives the DeltaNet/Attention and MLP branches separate gates to control how much each writes back to the backbone. | `--gated-residual` |
+| <a id="loop"></a>[Loop Transformer](docs/reference/dual-loop.md) | Runs two central cores one extra time each with shared weights and independent second-pass gates. | `--loop`; optional `--loop-layers N` |
+| [MTP](docs/reference/mtp.md) | Trains the model to predict later tokens as well as the next token. It does not enable speculative decoding. | `--mtp` |
 
-Use `--loop --loop-lora` for [Loop LoRA](docs/dual-loop.md#loop-lora) on the second visit to every layer in both cores. The default rank is 8. Fresh runs also copy both RMSNorms per core layer for independent use on the second visit. Training still updates the full backbone.
+Use `--loop --loop-lora` for [Loop LoRA](docs/reference/dual-loop.md#loop-lora) on the second visit to every layer in both cores. The default rank is 8. Fresh runs also copy both RMSNorms per core layer for independent use on the second visit. Training still updates the full backbone.
 
 Loop defaults to an 8-layer central core and adapts its position to the model config. `--loop-layers N` changes a fresh run's width in complete four-layer groups. Resume and evaluation restore the exact saved interval and PLE index rather than applying new defaults.
 
@@ -453,25 +453,25 @@ Loop defaults to an 8-layer central core and adapts its position to the model co
   --max-length 128 --gradient-accumulation 2 --warmup 1 --repeats 3
 ```
 
-Compare standard projection with several [CE chunk sizes](docs/cli-reference.md#vocabulary-projection-and-cross-entropy) on two GPUs.
+Compare standard projection with several [CE chunk sizes](docs/reference/cli-reference.md#vocabulary-projection-and-cross-entropy) on two GPUs.
 
 ```bash
 ./kai bench-train --model Qwen/Qwen3.5-0.8B --parallelism mp \
   --lengths 1024 2048 --chunks 128 256 512
 ```
 
-For the implementation, start with [the transformer forward pass](kai_model/forward.py) or the [repository map](docs/codebase.md).
+For the implementation, start with [the transformer forward pass](kai_model/forward.py) or the [repository map](docs/development/codebase.md).
 
 <a id="guides"></a>
 
 ## Guides
 
-- **Environment:** [Linux GPU setup](docs/environment.md) · [CUDA kernels and wheels](docs/attention.md)
-- **Data:** [Data formats](docs/data-formats.md) · [SFT Studio](docs/sft-studio.zh-TW.md) · [Dialogue data and evaluation](docs/paired-evaluation.md)
-- **Training:** [CPT, SFT, RL and QAT](docs/training-stages.md) · [Commands and flags](docs/cli-reference.md)
-- **Evaluation:** [Compare with the original model](docs/stages/04-evaluation.md)
-- **Performance:** [Multi-GPU and precision](docs/multi-gpu.md) · [Optimizers and learning rates](docs/optimizers.md) · [MTP](docs/mtp.md)
-- **Long runs:** [Private backups, time limits and resume](docs/time-limits.md) · [Weights & Biases](docs/wandb.md)
+- **Environment:** [Linux GPU setup](docs/guides/environment.md) · [CUDA kernels and wheels](docs/attention.md)
+- **Data:** [Data formats](docs/data-formats.md) · [SFT Studio](docs/sft-studio.zh-TW.md) · [Dialogue data and evaluation](docs/guides/paired-evaluation.md)
+- **Training:** [CPT, SFT, RL and QAT](docs/guides/training-stages.md) · [Commands and flags](docs/reference/cli-reference.md)
+- **Evaluation:** [Compare with the original model](docs/research/stages/04-evaluation.md)
+- **Performance:** [GPU ablations](docs/reference/cli-reference.md#verify) · [Multi-GPU and precision](docs/guides/multi-gpu.md) · [Optimizers and learning rates](docs/reference/optimizers.md) · [MTP](docs/reference/mtp.md)
+- **Long runs:** [Private backups, time limits and resume](docs/guides/time-limits.md) · [Weights & Biases](docs/guides/wandb.md)
 - **Project:** [Roadmap](ROADMAP.en.md)
 
 **Licensing:** Use data you have permission to train on. Third-party models and tools retain their own licenses. This repository does not currently include a project-wide license.

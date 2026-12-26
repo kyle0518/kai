@@ -1,0 +1,217 @@
+"""Render the structured Plan report for the terminal."""
+from kai_model import loss_config
+from .. import execution, plan_search, precision
+from ..plan_memory import GIB
+from . import choices as plan_choices
+from .layouts import MODES, option_name
+
+
+def gib(value):
+    return f'{value / GIB:.2f} GiB'
+
+
+def print_other_options(result):
+    groups = {}
+    statuses = {'insufficient_vram': 'VRAM', 'slower': 'slower', 'near_tie': 'within 5%'}
+    for option in result.get('layout_options', ()):
+        status = option['status']
+        if status in ('selected', 'not_requested'):
+            continue
+        if status == 'trial_failed':
+            why = {'oom': 'trial VRAM OOM', 'host_oom': 'trial RAM OOM', 'timeout': 'trial timed out',
+                   'nonfinite': 'non-finite trial', 'terminated': 'worker killed',
+                   'skipped': 'trial skipped'}.get(option.get('trial_status'), 'trial failed')
+            if option.get('trial_status') == 'timeout':
+                why = {'startup': 'setup/warm-up timed out', 'measurement': 'measurement timed out'}.get(
+                    option.get('timeout_phase'), why)
+        else:
+            why = statuses.get(status, option['reason'])
+        groups.setdefault(why, []).append(option_name(option['mode'], option['mp_pipeline']))
+    if groups:
+        print('Not chosen: ' + '; '.join(f"{', '.join(names)} ({why})" for why, names in groups.items()) + '.')
+
+
+def print_details(result, planned, gpus):
+    print('\nVRAM details:')
+    if 'single_floor_bytes' in result:
+        print(f'  Full-replica state and optimizer floor: {gib(result["single_floor_bytes"])}')
+    if planned and not result['recommendation']:
+        print(f'  Closest layout: {MODES[planned["mode"]]}')
+    estimates = {}
+    if planned:
+        for i, peak, need in zip(planned['selected_gpus'], planned['estimated_peak_bytes'],
+                                 planned['required_bytes'], strict=True):
+            estimates[i] = (peak, need)
+    for i, g in gpus.items():
+        line = f'  cuda:{i} ({g["name"]}): {gib(g["free"])} of {gib(g["total"])} free'
+        if 'bf16' in g and 'tf32' in g:
+            line += f'; native BF16: {"yes" if g["bf16"] else "no"}, TF32: {"yes" if g["tf32"] else "no"}'
+        if i in estimates:
+            peak, need = estimates[i]
+            line += f'; {gib(peak)} estimated peak, {gib(need)} required with margin'
+        print(line)
+    for note in result['notes']:
+        print(f'  - {note}')
+    for option in result.get('layout_options', ()):
+        if option['status'] == 'insufficient_vram':
+            print(f"  {option_name(option['mode'], option['mp_pipeline'])}: cuda:{option['gpu']} "
+                  f"has {gib(option['free_bytes'])} free, needs {gib(option['required_bytes'])} with margin.")
+    if candidates := result.get('ce_candidates'):
+        print('  CE memory estimates with safety margin:')
+        for item in candidates:
+            name = option_name(item['mode'], item['mp_pipeline'])
+            ce = plan_search.label(item['linear_ce'])
+            needs = ', '.join(f'cuda:{i} {gib(need)}' for i, need in zip(item['gpus'], item['required_bytes']))
+            status = 'fits' if item['status'] == 'eligible' else 'skipped, insufficient VRAM'
+            print(f'    {name} {ce} ({precision.LABELS[item["mixed_precision"]]}): {needs} ({status})')
+    for trial in result.get('benchmark', {}).get('runs', []):
+        policy = plan_search.label(trial.get('linear_ce'))
+        label = option_name(trial['mode'], trial.get('mp_pipeline', False))
+        if policy:
+            label += f' {policy}'
+        print(f"  {label}: CUDA devices {trial['gpus']}; "
+              f"{precision.LABELS[trial['mixed_precision']]}; TF32 {'on' if trial['tf32'] else 'off'}.")
+        if trial['status'] == 'passed':
+            print(f"    Synthetic trial: {trial['tokens_per_second']:,.0f} supervised tokens/s.")
+        else:
+            if error := trial.get('error'):
+                print(f'    {error}')
+            if detail := trial.get('detail'):
+                for line in detail.splitlines():
+                    print(f'    {line}')
+
+
+def print_training_time(report, *, details=False):
+    if report['status'] != 'estimated':
+        if details or report.get('data_supplied'):
+            print(f"Estimated training time: unavailable. {report['reason']}")
+        return
+    from ..progress import duration
+
+    cap = f", cap {report['max_steps']:,} updates" if report['max_steps'] is not None else ''
+    print(f"Estimated training time ({report['epochs']} epochs{cap}, training updates only):")
+    rows = report['layouts'] if details else plan_search.best_runs(report['layouts']).values()
+    for row in rows:
+        name = option_name(row['mode'], row['mp_pipeline'])
+        if row.get('linear_ce') and details:
+            name += ' ' + plan_search.label(row['linear_ce'])
+        if 'estimated_training_seconds' not in row:
+            print(f"  {name}: unavailable ({row['trial_status']})")
+            continue
+        seconds = row['estimated_training_seconds']
+        time = '<1s' if seconds < 1 else duration(seconds)
+        print(f"  {name}: ~{time} ({row['updates']:,} updates, {row['supervised_tokens']:,} supervised tokens "
+              f"at {row['tokens_per_second']:,.0f} tok/s)")
+    print('  Based on synthetic trials; excludes data preparation, validation, checkpoints and uploads.')
+    if report.get('stage') == 'sft':
+        print('  SFT timing can differ when real prompts are long or answers are short.')
+    if report['trial_microbatches'] != report['gradient_accumulation']:
+        print(f"  Trial uses {report['trial_microbatches']} microbatches/update; "
+              f"training uses {report['gradient_accumulation']}. "
+              'Set --global-batch-size to match trial and training batches.')
+
+
+def print_report(result, *, details=False, default_data=False):
+    mode = result['recommendation']
+    gpus = {g['index']: g for g in result['gpus']}
+    planned = result if mode else result.get('closest_layout')
+    if mode:
+        print(f'Recommended usage:\n{result["recommended_usage"]}')
+        label = MODES[mode] + (' with pipeline' if result.get('mp_pipeline') else '')
+        print(f'\n{label}: {gib(result["spare_bytes"])} spare on the tightest GPU '
+              'after the estimated peak and safety margin.')
+        if policy := result.get('linear_ce'):
+            print(f'Linear CE: {loss_config.describe(policy)}.')
+        if batching := result.get('batching'):
+            unit = 'tokens/microbatch' if batching['token_budget_scope'] == 'rank' else 'tokens/update'
+            print(f"Token batching: {batching['mode']}; requested budget "
+                  f"{batching['requested_token_budget']:,} {unit}, "
+                  f"effective {batching['token_budget']:,} tokens/microbatch; "
+                  f"shuffle {'on' if batching['shuffle'] else 'off'}.")
+            if 'packed_batches' in (metrics := result.get('batching_metrics', {})):
+                print(f"Token plan (epoch {metrics['epoch']}): {metrics['packed_batches']:,} microbatches, "
+                      f"{metrics['valid_tokens']:,} valid tokens, padding {metrics['padding_ratio']:.1%}, "
+                      f"packing utilization {metrics['packing_utilization']:.1%}.")
+            elif metrics.get('reason'):
+                print(f"Token plan unavailable: {metrics['reason']}")
+        if 'global_batch_size' in result:
+            print(f"Global batch: {result['global_batch_size']} examples/update "
+                  f"({result['gradient_accumulation']} microbatches per rank).")
+            if 'tokens_per_second' in result:
+                print(f"Measured {result['tokens_per_second']:,.0f} supervised tokens/s "
+                      f"with {result['trial_global_batch_size']} examples per trial update.")
+            elif result['goal'] == 'throughput':
+                print('Estimate only. Throughput was not measured.')
+        if reason := result.get('optimizer_reason'):
+            print(f'Optimizer: {plan_choices.OPTIMIZER_LABELS[result["optimizer"]]} (auto: {reason}).')
+        if target := result.get('automatic_context_target'):
+            print(f'Context: {result["max_length"]:,} tokens (auto; target {target:,}).')
+            if result['stage'] == 'sft' and result['max_length'] < target:
+                print('Check that your prepared conversations fit this shorter context.')
+        if default_data and not details:
+            print(f'Replace data/{result["stage"]} if your prepared data is elsewhere.')
+    else:
+        print('No recommended training command.')
+        if comparison := result.get('benchmark'):
+            print(result['reason'])
+            statuses = {r['status'] for r in comparison['runs']}
+            if 'oom' in statuses:
+                print('Try lowering --max-length or --batch-size, then re-run plan.')
+            elif 'host_oom' in statuses:
+                print('The trial could not allocate system RAM. Free RAM, then re-run plan.')
+            elif 'nonfinite' in statuses:
+                print('Try --mixed-precision off, then re-run plan.')
+            elif not details:
+                print('Use --details to see the worker errors.')
+        elif planned:
+            needs = dict(zip(planned['selected_gpus'], planned['required_bytes'], strict=True))
+            i = min(needs, key=lambda index: gpus[index]['free'] - needs[index])
+            length, batch = result['max_length'], result['batch_size']
+            print(f'At {length:,} tokens and batch size {batch}, the closest layout '
+                  f'({MODES[planned["mode"]]}) needs {gib(needs[i])} on cuda:{i} ({gpus[i]["name"]}) '
+                  f'with safety margin; only {gib(gpus[i]["free"])} is free.')
+            if alt := result.get('alternative_settings'):
+                changes = []
+                for flag, key in (('--max-length', 'max_length'), ('--batch-size', 'batch_size')):
+                    if alt[key] != result[key]:
+                        changes.append(flag)
+                print(f"Try lowering {' and '.join(changes)}, then re-run plan.")
+            else:
+                print('No smaller window or batch checked here fits. Free VRAM or try a smaller '
+                      'compatible model with --model and omit --loop, then re-run plan.')
+        else:
+            print(result['reason'])
+    if result.get('goal') == 'throughput' and result.get('benchmark'):
+        if warning := result.get('batch_warning'):
+            print('Warning: ' + warning)
+        if warning := result['benchmark'].get('workload_warning'):
+            print('Warning: ' + warning)
+        kind = result['benchmark']['runs'][0].get('workload', 'fixed-synthetic')
+        print(f'Synthetic trials (* recommended) | {kind} | random weights and token IDs')
+        print('  Layout         CE             GPUs  Global batch  Tokens/s')
+        for trial in result['benchmark']['runs']:
+            name = option_name(trial['mode'], trial['mp_pipeline'])
+            ce = plan_search.label(trial.get('linear_ce'))
+            rate = f"{trial['tokens_per_second']:,.1f}" if trial['status'] == 'passed' else trial['status']
+            marker = '*' if trial.get('selected') else ' '
+            print(f"{marker} {name:<14} {ce:<14} {len(trial['gpus']):>4}  {trial['trial_global_batch_size']:>12}  {rate:>8}")
+            if trial.get('measured_peak_bytes'):
+                peaks = ', '.join(gib(value) for value in trial['measured_peak_bytes'])
+                print(f"  valid {trial['trial_effective_tokens']:,} | supervised "
+                      f"{trial['trial_supervised_tokens']:,} | peak {peaks} | cache {trial.get('cache', 'off')}")
+    if result.get('varlen'):
+        print('Packed ' + execution.describe(result['varlen']))
+    print_other_options(result)
+    if estimate := result.get('training_time'):
+        print_training_time(estimate, details=details)
+    if planned and 'mixed_precision' in planned:
+        print(f'{"Precision" if mode else "Closest layout precision"}: '
+              f'{precision.LABELS[planned["mixed_precision"]]} | '
+              f'TF32: {"on" if planned["tf32"] else "off"}')
+    if planned and (muon_dtype := planned.get('muon_compute_dtype')):
+        label = ' (automatic fallback)' if muon_dtype == 'fp32' else ''
+        print(f'Muon orthogonalization: {muon_dtype.upper()}{label}.')
+    for warning in result.get('precision_warnings', ()):
+        print('Warning: ' + warning)
+    if details:
+        print_details(result, planned, gpus)

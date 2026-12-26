@@ -149,7 +149,7 @@ class SFTTests(unittest.TestCase):
 
     def test_legacy_sft_resume_keeps_the_complete_validation_view(self):
         import torch
-        from training.data_cache_compat import AUTO_VALIDATION, ESC_OFF, VALIDATION_SAMPLING
+        from training.data_cache_compat import AUTO_VALIDATION, ESC_OFF, VALIDATION_SAMPLING, before_engine_split
 
         def train(folder, *extra):
             with redirect_stdout(io.StringIO()):
@@ -158,6 +158,7 @@ class SFTTests(unittest.TestCase):
         train('legacy-source', '--max-steps', '1', '--eval-every', '0', '--loss-backend', 'standard')
         state = torch.load(self.root / 'legacy-source/checkpoint.pt',
                            weights_only=True, map_location='cpu')
+        state['signature'] = before_engine_split(state['signature'])
         state['signature']['data']['validation'].pop('sampling')
         state['signature']['source_sha256'].pop('validation_sampling.py')
         state['signature'].pop('linear_ce')

@@ -1,0 +1,78 @@
+"""Reproduce decoder and supervision shapes without sending text or token IDs to workers."""
+from dataclasses import replace
+from types import SimpleNamespace
+import random
+
+from .. import token_batching
+
+
+def workload(args, *, world, accumulation, microbatches, prepared=None):
+    policy = token_batching.policy_from_args(
+        SimpleNamespace(**{**vars(args), 'gradient_accumulation': accumulation}), world)
+    length = args.max_length
+    cap = world * microbatches
+    if prepared is None:
+        targets = length - (max(1, length // 2) if args.stage == 'sft' else 1)
+        count = (max(1, policy.token_budget // (length - 1)) if policy else args.batch_size) * cap
+        lengths, supervised = (length,) * count, (targets,) * count
+    else:
+        lengths, supervised = prepared
+    if not lengths:
+        raise ValueError('No training examples available for layout trials')
+    if policy:
+        dataset = SimpleNamespace(example_lengths=lambda: lengths, supervised_lengths=lambda: supervised)
+        # Resolve the local budget with the real accumulation first. Only
+        # shorten the group size so trials use the trainer's rank balancing.
+        plan = token_batching.build_epoch_plan(
+            dataset, replace(policy, accumulation=microbatches), world=world, epoch=0)
+        bins = list(plan.bins[:cap])
+        ranks = [list(plan.rank_bins(0, r)) for r in range(world)]
+    else:
+        order = list(range(len(lengths)))
+        random.Random(getattr(args, 'seed', 42)).shuffle(order)
+        size = args.batch_size
+        bins = [order[i:i+size] for i in range(0, min(len(order), cap * size), size)]
+        ranks = [bins[r::world] for r in range(world)]
+    # Use a stable example id for the synthetic token generator even if a
+    # different rank executes the sample. No dataset indices leave the planner.
+    ids = {index: pos for pos, index in enumerate(i for b in bins for i in b)}
+    shapes = [[[[ids[i], lengths[i], supervised[i]] for i in b] for b in rank] for rank in ranks]
+    return dict(kind='prepared-lengths' if prepared else 'fixed-synthetic',
+                packing='bfd' if policy and policy.packing else 'off',
+                token_budget=policy.token_budget if policy else None, ranks=shapes,
+                examples=len(ids), effective_tokens=sum(lengths[i] - 1 for i in ids),
+                supervised_tokens=sum(supervised[i] for i in ids))
+
+
+def synthetic_targets(index, length, vocab_size):
+    """The same global row has identical tokens regardless of the number of replicas."""
+    rng = random.Random(371 + index)
+    return [rng.randrange(1, vocab_size) for _ in range(length - 1)]
+
+
+def materialize(spec, rank, vocab_size, *, ple=False):
+    from ..engine.examples import Example
+
+    def generate(record):
+        index, length, targets = record
+        if not 1 <= targets < length:
+            raise ValueError('Invalid supervision shape in training trial')
+        tokens = [1] + synthetic_targets(index, length, vocab_size)
+        return Example(tokens[:-targets], tokens[-targets:])
+
+    shards = spec['ranks']
+    packing = spec['packing'] == 'bfd'
+    def convert(batch):
+        rows = [generate(item) for item in batch]
+        if packing:
+            return token_batching.materialize(rows, (range(len(rows)),), packing=True)[0]
+        return rows
+
+    rows = [convert(batch) for batch in shards[rank]]
+    missing = max(map(len, shards)) - len(rows)
+    fallback = convert(next(batch for shard in shards for batch in shard)) if missing else None
+    rows.extend([None] * missing)
+    lookup = None
+    if ple:
+        lookup = [generate(item) for item in sorted(item for shard in shards for b in shard for item in b)]
+    return rows, fallback, lookup

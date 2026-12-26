@@ -1050,6 +1050,38 @@ PRE_EXECUTION = {
 }
 
 
+# Exact transition from the monolithic trainer to training/engine. Every
+# extracted file is required, even for a resume from a much older checkpoint.
+ENGINE_SPLIT = {
+    'train.py': 'e50bcb6e7f40205b17272b6f9861e94a5fbb6b073041e0fe4c6c0d4f9cb84cba',
+    'rl.py': '8fa88a29258b9869d1937200c0213cd036134ff81fb3e9b0584f774e0fee5a74',
+    'engine/__init__.py': '4c540e9937faeb58404a3e76881b17e3a7078eb377df0c5454daf6678b971c40',
+    'engine/checkpoints.py': '7fbee7dee7d1b8fbaafafbb715f422fa8a6405cc98e129e3c0eaad0429bab49a',
+    'engine/devices.py': 'c9825ee059dc8c9a70e34cb5ac21adbe33259a7b18e8ab7f3868bb73c637d446',
+    'engine/examples.py': '371fa21e742daeea2d32fb40249dcecd3b3da291280a45d4d139c57a16debe3e',
+    'engine/options.py': '8c2530a4a32e6b86a21752311a9adcc49c13649a95d03afd81dfb624790c7ce2',
+    'engine/policy.py': 'a329f73da3bf531316e0f38489c84e5a32beaf27e3b1208fdb59628f514af0f1',
+    'engine/signature.py': '6c010546b9fe3fc19af7d8155226b66845a2f7200da78637e0a0b93d988bfd28',
+}
+
+
+def before_engine_split(current):
+    stage = current.get('stage')
+    sources = current.get('source_sha256', {})
+    if stage not in ('sft', 'cpt', 'rl', 'qat'):
+        return None
+    expected = ENGINE_SPLIT.keys() - (set() if stage == 'rl' else {'rl.py'})
+    if any(sources.get(k) != ENGINE_SPLIT[k] for k in expected):
+        return None
+    if any(k.startswith('engine/') and k not in expected for k in sources):
+        return None
+    prior = {k: v for k, v in sources.items() if k not in expected}
+    prior['train.py'] = INTEGRATED_EXECUTION['train.py']
+    if stage == 'rl':
+        prior['rl.py'] = '012bc554cf0775d4ea67041230fd604454bba253cbcd32df351e29cd2a66ff70'
+    return dict(current, source_sha256=prior)
+
+
 def before_execution(previous, current):
     src = current.get('source_sha256', {})
     old = previous.get('source_sha256', {})
@@ -1084,6 +1116,9 @@ def pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    if current.get('source_sha256', {}).get('train.py') == ENGINE_SPLIT['train.py']:
+        prior = before_engine_split(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     prior = before_execution(previous, current)
     if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
         return True
