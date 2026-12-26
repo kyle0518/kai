@@ -133,6 +133,12 @@ python -m unittest -v tests.test_linear_ce
   --loss-backend chunked --logit-chunk-size 256 --json ce.json
 ```
 
+雙 GPU 可以用以下腳本比較固定版本的 Qwen3.5-0.8B。它會用 FP32、串行 MP、Adafactor 和相同的合成 CPT 批次。每種長度先跑 `standard`，再依序跑每個塊大小。每組都開獨立程序，遇到 CUDA OOM 會記錄並繼續。比較更新前的 `initial_loss`、各卡的記憶體峰值及暖身後的吞吐量。加上 `--mixed-precision fp16` 可另測半精度，請使用另一個輸出檔名。
+
+```sh
+python -m evaluation.bench_ce --lengths 1024 2048 --chunks 256 512 --json ce-fp32.json
+```
+
 ## 訓練記錄與續跑
 
 - 每個更新的指標在輸出資料夾的 `metrics.jsonl`，結束時的驗證比較在 `summary.json`。驗證列會記錄監督 token 數、tokens／秒、經過時間、checkpoint 時間、wall time 與額外開銷；可延後的選用工作會標成 `periodic_deferred` 或 `best_checkpoint_deferred`。`summary.json` 總計驗證／checkpoint 時間，並記錄校準輸入、延後次數與最佳分數。若腳本需要機器可讀的主控台輸出，用 `--log-format json` 或 `KAI_LOG_FORMAT=json`。

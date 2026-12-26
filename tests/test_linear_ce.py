@@ -215,6 +215,17 @@ class TinyModelTests(unittest.TestCase):
         self.assertAlmostEqual(a['initial_loss'], b['initial_loss'], places=5)
         self.assertAlmostEqual(a['losses'][0], b['losses'][0], places=5)
 
+    def test_isolated_worker_runs_real_update(self):
+        from evaluation import bench_ce, training_speed
+
+        options = training_speed.parse_args([
+            '--model', str(self.path), '--device', 'cpu', '--max-length', '8',
+            '--gradient-accumulation', '1', '--warmup', '1', '--repeats', '1', '--logit-chunk-size', '2'])
+        row = bench_ce.isolated(options)
+        self.assertEqual(row['status'], 'ok')
+        self.assertEqual(row['linear_ce'], CHUNKED)
+        self.assertGreater(row['initial_loss'], 0)
+
     def test_cpt_resume_keeps_chunks(self):
         import torch
         from training import prepare_stage, sft
@@ -232,3 +243,22 @@ class TinyModelTests(unittest.TestCase):
         resumed = run('resumed', 2, '--resume', str(self.root / 'partial/checkpoint.pt'))
         self.assertEqual(resumed['signature']['linear_ce'], CHUNKED)
         torch.testing.assert_close(resumed['full'], whole['full'], rtol=0, atol=0)
+
+
+class IsolatedBenchmarkTests(unittest.TestCase):
+    def test_oom_does_not_skip_candidate_or_next_length(self):
+        from evaluation import bench_ce
+
+        success = dict(status='ok', peak_allocated_bytes_by_device={'cuda:0': 2**30},
+                       initial_loss=9.5, effective_tokens_per_second=100)
+        trials = [dict(status='oom', reason='CUDA out of memory'), success, success, success]
+        with TemporaryDirectory() as folder, redirect_stdout(io.StringIO()) as out:
+            path = Path(folder) / 'report.json'
+            with patch.object(bench_ce, 'isolated', side_effect=trials) as worker:
+                bench_ce.main(['--json', str(path)])
+            report = json.loads(path.read_text())
+            self.assertEqual([r['status'] for r in report['runs']], ['oom', 'ok', 'ok', 'ok'])
+            self.assertEqual([call.args[0].logit_chunk_size for call in worker.call_args_list], [None, 256]*2)
+            self.assertTrue(all(call.args[0].parallelism == 'mp' for call in worker.call_args_list))
+            self.assertTrue(all(call.args[0].revision == report['revision'] for call in worker.call_args_list))
+            self.assertIn('loss delta +0', out.getvalue())

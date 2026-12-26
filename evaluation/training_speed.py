@@ -201,7 +201,7 @@ def run(args):
                 candidate_over_baseline_throughput=rate, effective_tps_delta_percent=(rate - 1) * 100)
 
 
-def main(argv=None):
+def parse_args(argv):
     from training.arguments import check_attention_options
     from training import optimizer_mix
 
@@ -231,6 +231,11 @@ def main(argv=None):
         p.error('--baseline-esc requires --baseline-parallelism single or mp')
     if args.parallelism == 'mp-pipeline' and (args.ple or args.mtp or args.esc):
         p.error('--esc, --ple and --mtp need single-device or serial MP training; use --parallelism single or mp')
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
     try:
         report = run(args)
     except (RuntimeError, ValueError, OSError) as error:

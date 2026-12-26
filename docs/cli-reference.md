@@ -132,6 +132,12 @@ python -m unittest -v tests.test_linear_ce
   --loss-backend chunked --logit-chunk-size 256 --json ce.json
 ```
 
+On two GPUs, this sweep uses pinned Qwen3.5-0.8B, FP32, serial MP, Adafactor and matched synthetic CPT batches. Each length starts with `standard` followed by the requested chunk sizes. Trials run in separate processes and the sweep records CUDA OOMs before continuing. Compare `initial_loss` before any updates, per-device peaks and throughput after warmup. Use `--mixed-precision fp16` with a separate output filename for a half-precision run.
+
+```sh
+python -m evaluation.bench_ce --lengths 1024 2048 --chunks 256 512 --json ce-fp32.json
+```
+
 ## Training records and resumption
 
 - The output directory contains per-update `metrics.jsonl` and final validation results in `summary.json`. Validation rows report supervised tokens, tokens/second, elapsed time, checkpoint time, wall time and overhead; deferred optional work is marked `periodic_deferred` or `best_checkpoint_deferred`. `summary.json` totals validation/checkpoint time and records calibration inputs, deferrals and the best score. For machine-readable console output, use `--log-format json` or `KAI_LOG_FORMAT=json`.
