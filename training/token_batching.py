@@ -7,11 +7,15 @@ unpacked token plans use the same bins as length-bucketed padded microbatches.
 """
 from __future__ import annotations
 
+from array import array
+from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass
 import math
 import random
 
-from .variable import VariableLengthBatch, VariableLengthExample, pack_indices
+from .plan_storage import CompactBins, RankedGroups, UIntVector, unsigned_typecode
+from .variable import VariableLengthBatch, VariableLengthExample, pack_indices_compact
 
 
 @dataclass(frozen=True)
@@ -41,10 +45,10 @@ class TokenBatching:
 class EpochPlan:
     """A token-only epoch plan; no dataset row has been read yet."""
 
-    bins: tuple[tuple[int, ...], ...]
-    groups: tuple[tuple[tuple[tuple[int, ...], ...], ...], ...]
-    lengths: tuple[int, ...]
-    supervised: tuple[int, ...]
+    bins: CompactBins
+    groups: RankedGroups
+    lengths: UIntVector
+    supervised: UIntVector
     token_budget: int
     packing: bool
     world: int
@@ -54,9 +58,13 @@ class EpochPlan:
         return len(self.groups)
 
     def rank_bins(self, group_index, rank):
+        if isinstance(self.groups, RankedGroups):
+            return self.groups.rank_bins(group_index, rank)
         return self.groups[group_index][rank]
 
     def group_bins(self, group_index):
+        if isinstance(self.groups, RankedGroups):
+            return self.groups.group_bins(group_index)
         return tuple(bin_ for rank in self.groups[group_index] for bin_ in rank)
 
     def group_indices(self, group_index):
@@ -73,7 +81,8 @@ class EpochPlan:
         return self.bin_tokens(bin_) + self.bin_supervised(bin_)
 
     def metrics(self, group_index):
-        bins = self.group_bins(group_index)
+        ranks = self.groups[group_index]
+        bins = tuple(bin_ for rank in ranks for bin_ in rank)
         tokens = sum(self.bin_tokens(bin_) for bin_ in bins)
         supervised = sum(self.bin_supervised(bin_) for bin_ in bins)
         allocated = sum(max(self.token_budget, self.bin_tokens(bin_)) for bin_ in bins)
@@ -82,9 +91,9 @@ class EpochPlan:
             padded = sum(len(bin_) * max(self.lengths[index] for index in bin_) for bin_ in bins)
             padding = 1.0 - tokens / padded if padded else 0.0
         rank_valid_tokens = [sum(self.bin_tokens(bin_) for bin_ in rank)
-                             for rank in self.groups[group_index]]
+                             for rank in ranks]
         rank_supervised_tokens = [sum(self.bin_supervised(bin_) for bin_ in rank)
-                                  for rank in self.groups[group_index]]
+                                  for rank in ranks]
         rank_workload = [valid + supervised
                          for valid, supervised in zip(rank_valid_tokens, rank_supervised_tokens, strict=True)]
 
@@ -138,20 +147,55 @@ def policy_from_args(args, world):
                          seed=getattr(args, 'seed', 42), accumulation=accumulation)
 
 
-def decoder_lengths(dataset):
+class _DecoderLengths(Sequence):
+    """Length-minus-one view that does not allocate a tuple of Python ints."""
+
+    def __init__(self, values):
+        self._values = values
+
+    def __len__(self):
+        return len(self._values)
+
+    def __getitem__(self, index):
+        return self._values[index] - 1
+
+
+def decoder_lengths(dataset, *, compact=False):
     """Return decoder-input lengths without reading mmap-backed token payloads."""
     if hasattr(dataset, 'example_lengths'):
-        return tuple(length - 1 for length in dataset.example_lengths())
-    return tuple(len(example.prompt) + len(example.target) - 1 for example in dataset)
+        raw = dataset.example_lengths()
+        if compact and hasattr(raw, '__len__') and hasattr(raw, '__getitem__'):
+            values = _DecoderLengths(raw)
+        else:
+            values = (length - 1 for length in raw)
+    else:
+        values = (len(example.prompt) + len(example.target) - 1 for example in dataset)
+    if compact:
+        # Validate before array conversion: array('B') would otherwise coerce
+        # bools to ints and silently accept metadata the tuple path rejected.
+        if not isinstance(values, Sequence):
+            values = tuple(values)
+        if any(type(length) is not int or length < 1 for length in values):
+            raise ValueError('Decoder lengths must be positive integers')
+        return UIntVector(values)
+    return tuple(values)
 
 
-def supervised_lengths(dataset):
+def supervised_lengths(dataset, *, compact=False):
     """Return effective supervision lengths without reading token payloads."""
     if hasattr(dataset, 'supervised_lengths'):
-        return tuple(dataset.supervised_lengths())
-    if hasattr(dataset, 'example_lengths'):
-        return tuple(length - 1 for length in dataset.example_lengths())
-    return tuple(len(example.target) for example in dataset)
+        values = dataset.supervised_lengths()
+    elif hasattr(dataset, 'example_lengths'):
+        values = (length - 1 for length in dataset.example_lengths())
+    else:
+        values = (len(example.target) for example in dataset)
+    if compact:
+        if not isinstance(values, Sequence):
+            values = tuple(values)
+        if any(type(count) is not int or count < 0 for count in values):
+            raise ValueError('Supervised lengths must be between zero and decoder length')
+        return UIntVector(values)
+    return tuple(values)
 
 
 def build_epoch_plan(dataset, policy, *, world, epoch):
@@ -162,43 +206,43 @@ def build_epoch_plan(dataset, policy, *, world, epoch):
         raise ValueError('gradient accumulation must be a positive integer')
     if type(epoch) is not int or epoch < 0:
         raise ValueError('epoch must be a non-negative integer')
-    lengths = decoder_lengths(dataset)
-    supervised = supervised_lengths(dataset)
+    lengths = decoder_lengths(dataset, compact=True)
+    supervised = supervised_lengths(dataset, compact=True)
     if len(lengths) != len(supervised):
         raise ValueError('Token batching received inconsistent length metadata')
     if not lengths:
         raise ValueError('Token batching needs a non-empty training split')
-    if any(type(length) is not int or length < 1 for length in lengths):
-        raise ValueError('Decoder lengths must be positive integers')
-    if any(type(count) is not int or not 0 <= count <= length
-           for count, length in zip(supervised, lengths, strict=True)):
+    if any(count > length for count, length in zip(supervised, lengths, strict=True)):
         raise ValueError('Supervised lengths must be between zero and decoder length')
     seed = policy.seed + epoch
-    bins = list(pack_indices(lengths, policy.token_budget, seed=seed,
-                             shuffle=policy.shuffle))
+    bins = pack_indices_compact(lengths, policy.token_budget, seed=seed,
+                                shuffle=policy.shuffle)
     if policy.shuffle and len(bins) > 1:
-        random.Random(seed ^ 0x5A17).shuffle(bins)
-    bins = tuple(bins)
+        # Shuffling bin positions is identical to shuffling the bin objects,
+        # while letting CompactBins rebuild its CSR arrays without retaining a
+        # Python tuple for every bin.
+        order = list(range(len(bins)))
+        random.Random(seed ^ 0x5A17).shuffle(order)
+        bins = bins.take(order)
 
     microbatches = world * policy.accumulation
-    groups = []
+    rank_values = array(unsigned_typecode(world - 1))
     for start in range(0, len(bins), microbatches):
-        chunk = bins[start:start + microbatches]
+        chunk = tuple(bins[position] for position in range(start, min(start + microbatches, len(bins))))
         totals = [0] * world
         valid_totals = [0] * world
         supervised_totals = [0] * world
-        assignment = {}
         assignment_counts = [0] * world
-
-        def cost(pos):
-            bin_ = chunk[pos]
+        costs = []
+        for bin_ in chunk:
             valid = sum(lengths[index] for index in bin_)
             targets = sum(supervised[index] for index in bin_)
-            return valid + targets, valid, targets
+            costs.append((valid + targets, valid, targets))
 
         # Largest attention/supervision workload first, then stable chunk position.
-        order = sorted(range(len(chunk)), key=lambda pos: (-cost(pos)[0], -cost(pos)[1],
-                                                           -cost(pos)[2], pos))
+        order = sorted(range(len(chunk)), key=lambda pos: (-costs[pos][0], -costs[pos][1],
+                                                           -costs[pos][2], pos))
+        assignment = [0] * len(chunk)
         for pos in order:
             # Keep microbatch counts balanced so DDP/FSDP execute the same
             # number of backwards; balance combined valid/supervised work and
@@ -208,14 +252,13 @@ def build_epoch_plan(dataset, policy, *, world, epoch):
                        key=lambda r: (totals[r], valid_totals[r], supervised_totals[r], r))
             assignment[pos] = rank
             assignment_counts[rank] += 1
-            workload, valid, targets = cost(pos)
+            workload, valid, targets = costs[pos]
             totals[rank] += workload
             valid_totals[rank] += valid
             supervised_totals[rank] += targets
-        ranks = tuple(tuple(chunk[pos] for pos in range(len(chunk)) if assignment[pos] == rank)
-                      for rank in range(world))
-        groups.append(ranks)
-    return EpochPlan(bins=bins, groups=tuple(groups), lengths=lengths, supervised=supervised,
+        rank_values.extend(assignment)
+    groups = RankedGroups(bins, UIntVector._from_array(rank_values), world, microbatches)
+    return EpochPlan(bins=bins, groups=groups, lengths=lengths, supervised=supervised,
                      token_budget=policy.token_budget, packing=policy.packing,
                      world=world, accumulation=policy.accumulation)
 
@@ -261,8 +304,63 @@ def epoch_metrics(plan):
                 packing_utilization=tokens / allocated if allocated else 0.0)
 
 
+class EpochPlanCache:
+    """Build deterministic epoch plans while retaining at most ``max_plans``.
+
+    The default keeps one complete epoch.  Epoch-0 aggregate metrics are kept
+    separately as a small dictionary, so dry-run/reporting callers do not need
+    to pin the epoch-0 plan after it has been evicted.  A requested new plan is
+    built before the oldest cached plan is released; callers that also keep a
+    local reference can therefore transiently hold two plans across an epoch
+    boundary, but the cache itself never exceeds ``max_plans``.
+    """
+
+    def __init__(self, dataset, policy, *, world, max_plans=1, builder=None):
+        if type(max_plans) is not int or max_plans < 0:
+            raise ValueError('max_plans must be a non-negative integer')
+        if type(world) is not int or world < 1:
+            raise ValueError('token batching world must be a positive integer')
+        self.dataset = dataset
+        self.policy = policy
+        self.world = world
+        self.max_plans = max_plans
+        self.epoch_zero_metrics = None
+        self._plans = OrderedDict()
+        self._builder = build_epoch_plan if builder is None else builder
+
+    def __len__(self):
+        return len(self._plans)
+
+    @property
+    def cached_epochs(self):
+        return tuple(self._plans)
+
+    def get(self, epoch):
+        if self.policy is None:
+            # Match the legacy plan_for_epoch contract when token batching is off.
+            return None
+        if type(epoch) is not int or epoch < 0:
+            raise ValueError('epoch must be a non-negative integer')
+        plan = self._plans.get(epoch)
+        if plan is not None:
+            self._plans.move_to_end(epoch)
+            return plan
+        plan = self._builder(self.dataset, self.policy, world=self.world, epoch=epoch)
+        if epoch == 0:
+            self.epoch_zero_metrics = epoch_metrics(plan)
+        self._plans[epoch] = plan
+        while len(self._plans) > self.max_plans:
+            self._plans.popitem(last=False)
+        return plan
+
+    __call__ = get
+
+    def clear(self):
+        self._plans.clear()
+
+
 __all__ = [
-    'TokenBatching', 'EpochPlan', 'policy_from_args', 'decoder_lengths', 'supervised_lengths',
-    'build_epoch_plan', 'materialize', 'materialize_group', 'fallback_batch',
-    'epoch_metrics',
+    'TokenBatching', 'EpochPlan', 'EpochPlanCache', 'policy_from_args',
+    'decoder_lengths', 'supervised_lengths', 'build_epoch_plan', 'materialize',
+    'materialize_group', 'fallback_batch', 'epoch_metrics',
 ]

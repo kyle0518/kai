@@ -8,13 +8,16 @@ SFT share the same packing and collation code without shifting labels twice.
 """
 from __future__ import annotations
 
-from bisect import bisect_left, insort
+from array import array
 from dataclasses import dataclass
 from hashlib import sha256
+from heapq import heappop, heappush
 from itertools import chain
 import math
 import random
 from typing import Iterable
+
+from .plan_storage import CompactBins, UIntVector, unsigned_typecode
 
 
 IGNORE_INDEX = -100
@@ -304,6 +307,104 @@ def _derived_seed(seed, epoch, namespace):
     return int.from_bytes(sha256(payload).digest()[:16], 'big')
 
 
+def _ordered_indices(values, *, seed, shuffle, keys):
+    """Return the legacy BFD visit order without changing any tie-break."""
+    items = list(range(len(values)))
+    if shuffle:
+        random.Random(_derived_seed(seed, 0, 'examples')).shuffle(items)
+        # Python's sort is stable, so equal lengths retain shuffled order.
+        items.sort(key=lambda index: -values[index])
+    elif keys is None:
+        # ``range`` is already in index order; a stable length-only sort is
+        # equivalent to the legacy (-length, index) key and allocates fewer
+        # temporary key tuples.
+        items.sort(key=lambda index: -values[index])
+    else:
+        items.sort(key=lambda index: (-values[index], keys(index)))
+    return items
+
+
+def _pack_ordered_indices(ordered, values, token_budget, *, compact):
+    """Pack sorted indices using two lazy remaining-space heaps.
+
+    Sample costs are non-increasing.  A bin that cannot fit the current cost is
+    kept in a max-heap; when a later smaller cost arrives, every newly fitting
+    bin is promoted to the min-heap.  The min-heap key ``(remaining, bin_index)``
+    is exactly the legacy best-fit and smallest-bin-number tie-break, without
+    inserting into or deleting from the middle of a large Python list.
+    """
+    fit = []
+    unfit = []
+    if compact:
+        count = len(values)
+        sentinel = count
+        typecode = unsigned_typecode(sentinel)
+        next_in_bin = array(typecode, [sentinel]) * count
+        heads = array(typecode)
+        tails = array(typecode)
+    else:
+        bins = []
+
+    for index in ordered:
+        cost = values[index]
+        if cost > token_budget:
+            bin_index = len(heads) if compact else len(bins)
+            if compact:
+                heads.append(index)
+                tails.append(index)
+            else:
+                bins.append([index])
+            continue
+
+        # The threshold only decreases, so promoted bins never need to move
+        # back unless they receive another sample and lose capacity below the
+        # current cost.
+        while unfit and -unfit[0][0] >= cost:
+            negative_remaining, negative_bin = heappop(unfit)
+            heappush(fit, (-negative_remaining, -negative_bin))
+
+        if fit:
+            remaining, bin_index = heappop(fit)
+            if compact:
+                next_in_bin[tails[bin_index]] = index
+                tails[bin_index] = index
+            else:
+                bins[bin_index].append(index)
+            remaining -= cost
+        else:
+            bin_index = len(heads) if compact else len(bins)
+            if compact:
+                heads.append(index)
+                tails.append(index)
+            else:
+                bins.append([index])
+            remaining = token_budget - cost
+
+        if remaining >= cost:
+            heappush(fit, (remaining, bin_index))
+        else:
+            heappush(unfit, (-remaining, -bin_index))
+
+    if not compact:
+        return tuple(tuple(bin_) for bin_ in bins)
+
+    flat = array(typecode)
+    offsets = array(unsigned_typecode(count), [0])
+    for head in heads:
+        index = head
+        while index != sentinel:
+            flat.append(index)
+            index = next_in_bin[index]
+        offsets.append(len(flat))
+    return CompactBins(UIntVector._from_array(flat), UIntVector._from_array(offsets))
+
+
+def _length_values(lengths):
+    if not hasattr(lengths, '__len__') or not hasattr(lengths, '__getitem__'):
+        return tuple(lengths)
+    return lengths
+
+
 def pack(
     examples: Iterable[VariableLengthExample],
     token_budget: int,
@@ -328,35 +429,16 @@ def pack(
     for sample in items:
         sample.validate()
 
+    values = tuple(sample.num_tokens for sample in items)
     if shuffle:
-        indexed = list(enumerate(items))
-        random.Random(_derived_seed(seed, 0, 'examples')).shuffle(indexed)
-        indexed.sort(key=lambda pair: -pair[1].num_tokens)
-        ordered = [sample for _, sample in indexed]
+        ordered = list(range(len(items)))
+        random.Random(_derived_seed(seed, 0, 'examples')).shuffle(ordered)
+        ordered.sort(key=lambda index: -values[index])
     else:
-        ordered = sorted(items, key=_sample_sort_key)
-
-    bins = []
-    # Sorted (remaining capacity, bin index); the index is the stable tie-break.
-    # Bins that cannot fit the current (larger) sample may fit a later smaller
-    # sample, so they remain available for the next best-fit query.
-    available = []
-    for sample in ordered:
-        cost = sample.num_tokens
-        if cost > token_budget:
-            bins.append([sample])
-            continue
-        position = bisect_left(available, (cost, -1))
-        if position < len(available):
-            remaining, bin_index = available.pop(position)
-            bins[bin_index].append(sample)
-            insort(available, (remaining - cost, bin_index))
-        else:
-            bin_index = len(bins)
-            bins.append([sample])
-            insort(available, (token_budget - cost, bin_index))
-
-    batches = tuple(VariableLengthBatch.from_examples(samples) for samples in bins)
+        ordered = sorted(range(len(items)), key=lambda index: _sample_sort_key(items[index]))
+    index_bins = _pack_ordered_indices(ordered, values, token_budget, compact=False)
+    batches = tuple(VariableLengthBatch.from_examples(items[index] for index in bin_)
+                    for bin_ in index_bins)
     if shuffle_bins and len(batches) > 1:
         batches = list(batches)
         random.Random(_derived_seed(seed, 0, 'bins')).shuffle(batches)
@@ -373,33 +455,22 @@ def pack_indices(lengths, token_budget, *, seed=None, shuffle=False, keys=None):
     """
     if not _is_int(token_budget) or token_budget <= 0:
         raise ValueError('token_budget must be a positive integer')
-    values = tuple(lengths)
+    values = _length_values(lengths)
     if any(not _is_int(length) or length < 1 for length in values):
         raise ValueError('lengths must contain positive integers')
-    items = list(range(len(values)))
-    if shuffle:
-        random.Random(_derived_seed(seed, 0, 'examples')).shuffle(items)
-        items.sort(key=lambda index: -values[index])
-    else:
-        items.sort(key=lambda index: (-values[index], keys(index) if keys is not None else index))
+    ordered = _ordered_indices(values, seed=seed, shuffle=shuffle, keys=keys)
+    return _pack_ordered_indices(ordered, values, token_budget, compact=False)
 
-    bins = []
-    available = []
-    for index in items:
-        cost = values[index]
-        if cost > token_budget:
-            bins.append([index])
-            continue
-        position = bisect_left(available, (cost, -1))
-        if position < len(available):
-            remaining, bin_index = available.pop(position)
-            bins[bin_index].append(index)
-            insort(available, (remaining - cost, bin_index))
-        else:
-            bin_index = len(bins)
-            bins.append([index])
-            insort(available, (token_budget - cost, bin_index))
-    return tuple(tuple(bin_) for bin_ in bins)
+
+def pack_indices_compact(lengths, token_budget, *, seed=None, shuffle=False, keys=None):
+    """Compact CSR counterpart of :func:`pack_indices` for stored epoch plans."""
+    if not _is_int(token_budget) or token_budget <= 0:
+        raise ValueError('token_budget must be a positive integer')
+    values = _length_values(lengths)
+    if any(not _is_int(length) or length < 1 for length in values):
+        raise ValueError('lengths must contain positive integers')
+    ordered = _ordered_indices(values, seed=seed, shuffle=shuffle, keys=keys)
+    return _pack_ordered_indices(ordered, values, token_budget, compact=True)
 
 
 def batch_order(batches_or_count, epoch=0, seed=0):
@@ -539,6 +610,7 @@ __all__ = [
     'VariableLengthBatch',
     'pack',
     'pack_indices',
+    'pack_indices_compact',
     'batch_order',
     'batch_sampler',
     'padded_collate',
