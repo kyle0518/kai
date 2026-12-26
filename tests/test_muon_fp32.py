@@ -12,14 +12,14 @@ from training import data_cache_compat, optimizer_mix, plan_memory, plan_trainin
 
 class MuonPlanner(unittest.TestCase):
     def test_old_bf16_checkpoint_bridge_only_for_unchanged_update(self):
-        hashes = {name: (Path(__file__).resolve().parents[1] / 'training' / name).read_bytes()
-                  for name in data_cache_compat.MUON_FP32}
-        from hashlib import sha256
-
-        latest = {name: sha256(body).hexdigest() for name, body in hashes.items()}
+        # This migration predates mandatory validation, projection and stream sources.
+        latest = {key: pair[1] for key, pair in data_cache_compat.MUON_FP32.items()}
         current = dict(stage='cpt', optimizer=optimizer_mix.ID, source_sha256=latest)
         previous = dict(current, source_sha256={key: pair[0] for key, pair in data_cache_compat.MUON_FP32.items()})
         self.assertTrue(data_cache_compat.pre_cpt_tokens_match(previous, current))
+        for name in latest:
+            changed = dict(current, source_sha256={**latest, name: 'unknown'})
+            self.assertFalse(data_cache_compat.pre_cpt_tokens_match(previous, changed), name)
         self.assertFalse(data_cache_compat.pre_cpt_tokens_match(previous, dict(current, muon_compute_dtype='fp32')))
 
     def test_fp32_sharded_workspace_grows_without_changing_momentum_size(self):

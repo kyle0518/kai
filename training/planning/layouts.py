@@ -1,0 +1,133 @@
+"""Layout representation, feasibility preferences and explanations."""
+from dataclasses import dataclass, field
+
+from .. import plan_search
+from ..arguments import LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS
+
+
+MODES = {
+    'single': 'Single GPU',
+    'ddp': 'DDP (full replica per GPU)',
+    'split': 'Two-GPU layer split',
+    'fsdp2': 'FSDP2 (sharded weights, gradients and optimizer)',
+}
+
+
+@dataclass(frozen=True)
+class Layout:
+    mode: str
+    cards: tuple
+    peaks: tuple
+    mixed_precision: str = 'bf16'
+    tf32: bool = False
+    mp_pipeline: bool = False
+    muon_compute_dtype: str | None = None
+    linear_ce: dict | None = field(default=None, hash=False)
+
+    @property
+    def replicas(self):
+        return len(self.cards) if self.mode in ('ddp', 'fsdp2') else 1
+
+    @property
+    def spare(self):
+        return min(g.free - m.required for g, m in zip(self.cards, self.peaks, strict=True))
+
+
+def choose(candidates, goal):
+    fits = [x for x in candidates if x.spare >= 0]
+    if goal == 'throughput':
+        ddp = [x for x in fits if x.mode == 'ddp']
+        if ddp:
+            return min(ddp, key=lambda x: (x.mixed_precision == 'fp16', -len(x.cards), -x.spare))
+    order = ('single', 'split', 'fsdp2')
+    return min((x for x in fits if x.mode != 'ddp'),
+               key=lambda x: (x.mixed_precision == 'fp16', order.index(x.mode), len(x.cards),
+                              (not x.mp_pipeline) if goal == 'throughput' and x.mode == 'split' else x.mp_pipeline,
+                              -x.spare),
+               default=None)
+
+
+def layout_report(layout):
+    muon_dtype = getattr(layout, 'muon_compute_dtype', None)
+    return dict(mode=layout.mode, parallelism=LAYOUT_PARALLELISMS.get((layout.mode, layout.mp_pipeline)),
+                **({'muon_compute_dtype': muon_dtype} if muon_dtype else {}),
+                selected_gpus=[g.index for g in layout.cards],
+                mixed_precision=layout.mixed_precision, tf32=layout.tf32, mp_pipeline=layout.mp_pipeline,
+                floor_bytes=[p.floor for p in layout.peaks], backward_bytes=[p.backward for p in layout.peaks],
+                estimated_peak_bytes=[p.estimated for p in layout.peaks], required_bytes=[p.required for p in layout.peaks],
+                margin_bytes=[p.margin for p in layout.peaks], spare_bytes=layout.spare)
+
+
+def layout_options(args, candidates, selected, comparison, *, nccl, cards):
+    """Explain unselected paths independently of the display and measured scores."""
+    options = []
+    tested = plan_search.best_runs((comparison or {}).get('runs', []))
+    modes = [('ddp', False), ('split', True), ('split', False), ('fsdp2', False)]
+    if any(layout.mode == 'single' for layout in candidates) and args.goal == 'throughput':
+        modes.append(('single', False))
+    for mode, pipeline in modes:
+        key = (mode, pipeline)
+        row = dict(mode=mode, mp_pipeline=pipeline)
+        if selected is not None and key == (selected.mode, selected.mp_pipeline):
+            row.update(status='selected')
+        elif key in tested:
+            trial = tested[key]
+            if trial['status'] != 'passed':
+                row.update(status='trial_failed', trial_status=trial['status'], timeout_phase=trial.get('timeout_phase'),
+                           reason=trial.get('error', trial['status']))
+            else:
+                winner = tested.get((selected.mode, selected.mp_pipeline)) if selected else None
+                if winner and trial['tokens_per_second'] >= .95 * winner['tokens_per_second']:
+                    reason = ('within 5%; preferred DDP' if selected.mode == 'ddp' else
+                              'within 5%; preferred the simpler layout')
+                    row.update(status='near_tie', reason=reason)
+                else:
+                    row.update(status='slower', reason='lower measured throughput')
+        elif getattr(args, 'parallelism', None) and key != PARALLEL_LAYOUTS[args.parallelism]:
+            row.update(status='not_requested', reason='a different --parallelism mode was requested')
+        elif args.mp_pipeline is True and mode != 'split':
+            row.update(status='not_requested', reason='--mp-pipeline requires layer splitting')
+        elif mode == 'ddp' and args.goal != 'throughput' and getattr(args, 'parallelism', None) != 'ddp':
+            row.update(status='not_requested', reason='only considered for throughput')
+        elif mode in ('ddp', 'fsdp2') and not nccl:
+            row.update(status='unavailable', reason='NCCL unavailable')
+        elif mode == 'fsdp2' and args.mixed_precision == 'fp16':
+            row.update(status='unavailable', reason='FSDP2 does not use FP16')
+        elif (mode in ('ddp', 'fsdp2') and getattr(args, '_global_units', None) and len(cards) >= 2
+              and not any(args._global_units % n == 0 for n in range(2, len(cards) + 1))):
+            row.update(status='incompatible_batch', reason='global batch cannot be divided evenly among replicas')
+        elif mode == 'split' and pipeline and (getattr(args, 'gradient_accumulation', None) == 1
+                                              or getattr(args, '_global_units', None) == 1):
+            row.update(status='not_requested', reason='pipeline needs at least two microbatches')
+        elif mode == 'split' and pipeline and getattr(args, 'mtp', False):
+            row.update(status='not_requested', reason='MTP uses serial layer splitting')
+        elif mode == 'split' and (args.mp_pipeline is not None and args.mp_pipeline != pipeline):
+            row.update(status='not_requested', reason='disabled by the pipeline flag')
+        else:
+            same = [x for x in candidates if (x.mode, x.mp_pipeline) == key]
+            best = max(same, key=lambda x: x.spare, default=None)
+            if best is None:
+                row.update(status='unavailable', reason='needs two compatible GPUs')
+            elif best.spare < 0:
+                gpu, need = min(zip(best.cards, best.peaks, strict=True), key=lambda pair: pair[0].free - pair[1].required)
+                row.update(status='insufficient_vram', reason='not enough VRAM', gpu=gpu.index,
+                           free_bytes=gpu.free, required_bytes=need.required)
+            elif selected and selected.mode == 'single':
+                row.update(status='not_tested', reason='one GPU was enough')
+            elif args.no_benchmark:
+                row.update(status='not_tested', reason='benchmark disabled')
+            elif selected and comparison and not any(
+                    x.spare >= 0 and x.mixed_precision == selected.mixed_precision and x.tf32 == selected.tf32
+                    for x in same):
+                row.update(status='not_tested', reason='does not fit at the trial precision')
+            elif selected and args.goal == 'fit' and len(best.cards) > len(selected.cards):
+                row.update(status='not_tested', reason='needs more GPUs')
+            else:
+                row.update(status='not_tested', reason='not preferred under the selected goal')
+        options.append(row)
+    return options if len(cards) > 1 else []
+
+
+def option_name(mode, pipeline=False):
+    return ('MP pipeline' if pipeline else 'MP serial') if mode == 'split' else {
+        'ddp': 'DDP', 'fsdp2': 'FSDP2', 'single': 'Single GPU'}[mode]

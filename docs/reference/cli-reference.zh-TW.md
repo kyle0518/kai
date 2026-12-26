@@ -1,0 +1,213 @@
+# KAI 命令參考
+
+[首頁](../../README.zh-TW.md) · [English](cli-reference.md) · **繁體中文**
+
+下表整理常用選項。完整旗標與當前預設值可用 `./kai --help`、`./kai plan --help` 或 `./kai train cpt --help` 查看。
+
+<a id="verify"></a>
+## GPU 消融實驗 `./kai verify`
+
+預設總預算五分鐘，含程序啟動、編譯與暖機。可加 `--budget-seconds N` 或 `--json FILE`。各組比較相同工作量的訓練更新，並核對首步 loss 與梯度。詳見[限時消融實驗](../guides/verify.zh-TW.md)。
+
+可用 `--gdn-kernels off` 固定採用 PyTorch GDN，或用 `--gdn-probe-seconds N` 調整探測預算。
+
+Plan 與訓練支援 `--varlen-attention`、`--varlen-gdn`，可選 `auto`、`native` 或 `segmented`。Plan 可加 `--benchmark-cache DIR`。訓練可加 `--prefetch-depth N` 與 `--profile summary`。
+
+<a id="plan"></a>
+## 規劃：`./kai plan`
+
+規劃工具會按目前 GPU 選擇配置；有明確指定的優化器、精度、視窗或多卡模式就保留。見[單卡、多卡與短測](../guides/multi-gpu.zh-TW.md#plan-before-training)。
+
+| 參數 | 預設值 | 用途 |
+| --- | --- | --- |
+| `cpt` 或 `sft` | `cpt` | 選擇要新開的全量訓練階段。做 CPT 可省略。 |
+| `--data DIR` | `data/cpt` 或 `data/sft` | 設定備好的資料路徑；各配置短測成功後，依這裡的實際監督 token 數估算訓練更新時間。 |
+| `--output DIR` | `runs/cpt-01` 或 `runs/sft-01` | 未指定時依序找未使用的編號。有指定且尚未存在就保留該路徑；已存在時，規劃 `kai train` 會使用的 `run-NNNN` 子目錄。 |
+| `--model MODEL` | 固定版 `Qwen/Qwen3.5-2B`（指令版） | 要從 Base 起跑可指定 `Qwen/Qwen3.5-2B-Base`，也可選其他相容的 Qwen3.5 Hub 模型或本機權重。 |
+| `--revision REF` | 內建模型沿用固定版本；其他 Hub 模型用預設分支最新 commit | 可用 Hub commit、標籤或分支覆寫；建議指令會帶入解析後的 SHA。本機權重不用填。 |
+| `--loop` | 關閉（Dense） | 規劃並產生採用 Loop 中間雙核心的訓練指令。 |
+| `--loop-layers N` | 搭配 `--loop` 時為 `8` | 設定全新中央寬度。N 需為 4 的倍數且至少 8，並前後保留完整組；規劃與產生的指令使用相同寬度。 |
+| `--loop-lora` | 關閉 | 需搭配 `--loop`。兩個核心的每一層都在第二輪對 DeltaNet 或全注意力投影，以及 MLP 投影加入 LoRA。新建時第二輪獨立訓練兩組 RMSNorm。 |
+| `--loop-lora-rank R` | 新建為 `8` | 需搭配 `--loop-lora`。續訓與沿用既有 LoRA 時省略即可繼承原值。 |
+| `--s0` | 關閉 | 每個 Gated DeltaNet 層各有一份可訓練的初始記憶，從零開始，與主幹一起更新。 |
+| `--block-attnres` | 關閉 | 每四層讀取前面各組的更新，以零初始化閘門加回殘差。 |
+| `--esc` | 關閉 | 各層首次執行前，用獨立的零初始化係數加回正規化後的輸入 embedding。 |
+| `--gated-residual` | 關閉 | 在 Dense 或 Loop 使用初始化不改輸出的殘差閘門。 |
+| `--ple`／`--ple-groups 1,3,5` | 關閉／依深度自動選擇 | 計入 N-gram 表與各組讀取器；雙卡分層只試序列 MP。 |
+| `--optimizer {auto,adafactor,adamw,muon,lion,mix}` | `auto` | 同一配置放得下時，CPT 在原生 BF16 卡上偏好 Muon，SFT 偏好 AdamW；顯存吃緊時可選 Adafactor。指定名稱就固定。 |
+| `--optimizer-config JSON` | 內建預設配置 | 搭配 `--optimizer mix` 自訂每組優化器、weight decay、學習率。 |
+| `--mixed-precision {auto,bf16,fp16,off}` | `auto` | 有原生 BF16 優先使用。沒有就先估 FP32；CPT 只有在較穩健的配置都放不下時才建議 FP16 並警告。SFT 要手動選 FP16。 |
+| `--tf32 {auto,on,off}` | `auto` | 選用的顯卡支援時，預設允許適用的 FP32 運算用 TF32；與混合精度獨立。 |
+| `--goal {fit,throughput}` | `fit` | `fit` 優先少用 GPU。`throughput` 依顯存篩選 CE 和 GPU 配置，再用相同精度短測單卡、DDP、串行 MP、流水線 MP 和 FSDP2，比較所有卡合計的監督 token/s。 |
+| `--parallelism MODE` | 不設定則自動選擇 | 指定後只評估 `ddp`、`fsdp2`、`mp` 或 `mp-pipeline` 中選的那個。 |
+| `--max-length N` | 先試 `2048` tokens | 只有沒指定時才會嘗試縮短。 |
+| `--loss-backend` / `--logit-chunk-size` | `auto` | `throughput` 比較 standard 和 chunked。可指定後端或分塊大小來限縮範圍。 |
+| `--compare-fused` | 關閉 | 搭配 `--goal throughput`，在已安裝選用相依套件時把 Liger fused CE 加入合成短測；建議的訓練指令會帶入實測勝出的設定。 |
+| `--batch-size N` | 每卡 `1` 筆 | 每張卡每批處理的樣本數。 |
+| `--packing {off,bfd}` | 關閉 | 手動啟用 Best-Fit Decreasing 序列打包；`bfd` 需搭配 `--token-budget`。只給 budget 不開 `bfd` 時，規劃帶 padding 的 token 批次。 |
+| `--token-budget N` | 不設定 | 設定每個微批的 decoder token 預算，自動決定樣本數。 |
+| `--token-budget-scope {rank,global}` | `rank` | `global` 會把預算除以資料平行 rank 數與梯度累積數。 |
+| `--packing-shuffle` / `--no-packing-shuffle` | 開啟 | 控制每輪依 seed 重新打包與打亂批次順序。 |
+| `--epochs N` | `1` | 設定完整訓練輪數，並帶入建議指令。 |
+| `--max-steps N` | 不限制 | 以實際訓練更新數封頂；各配置每次更新的全域批數可能不同。 |
+| `--global-batch-size N` | 自動 | 固定短測和正式訓練每次更新的總樣本數。只考慮能被每卡 batch 乘上資料平行副本數整除的配置。 |
+| `--gradient-accumulation N` | 依配置決定 | 固定每個 rank 累積的微批數。各配置的全域 batch 可能不同，不能和 `--global-batch-size` 同時使用。 |
+| `--warmup` | 關閉 | 建議訓練指令會帶上自動學習率 warmup，不會改變測速暖身。 |
+| `--wsd` | 關閉 | 在建議訓練指令帶上自動 WSD 排程。 |
+| `--seed N` | `42` | 有步數上限而只跑部分 epoch 時，按此種子模擬正式訓練的資料順序。 |
+| `--no-benchmark` | 關閉 | 只估顯存，略過所有合成短測。 |
+| `--details` | 關閉 | 顯示顯存估算、各候選配置與測試診斷。 |
+| `--json` | 關閉 | 輸出機器可讀的 JSON，而非一般文字。 |
+| `-h`／`--help` | 關閉 | 只顯示說明，不探測 GPU。 |
+
+啟用 token batching 且 `--data` 下有備好的 `train.jsonl` 時，JSON 規劃也會包含 `batching`（解析後的政策）與 `batching_metrics`（第 0 輪的 `packed_batches`、`valid_tokens`、`padding_ratio`、`packing_utilization`）。建議指令會保留原始預算、範圍與 shuffle 設定。Token batching 不支援 MP pipeline，請用單卡、DDP、FSDP2 或串行 MP；隔離與驗證細節見[變長序列打包](variable-length.zh-TW.md)。
+
+<a id="train"></a>
+## 訓練：`./kai train`
+
+在 Jupyter，`!./kai plan …` 執行時會即時更新一列進度，顯示推薦指令時清掉該列。若 Notebook 前端不支援 shell 原地更新，可用 Notebook 核心的 Python 直接呼叫 `training.cli.main([...])`，或在 Python cell 使用專案的獨立環境：
+
+```python
+from training.progress_style import run_in_notebook
+run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"])
+```
+
+這也適用於 `doctor` 和 `train`；FSDP2／DDP 只由 rank 0 發送進度。終端機和 Notebook 的 shell cell 中，`clean`、`prepare`、`train` 都使用同一種進度條格式並原地更新，顯示階段、完成數和百分比。訓練以 `CPT | Training`（或目前的訓練階段）為標籤，並保留訓練指標和最終摘要。重導向時改用間隔顯示的純文字進度。用 `--log-format json` 保留原始訓練日誌，`metrics.jsonl` 不受進度顯示影響。
+
+要開始新的全量 CPT／SFT，可用 `plan` 給的指令；手動執行時請指定底模和輸出路徑。若輸出目錄已存在，新訓練會另外建立 `run-NNNN/` 子目錄。接上一階段或續訓時，請保留原本的模型來源。 若在 DDP／FSDP2 沿用輸出目錄，請讓 KAI 啟動各進程；直接用 `torchrun` 時，請傳入尚未使用的輸出路徑。
+
+| 常用參數 | 預設值 | 怎麼改 |
+| --- | --- | --- |
+| `--model MODEL` | 無；新訓練必填 | 選相容的 Qwen3.5 Hub 模型或本機權重目錄。從 checkpoint 或上一階段接續時不必填。 |
+| `--revision REF` | 內建 Qwen 模型自動用固定 commit | [內建 Qwen3.5 模型](architecture-lab.zh-TW.md)和本機權重不用填。要改用別的版本或另選 Hub 模型時再填。續訓沿用已記錄的版本。 |
+| `--resume CHECKPOINT_OR_REPO` | 不設定 | `--resume runs/cpt-01/checkpoint.pt` 或 `--resume OWNER/PRIVATE_MODEL_REPO` 用已記錄的模型版本接續**同一階段**和優化器狀態。沿用原設定。若 `--output` 已存在，這次續跑會寫入新的 `resume-NNNN/` 子目錄。 |
+| `--init-full RUN_DIR` | 不設定 | `./kai train sft … --init-full runs/cpt-01` 用 CPT 權重和原底模版本開始**新階段**，優化器重新初始化。 |
+| `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |
+| `--max-steps` | 不設定，沒有步數上限 | `--max-steps 2000` 最多累計更新 2,000 次；輪數先跑完就先停。 |
+| `--max-length` | `2048` tokens | `--max-length 1024` 可縮短視窗。[SFT／QAT](../guides/training-stages.zh-TW.md#sft) 的上限包含對話歷史和最後回答。 |
+| `--loss-backend {auto,standard,chunked,fused}` | `auto` | CPU 和 CUDA 預設使用 PyTorch 分塊計算。TPU 只支援 `standard`。 |
+| `--logit-chunk-size N` | `auto` | 每次投影最多 256 個受監督位置，啟用 MTP 時為 128。只適用於 `auto` 或 `chunked`。 |
+| `--attention-backend` | `auto`（CUDA 用 SDPA） | 用 `--attention-backend eager` 切回一般實作；DeltaNet 會檢查[CUDA 核心](../attention.zh-TW.md#delta-net)是否可用。 |
+| `--batch-size` | 每卡 `1` 筆 | `--batch-size 2` 每卡一次處理兩筆。 |
+| `--packing {off,bfd}` | 關閉 | 手動啟用 Best-Fit Decreasing 序列打包；CPT／SFT 預設隔離樣本，`bfd` 需搭配 `--token-budget`。 |
+| `--token-budget N` | 不設定 | 依 decoder token 長度決定每個微批的樣本數；未開 `bfd` 時使用帶 padding 的 token 批次。 |
+| `--token-budget-scope {rank,global}` | `rank` | `global` 把預算視為一次 optimizer 更新，再除以資料平行 rank 數與梯度累積數。 |
+| `--packing-shuffle` / `--no-packing-shuffle` | 開啟 | 控制每輪依 seed 重新打包與打亂批次順序；續跑省略時沿用已記錄的政策。 |
+| `--gradient-accumulation` | 累積 `16` 批 | `--gradient-accumulation 32` 會把每次更新累積的批次加倍，不必增加每卡 batch。 |
+| `--optimizer` | 全量用 `adafactor` | 可改 `--optimizer lion`、`--optimizer muon` 或 `--optimizer adamw`。見[優化器怎麼選](optimizers.zh-TW.md)。 |
+| `--optimizer-config JSON` | 內建預設配置 | 搭配 `--optimizer mix` 自訂每組優化器、weight decay、學習率。 |
+| `--mixed-precision`、`--tf32` | 省略時保留原行為 | 照抄 `plan` 給的設定。要使用 FP32 且不用 TF32，就同時加 `--mixed-precision off --tf32 off`。 |
+| `--learning-rate` | 全量 CPT：Adafactor 相對步長上限 `3e-4`；Muon／AdamW `2e-5` | 例如 `--optimizer adamw --learning-rate 1e-5`。見[各階段預設](optimizers.zh-TW.md#learning-rate)。 |
+| `--warmup` | 關閉 | 依準備好的訓練資料、全域 batch、梯度累積、epochs 和更新上限，自動選 warmup 步數並顯示比例。 |
+| `--warmup-steps N` | `0`（關閉） | 第 1 次更新用 `目標 LR/N`，線性加到第 `N` 次的目標 LR，之後維持。計的是 optimizer 更新，不是微批。Adafactor 會暖身相對步長上限；續跑可省略這個旗標，會接續原設定。 |
+| `--wsd` | 關閉 | 自動安排暖身、維持和衰減，不用指定各階段的比例。 |
+| `--skip-bad-batch` | 關閉（遇異常即報錯） | 放棄整次異常 optimizer 更新嘗試，包含其累積的所有微批；不往前推進權重、LR 或 MTP 排程。 |
+| `--max-consecutive-bad-batches N` | `3` | 連續第 N 次異常時停止，須搭配 `--skip-bad-batch`。 |
+| `--max-bad-batch-ratio R` | `0.05` | 若包含本次的累積跳過數超過 R × max(20, 含本次的總嘗試次數)，即停止；須搭配 `--skip-bad-batch`，R 介於 (0, 1]。 |
+| `--save-every` | 每 `50` 次權重更新 | `--save-every 100` 改為每 100 次更新存一次。訓練結束仍會存。 |
+| `--validation-windows N` | `128` | CPT、SFT 與 QAT 的最多驗證列數。新訓練依監督目標長度分四位群，以 SHA-256 排序並按最大餘數法配置比例，最後恢復原始順序分批。上限、seed、分層、所選列 ID 摘要與所選監督 token 數都會進入續跑簽章。舊 CPT 續跑保留原本前綴；舊 SFT 續跑保留完整切分。 |
+| `--validation-config PATH` | 未設定（舊版驗證） | 用 YAML 啟用[多層級、多資料集驗證](validation.zh-TW.md)。資料集路徑以 YAML 所在目錄為基準；Quick 預設週期性成本上限 3%，Full 為 2%。 |
+| `--validation-tokens N` | YAML 的 Quick 設定 | Quick 驗證的監督 token 硬上限。須搭配 `--validation-config` 或可續跑的驗證 checkpoint。超過剩餘預算的整列會跳過。 |
+| `--eval-batch-size N\|auto` | YAML 設定 | 驗證專用 batch size，與訓練獨立。`auto` 會探測實際轉換後的完整批次，遇到 OOM 退回 1。有效值會寫入 checkpoint 供續跑沿用。 |
+| `--eval-every N` / `--eval-every auto` | `auto` | `auto` 量測初始驗證與前三次成功權重更新，以 `median`（或 `ema`）聚合，再選出讓週期性驗證時間約佔訓練更新時間 `5%` 的間隔（最小為 1）。第一次週期性驗證完成後會重新校準一次。間隔從本次輸出的成功更新開始計算；若大於剩餘訓練，只會做初始與最終驗證。`--eval-every 100` 每 100 次更新驗證一次；`--eval-every 0` 關閉週期性驗證。開始與結束仍會驗證。校準輸入與算出的間隔會記錄在 metrics、`run.json` 和 `summary.json`；週期性驗證列包含 `validation_loss`、時間、額外開銷與 `validation_kind="periodic"`。搭配驗證 YAML 時，`auto` 使用設定的 Quick／Full 預算；`0` 關閉兩個週期性層級。續跑省略時沿用已存政策。 |
+| `--calibration-method {median,ema}` | `median` | 自動校準的聚合方式。`ema` 使用固定 `0.5` 平滑係數；兩種方法都會等三次成功更新後才計算。 |
+| `--save-best` | 關閉 | `--save-best` 在選用的驗證分數改善時，寫入經寫入後核對的 `checkpoint.best.pt` 與原子式 `checkpoint.best.json` 校驗旁檔。須搭配 `--eval-every > 0` 或 `auto`；`summary.json` 記錄原始 `best_validation_loss`／`best_step` 與選用分數 `best_score`。最佳狀態只屬於本次輸出目錄。搭配驗證 YAML 時，只有完整、有限且可比較的 Full 結果符合資格，且必須有 `validation.selection`。 |
+| `--best-loss-ema ALPHA` | `0` | 搭配 `--save-best`，以驗證 loss 的 EMA 選 checkpoint。`0` 使用原始 loss，`1` 等同原始 loss；中間值只平滑挑選分數。最佳原始 loss 與步數仍以實際值為準。須搭配 `--save-best`。只適用舊版；多資料集挑選使用 YAML 設定的原始目標分數。 |
+| `--keep-best-previous` | 關閉 | 搭配 `--save-best`，把被替換的最佳 checkpoint 與旁檔輪轉為 `checkpoint.best.prev.pt`／`.json`。主檔損壞時可回退到前一份已核對的最佳結果。 |
+| `--restore-best PATH` | 未設定 | 從最佳權重開始新訓練，重設優化器、scaler 和資料游標。PLE 模型需加 `--ple` 並沿用原模型與架構。省略 `--ple-groups` 即沿用原群組。訓練器會還原並核對原始詞組索引，混合優化器使用已訓練 PLE 的學習率。實際載入的檔案、SHA-256 和步數記在 `run.json`。不可與 `--resume`、`--init-full` 或 `--dry-run` 同用。 |
+| `--loop` | 關閉（Dense） | 開啟 Loop Transformer。 |
+| `--loop-layers N` | 全新 Loop 為 `8`；續跑時繼承舊值 | 調整中央寬度（4 的倍數、至少 8）。resume 與同類型轉移省略它就保留確切的舊區間；明確指定衝突寬度會被拒絕。 |
+| `--ple` | 關閉 | 注入 N-gram 查表特徵；用 `--ple-groups` 控制注入位置。 |
+| `--loop-lora` | 關閉 | 需搭配 `--loop`。兩個核心的每一層都在第二輪對 DeltaNet 或全注意力投影，以及 MLP 投影加入 LoRA。新建時第二輪獨立訓練兩組 RMSNorm。 |
+| `--loop-lora-rank R` | 新建為 `8` | 需搭配 `--loop-lora`。續訓與沿用既有 LoRA 時省略即可繼承原值。 |
+| `--s0` | 關閉 | 每個 Gated DeltaNet 層各有一份可訓練的初始記憶，從零開始，與主幹一起更新。 |
+| `--block-attnres` | 關閉 | 每四層讀取前面各組的更新，以零初始化閘門加回殘差。 |
+| `--esc` | 關閉 | 各層首次執行前，用獨立的零初始化係數加回正規化後的輸入 embedding。 |
+| `--gated-residual` | 關閉 | 開啟每層內的殘差閘門。 |
+| `--mtp` | 關閉 | 重用原廠 Qwen3.5 MTP block 做多步輔助預測。見 [MTP 設定](mtp.zh-TW.md)。 |
+| `--mtp-min-depth` | `1` | 隨機抽取的額外預測步數下限。 |
+| `--mtp-max-depth` | `2` | 隨機抽取的額外預測步數上限；範圍可設在 1–3。 |
+| `--mtp-depth N` | 不設定 | 手動固定深度，不可和上下限一起用。 |
+| `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。 |
+| `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | 不指定，用單張卡 | 選 DDP、FSDP2、串行 MP 或流水線 MP。見[多卡指南](../guides/multi-gpu.zh-TW.md)。 |
+| `--nproc N` | DDP／FSDP2 預設 2 | 指定 DDP 或 FSDP2 的本機程序數量。MP 以一個程序用兩張卡。 |
+| `--hf-repo` | 用 `HF_CHECKPOINT_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
+| `--wandb-project PROJECT` | 新訓練用 `WANDB_PROJECT`；未設定則不監控 | `--wandb-project kai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
+| `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `HF_CHECKPOINT_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](../guides/time-limits.zh-TW.md)。 |
+| `--upload-buffer` | 有設限時時，取 `15m` 和總時間 `20%` 中較短者 | `--upload-buffer 20m` 會預留最後 20 分鐘存檔與上傳。 |
+
+例如計畫更新 100 次，`--warmup` 會用前 10 次；計畫更新 1,000 次，會用前 55 次。訓練越長，暖身占比越低，上限是 1,000 步。只更新一次就用原本的學習率。可加 `--warmup --dry-run` 預覽；`--resume` 就算延長訓練，也會沿用啟動時選好的步數。
+
+遇到非有限 loss 或梯度時預設停止，保存診斷與最新 checkpoint，不消耗異常嘗試；FP16 溢位先以較低 scale 重試同一批資料。開啟 `--skip-bad-batch` 後，只在安全限額內消耗資料嘗試，不消耗成功更新步數；超限則停止且保留異常嘗試以供再試。先查看 `failure.json` 的資料列／視窗索引及非有限梯度參數，再決定續跑。累積跳過與連續異常次數存入新 checkpoint；舊版 checkpoint 若未記錄連續次數，從零重新記錄，但累積跳過數仍保留。W&B 以 attempt 為歷史索引，另外記錄 `optimizer_step`、`skipped` 與累積跳過數。若整個此次訓練都未成功更新，會報錯而非顯示完成。請勿用此選項掩蓋系統性的數值不穩定。
+
+### 詞表投影與交叉熵
+
+CPT、SFT、QAT 和驗證都使用完整詞表。`standard` 一次投影整批目標。`chunked` 先略過右側 padding，再依位置分塊，最後按全域主目標 token 數正規化。一般訓練若只需一塊，就直接計算。多塊或 MTP 訓練會在反向傳播時重算投影，以額外運算換取較低的 logits 記憶體用量。分塊大小是固定上限，沒有自動測速調參。
+
+`fused` 是需手動啟用的實驗選項。要在 CUDA 使用 BF16 或 FP32，另裝支援 `accum_dtype` 的 [Liger Kernel](https://github.com/linkedin/Liger-Kernel) 與 Triton。核心自行分塊，無法指定塊大小。相依套件不符時會報錯。規劃器保守預留完整投影空間，實際峰值和速度請在目標 GPU 上量測。
+
+選擇後端前，可先用 Doctor 檢查實際 GPU。`--check-ce` 會以同一組參考值比較 standard 與 chunked 的 loss、hidden-state 梯度及 tied-head 梯度，並在安裝 Liger 時一併探測。若加上 `--loss-backend fused`，Liger 失敗會讓檢查失敗；未明確要求時，已安裝但不相容的選用核心只會回報狀態，不會否定原生 PyTorch CE。
+
+```sh
+./kai doctor --check-ce
+./kai doctor --check-ce --loss-backend fused
+./kai plan cpt --goal throughput --compare-fused --json plan.json
+```
+
+最後一個指令會在符合條件的 GPU 配置上實測 standard、chunked 與 fused CE。直接執行輸出中的 `recommended_usage`，訓練就會採用實測選出的後端與分塊大小。未加 `--compare-fused` 時，throughput 規劃只比較原生 PyTorch 路徑。
+
+`--resume` 會沿用 checkpoint 的設定。更換後端、塊大小或已記錄的 Liger 版本會中止續跑。舊版 checkpoint 請省略這兩個旗標，以沿用原本的算法。
+
+在 GPU 主機跑下列測試。先確認兩組設定都放得下，再看 JSON 裡的 `losses`、`peak_allocated_bytes_by_device` 和 `effective_tokens_per_second`。若要比較不同塊大小，可指定 `--baseline-loss-backend chunked --baseline-logit-chunk-size 128`。
+
+```sh
+python -m unittest -v tests.test_linear_ce
+./kai bench-train --model Qwen/Qwen3.5-2B --stage cpt --device cuda \
+  --max-length 2048 --gradient-accumulation 1 --baseline-loss-backend standard \
+  --loss-backend chunked --logit-chunk-size 256 --json ce.json
+```
+
+`./kai bench-train` 加上 `--lengths` 或 `--chunks` 會比較多組 CE 設定。兩者都省略時沿用一般雙組比較。批次比較預設測試 1024、2048，塊大小為 256。只測一種長度可用 `--max-length 1024 --chunks 128 256`。所有組別共用相同的模型和訓練設定，請省略 `--baseline-*`、`--loss-backend` 和 `--logit-chunk-size`。CUDA 批次比較預設使用兩張 GPU，單卡請加 `--parallelism single`。預設每次更新用一個微批。終端會逐組顯示結果，最後用表格列出各卡顯存峰值（GiB）、每秒 token 數與初始 loss。速度與 loss 的差異以相同長度的 `standard` 為基準，無法比較時顯示 `-`。加上 `--json ce.json` 才會逐組更新報告檔。
+
+以下範例用兩張 GPU 比較固定版本的 Qwen3.5-0.8B。它會用 FP32、串行 MP、Adafactor 和相同的合成 CPT 批次。每種長度先跑 `standard`，再依序跑每個塊大小。同一輪測試會重用程序和相符的 GDN 探測結果。每組都重新載入初始權重、重設亂數種子並建立新的 optimizer。遇到 CUDA OOM、非有限數值，或清理後 PyTorch 顯存配置仍高於測試前，下一組會換新程序。終端分開顯示初始化與暖身時間，兩者都不計入吞吐量。比較更新前的 `initial_loss`、各卡的記憶體峰值及暖身後的吞吐量。加上 `--mixed-precision fp16` 可另測半精度。
+
+```sh
+./kai bench-train --model Qwen/Qwen3.5-0.8B --parallelism mp \
+  --lengths 1024 2048 --chunks 256 512
+```
+
+### Token 預算批次規劃
+
+`kai bench-train` 支援相同的 `--packing`、`--token-budget`、`--token-budget-scope`、`--packing-shuffle`，以及對應的 `--baseline-*` 選項。啟用時，每組 JSON 結果會記錄 `batching` 政策與 `batching_metrics`。這些數據是合成長度上的純 token 輪次規劃，不是 GPU kernel 實測；計時更新仍使用相同的舊版固定批次。
+
+```sh
+./kai bench-train --model Qwen/Qwen3.5-2B --device cuda --max-length 2048 \
+  --packing bfd --token-budget 4096 --token-budget-scope global --json batching.json
+```
+
+`kai doctor` 也接受相同的 batching 旗標，會在探測 GPU 前檢查組合是否合法。
+
+## 訓練記錄與續跑
+
+- 每個更新的指標在輸出資料夾的 `metrics.jsonl`，結束時的驗證比較在 `summary.json`。驗證列會記錄監督 token 數、tokens／秒、經過時間、checkpoint 時間、wall time 與額外開銷；可延後的選用工作會標成 `periodic_deferred` 或 `best_checkpoint_deferred`。`summary.json` 總計驗證／checkpoint 時間，並記錄校準輸入、延後次數與最佳分數。若腳本需要機器可讀的主控台輸出，用 `--log-format json` 或 `KAI_LOG_FORMAT=json`。
+- 若 CPT 設為 2,048 tokens、每卡 1 筆、累積 16 批，視窗填滿時每張卡約處理 32K tokens／更新；以 `metrics.jsonl` 的實際數量為準。
+- [備份與續跑](../guides/time-limits.zh-TW.md#重試或續跑)說明同階段續跑、資料指紋與 Hugging Face 備份。切換到 SFT 則用 [`--init-full`](../guides/training-stages.zh-TW.md#sft)，不是 `--resume`。
+- 若要記錄曲線，見 [Weights & Biases](../guides/wandb.zh-TW.md)；測試本機環境則見 [GPU 安裝指南](../guides/environment.zh-TW.md)。
+
+## 獨立多資料集評估
+
+`./kai evaluate` 可對已存 KAI checkpoint 執行 Quick 或 Full 驗證，不建立 optimizer：
+
+```sh
+./kai evaluate --checkpoint runs/cpt-01/checkpoint.best.pt \
+  --validation-config configs/validation.yaml --mode full \
+  --output reports/cpt-01-full --device cuda
+```
+
+`--mode quick|full` 與 `--validation-config` 為必填。`--batch-size N|auto` 控制驗證批次，`--max-length N` 覆蓋 checkpoint 的 tokenize 長度，`--benchmark` 執行 YAML 的 capability benchmark。格式、指標、挑選、報告與續跑行為見[多資料集驗證](validation.zh-TW.md)。
+
+## 評估與人工發版
+
+`./kai eval` 接受 `--full-run`、選用的 `--prepared-data` 與預先封存的 `--seal`。搭配 `--full-run` 時可加 `--probe-writes`，將第一題提示的 ESC 與 PLE 寫入強度存到 `full/writes.json`。`--write-seal PATH` 只寫入目前 benchmark／解碼協定，不載入 Torch 或模型。Studio canary 必須使用 `base/full` 配對評估、綁定實際 prepared manifest，並在發版前填完所有 blind-review labels。
+
+`./kai release verify|approve|check` 會離線驗證從 strict 兩段對話 `kai_sft_export_v3` export、prepared 資料、完成的 SFT training、checkpoint checksum、sealed evaluation 到人工 review 的整條鏈。`approve` 寫入新的不可覆寫 receipt；`check` 會拒絕與 approved receipt 不一致的產物鏈。完整指令見 [SFT Studio 指南](../sft-studio.zh-TW.md)。

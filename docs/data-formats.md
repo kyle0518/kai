@@ -74,4 +74,4 @@ To reuse a prepared dataset on another machine, optionally build a portable cach
 
 Use the same tokenizer, processing code, and window size when you train. If you mount this prepared dataset, KAI can read its `token-cache/` even when it is read-only. A missing or nonmatching portable cache is rebuilt in a writable local cache, not on the mounted dataset. The cache can be deleted and rebuilt; it contains your text or token IDs and should stay as private as the corpus. It is not included in Hugging Face checkpoint backups.
 
-[Stage commands and acceptance criteria](training-stages.md)
+[Stage commands and acceptance criteria](guides/training-stages.md)

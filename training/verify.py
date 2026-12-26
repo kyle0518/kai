@@ -130,6 +130,38 @@ def spec_for(rows, world, packed, budget, prepared, *, grouped=False):
                 effective_tokens=sum(n - 1 for _, n, _ in rows), supervised_tokens=sum(t for _, _, t in rows))
 
 
+def cuda_setup(args, torch, count):
+    """Reuse Plan's allocation-free model inspection and the trainer's hard VRAM floor."""
+    from . import plan_training
+
+    print('Checking per-GPU memory before allocating synthetic weights', flush=True)
+    options = SimpleNamespace(**{**vars(args), 'architecture': 'dense'})
+    revision, model = plan_training.model_budget(options, torch)
+    minimum = sum(model['single'])
+    inventory = []
+    print(f'Per replica > {minimum / 2**30:.2f} GiB before activations '
+          f'(FP32 training state and largest {args.optimizer} update)', flush=True)
+    for index in range(count):
+        try:
+            free, total = torch.cuda.mem_get_info(index)
+        except RuntimeError as error:
+            print(f'  cuda:{index} unavailable | {error}', flush=True)
+            continue
+        fits = free > minimum
+        inventory.append(dict(index=index, free_bytes=free, total_bytes=total, eligible=fits))
+        reason = '' if fits else ' | insufficient free memory for one replica'
+        print(f'  cuda:{index} {free / 2**30:.2f}/{total / 2**30:.2f} GiB free{reason}', flush=True)
+    eligible = sorted((r for r in inventory if r['eligible']), key=lambda r: -r['free_bytes'])
+    requested = 1 if args.parallelism == 'single' else min(args.nproc or 2, count)
+    explicit = args.parallelism == 'ddp' or args.nproc is not None
+    if not eligible or (explicit and len(eligible) < requested):
+        raise ValueError(f'{len(eligible)} of {count} GPUs have enough free memory. '
+                         'Check nvidia-smi for other GPU processes. Each DDP rank needs a full replica. '
+                         'Reducing the CE chunk size cannot shrink the training state.')
+    indices = [r['index'] for r in eligible[:requested]]
+    return revision, model['config'], indices, inventory, minimum
+
+
 def run(args, torch):
     from . import execution, plan_benchmark, plan_training, qwen
     from kai_model import ce
@@ -140,24 +172,26 @@ def run(args, torch):
         raise ValueError('No CUDA GPUs visible. Run kai doctor on the GPU host.')
     if args.parallelism == 'ddp' and count < 2:
         raise ValueError('DDP verification needs at least two visible GPUs')
-    worlds = [1]
-    if args.parallelism != 'single' and count > 1:
-        worlds.append(min(args.nproc or 2, count))
-    if args.nproc and (args.nproc > count or args.nproc < 2 or len(worlds) == 1):
+    if args.nproc is not None and (args.nproc > count or args.nproc < 2 or args.parallelism == 'single'):
         raise ValueError('--nproc must select 2 or more visible GPUs for DDP')
+    end_by = args.started + args.budget_seconds
+    with setup_budget(end_by):
+        if cpu:
+            revision = plan_training.model_revision(args.model, args.revision)
+            config = qwen.config_for_model(args.model, revision).to_dict()
+            indices, inventory, minimum = [0], [], 0
+        else:
+            revision, config, indices, inventory, minimum = cuda_setup(args, torch, count)
+        if args.max_length > config['max_position_embeddings']:
+            raise ValueError('Requested length exceeds the model context')
+        rows = shapes(args, revision)
+    worlds = [1, len(indices)] if len(indices) > 1 else [1]
     precision = args.mixed_precision
     if precision == 'auto':
         precision = ('bf16' if not cpu and all(torch.cuda.get_device_capability(i)[0] >= 8
-                                                for i in range(max(worlds))) else 'off')
+                                                for i in indices) else 'off')
     if cpu and precision != 'off':
         raise ValueError('CPU verification requires FP32')
-    end_by = args.started + args.budget_seconds
-    with setup_budget(end_by):
-        revision = plan_training.model_revision(args.model, args.revision)
-        config = qwen.config_for_model(args.model, revision)
-        if args.max_length > config.max_position_embeddings:
-            raise ValueError('Requested length exceeds the model context')
-        rows = shapes(args, revision)
     budget = args.token_budget or args.max_length * 5 // 4
     if len(rows) < 2:
         raise ValueError('At least two training rows are required')
@@ -165,10 +199,13 @@ def run(args, torch):
         raise ValueError('Increase --token-budget to cover the longest decoder input')
     report = dict(model=args.model, revision=revision, stage=args.stage, precision=precision,
                   torch=str(torch.__version__), cuda=torch.version.cuda,
-                  devices=['cpu'] if cpu else [torch.cuda.get_device_name(i) for i in range(max(worlds))],
+                  devices=['cpu'] if cpu else [torch.cuda.get_device_name(i) for i in indices],
+                  cuda_indices=[] if cpu else indices, gpu_memory=inventory, minimum_replica_bytes=minimum,
                   shapes='sampled prepared lengths' if args.data else 'synthetic mixed lengths', seed=319,
                   samples=args.repeats, warmup=1, runs=[])
     print(f"KAI verify | {args.model} | {args.stage} | {precision} | {report['devices']}")
+    if not cpu:
+        print('Selected ' + ', '.join(f'cuda:{i}' for i in indices) + f' | single-GPU control on cuda:{indices[0]}')
     print(f"{report['shapes']} | random weights & token IDs | {len(rows)} examples/update | "
           f"1 warmup + {args.repeats} timed updates | no timing cache", flush=True)
     report.update(budget_seconds=args.budget_seconds, examples=len(rows),
@@ -201,9 +238,9 @@ def run(args, torch):
         if control and control not in results:
             return skip(name, 'no completed control')
         mode = 'single' if world == 1 else 'ddp'
-        layout = SimpleNamespace(mode=mode, cards=list(range(world)))
+        layout = SimpleNamespace(mode=mode, cards=indices[:world])
         visible = '' if cpu else plan_training.selected_visibility(
-            tuple(range(world)), count, os.environ.get('CUDA_VISIBLE_DEVICES'))
+            tuple(indices[:world]), count, os.environ.get('CUDA_VISIBLE_DEVICES'))
         spec = spec_for(rows, world, packed, budget, bool(args.data), grouped=grouped)
         if grouped and not packed and spec['ranks'] == controls.get(control, {}).get('ranks'):
             results[name] = results[control]
@@ -212,7 +249,7 @@ def run(args, torch):
         if not repeat:
             recipes[name] = dict(policy=policy, world=world, grouped=grouped, packed=packed,
                                  attention=attention, gdn=gdn)
-        payload = dict(stage=args.stage, model=args.model, revision=revision, config=config.to_dict(), architecture='dense',
+        payload = dict(stage=args.stage, model=args.model, revision=revision, config=config, architecture='dense',
                        optimizer=args.optimizer, mode=mode, device=args.device, mixed_precision=precision,
                        tf32=False, batch_size=2, max_length=args.max_length, linear_ce=policy,
                        microbatches=max(map(len, spec['ranks'])), samples=args.repeats,
@@ -233,6 +270,7 @@ def run(args, torch):
         row = plan_benchmark.worker_command(layout, visible, payload=payload, timeout=args.timeout,
                                             startup_timeout=args.timeout, show_progress=progress)
         row.update(name=name, control=control, policy=policy, world=world, token_budget=spec['token_budget'],
+                   cuda_indices=[] if cpu else indices[:world],
                    elapsed_seconds=perf_counter()-started)
         if (row.get('timeout_phase') == 'gdn_probe' and gdn_mode == 'auto'
                 and not results and not repeat and end_by - perf_counter() > 1):
@@ -296,6 +334,8 @@ def run(args, torch):
             skip('ddp', 'increase --examples to supply at least one full microbatch per rank')
         else:
             trial('ddp', 'chunked', world=max(worlds))
+    elif args.parallelism == 'auto' and count > 1:
+        skip('ddp', 'not enough free memory on a second GPU for a full replica')
     trial('bfd-padded', 'chunked', grouped=True)
     trial('padding-free', 'bfd-padded', packed=True)
     if args.fused:

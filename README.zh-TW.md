@@ -2,9 +2,9 @@
 
 **用你自己的資料，把語言模型調成台灣繁體中文。**
 
-[English](README.md) · **繁體中文** · [安裝與共通設定](#安裝與共通設定) · [CPT](#cpt) · [SFT](#sft) · [RL](#rl) · [模型開關](#model-switches) · [詳細指南](#詳細指南)
+[English](README.md) · **繁體中文** · [文件索引](docs/README.md) · [安裝與共通設定](#安裝與共通設定) · [CPT](#cpt) · [SFT](#sft) · [RL](#rl) · [模型開關](#model-switches) · [詳細指南](#詳細指南)
 
-KAI 是開源的語言模型訓練工具，以 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹為起點。它把訓練流程分成三種階段：
+KAI 是開源的語言模型訓練工具，以 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹為起點。下表列出三種能力訓練方式。若要部署 4-bit 模型，可再進行獨立的 [QAT 量化感知訓練](docs/guides/training-stages.zh-TW.md#qat)。
 
 | 階段 | 適合解決的問題 | 輸入資料 | 是否需要前置階段 |
 | --- | --- | --- | --- |
@@ -16,7 +16,7 @@ KAI 是開源的語言模型訓練工具，以 [Qwen3.5-2B 指令模型](https:/
 
 [四個候選模型](ROADMAP.md#四個候選模型)分成兩條路線。Dense 用 Qwen3.5-0.8B 快速驗證，再用 4B 做取捨。MoE 用 Qwen4-35B-A3B 探索能力上限，並評估 LFM2.5-24B-A2B 的技術與替代潛力。
 
-[Qwen3.5 各尺寸與自動選層表](docs/architecture-lab.zh-TW.md)涵蓋 0.8B 到 397B-A17B 的 Dense 和 MoE 文字主幹。
+[Qwen3.5 各尺寸與自動選層表](docs/reference/architecture-lab.zh-TW.md)涵蓋 0.8B 到 397B-A17B 的 Dense 和 MoE 文字主幹。
 
 ![KAI 流程：備料、訓練與評估](docs/assets/kai-workflow.svg)
 
@@ -114,9 +114,9 @@ mkdir -p "$D/data" "$D/runs"
 | `--model MODEL` | 指定底模或本機權重 |
 | `--max-length N` | CPT 視窗或 SFT 對話的 token 上限 |
 | `--validation-windows N` | 最多驗證列數；依監督長度分層並可重現選樣（預設 128） |
-| `--validation-config PATH` | 用 YAML 啟用[多層級、多資料集驗證](docs/validation.zh-TW.md) |
+| `--validation-config PATH` | 用 YAML 啟用[多層級、多資料集驗證](docs/reference/validation.zh-TW.md) |
 | `--batch-size N` | 每張 GPU 一次處理的樣本數 |
-| `--packing {off,bfd}` / `--token-budget N` | 手動啟用隔離的變長序列打包或帶 padding 的 token 預算批次；見[打包指南](docs/variable-length.zh-TW.md) |
+| `--packing {off,bfd}` / `--token-budget N` | 手動啟用隔離的變長序列打包或帶 padding 的 token 預算批次；見[打包指南](docs/reference/variable-length.zh-TW.md) |
 | `--gradient-accumulation N` | 累積多個批次後才更新一次權重 |
 | `--optimizer NAME` | 例如 `adafactor`、`adamw`、`muon`、`lion`、`mix` |
 | `--mixed-precision MODE` | 例如 `bf16`；不相容時可用 `auto` |
@@ -127,7 +127,7 @@ mkdir -p "$D/data" "$D/runs"
 | `--resume CHECKPOINT` | 續跑同一個階段，保留 optimizer 狀態 |
 | `--init-full RUN_DIR` | 接續另一個階段的模型權重，建立新的 optimizer |
 
-完整預設值與參數見[命令參考](docs/cli-reference.zh-TW.md)。
+完整預設值與參數見[命令參考](docs/reference/cli-reference.zh-TW.md)。
 
 <a id="cpt"></a>
 
@@ -206,7 +206,7 @@ checkpoint.pt
 
 `--init-full` 用於切換階段；同階段續跑才使用 `--resume`。同時保留直接 SFT 對照，才能判斷 CPT 是否真的帶來增益。
 
-更多細節見 [CPT 階段說明](docs/training-stages.zh-TW.md#cpt)與[資料格式](docs/data-formats.zh-TW.md)。
+更多細節見 [CPT 階段說明](docs/guides/training-stages.zh-TW.md#cpt)與[資料格式](docs/data-formats.zh-TW.md)。
 
 <a id="sft"></a>
 
@@ -363,7 +363,7 @@ Studio canary 要先封存 protocol，並綁定實際的 prepared 資料：
 
 填完 `review.jsonl` 的所有 labels 後，用 `--report-only` 更新報表，再以 `./kai release` 驗證並核准產物鏈。
 
-更多細節見 [SFT 階段說明](docs/training-stages.zh-TW.md#sft)、[對話資料與評估](docs/sft-data-eval.md)。
+更多細節見 [SFT 階段說明](docs/guides/training-stages.zh-TW.md#sft)、[對話資料與評估](docs/research/sft-data-eval.md)。
 
 <a id="rl"></a>
 
@@ -423,7 +423,7 @@ RL 沒有 `plan` 子命令；`--init-full` 必須指向完成的全參數 Dense 
 
 分別以相同題目與解碼設定評估 SFT 和 RL，比較未見家族的正確率、格式與人工盲評，並保留同預算的 SFT 對照。
 
-reward 上升不代表真實品質上升。若可讀性、誠實度或一般對話退步，應退回 SFT。更多細節見 [RL 階段說明](docs/training-stages.zh-TW.md#rl)與[後訓練分支](docs/stages/03-post-training.md)。
+reward 上升不代表真實品質上升。若可讀性、誠實度或一般對話退步，應退回 SFT。更多細節見 [RL 階段說明](docs/guides/training-stages.zh-TW.md#rl)與[後訓練分支](docs/research/stages/03-post-training.md)。
 
 <a id="model-switches"></a>
 
@@ -433,15 +433,15 @@ KAI 在 Qwen3.5 文字主幹上提供五項選配改進。把想用的參數加�
 
 | 改進 | 做什麼 | 開啟參數 |
 | --- | --- | --- |
-| <a id="ple"></a>[N-gram PLE](docs/architecture-lab.zh-TW.md#n-gram-ple-接線) | 用共用的 2／3-token 組合表，在輸入、思考核心起點與核心終點三個段落邊界補充詞組資訊。 | `--ple` |
-| <a id="s0"></a>[S₀](docs/architecture-lab.zh-TW.md#s0) | 每個 Gated DeltaNet 層各有一份可訓練的初始記憶，從零開始，與主幹一起更新。 | `--s0` |
-| <a id="block-attnres"></a>[Block AttnRes](docs/architecture-lab.zh-TW.md#block-attnres) | 每四層讀取前面各組的更新，以零初始化閘門加回殘差。 | `--block-attnres` |
-| <a id="esc"></a>[ESC](docs/architecture-lab.zh-TW.md#esc) | 各層首次執行前，用獨立的零初始化係數加回正規化後的輸入 embedding。 | `--esc` |
-| <a id="gated-residual"></a>[Gated Residual](docs/architecture-lab.zh-TW.md) | 在每層替 DeltaNet／Attention 和 MLP 各加一道閘門，調整各分支寫回主幹的幅度。 | `--gated-residual` |
-| <a id="loop"></a>[Loop Transformer](docs/dual-loop.zh-TW.md) | 中間兩個核心各多跑一輪，共用原本權重，並以獨立閘門控制第二輪寫回。 | `--loop`；可加 `--loop-layers N` |
-| [MTP](docs/mtp.zh-TW.md) | 除了下一個 token，訓練時也預測後面幾個 token；不會開啟推測解碼。 | `--mtp` |
+| <a id="ple"></a>[N-gram PLE](docs/reference/architecture-lab.zh-TW.md#n-gram-ple-接線) | 用共用的 2／3-token 組合表，在輸入、思考核心起點與核心終點三個段落邊界補充詞組資訊。 | `--ple` |
+| <a id="s0"></a>[S₀](docs/reference/architecture-lab.zh-TW.md#s0) | 每個 Gated DeltaNet 層各有一份可訓練的初始記憶，從零開始，與主幹一起更新。 | `--s0` |
+| <a id="block-attnres"></a>[Block AttnRes](docs/reference/architecture-lab.zh-TW.md#block-attnres) | 每四層讀取前面各組的更新，以零初始化閘門加回殘差。 | `--block-attnres` |
+| <a id="esc"></a>[ESC](docs/reference/architecture-lab.zh-TW.md#esc) | 各層首次執行前，用獨立的零初始化係數加回正規化後的輸入 embedding。 | `--esc` |
+| <a id="gated-residual"></a>[Gated Residual](docs/reference/architecture-lab.zh-TW.md) | 在每層替 DeltaNet／Attention 和 MLP 各加一道閘門，調整各分支寫回主幹的幅度。 | `--gated-residual` |
+| <a id="loop"></a>[Loop Transformer](docs/reference/dual-loop.zh-TW.md) | 中間兩個核心各多跑一輪，共用原本權重，並以獨立閘門控制第二輪寫回。 | `--loop`；可加 `--loop-layers N` |
+| [MTP](docs/reference/mtp.zh-TW.md) | 除了下一個 token，訓練時也預測後面幾個 token；不會開啟推測解碼。 | `--mtp` |
 
-搭配 `--loop --loop-lora` 可在 A、B 兩個核心每層的第二輪加上 [Loop LoRA](docs/dual-loop.zh-TW.md#loop-lora)，預設 rank 為 8。新建時每層的第二輪另有兩組獨立 RMSNorm，從第一輪權重複製。主幹仍參與全參數訓練。
+搭配 `--loop --loop-lora` 可在 A、B 兩個核心每層的第二輪加上 [Loop LoRA](docs/reference/dual-loop.zh-TW.md#loop-lora)，預設 rank 為 8。新建時每層的第二輪另有兩組獨立 RMSNorm，從第一輪權重複製。主幹仍參與全參數訓練。
 
 Loop 預設使用 8 層中央核心，並依模型 config 自動調整位置。`--loop-layers N` 可按完整四層組調整全新訓練的寬度。resume 與評估會還原確切的舊區間及 PLE 索引，不套用新預設。
 
@@ -453,25 +453,25 @@ Loop 預設使用 8 層中央核心，並依模型 config 自動調整位置。`
   --max-length 128 --gradient-accumulation 2 --warmup 1 --repeats 3
 ```
 
-在兩張 GPU 上比較完整投影與不同的 [CE 分塊大小](docs/cli-reference.zh-TW.md#詞表投影與交叉熵)。
+在兩張 GPU 上比較完整投影與不同的 [CE 分塊大小](docs/reference/cli-reference.zh-TW.md#詞表投影與交叉熵)。
 
 ```bash
 ./kai bench-train --model Qwen/Qwen3.5-0.8B --parallelism mp \
   --lengths 1024 2048 --chunks 128 256 512
 ```
 
-想看各項功能接在模型的哪裡，從[前向流程](kai_model/forward.py)或[程式碼地圖](docs/codebase.zh-TW.md)開始。
+想看各項功能接在模型的哪裡，從[前向流程](kai_model/forward.py)或[程式碼地圖](docs/development/codebase.zh-TW.md)開始。
 
 <a id="詳細指南"></a>
 
 ## 詳細指南
 
-- **環境：**[Linux GPU](docs/environment.zh-TW.md) · [CUDA 核心與 wheel](docs/attention.zh-TW.md)
-- **資料：**[資料格式](docs/data-formats.zh-TW.md) · [SFT Studio](docs/sft-studio.zh-TW.md) · [對話資料與評估](docs/sft-data-eval.md)
-- **訓練：**[CPT／SFT／RL／QAT](docs/training-stages.zh-TW.md) · [命令與參數](docs/cli-reference.zh-TW.md)
-- **評估：**[與原始模型比較](docs/stages/04-evaluation.zh-TW.md)
-- **效能：**[多卡與精度](docs/multi-gpu.zh-TW.md) · [優化器與學習率](docs/optimizers.zh-TW.md) · [MTP](docs/mtp.zh-TW.md)
-- **長跑：**[私有備份、限時與續跑](docs/time-limits.zh-TW.md) · [Weights & Biases](docs/wandb.zh-TW.md)
+- **環境：**[Linux GPU](docs/guides/environment.zh-TW.md) · [CUDA 核心與 wheel](docs/attention.zh-TW.md)
+- **資料：**[資料格式](docs/data-formats.zh-TW.md) · [SFT Studio](docs/sft-studio.zh-TW.md) · [對話資料與評估](docs/research/sft-data-eval.md)
+- **訓練：**[CPT／SFT／RL／QAT](docs/guides/training-stages.zh-TW.md) · [命令與參數](docs/reference/cli-reference.zh-TW.md)
+- **評估：**[與原始模型比較](docs/research/stages/04-evaluation.zh-TW.md)
+- **效能：**[限時消融實驗](docs/guides/verify.zh-TW.md) · [多卡與精度](docs/guides/multi-gpu.zh-TW.md) · [優化器與學習率](docs/reference/optimizers.zh-TW.md) · [MTP](docs/reference/mtp.zh-TW.md)
+- **長跑：**[私有備份、限時與續跑](docs/guides/time-limits.zh-TW.md) · [Weights & Biases](docs/guides/wandb.zh-TW.md)
 - **專案：**[開發路線圖](ROADMAP.md)
 
 **授權：**請使用有訓練許可的資料。第三方模型與工具各自適用原授權；本專案目前未附整體授權條款。

@@ -1,0 +1,212 @@
+# KAI command reference
+
+[Home](../../README.md) · **English** · [繁體中文](cli-reference.zh-TW.md)
+
+These tables cover commonly used options. Use `./kai --help`, `./kai plan --help`, or `./kai train cpt --help` for the full list and current defaults.
+
+<a id="verify"></a>
+## GPU ablations with `./kai verify`
+
+Run `./kai verify` for a five-minute budget including worker setup and warmup. Add `--budget-seconds N` or `--json FILE` as needed. It measures matched random-weight training updates and checks first-step loss and gradients. CONFIRMED requires a second win with reversed run order. See the [verification guide in Traditional Chinese](../guides/verify.zh-TW.md).
+
+Use `--gdn-kernels off` for a PyTorch-only GDN comparison or `--gdn-probe-seconds N` to adjust the probe budget.
+
+Packed training and Plan share `--varlen-attention` and `--varlen-gdn` with choices `auto`, `native`, and `segmented`. Plan accepts `--benchmark-cache DIR`. Training supports optional `--prefetch-depth N` and `--profile summary`.
+
+<a id="plan"></a>
+## Plan: `./kai plan`
+
+The planner picks a layout for the available GPUs and respects an explicit optimizer, precision, context length, or parallelism mode. See [single-GPU, multi-GPU, and synthetic trials](../guides/multi-gpu.md#plan-before-training).
+
+| Option | Default | What it controls |
+| --- | --- | --- |
+| `cpt` or `sft` | `cpt` | Choose a fresh full-weight training stage. You can omit `cpt`. |
+| `--data DIR` | `data/cpt` or `data/sft` | Set the prepared data path. For each successful timed trial, count the supervised tokens here and estimate training-update time. |
+| `--output DIR` | `runs/cpt-01` or `runs/sft-01` | If omitted, suggests the first free numbered directory. If supplied and free, uses that exact path; if it already exists, plans the `run-NNNN` child that `kai train` would claim. |
+| `--model MODEL` | Pinned `Qwen/Qwen3.5-2B` (Instruct) | Specify `Qwen/Qwen3.5-2B-Base` for the base model, another compatible Qwen3.5 Hub model, or a local snapshot. |
+| `--revision REF` | Built-ins stay pinned; other Hub models use their latest default-branch commit | A Hub commit, tag, or branch can override this. The planner prints the resolved SHA for training. Omit for local snapshots. |
+| `--loop` | Off (Dense) | Enable the two repeated central cores for the plan and suggested command. |
+| `--loop-layers N` | `8` with `--loop` | Set the fresh central width. N is a multiple of 4, at least 8, and leaves complete groups on both sides; the planner and emitted command use the same width. |
+| `--loop-lora` | Off | Requires `--loop`. Apply LoRA to DeltaNet or full attention and the MLP in every core layer on its second visit. Fresh runs also give this visit two independent RMSNorms per layer. |
+| `--loop-lora-rank R` | `8` when new | Requires `--loop-lora`. Omit to inherit the saved rank on resume or transfer. |
+| `--s0` | off | Train one zero-initialized recurrent state per Gated DeltaNet layer alongside the backbone. |
+| `--block-attnres` | off | Read earlier group updates at four-layer boundaries with a zero-initialized gate. |
+| `--esc` | off | Add the normalized input embedding before each layer’s first visit using a separate scalar initialized to zero. |
+| `--gated-residual` | off | Apply identity-initialized residual gates on Dense or Loop. |
+| `--ple` / `--ple-groups 1,3,5` | off / automatic by depth | Estimate the shared N-gram tables and per-group read-outs; recommend serial MP rather than MP pipeline. |
+| `--optimizer {auto,adafactor,adamw,muon,lion,mix}` | `auto` | Prefers Muon for CPT on native BF16 or AdamW for SFT when the same layout fits; can choose Adafactor to save memory. A named optimizer is fixed. |
+| `--optimizer-config JSON` | Built-in config | With `--optimizer mix`, set the optimizer, weight decay and learning rates per group. |
+| `--mixed-precision {auto,bf16,fp16,off}` | `auto` | Use native BF16 when available. Otherwise prefer FP32; CPT can fall back to FP16 with a warning if needed to fit. For SFT, FP16 is opt-in. |
+| `--tf32 {auto,on,off}` | `auto` | Independently allow TF32 for eligible FP32 CUDA operations when the selected GPUs support it. |
+| `--goal {fit,throughput}` | `fit` | `fit` favors fewer GPUs. `throughput` checks VRAM for each CE and layout combination, then compares aggregate supervised tokens/s on eligible single GPU, DDP, serial MP, pipelined MP and FSDP2 runs at the same precision. |
+| `--parallelism MODE` | Unset (automatic) | Only consider `ddp`, `fsdp2`, `mp`, or `mp-pipeline` when explicitly chosen. |
+| `--max-length N` | Start at `2048` tokens | Try shorter windows only if no length was specified. |
+| `--loss-backend` / `--logit-chunk-size` | `auto` | `throughput` compares standard and chunked CE. Pin a backend or a chunk size to narrow the search. |
+| `--compare-fused` | Off | With `--goal throughput`, add Liger fused CE to the synthetic trials when its optional dependencies are installed. The recommended train command carries the measured winner. |
+| `--batch-size N` | `1` per GPU | Set examples per batch per device. |
+| `--packing {off,bfd}` | `off` | Opt in to Best-Fit Decreasing sequence packing. `bfd` requires `--token-budget`; a budget without `bfd` plans padded token batches. |
+| `--token-budget N` | Unset | Set decoder tokens per microbatch and choose its example count automatically. |
+| `--token-budget-scope {rank,global}` | `rank` | `global` divides the requested budget by data-parallel ranks and gradient accumulation. |
+| `--packing-shuffle` / `--no-packing-shuffle` | On | Control seeded per-epoch repacking and bin shuffling. |
+| `--epochs N` | `1` | Estimate these full passes and include the setting in the suggested command. |
+| `--max-steps N` | Unset | Cap optimizer updates. Layouts can process different token counts for the same cap. |
+| `--global-batch-size N` | Automatic | Fix total examples per update in trials and training. Only layouts where N is divisible by batch size times data parallel replicas qualify. |
+| `--gradient-accumulation N` | Depends on layout | Pin microbatches per rank. Global batches can differ between layouts. Mutually exclusive with `--global-batch-size`. |
+| `--warmup` | Off | Pass automatic LR warmup to the recommended train command. Does not change benchmark warmup. |
+| `--seed N` | `42` | Match the training shuffle when estimating a capped, partial epoch. |
+| `--no-benchmark` | Off | Estimate VRAM and skip all synthetic trials. |
+| `--details` | Off | Show memory estimates, candidate layouts, and trial diagnostics. |
+| `--json` | Off | Print machine-readable output instead of text. |
+| `-h` / `--help` | Off | Show help without probing GPUs. |
+
+With token batching enabled and a prepared `train.jsonl` under `--data`, the JSON plan also includes `batching` (the resolved policy) and `batching_metrics` (`packed_batches`, `valid_tokens`, `padding_ratio`, and `packing_utilization` for epoch 0). The suggested command keeps the requested budget, scope, and shuffle setting. Token batching excludes MP pipeline; use one GPU, DDP, FSDP2, or serial MP. See [variable-length packing](variable-length.md) for isolation and validation details.
+
+<a id="train"></a>
+## Train: `./kai train`
+
+In Jupyter, `!./kai plan …` updates a single progress line while the plan runs and clears it when the recommendation is ready. If your notebook frontend does not support inline shell updates, call `training.cli.main([...])` with the kernel's Python or use the checkout's separate environment from a Python cell:
+
+```python
+from training.progress_style import run_in_notebook
+run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"])
+```
+
+The same wrapper supports `doctor` and `train`, including FSDP2 / DDP (rank 0 supplies progress). In a terminal or a Notebook shell cell, `clean`, `prepare`, and `train` use the same live bar format: stage, count, and percentage. Training labels the bar `CPT | Training` (or the selected stage) and retains metrics and a final summary. Redirected notebook output uses occasional plain-text snapshots. Use `--log-format json` for raw training logs. `metrics.jsonl` is unaffected.
+
+For a fresh full-weight CPT or SFT run, copy the planner's command. If you build the command yourself, specify a model and an output path. If the output directory already exists, a fresh run uses a new `run-NNNN/` child. When resuming or starting from an earlier stage, keep the recorded model source. To reuse an existing output with DDP or FSDP2, let KAI launch the workers. With an external `torchrun`, pass an unused output path.
+
+| Option | Default | How to change it |
+| --- | --- | --- |
+| `--model MODEL` | None; required for a fresh run | Pick a compatible Qwen3.5 Hub model or a local snapshot directory. Omit when continuing from a KAI checkpoint or a parent run. |
+| `--revision REF` | Built-in Qwen models use their pinned commit | Omit for [built-in Qwen3.5 models](architecture-lab.md) and local snapshots. Use it to override a pin or select a revision of another Hub model. Continuing runs inherit their pin. |
+| `--resume CHECKPOINT_OR_REPO` | Unset | `--resume runs/cpt-01/checkpoint.pt` or `--resume OWNER/PRIVATE_MODEL_REPO` resumes the **same stage and optimizer state** with the recorded model version. Use the original settings. An existing `--output` directory gets a new `resume-NNNN/` child. |
+| `--init-full RUN_DIR` | Unset | `./kai train sft … --init-full runs/cpt-01` starts a **new stage** with the prior weights and recorded base revision, but a fresh optimizer. |
+| `--epochs` | `1` full pass | `--epochs 2` runs two passes. |
+| `--max-steps` | Unset (no step cap) | `--max-steps 2000` stops at 2,000 total optimizer updates or the epoch limit, whichever comes first. |
+| `--max-length` | `2048` tokens | `--max-length 1024` uses shorter windows. For [SFT/QAT](../guides/training-stages.md#sft), the limit includes the dialogue history and final answer. |
+| `--loss-backend {auto,standard,chunked,fused}` | `auto` | CPU and CUDA default to PyTorch chunks. TPU supports only `standard`. |
+| `--logit-chunk-size N` | `auto` | Up to 256 supervised positions per projection, or 128 with MTP. Available with `auto` and `chunked`. |
+| `--attention-backend` | `auto` (SDPA on CUDA) | `--attention-backend eager` uses the reference full-attention path. See [CUDA training kernels](../attention.md) for DeltaNet kernel checks. |
+| `--batch-size` | `1` per GPU | `--batch-size 2` processes two windows at a time per GPU. |
+| `--packing {off,bfd}` | `off` | Opt in to Best-Fit Decreasing sequence packing. CPT/SFT keep samples isolated by default; `bfd` requires `--token-budget`. |
+| `--token-budget N` | Unset | Choose each microbatch's example count from decoder-token lengths. Without `bfd`, use padded token-budget batches. |
+| `--token-budget-scope {rank,global}` | `rank` | `global` treats the budget as one optimizer step and divides it by data-parallel ranks and gradient accumulation. |
+| `--packing-shuffle` / `--no-packing-shuffle` | On | Control seeded per-epoch repacking and bin shuffling. Resume inherits the recorded policy when omitted. |
+| `--gradient-accumulation` | `16` batches | `--gradient-accumulation 32` doubles the number of batches per update without raising `--batch-size`. |
+| `--optimizer` | `adafactor` for full training | `--optimizer lion`, `--optimizer muon`, or `--optimizer adamw`. See [optimizer settings](optimizers.md). |
+| `--optimizer-config JSON` | Built-in config | With `--optimizer mix`, set the optimizer, weight decay and learning rates per group. |
+| `--mixed-precision`, `--tf32` | Existing behavior when omitted | Copy the planner's explicit settings. For FP32 without TF32, pass `--mixed-precision off --tf32 off`. |
+| `--learning-rate` | CPT: `3e-4` Adafactor relative cap, `2e-5` Muon/AdamW | `--optimizer adamw --learning-rate 1e-5` overrides the AdamW rate. See [defaults by stage](optimizers.md#learning-rate). |
+| `--warmup` | Off | Pick a warmup length from prepared data, global batch, accumulation, epochs and the update cap. Logs the chosen length and ratio. |
+| `--warmup-steps N` | `0` (off) | Linearly raise LR from `LR/N` on update 1 to full LR on update `N`, then keep it there. Counts optimizer updates, not microbatches. For Adafactor, this ramps its relative-step cap. Omit on `--resume` to continue the checkpoint schedule. |
+| `--wsd` | Off | Automatically plan warmup, stable LR and final decay. No manual percentages required. |
+| `--skip-bad-batch` | Off (fail fast) | Discard an entire non-finite optimizer attempt, including all accumulated microbatches. Never advance weights, LR or MTP schedule for it. |
+| `--max-consecutive-bad-batches N` | `3` | Abort at the Nth consecutive non-finite attempt. Requires `--skip-bad-batch`. |
+| `--max-bad-batch-ratio R` | `0.05` | Refuse a skip if cumulative skipped attempts including it exceed R × max(20, total attempts including it). Requires `--skip-bad-batch`; R is in (0, 1]. |
+| `--save-every` | `50` optimizer updates | `--save-every 100` writes the rolling checkpoint every 100 updates. The run still saves at the end. |
+| `--validation-windows N` | `128` | Maximum validation rows for CPT, SFT and QAT. New runs use deterministic supervised-length quartiles, SHA-256 ordering and proportional largest-remainder allocation, then batch in original row order. The cap, seed, strata, selected-ID digest and selected supervised-token count are part of the resume signature. Legacy CPT resumes keep their saved prefix; legacy SFT resumes keep the complete split. |
+| `--validation-config PATH` | Unset (legacy validation) | Opt into [multi-level, multi-dataset validation](validation.md) from YAML. Dataset paths resolve relative to the YAML; Quick defaults to a 3% recurring cost budget and Full to 2%. |
+| `--validation-tokens N` | YAML Quick setting | Hard supervised-token cap for Quick validation. Requires `--validation-config` or a resumable validation checkpoint. Over-budget rows are skipped whole. |
+| `--eval-batch-size N\|auto` | YAML setting | Validation-only batch size, independent of training. `auto` probes complete transformed batches and falls back to 1 on OOM. The effective value is saved for resume. |
+| `--eval-every N` / `--eval-every auto` | `auto` | `auto` measures initial validation and the first three successful optimizer updates, aggregates them with `median` (or `ema`), then chooses an interval targeting about 5% recurring-validation overhead (minimum interval: 1). It recalibrates once after the first completed periodic validation. The interval counts successful updates since the current run started; if it exceeds the remaining run, only initial/final validation runs. `--eval-every 100` validates every 100 updates; `--eval-every 0` disables periodic validation. Initial and final validation still run. Calibration inputs and the resolved interval are recorded in metrics, `run.json` and `summary.json`; periodic rows include `validation_loss`, timing, overhead and `validation_kind="periodic"`. With a validation YAML, `auto` uses the configured Quick/Full budgets; `0` disables both periodic levels. Resume inherits the saved policy when omitted. |
+| `--calibration-method {median,ema}` | `median` | Aggregate auto-calibration samples. `ema` uses a fixed smoothing factor of `0.5`; both methods wait for three successful updates. |
+| `--save-best` | Off | `--save-best` writes a post-write-verified `checkpoint.best.pt` and atomic `checkpoint.best.json` checksum sidecar when the selected validation score improves. Requires `--eval-every > 0` or `auto`; `summary.json` records raw `best_validation_loss`/`best_step` and the selection `best_score`. Best state is local to each output run. With a validation YAML, only complete, finite, comparable Full results are eligible and `validation.selection` is required. |
+| `--best-loss-ema ALPHA` | `0` | With `--save-best`, select by an EMA of validation loss. `0` uses raw loss and `1` is equivalent to raw loss; values between smooth selection only. Raw best loss and step remain authoritative. Requires `--save-best`. Legacy-only; multi-dataset selection uses the raw configured objective. |
+| `--keep-best-previous` | Off | With `--save-best`, rotate the replaced best checkpoint and sidecar to `checkpoint.best.prev.pt` / `.json`. A corrupt primary can then fall back to the previous verified best. |
+| `--restore-best PATH` | Unset | Start from the best weights with a fresh optimizer, scaler and data cursor. For PLE, use `--ple` with the original model and architecture. Omit `--ple-groups` to inherit the saved groups. The trainer verifies and reuses the original n-gram index. The mixed optimizer uses trained PLE rates. `run.json` records the loaded path, SHA-256 and step. Incompatible with `--resume`, `--init-full` and `--dry-run`. |
+| `--loop` | Off (Dense) | Enable Loop Transformer. |
+| `--loop-layers N` | `8` for a fresh Loop; inherited on resume | Adjust the central width (multiple of 4, minimum 8). Resume and same-type transfer omit it to keep the exact saved interval; an explicit conflicting width is rejected. |
+| `--ple` | Off | Enable N-gram gated injection; set reader sites with `--ple-groups`. |
+| `--loop-lora` | Off | Requires `--loop`. Apply LoRA to DeltaNet or full attention and the MLP in every core layer on its second visit. Fresh runs also give this visit two independent RMSNorms per layer. |
+| `--loop-lora-rank R` | `8` when new | Requires `--loop-lora`. Omit to inherit the saved rank on resume or transfer. |
+| `--s0` | off | Train one zero-initialized recurrent state per Gated DeltaNet layer alongside the backbone. |
+| `--block-attnres` | off | Read earlier group updates at four-layer boundaries with a zero-initialized gate. |
+| `--esc` | off | Add the normalized input embedding before each layer’s first visit using a separate scalar initialized to zero. |
+| `--gated-residual` | Off | Enable layer-level residual gates. |
+| `--mtp` | Off | Reuse the pretrained Qwen3.5 MTP block for sequential future-token losses. [MTP settings](mtp.md). |
+| `--mtp-min-depth` | `1` | Lower bound of the sampled extra prediction steps. |
+| `--mtp-max-depth` | `2` | Upper bound of the sampled extra prediction steps; the supported range is 1–3. |
+| `--mtp-depth N` | Unset | Fix the depth instead of sampling. Do not combine with the bounds. |
+| `--mtp-weight` | `0.3` when MTP is on | `--mtp --mtp-weight 0.1` reduces the auxiliary loss weight. |
+| `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | Unset (one device) | Choose replicated DDP, sharded FSDP2, serial MP, or pipelined MP. See [multi-GPU options](../guides/multi-gpu.md). |
+| `--nproc N` | 2 with DDP/FSDP2 | Set local worker count for DDP or FSDP2. MP uses one process on two GPUs. |
+| `--hf-repo` | `HF_CHECKPOINT_REPO` if set; otherwise no uploads | `--hf-repo OWNER/PRIVATE_MODEL_REPO` enables the final backup and overrides the shell setting. |
+| `--wandb-project PROJECT` | `WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project kai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
+| `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `HF_CHECKPOINT_REPO` or `--hf-repo`. See [timed runs](../guides/time-limits.md). |
+| `--upload-buffer` | With a timer, the smaller of 15 minutes and 20% of the time limit | `--upload-buffer 20m` reserves 20 minutes for saving and uploading. |
+
+With `--warmup`, 100 planned updates use 10 warmup updates, and 1,000 use 55. The fraction tapers as the plan gets longer, with a cap of 1,000 warmup updates. A one-update run uses its normal learning rate. Use `--warmup --dry-run` to preview the choice; `--resume` keeps the original warmup even if you extend the run.
+
+Non-finite loss/gradient normally stops training and saves diagnostics and the latest checkpoint without consuming the failed attempt. FP16 overflow first retries the same examples at lower scale. With `--skip-bad-batch`, a permitted skip consumes a data attempt only. At a safety-limit stop the offending attempt remains unconsumed; investigate `failure.json` (prepared row/window indices and non-finite parameter names) before resuming. Skipped counts and consecutive skips persist in new checkpoints; when resuming an older skip-enabled checkpoint, the unknown previous streak starts at zero, while cumulative skipped count remains intact. W&B uses attempt as the history index, with `optimizer_step`, `skipped` and cumulative skipped counts as separate metrics. If all attempts were skipped, training fails rather than publishing completion. Do not use this option to hide systematic numerical instability.
+
+### Vocabulary projection and cross-entropy
+
+CPT, SFT, QAT and validation score the entire vocabulary. `standard` projects the full target batch in one pass. `chunked` skips right padding, splits supervised positions and retains the global primary token denominator. A single chunk runs directly for regular training. Multiple chunks and MTP training recompute projections during backward to reduce logits memory at extra compute cost. The automatic caps are fixed and do not require benchmarking.
+
+`fused` is experimental and opt-in. It needs CUDA with BF16 or FP32, [Liger Kernel](https://github.com/linkedin/Liger-Kernel) with `accum_dtype` support, and Triton. The kernel manages its own tiles. Incompatible dependencies raise an error. Planning reserves space for a full projection pending measurements on your GPU.
+
+Use Doctor to check the actual GPU before choosing a backend. `--check-ce` compares standard and chunked loss, hidden-state gradients and tied-head gradients against the same reference, and probes Liger when it is installed. Pass `--loss-backend fused` to make a Liger failure fatal; an optional installed kernel that fails is reported without rejecting native PyTorch CE.
+
+```sh
+./kai doctor --check-ce
+./kai doctor --check-ce --loss-backend fused
+./kai plan cpt --goal throughput --compare-fused --json plan.json
+```
+
+The last command measures standard, chunked and fused CE across eligible layouts. Copy its `recommended_usage` to train with the selected backend and chunk size. Without `--compare-fused`, throughput planning keeps the native PyTorch comparison.
+
+`--resume` inherits the checkpoint policy and rejects changes to the backend, chunk size or recorded Liger version. Omit both flags to keep the original math when resuming older checkpoints.
+
+Run these checks on a GPU where both configurations fit. Compare `losses`, `peak_allocated_bytes_by_device` and `effective_tokens_per_second` in the JSON. To compare two caps, use `--baseline-loss-backend chunked --baseline-logit-chunk-size 128`.
+
+```sh
+python -m unittest -v tests.test_linear_ce
+./kai bench-train --model Qwen/Qwen3.5-2B --stage cpt --device cuda \
+  --max-length 2048 --gradient-accumulation 1 --baseline-loss-backend standard \
+  --loss-backend chunked --logit-chunk-size 256 --json ce.json
+```
+
+Pass `--lengths` or `--chunks` to `./kai bench-train` for a CE sweep. Omit both for the usual paired comparison. Sweeps default to lengths 1024 and 2048 and chunk size 256. For one length, use `--max-length 1024 --chunks 128 256`. All cases share model and training options. Omit `--baseline-*`, `--loss-backend` and `--logit-chunk-size`. CUDA sweeps use two GPUs by default. For one GPU, add `--parallelism single`. Each update defaults to one microbatch. The terminal shows each trial and a final table of per-device peak GiB, tokens/s, and first loss. Changes are relative to `standard` at the same length. A dash indicates no comparison is available. Add `--json ce.json` to save a running report after each trial.
+
+On two GPUs, this sweep uses pinned Qwen3.5-0.8B, FP32, serial MP, Adafactor and matched synthetic CPT batches. Each length starts with `standard` followed by the requested chunk sizes. A sweep reuses its worker and matching GDN probe results. Each trial reloads the starting weights, resets the seed and creates a fresh optimizer. CUDA OOMs, non-finite updates or an increase in live PyTorch GPU allocations after cleanup trigger a fresh worker for the next trial. The terminal reports setup and warmup times separately. Throughput excludes both. Compare `initial_loss` before any updates, per-device peaks and throughput after warmup. For a half-precision run, add `--mixed-precision fp16`.
+
+```sh
+./kai bench-train --model Qwen/Qwen3.5-0.8B --parallelism mp \
+  --lengths 1024 2048 --chunks 256 512
+```
+
+### Token-budget batching plans
+
+`kai bench-train` accepts the same `--packing`, `--token-budget`, `--token-budget-scope`, and `--packing-shuffle` options, plus `--baseline-*` counterparts. Each JSON result records its `batching` policy and `batching_metrics` when enabled. These are token-only epoch plans over the synthetic lengths, not GPU kernel measurements; timed updates still use the matched legacy fixed batches.
+
+```sh
+./kai bench-train --model Qwen/Qwen3.5-2B --device cuda --max-length 2048 \
+  --packing bfd --token-budget 4096 --token-budget-scope global --json batching.json
+```
+
+`kai doctor` accepts the same batching flags to validate their combinations before probing GPUs.
+
+## Training records and resumption
+
+- The output directory contains per-update `metrics.jsonl` and final validation results in `summary.json`. Validation rows report supervised tokens, tokens/second, elapsed time, checkpoint time, wall time and overhead; deferred optional work is marked `periodic_deferred` or `best_checkpoint_deferred`. `summary.json` totals validation/checkpoint time and records calibration inputs, deferrals and the best score. For machine-readable console output, use `--log-format json` or `KAI_LOG_FORMAT=json`.
+- With full 2,048-token CPT windows, batch size 1, and 16 accumulated batches, each GPU processes about 32K tokens per update. Check `metrics.jsonl` for the actual counts.
+- [Backups and resume](../guides/time-limits.md#retry-or-resume) covers same-stage resume, data checks, and Hugging Face backups. To start SFT from CPT, use [`--init-full`](../guides/training-stages.md#sft), not `--resume`.
+- For curves, see [Weights & Biases](../guides/wandb.md); for a local runtime check, see [GPU setup](../guides/environment.md).
+
+## Standalone multi-dataset evaluation
+
+`./kai evaluate` runs Quick or Full validation against a saved KAI checkpoint without creating an optimizer:
+
+```sh
+./kai evaluate --checkpoint runs/cpt-01/checkpoint.best.pt \
+  --validation-config configs/validation.yaml --mode full \
+  --output reports/cpt-01-full --device cuda
+```
+
+`--mode quick|full` and `--validation-config` are required. `--batch-size N|auto` controls validation batching, `--max-length N` overrides checkpoint tokenization length, and `--benchmark` runs the YAML capability benchmark. See [multi-dataset validation](validation.md) for the schema, metrics, selection, reports, and resume behavior.
+
+## Evaluation and reviewed release
+
+`./kai eval` accepts `--full-run`, optional `--prepared-data`, and an optional preregistered `--seal`. With `--full-run`, add `--probe-writes` to save ESC and PLE update magnitudes for the first prompt in `full/writes.json`. `--write-seal PATH` writes the current benchmark/decoding protocol without loading Torch or a model. A sealed Studio canary must use paired `base/full` variants, bind the exact prepared manifest, and complete every blind-review label before release.
+
+`./kai release verify|approve|check` verifies the offline chain from a strict two-conversation `kai_sft_export_v3` export through prepared data, completed SFT training, checkpoint checksum, sealed evaluation, and human review. `approve` writes a new immutable receipt; `check` rejects any artifact chain that does not match an approved receipt. See the [SFT Studio guide](../sft-studio.zh-TW.md) for full commands.

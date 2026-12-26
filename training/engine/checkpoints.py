@@ -1,0 +1,414 @@
+"""Checkpoint I/O, best-model recovery and strict resume validation."""
+import json
+import math
+import os
+from pathlib import Path
+import sys
+
+from .. import data_cache, full, prepare_sft, wsd
+
+
+def previous_checkpoint(path):
+    """The rotated copy kept beside a checkpoint (checkpoint.pt -> checkpoint.prev.pt)."""
+    path = Path(path)
+    return path.with_name(f'{path.stem}.prev{path.suffix}')
+
+
+def _fsync_directory(path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY)
+    except OSError:
+        return  # Directories that cannot be opened still keep the file-level fsync.
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
+def _atomic_copy(source, destination):
+    """Durably copy a file without exposing a truncated destination."""
+    import shutil
+    import tempfile
+
+    source, destination = Path(source), Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=destination.name + ".", suffix=".tmp",
+                                            dir=destination.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as target, source.open("rb") as origin:
+            shutil.copyfileobj(origin, target)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary, destination)
+        _fsync_directory(destination.parent)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _copy_best_checkpoint(source, destination):
+    """Copy a verified best pair atomically, restoring the old pair on failure."""
+    source, destination = Path(source), Path(destination)
+    source_metadata = best_metadata_path(source)
+    destination_metadata = best_metadata_path(destination)
+    previous_metadata = _read_best_metadata(destination) if destination.exists() else None
+    backup = None
+    if destination.exists():
+        import tempfile
+
+        descriptor, backup_name = tempfile.mkstemp(prefix=destination.name + ".backup.",
+                                                  suffix=".tmp", dir=destination.parent)
+        os.close(descriptor)
+        os.unlink(backup_name)
+        backup = Path(backup_name)
+        _atomic_copy(destination, backup)
+    try:
+        _atomic_copy(source, destination)
+        if source_metadata.is_file():
+            _atomic_copy(source_metadata, destination_metadata)
+        elif destination_metadata.exists():
+            destination_metadata.unlink()
+            _fsync_directory(destination.parent)
+    except Exception:
+        if backup is not None:
+            _atomic_copy(backup, destination)
+        elif destination.exists():
+            destination.unlink()
+            _fsync_directory(destination.parent)
+        _restore_best_metadata(destination, previous_metadata)
+        raise
+    finally:
+        if backup is not None and backup.exists():
+            backup.unlink()
+            _fsync_directory(destination.parent)
+
+
+def _synchronize_rank_error(group, device, error):
+    """Make a rank-local publication failure visible before peers continue."""
+    if group is None:
+        if error is not None:
+            raise error
+        return
+    import torch.distributed as dist
+
+    message = None if error is None else f"{type(error).__name__}: {error}"
+    messages = [None] * group.size
+    dist.all_gather_object(messages, message)
+    failure = next((item for item in messages if item), None)
+    if failure is not None:
+        raise RuntimeError(f"Distributed checkpoint operation failed: {failure}")
+
+
+def resolve_checkpoint(path):
+    """Return the newest readable checkpoint file, falling back to the rotated copy.
+
+    rename(2) protects against a killed process, not against power loss: the directory
+    entry can outlive the data. The previous good save is kept beside the primary so a
+    truncated file costs one interval instead of the whole run.
+    """
+    import torch
+
+    path = Path(path)
+    try:
+        torch.load(path, map_location='cpu', weights_only=True, mmap=True)
+        return path
+    except Exception as error:  # noqa: BLE001 - a truncated archive raises many types
+        fallback = previous_checkpoint(path)
+        if not fallback.is_file():
+            raise
+        print(f'KAI | {path} is unreadable ({type(error).__name__}: {error}); '
+              f'falling back to {fallback}', file=sys.stderr, flush=True)
+        torch.load(fallback, map_location='cpu', weights_only=True, mmap=True)
+        return fallback
+
+
+BEST_CHECKPOINT_FORMAT = 'kai-best-checkpoint-v1'
+
+
+def best_metadata_path(path):
+    """Return the sidecar path for a best checkpoint (checkpoint.best.pt -> .json)."""
+    return Path(path).with_suffix('.json')
+
+
+def _validate_best_metadata(metadata):
+    if not isinstance(metadata, dict) or metadata.get('format') != BEST_CHECKPOINT_FORMAT:
+        raise ValueError('Invalid best checkpoint metadata format')
+    if type(metadata.get('step')) is not int or metadata['step'] < 0:
+        raise ValueError('Invalid best checkpoint metadata step')
+    loss = metadata.get('loss')
+    if isinstance(loss, bool) or not isinstance(loss, (int, float)) or not math.isfinite(loss):
+        raise ValueError('Invalid best checkpoint metadata loss')
+    score = metadata.get('score')
+    if score is not None and (isinstance(score, bool) or not isinstance(score, (int, float))
+                              or not math.isfinite(score)):
+        raise ValueError('Invalid best checkpoint metadata score')
+    if type(metadata.get('bytes')) is not int or metadata['bytes'] < 0:
+        raise ValueError('Invalid best checkpoint metadata size')
+    if not isinstance(metadata.get('phase'), str) or not metadata['phase']:
+        raise ValueError('Invalid best checkpoint metadata phase')
+    digest = metadata.get('sha256')
+    if not isinstance(digest, str) or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+        raise ValueError('Invalid best checkpoint metadata checksum')
+    return metadata
+
+
+def _read_best_metadata(path):
+    path = best_metadata_path(path)
+    if not path.is_file():
+        return None  # Legacy best checkpoints predate the sidecar.
+    try:
+        metadata = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise ValueError(f'Invalid best checkpoint metadata: {path}') from error
+    return _validate_best_metadata(metadata)
+
+
+def verify_best_checkpoint(path, *, step=None, loss=None, phase=None, signature=None,
+                           require_optimizer=False, check_sidecar=True):
+    """Verify a best checkpoint's bytes and metadata without running the model.
+
+    The sidecar is optional for compatibility with older best checkpoints. When present,
+    its size and SHA-256 must match before the archive is opened. The returned state is
+    memory-mapped and may contain optimizer state, but callers such as restore_best()
+    below deliberately ignore it.
+    """
+    import torch
+
+    path = Path(path)
+    metadata = _read_best_metadata(path) if check_sidecar else None
+    digest = prepare_sft.file_hash(path)
+    size = path.stat().st_size
+    if metadata is not None and (metadata['sha256'] != digest or metadata['bytes'] != size):
+        raise ValueError(f'Best checkpoint checksum or size mismatch: {path}')
+    try:
+        state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
+    except Exception as error:  # noqa: BLE001 - corrupt archives raise several exception types
+        raise ValueError(f'Unreadable best checkpoint: {path} ({type(error).__name__}: {error})') from error
+    if not isinstance(state, dict) or not isinstance(state.get('full'), dict):
+        raise ValueError(f'Best checkpoint has no full-parameter weights: {path}')
+    if type(state.get('step')) is not int or state['step'] < 0:
+        raise ValueError(f'Best checkpoint has an invalid step: {path}')
+    if step is not None and state['step'] != step:
+        raise ValueError(f'Best checkpoint step mismatch: {state["step"]} != {step}')
+    if signature is not None and state.get('signature') != signature:
+        raise ValueError('Best checkpoint signature mismatch')
+    # The PLE lookup keys are non-persistent buffers. An embedding tensor's
+    # shape alone cannot establish which n-gram each row represents.
+    sig = state.get('signature', {})
+    if not isinstance(sig, dict):
+        raise ValueError('Invalid best checkpoint signature')
+    if 'ple' in sig or 'ple_index' in state or any(k.startswith('model.kai_ple.') for k in state['full']):
+        from kai_model import ple_config
+
+        if not sig.get('ple') or ple_config.from_checkpoint(state) is None:
+            raise ValueError('Missing PLE index or signature in best checkpoint')
+    if require_optimizer and not isinstance(state.get('optimizer'), dict):
+        raise ValueError('Best checkpoint has no optimizer state')
+    extra = state.get('extra')
+    if loss is not None or phase is not None:
+        if not isinstance(extra, dict):
+            raise ValueError('Best checkpoint has no validation metadata')
+        if loss is not None and extra.get('best_validation_loss') != loss:
+            raise ValueError('Best checkpoint validation loss mismatch')
+        if step is not None and extra.get('best_step') != step:
+            raise ValueError('Best checkpoint validation step mismatch')
+        if phase is not None and extra.get('phase') != phase:
+            raise ValueError('Best checkpoint phase mismatch')
+    if metadata is not None:
+        if metadata['step'] != state['step']:
+            raise ValueError('Best checkpoint sidecar step mismatch')
+        if (not isinstance(extra, dict) or metadata['loss'] != extra.get('best_validation_loss')
+                or metadata['phase'] != extra.get('phase')):
+            raise ValueError('Best checkpoint sidecar validation metadata mismatch')
+        if metadata.get('score') is not None and metadata['score'] != extra.get('best_score'):
+            raise ValueError('Best checkpoint sidecar score mismatch')
+    return state, digest, size
+
+
+def _resolve_best_checkpoint(path):
+    """Verify the primary best checkpoint, falling back to its rotated copy if corrupt."""
+    path = Path(path)
+    failures = []
+    for candidate in (path, previous_checkpoint(path)):
+        if not candidate.is_file():
+            failures.append(f'{candidate}: missing')
+            continue
+        try:
+            state, digest, _ = verify_best_checkpoint(candidate)
+        except Exception as error:  # noqa: BLE001 - any unreadable/corrupt best may fall back
+            failures.append(f'{candidate}: {error}')
+            continue
+        if candidate != path:
+            print(f'KAI | {path} is unreadable ({failures[0].split(": ", 1)[-1]}); '
+                  f'falling back to {candidate}', file=sys.stderr, flush=True)
+        return candidate, state, digest
+    raise ValueError('No readable best checkpoint; ' + '; '.join(failures))
+
+
+def restore_best(path, model):
+    """Load only full-parameter weights from a best checkpoint into an existing model.
+
+    Unlike resume(), this never reads or requires optimizer, scaler, cursor, or tracking
+    state. A corrupt primary falls back to checkpoint.best.prev.pt when one was retained.
+    """
+    _, state, _ = _resolve_best_checkpoint(path)
+    return _restore_best_weights(state, model)
+
+
+def _restore_best_weights(state, model):
+    """Copy from the same verified mapping used to construct the model."""
+    import torch
+
+    memory = getattr(getattr(model, 'model', None), 'kai_ple', None)
+    if getattr(memory, 'settings', None) != state.get('signature', {}).get('ple'):
+        raise ValueError('Best checkpoint PLE index does not match the model')
+    params = full.weights(model)
+    saved = state['full']
+    if params.keys() != saved.keys():
+        raise ValueError('Best checkpoint parameters do not match')
+    for name, parameter in params.items():
+        value = saved[name]
+        if not torch.is_tensor(value) or parameter.shape != value.shape or parameter.dtype != value.dtype:
+            raise ValueError(f'Best checkpoint parameters do not match: {name}')
+    with torch.no_grad():
+        for name, parameter in params.items():
+            parameter.copy_(saved[name])
+    full.refreshed(model)
+    return state['step']
+
+
+def _rotate_best_metadata(path):
+    path = best_metadata_path(path)
+    rotated = best_metadata_path(previous_checkpoint(path))
+    if path.is_file():
+        os.replace(path, rotated)
+    elif rotated.exists():
+        rotated.unlink()
+    _fsync_directory(path.parent)
+
+
+def _checkpoint_identity(path):
+    """Identify the current primary so rollback can tell whether it was rotated."""
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return None
+    return stat.st_dev, stat.st_ino
+
+
+def _restore_best_metadata(path, metadata):
+    """Restore a sidecar for a primary that is known not to have changed."""
+    path = best_metadata_path(path)
+    if metadata is None:
+        if path.exists():
+            path.unlink()
+    else:
+        write_json(path, metadata)
+    _fsync_directory(path.parent)
+
+
+def _restore_best_previous(path):
+    path = Path(path)
+    previous = previous_checkpoint(path)
+    if previous.is_file():
+        os.replace(previous, path)
+    metadata = best_metadata_path(path)
+    previous_metadata = best_metadata_path(previous)
+    if previous_metadata.is_file():
+        os.replace(previous_metadata, metadata)
+    elif metadata.exists():
+        metadata.unlink()
+    _fsync_directory(path.parent)
+
+
+def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None, wandb=None, lead=True,
+               rotate=True):
+    import torch
+
+    if signature.get('distribution') == 'fsdp2':
+        from ..fsdp2 import portable_state
+        weights, state = portable_state(model, optimizer, lead)
+        if not lead:
+            return
+        weights = {'full': weights}
+    else:
+        state = optimizer.state_dict()
+        state['state'] = {
+            key: {k: v.cpu() if torch.is_tensor(v) else v for k, v in values.items()}
+            for key, values in state['state'].items()}
+        # Keep one copy of tied weights and repeated layers on disk.
+        weights = {'full': {k: p.detach() for k, p in full.weights(model).items()}}
+    ple = getattr(getattr(model, 'model', None), 'kai_ple', None)
+    if (ple is None) != (signature.get('ple') is None):
+        raise ValueError('KAI PLE checkpoint signature and module disagree')
+    tmp = path.with_suffix('.tmp')
+    payload = dict(signature=signature, step=step, **weights,
+                   optimizer=state, scaler=scaler.state_dict(), extra=extra,
+                   **({'ple_index': ple.index} if ple is not None else {}),
+                   **({'wandb': wandb} if wandb is not None else {}))
+    # Flush the new file before it replaces the old one: rename(2) is atomic, but the
+    # data is only durable after fsync and a host crash otherwise leaves a truncated file.
+    with tmp.open('wb') as handle:
+        torch.save(payload, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    rotated = previous_checkpoint(path)
+    if rotate and path.exists():
+        os.replace(path, rotated)
+    os.replace(tmp, path)
+    _fsync_directory(path.parent)
+
+
+def resume(path, signature, model, optimizer, scaler, *, extra=None, tracking=None, lead=True):
+    import torch
+
+    state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
+    from ..data_cache_compat import pre_cpt_tokens_match
+    from ..model_flags import check_resume_switches
+
+    check_resume_switches(state['signature'], signature)
+
+    from ..mp_pipeline import serial_resume
+    previous = state['signature']
+    extended = wsd.compatible_signature(previous, signature, state['step'])
+    if extended is not None:
+        print(f'KAI | resuming with a re-planned WSD horizon: '
+              f'{previous["lr_schedule"]["planned_updates"]} -> '
+              f'{signature["lr_schedule"]["planned_updates"]} updates', file=sys.stderr, flush=True)
+        previous = extended
+    if not (data_cache.resume_matches(previous, signature)
+            or pre_cpt_tokens_match(previous, signature)
+            or serial_resume(previous, signature, data_cache.resume_matches)):
+        raise ValueError('Resume mismatch: model, data or training settings changed')
+    if signature.get('ple'):
+        from kai_model.ple_config import from_checkpoint
+
+        from_checkpoint(state)
+    if signature.get('distribution') == 'fsdp2':
+        from ..fsdp2 import restore_state
+        restore_state(model, optimizer, state, lead)
+    else:
+        params = {k: p for k, p in full.weights(model).items() if p.requires_grad}
+        weights = state['full']
+        if params.keys() != weights.keys():
+            raise ValueError('Resume parameters do not match')
+        with torch.no_grad():
+            for k, p in params.items():
+                if p.shape != weights[k].shape or p.dtype != weights[k].dtype:
+                    raise ValueError(f'Resume parameter mismatch: {k}')
+                p.copy_(weights[k])
+        full.refreshed(model)
+        optimizer.load_state_dict(state['optimizer'])
+    scaler.load_state_dict(state['scaler'])
+    if extra is not None:
+        extra.update(state.get('extra') or {})
+    if tracking is not None and 'wandb' in state:
+        tracking['wandb'] = state['wandb']
+    return state['step']
+
+
+def write_json(path, obj):
+    from ..timebox import atomic_json
+    atomic_json(path, obj, allow_nan=False)

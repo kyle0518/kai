@@ -74,4 +74,4 @@ KAI 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、
 
 正式訓練用相同分詞器、程式與視窗長度。把準備好的資料掛載後，KAI 可直接讀裡面的 `token-cache/`，即使它是唯讀。找不到相符快取時，在可寫的本機建立，不會動掛載資料。快取可刪除後重建，內含正文或 token ID，隱私等級與原語料相同；Hugging Face checkpoint 備份不會上傳這些檔案。
 
-[訓練階段指令與驗收方式](training-stages.zh-TW.md)
+[訓練階段指令與驗收方式](guides/training-stages.zh-TW.md)

@@ -331,7 +331,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual((updates, tokens), (2, 36))
 
     def test_plan_sft_batching_metrics_use_prompt_and_answer_lengths(self):
-        from training import train
+        from training.engine import examples as reader
 
         args = SimpleNamespace(stage='sft', data='unused', model='fixture', max_length=128,
                                packing='bfd', token_budget=12, token_budget_scope='rank',
@@ -341,8 +341,8 @@ class PlanTests(unittest.TestCase):
         policy = plan.batching_policy(args, world=1, accumulation=1)
         with (patch.object(plan.plan_eta, 'has_training_file', return_value=True),
               patch.object(plan.qwen, 'load_tokenizer', return_value=object()) as tokenizer,
-              patch.object(train, 'verify_inputs'),
-              patch.object(train, 'read_split', return_value=examples) as read):
+              patch.object(reader, 'verify_inputs'),
+              patch.object(reader, 'read_split', return_value=examples) as read):
             metrics = plan.batching_metrics(args, None, policy, world=1, accumulation=1)
         tokenizer.assert_called_once_with('fixture', None)
         read.assert_called_once_with(Path('unused') / 'train.jsonl', tokenizer.return_value, 128)

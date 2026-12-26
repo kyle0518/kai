@@ -5,6 +5,8 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
+from .arguments import add_token_batching_options, check_token_batching_args
+
 STAGES = ('cpt', 'sft', 'rl', 'qat')
 COMMANDS = {
     'setup': 'install pinned training dependencies without replacing the installed PyTorch',
@@ -22,31 +24,6 @@ COMMANDS = {
     'bench-train': 'compare full training updates or sweep CE chunk sizes and sequence lengths',
     'upload-checkpoint': 'retry one checkpoint backup to an explicitly named private Hugging Face repo',
 }
-
-
-def add_token_batching_options(parser, *, prefix=''):
-    """Add the optional token planner flags shared by GPU-facing commands."""
-    parser.add_argument(f'--{prefix}packing', choices=('off', 'bfd'), default=None,
-                        help='opt-in Best-Fit Decreasing sequence packing; off keeps samples isolated')
-    parser.add_argument(f'--{prefix}token-budget', type=int, metavar='N', default=None,
-                        help='decoder-token budget per microbatch; automatically chooses its example count')
-    parser.add_argument(f'--{prefix}token-budget-scope', choices=('rank', 'global'), default=None,
-                        help='whether the token budget is per rank/microbatch or per optimizer step (default: rank)')
-    parser.add_argument(f'--{prefix}packing-shuffle', action=argparse.BooleanOptionalAction, default=None,
-                        help='seeded per-epoch repacking and bin shuffle (default: on)')
-
-
-def check_token_batching_args(parser, args, *, prefix='', allow_missing_budget=False):
-    """Validate planner flags without resolving their world-dependent budget."""
-    packing = getattr(args, prefix.replace('-', '_') + 'packing', None) or 'off'
-    budget = getattr(args, prefix.replace('-', '_') + 'token_budget', None)
-    scope = getattr(args, prefix.replace('-', '_') + 'token_budget_scope', None) or 'rank'
-    if budget is not None and budget < 1:
-        parser.error(f'--{prefix}token-budget must be positive')
-    if packing == 'bfd' and budget is None and not allow_missing_budget:
-        parser.error(f'--{prefix}packing bfd requires --{prefix}token-budget')
-    if scope not in ('rank', 'global'):
-        parser.error(f'--{prefix}token-budget-scope must be rank or global')
 
 
 def smoke(argv):
