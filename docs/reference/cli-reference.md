@@ -15,6 +15,12 @@ Use `--gdn-kernels off` for a PyTorch-only GDN comparison or `--gdn-probe-second
 
 Packed training and Plan share `--varlen-attention` and `--varlen-gdn` with choices `auto`, `native`, and `segmented`. Plan accepts `--benchmark-cache DIR`. Training supports optional `--prefetch-depth N` and `--profile summary`.
 
+Use `./kai verify --focus compile` to compare eager training and Inductor on one device. The default `--compile block` covers decoder computation around the existing attention and GDN dispatch. Use `--compile mlp` for just the feed-forward layers. Validation stays eager.
+
+For CPT, SFT and QAT, `train` accepts `--compile off|mlp|block` on CPU and CUDA. The default is off. Reapply the flag on resume to keep compiling. Module names and checkpoint weights are portable between modes. Floating-point rounding can differ.
+
+With `plan --goal throughput`, the default `--compile auto` tests both scopes on the winning layout when training duration can be estimated from prepared data or `--max-steps`. Set `off` to skip or name one scope to restrict the comparison. The three fresh workers share one additional layout budget. A recommendation requires matching loss and gradients, VRAM headroom, consistent speed gains and enough training to recover extra warmup time. ETA reports steady training time separately.
+
 <a id="plan"></a>
 ## Plan: `./kai plan`
 

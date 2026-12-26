@@ -1073,6 +1073,11 @@ ENGINE_SPLIT = {
 }
 
 
+COMPILE_EXECUTION = {
+    'execution.py': (INTEGRATED_EXECUTION['execution.py'],
+                     '027dd92439adb5e04c72bd52f7803ff37cae8c036f0bb1ab41f6a19058f445fb'),
+}
+
 # Old padded checkpoints retain the padded BFD order. Only a fresh bucket
 # run records grouping=length-v1, which has no earlier source equivalent.
 LENGTH_BUCKETS = {
@@ -1135,6 +1140,9 @@ def pre_cpt_tokens_match(previous, current):
     if not isinstance(previous, dict):
         return False
     if current.get('source_sha256', {}).get('train.py') == ENGINE_SPLIT['train.py']:
+        prior_execution = _before_source_change(current, COMPILE_EXECUTION, anchor='execution.py')
+        if prior_execution is not None:
+            return resume_matches(previous, prior_execution) or pre_cpt_tokens_match(previous, prior_execution)
         if (current.get('batching') or {}).get('grouping') is not None:
             return False
         old_policy = _before_source_change(current, LENGTH_BUCKETS, anchor='engine/policy.py')

@@ -8,6 +8,21 @@
 
 預設為 CPT、Qwen3.5-0.8B、Adafactor、最長 512、每次更新 4 個混合長度樣本。自動模式會在所選卡都支援時用 BF16，其他情況用 FP32。關閉 TF32。有兩張以上可容納完整副本的 GPU 時會比較單卡與雙卡 DDP。用 `--parallelism single` 限制為單卡，用 `--nproc N` 指定 DDP 卡數並設定 `--examples` 至少為卡數的兩倍。
 
+## 比較 torch.compile
+
+```bash
+./.venv/bin/python kai verify --focus compile --optimizer mix --max-length 512 --examples 4
+./.venv/bin/python kai verify --focus compile --optimizer mix --compile mlp --max-length 512 --examples 4
+```
+
+這兩個例子沿用 `train --optimizer mix` 預設的 Muon 與 Lion 分組。若訓練時使用自訂設定，請同時傳入 `--optimizer-config 檔名.json`。省略 `--optimizer` 會使用 Adafactor。
+
+每次比較相同的單卡、分塊 CE、輸入形狀、初始權重和 GDN 路徑。第一條使用 `block`，將解碼層中的正規化、殘差與前饋計算交給 Inductor。保留原本的 Attention 與 GDN 調度、activation checkpointing 與分散式 hooks。第二條只編譯前饋網路。兩者都使用動態形狀。這是混合長度的短測，新形狀仍可能讓正式訓練再次編譯。
+
+先看數值檢查與編譯圖數。若零張圖或計時中又產生新圖，該次測量失敗。暖機包含第一個完整更新。額外暖機時間除以每步省下的時間即為估計回本步數，編譯快取可能縮短後續暖機。Linux 顯示訓練程序的峰值 RSS，包含模型載入，不含子程序。GPU 顯存分開報告啟動與穩態的 PyTorch 峰值配置量。用 `--data DIR` 可取準備好的資料長度，權重和 token 仍是合成的。
+
+`kai plan cpt --goal throughput --optimizer mix --data DIR` 只對已選出的配置做額外比較。未編譯對照組與編譯候選共用一份額外時間預算，等於一次配置的啟動加測量上限。每組重新測三步，沿用相同的 CE、分組、多卡和變長核心，忽略舊測速快取。以預計監督 token 數估算節省的秒數，另扣暖機差額。一般訓練 ETA 仍只列穩態更新時間。沒有訓練量估計時，手動指定範圍可以測速，推薦指令會維持關閉。
+
 ## 依問題分配時間
 
 預設 `--focus all` 先比較兩種 CE 的單卡與可用的 DDP 配置。若有明顯加速，會依已完成組別的耗時估算反序複測所需時間，縮短後續分組與原生核心實驗可用的預算。時間不夠會略過部分實驗。下列命令可分開執行，每次各有自己的時間預算。

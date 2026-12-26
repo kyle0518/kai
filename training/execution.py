@@ -1,11 +1,15 @@
 """Resolve packed kernels once per run, before wrapping the model for distributed training."""
 
 
-def add_options(parser, *, runtime=False):
+def add_options(parser, *, runtime=False, planner=False):
     for kind in ('attention', 'gdn'):
         parser.add_argument('--varlen-' + kind, choices=('auto', 'native', 'segmented'),
                             help='packed ' + kind + ' backend, default auto. Native requires a successful probe')
     if runtime:
+        parser.add_argument('--compile', dest='compile_mode', choices=(('auto',) if planner else ()) + ('off', 'mlp', 'block'),
+                            default='auto' if planner else 'off',
+                            help='torch.compile training forwards with dynamic shapes'
+                                 + (' (auto benchmarks the throughput winner)' if planner else ' (default off)'))
         parser.add_argument('--prefetch-depth', type=int, default=0, choices=range(0, 9),
                             help='ordered CPU updates to prepare ahead (0 disables the worker)')
         parser.add_argument('--prefetch-mib', type=int, default=256, help='CPU queue budget in MiB')
@@ -15,6 +19,8 @@ def add_options(parser, *, runtime=False):
 
 
 def check(parser, args):
+    if getattr(args, 'compile_mode', 'off') != 'off' and getattr(args, 'device', None) == 'tpu':
+        parser.error('--compile uses Inductor and requires CPU or CUDA')
     for key in ('prefetch_mib', 'profile_interval'):
         if getattr(args, key, 1) < 1:
             parser.error('--' + key.replace('_', '-') + ' must be positive')
@@ -23,6 +29,9 @@ def check(parser, args):
 
 
 def flags(args):
+    if getattr(args, 'compile_mode', None) in ('mlp', 'block'):
+        yield '--compile'
+        yield args.compile_mode
     for key, default in [('varlen_attention', None), ('varlen_gdn', None), ('profile', 'off'),
                          ('profile_interval', 10), ('prefetch_depth', 0), ('prefetch_mib', 256)]:
         value = getattr(args, key, default)
@@ -45,6 +54,17 @@ def _decision(mode, reports, group, device):
 
 
 def configure(model, args, dtype, device, hardware, *, group=None, saved=None, doctor=False):
+    result = _packed(model, args, dtype, device, hardware, group, saved, doctor)
+    mode = getattr(args, 'compile_mode', 'off')
+    if not doctor and mode != 'off':
+        from . import compilation
+        compilation.configure(model, mode, hardware)
+        if not group or group.rank == 0:
+            print(f'KAI | torch.compile {mode} | dynamic shapes | first update compiles kernels', flush=True)
+    return result
+
+
+def _packed(model, args, dtype, device, hardware, group, saved, doctor):
     from kai_model import varlen, varlen_attention, varlen_gdn
 
     validation = getattr(getattr(args, 'validation_config_obj', None), 'padding_free', False)
