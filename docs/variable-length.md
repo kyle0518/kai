@@ -54,7 +54,7 @@ The policy, seed, effective/requested budgets, source hashes, and packed capabil
 No dense block-diagonal attention mask is constructed.
 
 - **Full attention:** uses the active Transformers FlashAttention variable-length interface on CUDA. Other backends use one causal SDPA call per sample, with work proportional to the sum of sample lengths squared.
-- **Gated DeltaNet:** executes the current stock forward once per sample. This resets recurrent state and causal-convolution history, including learned S0 state and S0 class swaps.
+- **Gated DeltaNet:** the default executes the current stock forward once per sample. This resets recurrent state and causal-convolution history, including learned S0 state and S0 class swaps. The opt-in [native packed GDN path](varlen-gdn.md) instead uses one `seq_idx` convolution and one FLA `cu_seqlens` recurrent call per layer when the actual packed operators pass forward/backward validation; it is not yet wired into shared CLI training defaults.
 - **RoPE/PLE:** reset per-sample positions prevent cross-sample rotary and N-gram history.
 - **MTP:** targets use physical packed offsets but are masked at sample boundaries. All-short horizons still execute an isolated zero-weight prediction so MTP parameters remain in the distributed computation graph.
 - **Projection:** the primary and MTP heads compact ignored positions before vocabulary projection. Answer-only SFT does not pay to project prompt logits.
@@ -74,10 +74,10 @@ Gradient normalization always uses the **global supervised-token denominator**. 
 
 `kai plan` reports epoch-0 token metrics when prepared lengths are available. Its token-batching VRAM estimate uses the actual prepared BFD-bin rectangle when possible, otherwise a worst-case physical-token envelope. `kai bench-train` reports token-only candidate/baseline epoch plans; its timed updates still use matched legacy fixed batches and must not be interpreted as packed-kernel measurements.
 
-CPU regressions cover format validation, BFD completeness, deterministic resume, rank balancing, padded/packed numerical and gradient equivalence, segmented attention, S0, MTP boundaries, and CLI/plan integration. On the target GPUs, also compare packed and isolated runs with the same data and seed:
+CPU regressions cover format validation, BFD completeness, deterministic resume, rank balancing, padded/packed numerical and gradient equivalence, segmented attention, S0, MTP boundaries, and CLI/plan integration. The native packed GDN CPU reference tests and opt-in CUDA acceptance tests are documented in [native variable-length GDN](varlen-gdn.md). On the target GPUs, also compare packed and isolated runs with the same data and seed:
 
 ```bash
-python -m unittest -v tests.test_variable tests.test_token_batching tests.test_varlen
+python -m unittest -v tests.test_variable tests.test_token_batching tests.test_varlen tests.test_varlen_gdn
 ./kai doctor --packing bfd --token-budget 4096
 ./kai train cpt --data data/cpt --output runs/cpt-packed \
   --packing bfd --token-budget 4096 --eval-every 0

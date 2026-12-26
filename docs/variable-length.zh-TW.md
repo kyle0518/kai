@@ -54,7 +54,7 @@ KAI 可把多個完整的 CPT 視窗或 SFT 對話打進一個沒有 padding 的
 不會建立稠密的 block-diagonal attention mask。
 
 - **Full attention：** CUDA 使用目前 Transformers FlashAttention 的 varlen 介面；其他後端對每個樣本各做一次 causal SDPA，工作量為各樣本長度平方的總和。
-- **Gated DeltaNet：** 每個樣本各執行一次目前 class 的 stock forward，重設 recurrent state 與 causal convolution 歷史，包含可學習的 S0 與 S0 類別替換。
+- **Gated DeltaNet：** 預設對每個樣本各執行一次目前 class 的 stock forward，重設 recurrent state 與 causal convolution 歷史，包含可學習的 S0 與 S0 類別替換。可選的[原生 packed GDN 路徑](varlen-gdn.zh-TW.md)在實際 packed 算子通過前反向驗證後，每層使用一次 `seq_idx` convolution 與一次 FLA `cu_seqlens` recurrent call；尚未接入共用 CLI 訓練預設。
 - **RoPE／PLE：** 逐樣本重設位置，避免跨樣本 rotary 與 N-gram 歷史。
 - **MTP：** 目標使用 packed 實體偏移，但在樣本邊界遮罩；即使所有樣本都短於 hop，仍會執行一次零權重的隔離預測，讓 MTP 參數留在分散式計算圖中。
 - **Projection：** 主 NTP 與 MTP head 會先壓縮忽略位置再做詞表投影，answer-only SFT 不必投影 prompt logits。
@@ -74,10 +74,10 @@ Token 規劃的更新會在 `metrics.jsonl` 增加：
 
 `kai plan` 在有備好長度資料時輸出第 0 輪 token 指標。Token batching 的 VRAM 估計會優先使用實際備好資料的 BFD bin 矩形，否則使用最壞情況的實體 token 上界。`kai bench-train` 輸出 candidate／baseline 的純 token 輪次規劃；計時更新仍使用相同的舊版固定批次，不能解讀為 packed kernel 實測。
 
-CPU 回歸測試涵蓋格式驗證、BFD 完整性、確定性 resume、rank 平衡、padded／packed 數值與梯度等價、segmented attention、S0、MTP 邊界，以及 CLI／plan 整合。在目標 GPU 上，也應以相同資料與 seed 比較 packed 與隔離執行：
+CPU 回歸測試涵蓋格式驗證、BFD 完整性、確定性 resume、rank 平衡、padded／packed 數值與梯度等價、segmented attention、S0、MTP 邊界，以及 CLI／plan 整合。原生 packed GDN 的 CPU reference 測試與可選 CUDA 驗收見[原生變長 GDN](varlen-gdn.zh-TW.md)。在目標 GPU 上，也應以相同資料與 seed 比較 packed 與隔離執行：
 
 ```bash
-python -m unittest -v tests.test_variable tests.test_token_batching tests.test_varlen
+python -m unittest -v tests.test_variable tests.test_token_batching tests.test_varlen tests.test_varlen_gdn
 ./kai doctor --packing bfd --token-budget 4096
 ./kai train cpt --data data/cpt --output runs/cpt-packed \
   --packing bfd --token-budget 4096 --eval-every 0
