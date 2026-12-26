@@ -228,10 +228,6 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
                                   timeout_phase='gdn_probe' if cold else 'measurement' if measuring else 'startup',
                                   last_stage=name)
             progress(now)
-        except BaseException:
-            # A cancelled plan must not leave orphan torchrun ranks using the GPUs.
-            stop_worker()
-            raise
         else:
             final = list(worker_phases(output))
             if final:
@@ -278,6 +274,15 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
         child += ['-m']
     child += ['training.plan_benchmark', raw]
     started = perf_counter()
+    guarded = sys.platform == 'linux'
+    if guarded:
+        guard = Path(__file__).with_name('trial_guard.py')
+        # The CLI owns the precise phase timers. Bound the entire trial even
+        # if a notebook output callback blocks the CLI's polling loop.
+        limit = started + startup_timeout + timeout
+        if payload.get('end_by') is not None:
+            limit = min(limit, payload['end_by'])
+        child = [sys.executable, str(guard), str(os.getpid()), str(limit + 2), *child]
     try:
         worker = subprocess.Popen(child, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, start_new_session=True)
@@ -285,21 +290,39 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
         if exc.errno == errno.ENOMEM:
             return dict(status='host_oom', error='The operating system reported insufficient RAM when starting the trial.')
         return dict(status='skipped', error=f'Could not start the trial: {exc}')
+
+    stopping = False
+
     def stop_worker():
+        nonlocal stopping
+        stopping = True
         try:
-            os.killpg(worker.pid, signal.SIGKILL)
+            if guarded:
+                # The guard must stay alive to reap ranks outside our session.
+                worker.terminate()
+            else:
+                os.killpg(worker.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         try:
             return worker.communicate(timeout=5)[0]
         except subprocess.TimeoutExpired as error:
-            return error.output
+            raise RuntimeError('Trial cleanup did not finish within 5s. Stopping further trials. '
+                               'Check nvidia-smi before retrying.') from error
 
-    output, failure = wait_for_trial(worker, stop_worker, started=started, startup_timeout=startup_timeout,
-                                     timeout=timeout, show_progress=show_progress,
-                                     samples=payload.get('samples', SAMPLES), end_by=payload.get('end_by'))
+    try:
+        output, failure = wait_for_trial(worker, stop_worker, started=started, startup_timeout=startup_timeout,
+                                         timeout=timeout, show_progress=show_progress,
+                                         samples=payload.get('samples', SAMPLES), end_by=payload.get('end_by'))
+    finally:
+        # Also covers signals and progress callbacks inside timeout handling.
+        if worker.returncode is None and not stopping:
+            stop_worker()
     if failure is not None:
         return failure
+    if guarded and worker.returncode == 124:
+        return dict(failed_trial('timeout', 'Trial watchdog deadline exceeded. Workers reaped.', output),
+                    timeout_phase='watchdog')
     for line in reversed(output.splitlines()):
         if worker.returncode == 0 and line.startswith(MARKER):
             try:
