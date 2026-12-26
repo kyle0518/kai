@@ -103,7 +103,8 @@ def best_runs(rows):
     best = {}
     for row in rows:
         key = row['mode'], row.get('mp_pipeline', False)
-        if key not in best or row.get('tokens_per_second', 0) > best[key].get('tokens_per_second', 0):
+        if key not in best or (row['status'] == 'passed' and (
+                best[key]['status'] != 'passed' or row['tokens_per_second'] > best[key]['tokens_per_second'])):
             best[key] = row
     return best
 

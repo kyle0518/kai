@@ -4,6 +4,12 @@
 
 These tables cover commonly used options. Use `./kai --help`, `./kai plan --help`, or `./kai train cpt --help` for the full list and current defaults.
 
+## GPU ablations with `./kai verify`
+
+Run `./kai verify` for a five-minute budget including worker setup and warmup. Add `--budget-seconds N` or `--json FILE` as needed. It measures matched random-weight training updates and checks first-step loss and gradients. CONFIRMED requires a second win with reversed run order. See the [verification guide in Traditional Chinese](verify.zh-TW.md).
+
+Packed training and Plan share `--varlen-attention` and `--varlen-gdn` with choices `auto`, `native`, and `segmented`. Plan accepts `--benchmark-cache DIR`. Training supports optional `--prefetch-depth N` and `--profile summary`.
+
 <a id="plan"></a>
 ## Plan: `./kai plan`
 

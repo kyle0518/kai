@@ -2,10 +2,7 @@
 
 [Home](../README.md) · [Variable-length packing](variable-length.zh-TW.md) · [English](varlen-gdn.md)
 
-`kai_model.varlen_gdn` 是 Qwen3.5 Dense 與 MoE Gated DeltaNet 的可選 packed
-路徑。預設 `kai_model.varlen` 仍對每個樣本各執行一次 stock forward；原生路徑
-則對整個實體 row 各執行一次 causal convolution 與 FLA gated-delta-rule，不建立
-attention mask，也不改訓練 CLI 預設。
+啟用 packing 後，KAI 會探測 Qwen3.5 Dense 或 MoE 的 Gated DeltaNet。原生路徑對整個實體 row 各執行一次 causal convolution 與 FLA gated-delta-rule。探測未通過時，auto 會依樣本分開呼叫原本的 forward。
 
 ## 需求與限制
 
@@ -23,8 +20,7 @@ attention mask，也不改訓練 CLI 預設。
   `torch.inference_mode` 建立的 tensor 沒有 version counter；`prepare` 會建立
   一般、可追蹤版本的衍生 metadata，但不會在這類來源上啟用自動快取。推論批次請
   使用一次 `prepare` 搭配 `prepared_scope`。
-- 此分支尚未接入 `training/train.py`、共用 CLI、planner、`data_cache_compat.py`、
-  來源雜誌或 run 簽章；整合點列於下方。
+- 搭配 packing 時可指定 `--varlen-gdn auto|native|segmented`。只有所有 rank 都支援才會自動啟用原生路徑。
 
 ## 快速開始
 
@@ -98,19 +94,9 @@ import 或版本檢查。
 沒有 `kai_s0` 時使用 `initial_state=None`，即零初始狀態。樣本之間不傳遞
 recurrent state。
 
-## 整合檢查清單
+## 訓練整合
 
-共用訓練器接入時必須：
-
-1. 在 decoder 層與 checkpoint 重算前，從標準 `VariableLengthBatch` metadata
-   為每個 microbatch 準備一次邊界。
-2. 在 `varlen.attach` 後 attach；所有 rank 使用一致的 auto／native 行為，並把
-   有效後端寫入 run 簽章。
-3. 讓 auto fallback 與明確要求 native 的失敗行為配合
-   `training.acceleration.route_gdn`，不可繞過已設定的 dispatcher。
-4. 保留 S0 類別替換與 checkpoint 語意，GPU 驗收同時涵蓋 Dense 與 MoE。
-5. 啟用共用 CLI 旗標前，明確決定原生後端如何影響來源雜誌、cache 相容性與
-   resume 驗證。
+`training/execution.py` 在模型建立後探測原生 GDN。明確要求 native 而環境不支援時會停止。續跑簽章記錄實際後端和相關來源雜湊。
 
 ## 驗證與 benchmark
 

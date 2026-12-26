@@ -1,4 +1,5 @@
 """Reproduce decoder and supervision shapes without sending text or token IDs to workers."""
+from dataclasses import replace
 from types import SimpleNamespace
 import random
 
@@ -20,14 +21,12 @@ def workload(args, *, world, accumulation, microbatches, prepared=None):
         raise ValueError('No training examples available for layout trials')
     if policy:
         dataset = SimpleNamespace(example_lengths=lambda: lengths, supervised_lengths=lambda: supervised)
-        plan = token_batching.build_epoch_plan(dataset, policy, world=world, epoch=0)
-        # Keep the same prefix of epoch-zero bins across replica counts. A shorter
-        # trial must rebalance that prefix without changing the local token budget.
+        # Resolve the local budget with the real accumulation first. Only
+        # shorten the group size so trials use the trainer's rank balancing.
+        plan = token_batching.build_epoch_plan(
+            dataset, replace(policy, accumulation=microbatches), world=world, epoch=0)
         bins = list(plan.bins[:cap])
-        if microbatches == accumulation or len(plan.bins) <= cap:
-            ranks = [list(plan.rank_bins(0, r)) for r in range(world)]
-        else:
-            ranks = [bins[r::world] for r in range(world)]
+        ranks = [list(plan.rank_bins(0, r)) for r in range(world)]
     else:
         order = list(range(len(lengths)))
         random.Random(getattr(args, 'seed', 42)).shuffle(order)

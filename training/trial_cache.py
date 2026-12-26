@@ -55,7 +55,7 @@ def context(torch, payload, hw, warmup, samples):
                    config_digest=digest(payload['config'])),
         workload=dict(stage=payload['stage'], model_options=digest(flags), precision=payload['mixed_precision'],
                       tf32=payload['tf32'], optimizer=payload['optimizer'], parallel_mode=payload['mode'],
-                      rank_count=len(spec['ranks']), sharding=payload['mode'] == 'fsdp2',
+                      rank_count=len(spec['ranks']), sharding='fsdp2' if payload['mode'] == 'fsdp2' else 'none',
                       gradient_accumulation=payload['microbatches'], microbatch=payload['batch_size'],
                       length_summary=dict(tokens=spec['effective_tokens'], examples=spec['examples']),
                       supervision_summary=dict(tokens=spec['supervised_tokens']), packing=spec['packing'],

@@ -1,13 +1,6 @@
 # Packed Full Attention adapter
 
-Branch: `feat/varlen-attention`
-
-Baseline: local committed `main` at `82cd35b19176cd1f757389f1a16916199d057ec1`.
-
-This branch adds a packed-only Full Attention adapter. It does **not** change
-`training/train.py`, the CLI, Plan decisions, `data_cache_compat.py`, source
-hashing, Gated DeltaNet, or training defaults. Those integration points remain
-with the integrator.
+Use `--varlen-attention auto|native|segmented` with packed training. The trainer checks the actual device and requires agreement across ranks. The selected packed backend and adapter source hashes are part of the checkpoint signature.
 
 ## API
 
@@ -100,44 +93,12 @@ each layer—the adapter converts it after cached validation.
 
 ## Integration call site
 
-In `kai_model/varlen.py::_attention_forward`, keep everything through RoPE and
-replace only the backend dispatch (currently `_flash_varlen` /
-`_segmented_attention`) with:
-
-```python
-dropout = 0.0 if not self.training else self.attention_dropout
-output = varlen_attention.attention_packed(
-    self, query_states, key_states, value_states,
-    cu_seqlens=cu,
-    max_seqlen=max(end - start for start, end in ranges),
-    dropout=dropout,
-)
-```
-
-Import `from kai_model import varlen_attention` lazily at the packed call site.
-Do not change `_linear_forward` in this branch. The model-level regression in
-`tests/test_varlen_attention.py` injects exactly this call point while running
-the real `packed_collate -> varlen._attention_forward -> attention_packed` path.
-
-Before wiring the call site, the integrator must add the new source to the
-existing compatibility/signature path:
-
-- `kai_model/varlen_attention.py`: new adapter hash.
-- `kai_model/varlen.py`: packed Full Attention call-site hash.
-- `training/train.py`: include both when packed execution is enabled and record
-  the selected backend/probe in `packed_execution`.
-- `training/arguments.py` and `training/cli.py`: only if exposing a new public
-  packed-backend option; keep current defaults unchanged.
-- `training/data_cache_compat.py`: add any reviewed resume bridge rather than
-  bypassing `pre_cpt_tokens_match` or source checks.
-
-The test injection is not a replacement for those production signature changes.
+`training/execution.py` resolves the backend before distributed wrapping. For native packed attention, `kai_model/varlen.py` calls `attention_packed` after normalization and RoPE and before the sigmoid gate and output projection. Explicit ordinary SDPA or eager selection keeps automatic packed attention segmented.
 
 ## Executable integration demo
 
 `evaluation/demo_varlen_attention.py` runs the real `qwen.load_model`,
-`packed_collate`, SFT loss, backward, and isolated-example comparison. Because
-the production dispatch remains integrator-owned, it temporarily injects
+`packed_collate`, SFT loss, backward, and isolated-example comparison. The demo injects
 `attention_packed` at `varlen._segmented_attention`; it does not bypass model
 loading or compatibility checks.
 

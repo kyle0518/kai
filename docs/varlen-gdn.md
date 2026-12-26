@@ -2,11 +2,10 @@
 
 [Home](../README.md) · [Variable-length packing](variable-length.md) · [繁體中文](varlen-gdn.zh-TW.md)
 
-`kai_model.varlen_gdn` is an opt-in packed execution path for Qwen3.5 Dense and
-MoE Gated DeltaNet layers. The existing `kai_model.varlen` wrapper remains the
-default and executes one stock forward per sample. The native path runs one
-causal convolution and one FLA gated-delta-rule call for the whole physical row,
-without constructing an attention mask or changing training CLI defaults.
+Packed training probes `kai_model.varlen_gdn` on Qwen3.5 Dense and MoE layers.
+The native path runs one causal convolution and one FLA gated-delta-rule call
+for the whole physical row. Auto falls back to one stock forward per sample
+when the probe reports an unsupported configuration.
 
 ## Requirements and limits
 
@@ -25,9 +24,7 @@ without constructing an attention mask or changing training CLI defaults.
   have no version counter; `prepare` creates ordinary versioned derived metadata,
   but automatic caching on such a source is disabled. Use `prepare` once and
   `prepared_scope` for inference batches.
-- This branch does not wire the path into `training/train.py`, the shared CLI,
-  planner, `data_cache_compat.py`, source magazines or run signatures. The
-  integration points are listed below.
+- The trainer resolves `--varlen-gdn auto|native|segmented` for packed execution. All participating ranks must agree on native support.
 
 ## Quick start
 
@@ -108,20 +105,9 @@ learned value, while autograd accumulates all segment gradients into the single
 parameter. Without `kai_s0`, `initial_state=None` gives a zero initial state.
 No recurrent state is carried between samples.
 
-## Integration checklist
+## Integration
 
-The shared trainer integration must:
-
-1. Prepare boundaries once per microbatch from canonical `VariableLengthBatch`
-   metadata, before decoder layers and checkpoint recomputation.
-2. Attach after `varlen.attach`; choose auto/native behavior consistently on all
-   ranks and include the effective backend in the run signature.
-3. Keep auto fallback and explicit required-native failure behavior aligned with
-   `training.acceleration.route_gdn`; do not bypass the configured dispatcher.
-4. Preserve S0 class swaps and checkpoint semantics, and cover Dense and MoE in
-   GPU acceptance tests.
-5. Decide explicitly how the native backend affects source magazines, cache
-   compatibility and resume validation before enabling any shared CLI flag.
+`training/execution.py` probes packed GDN after the model wrappers are installed. Explicit native requests fail on an unsupported device. The trainer records the selected backend in the checkpoint signature along with the adapter source hashes.
 
 ## Verification and benchmark
 

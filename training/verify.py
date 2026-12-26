@@ -1,10 +1,13 @@
 """Run isolated, matched training updates on the target machine. No model weights required."""
 import argparse
+from contextlib import contextmanager
+from itertools import islice
 import json
 import math
 import os
 from pathlib import Path
 import random
+import signal
 from statistics import median
 from time import perf_counter
 from types import SimpleNamespace
@@ -60,13 +63,54 @@ def compare(reference, candidate, precision):
                 speed_delta=speed, peak_saving=saving, relative_mad=noise)
 
 
-def shapes(args, revision):
-    from .plan_training import batching_lengths
+@contextmanager
+def setup_budget(deadline):
+    """Limit configuration and tokenizer work on the Linux CLI before any GPU worker starts."""
+    def expired(*_):
+        raise TimeoutError('Verification time budget exhausted during setup')
+    remaining = deadline - perf_counter()
+    if remaining <= 0:
+        expired()
+    if not hasattr(signal, 'setitimer') or signal.getitimer(signal.ITIMER_REAL)[0]:
+        yield
+        return
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
+
+def prepared_shapes(args, revision):
+    """Sample a bounded prefix for timing. No full-corpus scan, cache build or data audit."""
+    from . import cpt, cpt_tokens, prepare_sft, qwen, train
+
+    tokenizer = qwen.load_tokenizer(args.model, revision)
+    limit = args.max_length
+    with (Path(args.data) / 'train.jsonl').open(encoding='utf-8') as source:
+        for line in source:
+            row = json.loads(line)
+            if args.stage == 'sft':
+                example = train.encode(tokenizer, prepare_sft.messages(row))
+                if example.length > limit:
+                    raise ValueError('Sampled SFT row exceeds --max-length. Increase the limit.')
+                yield example.length, len(example.target)
+            else:
+                eod = cpt_tokens._eod(tokenizer)
+                tokens = tokenizer.encode(row['text'], add_special_tokens=False, truncation=False, verbose=False)
+                if not tokens or eod in tokens:
+                    raise ValueError('Empty document or unexpected document separator')
+                for block in cpt.windows([eod, *tokens, eod], limit):
+                    yield len(block), len(block) - 1
+
+
+def shapes(args, revision):
     if args.data:
-        lengths, supervised = batching_lengths(args, revision)
-        indices = random.Random(42).sample(range(len(lengths)), min(len(lengths), args.examples))
-        return [[i, lengths[j], supervised[j]] for i, j in enumerate(indices)]
+        pool = list(islice(prepared_shapes(args, revision), max(64, args.examples)))
+        picked = random.Random(42).sample(pool, min(len(pool), args.examples))
+        return [[i, n, t] for i, (n, t) in enumerate(picked)]
     result = []
     for i in range(args.examples):
         length = max(4, args.max_length * (4, 3, 1, 2)[i % 4] // 4)
@@ -107,18 +151,22 @@ def run(args, torch):
                                                 for i in range(max(worlds))) else 'off')
     if cpu and precision != 'off':
         raise ValueError('CPU verification requires FP32')
-    revision = plan_training.model_revision(args.model, args.revision)
-    config = qwen.config_for_model(args.model, revision)
-    if args.max_length > config.max_position_embeddings:
-        raise ValueError('Requested length exceeds the model context')
-    rows = shapes(args, revision)
+    end_by = args.started + args.budget_seconds
+    with setup_budget(end_by):
+        revision = plan_training.model_revision(args.model, args.revision)
+        config = qwen.config_for_model(args.model, revision)
+        if args.max_length > config.max_position_embeddings:
+            raise ValueError('Requested length exceeds the model context')
+        rows = shapes(args, revision)
     budget = args.token_budget or args.max_length * 5 // 4
-    if not rows:
-        raise ValueError('No training rows available')
+    if len(rows) < 2:
+        raise ValueError('At least two training rows are required')
+    if budget < max(n - 1 for _, n, _ in rows):
+        raise ValueError('Increase --token-budget to cover the longest decoder input')
     report = dict(model=args.model, revision=revision, stage=args.stage, precision=precision,
                   torch=str(torch.__version__), cuda=torch.version.cuda,
                   devices=['cpu'] if cpu else [torch.cuda.get_device_name(i) for i in range(max(worlds))],
-                  shapes='prepared lengths' if args.data else 'synthetic mixed lengths', seed=319,
+                  shapes='sampled prepared lengths' if args.data else 'synthetic mixed lengths', seed=319,
                   samples=args.repeats, warmup=1, runs=[])
     print(f"KAI verify | {args.model} | {args.stage} | {precision} | {report['devices']}")
     print(f"{report['shapes']} | random weights & token IDs | {len(rows)} examples/update | "
@@ -127,13 +175,13 @@ def run(args, torch):
                   max_length=args.max_length, chunk_size=args.chunk_size, optimizer=args.optimizer)
     print(f"Budget {args.budget_seconds}s including setup | only matched, correct updates are compared",
           flush=True)
-    end_by = args.started + args.budget_seconds
     chunk = dict(backend='chunked', chunk_size=args.chunk_size)
     standard = dict(backend='standard')
     results = {}
     costs = []
     failures = []
     controls = {}
+    recipes = {}
 
     def skip(name, reason):
         report['runs'].append(dict(name=name, status='skipped', reason=reason))
@@ -156,22 +204,32 @@ def run(args, torch):
             results[name] = results[control]
             controls[name] = spec
             return skip(name, 'identical groups, reusing the control')
-        payload = dict(stage=args.stage, model=args.model, config=config.to_dict(), architecture='dense',
+        if not repeat:
+            recipes[name] = dict(policy=policy, world=world, grouped=grouped, packed=packed,
+                                 attention=attention, gdn=gdn)
+        payload = dict(stage=args.stage, model=args.model, revision=revision, config=config.to_dict(), architecture='dense',
                        optimizer=args.optimizer, mode=mode, device=args.device, mixed_precision=precision,
                        tf32=False, batch_size=2, max_length=args.max_length, linear_ce=policy,
                        microbatches=max(map(len, spec['ranks'])), samples=args.repeats,
                        varlen_attention=attention, varlen_gdn=gdn, workload=spec, verify=True,
                        end_by=end_by)
+        if attention == 'auto' or gdn == 'auto':
+            payload['probe_kind'] = 'attention' if attention == 'auto' else 'gdn'
         print(f'{name:<20} vs {control or "base":<16} | {remaining:.0f}s left', flush=True)
         started = perf_counter()
+
+        def progress(message, **_):
+            print(f'  {message} | {max(0, end_by - perf_counter()):.0f}s left', flush=True)
+
         row = plan_benchmark.worker_command(layout, visible, payload=payload, timeout=args.timeout,
-                                             startup_timeout=args.timeout)
+                                            startup_timeout=args.timeout, show_progress=progress)
         row.update(name=name, control=control, policy=policy, world=world, token_budget=spec['token_budget'],
                    elapsed_seconds=perf_counter()-started)
         report['runs'].append(row)
         if row['status'] != 'passed':
-            print(f"  {row['status'].upper()} | {row.get('detail') or row.get('error')}", flush=True)
-            if row['status'] not in ('oom', 'timeout'):
+            reason = row.get('error') if row['status'] == 'timeout' else row.get('detail') or row.get('error')
+            print(f"  {row['status'].upper()} | {reason}", flush=True)
+            if row['status'] not in ('oom', 'timeout', 'fallback'):
                 failures.append(name)
             return
         costs.append(row['elapsed_seconds'])
@@ -179,8 +237,16 @@ def run(args, torch):
             results[name] = row
             controls[name] = spec
         ref = results[control] if control else row
-        check = row['comparison'] = compare(ref, row, precision)
-        if not control:
+        try:
+            check = row['comparison'] = compare(ref, row, precision)
+        except ValueError as exc:
+            failures.append(name)
+            if not repeat:
+                results.pop(name, None)
+            row.update(status='mismatch', error=str(exc))
+            print(f'  MISMATCH | {exc}', flush=True)
+            return
+        if not control and check['parity']:
             check['verdict'] = 'REFERENCE'
         if not check['parity']:
             failures.append(name)
@@ -188,8 +254,6 @@ def run(args, torch):
                 results.pop(name, None)
         if packed:
             print('  ' + execution.describe(row['varlen']), flush=True)
-            if name in ('attention', 'gdn') and row['varlen'][name]['backend'] != 'native' and check['parity']:
-                check['verdict'] = 'FALLBACK'
         peaks = ', '.join(f'{b / 2**30:.2f}' for b in row['measured_peak_bytes']) or 'n/a'
         memory = '' if check['peak_saving'] is None else f" saved {check['peak_saving']:+.1%}"
         print(f"  {check['verdict']} | {row['tokens_per_second']:,.1f} supervised tok/s "
@@ -200,10 +264,13 @@ def run(args, torch):
 
     trial('standard', None, policy=standard)
     trial('chunked', 'standard' if 'standard' in results else None)
+    if len(worlds) > 1:
+        if len(rows) < 2 * max(worlds):
+            skip('ddp', 'increase --examples to supply at least one full microbatch per rank')
+        else:
+            trial('ddp', 'chunked', world=max(worlds))
     trial('bfd-padded', 'chunked', grouped=True)
     trial('padding-free', 'bfd-padded', packed=True)
-    if len(worlds) > 1:
-        trial('ddp', 'chunked', world=max(worlds))
     if args.fused:
         avail = ce.fused_availability()
         if not avail['installed'] or cpu or precision == 'fp16':
@@ -219,43 +286,58 @@ def run(args, torch):
         trial('attention', 'padding-free', packed=True, attention='auto')
     if cpu:
         skip('gdn', 'native packed GDN requires CUDA')
+    elif 'torch' in results.get('padding-free', {}).get('gdn_dispatch', ()):
+        skip('gdn', 'local GDN operators unavailable in the packed control')
     else:
         trial('gdn', 'padding-free', packed=True, gdn='auto')
     if all(key in results and results[key]['varlen'][key]['backend'] == 'native'
            for key in ('attention', 'gdn')):
         trial('both', 'attention', packed=True, attention='native', gdn='native')
 
-    # Re-measure the control after the largest apparent win. This catches
-    # thermal drift and warm-cache effects while bounding the extra GPU cost.
+    # Repeat the strongest pair in reverse order. Never promote a single fast run.
     wins = [r for name, r in results.items() if name == r['name']
             and r['comparison']['verdict'] == 'FASTER']
     if wins:
         winner = max(wins, key=lambda r: r['comparison']['speed_delta'])
         base = results[winner['control']]
-        spec = controls[winner['control']]
-        repeat = trial('recheck', base['name'], policy=base['policy'], world=base['world'],
-                       grouped=spec['token_budget'] is not None, packed=spec['packing'] == 'bfd',
-                       attention='native' if base['name'] == 'attention' else 'segmented', repeat=True)
-        if repeat and repeat['comparison']['parity']:
-            second = compare(repeat, winner, precision)
-            winner['recheck'] = second
-            winner['comparison']['verdict'] = ('CONFIRMED' if second['verdict'] == 'FASTER'
-                                               else 'INCONCLUSIVE')
+        needed = winner['elapsed_seconds'] + base['elapsed_seconds']
+        if end_by - perf_counter() < needed:
+            skip('recheck', 'insufficient time for a second pair')
+        else:
+            again = trial('repeat-candidate', winner['name'], **recipes[winner['name']], repeat=True)
+            if again and again['comparison']['parity']:
+                control = trial('repeat-control', base['name'], **recipes[base['name']], repeat=True)
+                if control and control['comparison']['parity']:
+                    second = compare(control, again, precision)
+                    winner['recheck'] = second
+                    if not second['parity']:
+                        failures.append(winner['name'])
+                        winner['comparison']['verdict'] = 'MISMATCH'
+                    else:
+                        winner['comparison']['verdict'] = ('CONFIRMED' if second['verdict'] == 'FASTER'
+                                                           else 'INCONCLUSIVE')
     print('\nAblation             Control           Speed     Peak saved    Result')
     for row in report['runs']:
         row.pop('gradients', None)
         check = row.get('comparison')
-        if not check or not row.get('control') or row['name'] == 'recheck':
+        if not check or not row.get('control') or row['name'].startswith('repeat-'):
             continue
         memory = '-' if check['peak_saving'] is None else f"{check['peak_saving']:+.1%}"
-        delta = '-' if check['verdict'] == 'FALLBACK' else f"{check['speed_delta']:+.1%}"
+        delta = f"{check['speed_delta']:+.1%}"
         print(f"{row['name']:<20} {row['control']:<17} {delta:>7} {memory:>14}    {check['verdict']}")
+    incomplete = [r for r in report['runs'] if r['status'] != 'passed']
+    if incomplete:
+        print('Unmeasured | ' + ', '.join(f"{r['name']} {r['status']}" for r in incomplete))
     report['elapsed_seconds'] = perf_counter() - args.started
     report['failed'] = failures
     report['ok'] = not failures and any(
         row.get('control') and row.get('comparison', {}).get('parity') for row in report['runs'])
     print(f"Elapsed {report['elapsed_seconds']:.1f}s | first-update loss, full gradient norm and sampled gradients")
-    print('FASTER is provisional. CONFIRMED also beat a fresh control. FALLBACK did not test a native kernel.')
+    if failures:
+        print('Verification failed | ' + ', '.join(failures))
+    elif not report['ok']:
+        print('Insufficient evidence | no complete matched pair')
+    print('FASTER is provisional. CONFIRMED won both runs in reverse order. FALLBACK did not test a native kernel.')
     return report
 
 
@@ -288,8 +370,9 @@ def main(argv=None):
         p.error('Use length >= 4, examples >= 2, repeats >= 3 and positive budgets, chunk size and timeout')
     if args.json and args.json.exists():
         p.error('Choose a new JSON filename')
-    import torch
     try:
+        with setup_budget(started + args.budget_seconds):
+            import torch
         result = run(args, torch)
         if args.json:
             args.json.parent.mkdir(parents=True, exist_ok=True)

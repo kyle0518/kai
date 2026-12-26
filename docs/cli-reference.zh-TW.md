@@ -4,6 +4,12 @@
 
 下表整理常用選項。完整旗標與當前預設值可用 `./kai --help`、`./kai plan --help` 或 `./kai train cpt --help` 查看。
 
+## GPU 消融實驗 `./kai verify`
+
+預設總預算五分鐘，含程序啟動、編譯與暖機。可加 `--budget-seconds N` 或 `--json FILE`。各組比較相同工作量的訓練更新，並核對首步 loss 與梯度。詳見[限時消融實驗](verify.zh-TW.md)。
+
+Plan 與訓練支援 `--varlen-attention`、`--varlen-gdn`，可選 `auto`、`native` 或 `segmented`。Plan 可加 `--benchmark-cache DIR`。訓練可加 `--prefetch-depth N` 與 `--profile summary`。
+
 <a id="plan"></a>
 ## 規劃：`./kai plan`
 

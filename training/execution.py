@@ -76,7 +76,8 @@ def configure(model, args, dtype, device, hardware, *, group=None, saved=None, d
             else:
                 for module in modules:
                     param = next(module.parameters(), None)
-                    local = device if doctor or param is None or param.device.type == 'meta' else param.device
+                    local = (device if doctor or getattr(args, 'fsdp2', False) or param is None
+                             or param.device.type == 'meta' else param.device)
                     # Explicit packed probe permits FlashAttention independently of the
                     # ordinary SDPA config. Freeze the outcome for the entire run.
                     if kind == 'attention':
@@ -105,6 +106,7 @@ def configure(model, args, dtype, device, hardware, *, group=None, saved=None, d
                 module.kai_varlen_attention_backend = 'native' if native else 'segmented-sdpa'
         elif modules and native:
             varlen_gdn.attach(model, mode='native',
+                              device=device if getattr(args, 'fsdp2', False) else None,
                               dtype=dtype, training=packed)
     hardware['varlen'] = output
     model._kai_packed_backends = output

@@ -1,8 +1,6 @@
 # Benchmark trial cache
 
-本分支只新增可獨立交付的儲存模組、CPU 測試與整合示範；未修改 `training/plan_training.py`、`training/plan_benchmark.py`、`training/train.py`、CLI、`data_cache_compat.py` 或來源雜湊。預設 Plan 決策與訓練流程不變。
-
-起點：`main` commit `82cd35b19176cd1f757389f1a16916199d057ec1`。工作樹：`/home/ubuntu/kai-benchmark-cache`，分支：`feat/benchmark-cache`。共享 `/home/ubuntu/kai` 的既有未提交變更未讀取內容、未修改、未複製。
+`kai plan --benchmark-cache DIR` 會重用通過實機暖機、硬體與版本匹配、目前顯存檢查的計時。預設關閉。`kai verify` 一律重新測量。
 
 ## 使用
 
@@ -49,42 +47,9 @@ prune_result = cache.prune()
 
 測量必須含來源時間、每步時間、有效與監督 token 數、各卡實測峰值、峰值量測方法與分欄的估算峰值。吞吐由 token 數與中位數步長推導，忽略呼叫者自帶的速率。只有 `passed` 且所有必要數值有限、非負（步長與計數為正）、監督數不超過有效數、峰值卡數正確的紀錄可重用。`peak_estimated_bytes` 不參與資格檢查，資格使用實測峰值加目前安全餘量。
 
-## 整合位置與待補欄位
+## Plan 整合
 
-以下行號以起點 `82cd35b1` 為準：
-
-1. **查詢點**：`training/plan_training.py:375-379`，`plan_benchmark.worker_command(...)` 之前。先組 context、`lookup`；命中仍須重新跑 `detect()`、VRAM/安全餘量、precision/parallel/NCCL/Muon 資格、CE/GDN/Attention kernel probe 與現有相容性檢查。
-2. **寫入點**：`training/plan_training.py:391-397`，assemble 單一 run report 之後。只存 `timing['status'] == 'passed'` 的紀錄。不要快取 `select_trial()` 的贏家或 `near_tie`／DDP 推薦。
-3. **實際路徑與峰值**：`training/plan_benchmark.py:402-450`。目前 marker 只有 `step_seconds`、`tokens_per_step`。需在 `train.create_model()` 後取得 `hw` 中的 attention/GDN 資訊，量測每張卡峰值並與方法、有效／監督 token 數一起輸出 marker；`worker_command()` 已能展開新的 JSON 欄位。
-4. **目前顯存**：每次命中呼叫 `plan_training.detect()`，不能用 cached report 的 `free`。未知即資格失敗。
-5. **顯示**：在 `compare_layouts()` 的進度／report 顯示 `hit`、`expired`、`miss`、`version_mismatch`、`corrupt`、`blocked`、來源時間與年齡；保留目前無 cache 的決策路徑作為 fallback。
-
-### Plan 已提供或可推導
-
-- GPU 名稱、總顯存、選用卡：`detect()`／`layout_report()`（`plan_training.py:75-93,671-679`）。
-- stage、model/architecture 與模型開關、precision、TF32、optimizer、平行模式、CE policy、microbatch：trial payload（`:334-374`）。
-- rank 數、sharding、梯度累積：由 mode 與 `microbatches_per_step` 推導（`:320-321,390-397`）。這裡是 trial 的 accumulation，不是 projected training accumulation。
-- 模型 config：`budget['config']`；目前 synthetic worker 的目標 token 數固定為每例 `max_length - 1`（`plan_benchmark.py:385-400,448-450`）。revision 由 `model_budget()` 回傳。
-- CE backend/chunk：`linear_ce`；Attention 目前 worker 明確使用 `sdpa`；暖機與取樣數為 `WARMUP`／`SAMPLES`。
-
-### 待整合者補齊（不可用假值代替）
-
-- GPU architecture／compute capability、NVLink/PCIe/P2P 拓撲、NVIDIA driver、runtime CUDA（現有 `torch.version.cuda` 是 wheel build，不是完整 runtime 身分）。
-- Python、Transformers、Triton 版本；`qwen.gdn_kernel_versions()`、Liger 版本與其他 kernel 版本；實際 GDN dispatch（`train.create_model()` 的 `hw` 目前未由 worker 回傳）。
-- 執行路徑／方法版本與來源雜湊；本地模型若無 revision 需提供權重／config digest，不可存路徑。
-- 每卡**實測**峰值與量測方法（目前 `layout.peaks` 只是估算，不可冒充实测）；有效／監督 token 計數。
-- 分布模擬／真實資料的分布摘要與 packing 實際執行情況。現有 synthetic worker 固定長度、不使用 packed kernels；planned `result['batching']` 不可直接冒充 measured workload。
-- 重新資格檢查與相容性回呼。`data_cache_compat.py` 的 checkpoint resume 遷移不是 benchmark cache 的相容性檢查，不可繞過或宣稱已接入。
-
-## 來源簽章建議
-
-將以下來源內容的 SHA-256（路徑 + bytes）加入 `software.execution_version` 或獨立的簽章欄位；修改任一執行依賴都應 miss：
-
-- `training/plan_training.py`、`training/plan_benchmark.py`、`training/benchmark_cache.py`（鍵／序列化版本另計）。
-- `training/train.py`、`training/precision.py`、`training/distributed.py`、`training/fsdp2.py`、`training/mp_pipeline.py`、`training/full.py`、`training/qwen.py`、`training/acceleration.py`、`training/token_batching.py`、`training/optimizer_mix.py`、`training/arguments.py`。
-- `kai_model/ce.py`、`kai_model/loss_config.py`、`kai_model/projection.py`、`kai_model/forward.py`、`kai_model/varlen.py`、`kai_model/architecture.py`、`kai_model/architecture_config.py`、`kai_model/dual_loop.py`、`kai_model/loop_lora.py`、`kai_model/mtp.py`、`kai_model/mtp_config.py`、`kai_model/ple.py`、`kai_model/ple_config.py`、`kai_model/s0.py`、`kai_model/gated_residual.py`、`kai_model/block_attnres.py`。
-
-共用來源雜湊與相容性政策由整合者統一接入；本分支不修改 `data_cache_compat.py`，也不更動 `train.py` 的現有簽章。
+`training/trial_cache.py` 依 GPU 識別、拓撲、驅動與套件版本、模型設定、工作負載、實際核心以及 training 和 kai_model 下的 Python 原始碼摘要建鍵。每次仍會建立模型並完成一次暖機更新。只有相同工作量和取樣數的成功紀錄可重用。讀取不到必要環境資訊時走即時測量。Plan 會再檢查各卡峰值與安全餘量，然後重新比較各候選。
 
 ## 併發、清理與限制
 
@@ -118,12 +83,8 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TORCH_NUM_THRE
 
 第二次執行 demo 會全部命中；加 `--force` 會重測第一個候選。測試中的雙 writer 是小型 CPU 程序競爭，不是壓測。
 
-GPU 真實 worker 與多卡整合尚未執行，需在獨立 GPU 環境重跑：
+可在目標 GPU 連續執行兩次以下命令，觀察快取狀態及環境相同時的重用情形。
 
 ```bash
-# 先依專案 README 建立 pinned CUDA/PyTorch 環境。
-./kai plan cpt --device cuda --goal throughput --model <pinned-model> \
-  --data <private-training-data> 2>&1 | tee /tmp/kilo2/plan-cache-integration.log
+./kai plan cpt --goal throughput --benchmark-cache .cache/kai-trials
 ```
-
-此命令目前走原有 Plan，只有整合者接入 lookup/store 後才會使用本快取。不得在共用開發機執行大型壓縮、多程序壓測或 GPU trial。實際 GPU 吞吐、每卡峰值、NVLink 拓撲與跨程序命中加速比均為 **not run**；本分支沒有大型測速產物或資料集。

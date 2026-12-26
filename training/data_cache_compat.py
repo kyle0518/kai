@@ -1026,12 +1026,12 @@ def before_multi_dataset_validation_pre_merge(current):
 # may bridge. Never rewrite backend selections, batching, sampler or data.
 INTEGRATED_EXECUTION = {
     'train.py': 'e1c676f8742eb6334824be50422b949bb857389b7833e5de95b850763a465691',
-    'update_stream.py': '346daad3db2c5cc69b41ed5719023d5e06c7df76cdc0199677ccf238e104420a',
+    'update_stream.py': '7619cb6ff6dbdd438b410a74624ef3a814c14d1b884f3fe5bf7ccc14e1d9d3f2',
     'prefetch.py': 'ef8f6cc25eec86d76e553387371c80d6f983339ab98954b96df4fd39ebfa306f',
     'plan_storage.py': '8ebaba4acdd0f532a1cde2da2e5c9be30e2aa7290f2ecf8ed996397c60994722',
     'variable.py': '8f5a8db00aefc2c4f555cf2105bf6edeb69c4f75a1c6863161cfc4d04dbe3f2a',
     'token_batching.py': '932549b7add76ea51de1e0ffad37a78d71d76d96070b073b4ae96fb7c1a9598d',
-    'execution.py': '104b9afdbc9cded9c5be2671a277d5a44afed8a08f919c3760db4617ca199da5',
+    'execution.py': 'be825fc8dbe4fe328f730b6973d7d34d8fd778f37750b59ecdaf7e5906d3698b',
     'varlen.py': '33a00567d0c14beab6fcf36a4cdb7f9a599a8a2d01f16220f2e7bdd16e26d76c',
     'varlen_gdn.py': '1cc04e5f3e58ae9a904df642ea0e40bb25bb58dbe05f43313cb94929511e3be0',
     'varlen_attention.py': '459bada95c61b68b82677dfd0566be1392fa29a8a6ba99240093dd2e87219ca2',

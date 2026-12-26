@@ -210,7 +210,8 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
                 name = bounded_detail(current['name']) if current else None
                 which = 'measurement' if measuring else 'startup/warm-up'
                 seconds = timeout if measuring else startup_timeout
-                message = f'Exceeded the {seconds:g}s {which} limit.'
+                message = ('Total time budget exhausted.' if deadline == end_by else
+                           f'Exceeded the {seconds:g}s {which} limit.')
                 if name:
                     message += f' Last reported stage: {name}.'
                 return None, dict(failed_trial('timeout', message, output),
@@ -289,6 +290,8 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
         if worker.returncode == 0 and line.startswith(MARKER):
             try:
                 result = json.loads(line[len(MARKER):])
+                if payload.get('probe_kind') and result.get('status') == 'fallback':
+                    return result
                 if all(math.isfinite(t) and t > 0 for t in result['step_seconds']) and len(result['step_seconds']) == payload.get('samples', SAMPLES):
                     rate = result['tokens_per_step'] / statistics.median(result['step_seconds'])
                     if rate > 0 and math.isfinite(rate):
@@ -365,7 +368,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             block_attnres=payload.get('block_attnres', False),
             loop_lora_rank=payload.get('loop_lora_rank'),
             loop_lora=payload.get('loop_lora', False), loop_layers=payload.get('loop_layers'))
-    args = SimpleNamespace(stage=payload['stage'], model=payload['model'], revision=None, device=target,
+    args = SimpleNamespace(stage=payload['stage'], model=payload['model'], revision=payload.get('revision'), device=target,
                            method='full', architecture_config=settings,
                            loop_layers=payload.get('loop_layers'),
                            attention_backend='sdpa', split_model=mode == 'split', fsdp2=is_fsdp,
@@ -380,6 +383,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     def random_backbone(*_, dtype, attention_backend, **__):
         # The real trainer's FP32 master layout, checkpointing and GDN routing are
         # used below; only the weights and inputs are synthetic.
+        if payload.get('verify'):
+            torch.manual_seed(319)  # Keep probe RNG consumption out of the initial weights.
         model = random_model(config, dtype, attention_backend)
         if depth := payload.get('mtp_depth'):
             # Synthetic trials never open original model or MTP weights.
@@ -421,6 +426,10 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             examples, fallback, lookup = trial_workload.materialize(
                 spec, rank, config.vocab_size, ple=bool(requested_ple))
             tokens = spec['supervised_tokens']
+            local_tokens = sum(train.token_count(batch) for batch in examples)
+            actual = sum(group.numbers(local_tokens, device)) if group else local_tokens
+            if actual != tokens:
+                raise ValueError('Materialized trial supervision differs from the planned token count')
         else:
             lookup = [example(i) for i in range(total)] if requested_ple else None
             examples = [example(i) for i in range(rank, total, world)]
@@ -436,6 +445,12 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         with patch.object(qwen, 'load_model', random_backbone):
             model = train.create_model(args, dtype, device, hw)
         execution.configure(model, args, dtype, device, hw, group=group)
+        kind = payload.get('probe_kind')
+        if kind and hw['varlen'][kind]['backend'] != 'native':
+            if not rank:
+                print(MARKER + json.dumps(dict(status='fallback', varlen=hw['varlen'],
+                                               error=hw['varlen'][kind]['reason'])), flush=True)
+            return
         phase('Setting up the optimizer and GPU layout')
         args.mtp = bool(payload.get('mtp_depth'))
         mp_pipeline.configure(model, args, hw)
@@ -506,7 +521,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             if group:
                 peaks = group.numbers(peaks[0], device)
         if group is None or group.rank == 0:
-            phase('Collecting trial results', completed=WARMUP + SAMPLES)
+            phase('Collecting trial results', completed=WARMUP + samples)
             if hit:
                 times, peaks = hit['step_seconds'], hit['measured_peak_bytes']
             elif handle:
@@ -516,6 +531,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 step_seconds=times, tokens_per_step=tokens, supervised_tokens=tokens,
                 effective_tokens=effective, effective_tokens_per_second=effective / statistics.median(times),
                 measured_peak_bytes=peaks, cache=cache_status, setup_seconds=setup_elapsed,
+                gdn_dispatch=[r['backend'] for r in hw.get('gdn_kernel_dispatch', ())],
                 warmup_seconds=warmup_elapsed, varlen=hw.get('varlen'), **checks)), flush=True)
 
 

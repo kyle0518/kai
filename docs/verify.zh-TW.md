@@ -1,0 +1,44 @@
+# 用 kai verify 做限時消融實驗
+
+在目標 GPU 執行下列命令。預設把初始化、編譯、暖機、測量和複測合計限制在 300 秒內。程序結束與釋放資源可能再花幾秒。終端直接列出每組結果，選填 `--json 新檔名` 可保存逐步時間。
+
+```bash
+./.venv/bin/python kai verify
+```
+
+預設為 CPT、Qwen3.5-0.8B、Adafactor、最長 512、每次更新 4 個混合長度樣本。自動模式會在所選卡都支援時用 BF16，其他情況用 FP32。關閉 TF32。能看見兩張以上 GPU 時會比較單卡與雙卡 DDP。用 `--parallelism single` 限制為單卡，用 `--nproc N` 指定 DDP 卡數並設定 `--examples` 至少為卡數的兩倍。
+
+## 實際測量範圍
+
+各組在獨立程序使用同一份模型設定、固定種子的隨機權重和 token ID，執行完整的 forward、backward、梯度裁剪和 optimizer step。相同樣本在各組保有相同的 ID、長度及監督範圍。多卡固定全域工作量，計時採最慢 rank。每組暖機一步，再以五次更新的中位數算每秒監督 token，也顯示有效 token/s 與每卡 PyTorch 配置的顯存峰值。表格的顯存節省比例比較各組最高的單卡峰值。
+
+| 實驗 | 對照組 | 變更 |
+| --- | --- | --- |
+| standard | 基準 | 一般交叉熵，固定每批兩筆 |
+| chunked | standard | 分塊交叉熵，預設每塊 256 |
+| ddp | chunked | 將相同的微批次分給多張卡 |
+| bfd-padded | chunked | 依 token 預算重組樣本，仍補齊長度 |
+| padding-free | bfd-padded | 保留相同分組，移除 padding，依樣本分段運算 |
+| fused | standard 或 chunked | 選填 `--fused` 測試 Liger |
+| attention、gdn | padding-free | 每次只換一種原生核心 |
+| both | attention | 原生 attention 上再加原生 GDN |
+
+如果分組相同就沿用先前對照組。標準 CE 記憶體不足時，可完成的 chunked 會成為新基準，兩者間沒有可報告的加速比。缺少原生核心時顯示 FALLBACK 或 SKIP。時間用完、啟動逾時或 OOM 都會保留先前測量，不能當成勝出或落敗。
+
+## 如何判讀
+
+- 首次更新核對監督和有效 token 數、loss、裁剪前完整梯度範數，以及裁剪後每個參數最多 16 點的梯度抽樣。FP32 的 loss 絕對誤差上限為 0.0001，梯度相對誤差上限為 0.001。混合精度容許值分別為 0.03 和 0.08。MISMATCH 會讓指令失敗。
+- FASTER 或 SLOWER 要求速度變化超過 5% 和兩倍相對中位數絕對偏差，且至少八成對應步驟同方向超過 2%。偏差超過 10% 標 NOISY。差異小標 SIMILAR，證據不足標 INCONCLUSIVE。
+- 有時間時，將最快的候選與原對照組換順序再跑一次。兩次都達門檻才標 CONFIRMED。這是短測的重現性指標。沒有完整的正確對照，或出現數值錯誤，會回傳非零狀態。退出碼 0 僅代表至少有一組可比且未發現錯誤。
+- 此工具用來檢查指定形狀下的訓練效率與初步數值一致性。不能推論長跑收斂、最終品質、資料讀取、驗證或存檔開銷。可搭配 `kai train` 的 `--profile summary` 檢查實際瓶頸。
+
+## 帶入目標工作負載
+
+```bash
+./.venv/bin/python kai verify sft --model Qwen/Qwen3.5-2B \
+  --data data/sft --max-length 2048 --budget-seconds 300 --json sft-verify.json
+```
+
+`--data` 只從 train.jsonl 前 64 個樣本或 CPT 視窗抽樣長度與監督量。若要求超過 64 個樣本，讀取上限會跟著增加。需有相符 tokenizer，資料完整性請另用 prepare 檢查。此取樣可能受資料排序影響。可用 `--examples`、`--max-length`、`--chunk-size` 和 `--token-budget` 調整工作量。預算有限時優先降低長度或樣本數，保留至少五步測量。
+
+正式選型可用 `kai plan cpt --goal throughput`，搭配真實資料目錄、視窗與預算。Plan 另有 `--benchmark-cache DIR`，會在實機暖機與相容性檢查通過後才重用計時。`kai verify` 每次都實測。

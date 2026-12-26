@@ -1,11 +1,6 @@
 # 有界 CPU 資料預取管線
 
-分支：`feat/data-prefetch`
-基線：`82cd35b19176cd1f757389f1a16916199d057ec1`（本機已提交 `main`）
-
-## 範圍與邊界
-
-本分支新增可直接使用的 CPU prefetch 核心、回歸測試、A/B 測速與訓練整合示範，**不修改**共享的 `training/train.py`、CLI、`EpochPlan` 分箱/分配演算法、`distributed.backward`、`data_cache_compat.py` 或既有來源雜湊。
+`kai train` 支援 `--prefetch-depth 0..8` 與 `--prefetch-mib N`，預設為同步讀取與 256 MiB 的佇列預算。先使用 `--profile summary` 觀察資料等待時間，再決定是否開啟預取。
 
 - `depth=0` 是同步基準，不建立執行緒。
 - `depth=1/2` 使用一個背景執行緒，有界、保序、可取消。
@@ -91,37 +86,15 @@ with Prefetcher(requests, fetch_one_group, depth=2, max_bytes=64 << 20) as prefe
 
 ## `training/train.py` 整合簽章
 
-整合者應在取樣區段（目前約 `training/train.py:1541-1599`）接入下列流程；本分支示範檔為 `evaluation/demo_prefetch_training.py`。
+`training/update_stream.py` 每次最多準備 64 組請求。背景執行緒只讀本 rank 的資料與空尾批次需要的樣本。SQLite 使用獨立唯讀連線。CPT 暫存檔由同一個執行緒依序讀取，避免多個讀取者同時改動檔案游標。
 
-1. **預設同步**：新增獨立 CLI 參數，例如 `--data-prefetch-depth`（預設 0）與 `--data-prefetch-max-bytes`。GPU prefetch 尚未存在，不得藉由 CPU 開關隱含啟用。
-2. **每 epoch 一個有限 request tuple**：
-   - token-planned 單程序：使用 `plan.group_bins(group_index)`；
-   - token-planned 多 rank：使用 `plan.rank_bins(group_index, rank)`，只把該 rank 的 bins 放進 request；
-   - 為短尾補 `None`，讓所有 rank 的 backward 次數一致；
-   - `fallback_indices=plan.bins[0]` 只作 metadata；主執行緒僅在確實有 dummy 時呼叫 `token_batching.fallback_batch`。
-3. **legacy fixed rows**：保留 `batches(...)` 的固定切片與 rank shard；空尾批使用 `()`，不可改為 `None`。
-4. **background fetch**：只呼叫 `token_batching.materialize_group`（或等價的 rank-local reader）。不可使用全域 RNG、optimizer、distributed collective、training cursor、validation 或 checkpoint。
-5. **主執行緒**：保留 `group.numbers`、global supervised-token denominator、fallback materialization、`update()`、LR/MTP schedule、collective 與 attempt 更新。
-6. **暫停／例外／early stop**：離開 prefetch context 後才保存或返回；resume 由 `attempt` 與重新建立的 epoch plan 重建 request。
-7. **reader thread safety**：`Corpus` 的 shared seek/read cursor 與 `CachedSplit` 的預設 SQLite connection 沒有背景執行緒安全保證。整合時必須使用序列化 reader、每執行緒獨立 reader 或經 review 的連線策略；本分支沒有改寫 reader。
-
-建議 signature 新增欄位（僅在啟用時記錄，避免改變既有 depth-0 checkpoint）：
-
-```python
-signature['data_prefetch'] = {
-    'schema': 1,
-    'depth': args.data_prefetch_depth,
-    'max_bytes': args.data_prefetch_max_bytes,
-    'device': 'cpu',
-}
-signature['source_sha256']['prefetch.py'] = prepare_sft.file_hash(Path(prefetch.__file__))
-```
-
-`training/data_cache_compat.py` 由整合者統一處理：由於 `train.py` 與 signature 會改變，必須新增 exact reviewed migration，或明確要求新舊 signature 匹配。不可把 depth 0 與 depth 1/2、CPU 與未驗證 GPU 路徑靜態等價化。
+訓練主執行緒處理跨 rank 錯誤、全域監督 token 數、學習率、MTP 排程與更新。未消費的佇列不影響 checkpoint，續跑由原始 attempt 和 epoch plan 重建請求。`update_stream.py` 及 `prefetch.py` 都納入來源簽章。
 
 ## `distributed.backward` 不變契約
 
-本分支沒有修改 `training/distributed.py:119-163`。整合時必須保留：
+分散式更新保留下列契約。
+
+
 
 - token-planned dummy 為 `None`，legacy dummy 為 `[]`；
 - dummy 使用真實 deterministic fallback，但 `scale = 0.0`；

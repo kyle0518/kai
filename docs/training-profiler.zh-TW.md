@@ -1,12 +1,10 @@
 # 訓練步驟效能分析器（Step Profiler）
 
-分支：`feat/training-profiler`
-
-基線：`82cd35b19176cd1f757389f1a16916199d057ec1`（本地已提交的 `main`）
+`kai train` 支援 `--profile summary` 和 `--profile trace`。用 `--profile-interval N` 每 N 次嘗試取樣，預設為 10。
 
 `training/step_profiler.py` 提供低負擔、可關閉、有界的訓練步驟計時。日常模式只保留數值摘要；`trace` 必須明確啟用，且只在選定的少量步驟執行。預設為 `off`，不會建立 CUDA event、收集 tensor、註冊 hook、同步裝置或發起 collective。
 
-本分支**沒有修改共用訓練迴圈、CLI、Plan 或相容性檢查**。`evaluation/bench_step_profiler.py` 是可直接執行的真實更新整合示範；下方列出整合者應接入的呼叫位置與來源雜湊影響。
+`training/update_stream.py` 管理取樣週期與結束摘要。`evaluation/bench_step_profiler.py` 提供獨立測速。
 
 ## 快速重現
 
@@ -145,13 +143,7 @@ CUDA event 使用非阻塞 `query()`，只有兩個 event 都 ready 才讀 `elap
 
 ## 來源雜湊與相容性
 
-本分支只新增獨立模組、測試、示範／benchmark 與文件，因此沒有改動既有 resume signature。整合者接入共用訓練迴圈時：
-
-- 必須將 `training/step_profiler.py` 加入 `signature['source_sha256']`，否則 resume 不會綁定 profiler 實作。
-- `training/train.py` 本來就會被簽章；任何插樁編輯都會改變其 hash。
-- 若也修改 `training/distributed.py`、`training/mp_pipeline.py`、`kai_model/projection.py` 或 `training/variable.py`，需將實際被執行且影響行為的路徑納入簽章；`mp_pipeline.py` 目前僅在 MP 路徑加入。
-- 既有 hash 可能同時影響 `training/data_cache.py` 的 cache identity。舊 resume／artifact 必須在 `training/data_cache_compat.py` 使用精確、可審核的 old/new hash bridge；不得放寬成通用 tolerance，也不得跳過相容性檢查。
-- CLI 開關、Plan 決策與預設訓練行為由整合者統一接入；本分支不新增訓練 CLI 參數。
+續訓簽章記錄 `train.py` 與 `update_stream.py` 的來源雜湊。調整取樣頻率不會移動訓練游標。
 
 ## 效能目標與判讀
 

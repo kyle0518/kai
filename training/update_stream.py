@@ -1,5 +1,5 @@
 """Bounded, ordered CPU reads. Only the training loop owns the attempt cursor."""
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from itertools import islice
 
@@ -21,7 +21,8 @@ def requests(prepared, *, start, epoch, plan, rank, world, batch_size, max_lengt
             bins = plan.rank_bins(index, rank)
             reserve = sum(plan.bin_tokens(b) for b in bins)
         local = tuple(i for batch in bins for i in batch)
-        request = PrefetchRequest(epoch, index, rank, local, tuple(bins),
+        fallback = (indices[0],) if plan is None and world > 1 and not all(bins) else ()
+        request = PrefetchRequest(epoch, index, rank, local, tuple(bins), fallback_indices=fallback,
                                   reserve_bytes=8192 + reserve * 256)
         yield indices, request
 
@@ -55,33 +56,68 @@ def updates(prepared, dataset, *, args, epoch, start, plan, group, device):
     source = requests(prepared, start=start, epoch=epoch, plan=plan, rank=rank,
                       world=world, batch_size=args.batch_size, max_length=args.max_length)
 
+    with prefetch_reader(dataset, group, device) as reader:
+        yield from queued_updates(source, reader, depth, args.prefetch_mib, plan, group, device)
+
+
+@contextmanager
+def prefetch_reader(dataset, group, device):
+    from .data_cache import CachedSplit
+
+    if not isinstance(dataset, CachedSplit):
+        yield dataset
+        return
+    # SQLite's original connection belongs to the training thread. Each queue
+    # window owns the reader exclusively until close() joins its worker.
+    from pathlib import Path
+    import sqlite3
+
+    db = error = None
+    try:
+        file = dataset.db.execute('PRAGMA database_list').fetchone()[2]
+        uri = Path(file).resolve().as_uri() + '?mode=ro&immutable=1'
+        db = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        query = 'SELECT key,stats FROM metadata'
+        if db.execute(query).fetchone() != dataset.db.execute(query).fetchone():
+            raise ValueError('The token cache changed before prefetch began')
+    except Exception as exc:
+        error = exc
+    with closing(db) if db else nullcontext():
+        coordinate_prefetch_error(error, group=group, device=device)
+        stats = dataset.rows, dataset.supervised, dataset.longest
+        yield CachedSplit(db, dataset.name, stats, dataset.kind)
+
+
+def queued_updates(source, dataset, depth, mib, plan, group, device):
+    world = group.size if group else 1
+
     def fetch(req):
+        # The CPT scratch file has a shared seek cursor. Keep all reads,
+        # including zero-weight distributed tails, on the same worker.
         if plan is not None:
-            return token_batching.materialize(dataset, req.batches, packing=plan.packing)
+            rows = token_batching.materialize(dataset, req.batches, packing=plan.packing)
+            if group:
+                count = max(len(plan.rank_bins(req.group, r)) for r in range(world))
+                if len(rows) < count:
+                    rows.extend([None] * (count - len(rows)))
+                    return rows, token_batching.fallback_batch(plan, dataset)
+            return rows, None
         if group:
-            return [[dataset[i] for i in batch] for batch in req.batches]
-        return [dataset[i] for i in req.indices]
+            fallback = dataset[req.fallback_indices[0]] if req.fallback_indices else None
+            return [[dataset[i] for i in batch] for batch in req.batches], fallback
+        return [dataset[i] for i in req.indices], None
 
     # Prefetcher snapshots its request list. Bound that list independently of
     # epoch size. The caller consumes one lazy read after checking its deadline.
     while window := list(islice(source, 64)):
         queue = Prefetcher((r for _, r in window), fetch, depth=depth,
-                            max_bytes=args.prefetch_mib << 20)
+                            max_bytes=mib << 20)
         try:
             for indices, req in window:
-                def read(req=req, indices=indices):
+                def read():
                     error = None
                     try:
-                        rows = queue.take().value
-                        fallback = None
-                        if group:
-                            if plan is None:
-                                fallback = dataset[indices[0]]
-                            else:
-                                count = max(len(plan.rank_bins(req.group, r)) for r in range(world))
-                                if len(rows) < count:
-                                    rows.extend([None] * (count - len(rows)))
-                                    fallback = token_batching.fallback_batch(plan, dataset)
+                        rows, fallback = queue.take().value
                     except Exception as exc:
                         error = exc
                     coordinate_prefetch_error(error, group=group, device=device)
