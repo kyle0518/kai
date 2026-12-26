@@ -387,7 +387,7 @@ class CacheTests(unittest.TestCase):
             'train.py': compat.MULTI_DATASET_VALIDATION['train.py'][1],
             'validation_sampling.py': compat.MULTI_DATASET_VALIDATION['validation_sampling.py'][1],
             'variable.py': file_hash(root / 'training/variable.py'),
-            'token_batching.py': file_hash(root / 'training/token_batching.py'),
+            'token_batching.py': compat.LENGTH_BUCKETS['token_batching.py'][0],  # pre-engine checkpoint
             'plan_storage.py': file_hash(root / 'training/plan_storage.py'),
             'varlen.py': file_hash(root / 'kai_model/varlen.py'),
         }

@@ -2,7 +2,27 @@
 
 [首頁](../../README.zh-TW.md) · [English](variable-length.md) · **繁體中文**
 
-KAI 可把多個完整的 CPT 視窗或 SFT 對話打進一個沒有 padding 的 decoder 列。打包為**手動啟用**：未加 `--packing bfd` 時，保留舊版固定 `--batch-size` 路徑，每個樣本仍獨立隔離。只加 `--token-budget` 則使用依長度分桶的帶 padding token 批次。
+直接執行 `kai train` 時，未指定 token 預算會使用固定樣本數。指定 `--token-budget` 後，訓練器依完整 CPT 視窗或 SFT 對話的長度決定微批大小，各筆樣本彼此隔離。
+
+| 設定 | 分組方式 |
+| --- | --- |
+| `--packing bucket` 或新訓練只給預算 | 將相近長度排在一起。每批的列數乘以最大長度須在預算內，短於最長列一半的樣本另開一批。 |
+| `--packing bfd` | 用 Best-Fit Decreasing 填入完整序列，移除 padding。 |
+| `--packing off` 並給預算 | 保留舊版分組，先以 BFD 填入序列再補齊。補齊後可能超過預算。 |
+
+舊 checkpoint 續跑時可省略分組參數，KAI 會恢復原順序。新分桶政策會記錄 `grouping=length-v1`。
+
+## 以實際長度選擇配置
+
+```bash
+./kai plan cpt --goal throughput --data data/cpt
+./kai plan sft --goal throughput --data data/sft --token-budget 4096
+./kai verify --focus batching --examples 16 --max-length 128 --token-budget 640
+```
+
+當準備好的訓練資料可讀且未鎖定批次設定時，Plan 依長度分位抽樣，保留每筆樣本的監督長度。測速使用隨機權重和 token ID。先按顯存篩選 GPU 配置和 CE，每種 CE 測一個可行尺寸，再選至多兩種配置試其他分組。固定微批測 1 和 2 筆，變長資料也測長度分桶與 BFD。自動 token 預算為 `max_length - 1`。若給定 `--token-budget`，則只比較兩種 token 分組。指定 `--packing` 可鎖定分組。沒有準備好的資料或停用測速時，Plan 不會自行開啟打包。
+
+每組測速都用相同的樣本和監督量。終端列出微批平均序列數、padding 比例與實際後端。同一配置的分段核心若達到全場最快吞吐量的 95%，Plan 會優先選擇依賴較少的實測路徑。短測結果只適用於當次資料分布、硬體和精度。自動採用 token 分組時，Plan 會依樣本估算梯度累積次數，每次更新的實際樣本數會變動。需要固定每步樣本數時，請用 `--global-batch-size`。
 
 ## 使用方式
 
@@ -20,7 +40,7 @@ KAI 可把多個完整的 CPT 視窗或 SFT 對話打進一個沒有 padding 的
   --gradient-accumulation 8 --no-packing-shuffle
 ```
 
-`bfd` 必須搭配 `--token-budget`。預算計算的是 **decoder 輸入 token**（`prompt + target - 1`），不是詞表投影次數或監督 token 數。全域預算會除以資料平行程序數與梯度累積數，有效預算最低為 1。訓練器自動決定每個微批的樣本數；token 規劃的微批不再由 `--batch-size` 切片。
+`bucket` 與 `bfd` 必須搭配 `--token-budget`。預算計算的是 **decoder 輸入 token**（`prompt + target - 1`），不是詞表投影次數或監督 token 數。全域預算會除以資料平行程序數與梯度累積數，有效預算最低為 1。訓練器自動決定每個微批的樣本數；token 規劃的微批不再由 `--batch-size` 切片。
 
 打包支援單卡、DDP、FSDP2 與串行模型平行；不支援 `--mp-pipeline`，規劃器也不會自動選出該配置。
 
@@ -42,9 +62,9 @@ KAI 可把多個完整的 CPT 視窗或 SFT 對話打進一個沒有 padding 的
 ## 確定性規劃
 
 1. 只讀取樣本長度與監督長度中繼資料。
-2. 在 decoder-token 預算下做 Best-Fit Decreasing。超預算樣本單獨成完整 bin，不截斷。
+2. 依所選政策分桶或打包。超預算樣本單獨成完整 bin，不截斷。
 3. 可依執行 seed 打亂樣本與完成的 bin；每輪使用新的確定性 seed 並重新打包。
-4. 把完整微批組成 optimizer 更新。DDP／FSDP2 先讓各 rank 的微批數相同，再最小化 `valid_tokens + supervised_tokens`，最後以兩類 token 數打破平手。
+4. 把完整微批組成 optimizer 更新。DDP／FSDP2 先讓各 rank 的微批數相同，再最小化 `physical_tokens + supervised_tokens` (bucket) / `valid_tokens + supervised_tokens` (BFD)，最後以兩類 token 數打破平手。
 5. 只讀取目前 rank 所需 bin 的資料列。
 
 政策、seed、有效／原始預算、來源雜湊與 packed 能力記錄都會存入 run 簽章。續訓省略 batching 旗標時會繼承原政策；政策改變則拒絕續跑。跳過異常批次時仍沿用同一確定性資料游標，不套用 optimizer 更新。

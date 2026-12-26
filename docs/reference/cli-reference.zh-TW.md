@@ -46,7 +46,7 @@ Plan 與訓練支援 `--varlen-attention`、`--varlen-gdn`，可選 `auto`、`na
 | `--loss-backend` / `--logit-chunk-size` | `auto` | `throughput` 比較 standard 和 chunked。可指定後端或分塊大小來限縮範圍。 |
 | `--compare-fused` | 關閉 | 搭配 `--goal throughput`，在已安裝選用相依套件時把 Liger fused CE 加入合成短測；建議的訓練指令會帶入實測勝出的設定。 |
 | `--batch-size N` | 每卡 `1` 筆 | 每張卡每批處理的樣本數。 |
-| `--packing {off,bfd}` | 關閉 | 手動啟用 Best-Fit Decreasing 序列打包；`bfd` 需搭配 `--token-budget`。只給 budget 不開 `bfd` 時，規劃帶 padding 的 token 批次。 |
+| `--packing {off,bucket,bfd}` | 自動 | 有準備好的資料時，throughput 可實測分桶和無 padding 打包。`bucket` 與 `bfd` 需搭配 `--token-budget`。[分組規則](variable-length.zh-TW.md) |
 | `--token-budget N` | 不設定 | 設定每個微批的 decoder token 預算，自動決定樣本數。 |
 | `--token-budget-scope {rank,global}` | `rank` | `global` 會把預算除以資料平行 rank 數與梯度累積數。 |
 | `--packing-shuffle` / `--no-packing-shuffle` | 開啟 | 控制每輪依 seed 重新打包與打亂批次順序。 |
@@ -91,7 +91,7 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--logit-chunk-size N` | `auto` | 每次投影最多 256 個受監督位置，啟用 MTP 時為 128。只適用於 `auto` 或 `chunked`。 |
 | `--attention-backend` | `auto`（CUDA 用 SDPA） | 用 `--attention-backend eager` 切回一般實作；DeltaNet 會檢查[CUDA 核心](../attention.zh-TW.md#delta-net)是否可用。 |
 | `--batch-size` | 每卡 `1` 筆 | `--batch-size 2` 每卡一次處理兩筆。 |
-| `--packing {off,bfd}` | 關閉 | 手動啟用 Best-Fit Decreasing 序列打包；CPT／SFT 預設隔離樣本，`bfd` 需搭配 `--token-budget`。 |
+| `--packing {off,bucket,bfd}` | 自動 | 新訓練只給 token 預算時採用分桶。`bucket` 與 `bfd` 需搭配 `--token-budget`。[分組規則](variable-length.zh-TW.md) |
 | `--token-budget N` | 不設定 | 依 decoder token 長度決定每個微批的樣本數；未開 `bfd` 時使用帶 padding 的 token 批次。 |
 | `--token-budget-scope {rank,global}` | `rank` | `global` 把預算視為一次 optimizer 更新，再除以資料平行 rank 數與梯度累積數。 |
 | `--packing-shuffle` / `--no-packing-shuffle` | 開啟 | 控制每輪依 seed 重新打包與打亂批次順序；續跑省略時沿用已記錄的政策。 |

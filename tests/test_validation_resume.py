@@ -125,7 +125,7 @@ class ValidationResumeTests(unittest.TestCase):
         packing_sources = {
             **base_sources,
             'variable.py': prepare_sft.file_hash(root / 'training/variable.py'),
-            'token_batching.py': prepare_sft.file_hash(root / 'training/token_batching.py'),
+            'token_batching.py': compat.LENGTH_BUCKETS['token_batching.py'][0],  # pre-engine checkpoint
             'plan_storage.py': prepare_sft.file_hash(root / 'training/plan_storage.py'),
             'varlen.py': prepare_sft.file_hash(root / 'kai_model/varlen.py'),
         }

@@ -2,7 +2,27 @@
 
 [Home](../../README.md) · **English** · [繁體中文](variable-length.zh-TW.md)
 
-KAI can pack multiple complete CPT windows or SFT conversations into one padding-free decoder row. Packing is **opt-in**: without `--packing bfd`, the trainer keeps the legacy fixed-`--batch-size` path and every example remains isolated. `--token-budget` without packing enables length-bucketed, padded token batches.
+Without a token budget, direct training uses fixed-size batches. With a budget, the trainer groups complete CPT windows or SFT conversations and keeps samples isolated.
+
+| Setting | Grouping |
+| --- | --- |
+| `--packing bucket` or a budget alone on a fresh run | Group similar lengths. Rows times the longest decoder length must fit the budget. A row shorter than half the longest starts a new batch. |
+| `--packing bfd` | Pack complete sequences with Best-Fit Decreasing and remove padding. |
+| `--packing off` with a budget | Retain legacy padded BFD. Padding can expand the physical rectangle beyond the budget. |
+
+Omit batching flags on resume to restore the original ordering. New length buckets record `grouping=length-v1`.
+
+## Choosing a configuration with prepared lengths
+
+```bash
+./kai plan cpt --goal throughput --data data/cpt
+./kai plan sft --goal throughput --data data/sft --token-budget 4096
+./kai verify --focus batching --examples 16 --max-length 128 --token-budget 640
+```
+
+With prepared data and unpinned batching settings, throughput planning samples actual length quantiles and retains each example's supervision length. Trials use random weights and token IDs. Plan screens GPU layouts and CE families for memory, times one fitting size per family, then tries alternative batches on up to two shortlisted layouts. Fixed microbatches use one or two examples. Variable lengths also qualify for buckets and BFD with an automatic budget of `max_length - 1`. A supplied token budget limits the search to token batching. Set `--packing` to pin the grouping. Plan never automatically enables packing without prepared data or when benchmarking is disabled.
+
+Trials compare the same rows and supervision. The table shows sequences per microbatch, padding and actual kernels. For otherwise identical setups, Plan favors a measured segmented path within 5% of the fastest throughput. Results depend on the length distribution, hardware and precision. When Plan introduces token batching it estimates accumulation from the sample. Actual examples per update vary. Pin `--global-batch-size` for a fixed example count.
 
 ## Usage
 
@@ -20,7 +40,7 @@ KAI can pack multiple complete CPT windows or SFT conversations into one padding
   --gradient-accumulation 8 --no-packing-shuffle
 ```
 
-`bfd` requires `--token-budget`. The budget counts **decoder-input tokens** (`prompt + target - 1`), not vocabulary-projections or supervised tokens. A global budget is divided by the data-parallel world size and gradient accumulation, with a minimum effective budget of one token. The trainer chooses each microbatch's example count automatically; `--batch-size` is not used to slice token-planned microbatches.
+Both `bucket` and `bfd` require `--token-budget`. The budget counts **decoder-input tokens** (`prompt + target - 1`), not vocabulary-projections or supervised tokens. A global budget is divided by the data-parallel world size and gradient accumulation, with a minimum effective budget of one token. The trainer chooses each microbatch's example count automatically; `--batch-size` is not used to slice token-planned microbatches.
 
 Packing supports one GPU, DDP, FSDP2, and serial model parallelism. It is rejected with `--mp-pipeline`, including automatic planner selection of that layout.
 
@@ -42,9 +62,9 @@ Packing supports one GPU, DDP, FSDP2, and serial model parallelism. It is reject
 ## Deterministic planning
 
 1. Read only example-length and supervised-length metadata.
-2. Apply Best-Fit Decreasing under the decoder-token budget. An over-budget example becomes a complete singleton bin; it is never truncated.
+2. Apply the chosen grouping policy under the decoder-token budget. An over-budget example becomes a complete singleton bin; it is never truncated.
 3. Optionally shuffle examples and finished bins with the run seed. Each epoch uses a new deterministic seed and repacks the split.
-4. Group complete microbatches into optimizer updates. DDP/FSDP2 ranks first receive equal microbatch counts, then minimize `valid_tokens + supervised_tokens`, with valid/supervised counts as tie-breakers.
+4. Group complete microbatches into optimizer updates. DDP/FSDP2 ranks first receive equal microbatch counts, then minimize `physical_tokens + supervised_tokens` (bucket) / `valid_tokens + supervised_tokens` (BFD), with valid/supervised counts as tie-breakers.
 5. Materialize only the rows in the current rank's bins.
 
 The policy, seed, effective/requested budgets, source hashes, and packed capability record are saved in the run signature. Resume inherits omitted batching flags and rejects a changed policy. Bad-batch skipping advances the same deterministic data cursor without applying an optimizer update.

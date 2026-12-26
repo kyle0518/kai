@@ -118,14 +118,18 @@ def shapes(args, revision):
     return result
 
 
-def spec_for(rows, world, packed, budget, prepared, *, grouped=False):
+def spec_for(rows, world, packed, budget, prepared, *, grouped=False, bucket=False):
+    from .token_batching import length_buckets
     from .variable import pack_indices
 
-    groups = (pack_indices([n - 1 for _, n, _ in rows], budget) if packed or grouped else
-              [list(range(i, min(i+2, len(rows)))) for i in range(0, len(rows), 2)])
+    if packed or grouped or bucket:
+        group = length_buckets if bucket else pack_indices
+        groups = group([n - 1 for _, n, _ in rows], budget)
+    else:
+        groups = [list(range(i, min(i+2, len(rows)))) for i in range(0, len(rows), 2)]
     batches = [[rows[i] for i in batch] for batch in groups]
     return dict(kind='prepared-lengths' if prepared else 'ragged-synthetic',
-                packing='bfd' if packed else 'off', token_budget=budget if packed or grouped else None,
+                packing='bfd' if packed else 'off', token_budget=budget if packed or grouped or bucket else None,
                 ranks=[batches[i::world] for i in range(world)], examples=len(rows),
                 effective_tokens=sum(n - 1 for _, n, _ in rows), supervised_tokens=sum(t for _, _, t in rows))
 
@@ -244,7 +248,7 @@ def _run(args, torch, snapshot_path):
         print(f'GDN probe budget {probe_seconds:g}s | fallback before the first measurement only', flush=True)
     chunk = dict(backend='chunked', chunk_size=args.chunk_size)
     standard = dict(backend='standard')
-    baseline_name = 'chunked' if focus == 'packing' else 'standard'
+    baseline_name = 'chunked' if focus in ('packing', 'batching') else 'standard'
     baseline_key = 'vs_' + baseline_name
     results = {}
     costs = []
@@ -278,7 +282,7 @@ def _run(args, torch, snapshot_path):
             return end_by
         return end_by - 1.05 * sum(map(cost, pair))
 
-    def trial(name, control, *, policy=chunk, world=1, grouped=False, packed=False,
+    def trial(name, control, *, policy=chunk, world=1, grouped=False, packed=False, bucket=False,
               attention='segmented', gdn='segmented', repeat=False):
         nonlocal gdn_mode, reuse_snapshot
         if control and control not in results:
@@ -297,10 +301,10 @@ def _run(args, torch, snapshot_path):
         layout = SimpleNamespace(mode=mode, cards=indices[:world])
         visible = '' if cpu else plan_training.selected_visibility(
             tuple(indices[:world]), count, os.environ.get('CUDA_VISIBLE_DEVICES'))
-        spec = spec_for(rows, world, packed, budget, bool(args.data), grouped=grouped)
+        spec = spec_for(rows, world, packed, budget, bool(args.data), grouped=grouped, bucket=bucket)
         # A reverse trial intentionally has the same groups as its first run.
         # Reuse identical groups only across distinct first-pass policies.
-        if grouped and not packed and not repeat:
+        if (grouped or bucket) and not packed and not repeat:
             prior = controls[control]
             if spec['ranks'] == prior['ranks']:
                 results[name] = results[control]
@@ -314,7 +318,7 @@ def _run(args, torch, snapshot_path):
             if remaining < estimate:
                 return skip(name, f'padded run estimate {estimate:.1f}s exceeds {remaining:.1f}s available')
         if not repeat:
-            recipes[name] = dict(policy=policy, world=world, grouped=grouped, packed=packed,
+            recipes[name] = dict(policy=policy, world=world, grouped=grouped, packed=packed, bucket=bucket,
                                  attention=attention, gdn=gdn)
         payload = dict(stage=args.stage, model=args.model, revision=revision, config=config, architecture='dense',
                        optimizer=args.optimizer, mode=mode, device=args.device, mixed_precision=precision,
@@ -332,6 +336,12 @@ def _run(args, torch, snapshot_path):
             payload['probe_kind'] = 'attention' if attention == 'auto' else 'gdn'
         reserved = f' | {end_by-deadline:.0f}s reserved for recheck' if deadline < end_by else ''
         print(f'{name:<20} vs {control or "base":<16} | {remaining:.0f}s available{reserved}', flush=True)
+        batches = sum(map(len, spec['ranks']))
+        physical = spec['effective_tokens'] if packed else padded_positions(spec)
+        padding = 1 - spec['effective_tokens'] / physical
+        if focus in ('batching', 'packing', 'packed-gdn'):
+            print(f'  {batches} microbatches | {len(rows)/batches:.2f} sequences/microbatch '
+                  f'| {physical} positions | padding {padding:.1%}', flush=True)
         started = perf_counter()
 
         events = []
@@ -349,6 +359,8 @@ def _run(args, torch, snapshot_path):
         if events:
             row['packed_events'] = events
         row.update(name=name, control=control, policy=policy, world=world, token_budget=spec['token_budget'],
+                   microbatches=batches, sequences_per_batch=len(rows)/batches, padding_ratio=padding,
+                   physical_positions=physical,
                    cuda_indices=[] if cpu else indices[:world],
                    elapsed_seconds=perf_counter()-started)
         if deadline < end_by and row['status'] == 'timeout':
@@ -429,7 +441,7 @@ def _run(args, torch, snapshot_path):
         trial('padding-free', None, packed=True)
         trial('gdn', 'padding-free', packed=True, gdn='auto')
     else:
-        if focus != 'packing':
+        if focus not in ('packing', 'batching'):
             trial('standard', None, policy=standard)
         trial('chunked', 'standard' if 'standard' in results else None)
     if len(worlds) > 1:
@@ -449,6 +461,10 @@ def _run(args, torch, snapshot_path):
         else:
             trial('fused', 'standard' if 'standard' in results else 'chunked',
                   policy=dict(backend='fused', liger_version=avail['version']))
+    if focus == 'batching':
+        trial('bucket', 'chunked', bucket=True)
+        trial('padding-free', 'chunked', packed=True)
+        trial('bfd-padded', 'chunked', grouped=True)
     if focus in ('all', 'packing'):
         trial('bfd-padded', 'chunked', grouped=True)
         trial('padding-free', 'bfd-padded', packed=True)
@@ -539,9 +555,9 @@ def main(argv=None):
     p.add_argument('--nproc', type=int)
     p.add_argument('--mixed-precision', choices=['auto', 'off', 'bf16', 'fp16'], default='auto')
     p.add_argument('--optimizer', choices=['adafactor', 'adamw', 'lion'], default='adafactor')
-    p.add_argument('--focus', choices=('all', 'ce', 'long-ce', 'packing', 'gdn', 'packed-gdn'), default='all',
+    p.add_argument('--focus', choices=('all', 'ce', 'long-ce', 'packing', 'batching', 'gdn', 'packed-gdn'), default='all',
                    help='ce includes DDP, long-ce uses one full sequence, packing prioritizes native kernels, '
-                        'gdn diagnoses startup, packed-gdn compares segmented and native training')
+                        'batching compares grouping policies, gdn diagnoses startup, packed-gdn compares GDN training')
     p.add_argument('--max-length', type=int, help='default 512, or 2048 for --focus long-ce')
     p.add_argument('--examples', type=int, help='default 4, fixed at 1 for --focus long-ce')
     p.add_argument('--token-budget', type=int)
@@ -567,13 +583,13 @@ def main(argv=None):
     if args.focus == 'gdn' and (args.data or args.token_budget is not None):
         p.error('--focus gdn only probes kernels and does not run training updates')
     long_ce = args.focus == 'long-ce'
-    if args.focus in ('long-ce', 'packing', 'gdn', 'packed-gdn'):
+    if args.focus in ('long-ce', 'packing', 'batching', 'gdn', 'packed-gdn'):
         if args.parallelism == 'ddp' or args.nproc is not None:
             p.error('DDP requires --focus all or --focus ce')
         args.parallelism = 'single'
     if long_ce and (args.data or args.examples not in (None, 1) or args.token_budget is not None):
         p.error('--focus long-ce uses one synthetic sequence with --max-length')
-    if (args.focus == 'packing' or gdn_focus) and args.fused:
+    if (args.focus in ('packing', 'batching') or gdn_focus) and args.fused:
         p.error('--fused requires a CE comparison')
     if args.max_length is None:
         args.max_length = 2048 if long_ce else 512

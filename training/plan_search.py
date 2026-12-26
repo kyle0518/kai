@@ -92,7 +92,7 @@ def representatives(candidates, selected, goal):
                 continue
             if layout.mode != selected.mode and (selected.mode == 'single' or layout.mp_pipeline):
                 continue
-        key = layout.mode, layout.mp_pipeline, layout.replicas, label(layout.linear_ce)
+        key = layout.mode, layout.mp_pipeline, layout.replicas, label(layout.linear_ce), layout.batches
         if key not in groups or layout.spare > groups[key].spare:
             groups[key] = layout
     return groups.values()
@@ -100,11 +100,15 @@ def representatives(candidates, selected, goal):
 
 def best_runs(rows):
     """Summarize each mode by its best completed run, retaining failures if none passed."""
+    def score(row):
+        if row.get('status', row.get('trial_status')) != 'passed':
+            return 0, 0
+        return 2 if row.get('selected') else 1, row['tokens_per_second']
+
     best = {}
     for row in rows:
         key = row['mode'], row.get('mp_pipeline', False)
-        if key not in best or (row['status'] == 'passed' and (
-                best[key]['status'] != 'passed' or row['tokens_per_second'] > best[key]['tokens_per_second'])):
+        if key not in best or score(row) > score(best[key]):
             best[key] = row
     return best
 
@@ -127,6 +131,18 @@ def select_trial(profiles, reports, choose):
     if len(close) > 1:
         winner = close.get(('ddp', False)) or choose(close.values(), 'fit')
         decision = 'near_tie'
+    # A small apparent gain is insufficient evidence to pin a required
+    # native kernel. Only simplify an otherwise identical measured setup.
+    selected = next(row for layout, row in passing if layout is winner)
+
+    def native(row):
+        return {kind for kind, value in (row.get('varlen') or {}).items() if value['backend'] == 'native'}
+
+    for layout, row in passing:
+        if row['tokens_per_second'] < .95 * top['tokens_per_second']:
+            break
+        if layout == winner and native(row) < native(selected):
+            winner, selected, decision = layout, row, 'near_tie'
     for layout, row in passing:
         if layout is winner:
             row['selected'] = True

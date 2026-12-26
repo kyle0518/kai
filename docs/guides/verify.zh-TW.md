@@ -16,10 +16,13 @@
 | --- | --- |
 | 同樣工作量下，單卡和 DDP 各適合哪種 CE？ | `./kai verify --focus ce` |
 | 單條長序列下，分塊 CE 可以節省多少顯存？ | `./kai verify --focus long-ce --max-length 2048` |
+| 固定微批、分桶、無 padding 和舊版帶 padding 的 BFD 哪種較快？ | `./kai verify --focus batching --examples 16 --max-length 128 --token-budget 640` |
 | 重新分組、移除 padding 和原生變長核心各有多少收益？ | `./kai verify --focus packing` |
 | 在相同分組下，GDN 改用原生變長核心能提升多少吞吐量？ | `./kai verify --focus packed-gdn` |
 
 `long-ce` 固定單卡、每步一筆合成樣本，預設長度 2048，因下一個 token 預測而有 2047 個輸入位置。`packing` 固定單卡，以 chunked 為起點，優先把時間留給原生核心，再視剩餘時間複測。這兩種模式都不啟用 DDP。不同模式或長度的結果應分開解讀。
+
+`batching` 固定單卡和 chunked CE，對照組每個微批兩筆樣本。其餘各組都與這個對照組比較。每組會列出平均序列數、實體位置數和 padding 比例。無 padding 組使用分段 attention 和 GDN，可另跑 `packed-gdn` 檢查原生核心。這裡的短序列範例用來觀察每批多筆序列的情況，實際選型請用 `kai plan --goal throughput --data` 搭配準備好的資料目錄。
 
 ### 單獨比較 packed GDN
 

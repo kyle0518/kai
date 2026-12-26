@@ -167,7 +167,8 @@ def resolve_batching_args(args, saved=None, *, resuming=False):
     recorded = (saved or {}).get('batching') if saved else None
     if recorded is not None:
         if getattr(args, 'packing', None) is None:
-            args.packing = 'bfd' if recorded.get('mode') == 'packed' else 'off'
+            args.packing = ('bfd' if recorded.get('mode') == 'packed' else
+                            'bucket' if recorded.get('grouping') == 'length-v1' else 'off')
         if getattr(args, 'token_budget', None) is None:
             args.token_budget = recorded.get('requested_token_budget', recorded.get('token_budget'))
         if getattr(args, 'token_budget_scope', None) is None:
@@ -175,17 +176,17 @@ def resolve_batching_args(args, saved=None, *, resuming=False):
         if getattr(args, 'packing_shuffle', None) is None:
             args.packing_shuffle = recorded.get('shuffle', True)
     if getattr(args, 'packing', None) is None and not resuming:
-        args.packing = 'off'
+        args.packing = 'bucket' if getattr(args, 'token_budget', None) is not None else 'off'
     if getattr(args, 'token_budget_scope', None) is None and not resuming:
         args.token_budget_scope = 'rank'
     if getattr(args, 'packing_shuffle', None) is None and not resuming:
         args.packing_shuffle = True
-    if getattr(args, 'packing', None) is not None and args.packing not in ('off', 'bfd'):
-        raise ValueError('--packing must be off or bfd')
+    if getattr(args, 'packing', None) is not None and args.packing not in ('off', 'bucket', 'bfd'):
+        raise ValueError('--packing must be off, bucket or bfd')
     if args.token_budget is not None and (type(args.token_budget) is not int or args.token_budget < 1):
         raise ValueError('--token-budget must be positive')
-    if args.packing == 'bfd' and args.token_budget is None and not resuming:
-        raise ValueError('--packing bfd requires --token-budget')
+    if args.packing in ('bucket', 'bfd') and args.token_budget is None and not resuming:
+        raise ValueError(f'--packing {args.packing} requires --token-budget')
     if getattr(args, 'token_budget_scope', None) is not None and args.token_budget_scope not in ('rank', 'global'):
         raise ValueError('--token-budget-scope must be rank or global')
     return args
@@ -193,6 +194,8 @@ def resolve_batching_args(args, saved=None, *, resuming=False):
 
 def disable_packed_mp_pipeline(args):
     """Keep legacy --split-model on the serial path for packed batches."""
-    if args.packing == 'bfd' and getattr(args, 'split_model', False):
+    if args.packing == 'bucket' and getattr(args, 'mp_pipeline', False):
+        raise ValueError('--packing bucket requires serial MP, DDP or FSDP2')
+    if args.packing in ('bucket', 'bfd') and getattr(args, 'split_model', False):
         args.mp_pipeline = False
     return args

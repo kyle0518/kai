@@ -163,6 +163,7 @@ class LegacyVariableLengthResumeTests(unittest.TestCase):
         current_sources.update({name: data_cache_compat.INTEGRATED_EXECUTION[name]
                                 for name in ('train.py', 'update_stream.py', 'prefetch.py')})
         current_sources.update({k: v for k, v in data_cache_compat.ENGINE_SPLIT.items() if k != 'rl.py'})
+        current_sources['engine/policy.py'] = data_cache_compat.LENGTH_BUCKETS['engine/policy.py'][1]
         for name, current_hash in current_sources.items():
             directory = 'kai_model' if name in ('forward.py', 'projection.py', 'mtp.py') else 'training'
             self.assertEqual(sha256((root / directory / name).read_bytes()).hexdigest(), current_hash, name)
@@ -308,6 +309,32 @@ class TokenBatchingResumeTests(unittest.TestCase):
         self.assertEqual(summary['batching']['mode'], 'padded-tokens')
         self.assertGreaterEqual(summary['batching_metrics']['padding_ratio'], 0.0)
         self.assertGreater(summary['batching_metrics']['valid_tokens'], 0)
+
+    def test_bucket_and_legacy_padded_checkpoints_restore_the_original_policy(self):
+        import torch
+        from training import data_cache_compat as compat
+
+        argv = list(self.base)
+        for flag in ('--packing', '--token-budget'):
+            index = argv.index(flag)
+            del argv[index:index + 2]
+        for mode in ('bucket', 'off'):
+            flags = [] if mode == 'bucket' else ['--packing', 'off']
+            output = self.work / mode
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                first = sft.main([*argv, *flags, '--token-budget', '64', '--max-steps', '1',
+                                  '--output', str(output)])
+                checkpoint = output / 'checkpoint.pt'
+                self.assertEqual(first['batching'].get('grouping'), 'length-v1' if mode == 'bucket' else None)
+                if mode == 'off':
+                    state = torch.load(checkpoint, map_location='cpu', weights_only=True)
+                    state['signature']['source_sha256'].update(
+                        {k: pair[0] for k, pair in compat.LENGTH_BUCKETS.items()})
+                    torch.save(state, checkpoint)
+                resumed = sft.main([*argv, '--resume', str(checkpoint), '--max-steps', '2',
+                                    '--output', str(self.work / (mode + '-resumed'))])
+            self.assertEqual(resumed['batching'], first['batching'])
+            self.assertEqual((resumed['start_step'], resumed['step']), (1, 2))
 
     def test_checkpoint_pins_scalable_packing_sources(self):
         from copy import deepcopy

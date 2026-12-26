@@ -4,7 +4,7 @@ import os
 
 from kai_model import ple_config
 from .. import plan_eta, plan_search
-from . import workload as trial_workload
+from . import batch_search, workload as trial_workload
 from .batching import batching_lengths
 from .hardware import selected_visibility
 from .layouts import choose, option_name
@@ -12,6 +12,14 @@ from .layouts import choose, option_name
 
 def compare_layouts(args, selected, candidates, budget, count, *, progress=None):
     """Time eligible CE and layout combinations with real optimizer updates."""
+    if selected is not None and selected.batches:
+        from ..verify_weights import snapshot
+        with snapshot() as path:
+            return _compare(args, selected, candidates, budget, count, progress, path)
+    return _compare(args, selected, candidates, budget, count, progress, None)
+
+
+def _compare(args, selected, candidates, budget, count, progress, snapshot_path):
     eta = plan_eta.has_training_file(args) if hasattr(args, 'data') else False
     goal = 'throughput' if getattr(args, 'parallelism', None) == 'ddp' else args.goal
     if (getattr(args, 'no_benchmark', False) or selected is None
@@ -23,6 +31,9 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
                         (args.goal != 'throughput' or not selected.linear_ce)):
         return selected, None
     order = {'ddp': 0, 'single': 1, 'split': 2, 'fsdp2': 3}
+    if snapshot_path:
+        order.update(single=0, ddp=1)
+    reuse_snapshot = False
     profiles.sort(key=lambda x: (order[x.mode], x.mp_pipeline))
     from .. import plan_benchmark
 
@@ -41,12 +52,31 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
     reports = []
     startup_timeout = getattr(args, 'benchmark_startup_timeout', plan_benchmark.STARTUP_TIMEOUT)
     trial_units = plan_search.trial_units(args, profiles, plan_benchmark.MICROBATCHES)
+    matched = batch_search.matched_rows(args, profiles, prepared, trial_units, plan_benchmark.MICROBATCHES)
+    if matched:
+        prepared = matched
+    profiles, later = batch_search.screen(profiles)
     # A supported kernel is not necessarily faster. Challenge automatic
     # native choices on the same layout, with the same CE and workload.
     overrides = {}
     for position, layout in enumerate(profiles, 1):
         microbatches = (trial_units // layout.replicas if trial_units else
                         getattr(args, 'gradient_accumulation', None) or plan_benchmark.MICROBATCHES)
+        options = layout.batches.options(args) if layout.batches else args
+        train_accumulation = plan_search.accumulation(options, layout)
+        key = layout.replicas, train_accumulation, microbatches, layout.batches
+        if key not in workloads:
+            workloads[key] = trial_workload.workload(
+                options, world=layout.replicas, accumulation=train_accumulation,
+                microbatches=microbatches, prepared=prepared, matched=bool(matched))
+        spec = workloads[key]
+        if matched:
+            microbatches = max(map(len, spec['ranks']))
+            if options.token_budget and args.token_budget is None:
+                # Automatic token batching should target the original update
+                # size even if several examples now share one microbatch.
+                train_accumulation = max(1, round(train_accumulation / spec['sequences_per_batch']))
+        grouping = (options.packing if getattr(options, 'token_budget', None) else f'fixed/{options.batch_size}')
         default_timeout = plan_benchmark.TIMEOUT * max(1., microbatches / plan_benchmark.MICROBATCHES)
         measurement_timeout = getattr(args, 'benchmark_timeout', None) or default_timeout
         policy = layout.linear_ce or budget.get('linear_ce')
@@ -55,6 +85,8 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
         name = option_name(layout.mode, layout.mp_pipeline)
         if policy and args.goal == 'throughput':
             name += f' {plan_search.label(policy)}'
+        if matched:
+            name += ' ' + grouping
         override = overrides.get(id(layout), {})
         if override:
             name += ' segmented ' + '+'.join(k.removeprefix('varlen_') for k in override)
@@ -64,10 +96,12 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
             progress.update(f'{trial}: {detail}', count=count)
         payload = dict(stage=args.stage, model=args.model, config=budget['config'], parameters=budget['parameters'],
                        architecture=args.architecture, optimizer=args.optimizer, max_length=args.max_length,
-                       batch_size=args.batch_size, mode=layout.mode, mixed_precision=layout.mixed_precision,
+                       batch_size=options.batch_size, mode=layout.mode, mixed_precision=layout.mixed_precision,
                        tf32=layout.tf32, mp_pipeline=layout.mp_pipeline, microbatches=microbatches,
                        startup_timeout=startup_timeout,
                        measurement_timeout=measurement_timeout)
+        if snapshot_path and (reuse_snapshot or layout.mode == 'single'):
+            payload.update(snapshot_path=snapshot_path, reuse_snapshot=reuse_snapshot)
         if budget.get('architecture') is not None:
             payload['architecture_config'] = budget['architecture']
         if getattr(args, 'gdn_compile_workers', None):
@@ -103,13 +137,6 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
                 config['num_hidden_layers'], config.get('model_type'), width or 8,
                 architecture.get('layers') if architecture.get('architecture') == 'dualloop' else None)
             payload['ple_groups'] = budget.get('ple_groups') or ple_config.groups(args.ple_groups or default)
-        train_accumulation = plan_search.accumulation(args, layout)
-        key = layout.replicas, train_accumulation, microbatches
-        if key not in workloads:
-            workloads[key] = trial_workload.workload(
-                args, world=layout.replicas, accumulation=train_accumulation,
-                microbatches=microbatches, prepared=prepared)
-        spec = workloads[key]
         payload.update(workload=spec, revision=getattr(args, '_trial_revision', None),
                        varlen_attention=getattr(args, 'varlen_attention', None),
                        varlen_gdn=getattr(args, 'varlen_gdn', None),
@@ -136,6 +163,8 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
             progress.finish(f'{trial}: {summary}.', status='OK' if status == 'passed' else 'WARN',
                             count=(plan_benchmark.SAMPLES, plan_benchmark.SAMPLES, 'timed updates')
                             if progress.animated and status == 'passed' else None)
+        if timing.get('snapshot_status') == 'saved':
+            reuse_snapshot = True
         if timing['status'] == 'passed' and timing.get('measured_peak_bytes'):
             peaks = timing['measured_peak_bytes']
             if len(peaks) != len(layout.cards) or any(
@@ -150,7 +179,7 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
             alternatives = [[key] for key in native]
             if len(native) > 1:
                 alternatives.append(native)
-            if timing['status'] in ('oom', 'failed') and not native:
+            if timing['status'] in ('oom', 'failed', 'timeout', 'insufficient_vram') and not native:
                 fallback = [k for k in ('varlen_attention', 'varlen_gdn') if payload[k] in (None, 'auto')]
                 if fallback:
                     alternatives.append(fallback)
@@ -165,8 +194,15 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
                             trial_effective_tokens=spec['effective_tokens'],
                             trial_supervised_tokens=spec['supervised_tokens'],
                             gradient_accumulation=train_accumulation,
-                            global_batch_size=args.batch_size * train_accumulation * layout.replicas,
+                            batching=grouping, batch_size=options.batch_size,
+                            token_budget=getattr(options, 'token_budget', None),
+                            sequences_per_batch=spec['sequences_per_batch'], padding_ratio=spec['padding_ratio'],
+                            global_batch_size=(None if spec['token_budget'] else
+                                               options.batch_size * train_accumulation * layout.replicas),
                             required_bytes=[p.required for p in layout.peaks], **timing))
+        if later and position == len(profiles):
+            profiles.extend(batch_search.finalists(later, profiles, reports, prepared))
+            later = []
     winner, decision = plan_search.select_trial(profiles, reports, choose)
     selected_run = next((r for r in reports if r.get('selected')), None)
     measurement_timeout = max(r['measurement_timeout'] for r in reports)
@@ -175,6 +211,10 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
                       measurement_timeout=measurement_timeout, per_layout_timeout=startup_timeout + measurement_timeout)
     if selected_run:
         comparison['microbatches_per_step'] = selected_run['microbatches_per_step']
+    if matched:
+        lengths, targets = prepared
+        comparison['sample'] = dict(examples=len(lengths), min_length=min(lengths), max_length=max(lengths),
+                                    mean_length=sum(lengths) / len(lengths), supervised_tokens=sum(targets))
     if shape_error:
         comparison['workload_warning'] = 'Could not read prepared lengths, using fixed synthetic rows: ' + shape_error
     return winner, dict(comparison, decision=decision)

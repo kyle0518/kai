@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 
 from .. import plan_search
+from .batch_search import Batches
 from ..arguments import LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS
 
 
@@ -23,6 +24,7 @@ class Layout:
     mp_pipeline: bool = False
     muon_compute_dtype: str | None = None
     linear_ce: dict | None = field(default=None, hash=False)
+    batches: Batches | None = None
 
     @property
     def replicas(self):

@@ -278,7 +278,7 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
     if visible is not None:
         env['CUDA_VISIBLE_DEVICES'] = visible
     env.update(HF_HUB_OFFLINE='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1')
-    if payload.get('verify') and payload.get('device') == 'cuda':
+    if payload.get('device', 'cuda') == 'cuda':
         # Share Triton's kernel tuning across isolated trials. Update times
         # and numerical checks are always measured again.
         env.setdefault('TRITON_CACHE_AUTOTUNING', '1')
@@ -439,7 +439,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     def random_backbone(*_, dtype, attention_backend, **__):
         # The real trainer's FP32 master layout, checkpointing and GDN routing are
         # used below; only the weights and inputs are synthetic.
-        if payload.get('verify'):
+        if payload.get('verify') or payload.get('snapshot_path'):
             from .verify_weights import initialize
             loading = perf_counter()
             model, checks['snapshot_status'] = initialize(
@@ -517,7 +517,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             model = train.create_model(args, dtype, device, hw)
         kind = payload.get('probe_kind')
         with ExitStack() as probes:
-            if payload.get('verify') and target == 'cuda' and args.varlen_gdn in ('auto', 'native'):
+            if (target == 'cuda' and args.packing == 'bfd' and args.gdn_kernels != 'off'
+                    and args.varlen_gdn in (None, 'auto', 'native')):
                 from .triton_warmup import parallel_autotune
                 phase('Probing packed Gated DeltaNet forward/backward (may compile Triton)')
                 if payload.get('trace_packed_gdn'):

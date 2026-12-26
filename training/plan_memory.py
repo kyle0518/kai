@@ -132,7 +132,7 @@ class Peak:
 
 
 def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precision, mp_pipeline=False,
-             mtp_depth=0, linear_ce=None):
+             mtp_depth=0, linear_ce=None, padded_rows=None):
     """One allowance per position in the trainer's placement, in CUDA bytes."""
     # Bound both the padded input length and supervised positions by max_length.
     # CPT usually scores almost every token. SFT only gathers targets, but without
@@ -171,9 +171,11 @@ def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precisio
     # and the non-fused PyTorch Gated DeltaNet with 64-token chunks, even if a
     # machine's optional fused kernels would reduce memory.
     mha = 3 * 4 * tokens_squared * shape.attention_heads
-    chunks = (max_length + 63) // 64
+    # Each padded row rounds up independently to a 64-token GDN chunk.
+    rows = padded_rows or batch_size
+    chunks = (n + 63 * rows) // 64
     dk, dv = shape.delta_key_dim, shape.delta_value_dim
-    delta = (4 * batch_size * chunks * shape.delta_heads
+    delta = (4 * chunks * shape.delta_heads
              * (dk * dv + 8 * 64**2 + 4 * 64 * (3 * dk + dv)))
     # Retained activation/casts inside one rematerialized decoder block: norms,
     # projections, FFN gate/up/product, attention and their backward workspaces.
@@ -218,7 +220,7 @@ def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precisio
         if any(start <= i < end for i in shape.s0_layers):
             # Initial states and gradients for a rematerialized batch. Model
             # weights and optimizer state are already counted per physical layer.
-            work += 2 * 4 * batch_size * shape.delta_heads * dk * dv
+            work += 2 * 4 * rows * shape.delta_heads * dk * dv
         work = max(work, block_work)
         if mode != 'split' or part == 0:
             work = max(work, head_backward)
