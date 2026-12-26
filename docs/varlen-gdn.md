@@ -21,7 +21,10 @@ without constructing an attention mask or changing training CLI defaults.
   increase strictly, end at `T`, and match the optional Python `ranges`.
 - Boundary tensors are immutable batch metadata. In-place mutation through
   `.data` is not tracked by PyTorch's tensor version counter and must not be
-  used while a prepared batch is cached.
+  used while a prepared batch is cached. Tensors created by `torch.inference_mode`
+  have no version counter; `prepare` creates ordinary versioned derived metadata,
+  but automatic caching on such a source is disabled. Use `prepare` once and
+  `prepared_scope` for inference batches.
 - This branch does not wire the path into `training/train.py`, the shared CLI,
   planner, `data_cache_compat.py`, source magazines or run signatures. The
   integration points are listed below.
@@ -133,7 +136,8 @@ The suite checks outputs, loss, input and every parameter gradient (including
 convolution and S0), boundary isolation, checkpoint recomputation, metadata
 validation, probe classification and attach modes. It covers Dense and MoE,
 grouped key/value heads, segments longer than one FLA chunk, autocast dtype
-selection and probe RNG preservation. CUDA acceptance tests run only when a GPU
+selection, probe RNG preservation, inference-mode metadata, generator ranges
+and single-parse fallback behavior. CUDA acceptance tests run only when a GPU
 is available and skip when native packed backward is unavailable.
 
 On an isolated GPU, benchmark a fixed 4,096 decoder tokens across 1, 8 and 32
@@ -158,7 +162,7 @@ pending; no timing result is claimed here.
 Environment: Python 3.12.16, PyTorch 2.12.0+cu130, Transformers 5.27.1,
 `torch.cuda.is_available() == False`; neither FLA nor causal-conv1d is installed.
 
-- `python -m unittest -v tests.test_varlen_gdn`: **29 tests, OK, 5 skipped**
+- `python -m unittest -v tests.test_varlen_gdn`: **33 tests, OK, 5 skipped**
   (the CUDA acceptance class).
 - Existing `tests.test_varlen tests.test_s0`: **20 tests, OK**.
 - Offline integration demo in CPU auto mode: segmented fallback, zero output

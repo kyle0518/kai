@@ -31,6 +31,15 @@ _NONFINITE = ('non-finite', 'nonfinite', 'contains nan', 'nan detected')
 _PREPARED = ContextVar('kai_varlen_gdn_prepared', default=None)
 
 
+def _tensor_version(tensor):
+    try:
+        return tensor._version
+    except RuntimeError as error:
+        if 'Inference tensors do not track version counter' in str(error):
+            return None
+        raise
+
+
 @dataclass(frozen=True)
 class PreparedPackedGDN:
     """Validated, device-resident packed metadata prepared once per batch."""
@@ -43,8 +52,8 @@ class PreparedPackedGDN:
     max_seqlen: int
     ranges: tuple[tuple[int, int], ...]
     source_cu: torch.Tensor
-    cu_version: int
-    device_cu_version: int
+    cu_version: int | None
+    device_cu_version: int | None
 
     @property
     def num_samples(self):
@@ -114,16 +123,23 @@ def prepare(*, total, device, cu_seqlens, max_seqlen, ranges):
         raise ValueError('max_seqlen does not match the longest sample')
 
     lengths = tuple(end - start for start, end in derived)
-    cu_cpu = torch.tensor(boundaries, dtype=torch.int64)
-    cu_device = cu.to(device=device, dtype=torch.int32).contiguous()
-    sample_ids = torch.repeat_interleave(
-        torch.arange(len(derived), dtype=torch.int32),
-        torch.tensor(lengths, dtype=torch.int32))
-    seq_idx = sample_ids.unsqueeze(0).to(device=device).contiguous()
+    # Derived metadata must remain ordinary, versioned tensors even when the
+    # caller is inside inference_mode; otherwise it cannot safely be reused by
+    # a later training/checkpoint pass.
+    with torch.inference_mode(False):
+        cu_cpu = torch.tensor(boundaries, dtype=torch.int64)
+        cu_device = cu.to(device=device, dtype=torch.int32).contiguous()
+        if torch.is_inference(cu_device):
+            cu_device = cu_device.clone()
+        sample_ids = torch.repeat_interleave(
+            torch.arange(len(derived), dtype=torch.int32),
+            torch.tensor(lengths, dtype=torch.int32))
+        seq_idx = sample_ids.unsqueeze(0).to(device=device).contiguous()
     return PreparedPackedGDN(
         total=total, device=device, cu_seqlens=cu_device, cu_seqlens_cpu=cu_cpu,
         seq_idx=seq_idx, max_seqlen=max_seqlen, ranges=derived,
-        source_cu=cu, cu_version=cu._version, device_cu_version=cu_device._version)
+        source_cu=cu, cu_version=_tensor_version(cu),
+        device_cu_version=_tensor_version(cu_device))
 
 
 def _matches(prepared, hidden_states, cu_seqlens=None, *, max_seqlen=None, ranges=None):
@@ -148,7 +164,7 @@ def _matches(prepared, hidden_states, cu_seqlens=None, *, max_seqlen=None, range
             version = prepared.device_cu_version
         else:
             return False
-        if cu._version != version:
+        if version is not None and cu._version != version:
             return False
     return True
 
@@ -165,22 +181,31 @@ def prepared_scope(prepared):
 
 def _prepare_cached(hidden_states, *, cu_seqlens, max_seqlen, ranges):
     cu = torch.as_tensor(cu_seqlens)
+    if ranges is not None:
+        try:
+            ranges = tuple(tuple(item) for item in ranges)
+        except TypeError as error:
+            raise ValueError('ranges must be an iterable of integer (start, end) pairs') from error
     scoped = _PREPARED.get()
     if _matches(scoped, hidden_states, cu, max_seqlen=max_seqlen, ranges=ranges):
         return scoped
-    key = (cu.data_ptr(), cu._version, hidden_states.device, hidden_states.size(1),
-           max_seqlen, None if ranges is None else tuple(tuple(item) for item in ranges))
-    cached = getattr(cu, '_kai_varlen_gdn_prepared', None)
+    version = _tensor_version(cu)
+    key = (cu.data_ptr(), version, hidden_states.device, hidden_states.size(1),
+           max_seqlen, ranges)
+    # Inference tensors have no mutation counter.  Do not retain an automatic
+    # cache on one: callers must use prepare()/prepared_scope() once per batch.
+    cached = getattr(cu, '_kai_varlen_gdn_prepared', None) if version is not None else None
     if cached is not None and cached[0] == key:
         return cached[1]
     prepared = prepare(total=hidden_states.size(1), device=hidden_states.device,
                        cu_seqlens=cu, max_seqlen=max_seqlen, ranges=ranges)
     # Tensor attributes survive checkpoint recomputation and let later layers
     # reuse the one host validation.  A mutated boundary tensor changes _version.
-    try:
-        cu._kai_varlen_gdn_prepared = (key, prepared)
-    except (AttributeError, RuntimeError):
-        pass
+    if version is not None:
+        try:
+            cu._kai_varlen_gdn_prepared = (key, prepared)
+        except (AttributeError, RuntimeError):
+            pass
     return prepared
 
 
@@ -630,7 +655,9 @@ def probe(module, device, dtype, *, training, _execute=True):
 
 
 def _capability_for(module, device, dtype, training, *, refresh=False):
-    key = (str(device), str(dtype), bool(training), hasattr(module, 'kai_s0'))
+    conv_weight = getattr(getattr(module, 'conv1d', None), 'weight', None)
+    conv_dtype = None if conv_weight is None else conv_weight.dtype
+    key = (str(device), str(dtype), conv_dtype, bool(training), hasattr(module, 'kai_s0'))
     cache = module.__dict__.setdefault('_kai_varlen_gdn_probes', {})
     if refresh or key not in cache:
         cache[key] = probe(module, device, dtype, training=training)
@@ -659,11 +686,26 @@ def forward_packed(module, hidden_states, *, cu_seqlens, max_seqlen, ranges,
     return _forward_packed_impl(module, hidden_states, prepared)
 
 
+def _segmented_from_ranges(module, hidden_states, ranges, **kwargs):
+    """Segmented fallback using metadata already parsed by the native wrapper."""
+    from kai_model import varlen
+
+    return torch.cat([
+        varlen._unwrapped_forward(module, 'linear')(
+            hidden_states[:, start:end], cache=None, attention_mask=None, **kwargs)
+        for start, end in ranges
+    ], dim=1)
+
+
 def _attached_forward(module, hidden_states, cache=None, attention_mask=None, **kwargs):
     from kai_model import varlen
 
     original = module._kai_varlen_gdn_original_forward
-    packed = varlen._packed_arguments(dict(kwargs), hidden_states)
+    mode = module._kai_varlen_gdn_mode
+    if mode == 'off':
+        return original(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
+    forward_kwargs = dict(kwargs)
+    packed = varlen._packed_arguments(forward_kwargs, hidden_states)
     if packed is None:
         return original(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
     cu, ranges = packed
@@ -672,13 +714,10 @@ def _attached_forward(module, hidden_states, cache=None, attention_mask=None, **
     if attention_mask is not None:
         raise ValueError('Packed Gated DeltaNet uses sample boundaries, not a padding mask')
 
-    mode = module._kai_varlen_gdn_mode
-    if mode == 'off':
-        return original(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
     report = _capability_for(
         module, hidden_states.device, _kernel_dtype(hidden_states), module.training)
     if mode == 'auto' and not report['available']:
-        return original(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
+        return _segmented_from_ranges(module, hidden_states, ranges, **forward_kwargs)
     if not report['available']:
         raise NativeGDNUnavailable(report)
     maximum = max(end - start for start, end in ranges)

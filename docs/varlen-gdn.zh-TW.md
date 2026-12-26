@@ -20,6 +20,9 @@ attention mask，也不改訓練 CLI 預設。
   選擇性提供的 Python `ranges` 一致。
 - 邊界 tensor 是不可變的批次 metadata。PyTorch tensor version counter 不追蹤經由
   `.data` 的就地修改；快取 prepared batch 期間不可使用這種修改方式。
+  `torch.inference_mode` 建立的 tensor 沒有 version counter；`prepare` 會建立
+  一般、可追蹤版本的衍生 metadata，但不會在這類來源上啟用自動快取。推論批次請
+  使用一次 `prepare` 搭配 `prepared_scope`。
 - 此分支尚未接入 `training/train.py`、共用 CLI、planner、`data_cache_compat.py`、
   來源雜誌或 run 簽章；整合點列於下方。
 
@@ -120,8 +123,9 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
 
 測試涵蓋輸出、loss、輸入與所有參數梯度（含 convolution 與 S0）、邊界隔離、
 checkpoint 重算、metadata 驗證、probe 分類與 attach 模式；包含 Dense／MoE、
-grouped key/value heads、超過一個 FLA chunk 的樣本、autocast dtype 選擇與 probe
-RNG 保留。CUDA 驗收只在有 GPU 時執行；若沒有原生 packed backward 會跳過。
+grouped key/value heads、超過一個 FLA chunk 的樣本、autocast dtype 選擇、probe
+RNG 保留、inference-mode metadata、generator ranges 與單次解析 fallback 行為。
+CUDA 驗收只在有 GPU 時執行；若沒有原生 packed backward 會跳過。
 
 在獨立 GPU 上，以固定 4,096 decoder tokens 比較 1、8、32 樣本及長尾案例：
 
@@ -142,7 +146,7 @@ forward+backward 中位延遲、tokens/s、peak allocated／reserved bytes，以
 環境：Python 3.12.16、PyTorch 2.12.0+cu130、Transformers 5.27.1、
 `torch.cuda.is_available() == False`；未安裝 FLA 或 causal-conv1d。
 
-- `python -m unittest -v tests.test_varlen_gdn`：**29 tests, OK, 5 skipped**
+- `python -m unittest -v tests.test_varlen_gdn`：**33 tests, OK, 5 skipped**
   （CUDA 驗收類別）。
 - 既有 `tests.test_varlen tests.test_s0`：**20 tests, OK**。
 - CPU auto 離線整合範例：退回 segmented，與隔離 stock forward 的輸出差異為 0。
