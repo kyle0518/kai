@@ -177,6 +177,24 @@ class SFTTests(unittest.TestCase):
         self.assertGreaterEqual(sampling['selected_count'], 1)
         self.assertEqual(sampling['selected_count'], sampling['row_count'])
 
+    def test_legacy_sft_sampler_bridge_requires_exact_source_and_default_validation(self):
+        from training import data_cache_compat as compat
+
+        sampler = 'validation_sampling.py'
+        old, new = compat.MULTI_DATASET_VALIDATION[sampler]
+        previous = dict(stage='sft', source_sha256={'train.py': compat.AUTO_VALIDATION['train.py'][1]})
+        sources = {'train.py': compat.VARIABLE_LENGTH_LEGACY['train.py'][1], sampler: new}
+        current = dict(stage='sft', source_sha256=sources)
+
+        def migrated(signature, saved=previous):
+            return compat.before_variable_length(signature, saved)['source_sha256'][sampler]
+
+        self.assertEqual(migrated(current), old)
+        self.assertEqual(migrated(dict(current, validation={'datasets': ['other']})), new)
+        self.assertEqual(migrated(dict(current, source_sha256={**sources, sampler: 'unknown'})), 'unknown')
+        self.assertEqual(migrated(current, dict(previous, source_sha256={sampler: new})), new)
+        self.assertEqual(sources[sampler], new)
+
     def test_end_to_end_checkpoint_resume_equals_uninterrupted(self):
         import torch
         from training import full, lineage

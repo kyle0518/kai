@@ -862,6 +862,15 @@ def before_variable_length(current, previous=None):
         # migrating the sources that actually differ from the older checkpoint.
         if previous_sources.get(name) != sources[name]:
             prior_sources[name] = VARIABLE_LENGTH_LEGACY[name][0]
+    # The canonical pre-packing trainer predates the optional multi-dataset
+    # sampler. Restore its matching sampler before the older validation bridge
+    # checks the full SFT split for a checkpoint without sampling metadata.
+    sampler = 'validation_sampling.py'
+    if (current.get('stage') == 'sft' and 'validation' not in current
+            and prior_sources['train.py'] == VARIABLE_LENGTH_LEGACY['train.py'][0]
+            and sources.get(sampler) == MULTI_DATASET_VALIDATION[sampler][1]
+            and sampler not in previous_sources and previous is not None):
+        prior_sources[sampler] = MULTI_DATASET_VALIDATION[sampler][0]
     if prior_sources == sources:
         return None
     return dict(current, source_sha256=prior_sources)
