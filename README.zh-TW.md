@@ -14,6 +14,8 @@ KAI 是開源的語言模型訓練工具，以 [Qwen3.5-2B 指令模型](https:/
 
 **推薦順序是先做 SFT，再視需要加入 CPT 或 RL。** CPT 與 RL 都是選配實驗，不是每條流程都必須執行。規劃與訓練預設使用原版 Dense 主幹；加上 `--loop` 才啟用 [Loop](#model-switches)。兩種架構都更新完整文字主幹權重。本 repo 提供工具，不附 KAI 成品權重或語料。
 
+[四個候選模型](ROADMAP.md#四個候選模型)分成兩條路線。Dense 用 Qwen3.5-0.8B 快速驗證，再用 4B 做取捨。MoE 用 Qwen4-35B-A3B 探索能力上限，並評估 LFM2.5-24B-A2B 的技術與替代潛力。
+
 [Qwen3.5 各尺寸與自動選層表](docs/architecture-lab.zh-TW.md)涵蓋 0.8B 到 397B-A17B 的 Dense 和 MoE 文字主幹。
 
 ![KAI 流程：備料、訓練與評估](docs/assets/kai-workflow.svg)
@@ -114,6 +116,7 @@ mkdir -p "$D/data" "$D/runs"
 | `--validation-windows N` | 最多驗證列數；依監督長度分層並可重現選樣（預設 128） |
 | `--validation-config PATH` | 用 YAML 啟用[多層級、多資料集驗證](docs/validation.zh-TW.md) |
 | `--batch-size N` | 每張 GPU 一次處理的樣本數 |
+| `--packing {off,bfd}` / `--token-budget N` | 手動啟用隔離的變長序列打包或帶 padding 的 token 預算批次；見[打包指南](docs/variable-length.zh-TW.md) |
 | `--gradient-accumulation N` | 累積多個批次後才更新一次權重 |
 | `--optimizer NAME` | 例如 `adafactor`、`adamw`、`muon`、`lion`、`mix` |
 | `--mixed-precision MODE` | 例如 `bf16`；不相容時可用 `auto` |

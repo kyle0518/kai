@@ -167,6 +167,9 @@ def load_model(model=MODEL_ID, revision=None, *, dtype, attention_backend='eager
     for field in ('missing_keys', 'mismatched_keys', 'error_msgs'):
         if info.get(field):
             raise ValueError(f'Incomplete Qwen3.5 text weights: {field}={info[field]}')
+    from kai_model import varlen
+
+    varlen.attach(base)
     return base
 
 

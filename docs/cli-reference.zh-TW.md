@@ -29,21 +29,29 @@
 | `--optimizer-config JSON` | 內建預設配置 | 搭配 `--optimizer mix` 自訂每組優化器、weight decay、學習率。 |
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | 有原生 BF16 優先使用。沒有就先估 FP32；CPT 只有在較穩健的配置都放不下時才建議 FP16 並警告。SFT 要手動選 FP16。 |
 | `--tf32 {auto,on,off}` | `auto` | 選用的顯卡支援時，預設允許適用的 FP32 運算用 TF32；與混合精度獨立。 |
-| `--goal {fit,throughput}` | `fit` | **`fit`：** 不確定設定跑不跑得動，或想少用 GPU，先用這個。**`throughput`：** 有多張可用的卡、想縮短長訓練時用；DDP 放得下就會實際短測；同精度下，其他放得下而且更快的配置也可能勝出。 |
+| `--goal {fit,throughput}` | `fit` | `fit` 優先少用 GPU。`throughput` 依顯存篩選 CE 和 GPU 配置，再用相同精度短測單卡、DDP、串行 MP、流水線 MP 和 FSDP2，比較所有卡合計的監督 token/s。 |
 | `--parallelism MODE` | 不設定則自動選擇 | 指定後只評估 `ddp`、`fsdp2`、`mp` 或 `mp-pipeline` 中選的那個。 |
 | `--max-length N` | 先試 `2048` tokens | 只有沒指定時才會嘗試縮短。 |
-| `--loss-backend` / `--logit-chunk-size` | `auto` | 記憶體估算、短測與建議訓練指令使用相同的詞表投影設定。 |
+| `--loss-backend` / `--logit-chunk-size` | `auto` | `throughput` 比較 standard 和 chunked。可指定後端或分塊大小來限縮範圍。 |
+| `--compare-fused` | 關閉 | 搭配 `--goal throughput`，在已安裝選用相依套件時把 Liger fused CE 加入合成短測；建議的訓練指令會帶入實測勝出的設定。 |
 | `--batch-size N` | 每卡 `1` 筆 | 每張卡每批處理的樣本數。 |
+| `--packing {off,bfd}` | 關閉 | 手動啟用 Best-Fit Decreasing 序列打包；`bfd` 需搭配 `--token-budget`。只給 budget 不開 `bfd` 時，規劃帶 padding 的 token 批次。 |
+| `--token-budget N` | 不設定 | 設定每個微批的 decoder token 預算，自動決定樣本數。 |
+| `--token-budget-scope {rank,global}` | `rank` | `global` 會把預算除以資料平行 rank 數與梯度累積數。 |
+| `--packing-shuffle` / `--no-packing-shuffle` | 開啟 | 控制每輪依 seed 重新打包與打亂批次順序。 |
 | `--epochs N` | `1` | 設定完整訓練輪數，並帶入建議指令。 |
 | `--max-steps N` | 不限制 | 以實際訓練更新數封頂；各配置每次更新的全域批數可能不同。 |
-| `--gradient-accumulation N` | 短測 `2`；正式訓練 `16` | 指定後短測、估算和建議指令都用同一個微批累積量；短測會更久。 |
+| `--global-batch-size N` | 自動 | 固定短測和正式訓練每次更新的總樣本數。只考慮能被每卡 batch 乘上資料平行副本數整除的配置。 |
+| `--gradient-accumulation N` | 依配置決定 | 固定每個 rank 累積的微批數。各配置的全域 batch 可能不同，不能和 `--global-batch-size` 同時使用。 |
 | `--warmup` | 關閉 | 建議訓練指令會帶上自動學習率 warmup，不會改變測速暖身。 |
 | `--wsd` | 關閉 | 在建議訓練指令帶上自動 WSD 排程。 |
 | `--seed N` | `42` | 有步數上限而只跑部分 epoch 時，按此種子模擬正式訓練的資料順序。 |
-| `--no-benchmark` | 關閉 | 只估算顯存，不做 DDP／MP／FSDP2 合成短測。 |
+| `--no-benchmark` | 關閉 | 只估顯存，略過所有合成短測。 |
 | `--details` | 關閉 | 顯示顯存估算、各候選配置與測試診斷。 |
 | `--json` | 關閉 | 輸出機器可讀的 JSON，而非一般文字。 |
 | `-h`／`--help` | 關閉 | 只顯示說明，不探測 GPU。 |
+
+啟用 token batching 且 `--data` 下有備好的 `train.jsonl` 時，JSON 規劃也會包含 `batching`（解析後的政策）與 `batching_metrics`（第 0 輪的 `packed_batches`、`valid_tokens`、`padding_ratio`、`packing_utilization`）。建議指令會保留原始預算、範圍與 shuffle 設定。Token batching 不支援 MP pipeline，請用單卡、DDP、FSDP2 或串行 MP；隔離與驗證細節見[變長序列打包](variable-length.zh-TW.md)。
 
 <a id="train"></a>
 ## 訓練：`./kai train`
@@ -72,6 +80,10 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--logit-chunk-size N` | `auto` | 每次投影最多 256 個受監督位置，啟用 MTP 時為 128。只適用於 `auto` 或 `chunked`。 |
 | `--attention-backend` | `auto`（CUDA 用 SDPA） | 用 `--attention-backend eager` 切回一般實作；DeltaNet 會檢查[CUDA 核心](attention.zh-TW.md#delta-net)是否可用。 |
 | `--batch-size` | 每卡 `1` 筆 | `--batch-size 2` 每卡一次處理兩筆。 |
+| `--packing {off,bfd}` | 關閉 | 手動啟用 Best-Fit Decreasing 序列打包；CPT／SFT 預設隔離樣本，`bfd` 需搭配 `--token-budget`。 |
+| `--token-budget N` | 不設定 | 依 decoder token 長度決定每個微批的樣本數；未開 `bfd` 時使用帶 padding 的 token 批次。 |
+| `--token-budget-scope {rank,global}` | `rank` | `global` 把預算視為一次 optimizer 更新，再除以資料平行 rank 數與梯度累積數。 |
+| `--packing-shuffle` / `--no-packing-shuffle` | 開啟 | 控制每輪依 seed 重新打包與打亂批次順序；續跑省略時沿用已記錄的政策。 |
 | `--gradient-accumulation` | 累積 `16` 批 | `--gradient-accumulation 32` 會把每次更新累積的批次加倍，不必增加每卡 batch。 |
 | `--optimizer` | 全量用 `adafactor` | 可改 `--optimizer lion`、`--optimizer muon` 或 `--optimizer adamw`。見[優化器怎麼選](optimizers.zh-TW.md)。 |
 | `--optimizer-config JSON` | 內建預設配置 | 搭配 `--optimizer mix` 自訂每組優化器、weight decay、學習率。 |
@@ -125,6 +137,16 @@ CPT、SFT、QAT 和驗證都使用完整詞表。`standard` 一次投影整批�
 
 `fused` 是需手動啟用的實驗選項。要在 CUDA 使用 BF16 或 FP32，另裝支援 `accum_dtype` 的 [Liger Kernel](https://github.com/linkedin/Liger-Kernel) 與 Triton。核心自行分塊，無法指定塊大小。相依套件不符時會報錯。規劃器保守預留完整投影空間，實際峰值和速度請在目標 GPU 上量測。
 
+選擇後端前，可先用 Doctor 檢查實際 GPU。`--check-ce` 會以同一組參考值比較 standard 與 chunked 的 loss、hidden-state 梯度及 tied-head 梯度，並在安裝 Liger 時一併探測。若加上 `--loss-backend fused`，Liger 失敗會讓檢查失敗；未明確要求時，已安裝但不相容的選用核心只會回報狀態，不會否定原生 PyTorch CE。
+
+```sh
+./kai doctor --check-ce
+./kai doctor --check-ce --loss-backend fused
+./kai plan cpt --goal throughput --compare-fused --json plan.json
+```
+
+最後一個指令會在符合條件的 GPU 配置上實測 standard、chunked 與 fused CE。直接執行輸出中的 `recommended_usage`，訓練就會採用實測選出的後端與分塊大小。未加 `--compare-fused` 時，throughput 規劃只比較原生 PyTorch 路徑。
+
 `--resume` 會沿用 checkpoint 的設定。更換後端、塊大小或已記錄的 Liger 版本會中止續跑。舊版 checkpoint 請省略這兩個旗標，以沿用原本的算法。
 
 在 GPU 主機跑下列測試。先確認兩組設定都放得下，再看 JSON 裡的 `losses`、`peak_allocated_bytes_by_device` 和 `effective_tokens_per_second`。若要比較不同塊大小，可指定 `--baseline-loss-backend chunked --baseline-logit-chunk-size 128`。
@@ -144,6 +166,17 @@ python -m unittest -v tests.test_linear_ce
 ./kai bench-train --model Qwen/Qwen3.5-0.8B --parallelism mp \
   --lengths 1024 2048 --chunks 256 512
 ```
+
+### Token 預算批次規劃
+
+`kai bench-train` 支援相同的 `--packing`、`--token-budget`、`--token-budget-scope`、`--packing-shuffle`，以及對應的 `--baseline-*` 選項。啟用時，每組 JSON 結果會記錄 `batching` 政策與 `batching_metrics`。這些數據是合成長度上的純 token 輪次規劃，不是 GPU kernel 實測；計時更新仍使用相同的舊版固定批次。
+
+```sh
+./kai bench-train --model Qwen/Qwen3.5-2B --device cuda --max-length 2048 \
+  --packing bfd --token-budget 4096 --token-budget-scope global --json batching.json
+```
+
+`kai doctor` 也接受相同的 batching 旗標，會在探測 GPU 前檢查組合是否合法。
 
 ## 訓練記錄與續跑
 

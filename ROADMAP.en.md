@@ -2,13 +2,28 @@
 
 [Home](README.md) · **English** · [繁體中文](ROADMAP.md) · [Evaluation protocol](docs/stages/04-evaluation.md)
 
+## Four candidate models
+
+KAI aims to support fluent Taiwanese Traditional Chinese dialogue on a local CPU.
+
+| Model | Role | Research question |
+| --- | --- | --- |
+| Qwen3.5-0.8B | Rapid Dense experiments | Do the new modules, training pipeline and cached decoding work correctly? |
+| Qwen3.5-4B | Practical Dense trade-offs | Which changes improve quantized multi-turn dialogue enough to justify their latency and memory costs? |
+| Qwen4-35B-A3B | Hypothesis for the MoE capability ceiling | Can it outperform 4B on Traditional Chinese dialogue after quantization within the local hardware budget? |
+| LFM2.5-24B-A2B | MoE design reference and possible alternative | What can we learn from routing and quantization-aware distillation? Can it reduce latency or memory at comparable dialogue quality? |
+
+Screen changes on 0.8B and decide which to keep on 4B. Compare 4B and both MoEs on the same held-out prompts using their native chat templates. Track Taiwanese phrasing, cross-turn corrections, persona consistency, time to first token, decode speed and peak memory separately. Target 15 decode tokens/s on a single CPU sequence with MTP off and all weights in RAM. Also report throughput including prompt processing and sampling.
+
+The trainer still defaults to Qwen3.5-2B for compatibility with existing examples and controls. For Dense experiments, specify `--model Qwen/Qwen3.5-0.8B` or `--model Qwen/Qwen3.5-4B`. Qwen4 has a local inference experiment. LFM2.5 awaits testing. Training integration for both MoEs remains unverified.
+
 ## What is still unverified
 
-- Measure full 2B training memory, throughput and checkpoint time on a physical NVIDIA GPU.
+- Measure full 0.8B and 4B training memory, throughput and checkpoint time on a physical NVIDIA GPU.
 - Validate NCCL, cross-GPU efficiency and long interruption/resumption cycles on actual multi-GPU hardware.
 - Compare Taiwanese Traditional Chinese dialogue quality on held-out cases before and after training.
 
-## Qwen3.5-2B: establish the shortest baseline, then add evidence-backed changes
+## Dense training and controls
 
 | Stage | Decision criterion | Entry point and artifact |
 |---|---|---|
@@ -19,11 +34,11 @@
 | 04 [QAT](docs/training-stages.md#qat) | Does it repair PTQ regressions with identical parent weights and Q4_0 recipe? | `training.train --stage qat --init-full …`; save full floating-point weights. |
 | [Dense/Loop and optional gates](docs/architecture-lab.md) | Isolate the effect of repeated groups or extra inputs. | Full CPT/SFT; compare Gated Residual, PLE and MTP separately. |
 
-Start with **SFT → paired evaluation** to establish cost and quality. Add CPT, RL or QAT one at a time and record data hashes, code revisions, optimizer and acceptance results. Linux/CUDA and `./kai train` are the main training path. The optional full single-chip TPU path requires a native hardware probe before 2B training; eight-chip distributed TPU training is not implemented. Training and evaluation focus on 2B.
+Start with **SFT → paired evaluation** to establish cost and quality. Add CPT, RL or QAT one at a time and record data hashes, code revisions, optimizer and acceptance results. Linux/CUDA and `./kai train` are the main training path. The optional full single-chip TPU path requires a native hardware probe before 2B training; eight-chip distributed TPU training is not implemented.
 
 ## Dialogue objective
 
-KAI asks whether Qwen3.5-2B can adopt varied roles, react to plot changes, stay in character, and discuss contentious or personal topics directly when appropriate. Track entering and maintaining character, direct answers, evasion and refusals. Score naturalness, consistency and task completion separately. Use ordinary knowledge as a regression guardrail.
+KAI asks whether the model can adopt varied roles, react to plot changes, stay in character, and discuss contentious or personal topics directly when appropriate. Track entering and maintaining character, direct answers, evasion and refusals. Score naturalness, consistency and task completion separately. Use ordinary knowledge as a regression guardrail.
 
 ## Engineering path
 
@@ -32,9 +47,9 @@ Start with a reproducible training run and checkpoints that can be restored. Use
 | Order | Work | Deliverable |
 |---|---|---|
 | 1 | Prepare Traditional Chinese prose. | The [billion-token corpus notes (Traditional Chinese)](docs/corpus-1b.md) describe encyclopedia and web inputs with a separate validation set. Prioritize clearly licensed natural narratives and interviews next. |
-| 2 | If needed, CPT the same 2B instruction model. | Resumable checkpoint, validation loss, measured tokens/s and a Traditional Chinese generation spot check. |
+| 2 | If needed, run CPT on the same Qwen3.5 instruction model. | Resumable checkpoint, validation loss, measured tokens/s and a Traditional Chinese generation spot check. |
 | 3 | Generate multi-turn examples through a permitted teacher API and use them for SFT. | A candidate that can enter roles, continue a scene and discuss multiple kinds of topics. |
-| 4 | Evaluate the 2B checkpoint with KAI Chat v0.3. | Compare the base model on the same cases and keep reproducible evaluation records. |
+| 4 | Evaluate the 0.8B and 4B checkpoints with KAI Chat v0.3. | Compare the base model on the same cases and keep reproducible evaluation records. |
 
 SDFT, preference optimization, RLVR and architecture comparisons are optional research, not required for every release. Loop is the recurrent architecture; keep a strong Dense control. When compute is scarce, prioritize the data-to-evaluation path for one model.
 
@@ -45,7 +60,7 @@ SDFT, preference optimization, RLVR and architecture comparisons are optional re
 | Choice | KAI’s baseline | When to change |
 |---|---|---|
 | Pretrain from scratch | Skip; the model already has language, knowledge and a tokenizer. | Start a separate project if studying a new architecture or vocabulary from scratch. |
-| [Qwen3.5-2B Instruct](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc) | Common CPT/SFT start; untouched weights are the control. | Evaluate the base and candidate using the same format. |
+| [Qwen3.5-2B Instruct](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc) | Default for existing examples. Keep the original weights as a control. | Evaluate the base and candidate using the same format. |
 | [Qwen3.5-2B-Base](https://huggingface.co/Qwen/Qwen3.5-2B-Base/tree/b1485b2fa6dfa1287294f269f5fb618e03d52d7c) | Optional starting-point control. | Measure prose loss first; compare chat only after the same SFT. |
 | Traditional Chinese CPT | Learn wording from continuous prose, grouped by source, with document EOS. | Verify the pipeline on the first batch; use measured throughput to plan subsequent shards. |
 
@@ -90,7 +105,7 @@ If loss falls but new scenes do not improve, check template memorization and lea
 
 The student sees only the question. The teacher sees a high-quality example as additional context, analogous to privileged supervision in vision distillation. Deploy the student alone. [Self-Distillation Enables Continual Learning, Algorithm 1](https://arxiv.org/html/2601.19897v1) motivates a pilot, not a transfer guarantee.
 
-1. Use 32 training scenarios to check whether showing an example helps the same 2B model. Add irrelevant examples or changed entities to catch copying. If the teacher does not improve, fix the data or prompt.
+1. Use 32 training scenarios to check whether showing an example helps the same student model. Add irrelevant examples or changed entities to catch copying. If the teacher does not improve, fix the data or prompt.
 2. Start from the same SFT checkpoint. Run A continues SFT; B does SDFT. Share prompt pool, validation, full-parameter update policy and GPU time budget, and report actual tokens and update counts.
 3. Sample from the student. The EMA teacher sees the same question plus API demonstration. Predict next-token distributions on the same student-generated prefix. The external API need only return demonstration text.
 4. Compute reverse KL from the student distribution to the demonstration-conditioned teacher, on generated positions only; mask prompts and padding, and stop gradients on the teacher. Verify prompt-offset alignment, near-zero loss for identical distributions and zero gradients on masked positions. Measure peak memory and chunk generation positions if necessary, rather than retaining a batch of full-vocabulary logits.
@@ -118,7 +133,7 @@ Evaluate verifiable reasoning and everyday dialogue separately. [DeepSeek-R1](ht
 
 See the [architecture guide](docs/architecture-lab.md). Prioritize the Loop Transformer and retain a strong unchanged baseline. [There Is No Free Loop, Tables 2–4](https://arxiv.org/html/2610.42030v1) suggests comparisons across recurrent depth, decoding and training budget; rerun reasoning and Traditional Chinese dialogue tests for KAI itself.
 
-1. Verify the Loop schedule (32 visits versus 24 in Dense), cached decoding parity, and full checkpoint handoff on a small model. Measure held-out Traditional Chinese quality on the real model.
+1. Verify the Loop schedule (D+N visits for depth D with `--loop-layers N`), cached decoding parity and full checkpoint handoff on 0.8B. Measure held-out Traditional Chinese quality on 4B.
 2. Compare Gated Residual, PLE and MTP separately against the same control. Hold the model, split and GPU time fixed.
 3. Combine options only if single-change evidence justifies the extra memory and compute. See [architecture comparisons](docs/architecture-lab.md).
 

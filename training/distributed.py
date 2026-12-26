@@ -131,8 +131,20 @@ def backward(wrapper, local_batches, fallback, group, global_tokens, scaler, pad
         sync = (nullcontext() if getattr(wrapper, '_kai_fsdp2', False) or index + 1 == len(local_batches)
                 else wrapper.no_sync())
         with sync:
-            ce = loss_sum(wrapper, batch or [fallback], pad, device, track_components=track_components,
-                          mtp_depth=mtp_depth)
+            # Token-planned ranks pad with None and consume their deterministic
+            # packed/padded fallback directly. Legacy uneven tails instead contain
+            # an empty list; keep the historical one-row fallback contract so
+            # collate() never sees an empty batch. Both paths have zero token weight.
+            if batch is None:
+                effective = fallback
+            elif isinstance(batch, (list, tuple)) and not batch:
+                from .variable import VariableLengthBatch
+
+                effective = fallback if isinstance(fallback, VariableLengthBatch) else [fallback]
+            else:
+                effective = batch
+            ce = loss_sum(wrapper, effective, pad, device,
+                          track_components=track_components, mtp_depth=mtp_depth)
             scale = group.size / global_tokens if batch else 0.0
             if track_components:
                 ce, parts = ce

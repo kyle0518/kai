@@ -46,23 +46,22 @@ class ValidationExecutor:
 
     def _loss(self, rows, *, budget=None):
         if self.config.padding_free:
-            # Execute every sample without padding. The validation-owned path is
-            # deliberately model-agnostic: recurrent and attention layers see
-            # exactly one independent sequence, so state cannot cross samples.
-            # Align forward counts as well as batch counts for DDP/FSDP2; dummy
-            # forwards participate in collectives but never enter the metric.
-            count = len(rows)
-            forwards = self.distribution.collective(count, "MAX")
-            total = None
-            for index in range(forwards):
-                if self._budget_requested(budget):
-                    raise ValidationInterrupted("validation was interrupted")
-                value = self.loss_fn(
-                    self.model, [rows[index if index < count else 0]], self.pad, self.device,
-                    **({"selective_logits": False} if not self.config.selective_logits else {}))
-                if index < count:
-                    total = value if total is None else total + value
-            return total
+            # Pack complete samples into the shared variable-length batch format.
+            # The model's varlen-aware token mixers keep samples isolated while
+            # the outer aligned batch schedule keeps forward counts identical
+            # across DDP/FSDP2 ranks.
+            from ..variable import VariableLengthBatch, VariableLengthExample
+
+            samples = []
+            for index, row in enumerate(rows):
+                sample = (row if isinstance(row, VariableLengthExample) else
+                          VariableLengthExample.from_example(
+                              row, sample_index=index, document_index=index))
+                samples.append(sample)
+            batch = VariableLengthBatch.from_examples(samples)
+            if not self.config.selective_logits:
+                return self.loss_fn(self.model, batch, self.pad, self.device, selective_logits=False)
+            return self.loss_fn(self.model, batch, self.pad, self.device)
         if not self.config.selective_logits:
             return self.loss_fn(self.model, rows, self.pad, self.device, selective_logits=False)
         return self.loss_fn(self.model, rows, self.pad, self.device)

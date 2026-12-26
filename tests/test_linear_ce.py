@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
-from kai_model import loss_config
+from kai_model import ce, loss_config
 from .test_sft import tiny_model
 
 
@@ -58,12 +58,83 @@ class PolicyTests(unittest.TestCase):
                 changed = dict(current, source_sha256={**sources, name: 'changed'})
                 self.assertFalse(pre_cpt_tokens_match(old, changed))
 
+    def test_unified_standard_ce_resume_bridge_is_exact(self):
+        from training.data_cache_compat import LINEAR_CE_SOURCES, UNIFIED_CE, pre_cpt_tokens_match
+
+        sources = dict(LINEAR_CE_SOURCES)
+        sources.update({name: pair[1] for name, pair in UNIFIED_CE.items()})
+        current = dict(stage='cpt', linear_ce=STANDARD, source_sha256=sources)
+        previous = dict(current, source_sha256={name: UNIFIED_CE[name][0] if name in UNIFIED_CE else digest
+                                                for name, digest in sources.items()})
+        self.assertTrue(pre_cpt_tokens_match(previous, current))
+        self.assertFalse(pre_cpt_tokens_match(previous, dict(current, linear_ce=CHUNKED)))
+        for name in UNIFIED_CE:
+            changed = dict(current, source_sha256={**sources, name: 'changed'})
+            self.assertFalse(pre_cpt_tokens_match(previous, changed))
+
     def test_no_silent_fused_fallback(self):
         with self.assertRaisesRegex(ValueError, 'CUDA'):
             loss_config.resolve(SimpleNamespace(loss_backend='fused', device='cpu'))
         with patch.object(loss_config, 'version', side_effect=loss_config.PackageNotFoundError):
             with self.assertRaisesRegex(ValueError, 'liger-kernel'):
                 loss_config.resolve(SimpleNamespace(loss_backend='fused', device='cuda'))
+
+
+@unittest.skipUnless(find_spec('torch'), 'install training dependencies')
+class CEProbeTests(unittest.TestCase):
+    def test_native_backends_match_loss_and_gradients(self):
+        import torch
+
+        missing = dict(backend='fused', installed=False, version=None, reason='liger-kernel is not installed')
+        with patch.object(ce, 'fused_availability', return_value=missing):
+            report = ce.probe(torch, 'cpu', chunk_size=2)
+        self.assertTrue(report['ok'])
+        self.assertEqual(report['backends']['standard']['status'], 'ok')
+        self.assertEqual(report['backends']['chunked']['status'], 'ok')
+        self.assertEqual(report['backends']['fused']['status'], 'unavailable')
+        self.assertIn('chunked=ok', ce.format_probe(report))
+        self.assertIn('fused=unavailable', ce.format_probe(report))
+        self.assertNotIn('(;', ce.format_probe(report))
+        for row in (report['backends']['standard'], report['backends']['chunked']):
+            self.assertTrue(all(value >= 0 for value in row['max_abs_delta'].values()))
+
+    def test_requested_fused_must_pass(self):
+        import torch
+
+        missing = dict(backend='fused', installed=False, version=None, reason='liger-kernel is not installed')
+        with patch.object(ce, 'fused_availability', return_value=missing):
+            report = ce.probe(torch, 'cpu', requested='fused')
+        self.assertFalse(report['ok'])
+        self.assertEqual(report['backends']['fused']['status'], 'unavailable')
+        self.assertIn('liger-kernel is not installed', report['backends']['fused']['reason'])
+
+    def test_optional_fused_failure_does_not_disable_native_ce(self):
+        import torch
+
+        installed = dict(backend='fused', installed=True, version='fixture', reason=None)
+        original = ce.numerical_check
+
+        def check(torch, device, policy, **kwargs):
+            if policy['backend'] == 'fused':
+                raise RuntimeError('incompatible fixture kernel')
+            return original(torch, device, policy, **kwargs)
+
+        with (patch.object(ce, 'fused_availability', return_value=installed),
+              patch.object(ce, 'numerical_check', side_effect=check)):
+            report = ce.probe(torch, 'cpu')
+        self.assertTrue(report['ok'])
+        self.assertEqual(report['backends']['fused']['status'], 'failed')
+        self.assertIn('incompatible fixture kernel', report['backends']['fused']['reason'])
+
+    def test_probe_rejects_invalid_chunk_and_backend(self):
+        import torch
+
+        with self.assertRaisesRegex(ValueError, 'positive integer'):
+            ce.probe(torch, 'cpu', chunk_size=0)
+        with self.assertRaisesRegex(ValueError, 'Unknown CE backend'):
+            ce.probe(torch, 'cpu', requested='unknown')
+        with self.assertRaisesRegex(ValueError, 'positive integer'):
+            ce.numerical_check(torch, 'cpu', dict(backend='chunked', chunk_size='2'))
 
 
 @unittest.skipUnless(find_spec('torch'), 'install training dependencies')
@@ -199,6 +270,30 @@ class TinyModelTests(unittest.TestCase):
                 for p in model.mtp.parameters():
                     self.assertIsNotNone(p.grad)
                     self.assertEqual(p.grad.count_nonzero(), 0)
+
+    def test_standard_supervised_forward_matches_original_logits_path(self):
+        import torch
+        from kai_model import projection
+        from training import qwen, train
+
+        model = qwen.load_model(str(self.path), dtype=torch.float32)
+        projection.attach(model, STANDARD)
+        batch = [train.Example([1, 2], [3, 4, 5, 6]), train.Example([7], [8])]
+        inputs, labels = train.collate(batch, 0, torch.device('cpu'))
+        model.train()
+
+        def run(unified):
+            model.zero_grad(set_to_none=True)
+            if unified:
+                loss = train.loss_sum(model, batch, 0, torch.device('cpu'))
+            else:
+                loss = train.cross_entropy_sum(model(**inputs).logits, labels)
+            loss.backward()
+            return loss.detach(), {name: p.grad for name, p in model.named_parameters()}
+
+        expected = run(False)
+        actual = run(True)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_benchmark_compares_matched_updates(self):
         from training import cli

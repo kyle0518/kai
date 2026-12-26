@@ -114,11 +114,14 @@ def report(args, revision, benchmark):
             for trial in trials:
                 mode = trial['mode']
                 item = dict(mode=mode, mp_pipeline=trial['mp_pipeline'], gpus=trial['gpus'],
-                            trial_status=trial['status'])
+                            trial_status=trial['status'], linear_ce=trial.get('linear_ce'),
+                            selected=trial.get('selected', False),
+                            gradient_accumulation=trial.get('gradient_accumulation', accumulation))
                 if trial['status'] == 'passed':
                     rate = trial['tokens_per_second']
                     workers = len(trial['gpus']) if mode in ('ddp', 'fsdp2') else 1
-                    group_size = workers * args.batch_size * accumulation
+                    group_size = workers * args.batch_size * item['gradient_accumulation']
+                    item['global_batch_size'] = group_size
                     if group_size not in budgets:
                         budgets[group_size] = update_budget(data, epochs=epochs, step_cap=cap,
                                                             group_size=group_size, seed=seed)

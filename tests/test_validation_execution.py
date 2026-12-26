@@ -146,15 +146,27 @@ class ValidationExecutorTests(unittest.TestCase):
         self.assertAlmostEqual(result.metrics.loss, 10.5)
         self.assertEqual((result.step, result.tokens_seen), (7, 70))
 
-    def test_padding_free_runs_one_sample_per_forward_and_disables_selective_logits(self):
+    def test_padding_free_packs_samples_and_disables_selective_logits(self):
+        from training.variable import VariableLengthBatch
+
         dataset = tiny_dataset(lengths=(2, 3, 4))
         selection = select_validation(dataset, cap=len(dataset), seed=3, kind="unit")
-        result = self.executor(
-            validation_config(batch_size=3, padding_free=True, selective_logits=False)).run(
-                dataset, selection, level="quick", step=2, tokens_seen=20)
 
-        self.assertEqual([len(rows) for rows, _ in self.loss_calls], [1, 1, 1])
-        self.assertTrue(all(kwargs == {"selective_logits": False} for _, kwargs in self.loss_calls))
+        def packed_loss(model, batch, pad, device, **kwargs):
+            self.assertFalse(model.training)
+            self.assertFalse(self.torch.is_grad_enabled())
+            self.loss_calls.append((batch, kwargs))
+            return self.torch.tensor(batch.supervised_tokens, dtype=self.torch.float64)
+
+        result = self.executor(
+            validation_config(batch_size=3, padding_free=True, selective_logits=False),
+            loss_fn=packed_loss).run(dataset, selection, level="quick", step=2, tokens_seen=20)
+
+        self.assertEqual(len(self.loss_calls), 1)
+        batch, kwargs = self.loss_calls[0]
+        self.assertIsInstance(batch, VariableLengthBatch)
+        self.assertEqual(batch.num_samples, 3)
+        self.assertTrue(kwargs == {"selective_logits": False})
         self.assertEqual(result.metrics.examples, 3)
         self.assertEqual(result.metrics.valid_tokens, 9)
         self.assertEqual(result.metrics.loss_sum, 9)

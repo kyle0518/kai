@@ -2,7 +2,7 @@
 
 [Home](../README.md) · **English** · [繁體中文](validation.zh-TW.md) · [Command reference](cli-reference.md)
 
-`--validation-config` opts a CPT, SFT, or QAT run into multi-level, multi-dataset validation. Without it, `--validation-windows`, `--eval-every`, legacy validation, and legacy best-checkpoint selection keep their existing behavior.
+`--validation-config` opts a CPT or SFT run into multi-level, multi-dataset validation. Without it, `--validation-windows`, `--eval-every`, legacy validation, and legacy best-checkpoint selection keep their existing behavior.
 
 Validation is gradient-free. It never changes the learning rate, stops training, or publishes a result when interrupted.
 
@@ -91,7 +91,7 @@ sum(rank LossSum) / sum(rank ValidTokens)
 
 Rank-average losses are never used. Metrics record `loss_sum`, `valid_tokens`, examples, elapsed seconds, peak memory, and tokens/s. Quick and Full results are comparable only when level, dataset fingerprint, source, selection digest, and scoring version match.
 
-Validation has its own batch size and optional token budget. `batch_size: auto` probes complete transformed batches and falls back to batch size 1 on a real OOM. `--eval-batch-size N|auto` overrides the YAML for a run and is stored in the checkpoint for resume. Optional controls include length bucketing, validation-owned padding-free one-sample forwards, chunked cross-entropy, selective logits, and a gzip token cache. Training batch size and gradient accumulation do not control validation memory use.
+Validation has its own batch size and optional token budget. `batch_size: auto` probes complete transformed batches and falls back to batch size 1 on a real OOM. `--eval-batch-size N|auto` overrides the YAML for a run and is stored in the checkpoint for resume. Optional controls include length bucketing, validation-owned padding-free packed batches, chunked cross-entropy, selective logits, and a gzip token cache. Training batch size and gradient accumulation do not control validation memory use.
 
 Interrupted or incomplete validation publishes no history row, report, scheduler observation, or best-checkpoint update.
 

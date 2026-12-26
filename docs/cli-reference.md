@@ -29,20 +29,28 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--optimizer-config JSON` | Built-in config | With `--optimizer mix`, set the optimizer, weight decay and learning rates per group. |
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | Use native BF16 when available. Otherwise prefer FP32; CPT can fall back to FP16 with a warning if needed to fit. For SFT, FP16 is opt-in. |
 | `--tf32 {auto,on,off}` | `auto` | Independently allow TF32 for eligible FP32 CUDA operations when the selected GPUs support it. |
-| `--goal {fit,throughput}` | `fit` | **`fit`:** Start here if you’re not sure the run fits or want to use fewer GPUs. **`throughput`:** Use this for a long run when multiple GPUs are available and you want to finish sooner. An eligible DDP layout actually runs a short training trial; other fitting layouts at the same precision can win if faster. |
+| `--goal {fit,throughput}` | `fit` | `fit` favors fewer GPUs. `throughput` checks VRAM for each CE and layout combination, then compares aggregate supervised tokens/s on eligible single GPU, DDP, serial MP, pipelined MP and FSDP2 runs at the same precision. |
 | `--parallelism MODE` | Unset (automatic) | Only consider `ddp`, `fsdp2`, `mp`, or `mp-pipeline` when explicitly chosen. |
 | `--max-length N` | Start at `2048` tokens | Try shorter windows only if no length was specified. |
-| `--loss-backend` / `--logit-chunk-size` | `auto` | Use the same vocabulary projection policy for the memory estimate, synthetic trials and training command. |
+| `--loss-backend` / `--logit-chunk-size` | `auto` | `throughput` compares standard and chunked CE. Pin a backend or a chunk size to narrow the search. |
+| `--compare-fused` | Off | With `--goal throughput`, add Liger fused CE to the synthetic trials when its optional dependencies are installed. The recommended train command carries the measured winner. |
 | `--batch-size N` | `1` per GPU | Set examples per batch per device. |
+| `--packing {off,bfd}` | `off` | Opt in to Best-Fit Decreasing sequence packing. `bfd` requires `--token-budget`; a budget without `bfd` plans padded token batches. |
+| `--token-budget N` | Unset | Set decoder tokens per microbatch and choose its example count automatically. |
+| `--token-budget-scope {rank,global}` | `rank` | `global` divides the requested budget by data-parallel ranks and gradient accumulation. |
+| `--packing-shuffle` / `--no-packing-shuffle` | On | Control seeded per-epoch repacking and bin shuffling. |
 | `--epochs N` | `1` | Estimate these full passes and include the setting in the suggested command. |
 | `--max-steps N` | Unset | Cap optimizer updates. Layouts can process different token counts for the same cap. |
-| `--gradient-accumulation N` | `2` for the trial; `16` for training | Use the same accumulation in the trial, estimate and training command. Larger values take longer to test. |
+| `--global-batch-size N` | Automatic | Fix total examples per update in trials and training. Only layouts where N is divisible by batch size times data parallel replicas qualify. |
+| `--gradient-accumulation N` | Depends on layout | Pin microbatches per rank. Global batches can differ between layouts. Mutually exclusive with `--global-batch-size`. |
 | `--warmup` | Off | Pass automatic LR warmup to the recommended train command. Does not change benchmark warmup. |
 | `--seed N` | `42` | Match the training shuffle when estimating a capped, partial epoch. |
-| `--no-benchmark` | Off | Estimate memory without running synthetic training on DDP, MP or FSDP2. |
+| `--no-benchmark` | Off | Estimate VRAM and skip all synthetic trials. |
 | `--details` | Off | Show memory estimates, candidate layouts, and trial diagnostics. |
 | `--json` | Off | Print machine-readable output instead of text. |
 | `-h` / `--help` | Off | Show help without probing GPUs. |
+
+With token batching enabled and a prepared `train.jsonl` under `--data`, the JSON plan also includes `batching` (the resolved policy) and `batching_metrics` (`packed_batches`, `valid_tokens`, `padding_ratio`, and `packing_utilization` for epoch 0). The suggested command keeps the requested budget, scope, and shuffle setting. Token batching excludes MP pipeline; use one GPU, DDP, FSDP2, or serial MP. See [variable-length packing](variable-length.md) for isolation and validation details.
 
 <a id="train"></a>
 ## Train: `./kai train`
@@ -71,6 +79,10 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--logit-chunk-size N` | `auto` | Up to 256 supervised positions per projection, or 128 with MTP. Available with `auto` and `chunked`. |
 | `--attention-backend` | `auto` (SDPA on CUDA) | `--attention-backend eager` uses the reference full-attention path. See [CUDA training kernels](attention.md) for DeltaNet kernel checks. |
 | `--batch-size` | `1` per GPU | `--batch-size 2` processes two windows at a time per GPU. |
+| `--packing {off,bfd}` | `off` | Opt in to Best-Fit Decreasing sequence packing. CPT/SFT keep samples isolated by default; `bfd` requires `--token-budget`. |
+| `--token-budget N` | Unset | Choose each microbatch's example count from decoder-token lengths. Without `bfd`, use padded token-budget batches. |
+| `--token-budget-scope {rank,global}` | `rank` | `global` treats the budget as one optimizer step and divides it by data-parallel ranks and gradient accumulation. |
+| `--packing-shuffle` / `--no-packing-shuffle` | On | Control seeded per-epoch repacking and bin shuffling. Resume inherits the recorded policy when omitted. |
 | `--gradient-accumulation` | `16` batches | `--gradient-accumulation 32` doubles the number of batches per update without raising `--batch-size`. |
 | `--optimizer` | `adafactor` for full training | `--optimizer lion`, `--optimizer muon`, or `--optimizer adamw`. See [optimizer settings](optimizers.md). |
 | `--optimizer-config JSON` | Built-in config | With `--optimizer mix`, set the optimizer, weight decay and learning rates per group. |
@@ -124,6 +136,16 @@ CPT, SFT, QAT and validation score the entire vocabulary. `standard` projects th
 
 `fused` is experimental and opt-in. It needs CUDA with BF16 or FP32, [Liger Kernel](https://github.com/linkedin/Liger-Kernel) with `accum_dtype` support, and Triton. The kernel manages its own tiles. Incompatible dependencies raise an error. Planning reserves space for a full projection pending measurements on your GPU.
 
+Use Doctor to check the actual GPU before choosing a backend. `--check-ce` compares standard and chunked loss, hidden-state gradients and tied-head gradients against the same reference, and probes Liger when it is installed. Pass `--loss-backend fused` to make a Liger failure fatal; an optional installed kernel that fails is reported without rejecting native PyTorch CE.
+
+```sh
+./kai doctor --check-ce
+./kai doctor --check-ce --loss-backend fused
+./kai plan cpt --goal throughput --compare-fused --json plan.json
+```
+
+The last command measures standard, chunked and fused CE across eligible layouts. Copy its `recommended_usage` to train with the selected backend and chunk size. Without `--compare-fused`, throughput planning keeps the native PyTorch comparison.
+
 `--resume` inherits the checkpoint policy and rejects changes to the backend, chunk size or recorded Liger version. Omit both flags to keep the original math when resuming older checkpoints.
 
 Run these checks on a GPU where both configurations fit. Compare `losses`, `peak_allocated_bytes_by_device` and `effective_tokens_per_second` in the JSON. To compare two caps, use `--baseline-loss-backend chunked --baseline-logit-chunk-size 128`.
@@ -143,6 +165,17 @@ On two GPUs, this sweep uses pinned Qwen3.5-0.8B, FP32, serial MP, Adafactor and
 ./kai bench-train --model Qwen/Qwen3.5-0.8B --parallelism mp \
   --lengths 1024 2048 --chunks 256 512
 ```
+
+### Token-budget batching plans
+
+`kai bench-train` accepts the same `--packing`, `--token-budget`, `--token-budget-scope`, and `--packing-shuffle` options, plus `--baseline-*` counterparts. Each JSON result records its `batching` policy and `batching_metrics` when enabled. These are token-only epoch plans over the synthetic lengths, not GPU kernel measurements; timed updates still use the matched legacy fixed batches.
+
+```sh
+./kai bench-train --model Qwen/Qwen3.5-2B --device cuda --max-length 2048 \
+  --packing bfd --token-budget 4096 --token-budget-scope global --json batching.json
+```
+
+`kai doctor` accepts the same batching flags to validate their combinations before probing GPUs.
 
 ## Training records and resumption
 

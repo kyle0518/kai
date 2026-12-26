@@ -2,7 +2,7 @@
 
 [首頁](../README.zh-TW.md) · **繁體中文** · [English](validation.md) · [指令參考](cli-reference.zh-TW.md)
 
-`--validation-config` 可讓 CPT、SFT 或 QAT 訓練選用多層級、多資料集驗證。未提供時，`--validation-windows`、`--eval-every`、舊版驗證與舊版最佳 checkpoint 挑選方式維持原行為。
+`--validation-config` 可讓 CPT 或 SFT 訓練選用多層級、多資料集驗證。未提供時，`--validation-windows`、`--eval-every`、舊版驗證與舊版最佳 checkpoint 挑選方式維持原行為。
 
 驗證不會建立梯度、改變學習率或停止訓練。驗證一旦中斷，也不會發佈結果。
 
@@ -91,7 +91,7 @@ sum(rank LossSum) / sum(rank ValidTokens)
 
 不會取各 rank loss 的平均。指標記錄 `loss_sum`、`valid_tokens`、列數、經過時間、峰值記憶體與 tokens／秒。只有層級、資料集指紋、來源、選擇摘要與計分版本都相同時，Quick 與 Full 結果才可比較。
 
-驗證使用獨立 batch size 與選用 token 預算。`batch_size: auto` 會探測實際轉換後的完整批次，遇到真正的 OOM 時退回 batch size 1。`--eval-batch-size N|auto` 可覆蓋 YAML，並寫入 checkpoint 供續跑沿用。選用功能包含長度分桶、驗證專用的無 padding 單列 forward、分塊交叉熵、選擇性 logits 與 gzip token cache。訓練 batch size 與梯度累積不控制驗證記憶體。
+驗證使用獨立 batch size 與選用 token 預算。`batch_size: auto` 會探測實際轉換後的完整批次，遇到真正的 OOM 時退回 batch size 1。`--eval-batch-size N|auto` 可覆寫 YAML，並寫入 checkpoint 供續跑沿用。選用功能包含長度分桶、驗證專用的無 padding 打包批次、分塊交叉熵、選擇性 logits 與 gzip token cache。訓練 batch size 與梯度累積不控制驗證記憶體。
 
 驗證中斷或不完整時，不會寫入歷史列、報告、排程觀察或最佳 checkpoint 更新。
 

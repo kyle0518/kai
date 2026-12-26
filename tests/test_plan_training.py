@@ -1,5 +1,5 @@
 """Read-only layout selection, pinned model metadata and public launcher."""
-from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from importlib.util import find_spec
 import io
 import json
@@ -18,6 +18,21 @@ from training.plan_memory import Peak, Shape, fsdp_state
 
 ENTRY = Path(__file__).resolve().parents[1] / 'kai'
 GIB = plan.GIB
+
+
+@contextmanager
+def patched_torch(module):
+    """Replace Torch without unloading modules imported by the test."""
+    missing = object()
+    previous = sys.modules.get('torch', missing)
+    sys.modules['torch'] = module
+    try:
+        yield
+    finally:
+        if previous is missing:
+            sys.modules.pop('torch', None)
+        else:
+            sys.modules['torch'] = previous
 
 
 def card(index, free, bf16=True, name='fixture'):
@@ -43,7 +58,7 @@ class PlanTests(unittest.TestCase):
 
         def raw(stage, *flags):
             argv = ['plan', stage, '--no-benchmark', '--json', *flags]
-            with (patch.dict(sys.modules, {'torch': fake_torch}),
+            with (patched_torch(fake_torch),
                   patch.object(plan, 'detect', return_value=(gpu, 1, False, [])),
                   patch.object(plan, 'model_budget', return_value=(qwen.BASE_REVISION, budgets)),
                   redirect_stdout(io.StringIO())):
@@ -86,7 +101,7 @@ class PlanTests(unittest.TestCase):
             yield plan.Layout('single', tuple(gpu), (peak,), 'bf16', True)
 
         def raw(*flags):
-            with (patch.dict(sys.modules, {'torch': SimpleNamespace()}),
+            with (patched_torch(SimpleNamespace()),
                   patch.object(plan, 'detect', return_value=(gpu, 1, False, [])),
                   patch.object(plan, 'model_budget', return_value=(
                       qwen.BASE_REVISION, dict(self.budget, parameters=100))),
@@ -109,12 +124,232 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(choices)
         self.assertTrue(all(c.mode == 'split' and c.mp_pipeline for c in choices))
 
+    def test_token_batching_excludes_pipeline_from_automatic_layouts(self):
+        pair = (card(0, 64), card(1, 64))
+        legacy = list(plan.layouts(pair, self.budget, goal='throughput', optimizer='adafactor',
+                                   batch_size=1, max_length=128, nccl=True))
+        planned = list(plan.layouts(pair, self.budget, goal='throughput', optimizer='adafactor',
+                                    batch_size=1, max_length=128, nccl=True, token_batching=True))
+        self.assertTrue(any(c.mp_pipeline for c in legacy))
+        self.assertTrue(planned)
+        self.assertTrue(all(not c.mp_pipeline for c in planned))
+
+    def test_global_token_budget_memory_shape_uses_each_layout_world(self):
+        gpus = [card(0, 64), card(1, 64)]
+        budgets = dict(self.budget, parameters=100, config={})
+        estimates = []
+
+        def estimate(shape, states, **kwargs):
+            estimates.append((kwargs['mode'], len(states), kwargs['max_length']))
+            return (Peak(GIB, GIB, GIB),) * len(states)
+
+        with (patch.dict(sys.modules, {'torch': SimpleNamespace(optim=SimpleNamespace(Muon=object()))}),
+              patch.object(plan, 'detect', return_value=(gpus, 2, True, [])),
+              patch.object(plan, 'model_budget', return_value=(qwen.BASE_REVISION, budgets)),
+              patch.object(plan, 'estimate', side_effect=estimate),
+              redirect_stdout(io.StringIO())):
+            result = cli.main(['plan', 'cpt', '--parallelism', 'ddp', '--optimizer', 'adafactor',
+                               '--packing', 'bfd', '--token-budget', '8192', '--token-budget-scope', 'global',
+                               '--gradient-accumulation', '8', '--max-length', '2048',
+                               '--no-benchmark', '--json'])
+        self.assertEqual(result['batching']['token_budget'], 512)
+        self.assertTrue(estimates)
+        self.assertTrue(all(mode == 'ddp' and world == 2 and length == 2048
+                            for mode, world, length in estimates), estimates)
+
     def test_single_by_default_and_ddp_for_throughput(self):
         cards = [card(0, 22), card(1, 23)]
         self.assertEqual(self.select(cards).mode, 'single')
         self.assertEqual(self.select(cards, goal='throughput').mode, 'ddp')
         self.assertEqual(self.select(cards, goal='throughput', nccl=False).mode, 'single')
         self.assertEqual(self.select([cards[0], card(1, 23, False)], goal='throughput').mode, 'single')
+
+    def test_fused_ce_candidates_require_explicit_opt_in(self):
+        from training import plan_search
+
+        baseline = dict(backend='chunked', chunk_size=256)
+        args = SimpleNamespace(goal='throughput', loss_backend=None, logit_chunk_size=None,
+                               mtp=False, compare_fused=False)
+        installed = dict(installed=True, version='fixture')
+        with patch.object(plan_search.ce, 'fused_availability', return_value=installed):
+            self.assertFalse(any(p['backend'] == 'fused' for p in plan_search.policies(args, baseline, 2048, 1)))
+            args.compare_fused = True
+            choices = plan_search.policies(args, baseline, 2048, 1)
+            self.assertIn(dict(backend='fused', liger_version='fixture'), choices)
+            args.loss_backend = 'standard'
+            baseline = dict(backend='standard')
+            self.assertEqual([p['backend'] for p in plan_search.policies(args, baseline, 2048, 1)],
+                             ['standard', 'fused'])
+            args.loss_backend = 'fused'
+            baseline = dict(backend='fused', liger_version='fixture')
+            self.assertEqual(plan_search.policies(args, baseline, 2048, 1), [baseline])
+            baseline = dict(backend='fused')
+            self.assertEqual(plan_search.policies(args, baseline, 2048, 1), [baseline])
+        args.loss_backend = 'standard'
+        baseline = dict(backend='standard')
+        with patch.object(plan_search.ce, 'fused_availability',
+                          return_value=dict(installed=False, version=None, reason='missing')):
+            self.assertFalse(any(p['backend'] == 'fused' for p in plan_search.policies(args, baseline, 2048, 1)))
+
+    def test_explicit_chunked_keeps_the_full_projection_candidate(self):
+        from training import plan_search
+
+        args = SimpleNamespace(goal='throughput', loss_backend='chunked', logit_chunk_size=None,
+                               mtp=False, compare_fused=False)
+        baseline = dict(backend='chunked', chunk_size=256)
+        for length, size in ((256, 256), (512, 512), (2048, 2048), (2049, 2048)):
+            with self.subTest(length=length):
+                choices = plan_search.policies(args, baseline, length, 1)
+                self.assertIn(dict(backend='chunked', chunk_size=size), choices)
+                self.assertFalse(any(policy['backend'] == 'standard' for policy in choices))
+        choices = plan_search.policies(args, baseline, 2050, 1)
+        self.assertIn(dict(backend='chunked', chunk_size=2048), choices)
+
+    def test_compare_fused_requires_measured_throughput_trials(self):
+        cases = [
+            (['--goal', 'fit', '--compare-fused'], '--compare-fused requires --goal throughput'),
+            (['--goal', 'throughput', '--compare-fused', '--no-benchmark'],
+             '--compare-fused requires synthetic trials'),
+            (['--goal', 'throughput', '--compare-fused', '--mixed-precision', 'fp16'],
+             '--compare-fused requires BF16 or FP32'),
+        ]
+        for flags, message in cases:
+            with (self.subTest(flags=flags), redirect_stderr(io.StringIO()) as err,
+                  self.assertRaises(SystemExit) as outcome):
+                cli.main(['plan', 'cpt', *flags])
+            self.assertEqual(outcome.exception.code, 2)
+            self.assertIn(message, err.getvalue())
+
+    def test_fused_unavailable_note_matches_explicit_request(self):
+        missing = dict(backend='fused', installed=False, version=None, reason='liger-kernel is not installed')
+        for backend, wording in ((None, 'was not benchmarked'), ('fused', 'is unavailable')):
+            flags = ['plan', '--json', '--goal', 'throughput', '--compare-fused']
+            if backend:
+                flags.extend(('--loss-backend', backend))
+            out = io.StringIO()
+            with (self.subTest(backend=backend),
+                  patched_torch(SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))),
+                  patch.object(plan.ce, 'fused_availability', return_value=missing), redirect_stdout(out)):
+                doc = cli.main(flags)
+            self.assertIn(f'Liger fused CE {wording}', ' '.join(doc['notes']))
+    def test_plan_preserves_batching_policy_and_computes_length_metrics(self):
+        from training import plan_eta
+
+        gpu = [card(0, 64)]
+        counts = [20, 12, 8, 4]
+        targets = plan_eta.Targets(len(counts), sum(counts), counts.__getitem__)
+        budgets = dict(self.budget, parameters=100, config={})
+
+        def run(*flags):
+            out = io.StringIO()
+            with (patch.dict(sys.modules, {'torch': SimpleNamespace(optim=SimpleNamespace(Muon=object()))}),
+                  patch.object(plan, 'detect', return_value=(gpu, 1, False, [])),
+                  patch.object(plan, 'model_budget', return_value=(qwen.BASE_REVISION, budgets)),
+                  patch.object(plan_eta, 'has_training_file', return_value=True),
+                  patch.object(plan_eta, 'prepared_targets', return_value=nullcontext(targets)) as prepared,
+                  redirect_stdout(out)):
+                result = cli.main(['plan', 'cpt', '--no-benchmark', '--json', '--max-length', '128',
+                                   '--optimizer', 'adafactor', *flags])
+            return result, json.loads(out.getvalue()), prepared
+
+        legacy, _, prepared = run()
+        self.assertNotIn('batching', legacy)
+        self.assertNotIn('--packing', shlex.split(legacy['recommended_usage']))
+        prepared.assert_not_called()
+        result, doc, prepared = run(
+            '--packing', 'bfd', '--token-budget', '64', '--token-budget-scope', 'global',
+            '--gradient-accumulation', '2', '--no-packing-shuffle')
+        self.assertEqual(result, doc)
+        prepared.assert_called_once()
+        self.assertEqual(doc['batching'], dict(
+            mode='packed', token_budget=32, requested_token_budget=64,
+            token_budget_scope='global', shuffle=False, seed=42,
+            gradient_accumulation=2, automatic_microbatch_size=True))
+        metrics = doc['batching_metrics']
+        self.assertEqual((metrics['packed_batches'], metrics['valid_tokens'], metrics['padding_ratio']),
+                         (2, 44, 0.0))
+        self.assertEqual(metrics['supervised_tokens'], 44)
+        self.assertAlmostEqual(metrics['packing_utilization'], 44 / 64)
+        self.assertEqual((metrics['epoch'], metrics['optimizer_steps']), (0, 1))
+        command = shlex.split(doc['recommended_usage'])
+        for flag, value in (('--packing', 'bfd'), ('--token-budget', '64'),
+                            ('--token-budget-scope', 'global')):
+            self.assertEqual(command[command.index(flag) + 1], value)
+        self.assertIn('--no-packing-shuffle', command)
+        text = io.StringIO()
+        with redirect_stdout(text):
+            plan.print_report(doc)
+        self.assertIn('Token batching: packed', text.getvalue())
+        self.assertIn('padding 0.0%', text.getvalue())
+        self.assertIn('packing utilization 68.8%', text.getvalue())
+
+    def test_token_batching_memory_envelope_accounts_for_padded_rectangles(self):
+        self.assertEqual(plan.batching_memory_shape(128, 64, packing=True), (1, 128))
+        self.assertEqual(plan.batching_memory_shape(128, 256, packing=True), (1, 256))
+        # No dataset metadata: bound the worst possible positive-length bin.
+        self.assertEqual(plan.batching_memory_shape(128, 64, packing=False), (1, 1056))
+        self.assertEqual(plan.batching_memory_shape(128, 256, packing=False), (1, 16512))
+        # One long row plus many unit rows fits the token budget but forms a
+        # much larger padded rectangle; the fallback bound must still cover it.
+        self.assertEqual(plan.batching_memory_shape(2048, 4096, packing=False), (1, 4196352))
+        # Prepared lengths give the actual BFD rectangle instead of that worst case.
+        args = SimpleNamespace(stage='cpt', data='unused', model='fixture', max_length=99, seed=42)
+        with (patch.object(plan.plan_eta, 'has_training_file', return_value=True),
+              patch.object(plan, 'batching_lengths', return_value=((100, 3, 3), (99, 2, 2)))):
+            self.assertEqual(plan.batching_memory_shape(
+                99, 103, packing=False, args=args, revision=None), (1, 297))
+
+    def test_plan_batching_policy_uses_data_parallel_world_and_skips_missing_lengths(self):
+        args = SimpleNamespace(packing='bfd', token_budget=128, token_budget_scope='global',
+                               packing_shuffle=True, seed=7)
+        policy = plan.batching_policy(args, world=2, accumulation=4)
+        self.assertEqual((policy.token_budget, policy.requested_token_budget), (16, 128))
+        self.assertIsNone(plan.batching_policy(SimpleNamespace(), world=2, accumulation=4))
+        with (patch.object(plan.plan_eta, 'has_training_file', return_value=False),
+              patch.object(plan.plan_eta, 'prepared_targets', side_effect=AssertionError('read missing data'))):
+            self.assertIsNone(plan.batching_metrics(args, None, policy, world=2, accumulation=4))
+
+        padded_args = SimpleNamespace(stage='cpt', data='unused', model='fixture', max_length=128,
+                                      packing='off', token_budget=16, token_budget_scope='rank',
+                                      packing_shuffle=False, seed=7, gradient_accumulation=1)
+        counts = [20, 12, 8, 4]
+        targets = plan.plan_eta.Targets(len(counts), sum(counts), counts.__getitem__)
+        padded = plan.batching_policy(padded_args, world=1, accumulation=1)
+        with (patch.object(plan.plan_eta, 'has_training_file', return_value=True),
+              patch.object(plan.plan_eta, 'prepared_targets', return_value=nullcontext(targets))):
+            metrics = plan.batching_metrics(padded_args, None, padded, world=1, accumulation=1)
+        self.assertEqual(padded.record()['mode'], 'padded-tokens')
+        self.assertEqual((metrics['packed_batches'], metrics['valid_tokens']), (3, 44))
+        self.assertAlmostEqual(metrics['padding_ratio'], 8 / 52)
+        self.assertAlmostEqual(metrics['packing_utilization'], 44 / 52)
+
+        budget_args = SimpleNamespace(**{**vars(padded_args), 'packing': 'bfd', 'epochs': 2, 'max_steps': 2})
+        planned = plan.batching_policy(budget_args, world=1, accumulation=1)
+        with (patch.object(plan.plan_eta, 'has_training_file', return_value=True),
+              patch.object(plan.plan_eta, 'prepared_targets', return_value=nullcontext(targets))):
+            updates, tokens = plan.batching_update_budget(budget_args, None, planned, world=1)
+        self.assertEqual((updates, tokens), (2, 36))
+
+    def test_plan_sft_batching_metrics_use_prompt_and_answer_lengths(self):
+        from training import train
+
+        args = SimpleNamespace(stage='sft', data='unused', model='fixture', max_length=128,
+                               packing='bfd', token_budget=12, token_budget_scope='rank',
+                               packing_shuffle=True, seed=7, gradient_accumulation=1)
+        examples = [SimpleNamespace(prompt=[1] * 10, target=[2] * 4, length=14),
+                    SimpleNamespace(prompt=[1] * 2, target=[2] * 10, length=12)]
+        policy = plan.batching_policy(args, world=1, accumulation=1)
+        with (patch.object(plan.plan_eta, 'has_training_file', return_value=True),
+              patch.object(plan.qwen, 'load_tokenizer', return_value=object()) as tokenizer,
+              patch.object(train, 'verify_inputs'),
+              patch.object(train, 'read_split', return_value=examples) as read):
+            metrics = plan.batching_metrics(args, None, policy, world=1, accumulation=1)
+        tokenizer.assert_called_once_with('fixture', None)
+        read.assert_called_once_with(Path('unused') / 'train.jsonl', tokenizer.return_value, 128)
+        self.assertEqual((metrics['packed_batches'], metrics['valid_tokens'], metrics['supervised_tokens']),
+                         (2, 24, 14))
+        self.assertEqual(metrics['padding_ratio'], 0.0)
+        self.assertAlmostEqual(metrics['packing_utilization'], 24 / 25)
 
     def test_measured_throughput_gates_vram_and_compares_matching_precision(self):
         a, b = card(0, 16), card(1, 16)
@@ -166,7 +401,7 @@ class PlanTests(unittest.TestCase):
         def run(responses, *tail):
             config = dict(self.budget, config={}, parameters=100)
             stdout = io.StringIO()
-            with (patch.dict(sys.modules, {'torch': SimpleNamespace(optim=SimpleNamespace())}),
+            with (patched_torch(SimpleNamespace(optim=SimpleNamespace())),
                   patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0,1'}),
                   patch.object(plan, 'detect', return_value=(cards, 2, True, [])),
                   patch.object(plan, 'model_budget', return_value=(qwen.MODEL_REVISION, config)),
@@ -300,7 +535,7 @@ class PlanTests(unittest.TestCase):
         def run(mode, devices, *tail):
             out = io.StringIO()
             fixture = SimpleNamespace(optim=SimpleNamespace())
-            with (patch.dict(sys.modules, {'torch': fixture}),
+            with (patched_torch(fixture),
                   patch.object(plan, 'detect', return_value=(devices, len(devices), True, [])),
                   patch.object(plan, 'model_budget', return_value=(
                       qwen.MODEL_REVISION, dict(self.budget, parameters=100, config={}))),
@@ -549,7 +784,7 @@ print('result-marker', flush=True)
         cards = [card(0, 30, False)]
         with (patch.object(plan, 'detect', return_value=(cards, 1, False, [])),
               patch.object(plan, 'model_budget', return_value=(qwen.BASE_REVISION, dict(self.budget, parameters=1))),
-              patch.dict(sys.modules, {'torch': SimpleNamespace()})):
+              patched_torch(SimpleNamespace())):
             out = io.StringIO()
             with redirect_stdout(out):
                 cli.main(['plan','sft','--data','data/sft','--mixed-precision','fp16','--tf32','off'])
@@ -668,7 +903,7 @@ print('result-marker', flush=True)
 
         def recommended(stage, *opts):
             out = io.StringIO()
-            with (chdir(root), patch.dict(sys.modules, {'torch': fake_torch}),
+            with (chdir(root), patched_torch(fake_torch),
                   patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0'}), redirect_stdout(out),
                   patch.object(plan, 'detect', return_value=(gpu, 1, False, [])),
                   patch.object(plan, 'model_budget', return_value=(
@@ -731,7 +966,7 @@ print('result-marker', flush=True)
     def test_public_plan_without_gpu_reports_action_and_does_not_read_model(self):
         fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
         out, err = io.StringIO(), io.StringIO()
-        with (patch.dict(sys.modules, {'torch': fake_torch}), redirect_stdout(out), redirect_stderr(err),
+        with (patched_torch(fake_torch), redirect_stdout(out), redirect_stderr(err),
               patch.object(plan, 'model_budget', side_effect=AssertionError('model was read'))):
             cli.main(['plan', '--json'])
         self.assertEqual(err.getvalue(), '')
@@ -741,7 +976,7 @@ print('result-marker', flush=True)
         self.assertNotIn('recommended_usage', doc)
 
         out, err = io.StringIO(), io.StringIO()
-        with (patch.dict(sys.modules, {'torch': fake_torch}), redirect_stdout(out), redirect_stderr(err),
+        with (patched_torch(fake_torch), redirect_stdout(out), redirect_stderr(err),
               patch.object(plan.plan_eta, 'has_training_file', return_value=False)):
             cli.main(['plan', '--esc'])
         self.assertIn('No recommended training command.', out.getvalue())
@@ -802,7 +1037,7 @@ print('result-marker', flush=True)
                     return SimpleNamespace(update=lambda x: progress_messages.append(('update', x)))
                 view = (progress_style.NotebookView(output, str, display)
                         if render == 'notebook-kernel' else None)
-                with (patch.dict(os.environ, env, clear=True), patch.dict(sys.modules, {'torch': SimpleNamespace()}),
+                with (patch.dict(os.environ, env, clear=True), patched_torch(SimpleNamespace()),
                       redirect_stdout(output), redirect_stderr(output),
                       patch.object(progress_style, 'notebook_view', return_value=view),
                       patch.object(plan, 'report', side_effect=report)):
@@ -863,7 +1098,7 @@ print('result-marker', flush=True)
                     return dict(gpus=[], recommendation=None, reason='No GPU fits.', optimizer='auto')
                 output = io.StringIO()
                 with (patch.dict(os.environ, {'KAGGLE_KERNEL_RUN_TYPE': 'Interactive'}, clear=True),
-                      patch.dict(sys.modules, {'torch': SimpleNamespace()}), redirect_stdout(output),
+                      patched_torch(SimpleNamespace()), redirect_stdout(output),
                       redirect_stderr(output), patch.object(plan, 'report', side_effect=report),
                       patch.object(progress_style, 'notebook_view', return_value=None)):
                     if error:
@@ -942,6 +1177,126 @@ class RealModelPlan(unittest.TestCase):
                 selected = plan.recommend(gpu, budget, goal='fit', optimizer='adafactor', max_length=128,
                                           batch_size=1, nccl=True)
                 self.assertEqual(selected.mode, 'split')
+
+    def dual_t4_plan(self, length, measure, *flags):
+        cards = [plan.GPU(i, 'Tesla T4', int(14.46*GIB), int(14.56*GIB), False) for i in range(2)]
+        with (patch.object(plan, 'detect', return_value=(cards, 2, True, [])),
+              patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0,1'}),
+              patch.object(plan_benchmark, 'worker_command', side_effect=measure),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+            return cli.main(['plan', 'cpt', '--model', 'Qwen/Qwen3.5-0.8B', '--max-length', str(length),
+                             '--goal', 'throughput', '--json', *flags])
+
+    def test_throughput_selects_chunked_ddp_when_standard_exceeds_vram(self):
+        def measure(layout, _, *, payload):
+            self.assertEqual(payload['linear_ce'], layout.linear_ce)
+            self.assertEqual(payload['microbatches'] * layout.replicas, 4)
+            self.assertEqual(payload['mixed_precision'], 'off')
+            self.assertGreaterEqual(layout.spare, 0)
+            size = layout.linear_ce.get('chunk_size')
+            if layout.mode == 'ddp':
+                return dict(status='passed', tokens_per_second={512: 620, 256: 610, 128: 550}[size])
+            return dict(status='passed', tokens_per_second=380)
+
+        doc = self.dual_t4_plan(4096, measure)
+        runs = doc['benchmark']['runs']
+        self.assertEqual({(r['mode'], r['mp_pipeline']) for r in runs},
+                         {('ddp', False), ('single', False), ('split', False), ('split', True), ('fsdp2', False)})
+        self.assertEqual({r['global_batch_size'] for r in runs}, {16})
+        self.assertEqual({r['trial_global_batch_size'] for r in runs}, {4})
+        self.assertEqual({r['linear_ce']['chunk_size'] for r in runs if r['mode'] == 'ddp'}, {128, 256, 512})
+        standard = next(row for row in doc['ce_candidates']
+                        if row['mode'] == 'ddp' and row['linear_ce']['backend'] == 'standard')
+        self.assertEqual(standard['status'], 'insufficient_vram')
+        self.assertGreater(min(standard['required_bytes']), 14.46 * GIB)
+        self.assertEqual(doc['tokens_per_second'], 620)
+        self.assertEqual(doc['linear_ce'], dict(backend='chunked', chunk_size=512))
+        self.assertEqual([r['mode'] for r in runs if r.get('selected')], ['ddp'])
+        for flag in ('--parallelism ddp --nproc 2', '--loss-backend chunked --logit-chunk-size 512',
+                     '--gradient-accumulation 8'):
+            self.assertIn(flag, doc['recommended_usage'])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            plan.print_report(doc, details=True)
+        self.assertIn('DDP standard', out.getvalue())
+        self.assertIn('skipped, insufficient VRAM', out.getvalue())
+        self.assertIn('* DDP', out.getvalue())
+        self.assertIn('chunked/512', out.getvalue())
+
+    def test_throughput_compares_standard_mp_with_chunked_ddp_at_fixed_global_batch(self):
+        def measure(layout, _, *, payload):
+            self.assertEqual(payload['microbatches'] * layout.replicas, 6)
+            if layout.mode == 'ddp' and layout.linear_ce.get('chunk_size') == 512:
+                return dict(status='oom')
+            fast = layout.mode == 'split' and not layout.mp_pipeline and layout.linear_ce['backend'] == 'standard'
+            return dict(status='passed', tokens_per_second=500 if fast else 400)
+
+        doc = self.dual_t4_plan(2048, measure, '--global-batch-size', '6')
+        self.assertEqual(doc['parallelism'], 'mp')
+        self.assertEqual(doc['linear_ce'], dict(backend='standard'))
+        self.assertIn('--loss-backend standard', doc['recommended_usage'])
+        self.assertNotIn('--logit-chunk-size', doc['recommended_usage'])
+        self.assertIn('--gradient-accumulation 6', doc['recommended_usage'])
+        runs = doc['benchmark']['runs']
+        self.assertEqual({r['global_batch_size'] for r in runs}, {6})
+        self.assertTrue(any(r['status'] == 'oom' for r in runs))
+        self.assertFalse(any(r['mode'] == 'ddp' and r['linear_ce']['backend'] == 'standard' for r in runs))
+
+    def test_throughput_can_measure_and_recommend_fused_ce(self):
+        from training import plan_search
+
+        def measure(layout, _, *, payload):
+            self.assertEqual(payload['linear_ce'], layout.linear_ce)
+            if layout.linear_ce['backend'] == 'fused':
+                return dict(status='passed', tokens_per_second=900)
+            return dict(status='passed', tokens_per_second=400)
+
+        availability = dict(backend='fused', installed=True, version='fixture', reason=None)
+        with patch.object(plan_search.ce, 'fused_availability', return_value=availability):
+            doc = self.dual_t4_plan(512, measure, '--compare-fused')
+        self.assertEqual(doc['fused_ce'], availability)
+        self.assertTrue(any(run['linear_ce']['backend'] == 'fused' for run in doc['benchmark']['runs']))
+        self.assertTrue(any(row['linear_ce']['backend'] == 'fused' for row in doc['ce_candidates']))
+        self.assertEqual(doc['linear_ce']['backend'], 'fused')
+        self.assertIn('--loss-backend fused', doc['recommended_usage'])
+        self.assertNotIn('--logit-chunk-size', doc['recommended_usage'])
+
+    def test_throughput_honors_pinned_ce_and_accumulation(self):
+        def measure(layout, _, *, payload):
+            self.assertEqual(payload['microbatches'], 2)
+            self.assertEqual(payload['linear_ce'], dict(backend='chunked', chunk_size=192))
+            return dict(status='passed', tokens_per_second=450 if layout.mode == 'single' else 200)
+
+        flags = ('--logit-chunk-size', '192', '--gradient-accumulation', '2')
+        doc = self.dual_t4_plan(2048, measure, *flags)
+        self.assertEqual(doc['recommendation'], 'single')
+        self.assertEqual(doc['layout_options'][0]['status'], 'slower')
+        self.assertIn('--gradient-accumulation 2', doc['recommended_usage'])
+        self.assertIn('--logit-chunk-size 192', doc['recommended_usage'])
+        with self.subTest(flags=['--parallelism', 'mp-pipeline', '--gradient-accumulation', '1']), \
+                self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            self.dual_t4_plan(2048, AssertionError('invalid flags'),
+                              '--parallelism', 'mp-pipeline', '--gradient-accumulation', '1')
+
+    def test_throughput_honors_pinned_ce_and_indivisible_batch(self):
+        def measure(layout, _, *, payload):
+            self.assertEqual(layout.replicas, 1)
+            self.assertEqual(payload['linear_ce'], dict(backend='chunked', chunk_size=192))
+            return dict(status='passed', tokens_per_second=450 if layout.mode == 'single' else 200)
+
+        flags = ('--global-batch-size', '3', '--logit-chunk-size', '192')
+        doc = self.dual_t4_plan(2048, measure, *flags)
+        self.assertEqual(doc['recommendation'], 'single')
+        self.assertEqual(doc['layout_options'][0]['status'], 'incompatible_batch')
+        self.assertEqual(doc['gradient_accumulation'], 3)
+        self.assertIn('--logit-chunk-size 192', doc['recommended_usage'])
+        rejected = self.dual_t4_plan(2048, AssertionError('unexpected trial'), '--parallelism', 'ddp', *flags)
+        self.assertIsNone(rejected['recommendation'])
+        self.assertIn('replica count', rejected['reason'])
+        for extra in (('--gradient-accumulation', '2'), ('--batch-size', '2'),
+                      ('--parallelism', 'fsdp2', '--nproc', '2')):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                self.dual_t4_plan(2048, AssertionError('invalid flags'), *flags, *extra)
 
     def test_kaggle_oom_replay_does_not_recommend_2048_but_1024_clears(self):
         cards = [plan.GPU(i, 'Tesla T4', int(14.46*GIB), int(14.56*GIB), False) for i in range(2)]
@@ -1164,7 +1519,7 @@ class RealModelPlan(unittest.TestCase):
         flags = ['--model', str(model), '--data', str(data), '--max-length', '32', '--optimizer','adafactor', '--batch-size','1', '--gradient-accumulation','3',
                  '--epochs','2', '--max-steps','3', '--seed','19', '--output', str(destination)]
         cards = [card(0,64), card(1,64)]
-        rates = {('ddp', False):160, ('split', False):100, ('split', True):120}
+        rates = {('single', False):110, ('ddp', False):160, ('split', False):100, ('split', True):120}
 
         def measure(layout, _, *, payload, **__):
             self.assertEqual(payload['microbatches'], 3)

@@ -804,6 +804,18 @@ LINEAR_CE_SOURCES = {
     'loss_config.py': '82503c73a3134c964c4f6edfa4ef1b2c932baa6719714cc76ac70ba449e2c88c',
 }
 
+# Standard CE now enters the same supervised forward and summed-loss interface as
+# chunked/fused CE. The math and token normalization are unchanged; bridge only
+# the exact reviewed sources so existing checkpoints keep their reduction order.
+UNIFIED_CE = {
+    'train.py': ('885795f0601ddd7d0f4e392020b1cca55a356f69296836c2a1f44f711ba32428',
+                 '0b2c5e3d7eb96457eec159de07bc8abc7ba60a15f732b3bd3fc3f718551cf4df'),
+    'mp_pipeline.py': ('b861d3d16d2f3fca131914d66cf0d910716eab7ba873db4b49717cf2b327921d',
+                       'e858d1825bba7ce44a8af087185f34fec5dc4ca4a0146a2e80af2228f7e32baa'),
+    'projection.py': ('c783807cdd4e43e312339c58828f75bdd24e036cb8f4b2fd9e63994914c7b621',
+                      'ddda4b1c07525a3cb0774d92c2124b1318fc986a1b5abbf68148e9155e00594a'),
+}
+
 
 # Only initialization changed. Device dispatch and package versions remain
 # part of the checkpoint, and every new process runs the GDN validation.
@@ -811,6 +823,48 @@ GDN_WARMUP = {
     'train.py': (LINEAR_CE['train.py'][1],
         '885795f0601ddd7d0f4e392020b1cca55a356f69296836c2a1f44f711ba32428'),
 }
+
+
+# Variable-length wrappers are inactive for legacy fixed batches. Bridge only
+# the exact reviewed sources when no token-batching policy was recorded, then
+# reuse the older CE/validation migrations above for pre-packing checkpoints.
+VARIABLE_LENGTH_LEGACY = {
+    'train.py': ('0b2c5e3d7eb96457eec159de07bc8abc7ba60a15f732b3bd3fc3f718551cf4df',
+                 '3935ecbc91bc81104a3635ae0667ddb7be833e4d4dac573a2f1fbb63f09057cc'),
+    'qwen.py': ('8196f291d193410ac8ac6bcb09be2dda105662b0ef11994b89495462e1ca74d9',
+                '219722b7dd238310b916839e20b039f77df933d9115be3467035dad9d13b6036'),
+    'projection.py': ('ddda4b1c07525a3cb0774d92c2124b1318fc986a1b5abbf68148e9155e00594a',
+                      '363bd5f5878e047c4c23432f022cde0b1187f7a46012b3361712c1e6b9a05597'),
+    'full.py': ('9c3d6db2101a615243afe73446d12fbb804e660a899cba9b1421a527e552367f',
+                '212345fd29f75ac3400b5c046fd25a566933c5e369ec975d3671ad8c3a7997bd'),
+    'forward.py': ('926be186d64b97e5c09cae2a0db1d4af0d44debbe2d09dadaeca8dfeef34655d',
+                   '4c2bd6a82af5b0ccef8eea8b133d0915c12fee85b3050afd2c77266e3c40b58a'),
+    'mtp.py': ('fdd53ad6ba372990e77f443ebc0dec64bb69efdc934a2ab77d0cee9db2261de4',
+               '6f26156e6d5fb7657953081b17bd34e91e4c8cac88b3cd5b25b10b6724d515ef'),
+    'distributed.py': ('41f6bb548a9bf976dfffadeb890b3f5efaa135153fb6746bbec5656985925d0d',
+                       '91266c10453767910d603c88729621f79666af8757376c5ddcf1543d5ea3f4f1'),
+}
+
+
+def before_variable_length(current, previous=None):
+    sources = current.get('source_sha256', {})
+    if ('batching' in current or 'packed_execution' in current or 'varlen.py' in sources):
+        return None
+    changed = sources.keys() & VARIABLE_LENGTH_LEGACY.keys()
+    if 'train.py' not in changed or any(
+            sources[name] != VARIABLE_LENGTH_LEGACY[name][1] for name in changed):
+        return None
+    prior_sources = dict(sources)
+    previous_sources = (previous or {}).get('source_sha256', {})
+    for name in changed:
+        # Some transitional checkpoints already contain an unchanged packing
+        # source (for example qwen.py). Preserve that exact reviewed hash while
+        # migrating the sources that actually differ from the older checkpoint.
+        if previous_sources.get(name) != sources[name]:
+            prior_sources[name] = VARIABLE_LENGTH_LEGACY[name][0]
+    if prior_sources == sources:
+        return None
+    return dict(current, source_sha256=prior_sources)
 
 
 def _before_source_change(current, pairs, *, anchor='train.py'):
@@ -842,15 +896,13 @@ def before_rebase_upstream_parent(current):
 
 
 # The opt-in multi-dataset validation engine does not alter legacy optimizer
-# updates or data order. Bridge only the exact reviewed legacy trainer/sampler
-# pair; checkpoints that actually used validation.config must match exactly.
+# updates or data order. Bridge only the exact reviewed trainer/sampler pair;
+# checkpoints that actually used validation.config must match exactly.
 MULTI_DATASET_VALIDATION = {
-    'train.py': ('885795f0601ddd7d0f4e392020b1cca55a356f69296836c2a1f44f711ba32428',
-                 '84292637ac6f9184b076b02f72437917b4f37ccee28754a2074e272cb9189556'),
+    'train.py': ('3935ecbc91bc81104a3635ae0667ddb7be833e4d4dac573a2f1fbb63f09057cc',
+                 '47c6ef0046a4890b156b3934448388b15f333fc6df8e265a8ec1cbd292c155ac'),
     'validation_sampling.py': ('9f8054058caecd87ed154ce798e412963634ee5b366007211280414d91170c7d',
                                '4ad7133a684ae561ab86a6defc3538f8c5a9fdb2acb2c717b6fff6b8afa9ab1d'),
-    'projection.py': ('c783807cdd4e43e312339c58828f75bdd24e036cb8f4b2fd9e63994914c7b621',
-                      '3e6843ef80b11ab197c701aaf47470b79b0863f74312bb5e8f29acb967713570'),
 }
 
 
@@ -863,14 +915,63 @@ def before_multi_dataset_validation(current):
         **sources, **{name: pair[0] for name, pair in MULTI_DATASET_VALIDATION.items()}})
 
 
+# The validation branch predates variable-length packing. Preserve exact legacy
+# checkpoints from that merge parent as well as the main-lineage bridge above.
+# Validation-enabled checkpoints remain strict: their execution code changed.
+MULTI_DATASET_VALIDATION_PRE_MERGE = {
+    'train.py': ('84292637ac6f9184b076b02f72437917b4f37ccee28754a2074e272cb9189556',
+                 '47c6ef0046a4890b156b3934448388b15f333fc6df8e265a8ec1cbd292c155ac'),
+    'projection.py': ('3e6843ef80b11ab197c701aaf47470b79b0863f74312bb5e8f29acb967713570',
+                      '363bd5f5878e047c4c23432f022cde0b1187f7a46012b3361712c1e6b9a05597'),
+    'qwen.py': ('8196f291d193410ac8ac6bcb09be2dda105662b0ef11994b89495462e1ca74d9',
+                '219722b7dd238310b916839e20b039f77df933d9115be3467035dad9d13b6036'),
+    'full.py': ('9c3d6db2101a615243afe73446d12fbb804e660a899cba9b1421a527e552367f',
+                '212345fd29f75ac3400b5c046fd25a566933c5e369ec975d3671ad8c3a7997bd'),
+    'forward.py': ('926be186d64b97e5c09cae2a0db1d4af0d44debbe2d09dadaeca8dfeef34655d',
+                   '4c2bd6a82af5b0ccef8eea8b133d0915c12fee85b3050afd2c77266e3c40b58a'),
+    'mtp.py': ('fdd53ad6ba372990e77f443ebc0dec64bb69efdc934a2ab77d0cee9db2261de4',
+               '6f26156e6d5fb7657953081b17bd34e91e4c8cac88b3cd5b25b10b6724d515ef'),
+    'distributed.py': ('41f6bb548a9bf976dfffadeb890b3f5efaa135153fb6746bbec5656985925d0d',
+                       '91266c10453767910d603c88729621f79666af8757376c5ddcf1543d5ea3f4f1'),
+    'mp_pipeline.py': ('b861d3d16d2f3fca131914d66cf0d910716eab7ba873db4b49717cf2b327921d',
+                       'e858d1825bba7ce44a8af087185f34fec5dc4ca4a0146a2e80af2228f7e32baa'),
+}
+
+
+def before_multi_dataset_validation_pre_merge(current):
+    sources = current.get('source_sha256', {})
+    required = {'train.py', 'projection.py', 'qwen.py', 'full.py', 'forward.py'}
+    if ('validation' in current or 'batching' in current or 'packed_execution' in current
+            or 'varlen.py' in sources or current.get('stage') not in ('cpt', 'sft', 'qat')
+            or not required <= sources.keys()):
+        return None
+    changed = sources.keys() & MULTI_DATASET_VALIDATION_PRE_MERGE.keys()
+    if any(sources[name] != MULTI_DATASET_VALIDATION_PRE_MERGE[name][1] for name in changed):
+        return None
+    return dict(current, source_sha256={
+        **sources, **{name: MULTI_DATASET_VALIDATION_PRE_MERGE[name][0] for name in changed}})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    prior_pre_merge = before_multi_dataset_validation_pre_merge(current)
+    if prior_pre_merge is not None and (previous == prior_pre_merge or resume_matches(previous, prior_pre_merge)
+                                        or pre_cpt_tokens_match(previous, prior_pre_merge)):
+        return True
     prior = before_multi_dataset_validation(current)
     if prior is not None and (previous == prior or resume_matches(previous, prior)
                               or pre_cpt_tokens_match(previous, prior)):
+        return True
+    prior_variable = before_variable_length(current, previous)
+    if prior_variable is not None and (previous == prior_variable
+                                       or resume_matches(previous, prior_variable)
+                                       or pre_cpt_tokens_match(previous, prior_variable)):
+        return True
+    prior = _before_source_change(current, UNIFIED_CE)
+    if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
         return True
     prior = _before_source_change(current, GDN_WARMUP)
     if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):

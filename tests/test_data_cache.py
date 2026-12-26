@@ -324,7 +324,11 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(compat.BEST_PLE_RESTORE['train.py'][0], compat.S0_OFF['train.py'][1])
         self.assertEqual(compat.LINEAR_CE['train.py'][0], compat.BEST_PLE_RESTORE['train.py'][1])
         self.assertEqual(compat.GDN_WARMUP['train.py'][0], compat.LINEAR_CE['train.py'][1])
-        current_hash = compat.GDN_WARMUP['train.py'][1]
+        self.assertEqual(compat.UNIFIED_CE['train.py'][0], compat.GDN_WARMUP['train.py'][1])
+        self.assertEqual(compat.VARIABLE_LENGTH_LEGACY['train.py'][0], compat.UNIFIED_CE['train.py'][1])
+        self.assertEqual(compat.MULTI_DATASET_VALIDATION['train.py'][0],
+                         compat.VARIABLE_LENGTH_LEGACY['train.py'][1])
+        current_hash = compat.MULTI_DATASET_VALIDATION['train.py'][1]
         self.assertEqual(compat.CLI_CLEANUP['train.py'][1], prior_lora)
         self.assertEqual(current_hash, file_hash(root / 'training/train.py'))
         self.assertEqual(compat.VALIDATION_SAMPLING['train.py'][1], prior)
@@ -340,6 +344,64 @@ class CacheTests(unittest.TestCase):
         self.assertFalse(compat.pre_cpt_tokens_match(dict(previous, data={'train': 'different'}), current))
         self.assertFalse(compat.pre_cpt_tokens_match(
             previous, dict(current, source_sha256={'train.py': new, 'full.py': 'different'})))
+
+    def test_multi_dataset_validation_bridge_is_exact_and_chains(self):
+        from training import data_cache_compat as compat
+
+        current = dict(stage='cpt', data={'train': 'abc'}, source_sha256={
+            'train.py': compat.MULTI_DATASET_VALIDATION['train.py'][1],
+            'validation_sampling.py': compat.MULTI_DATASET_VALIDATION['validation_sampling.py'][1],
+            'projection.py': compat.VARIABLE_LENGTH_LEGACY['projection.py'][1],
+            'full.py': compat.VARIABLE_LENGTH_LEGACY['full.py'][1],
+        })
+        previous = dict(current, source_sha256={
+            **current['source_sha256'],
+            'train.py': compat.MULTI_DATASET_VALIDATION['train.py'][0],
+            'validation_sampling.py': compat.MULTI_DATASET_VALIDATION['validation_sampling.py'][0],
+        })
+        self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+        self.assertEqual(compat.MULTI_DATASET_VALIDATION['train.py'][0],
+                         compat.VARIABLE_LENGTH_LEGACY['train.py'][1])
+        older = dict(current, source_sha256={
+            **current['source_sha256'],
+            'train.py': compat.UNIFIED_CE['train.py'][1],
+            'validation_sampling.py': compat.MULTI_DATASET_VALIDATION['validation_sampling.py'][0],
+            'projection.py': compat.UNIFIED_CE['projection.py'][1],
+            'full.py': compat.VARIABLE_LENGTH_LEGACY['full.py'][0],
+        })
+        self.assertTrue(compat.pre_cpt_tokens_match(older, current))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            dict(previous, data={'train': 'different'}), current))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            previous, dict(current, validation={'config': {}})))
+        self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, source_sha256={
+            **current['source_sha256'], 'validation_sampling.py': 'unreviewed'})))
+
+    def test_pre_merge_validation_branch_legacy_signature_bridges(self):
+        from training import data_cache_compat as compat
+        from training.prepare_sft import file_hash
+
+        root = Path(__file__).resolve().parents[1]
+        paths = {name: root / ('kai_model' if name in ('projection.py', 'forward.py', 'mtp.py') else 'training') / name
+                 for name in compat.MULTI_DATASET_VALIDATION_PRE_MERGE}
+        current_sources = {name: file_hash(path) for name, path in paths.items()}
+        self.assertEqual(current_sources,
+                         {name: pair[1] for name, pair in compat.MULTI_DATASET_VALIDATION_PRE_MERGE.items()})
+        current_sources['validation_sampling.py'] = file_hash(root / 'training/validation_sampling.py')
+        current = dict(stage='cpt', data={'train': 'abc'}, source_sha256=current_sources)
+        previous = dict(current, source_sha256={
+            **current_sources,
+            **{name: pair[0] for name, pair in compat.MULTI_DATASET_VALIDATION_PRE_MERGE.items()},
+        })
+        self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            dict(previous, data={'train': 'different'}), current))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            previous, dict(current, validation={'config': {}})))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            previous, dict(current, batching={'policy': {}})))
+        self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, source_sha256={
+            **current_sources, 'projection.py': 'unreviewed'})))
 
     def test_fsdp_optimizer_addition_only_bridges_unchanged_updates(self):
         from training import data_cache_compat as compat

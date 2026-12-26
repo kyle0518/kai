@@ -29,6 +29,11 @@ def _fused(head, rows, targets):
 
 
 def _compact(hidden, labels, lengths):
+    # Packed batches carry one flat label per physical decoder position.
+    if labels.ndim == 1:
+        rows = hidden.reshape(-1, hidden.size(-1))
+        valid = labels.ne(-100)
+        return rows[valid], labels[valid]
     # Trainer-supplied lengths are known on the host. Avoid a CUDA nonzero()
     # synchronization for the common rectangular and right-padded cases.
     width = labels.shape[1]
@@ -47,6 +52,9 @@ def linear_ce(head, hidden, labels, policy, lengths=None, *, multiple_heads=Fals
         return F.cross_entropy(head(rows).float(), targets, ignore_index=-100, reduction='sum')
 
     if policy['backend'] == 'standard':
+        if labels.ndim == 1:
+            rows, targets = _compact(hidden, labels, lengths)
+            return project(rows, targets)
         return project(hidden.flatten(0, 1), labels.flatten())
     rows, targets = _compact(hidden, labels, lengths)
     if not targets.numel():
@@ -84,9 +92,11 @@ def _forward(base, *args, kai_labels=None, kai_lengths=None, **kwargs):
 
 def attach(model, policy):
     """Keep DDP/FSDP hooks on the root and leave generation and state keys unchanged."""
+    if policy['backend'] not in ('standard', 'chunked', 'fused'):
+        raise ValueError('Unknown linear CE backend')
     if policy['backend'] == 'fused':
         liger_loss()
     model._kai_linear_ce = policy
-    if policy['backend'] != 'standard' and not hasattr(model, '_kai_original_forward'):
+    if not hasattr(model, '_kai_original_forward'):
         model._kai_original_forward = model.forward
         model.forward = MethodType(_forward, model)
