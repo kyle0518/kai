@@ -13,6 +13,7 @@ from time import perf_counter
 
 from . import data_cache, full, lineage, prepare_sft, qwen, validation_sampling, wandb_monitor, wsd
 from kai_model.architecture_config import RECURRENT, architecture_settings, stored_lora_version
+from kai_model import loss_config
 
 LOCAL_MAX_LENGTH = 2048
 TPU_MAX_LENGTH = 512
@@ -108,7 +109,10 @@ def loss_sum(model, batch, pad, device, *, track_components=False, mtp_depth=Non
     with full.precision(model):
         base = getattr(model, 'module', model)
         weight = getattr(base, '_kai_mtp_weight', None)
+        lengths = tuple(len(row.target) for row in batch)
         if weight is None or not base.training:
+            if getattr(base, '_kai_linear_ce', {}).get('backend') in ('chunked', 'fused'):
+                return model(**inputs, kai_labels=labels, kai_lengths=lengths)
             return cross_entropy_sum(model(**inputs).logits, labels)
         from kai_model.mtp import positions_and_labels
         depth = base._kai_mtp_depth if mtp_depth is None else mtp_depth
@@ -116,7 +120,7 @@ def loss_sum(model, batch, pad, device, *, track_components=False, mtp_depth=Non
         # The model projects and checkpoints small chunks of vocabulary logits.
         # Both objectives still use the same global NTP denominator in update().
         return model(**inputs, mtp_positions=positions, mtp_targets=targets, mtp_main_labels=labels,
-                     mtp_loss_components=track_components)
+                     mtp_loss_components=track_components, mtp_lengths=lengths)
 
 
 def batches(examples, n):
@@ -173,7 +177,16 @@ def create_model(args, dtype, device, hardware):
         hardware.update(gdn_kernel_packages=packages, gdn_kernel_dispatch=dispatch, gdn_mode=mode)
         if getattr(args, 'require_gdn_kernels', False):
             hardware['gdn_kernel_probe'] = 'passed'
-    return full.create(args, dtype, device, hardware)
+    policy = getattr(args, 'linear_ce', None)
+    if policy and policy['backend'] == 'fused' and dtype == torch.float16:
+        raise ValueError('Fused CE requires --mixed-precision bf16 or off')
+    model = full.create(args, dtype, device, hardware)
+    if policy:
+        from kai_model import projection
+
+        projection.attach(model, policy)
+        hardware['linear_ce'] = policy
+    return model
 
 
 def token_count(examples):
@@ -780,6 +793,7 @@ def train(args, stack):
         mtp_config.inherit_resume_depth(args, saved)
         full.restore_lion(args, saved)
         del saved_state
+    args.linear_ce = loss_config.resolve(args, saved)
     optimizer_mix.resolve_training(args, saved)
     if args.stage == 'qat' and not args.init_full:
         raise ValueError('QAT needs an SFT or RL --init-full')
@@ -911,6 +925,8 @@ def train(args, stack):
     policy = bad_batch_policy(args)
     if args.dry_run:
         splits.update(wsd.preview(schedule))
+        if args.linear_ce:
+            splits['linear_ce'] = args.linear_ce
         splits.update(attempt_limit=attempt_limit, planned_optimizer_steps=stop, bad_batch_policy=policy,
                       eval_every=args.eval_every, save_best=args.save_best)
     if lead:
@@ -1009,6 +1025,13 @@ def train(args, stack):
             signature['tf32'] = hardware['tf32']
             signature['source_sha256']['precision.py'] = prepare_sft.file_hash(Path(precision.__file__))
     signature.update(full.signature(args))
+    from kai_model import projection
+
+    if args.linear_ce:
+        signature['linear_ce'] = args.linear_ce
+    for module in (projection, loss_config):
+        path = Path(module.__file__)
+        signature['source_sha256'][path.name] = prepare_sft.file_hash(path)
     if hardware.get('muon_compute_dtype') == 'fp32':
         from . import muon_precision
 
@@ -1748,6 +1771,7 @@ def main(argv=None, *, stage=None, prog=None):
     from kai_model.architecture_config import add_residual_options
 
     mtp_config.add_options(p)
+    loss_config.add_options(p)
     add_residual_options(p)
     ple_config.add_options(p)
     p.add_argument('--optimizer', choices=tuple(full.OPTIMIZER_IDS),
@@ -1814,6 +1838,7 @@ def main(argv=None, *, stage=None, prog=None):
         if not args.restore_best.is_file() and not previous_checkpoint(args.restore_best).is_file():
             p.error(f'--restore-best checkpoint does not exist: {args.restore_best}')
     check_loop_layers(p, args)
+    loss_config.check_args(p, args)
     wsd.check_args(p, args)
     optimizer_mix.check_args(p, args)
     args._optimizer_explicit = args.optimizer is not None

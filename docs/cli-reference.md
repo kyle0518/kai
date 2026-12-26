@@ -32,6 +32,7 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--goal {fit,throughput}` | `fit` | **`fit`:** Start here if you’re not sure the run fits or want to use fewer GPUs. **`throughput`:** Use this for a long run when multiple GPUs are available and you want to finish sooner. An eligible DDP layout actually runs a short training trial; other fitting layouts at the same precision can win if faster. |
 | `--parallelism MODE` | Unset (automatic) | Only consider `ddp`, `fsdp2`, `mp`, or `mp-pipeline` when explicitly chosen. |
 | `--max-length N` | Start at `2048` tokens | Try shorter windows only if no length was specified. |
+| `--loss-backend` / `--logit-chunk-size` | `auto` | Use the same vocabulary projection policy for the memory estimate, synthetic trials and training command. |
 | `--batch-size N` | `1` per GPU | Set examples per batch per device. |
 | `--epochs N` | `1` | Estimate these full passes and include the setting in the suggested command. |
 | `--max-steps N` | Unset | Cap optimizer updates. Layouts can process different token counts for the same cap. |
@@ -66,6 +67,8 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--epochs` | `1` full pass | `--epochs 2` runs two passes. |
 | `--max-steps` | Unset (no step cap) | `--max-steps 2000` stops at 2,000 total optimizer updates or the epoch limit, whichever comes first. |
 | `--max-length` | `2048` tokens | `--max-length 1024` uses shorter windows. For [SFT/QAT](training-stages.md#sft), the limit includes the dialogue history and final answer. |
+| `--loss-backend {auto,standard,chunked,fused}` | `auto` | CPU and CUDA default to PyTorch chunks. TPU supports only `standard`. |
+| `--logit-chunk-size N` | `auto` | Up to 256 supervised positions per projection, or 128 with MTP. Available with `auto` and `chunked`. |
 | `--attention-backend` | `auto` (SDPA on CUDA) | `--attention-backend eager` uses the reference full-attention path. See [CUDA training kernels](attention.md) for DeltaNet kernel checks. |
 | `--batch-size` | `1` per GPU | `--batch-size 2` processes two windows at a time per GPU. |
 | `--gradient-accumulation` | `16` batches | `--gradient-accumulation 32` doubles the number of batches per update without raising `--batch-size`. |
@@ -111,6 +114,23 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 With `--warmup`, 100 planned updates use 10 warmup updates, and 1,000 use 55. The fraction tapers as the plan gets longer, with a cap of 1,000 warmup updates. A one-update run uses its normal learning rate. Use `--warmup --dry-run` to preview the choice; `--resume` keeps the original warmup even if you extend the run.
 
 Non-finite loss/gradient normally stops training and saves diagnostics and the latest checkpoint without consuming the failed attempt. FP16 overflow first retries the same examples at lower scale. With `--skip-bad-batch`, a permitted skip consumes a data attempt only. At a safety-limit stop the offending attempt remains unconsumed; investigate `failure.json` (prepared row/window indices and non-finite parameter names) before resuming. Skipped counts and consecutive skips persist in new checkpoints; when resuming an older skip-enabled checkpoint, the unknown previous streak starts at zero, while cumulative skipped count remains intact. W&B uses attempt as the history index, with `optimizer_step`, `skipped` and cumulative skipped counts as separate metrics. If all attempts were skipped, training fails rather than publishing completion. Do not use this option to hide systematic numerical instability.
+
+### Vocabulary projection and cross-entropy
+
+CPT, SFT, QAT and validation score the entire vocabulary. `standard` projects the full target batch in one pass. `chunked` skips right padding, splits supervised positions and retains the global primary token denominator. A single chunk runs directly for regular training. Multiple chunks and MTP training recompute projections during backward to reduce logits memory at extra compute cost. The automatic caps are fixed and do not require benchmarking.
+
+`fused` is experimental and opt-in. It needs CUDA with BF16 or FP32, [Liger Kernel](https://github.com/linkedin/Liger-Kernel) with `accum_dtype` support, and Triton. The kernel manages its own tiles. Incompatible dependencies raise an error. Planning reserves space for a full projection pending measurements on your GPU.
+
+`--resume` inherits the checkpoint policy and rejects changes to the backend, chunk size or recorded Liger version. Omit both flags to keep the original math when resuming older checkpoints.
+
+Run these checks on a GPU where both configurations fit. Compare `losses`, `peak_allocated_bytes_by_device` and `effective_tokens_per_second` in the JSON. To compare two caps, use `--baseline-loss-backend chunked --baseline-logit-chunk-size 128`.
+
+```sh
+python -m unittest -v tests.test_linear_ce
+./kai bench-train --model Qwen/Qwen3.5-2B --stage cpt --device cuda \
+  --max-length 2048 --gradient-accumulation 1 --baseline-loss-backend standard \
+  --loss-backend chunked --logit-chunk-size 256 --json ce.json
+```
 
 ## Training records and resumption
 

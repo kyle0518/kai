@@ -131,7 +131,8 @@ class Peak:
         return self.estimated + self.margin
 
 
-def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precision, mp_pipeline=False, mtp_depth=0):
+def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precision, mp_pipeline=False,
+             mtp_depth=0, linear_ce=None):
     """One allowance per position in the trainer's placement, in CUDA bytes."""
     # Bound both the padded input length and supervised positions by max_length.
     # CPT usually scores almost every token. SFT only gathers targets, but without
@@ -144,11 +145,25 @@ def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precisio
     precision = 4 if mixed_precision == 'off' else 2
     # AMP logits/backward cast and concurrent FP32 log-softmax / CE backward
     # buffers. This is concentrated on cuda:0 in a layer split (tied LM head).
-    logit_rows = min(n, LOGIT_CHUNK) if mtp_depth else n
+    if linear_ce is None:  # Legacy MTP bounded training logits only.
+        logit_rows = min(n, LOGIT_CHUNK) if mtp_depth else n
+    elif linear_ce['backend'] == 'chunked':
+        logit_rows = min(n, linear_ce['chunk_size'])
+    elif linear_ce['backend'] == 'standard':
+        logit_rows = n * (1 + mtp_depth)
+    else:
+        # No measured Liger workspace budget yet. Keep a full projection allowance.
+        logit_rows = n
     ce = (3 * 4 + precision) * logit_rows * shape.vocab
     # Allow the tied weight's autocast copy and the low-precision GEMM
     # gradient as the loss is backpropagated through the projection.
     head_backward = ce + (2 * precision * shape.head_elements if precision < 4 and mode != 'fsdp2' else 0)
+    if linear_ce and linear_ce['backend'] == 'fused':
+        # Liger computes and saves a weight gradient per objective during forward.
+        head_backward += (1 + mtp_depth) * 4 * shape.head_elements
+    elif linear_ce and linear_ce['backend'] == 'chunked' and (n > logit_rows or mtp_depth):
+        # A chunk's weight gradient may coexist with the partially accumulated gradient.
+        head_backward += 4 * shape.head_elements
 
     # A saved residual/checkpoint boundary and retained outputs, in FP32.
     boundary = 2 * 4 * hidden

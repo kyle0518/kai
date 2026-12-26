@@ -24,7 +24,7 @@ COMMANDS = {
 
 def smoke(argv):
     from . import full, optimizer_mix, prepare_sft, train, qwen
-    from kai_model import mtp_config, ple_config
+    from kai_model import loss_config, mtp_config, ple_config
     from kai_model.architecture_config import add_residual_options
     from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers, loop_flags
     from .arguments import (add_attention_options, add_model_split, add_parallelism_option,
@@ -49,10 +49,12 @@ def smoke(argv):
     p.add_argument('--wsd', action='store_true', help='exercise WSD in the one-update smoke run')
     p.add_argument('--nproc', type=int, metavar='N', help='smoke-test N data-parallel ranks on the same synthetic split')
     mtp_config.add_options(p)
+    loss_config.add_options(p)
     ple_config.add_options(p)
     args = p.parse_args(argv)
     check_loop_layers(p, args)
     mtp_config.check_args(p, args)
+    loss_config.check_args(p, args)
     optimizer_mix.check_args(p, args)
     check_model_split(p, args, full=True, ddp=args.nproc is not None)
     if args.parallelism is not None and args.split_model:
@@ -83,6 +85,7 @@ def smoke(argv):
                            *[part for key in ('time_limit', 'upload_buffer', 'hf_repo') if getattr(args, key) is not None
                              for part in ('--'+key.replace('_','-'), str(getattr(args, key)))],
                            *(mtp_config.flags(args) if args.mtp else []),
+                           *loss_config.flags(args),
                            *(['--ple'] if args.ple else []),
                            *(['--ple-groups', args.ple_groups] if args.ple_groups else []),
                            *(['--no-hf-upload'] if args.no_hf_upload or args.hf_repo is None else []),

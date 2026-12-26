@@ -155,12 +155,15 @@ class SFTTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 return sft.main(self.argv + ['--output', str(self.root / folder), *extra])
 
-        train('legacy-source', '--max-steps', '1', '--eval-every', '0')
+        train('legacy-source', '--max-steps', '1', '--eval-every', '0', '--loss-backend', 'standard')
         state = torch.load(self.root / 'legacy-source/checkpoint.pt',
                            weights_only=True, map_location='cpu')
         state['signature']['data']['validation'].pop('sampling')
         state['signature']['source_sha256'].pop('validation_sampling.py')
+        state['signature'].pop('linear_ce')
         sources = state['signature']['source_sha256']
+        sources.pop('projection.py')
+        sources.pop('loss_config.py')
         sources.update({name: ESC_OFF[name][0] for name in sources.keys() & ESC_OFF.keys()})
         sources['train.py'] = AUTO_VALIDATION['train.py'][1]
         state['signature']['source_sha256']['data_cache.py'] = VALIDATION_SAMPLING['data_cache.py'][0]

@@ -53,7 +53,8 @@ def configure(model, args, hardware):
         return
     peaks = estimate(Shape.from_model(model, model.config), standard, mode='split', cut=cut,
                      batch_size=args.batch_size, max_length=args.max_length,
-                     mixed_precision=hardware['mixed_precision'], mp_pipeline=True)
+                     mixed_precision=hardware['mixed_precision'], mp_pipeline=True,
+                     linear_ce=getattr(model, '_kai_linear_ce', None))
     too_tight = [(i, p.required, part['free_bytes']) for i, (p, part) in enumerate(zip(peaks, cards, strict=True))
                  if p.required > part['free_bytes']]
     if too_tight:
@@ -88,13 +89,18 @@ def decoder_batch(model, rows, pad, device):
     return h, positions, labels
 
 
-def projection_loss(model, decoded):
+def projection_loss(model, decoded, lengths=None):
     from transformers.modeling_utils import slice_logits_to_keep
     from . import full, train
 
     h, positions, labels = decoded
     with full.precision(model):
-        logits = model.lm_head(slice_logits_to_keep(h, positions))
+        selected = slice_logits_to_keep(h, positions)
+        policy = getattr(model, '_kai_linear_ce', None)
+        if policy and policy['backend'] != 'standard':
+            from kai_model.projection import linear_ce
+            return linear_ce(model.lm_head, selected, labels, policy, lengths)
+        logits = model.lm_head(selected)
         return train.cross_entropy_sum(logits, labels)
 
 
@@ -140,10 +146,11 @@ class Pipeline:
         def launch(slot, rows):
             with self.slot_context(self.decoder[slot]):
                 decoded = decoder_batch(model, rows, pad, self.devices[0])
-            return decoded
+            return decoded, tuple(len(row.target) for row in rows)
 
-        def finish(slot, decoded):
+        def finish(slot, flight):
             nonlocal total
+            decoded, lengths = flight
             stream0, stream1 = self.decoder[slot]
             # The last norm is colocated with the tied projection on cuda:0.
             # GPU-to-GPU copies already order their source/destination streams.
@@ -151,7 +158,7 @@ class Pipeline:
             with torch.cuda.stream(self.head):
                 for tensor in decoded:
                     tensor.record_stream(self.head)
-                ce = projection_loss(model, decoded) / count
+                ce = projection_loss(model, decoded, lengths) / count
                 scaler.scale(ce).backward()
                 # Before another head/backward starts, join the decoder's
                 # backward streams. This also orders tied-parameter gradients.

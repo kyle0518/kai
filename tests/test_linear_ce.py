@@ -1,0 +1,234 @@
+"""Numerical and integration gates for full-vocabulary projection backends."""
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from importlib.util import find_spec
+import argparse
+import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from kai_model import loss_config
+from .test_sft import tiny_model
+
+
+STANDARD = dict(backend='standard')
+CHUNKED = dict(backend='chunked', chunk_size=2)
+
+
+class PolicyTests(unittest.TestCase):
+    def test_auto_and_resume(self):
+        resolve = loss_config.resolve
+        self.assertEqual(resolve(SimpleNamespace(device='tpu')), STANDARD)
+        self.assertEqual(resolve(SimpleNamespace(device='cuda')), dict(backend='chunked', chunk_size=256))
+        self.assertEqual(resolve(SimpleNamespace(mtp=True))['chunk_size'], 128)
+        self.assertIsNone(resolve(SimpleNamespace(), {}))
+        saved = dict(linear_ce=CHUNKED)
+        self.assertEqual(resolve(SimpleNamespace(), saved), CHUNKED)
+        for options in (dict(loss_backend='standard'), dict(logit_chunk_size=3)):
+            with self.assertRaisesRegex(ValueError, 'Resume mismatch'):
+                resolve(SimpleNamespace(**options), saved)
+            with self.assertRaisesRegex(ValueError, 'Legacy'):
+                resolve(SimpleNamespace(**options), {})
+
+    def test_bad_options(self):
+        parser = argparse.ArgumentParser()
+        loss_config.add_options(parser)
+        for flags in (['--logit-chunk-size', '0'], ['--logit-chunk-size', '-1'],
+                      ['--logit-chunk-size', '2147483648'],
+                      ['--loss-backend', 'standard', '--logit-chunk-size', '4'],
+                      ['--loss-backend', 'fused', '--logit-chunk-size', 'auto']):
+            with self.subTest(flags=flags), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                loss_config.check_args(parser, parser.parse_args(flags))
+
+    def test_legacy_source_checks_are_exact(self):
+        from training.data_cache_compat import LINEAR_CE, LINEAR_CE_SOURCES, pre_cpt_tokens_match
+        for stage, extra in [('cpt', ['mtp.py']), ('sft', ['mp_pipeline.py', 'mp_dual.py']), ('rl', [])]:
+            names = ['train.py', *extra]
+            old = dict(stage=stage, source_sha256={name: LINEAR_CE[name][0] for name in names})
+            sources = {name: LINEAR_CE[name][1] for name in names}
+            if stage != 'rl':
+                sources.update(LINEAR_CE_SOURCES)
+            current = dict(stage=stage, source_sha256=sources)
+            self.assertTrue(pre_cpt_tokens_match(old, current))
+            self.assertFalse(pre_cpt_tokens_match(old, dict(current, linear_ce=CHUNKED)))
+            for name in sources:
+                changed = dict(current, source_sha256={**sources, name: 'changed'})
+                self.assertFalse(pre_cpt_tokens_match(old, changed))
+
+    def test_no_silent_fused_fallback(self):
+        with self.assertRaisesRegex(ValueError, 'CUDA'):
+            loss_config.resolve(SimpleNamespace(loss_backend='fused', device='cpu'))
+        with patch.object(loss_config, 'version', side_effect=loss_config.PackageNotFoundError):
+            with self.assertRaisesRegex(ValueError, 'liger-kernel'):
+                loss_config.resolve(SimpleNamespace(loss_backend='fused', device='cuda'))
+
+
+@unittest.skipUnless(find_spec('torch'), 'install training dependencies')
+class ProjectionTests(unittest.TestCase):
+    def compare(self, device, dtype, backend):
+        import torch
+        from kai_model.projection import linear_ce
+
+        torch.manual_seed(30)
+        embed = torch.nn.Embedding(320, 32, device=device)
+        head = torch.nn.Linear(32, 320, bias=False, device=device)
+        head.weight = embed.weight
+        ids = torch.tensor([[1, 2, 3, 4], [3, 4, 1, 1]], device=device)
+        labels = torch.tensor([[2, 3, 4, 5], [4, -100, -100, -100]], device=device)
+
+        def run(policy):
+            head.zero_grad(set_to_none=True)
+            hidden = embed(ids) * .125
+            hidden.retain_grad()
+            calls = []
+            hook = head.register_forward_pre_hook(lambda _, args: calls.append(len(args[0])))
+            with torch.autocast(device, dtype=dtype, cache_enabled=False) if dtype else nullcontext():
+                value = linear_ce(head, hidden, labels, policy, (4, 1))
+            if policy == CHUNKED:
+                self.assertEqual(calls, [2, 2, 1])
+            (value / 5).backward()
+            hook.remove()
+            if policy == CHUNKED:
+                self.assertEqual(calls[3:], [1, 2, 2])
+            return value.detach(), hidden.grad, head.weight.grad
+
+        expected = run(STANDARD)
+        actual = run(backend)
+        for x, y in zip(actual, expected, strict=True):
+            torch.testing.assert_close(x, y, rtol=.02 if dtype else 2e-5, atol=.002 if dtype else 2e-6)
+
+    def test_ragged_tied_weight_and_recompute(self):
+        import torch
+        self.compare('cpu', None, CHUNKED)
+        self.compare('cpu', torch.bfloat16, CHUNKED)
+
+    def test_empty_horizon_and_no_grad(self):
+        import torch
+        from kai_model.projection import linear_ce
+        head = torch.nn.Linear(16, 32, bias=False)
+        h = torch.randn(2, 4, 16, requires_grad=True)
+        y = torch.full((2, 4), -100)
+        loss = linear_ce(head, h, y, CHUNKED, (0, 0), multiple_heads=True)
+        loss.backward()
+        self.assertEqual(loss.item(), 0.)
+        for grad in (head.weight.grad, h.grad):
+            self.assertEqual(grad.count_nonzero(), 0)
+        y[0, ::2] = 2
+        with torch.no_grad(), patch('kai_model.projection.checkpoint', side_effect=AssertionError):
+            torch.testing.assert_close(linear_ce(head, h, y, CHUNKED), linear_ce(head, h, y, STANDARD))
+
+    def test_cuda_parity_and_peak(self):
+        import torch
+        from kai_model.projection import linear_ce
+        if not torch.cuda.is_available():
+            self.skipTest('requires CUDA')
+        for dtype in [None, torch.float16] + ([torch.bfloat16] if torch.cuda.is_bf16_supported() else []):
+            self.compare('cuda', dtype, CHUNKED)
+        head = torch.nn.Linear(256, 16384, bias=False, device='cuda')
+        h = torch.randn(1, 1024, 256, requires_grad=True, device='cuda')
+        y = torch.zeros((1, 1024), dtype=torch.long, device='cuda')
+
+        def peak(policy):
+            h.grad = None
+            head.zero_grad(set_to_none=True)
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            linear_ce(head, h, y, policy, (1024,)).backward()
+            torch.cuda.synchronize()
+            return torch.cuda.max_memory_allocated()
+        self.assertLess(peak(dict(backend='chunked', chunk_size=64)), peak(STANDARD))
+
+    def test_cuda_liger(self):
+        import torch
+        if not torch.cuda.is_available() or not find_spec('liger_kernel'):
+            self.skipTest('requires CUDA and liger-kernel')
+        self.compare('cuda', None, dict(backend='fused'))
+        if torch.cuda.is_bf16_supported():
+            self.compare('cuda', torch.bfloat16, dict(backend='fused'))
+
+
+@unittest.skipUnless(find_spec('torch') and find_spec('transformers'), 'install training dependencies')
+class TinyModelTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.path = self.root / 'tiny'
+        tiny_model(self.path)
+
+    def test_real_model_gradients_validation_and_pipeline(self):
+        import torch
+        from kai_model import mtp, projection
+        from training import mp_pipeline, qwen, train
+
+        device = torch.device('cpu')
+        batch = [train.Example([1, 2], [3, 4, 5, 6]), train.Example([7], [8])]
+        for use_mtp in (False, True):
+            model = qwen.load_model(str(self.path), dtype=torch.float32)
+            if use_mtp:
+                model.config.mtp_num_hidden_layers = 1
+                model.config.mtp_use_dedicated_embeddings = False
+                mtp.attach(model, mtp.Predictor(model.config), .3, 2)
+            keys = set(model.state_dict())
+
+            def run(policy):
+                projection.attach(model, policy)
+                model.train()
+                model.zero_grad(set_to_none=True)
+                loss = train.loss_sum(model, batch, 0, device)
+                (loss / 5).backward()
+                grads = {k: p.grad for k, p in model.named_parameters()}
+                valid = train.validate(model, batch, 2, 0, device)
+                with torch.no_grad():
+                    logits = model(**train.collate(batch, 0, device)[0]).logits
+                return loss.detach(), grads, valid, logits
+
+            reference = run(STANDARD)
+            actual = run(CHUNKED)
+            self.assertEqual(keys, set(model.state_dict()))
+            torch.testing.assert_close(actual, reference, atol=2e-6, rtol=2e-5)
+            if not use_mtp:
+                decoded = mp_pipeline.decoder_batch(model, batch, 0, device)
+                torch.testing.assert_close(mp_pipeline.projection_loss(model, decoded), reference[0])
+            else:
+                model.train()
+                model.zero_grad(set_to_none=True)
+                train.loss_sum(model, batch[1:], 0, device).backward()
+                for p in model.mtp.parameters():
+                    self.assertIsNotNone(p.grad)
+                    self.assertEqual(p.grad.count_nonzero(), 0)
+
+    def test_benchmark_compares_matched_updates(self):
+        from training import cli
+        report = self.root / 'bench.json'
+        cli.main(['bench-train', '--model', str(self.path), '--device', 'cpu', '--cpu-threads', '1',
+                  '--stage', 'sft', '--max-length', '16', '--gradient-accumulation', '2',
+                  '--warmup', '1', '--repeats', '1', '--json', str(report),
+                  '--baseline-loss-backend', 'standard', '--loss-backend', 'chunked', '--logit-chunk-size', '2'])
+        result = json.loads(report.read_text())
+        a, b = result['baseline'], result['candidate']
+        self.assertEqual(a['linear_ce'], STANDARD)
+        self.assertEqual(b['linear_ce'], CHUNKED)
+        self.assertEqual(a['effective_tokens_per_update'], b['effective_tokens_per_update'])
+        self.assertAlmostEqual(a['initial_loss'], b['initial_loss'], places=5)
+        self.assertAlmostEqual(a['losses'][0], b['losses'][0], places=5)
+
+    def test_cpt_resume_keeps_chunks(self):
+        import torch
+        from training import prepare_stage, sft
+        prepare_stage.prepare('cpt', self.root / 'data')
+
+        def run(name, steps, *extra):
+            sft.main(['--model', str(self.path), '--device', 'cpu', '--stage', 'cpt',
+                      '--data', str(self.root / 'data'), '--max-steps', str(steps), '--max-length', '16',
+                      '--gradient-accumulation', '1', '--no-data-cache', '--no-hf-upload', '--no-wandb',
+                      '--output', str(self.root / name), *extra])
+            return torch.load(self.root / name / 'checkpoint.pt', weights_only=True, map_location='cpu')
+
+        whole = run('whole', 2, '--logit-chunk-size', '2')
+        run('partial', 1, '--loss-backend', 'chunked', '--logit-chunk-size', '2')
+        resumed = run('resumed', 2, '--resume', str(self.root / 'partial/checkpoint.pt'))
+        self.assertEqual(resumed['signature']['linear_ce'], CHUNKED)
+        torch.testing.assert_close(resumed['full'], whole['full'], rtol=0, atol=0)

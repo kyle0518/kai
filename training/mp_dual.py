@@ -71,7 +71,7 @@ def backward_stages(torch, runtime, cut, model, groups, pad, count, scaler):
             # Transfer only the compact batch padding mask, never a dense
             # [B, 1, L, L] causal mask. Build each device's masks locally.
             left = runtime.send(0, 1, (x, *rotary, mask, text_pos))
-            flight = Forward(x, (positions, labels))
+            flight = Forward(x, (positions, labels, tuple(len(row.target) for row in rows)))
         with torch.profiler.record_function('KAI Loop MP: suffix F'), runtime.compute_on(1), full.precision(model):
             x, cos, sin, mask, ids = runtime.receive(1, left)
             flight.middle_input = x.requires_grad_()
@@ -88,7 +88,8 @@ def backward_stages(torch, runtime, cut, model, groups, pad, count, scaler):
             tail.requires_grad_()
             with full.precision(model):
                 hidden = backbone.norm(tail)
-            ce = projection_loss(model, (hidden, *flight.head_inputs)) / count
+            positions, labels, lengths = flight.head_inputs
+            ce = projection_loss(model, (hidden, positions, labels), lengths) / count
             scaler.scale(ce).backward()
             total = total + ce.detach()
             flight.to_middle_grad = runtime.send(0, 1, (tail.grad,))

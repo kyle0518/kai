@@ -58,15 +58,19 @@ class PackageCompatibilityTests(unittest.TestCase):
 
         root = Path(__file__).resolve().parents[1]
         expected = {
-            'training/train.py': '3dfaf6a72dfcff0f4e5602e4c2b5d27c4f462eed8faae3f9f58a80c4f3c2d4b7',
+            'training/train.py': 'ece4c39166c9371e2a49c567a471372f6b97b2172b5070af516569f785279d60',
             'training/data_cache.py': '1f027baeab25aa5fbf57a5a3eac08fdb74dd0bb00105c8876bd0505cde1ebd84',
             'training/validation_sampling.py': '9f8054058caecd87ed154ce798e412963634ee5b366007211280414d91170c7d',
             'training/rl.py': '012bc554cf0775d4ea67041230fd604454bba253cbcd32df351e29cd2a66ff70',
             'training/lr_schedule.py': 'd4a53930da32859b408f1f345d8df27521df30892025087bb37c7a45bb93c33d',
             'training/distributed.py': '41f6bb548a9bf976dfffadeb890b3f5efaa135153fb6746bbec5656985925d0d',
-            'kai_model/mtp.py': 'b95d946d903cdaf5b65871a32ba46e17ba326f8355cacade457c05f96aee417d',
+            'kai_model/mtp.py': 'fdd53ad6ba372990e77f443ebc0dec64bb69efdc934a2ab77d0cee9db2261de4',
             'kai_model/ple.py': 'fd7003febabcd433880d14ee688c58852094bad654e1753900018194aed0e3e7',
             'kai_model/ple_config.py': '1daaa120d4f6432093b0f3a8b59bf319e57e2bcb35d0c0eb1424b12d9150bd2a',
+            'training/mp_pipeline.py': 'b861d3d16d2f3fca131914d66cf0d910716eab7ba873db4b49717cf2b327921d',
+            'training/mp_dual.py': '188ad6086dc8a9659ad4613d1e08330086398ffd9dec5bdefaefcb182183808c',
+            'kai_model/projection.py': 'c783807cdd4e43e312339c58828f75bdd24e036cb8f4b2fd9e63994914c7b621',
+            'kai_model/loss_config.py': '82503c73a3134c964c4f6edfa4ef1b2c932baa6719714cc76ac70ba449e2c88c',
             'training/full.py': '9c3d6db2101a615243afe73446d12fbb804e660a899cba9b1421a527e552367f',
             'kai_model/architecture.py': '1d5914963a2f3709dc577e2c628c39dc142d8a2d2c330368dc64419f5335ac14',
             'kai_model/architecture_config.py': 'f2cda49aaf8513528bb61356bc67276daf4a20b30afd708dd66bbcfac3b0a2a8',

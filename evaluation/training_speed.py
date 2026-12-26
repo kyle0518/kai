@@ -9,7 +9,7 @@ import sys
 from time import perf_counter
 from types import SimpleNamespace
 
-from kai_model import mtp_config, ple_config
+from kai_model import loss_config, mtp_config, ple_config
 from kai_model.architecture_config import add_residual_options, architecture_settings
 from training.model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
 from .benchmark_utils import benchmark_revision, nonnegative, positive, synthetic_ple_index, timing_summary
@@ -26,6 +26,8 @@ def parser():
     add_residual_options(p)
     ple_config.add_options(p)
     mtp_config.add_options(p)
+    loss_config.add_options(p)
+    loss_config.add_options(p, baseline=True)
     p.add_argument('--baseline-block-attnres', action='store_true', help='also use Block AttnRes on the baseline')
     p.add_argument('--baseline-s0', action='store_true', help='also train initial GDN states on the baseline')
     p.add_argument('--baseline-esc', action='store_true', help='also use embedding skips on the baseline')
@@ -98,6 +100,7 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     options.ple = ple_index is not None
     options._kai_ple_index = ple_index
     options.mtp = mtp
+    options.linear_ce = loss_config.resolve(options)
     options.split_model = split
     options.mp_pipeline = parallelism == 'mp-pipeline'
     options.loop_layers = loop_layers
@@ -117,6 +120,7 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
     cards = tuple(p['device'] for p in hw['partitions']) if device.type == 'cuda' else ()
     samples, loss, depths, peaks = [], [], [], dict.fromkeys(cards, 0)
+    initial_loss = None
     for i in range(args.warmup + args.repeats):
         rows = synthetic_rows(model.config, args, i)
         tokens = train.token_count(rows)
@@ -131,6 +135,8 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
         for dev in cards:
             torch.cuda.synchronize(dev)
         elapsed = (perf_counter() - start) * 1000
+        if i == 0:
+            initial_loss = value
         if timed:
             if not math.isfinite(value) or not math.isfinite(norm):
                 raise RuntimeError('non-finite benchmark update')
@@ -144,14 +150,14 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     result['effective_tokens_per_second'] = result.pop('input_tokens_per_second')
     if mtp:
         result['mtp_sampled_depths'] = depths
-    return dict(result, architecture=architecture,
+    return dict(result, architecture=architecture, linear_ce=options.linear_ce,
                 loop_layers=(len(options.architecture_config['layers'])
                              if options.architecture_config['architecture'] == 'dualloop' else None),
                 loop_lora_rank=options.architecture_config.get('loop_lora_rank'),
                 gated_residual=gated_residual, esc=esc, s0=s0, block_attnres=block_attnres, loop_lora=loop_lora, ple=hw.get('ple'),
                 mtp=mtp_config.from_args(args) if mtp else None,
                 parallelism=parallelism, effective_tokens_per_update=tokens,
-                losses=loss, peak_allocated_bytes_by_device=peaks, hardware=hw)
+                initial_loss=initial_loss, losses=loss, peak_allocated_bytes_by_device=peaks, hardware=hw)
 
 
 def run(args):
@@ -167,7 +173,11 @@ def run(args):
     if args.baseline_architecture == 'loop' and baseline_width is None:
         # A baseline Loop defaults to the candidate width for a matched comparison.
         baseline_width = args.loop_layers if args.architecture == 'loop' else None
-    baseline = measure(torch, args, revision, args.baseline_architecture,
+    baseline_args = SimpleNamespace(**vars(args))
+    if args.baseline_loss_backend is not None or args.baseline_logit_chunk_size is not None:
+        baseline_args.loss_backend = args.baseline_loss_backend
+        baseline_args.logit_chunk_size = args.baseline_logit_chunk_size
+    baseline = measure(torch, baseline_args, revision, args.baseline_architecture,
                        args.baseline_parallelism or args.parallelism,
                        loop_lora=args.baseline_loop_lora, loop_lora_rank=args.baseline_loop_lora_rank,
                        s0=args.baseline_s0, block_attnres=args.baseline_block_attnres,
@@ -202,6 +212,8 @@ def main(argv=None):
     optimizer_mix.check_args(p, args)
     check_attention_options(p, args)
     mtp_config.check_args(p, args)
+    loss_config.check_args(p, args)
+    loss_config.check_args(p, args, baseline=True)
     if args.mtp and args.max_length - prompt_length(args) <= args.mtp_depth:
         p.error('--max-length must provide at least one supervised target at each MTP depth')
     if args.ple_groups is not None and not args.ple:
@@ -226,7 +238,9 @@ def main(argv=None):
     for label in ('baseline', 'candidate'):
         row = report[label]
         features = ''.join(f'+{name}' for name in ('loop_lora', 'ple', 'gated_residual', 's0', 'block_attnres', 'esc', 'mtp') if row.get(name)).replace('_', '-')
-        print(f"{label}: {row['architecture']}{features}/{row['parallelism']}: {row['median_ms']:.2f} ms/step, "
+        ce = row['linear_ce']
+        loss_name = ce['backend'] + (f"/{ce['chunk_size']}" if 'chunk_size' in ce else '')
+        print(f"{label}: {row['architecture']}{features}/{row['parallelism']}: CE={loss_name}, {row['median_ms']:.2f} ms/step, "
               f"{row['effective_tokens_per_second']:.1f} effective tokens/s; "
               f"peak bytes: {row['peak_allocated_bytes_by_device'] or 'not a CUDA run'}")
     print(f"Step time change: {report['step_time_delta_percent']:+.1f}% | "

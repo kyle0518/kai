@@ -789,6 +789,22 @@ BEST_PLE_RESTORE = {
 }
 
 
+LINEAR_CE = {
+    'train.py': (BEST_PLE_RESTORE['train.py'][1],
+        'ece4c39166c9371e2a49c567a471372f6b97b2172b5070af516569f785279d60'),
+    'mtp.py': ('b95d946d903cdaf5b65871a32ba46e17ba326f8355cacade457c05f96aee417d',
+        'fdd53ad6ba372990e77f443ebc0dec64bb69efdc934a2ab77d0cee9db2261de4'),
+    'mp_pipeline.py': ('5ff9bb6cb4ab4ff26fdee5bc6995378c4eb7e8c22da790d0dd96edff4e5be200',
+        'b861d3d16d2f3fca131914d66cf0d910716eab7ba873db4b49717cf2b327921d'),
+    'mp_dual.py': ('a0b3f874f60b6c7d6463b0d5a566d40be2adb5508ad1e797c5b04814837c1102',
+        '188ad6086dc8a9659ad4613d1e08330086398ffd9dec5bdefaefcb182183808c'),
+}
+LINEAR_CE_SOURCES = {
+    'projection.py': 'c783807cdd4e43e312339c58828f75bdd24e036cb8f4b2fd9e63994914c7b621',
+    'loss_config.py': '82503c73a3134c964c4f6edfa4ef1b2c932baa6719714cc76ac70ba449e2c88c',
+}
+
+
 def _before_source_change(current, pairs, *, anchor='train.py'):
     sources = current.get('source_sha256', {})
     changed = sources.keys() & pairs.keys()
@@ -822,6 +838,18 @@ def pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    # Old supervised runs retain their padded projection and reduction order.
+    # RL shares train.py but never enters the supervised loss path.
+    if 'linear_ce' not in current:
+        prior = _before_source_change(current, LINEAR_CE)
+        if prior is not None:
+            sources = prior['source_sha256']
+            if current.get('stage') == 'rl' or LINEAR_CE_SOURCES.items() <= sources.items():
+                if current.get('stage') != 'rl':
+                    for name in LINEAR_CE_SOURCES:
+                        del sources[name]
+                if resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior):
+                    return True
     prior = _before_source_change(current, BEST_PLE_RESTORE)
     if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
         return True

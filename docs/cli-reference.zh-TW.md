@@ -32,6 +32,7 @@
 | `--goal {fit,throughput}` | `fit` | **`fit`：** 不確定設定跑不跑得動，或想少用 GPU，先用這個。**`throughput`：** 有多張可用的卡、想縮短長訓練時用；DDP 放得下就會實際短測；同精度下，其他放得下而且更快的配置也可能勝出。 |
 | `--parallelism MODE` | 不設定則自動選擇 | 指定後只評估 `ddp`、`fsdp2`、`mp` 或 `mp-pipeline` 中選的那個。 |
 | `--max-length N` | 先試 `2048` tokens | 只有沒指定時才會嘗試縮短。 |
+| `--loss-backend` / `--logit-chunk-size` | `auto` | 記憶體估算、短測與建議訓練指令使用相同的詞表投影設定。 |
 | `--batch-size N` | 每卡 `1` 筆 | 每張卡每批處理的樣本數。 |
 | `--epochs N` | `1` | 設定完整訓練輪數，並帶入建議指令。 |
 | `--max-steps N` | 不限制 | 以實際訓練更新數封頂；各配置每次更新的全域批數可能不同。 |
@@ -67,6 +68,8 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |
 | `--max-steps` | 不設定，沒有步數上限 | `--max-steps 2000` 最多累計更新 2,000 次；輪數先跑完就先停。 |
 | `--max-length` | `2048` tokens | `--max-length 1024` 可縮短視窗。[SFT／QAT](training-stages.zh-TW.md#sft) 的上限包含對話歷史和最後回答。 |
+| `--loss-backend {auto,standard,chunked,fused}` | `auto` | CPU 和 CUDA 預設使用 PyTorch 分塊計算。TPU 只支援 `standard`。 |
+| `--logit-chunk-size N` | `auto` | 每次投影最多 256 個受監督位置，啟用 MTP 時為 128。只適用於 `auto` 或 `chunked`。 |
 | `--attention-backend` | `auto`（CUDA 用 SDPA） | 用 `--attention-backend eager` 切回一般實作；DeltaNet 會檢查[CUDA 核心](attention.zh-TW.md#delta-net)是否可用。 |
 | `--batch-size` | 每卡 `1` 筆 | `--batch-size 2` 每卡一次處理兩筆。 |
 | `--gradient-accumulation` | 累積 `16` 批 | `--gradient-accumulation 32` 會把每次更新累積的批次加倍，不必增加每卡 batch。 |
@@ -112,6 +115,23 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 例如計畫更新 100 次，`--warmup` 會用前 10 次；計畫更新 1,000 次，會用前 55 次。訓練越長，暖身占比越低，上限是 1,000 步。只更新一次就用原本的學習率。可加 `--warmup --dry-run` 預覽；`--resume` 就算延長訓練，也會沿用啟動時選好的步數。
 
 遇到非有限 loss 或梯度時預設停止，保存診斷與最新 checkpoint，不消耗異常嘗試；FP16 溢位先以較低 scale 重試同一批資料。開啟 `--skip-bad-batch` 後，只在安全限額內消耗資料嘗試，不消耗成功更新步數；超限則停止且保留異常嘗試以供再試。先查看 `failure.json` 的資料列／視窗索引及非有限梯度參數，再決定續跑。累積跳過與連續異常次數存入新 checkpoint；舊版 checkpoint 若未記錄連續次數，從零重新記錄，但累積跳過數仍保留。W&B 以 attempt 為歷史索引，另外記錄 `optimizer_step`、`skipped` 與累積跳過數。若整個此次訓練都未成功更新，會報錯而非顯示完成。請勿用此選項掩蓋系統性的數值不穩定。
+
+### 詞表投影與交叉熵
+
+CPT、SFT、QAT 和驗證都使用完整詞表。`standard` 一次投影整批目標。`chunked` 先略過右側 padding，再依位置分塊，最後按全域主目標 token 數正規化。一般訓練若只需一塊，就直接計算。多塊或 MTP 訓練會在反向傳播時重算投影，以額外運算換取較低的 logits 記憶體用量。分塊大小是固定上限，沒有自動測速調參。
+
+`fused` 是需手動啟用的實驗選項。要在 CUDA 使用 BF16 或 FP32，另裝支援 `accum_dtype` 的 [Liger Kernel](https://github.com/linkedin/Liger-Kernel) 與 Triton。核心自行分塊，無法指定塊大小。相依套件不符時會報錯。規劃器保守預留完整投影空間，實際峰值和速度請在目標 GPU 上量測。
+
+`--resume` 會沿用 checkpoint 的設定。更換後端、塊大小或已記錄的 Liger 版本會中止續跑。舊版 checkpoint 請省略這兩個旗標，以沿用原本的算法。
+
+在 GPU 主機跑下列測試。先確認兩組設定都放得下，再看 JSON 裡的 `losses`、`peak_allocated_bytes_by_device` 和 `effective_tokens_per_second`。若要比較不同塊大小，可指定 `--baseline-loss-backend chunked --baseline-logit-chunk-size 128`。
+
+```sh
+python -m unittest -v tests.test_linear_ce
+./kai bench-train --model Qwen/Qwen3.5-2B --stage cpt --device cuda \
+  --max-length 2048 --gradient-accumulation 1 --baseline-loss-backend standard \
+  --loss-backend chunked --logit-chunk-size 256 --json ce.json
+```
 
 ## 訓練記錄與續跑
 

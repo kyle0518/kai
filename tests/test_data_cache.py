@@ -322,7 +322,8 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(compat.BLOCK_ATTNRES_OFF['train.py'][0], compat.LOOP_LORA_V1['train.py'][1])
         self.assertEqual(compat.S0_OFF['train.py'][0], compat.BLOCK_ATTNRES_OFF['train.py'][1])
         self.assertEqual(compat.BEST_PLE_RESTORE['train.py'][0], compat.S0_OFF['train.py'][1])
-        current_hash = compat.BEST_PLE_RESTORE['train.py'][1]
+        self.assertEqual(compat.LINEAR_CE['train.py'][0], compat.BEST_PLE_RESTORE['train.py'][1])
+        current_hash = compat.LINEAR_CE['train.py'][1]
         self.assertEqual(compat.CLI_CLEANUP['train.py'][1], prior_lora)
         self.assertEqual(current_hash, file_hash(root / 'training/train.py'))
         self.assertEqual(compat.VALIDATION_SAMPLING['train.py'][1], prior)

@@ -1,0 +1,88 @@
+"""Compute a summed, full-vocabulary objective inside the model forward."""
+from functools import lru_cache
+from types import MethodType
+
+import torch
+from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
+
+
+@lru_cache(maxsize=1)
+def liger_loss():
+    try:
+        from liger_kernel.transformers.fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
+        return LigerFusedLinearCrossEntropyLoss(ignore_index=-100, reduction='sum', accum_dtype=torch.float32)
+    except (ImportError, TypeError, OSError) as error:
+        raise RuntimeError('Fused CE requires compatible liger-kernel and Triton with accum_dtype support') from error
+
+
+def _fused(head, rows, targets):
+    if not rows.is_cuda or head.bias is not None:
+        raise ValueError('Fused CE requires a bias-free CUDA LM head')
+    dtype = torch.get_autocast_dtype('cuda') if torch.is_autocast_enabled('cuda') else head.weight.dtype
+    if dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError('Fused CE requires BF16 or FP32')
+    # Liger internally tiles the projection. Keep its operands in the same compute
+    # dtype and let autograd return the tied weight gradient to the FP32 master.
+    with torch.cuda.device(rows.device), torch.autocast('cuda', enabled=False):
+        return liger_loss()(head.weight.to(dtype), rows.to(dtype).contiguous(), targets.contiguous())
+
+
+def _compact(hidden, labels, lengths):
+    # Trainer-supplied lengths are known on the host. Avoid a CUDA nonzero()
+    # synchronization for the common rectangular and right-padded cases.
+    width = labels.shape[1]
+    if lengths is None:
+        valid = labels.ne(-100)
+        return hidden[valid], labels[valid]
+    if all(n == width for n in lengths):
+        return hidden.flatten(0, 1), labels.flatten()
+    return tuple(torch.cat([row[:n] for row, n in zip(tensor, lengths, strict=True)])
+                 for tensor in (hidden, labels))
+
+
+def linear_ce(head, hidden, labels, policy, lengths=None, *, multiple_heads=False):
+    """Sum across positions. The trainer alone applies the global token denominator."""
+    def project(rows, targets):
+        return F.cross_entropy(head(rows).float(), targets, ignore_index=-100, reduction='sum')
+
+    if policy['backend'] == 'standard':
+        return project(hidden.flatten(0, 1), labels.flatten())
+    rows, targets = _compact(hidden, labels, lengths)
+    if not targets.numel():
+        # An empty MTP horizon must still participate in autograd on every rank.
+        return project(rows, targets)
+    if policy['backend'] == 'fused':
+        return _fused(head, rows, targets)
+    if policy['backend'] != 'chunked':
+        raise ValueError('Unknown linear CE backend')
+    size = policy['chunk_size']
+    recompute = torch.is_grad_enabled() and (multiple_heads or len(targets) > size)
+    total = 0.
+    for x, y in zip(rows.split(size), targets.split(size), strict=True):
+        if recompute:
+            total = total + checkpoint(project, x, y, use_reentrant=False, preserve_rng_state=False)
+        else:
+            total = total + project(x, y)
+    return total
+
+
+def _forward(base, *args, kai_labels=None, kai_lengths=None, **kwargs):
+    if kai_labels is None:
+        return base._kai_original_forward(*args, **kwargs)
+    if args or kwargs.get('use_cache') is not False:
+        raise ValueError('Linear CE requires a cache-free supervised batch')
+    positions = kwargs.pop('logits_to_keep')
+    hidden = base.model(**kwargs).last_hidden_state
+    batch = torch.arange(hidden.size(0), device=hidden.device)[:, None]
+    return linear_ce(base.lm_head, hidden[batch, positions], kai_labels, base._kai_linear_ce, kai_lengths)
+
+
+def attach(model, policy):
+    """Keep DDP/FSDP hooks on the root and leave generation and state keys unchanged."""
+    if policy['backend'] == 'fused':
+        liger_loss()
+    model._kai_linear_ce = policy
+    if policy['backend'] != 'standard' and not hasattr(model, '_kai_original_forward'):
+        model._kai_original_forward = model.forward
+        model.forward = MethodType(_forward, model)

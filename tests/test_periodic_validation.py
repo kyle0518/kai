@@ -487,11 +487,15 @@ class PeriodicValidationTests(unittest.TestCase):
         import torch
         from training.data_cache_compat import AUTO_VALIDATION, ESC_OFF, VALIDATION_SAMPLING
 
-        self.train('source', '--eval-every', '0', '--validation-windows', '128', max_steps=1)
+        self.train('source', '--eval-every', '0', '--validation-windows', '128',
+                   '--loss-backend', 'standard', max_steps=1)
         state = torch.load(self.root / 'source/checkpoint.pt', weights_only=True, map_location='cpu')
         state['signature']['data']['validation'].pop('sampling')
         state['signature']['source_sha256'].pop('validation_sampling.py')
+        state['signature'].pop('linear_ce')
         sources = state['signature']['source_sha256']
+        sources.pop('projection.py')
+        sources.pop('loss_config.py')
         sources.update({name: ESC_OFF[name][0] for name in sources.keys() & ESC_OFF.keys()})
         sources['train.py'] = AUTO_VALIDATION['train.py'][1]
         state['signature']['source_sha256']['data_cache.py'] = VALIDATION_SAMPLING['data_cache.py'][0]

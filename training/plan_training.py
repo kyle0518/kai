@@ -10,7 +10,7 @@ from pathlib import Path
 import shlex
 
 from . import mp_pipeline, plan_choices, plan_eta, precision, qwen
-from kai_model import mtp_config, ple_config
+from kai_model import loss_config, mtp_config, ple_config
 from .arguments import (LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS, add_parallelism_option,
                         default_model_revision)
 from kai_model.architecture_config import public_architecture
@@ -115,6 +115,7 @@ def model_budget(args, torch):
     from kai_model.architecture_config import architecture_settings
 
     revision = model_revision(args.model, args.revision)
+    linear_ce = loss_config.resolve(args)
     config = qwen.config_for_model(args.model, revision)
     _, causal_lm = qwen.text_classes(config.model_type)
     if args.max_length is not None and args.max_length > config.max_position_embeddings:
@@ -181,6 +182,7 @@ def model_budget(args, torch):
                                   config=config.to_dict(), parameters=sum(p.numel() for p in params),
                                   context_limit=config.max_position_embeddings,
                                   architecture=settings, ple_groups=selected_groups,
+                                  linear_ce=linear_ce,
                                   mtp_depth=args.mtp_depth if getattr(args, 'mtp', False) else 0)
     return revision, dict(by_optimizer[choices[0]], by_optimizer=by_optimizer)
 
@@ -212,6 +214,8 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
         else:
             states = (profile['single'],) * len(cards)
         for mixed in precision.plan_modes(caps, mixed_precision, stage, sharded=mode == 'fsdp2'):
+            if mixed == 'fp16' and (budget.get('linear_ce') or {}).get('backend') == 'fused':
+                continue
             split_variants = ((requested[1],) if requested is not None and mode == 'split' else
                               (False, True) if pipeline is None else (pipeline,))
             for pipelined in (split_variants if mode == 'split' else (False,)):
@@ -219,7 +223,8 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                     continue
                 yield Layout(mode, cards, estimate(shape, states, mode=mode, cut=profile['cut'],
                                                    batch_size=batch_size, max_length=max_length,
-                                                   mixed_precision=mixed, mp_pipeline=pipelined, mtp_depth=mtp_depth),
+                                                   mixed_precision=mixed, mp_pipeline=pipelined, mtp_depth=mtp_depth,
+                                                   linear_ce=budget.get('linear_ce')),
                              mixed, enabled, pipelined, muon_compute_dtype)
 
     def usable(card):
@@ -323,6 +328,8 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
                        measurement_timeout=measurement_timeout)
         if budget.get('architecture') is not None:
             payload['architecture_config'] = budget['architecture']
+        if budget.get('linear_ce'):
+            payload['linear_ce'] = budget['linear_ce']
         width = getattr(args, 'loop_layers', None)
         if width is None and (budget.get('architecture') or {}).get('architecture') == 'dualloop':
             width = len(budget['architecture']['layers'])
@@ -507,6 +514,7 @@ def command(args, revision, layout, count, original_visibility):
         flags.append('--block-attnres')
     if getattr(args, 'mtp', False):
         flags.extend(mtp_config.flags(args))
+    flags.extend(loss_config.flags(args))
     if getattr(args, 'ple', False):
         flags.append('--ple')
         if args.ple_groups is not None:
@@ -696,6 +704,10 @@ def report(args, torch, *, progress=None):
     args.optimizer = winner_or_closest.optimizer if winner_or_closest is not None else allowed[0]
     args.max_length = decision.max_length
     budget = budgets[args.optimizer]
+    if budget.get('linear_ce'):
+        result['linear_ce'] = budget['linear_ce']
+        if budget['linear_ce']['backend'] == 'fused':
+            result['notes'].append('Experimental Liger CE uses a conservative full projection allowance.')
     candidates = [item.layout for item in decision.candidates if item.optimizer == args.optimizer]
     layout = best.layout if best else None
     if getattr(args, 'mtp', False):
@@ -939,6 +951,8 @@ def print_report(result, *, details=False, default_data=False):
         label = MODES[mode] + (' with pipeline' if result.get('mp_pipeline') else '')
         print(f'\n{label}: {gib(result["spare_bytes"])} spare on the tightest GPU '
               'after the estimated peak and safety margin.')
+        if policy := result.get('linear_ce'):
+            print(f'Linear CE: {loss_config.describe(policy)}.')
         if reason := result.get('optimizer_reason'):
             print(f'Optimizer: {plan_choices.OPTIMIZER_LABELS[result["optimizer"]]} (auto: {reason}).')
         if target := result.get('automatic_context_target'):
@@ -1005,6 +1019,7 @@ def main(argv=None):
     add_parallelism_option(parser, planner=True)
     mp_pipeline.add_option(parser, argparse)
     mtp_config.add_options(parser)
+    loss_config.add_options(parser)
     from kai_model.architecture_config import add_residual_options
 
     add_residual_options(parser)
@@ -1055,6 +1070,7 @@ def main(argv=None):
     wsd.check_args(parser, args)
     optimizer_mix.check_args(parser, args)
     mtp_config.check_args(parser, args)
+    loss_config.check_args(parser, args)
     if args.ple_groups is not None:
         try:
             args.ple_groups = ','.join(map(str, ple_config.groups(args.ple_groups)))

@@ -130,21 +130,18 @@ def enable(base, model, revision, weight, depth=DEFAULT_DEPTH, *, load=load_weig
     return attach(base, predictor, weight, depth)
 
 
-def projected_cross_entropy(head, hidden, labels):
-    """Recompute at most LOGIT_CHUNK rows of vocabulary logits during backward."""
-    def project(rows, targets):
-        return F.cross_entropy(head(rows).float(), targets, reduction='sum')
+def projected_cross_entropy(head, hidden, labels, policy=None, lengths=None):
+    from .projection import linear_ce
 
-    loss = 0.
-    parts = zip(hidden.flatten(0, 1).split(LOGIT_CHUNK),
-                labels.flatten().split(LOGIT_CHUNK), strict=True)
-    for rows, targets in parts:
-        loss = loss + checkpoint(project, rows, targets, use_reentrant=False, preserve_rng_state=False)
-    return loss
+    if policy is None:
+        # Pre-policy checkpoints projected the entire padded rectangle.
+        policy = dict(backend='chunked', chunk_size=LOGIT_CHUNK)
+        lengths = (labels.shape[1],) * labels.shape[0]
+    return linear_ce(head, hidden, labels, policy, lengths, multiple_heads=True)
 
 
 def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main_labels=None,
-                     mtp_loss_components=False, **kwargs):
+                     mtp_loss_components=False, mtp_lengths=None, **kwargs):
     if mtp_positions is None:
         return base._kai_stock_forward(*args, **kwargs)
     if args or kwargs.get('use_cache') is not False:
@@ -159,7 +156,8 @@ def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main
     main = hidden[batch, kwargs['logits_to_keep']]
     head = base.lm_head
     training_loss = mtp_main_labels is not None
-    primary = projected_cross_entropy(head, main, mtp_main_labels) if training_loss else head(main)
+    policy = getattr(base, '_kai_linear_ce', None)
+    primary = projected_cross_entropy(head, main, mtp_main_labels, policy, mtp_lengths) if training_loss else head(main)
     auxiliary, logits = 0., []
 
     # Every rank executes every hop even if its examples have no valid targets
@@ -178,7 +176,8 @@ def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main
         hidden = checkpoint(base.mtp, *step_args, use_reentrant=False) if training_loss else base.mtp(*step_args)
         selected = hidden[batch, positions]
         if training_loss:
-            auxiliary = auxiliary + projected_cross_entropy(head, selected, mtp_targets[hop - 1])
+            lengths = tuple(max(0, n - hop) for n in mtp_lengths) if mtp_lengths is not None else None
+            auxiliary = auxiliary + projected_cross_entropy(head, selected, mtp_targets[hop - 1], policy, lengths)
         else:
             logits.append(head(selected))
     if training_loss:

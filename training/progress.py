@@ -162,6 +162,12 @@ class TerminalProgress:
             tokens = number(data.get('supervised_tokens'))
             cells.append(f'{title} {count} {units}, {tokens} supervised tokens')
         self.section('Data', '  |  '.join(cells))
+        self.linear_ce(row)
+
+    def linear_ce(self, row):
+        if policy := row.get('linear_ce'):
+            from kai_model.loss_config import describe
+            self.section('Linear CE', describe(policy))
 
     def runtime(self, hardware, *, before_validation=True):
         run = self.metadata()
@@ -181,6 +187,7 @@ class TerminalProgress:
             memory.append(f'{hardware["free_bytes"] / 2**30:.1f}/{hardware["total_bytes"] / 2**30:.1f} GiB free')
         self.section('Runtime', '  |  '.join([device] +
             [clean(x) for x in (dtype, hardware.get('attention_backend')) if x] + memory))
+        self.linear_ce(hardware)
         architecture = sig.get('architecture') or {}
         arch = architecture.get('architecture') if isinstance(architecture, dict) else architecture
         from kai_model.architecture_config import public_architecture

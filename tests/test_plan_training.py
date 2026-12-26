@@ -942,9 +942,10 @@ class RealModelPlan(unittest.TestCase):
 
     def test_kaggle_oom_replay_does_not_recommend_2048_but_1024_clears(self):
         cards = [plan.GPU(i, 'Tesla T4', int(14.46*GIB), int(14.56*GIB), False) for i in range(2)]
-        def run(length, batch=1, json_output=True):
+        # The hardware observation used the full, unchunked vocabulary projection.
+        def run(length, batch=1, json_output=True, loss=('--loss-backend', 'standard')):
             out = io.StringIO()
-            flags = ['plan', 'cpt', '--data', 'data/cpt', '--goal', 'throughput',
+            flags = ['plan', 'cpt', '--data', 'data/cpt', '--goal', 'throughput', *loss,
                      '--optimizer', 'adafactor', '--max-length', str(length), '--batch-size', str(batch), '--no-benchmark']
             with (patch.object(plan, 'detect', return_value=(cards, 2, True, [])),
                   patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0,1'}), redirect_stdout(out)):
@@ -959,6 +960,10 @@ class RealModelPlan(unittest.TestCase):
         near = rejected['closest_layout']
         self.assertEqual(near['mode'], 'split')
         self.assertGreater(near['required_bytes'][0], 15.03*GIB)
+        chunked = run(2048, loss=('--loss-backend', 'chunked', '--logit-chunk-size', '256'))
+        self.assertEqual(chunked['linear_ce'], dict(backend='chunked', chunk_size=256))
+        self.assertLess(chunked['required_bytes'][0], near['required_bytes'][0])
+        self.assertIn('--loss-backend chunked --logit-chunk-size 256', chunked['recommended_usage'])
         self.assertGreater(near['required_bytes'][0], cards[0].free)
         rejected_text = run(2048, json_output=False)
         self.assertTrue(rejected_text.startswith('No recommended training command.\n'))

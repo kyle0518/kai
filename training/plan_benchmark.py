@@ -362,6 +362,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         return model
 
     args.optimizer_mix = payload.get('optimizer_mix')
+    args.linear_ce = payload.get('linear_ce')
     with ExitStack() as stack:
         phase('Starting CUDA')
         group = distributed.Group.open('cuda', stack) if mode in ('ddp', 'fsdp2') else None
