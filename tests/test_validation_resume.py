@@ -103,6 +103,57 @@ class ValidationResumeTests(unittest.TestCase):
                 path = root / ("kai_model" if name == "projection.py" else "training") / name
                 self.assertEqual(prepare_sft.file_hash(path), current)
 
+    def test_recorded_validation_bridges_only_signature_integration(self):
+        from training import data_cache_compat as compat, prepare_sft, train
+
+        root = Path(__file__).resolve().parents[1]
+        validation_hashes = train.validation_source_hashes()
+        base_sources = {
+            'train.py': compat.MULTI_DATASET_VALIDATION['train.py'][1],
+            'validation/config.py': validation_hashes['validation/config.py'],
+            'validation/executor.py': validation_hashes['validation/executor.py'],
+        }
+        base = dict(stage='sft', validation={'config': {'padding_free': False}},
+                    source_sha256=base_sources)
+        previous = dict(base, source_sha256={
+            **base_sources, 'train.py': compat.MULTI_DATASET_VALIDATION['train.py'][0]})
+        self.assertTrue(compat.pre_cpt_tokens_match(previous, base))
+
+        packing_sources = {
+            **base_sources,
+            'variable.py': prepare_sft.file_hash(root / 'training/variable.py'),
+            'token_batching.py': prepare_sft.file_hash(root / 'training/token_batching.py'),
+            'plan_storage.py': prepare_sft.file_hash(root / 'training/plan_storage.py'),
+            'varlen.py': prepare_sft.file_hash(root / 'kai_model/varlen.py'),
+        }
+        packed = dict(base, validation={'config': {'padding_free': True}},
+                      batching={'mode': 'packed'}, packed_execution={'supported': True},
+                      source_sha256=packing_sources)
+        old_packing = {
+            **packing_sources,
+            'train.py': compat.MULTI_DATASET_VALIDATION['train.py'][0],
+            **{name: pair[0] for name, pair in compat.SCALABLE_PACKING.items()},
+        }
+        old_packing.pop('plan_storage.py')
+        self.assertTrue(compat.pre_cpt_tokens_match(
+            dict(packed, source_sha256=old_packing), packed))
+
+        # main@5a026ab already had scalable packing but not the new source pin.
+        main_packing = dict(old_packing)
+        main_packing.update({name: pair[1] for name, pair in compat.SCALABLE_PACKING.items()})
+        self.assertTrue(compat.pre_cpt_tokens_match(
+            dict(packed, source_sha256=main_packing), packed))
+
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            dict(previous, validation={'config': {'padding_free': True}}), base))
+        self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(base, source_sha256={
+            **base_sources, 'validation/executor.py': 'unreviewed'})))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            dict(packed, source_sha256={**main_packing, 'plan_storage.py': 'unreviewed'}), packed))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            dict(packed, source_sha256=old_packing), dict(packed, source_sha256={
+                **packing_sources, 'variable.py': 'unreviewed'})))
+
     def test_effective_eval_every_reports_zero_for_disabled_validation(self):
         from training import train
 
