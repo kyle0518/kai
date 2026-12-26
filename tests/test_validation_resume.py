@@ -163,10 +163,23 @@ class ValidationResumeTests(unittest.TestCase):
             **base_sources, 'validation/executor.py': 'unreviewed'})))
         self.assertFalse(compat.pre_cpt_tokens_match(
             dict(packed, source_sha256={**main_packing, 'plan_storage.py': 'unreviewed'}), packed))
+        deleted_packed = dict(packed, source_sha256={
+            name: digest for name, digest in packing_sources.items() if name != 'plan_storage.py'})
+        self.assertIsNone(compat.before_trainer_signature_integration(
+            deleted_packed, dict(packed, source_sha256=main_packing)))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            dict(packed, source_sha256=main_packing), deleted_packed))
         self.assertFalse(compat.pre_cpt_tokens_match(
             dict(validation_only, source_sha256=validation_only_sources),
             dict(validation_only, source_sha256={**validation_only['source_sha256'],
                                                  'plan_storage.py': '0' * 64})))
+        deleted_validation = dict(validation_only, source_sha256={
+            name: digest for name, digest in validation_only_current_sources.items()
+            if name != 'plan_storage.py'})
+        self.assertIsNone(compat.before_trainer_signature_integration(
+            deleted_validation, dict(validation_only, source_sha256=validation_only_sources)))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            dict(validation_only, source_sha256=validation_only_sources), deleted_validation))
         self.assertFalse(compat.pre_cpt_tokens_match(
             dict(packed, source_sha256=old_packing), dict(packed, source_sha256={
                 **packing_sources, 'variable.py': 'unreviewed'})))

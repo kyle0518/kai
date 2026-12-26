@@ -892,11 +892,19 @@ TRAINER_SIGNATURE_INTEGRATION = (
 )
 
 
+def _plan_storage_pin_matches(current):
+    sources = current.get('source_sha256', {})
+    validation = current.get('validation') or {}
+    config = validation.get('config') or {}
+    needs_pin = 'batching' in current or 'packed_execution' in current or config.get('padding_free')
+    return not needs_pin or sources.get('plan_storage.py') == PLAN_STORAGE_SHA256
+
+
 def before_scalable_packing(current):
     sources = current.get('source_sha256', {})
     if (current.get('stage') not in ('cpt', 'sft', 'qat')
             or not ('batching' in current or 'packed_execution' in current or 'variable.py' in sources)
-            or ('plan_storage.py' in sources and sources['plan_storage.py'] != PLAN_STORAGE_SHA256)):
+            or not _plan_storage_pin_matches(current)):
         return None
     changed = sources.keys() & SCALABLE_PACKING.keys()
     if not changed or any(sources[name] != SCALABLE_PACKING[name][1] for name in changed):
@@ -977,7 +985,7 @@ def before_trainer_signature_integration(current, previous=None):
     old_train, new_train = TRAINER_SIGNATURE_INTEGRATION
     if (current.get('stage') not in ('cpt', 'sft', 'qat')
             or sources.get('train.py') != new_train
-            or ('plan_storage.py' in sources and sources['plan_storage.py'] != PLAN_STORAGE_SHA256)):
+            or not _plan_storage_pin_matches(current)):
         return None
     previous_sources = (previous or {}).get('source_sha256', {})
     prior_sources = dict(sources)
@@ -1080,12 +1088,19 @@ def before_execution(previous, current):
 
 
 def pre_cpt_tokens_match(previous, current):
+    """Match resume signatures without accepting a missing execution pin."""
+    if not isinstance(current, dict) or not _plan_storage_pin_matches(current):
+        return False
+    return _pre_cpt_tokens_match(previous, current)
+
+
+def _pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
     prior = before_execution(previous, current)
-    if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+    if prior is not None and (resume_matches(previous, prior) or _pre_cpt_tokens_match(previous, prior)):
         return True
     sources = current.get('source_sha256', {})
     if (sources.get('train.py') == PRE_EXECUTION['train.py']
@@ -1093,30 +1108,30 @@ def pre_cpt_tokens_match(previous, current):
         for bridge in (before_scalable_packing, before_plan_storage_signature):
             prior_packing = bridge(current)
             if prior_packing is not None and (resume_matches(previous, prior_packing)
-                                              or pre_cpt_tokens_match(previous, prior_packing)):
+                                              or _pre_cpt_tokens_match(previous, prior_packing)):
                 return True
     prior_trainer = before_trainer_signature_integration(current, previous)
     if prior_trainer is not None and (resume_matches(previous, prior_trainer)
-                                      or pre_cpt_tokens_match(previous, prior_trainer)):
+                                      or _pre_cpt_tokens_match(previous, prior_trainer)):
         return True
     prior_pre_merge = before_multi_dataset_validation_pre_merge(current)
     if prior_pre_merge is not None and (previous == prior_pre_merge or resume_matches(previous, prior_pre_merge)
-                                        or pre_cpt_tokens_match(previous, prior_pre_merge)):
+                                        or _pre_cpt_tokens_match(previous, prior_pre_merge)):
         return True
     prior = before_multi_dataset_validation(current)
     if prior is not None and (previous == prior or resume_matches(previous, prior)
-                              or pre_cpt_tokens_match(previous, prior)):
+                              or _pre_cpt_tokens_match(previous, prior)):
         return True
     prior_variable = before_variable_length(current, previous)
     if prior_variable is not None and (previous == prior_variable
                                        or resume_matches(previous, prior_variable)
-                                       or pre_cpt_tokens_match(previous, prior_variable)):
+                                       or _pre_cpt_tokens_match(previous, prior_variable)):
         return True
     prior = _before_source_change(current, UNIFIED_CE)
-    if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+    if prior is not None and (resume_matches(previous, prior) or _pre_cpt_tokens_match(previous, prior)):
         return True
     prior = _before_source_change(current, GDN_WARMUP)
-    if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+    if prior is not None and (resume_matches(previous, prior) or _pre_cpt_tokens_match(previous, prior)):
         return True
     # Old supervised runs retain their padded projection and reduction order.
     # RL shares train.py but never enters the supervised loss path.
@@ -1128,134 +1143,134 @@ def pre_cpt_tokens_match(previous, current):
                 if current.get('stage') != 'rl':
                     for name in LINEAR_CE_SOURCES:
                         del sources[name]
-                if resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior):
+                if resume_matches(previous, prior) or _pre_cpt_tokens_match(previous, prior):
                     return True
     prior = _before_source_change(current, BEST_PLE_RESTORE)
-    if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+    if prior is not None and (resume_matches(previous, prior) or _pre_cpt_tokens_match(previous, prior)):
         return True
     if not (current.get('architecture') or {}).get('s0'):
         prior = _before_source_change(current, S0_OFF)
-        if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+        if prior is not None and (resume_matches(previous, prior) or _pre_cpt_tokens_match(previous, prior)):
             return True
     if ((current.get('architecture') or {}).get('loop_lora_version', 1) in (1, 2)
             and current.get('source_sha256', {}).get('train.py') == BLOCK_ATTNRES_OFF['train.py'][1]):
         prior = _before_source_change(current, LOOP_SHARED_NORMS, anchor='full.py')
-        if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+        if prior is not None and (resume_matches(previous, prior) or _pre_cpt_tokens_match(previous, prior)):
             return True
     if not (current.get('architecture') or {}).get('block_attnres'):
         prior = _before_source_change(current, BLOCK_ATTNRES_OFF)
-        if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+        if prior is not None and (resume_matches(previous, prior) or _pre_cpt_tokens_match(previous, prior)):
             return True
     if 'loop_lora_version' not in (current.get('architecture') or {}):
         prior = _before_source_change(current, LOOP_LORA_V1)
-        if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+        if prior is not None and (resume_matches(previous, prior) or _pre_cpt_tokens_match(previous, prior)):
             return True
     if not (current.get('architecture') or {}).get('loop_lora'):
         prior = _before_source_change(current, LOOP_LORA_OFF)
-        if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+        if prior is not None and (resume_matches(previous, prior) or _pre_cpt_tokens_match(previous, prior)):
             return True
     prior = _before_source_change(current, CLI_CLEANUP)
-    if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+    if prior is not None and (resume_matches(previous, prior) or _pre_cpt_tokens_match(previous, prior)):
         return True
     if not (current.get('architecture') or {}).get('esc'):
         prior = _before_source_change(current, ESC_OFF)
-        if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+        if prior is not None and (resume_matches(previous, prior) or _pre_cpt_tokens_match(previous, prior)):
             return True
     prior_sync = before_cpu_sync_optimizations(current)
     if prior_sync is not None and (previous == prior_sync
                                    or resume_matches(previous, prior_sync)
-                                   or pre_cpt_tokens_match(previous, prior_sync)):
+                                   or _pre_cpt_tokens_match(previous, prior_sync)):
         return True
     prior_sampling = before_validation_sampling(current)
     if prior_sampling is not None and (previous == prior_sampling
                                        or resume_matches(previous, prior_sampling)
-                                       or pre_cpt_tokens_match(previous, prior_sampling)):
+                                       or _pre_cpt_tokens_match(previous, prior_sampling)):
         return True
     prior_auto = before_auto_validation(current)
     if prior_auto is not None and (previous == prior_auto
                                    or resume_matches(previous, prior_auto)
-                                   or pre_cpt_tokens_match(previous, prior_auto)):
+                                   or _pre_cpt_tokens_match(previous, prior_auto)):
         return True
     prior_validation = before_periodic_validation(current)
     if prior_validation is not None and (previous == prior_validation
                                         or resume_matches(previous, prior_validation)
-                                        or pre_cpt_tokens_match(previous, prior_validation)):
+                                        or _pre_cpt_tokens_match(previous, prior_validation)):
         return True
     prior_finalize = before_finalize_recovery(current)
     if prior_finalize is not None and (previous == prior_finalize
                                        or resume_matches(previous, prior_finalize)
-                                       or pre_cpt_tokens_match(previous, prior_finalize)):
+                                       or _pre_cpt_tokens_match(previous, prior_finalize)):
         return True
     for prior in (before_rebase_loop_parent(current), before_rebase_upstream_parent(current)):
         if prior is not None and (previous == prior or resume_matches(previous, prior)
-                                  or pre_cpt_tokens_match(previous, prior)):
+                                  or _pre_cpt_tokens_match(previous, prior)):
             return True
     prior_safety = before_bad_batch_safety(current)
     if prior_safety is not None and (resume_matches(previous, prior_safety)
-                                     or pre_cpt_tokens_match(previous, prior_safety)):
+                                     or _pre_cpt_tokens_match(previous, prior_safety)):
         return True
     for prior in (before_loop_width_base(current), before_loop_width(current),
                   before_loop_width_draft(current)):
         if prior is not None and (resume_matches(previous, prior)
-                                  or pre_cpt_tokens_match(previous, prior)):
+                                  or _pre_cpt_tokens_match(previous, prior)):
             return True
     prior_skip = before_skip_bad_batch(current)
     if prior_skip is not None and (resume_matches(previous, prior_skip)
-                                   or pre_cpt_tokens_match(previous, prior_skip)):
+                                   or _pre_cpt_tokens_match(previous, prior_skip)):
         return True
     prior_fp32 = before_muon_fp32(current)
     if prior_fp32 is not None and (resume_matches(previous, prior_fp32)
-                                   or pre_cpt_tokens_match(previous, prior_fp32)):
+                                   or _pre_cpt_tokens_match(previous, prior_fp32)):
         return True
     prior_mix = before_mix_optimizer(current)
     if prior_mix is not None and (resume_matches(previous, prior_mix)
-                                  or pre_cpt_tokens_match(previous, prior_mix)):
+                                  or _pre_cpt_tokens_match(previous, prior_mix)):
         return True
     prior_optim = before_wsd_lion(current)
     if prior_optim is not None and (resume_matches(previous, prior_optim)
-                                   or pre_cpt_tokens_match(previous, prior_optim)):
+                                   or _pre_cpt_tokens_match(previous, prior_optim)):
         return True
     prior_features = before_model_feature_defaults(current)
     if prior_features is not None and (resume_matches(previous, prior_features)
-                                       or pre_cpt_tokens_match(previous, prior_features)):
+                                       or _pre_cpt_tokens_match(previous, prior_features)):
         return True
     fixed = before_auto_lr_warmup(current)
-    if fixed is not None and (resume_matches(previous, fixed) or pre_cpt_tokens_match(previous, fixed)):
+    if fixed is not None and (resume_matches(previous, fixed) or _pre_cpt_tokens_match(previous, fixed)):
         return True
     before_warmup = before_lr_warmup(current)
     if before_warmup is not None and (resume_matches(previous, before_warmup)
-                                       or pre_cpt_tokens_match(previous, before_warmup)):
+                                       or _pre_cpt_tokens_match(previous, before_warmup)):
         return True
     prior_metrics = before_mtp_loss_metrics(current)
     if prior_metrics is not None and (resume_matches(previous, prior_metrics)
-                                      or pre_cpt_tokens_match(previous, prior_metrics)):
+                                      or _pre_cpt_tokens_match(previous, prior_metrics)):
         return True
     prior_switches = before_positive_switches(current)
     if prior_switches is not None and (resume_matches(previous, prior_switches)
-                                       or pre_cpt_tokens_match(previous, prior_switches)):
+                                       or _pre_cpt_tokens_match(previous, prior_switches)):
         return True
     prior_layout = before_model_package(current)
     if prior_layout is not None and (resume_matches(previous, prior_layout)
-                                     or pre_cpt_tokens_match(previous, prior_layout)):
+                                     or _pre_cpt_tokens_match(previous, prior_layout)):
         return True
     old_name = before_loop_name(current)
     if old_name is not None and (resume_matches(previous, old_name)
-                                 or pre_cpt_tokens_match(previous, old_name)):
+                                 or _pre_cpt_tokens_match(previous, old_name)):
         return True
     legacy_ple = before_ple(current)
     if legacy_ple is not None and (resume_matches(previous, legacy_ple)
-                                   or pre_cpt_tokens_match(previous, legacy_ple)):
+                                   or _pre_cpt_tokens_match(previous, legacy_ple)):
         return True
     sources = current.get('source_sha256', {})
     if sources.get('distributed.py') == NOTEBOOK_LAUNCHER[1]:
         prior = dict(current, source_sha256={**sources, 'distributed.py': NOTEBOOK_LAUNCHER[0]})
-        if resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior):
+        if resume_matches(previous, prior) or _pre_cpt_tokens_match(previous, prior):
             return True
     ungated = before_gated_residual(current)
-    if ungated is not None and (resume_matches(previous, ungated) or pre_cpt_tokens_match(previous, ungated)):
+    if ungated is not None and (resume_matches(previous, ungated) or _pre_cpt_tokens_match(previous, ungated)):
         return True
     original = before_dual_loop(current)
-    if original is not None and (resume_matches(previous, original) or pre_cpt_tokens_match(previous, original)):
+    if original is not None and (resume_matches(previous, original) or _pre_cpt_tokens_match(previous, original)):
         return True
     ordinary = before_recurrent_mtp(current)
     if ordinary is not None:

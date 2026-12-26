@@ -448,12 +448,24 @@ class CacheTests(unittest.TestCase):
         self.assertFalse(compat.pre_cpt_tokens_match(
             dict(main_previous, source_sha256={**main_sources, 'plan_storage.py': 'unreviewed'}), current))
         tampered_current = dict(current, source_sha256={**current_sources, 'plan_storage.py': '0' * 64})
+        deleted_current = dict(current, source_sha256={
+            name: digest for name, digest in current_sources.items() if name != 'plan_storage.py'})
+        self.assertIsNone(compat.before_scalable_packing(deleted_current))
+        self.assertIsNone(compat.before_trainer_signature_integration(deleted_current, merged_previous))
         for previous in (legacy, main_previous, merged_previous):
             with self.subTest(previous=previous['source_sha256']['train.py']):
                 self.assertFalse(compat.pre_cpt_tokens_match(previous, tampered_current))
+                self.assertFalse(compat.pre_cpt_tokens_match(previous, deleted_current))
         self.assertFalse(compat.pre_cpt_tokens_match(
             dict(padded, source_sha256=padded_previous_sources),
             dict(padded, source_sha256={**padded_sources, 'plan_storage.py': '0' * 64})))
+        deleted_padded = dict(padded, source_sha256={
+            name: digest for name, digest in padded_sources.items() if name != 'plan_storage.py'})
+        self.assertIsNone(compat.before_scalable_packing(deleted_padded))
+        self.assertIsNone(compat.before_trainer_signature_integration(
+            deleted_padded, dict(padded, source_sha256=padded_previous_sources)))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            dict(padded, source_sha256=padded_previous_sources), deleted_padded))
 
     def test_pre_merge_validation_branch_legacy_signature_bridges(self):
         from training import data_cache_compat as compat
