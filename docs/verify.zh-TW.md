@@ -8,6 +8,14 @@
 
 預設為 CPT、Qwen3.5-0.8B、Adafactor、最長 512、每次更新 4 個混合長度樣本。自動模式會在所選卡都支援時用 BF16，其他情況用 FP32。關閉 TF32。能看見兩張以上 GPU 時會比較單卡與雙卡 DDP。用 `--parallelism single` 限制為單卡，用 `--nproc N` 指定 DDP 卡數並設定 `--examples` 至少為卡數的兩倍。
 
+## 冷啟動與逾時
+
+終端會分別標出 GDN 探測、隨機權重初始化、模型放置、後端檢查及暖機。預設 GDN 探測可用總預算的 15%，最多 45 秒。只有在還沒有完成對照組且探測逾時時，才會重啟同一組，後續統一使用 PyTorch GDN，略過原生 GDN 實驗。這種結果只適用於 PyTorch 路徑。相同實驗的 GDN 後端若不同，工具會跳過該比較。
+
+- 用 `./.venv/bin/python kai verify --gdn-kernels off` 可直接測 PyTorch 路徑。
+- 要讓本機核心有更多時間編譯，可用 `--gdn-probe-seconds 90`。探測仍受單組啟動上限 `--timeout` 與總預算 `--budget-seconds` 限制。
+- CUDA 子程序預設允許 Triton 重用核心調校結果。若環境已有 `TRITON_CACHE_AUTOTUNING` 設定，工具會沿用。每組的訓練更新、梯度核對與吞吐量都會重測。
+
 ## 實際測量範圍
 
 各組在獨立程序使用同一份模型設定、固定種子的隨機權重和 token ID，執行完整的 forward、backward、梯度裁剪和 optimizer step。相同樣本在各組保有相同的 ID、長度及監督範圍。多卡固定全域工作量，計時採最慢 rank。每組暖機一步，再以五次更新的中位數算每秒監督 token，也顯示有效 token/s 與每卡 PyTorch 配置的顯存峰值。表格的顯存節省比例比較各組最高的單卡峰值。

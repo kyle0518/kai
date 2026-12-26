@@ -175,6 +175,10 @@ def run(args, torch):
                   max_length=args.max_length, chunk_size=args.chunk_size, optimizer=args.optimizer)
     print(f"Budget {args.budget_seconds}s including setup | only matched, correct updates are compared",
           flush=True)
+    gdn_mode = getattr(args, 'gdn_kernels', 'auto')
+    probe_seconds = getattr(args, 'gdn_probe_seconds', None) or min(45, args.budget_seconds * .15)
+    if not cpu and gdn_mode == 'auto':
+        print(f'GDN probe budget {probe_seconds:g}s | fallback before the first measurement only', flush=True)
     chunk = dict(backend='chunked', chunk_size=args.chunk_size)
     standard = dict(backend='standard')
     results = {}
@@ -189,6 +193,7 @@ def run(args, torch):
 
     def trial(name, control, *, policy=chunk, world=1, grouped=False, packed=False,
               attention='segmented', gdn='segmented', repeat=False):
+        nonlocal gdn_mode
         remaining = end_by - perf_counter()
         minimum = min(costs) * .85 if costs else 0
         if remaining < max(1, minimum):
@@ -212,19 +217,33 @@ def run(args, torch):
                        tf32=False, batch_size=2, max_length=args.max_length, linear_ce=policy,
                        microbatches=max(map(len, spec['ranks'])), samples=args.repeats,
                        varlen_attention=attention, varlen_gdn=gdn, workload=spec, verify=True,
-                       end_by=end_by)
+                       end_by=end_by, gdn_kernels=gdn_mode,
+                       probe_seconds=probe_seconds if not cpu and gdn_mode == 'auto' else None)
         if attention == 'auto' or gdn == 'auto':
             payload['probe_kind'] = 'attention' if attention == 'auto' else 'gdn'
         print(f'{name:<20} vs {control or "base":<16} | {remaining:.0f}s left', flush=True)
         started = perf_counter()
 
-        def progress(message, **_):
+        def progress(message, *, count=None):
+            if count:
+                done, total, unit = count
+                message += f' | {done}/{total} {unit}'
             print(f'  {message} | {max(0, end_by - perf_counter()):.0f}s left', flush=True)
 
         row = plan_benchmark.worker_command(layout, visible, payload=payload, timeout=args.timeout,
                                             startup_timeout=args.timeout, show_progress=progress)
         row.update(name=name, control=control, policy=policy, world=world, token_budget=spec['token_budget'],
                    elapsed_seconds=perf_counter()-started)
+        if (row.get('timeout_phase') == 'gdn_probe' and gdn_mode == 'auto'
+                and not results and not repeat and end_by - perf_counter() > 1):
+            # No measurements exist yet. Restart the same control and keep
+            # one backend for every comparison, including reverse pairs.
+            report['runs'].append(dict(row, name=name + '-gdn-probe'))
+            gdn_mode = 'off'
+            report['gdn_fallback'] = row['error']
+            print('  TIMEOUT | ' + row['error'], flush=True)
+            print('  Retrying with PyTorch GDN for all trials. Native GDN will be skipped.', flush=True)
+            return trial(name, control, **recipes[name])
         report['runs'].append(row)
         if row['status'] != 'passed':
             reason = row.get('error') if row['status'] == 'timeout' else row.get('detail') or row.get('error')
@@ -232,11 +251,19 @@ def run(args, torch):
             if row['status'] not in ('oom', 'timeout', 'fallback'):
                 failures.append(name)
             return
+        if row.get('gdn_dispatch'):
+            print('  GDN | ' + ', '.join(row['gdn_dispatch']), flush=True)
         costs.append(row['elapsed_seconds'])
         if not repeat:
             results[name] = row
             controls[name] = spec
         ref = results[control] if control else row
+        if set(ref.get('gdn_dispatch', ())) != set(row.get('gdn_dispatch', ())):
+            row.update(status='skipped', reason='GDN backend differs from control')
+            if not repeat:
+                results.pop(name, None)
+            print('  SKIP | ' + row['reason'], flush=True)
+            return
         try:
             check = row['comparison'] = compare(ref, row, precision)
         except ValueError as exc:
@@ -286,6 +313,8 @@ def run(args, torch):
         trial('attention', 'padding-free', packed=True, attention='auto')
     if cpu:
         skip('gdn', 'native packed GDN requires CUDA')
+    elif gdn_mode == 'off':
+        skip('gdn', 'using PyTorch GDN for this comparison')
     elif 'torch' in results.get('padding-free', {}).get('gdn_dispatch', ()):
         skip('gdn', 'local GDN operators unavailable in the packed control')
     else:
@@ -329,6 +358,9 @@ def run(args, torch):
     if incomplete:
         print('Unmeasured | ' + ', '.join(f"{r['name']} {r['status']}" for r in incomplete))
     report['elapsed_seconds'] = perf_counter() - args.started
+    report['gdn_kernels'] = gdn_mode
+    if gdn_mode == 'off' and not cpu:
+        print('PyTorch GDN only | these results do not measure the local CUDA GDN kernels.')
     report['failed'] = failures
     report['ok'] = not failures and any(
         row.get('control') and row.get('comparison', {}).get('parity') for row in report['runs'])
@@ -361,11 +393,16 @@ def main(argv=None):
     p.add_argument('--fused', action='store_true')
     p.add_argument('--budget-seconds', type=int, default=300, help='total verification budget (default 300)')
     p.add_argument('--timeout', type=int, default=120, help='per-worker startup or measurement limit')
+    p.add_argument('--gdn-kernels', choices=('auto', 'off'), default='auto',
+                   help='use off to compare with PyTorch GDN without the local CUDA probe')
+    p.add_argument('--gdn-probe-seconds', type=int,
+                   help='CUDA GDN probe limit (default 15%% of budget, at most 45s, within --timeout)')
     p.add_argument('--repeats', type=int, default=5)
     p.add_argument('--json', type=Path, metavar='FILE', help='also save measurements to a new JSON file')
     args = p.parse_args(argv)
     args.started = started
     if (args.budget_seconds < 1 or args.max_length < 4 or args.examples < 2 or args.repeats < 3 or args.timeout < 1
+            or args.gdn_probe_seconds is not None and args.gdn_probe_seconds < 1
             or args.chunk_size < 1 or args.token_budget is not None and args.token_budget < 1):
         p.error('Use length >= 4, examples >= 2, repeats >= 3 and positive budgets, chunk size and timeout')
     if args.json and args.json.exists():
