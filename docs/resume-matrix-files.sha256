@@ -1,0 +1,6 @@
+# SHA-256 signed-file list for task 07 (this manifest excludes itself).
+14bf6c419b9b90c20262a491806afe5b8e717d24b4455a7b0b966ea83ebe9ead  tests/test_resume_matrix.py
+84b83dfd63ae654b80c9c0161c433f7e0ff0d2af3044a014203bbccfc3d8deed  tests/resume_helpers.py
+c59d211bf2bdca135ff0664b8f5a65fd944f71c02835b0e840b2d625e28d7c87  tests/resume_matrix_worker.py
+d3fddeea9d0085127594e5694fe7235334d23309967d19080adecaad84d79b33  docs/resume-matrix.md
+d3b61aa272d7d05b4c6331abf79aa4fa28b6a4c87f6d555adaab3f4069e81c54  docs/resume-matrix-results.md
