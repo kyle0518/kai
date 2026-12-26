@@ -157,7 +157,8 @@ def worker_phases(output):
         yield item
 
 
-def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, show_progress=None, end_by=None):
+def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, show_progress=None,
+                   samples=SAMPLES, end_by=None):
     # Popen.communicate can be retried after TimeoutExpired without losing the
     # captured output. The worker and parent share the system monotonic clock.
     end_by = math.inf if end_by is None else end_by
@@ -173,13 +174,13 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
         name = bounded_detail(current['name']) if current else 'Waiting for the worker to start'
         done = current.get('completed') if current else None
         key = name, done
-        if show_progress is None or (final and done != WARMUP + SAMPLES):
+        if show_progress is None or (final and done != WARMUP + samples):
             return
         if key == last_printed and (final or now - last_notice < HEARTBEAT_SECONDS):
             return
         count = None
-        if type(done) is int and WARMUP <= done <= WARMUP + SAMPLES:
-            count = (done - WARMUP, SAMPLES, 'timed updates')
+        if type(done) is int and WARMUP <= done <= WARMUP + samples:
+            count = (done - WARMUP, samples, 'timed updates')
         if key == last_printed:
             at = current.get('at') if current else None
             since = at if type(at) in (int, float) and started <= at <= now else started
@@ -200,7 +201,14 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
                         and started <= stamp <= min(now, startup_deadline)):
                     measuring = True
                     deadline = min(stamp + timeout, end_by)
-            if now >= deadline:
+            # The optional probe cap applies only while the worker is still
+            # probing. Import, initialization and warmup have their own stages.
+            probe_limit = (current or {}).get('probe_seconds')
+            probe_start = (current or {}).get('at')
+            cold = (not measuring and now < end_by and isinstance(probe_limit, (float, int))
+                    and probe_limit > 0 and isinstance(probe_start, (float, int))
+                    and now >= probe_start + probe_limit)
+            if cold or now >= deadline:
                 output = stop_worker() or error.output
                 # stdout may have advanced during cleanup; timeout_phase still
                 # names the deadline in force when the stop decision was made.
@@ -212,10 +220,12 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
                 seconds = timeout if measuring else startup_timeout
                 message = ('Total time budget exhausted.' if deadline == end_by else
                            f'Exceeded the {seconds:g}s {which} limit.')
+                if cold:
+                    message = f'Gated DeltaNet probe exceeded {probe_limit:g}s.'
                 if name:
                     message += f' Last reported stage: {name}.'
                 return None, dict(failed_trial('timeout', message, output),
-                                  timeout_phase='measurement' if measuring else 'startup',
+                                  timeout_phase='gdn_probe' if cold else 'measurement' if measuring else 'startup',
                                   last_stage=name)
             progress(now)
         except BaseException:
@@ -255,6 +265,10 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
     if visible is not None:
         env['CUDA_VISIBLE_DEVICES'] = visible
     env.update(HF_HUB_OFFLINE='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1')
+    if payload.get('verify') and payload.get('device') == 'cuda':
+        # Share Triton's kernel tuning across isolated trials. Update times
+        # and numerical checks are always measured again.
+        env.setdefault('TRITON_CACHE_AUTOTUNING', '1')
     child = [sys.executable]
     if ranks > 1:
         child += ['-m', 'torch.distributed.run', '--standalone', '--nnodes=1',
@@ -283,7 +297,7 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
 
     output, failure = wait_for_trial(worker, stop_worker, started=started, startup_timeout=startup_timeout,
                                      timeout=timeout, show_progress=show_progress,
-                                     end_by=payload.get('end_by'))
+                                     samples=payload.get('samples', SAMPLES), end_by=payload.get('end_by'))
     if failure is not None:
         return failure
     for line in reversed(output.splitlines()):
@@ -385,10 +399,12 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         # used below; only the weights and inputs are synthetic.
         if payload.get('verify'):
             torch.manual_seed(319)  # Keep probe RNG consumption out of the initial weights.
+        phase('Initializing synthetic weights on CPU')
         model = random_model(config, dtype, attention_backend)
         if depth := payload.get('mtp_depth'):
             # Synthetic trials never open original model or MTP weights.
             mtp.attach(model, mtp.Predictor(model.config).to(dtype=dtype), payload['mtp_weight'], depth)
+        phase('Placing model on ' + target)
         return model
 
     from . import execution, trial_workload, trial_cache
@@ -441,9 +457,12 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 lookup, SimpleNamespace(all_special_ids=[], eos_token_id=None, pad_token_id=0), requested_ple)
             del lookup
         torch.manual_seed(319)
-        phase('Building synthetic model and checking kernels')
+        if target == 'cuda' and args.gdn_kernels != 'off':
+            phase('Probing Gated DeltaNet forward/backward (may compile Triton)',
+                  probe_seconds=payload.get('probe_seconds'))
         with patch.object(qwen, 'load_model', random_backbone):
             model = train.create_model(args, dtype, device, hw)
+        phase('Checking packed execution backends')
         execution.configure(model, args, dtype, device, hw, group=group)
         kind = payload.get('probe_kind')
         if kind and hw['varlen'][kind]['backend'] != 'native':
@@ -538,12 +557,12 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
 def worker_main(raw):
     current_phase = 'Parsing worker arguments'
 
-    def phase(name, *, completed=None, timing=False):
+    def phase(name, *, completed=None, timing=False, probe_seconds=None):
         nonlocal current_phase
         current_phase = name
         if os.environ.get('RANK', '0') == '0':
             print(PHASE_MARKER + json.dumps(dict(name=name, completed=completed, timing=timing,
-                                                 at=perf_counter())), flush=True)
+                                                 at=perf_counter(), probe_seconds=probe_seconds)), flush=True)
 
     try:
         phase(current_phase)
