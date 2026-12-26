@@ -128,12 +128,18 @@ def parallel_autotune(requested=None):
         return bench(tuner, *args, config=config, **meta)
 
     try:
+        import torch
+
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='kai-triton') as executor:
             report.workers = workers
             autotuner.prune_configs = remember
             autotuner._bench = prepare_then_benchmark
             try:
-                yield report
+                # CUDA backward normally runs on an autograd worker, outside
+                # the owner-only hooks above. Keep only the probe on this
+                # thread so backward misses use the same compile pool as forward.
+                with torch.autograd.set_multithreading_enabled(False):
+                    yield report
             finally:
                 autotuner.prune_configs = prune
                 autotuner._bench = bench

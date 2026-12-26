@@ -9,6 +9,8 @@
 
 預設總預算五分鐘，含程序啟動、編譯與暖機。可加 `--budget-seconds N` 或 `--json FILE`。用 `--focus ce` 測單卡與 DDP 的一般及分塊 CE，`--focus long-ce` 測單卡一條完整合成序列（預設 2048），`--focus packing` 測單卡分組與原生核心。各組比較相同工作量的訓練更新，並核對首步 loss 與梯度。詳見[限時消融實驗](../guides/verify.zh-TW.md)。
 
+執行 `./kai verify --focus gdn` 可用兩個獨立程序診斷原生 GDN 啟動、Triton 調校與快取，無須建立訓練權重。
+
 可用 `--gdn-kernels off` 固定採用 PyTorch GDN，或用 `--gdn-probe-seconds N` 調整探測預算。
 
 Plan 與訓練支援 `--varlen-attention`、`--varlen-gdn`，可選 `auto`、`native` 或 `segmented`。Plan 可加 `--benchmark-cache DIR`。訓練可加 `--prefetch-depth N` 與 `--profile summary`。
