@@ -14,6 +14,8 @@ KAI is an open-source training toolkit built on the text backbone of the [Qwen3.
 
 **Start with SFT, then add CPT or RL only when needed.** CPT and RL are optional experiments, not mandatory steps. Planning and training use the stock Dense backbone by default; add `--loop` to opt into [Loop](#model-switches). Both architectures train all text weights. This repository ships tools, not KAI weights or a corpus.
 
+The [four candidate models](ROADMAP.en.md#four-candidate-models) serve two research tracks. Screen Dense changes on Qwen3.5-0.8B and weigh trade-offs on 4B. Explore the MoE capability ceiling with Qwen4-35B-A3B and evaluate LFM2.5-24B-A2B as a design reference and possible alternative.
+
 [Qwen3.5 family and layer placement](docs/architecture-lab.md) covers Dense and MoE text backbones from 0.8B to 397B-A17B.
 
 ![KAI workflow: prepare data, train and evaluate](docs/assets/kai-workflow.svg)
