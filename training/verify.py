@@ -17,15 +17,21 @@ def sample_gradients(model):
     """Sample post-clipping gradients on warmup only. Report full pre-clip norm separately."""
     import torch
 
-    pieces = []
+    pieces = {}
     for param in model.parameters():
         if param.grad is None or not param.numel():
             continue
-        flat = param.grad.detach().flatten()
-        pieces.append(flat[::max(1, flat.numel() // 16)][:16].float())
+        grad = param.grad.detach()
+        if hasattr(grad, 'to_local'):
+            grad = grad.to_local()
+        flat = grad.flatten()
+        if flat.numel():
+            sample = flat[::max(1, flat.numel() // 16)][:16].float()
+            pieces.setdefault(sample.device, []).append(sample)
     if not pieces:
         raise RuntimeError('Missing gradients after the verification update')
-    return torch.cat(pieces).cpu().tolist()
+    # Layer-split trials span devices. Copy once per device, outside timing.
+    return torch.cat([torch.cat(parts).cpu() for parts in pieces.values()]).tolist()
 
 
 def compare(reference, candidate, precision):
@@ -141,12 +147,13 @@ def padded_positions(spec):
 
 def cuda_setup(args, torch, count):
     """Reuse Plan's allocation-free model inspection and the trainer's hard VRAM floor."""
-    from . import plan_training
+    from . import plan_training, precision
 
     print('Checking per-GPU memory before allocating synthetic weights', flush=True)
     options = SimpleNamespace(**{**vars(args), 'architecture': 'dense'})
     revision, model = plan_training.model_budget(options, torch)
     minimum = sum(model['single'])
+    fp32 = sum(model['fp32_muon']['single']) if model.get('fp32_muon') else minimum
     inventory = []
     print(f'Per replica > {minimum / 2**30:.2f} GiB before activations '
           f'(FP32 training state and largest {args.optimizer} update)', flush=True)
@@ -156,13 +163,24 @@ def cuda_setup(args, torch, count):
         except RuntimeError as error:
             print(f'  cuda:{index} unavailable | {error}', flush=True)
             continue
-        fits = free > minimum
-        inventory.append(dict(index=index, free_bytes=free, total_bytes=total, eligible=fits))
+        required = fp32 if fp32 != minimum and not precision.capable(torch, index).bf16 else minimum
+        fits = free > required
+        inventory.append(dict(index=index, free_bytes=free, total_bytes=total, eligible=fits, required_bytes=required))
         reason = '' if fits else ' | insufficient free memory for one replica'
+        if required != minimum:
+            reason += f' | FP32 Muon needs > {required / 2**30:.2f} GiB'
         print(f'  cuda:{index} {free / 2**30:.2f}/{total / 2**30:.2f} GiB free{reason}', flush=True)
     eligible = sorted((r for r in inventory if r['eligible']), key=lambda r: -r['free_bytes'])
     requested = 1 if args.parallelism == 'single' else min(args.nproc or 2, count)
     explicit = args.parallelism == 'ddp' or args.nproc is not None
+    # Every rank in a heterogeneous group uses the same Muon precision.
+    if any(r['required_bytes'] == fp32 for r in eligible[:requested]) and fp32 > minimum:
+        joint = [r for r in eligible if r['free_bytes'] > fp32]
+        native = [r for r in eligible if r['required_bytes'] == minimum]
+        if len(joint) >= requested or len(native) <= len(joint):
+            minimum, eligible = fp32, joint
+        else:
+            eligible = native
     if not eligible or (explicit and len(eligible) < requested):
         raise ValueError(f'{len(eligible)} of {count} GPUs have enough free memory. '
                          'Check nvidia-smi for other GPU processes. Each DDP rank needs a full replica. '
@@ -229,7 +247,9 @@ def _run(args, torch, snapshot_path):
                   focus=focus, shapes=('single full-length sequence' if long_ce else
                                        'sampled prepared lengths' if args.data else 'synthetic mixed lengths'), seed=319,
                   samples=args.repeats, warmup=1, runs=[])
-    print(f"KAI verify | {args.model} | {args.stage} | {precision} | {report['devices']}")
+    if args.optimizer == 'mix':
+        report['optimizer_mix'] = args.optimizer_mix
+    print(f"KAI verify | {args.model} | {args.stage} | {precision} | {args.optimizer} | {report['devices']}")
     if not cpu:
         print('Selected ' + ', '.join(f'cuda:{i}' for i in indices) + f' | single-GPU control on cuda:{indices[0]}')
     print(f"{report['shapes']} | max length {args.max_length} | random weights & token IDs | "
@@ -249,6 +269,8 @@ def _run(args, torch, snapshot_path):
     chunk = dict(backend='chunked', chunk_size=args.chunk_size)
     standard = dict(backend='standard')
     baseline_name = 'chunked' if focus in ('packing', 'batching') else 'standard'
+    if focus == 'compile':
+        baseline_name = 'eager'
     baseline_key = 'vs_' + baseline_name
     results = {}
     costs = []
@@ -283,7 +305,7 @@ def _run(args, torch, snapshot_path):
         return end_by - 1.05 * sum(map(cost, pair))
 
     def trial(name, control, *, policy=chunk, world=1, grouped=False, packed=False, bucket=False,
-              attention='segmented', gdn='segmented', repeat=False):
+              attention='segmented', gdn='segmented', compile_mode='off', repeat=False):
         nonlocal gdn_mode, reuse_snapshot
         if control and control not in results:
             return skip(name, 'no completed control')
@@ -319,15 +341,17 @@ def _run(args, torch, snapshot_path):
                 return skip(name, f'padded run estimate {estimate:.1f}s exceeds {remaining:.1f}s available')
         if not repeat:
             recipes[name] = dict(policy=policy, world=world, grouped=grouped, packed=packed, bucket=bucket,
-                                 attention=attention, gdn=gdn)
+                                 attention=attention, gdn=gdn, compile_mode=compile_mode)
         payload = dict(stage=args.stage, model=args.model, revision=revision, config=config, architecture='dense',
                        optimizer=args.optimizer, mode=mode, device=args.device, mixed_precision=precision,
                        tf32=False, batch_size=1 if long_ce else 2, max_length=args.max_length, linear_ce=policy,
                        microbatches=max(map(len, spec['ranks'])), samples=args.repeats,
                        varlen_attention=attention, varlen_gdn=gdn, workload=spec, verify=True,
-                       end_by=deadline, gdn_kernels=gdn_mode,
+                       end_by=deadline, gdn_kernels=gdn_mode, compile_mode=compile_mode,
                        gdn_compile_workers=getattr(args, 'gdn_compile_workers', None),
                        probe_seconds=probe_seconds if not cpu and gdn_mode == 'auto' else None)
+        if args.optimizer == 'mix':
+            payload['optimizer_mix'] = args.optimizer_mix
         if packed_gdn:
             payload.update(require_gdn_kernels=True, trace_packed_gdn=gdn == 'auto')
         if snapshot_path:
@@ -402,6 +426,17 @@ def _run(args, torch, snapshot_path):
             results[name] = row
             controls[name] = spec
         ref = results[control] if control else row
+        if focus == 'compile' and (rss := row.get('worker_peak_rss_bytes')):
+            base_rss = ref.get('worker_peak_rss_bytes')
+            delta = f' ({rss / base_rss - 1:+.1%})' if control and base_rss else ''
+            print(f'  Host RAM | worker peak RSS {rss / 2**30:.2f} GiB{delta} | excludes child processes', flush=True)
+        if focus == 'compile':
+            from .compilation import break_even
+            info = row.get('compile', {})
+            print(f"  torch.compile {compile_mode} | {info.get('graphs', 0)} graphs | "
+                  f"warmup {row['warmup_seconds']:.2f}s", flush=True)
+            if startup := row.get('startup_peak_bytes'):
+                print(f'  Startup peak allocated VRAM | {max(startup) / 2**30:.2f} GiB', flush=True)
         if set(ref.get('gdn_dispatch', ())) != set(row.get('gdn_dispatch', ())):
             row.update(status='skipped', reason='GDN backend differs from control')
             if not repeat:
@@ -417,6 +452,10 @@ def _run(args, torch, snapshot_path):
             row.update(status='mismatch', error=str(exc))
             print(f'  MISMATCH | {exc}', flush=True)
             return
+        if focus == 'compile' and control and not repeat and check['parity']:
+            steps = row['break_even_updates'] = break_even(ref, row)
+            print('  Estimated break-even | ' + ('no saving' if steps is None else f'{steps} timed updates'),
+                  flush=True)
         if not control and check['parity']:
             check['verdict'] = 'REFERENCE'
         if not check['parity']:
@@ -437,7 +476,10 @@ def _run(args, torch, snapshot_path):
               f"| gradient sample rel-L2 {check['gradient_rel_l2']:.3g}", flush=True)
         return row
 
-    if packed_gdn:
+    if focus == 'compile':
+        trial('eager', None)
+        trial(args.compile_mode, 'eager', compile_mode=args.compile_mode)
+    elif packed_gdn:
         trial('padding-free', None, packed=True)
         trial('gdn', 'padding-free', packed=True, gdn='auto')
     else:
@@ -508,7 +550,8 @@ def _run(args, torch, snapshot_path):
                     else:
                         winner['comparison']['verdict'] = ('CONFIRMED' if second['verdict'] == 'FASTER'
                                                            else 'INCONCLUSIVE')
-    baseline_header = '' if packed_gdn else f'vs {baseline_name:<8}   '
+    hide_baseline = packed_gdn or focus == 'compile'
+    baseline_header = '' if hide_baseline else f'vs {baseline_name:<8}   '
     print(f'\nAblation             CE         Control             tok/s   vs ctrl   {baseline_header}Peak saved    Result')
     for row in report['runs']:
         row.pop('gradients', None)
@@ -518,7 +561,7 @@ def _run(args, torch, snapshot_path):
         memory = '-' if not row['control'] or check['peak_saving'] is None else f"{check['peak_saving']:+.1%}"
         delta = f"{check['speed_delta']:+.1%}" if row['control'] else '-'
         baseline = f"{row[baseline_key]:+.1%}" if baseline_key in row else '-'
-        net = '' if packed_gdn else f' {baseline:>13}'
+        net = '' if hide_baseline else f' {baseline:>13}'
         print(f"{row['name']:<20} {row['policy']['backend']:<10} {row['control'] or '-':<16} "
               f"{row['tokens_per_second']:>8.1f} {delta:>9}{net} {memory:>12}    {check['verdict']}")
     incomplete = [r for r in report['runs'] if r['status'] != 'passed']
@@ -542,6 +585,7 @@ def _run(args, torch, snapshot_path):
 
 def main(argv=None):
     from .arguments import add_compile_workers, check_compile_workers
+    from . import optimizer_mix
 
     started = perf_counter()
     p = argparse.ArgumentParser(prog='kai verify', description=__doc__)
@@ -554,8 +598,10 @@ def main(argv=None):
                    help='auto compares single and two-rank DDP when available')
     p.add_argument('--nproc', type=int)
     p.add_argument('--mixed-precision', choices=['auto', 'off', 'bf16', 'fp16'], default='auto')
-    p.add_argument('--optimizer', choices=['adafactor', 'adamw', 'lion'], default='adafactor')
-    p.add_argument('--focus', choices=('all', 'ce', 'long-ce', 'packing', 'batching', 'gdn', 'packed-gdn'), default='all',
+    p.add_argument('--optimizer', choices=['adafactor', 'adamw', 'lion', 'muon', 'mix'], default='adafactor')
+    optimizer_mix.add_option(p)
+    p.add_argument('--compile', dest='compile_mode', choices=('block', 'mlp'), help='scope for --focus compile (block)')
+    p.add_argument('--focus', choices=('all', 'compile', 'ce', 'long-ce', 'packing', 'batching', 'gdn', 'packed-gdn'), default='all',
                    help='ce includes DDP, long-ce uses one full sequence, packing prioritizes native kernels, '
                         'batching compares grouping policies, gdn diagnoses startup, packed-gdn compares GDN training')
     p.add_argument('--max-length', type=int, help='default 512, or 2048 for --focus long-ce')
@@ -564,7 +610,7 @@ def main(argv=None):
     p.add_argument('--chunk-size', type=int, default=256)
     p.add_argument('--fused', action='store_true')
     p.add_argument('--budget-seconds', type=int, default=300, help='total verification budget (default 300)')
-    p.add_argument('--timeout', type=int, help='worker limit in seconds (120, or 240 for GDN diagnosis)')
+    p.add_argument('--timeout', type=int, help='worker limit in seconds (120, or 240 for GDN and compile)')
     add_compile_workers(p)
     p.add_argument('--gdn-kernels', choices=('auto', 'off'), default='auto',
                    help='use off to compare with PyTorch GDN without the local CUDA probe')
@@ -575,21 +621,25 @@ def main(argv=None):
     args = p.parse_args(argv)
     args.started = started
     check_compile_workers(p, args)
+    optimizer_mix.check_args(p, args)
+    if args.compile_mode and args.focus != 'compile':
+        p.error('--compile requires --focus compile')
+    args.compile_mode = args.compile_mode or 'block'
     gdn_focus = args.focus in ('gdn', 'packed-gdn')
     if args.timeout is None:
-        args.timeout = 240 if gdn_focus else 120
+        args.timeout = 240 if gdn_focus or args.focus == 'compile' else 120
     if gdn_focus and (args.device != 'cuda' or args.gdn_kernels == 'off'):
         p.error(f'--focus {args.focus} needs CUDA and enabled GDN kernels')
     if args.focus == 'gdn' and (args.data or args.token_budget is not None):
         p.error('--focus gdn only probes kernels and does not run training updates')
     long_ce = args.focus == 'long-ce'
-    if args.focus in ('long-ce', 'packing', 'batching', 'gdn', 'packed-gdn'):
+    if args.focus in ('compile', 'long-ce', 'packing', 'batching', 'gdn', 'packed-gdn'):
         if args.parallelism == 'ddp' or args.nproc is not None:
             p.error('DDP requires --focus all or --focus ce')
         args.parallelism = 'single'
     if long_ce and (args.data or args.examples not in (None, 1) or args.token_budget is not None):
         p.error('--focus long-ce uses one synthetic sequence with --max-length')
-    if (args.focus in ('packing', 'batching') or gdn_focus) and args.fused:
+    if (args.focus in ('compile', 'packing', 'batching') or gdn_focus) and args.fused:
         p.error('--fused requires a CE comparison')
     if args.max_length is None:
         args.max_length = 2048 if long_ce else 512

@@ -82,12 +82,14 @@ def test_disabled_stream_does_not_create_queue_or_collective():
 def test_packed_checkpoint_source_changes_are_atomic():
     c = data_cache_compat
     sources = {**c.INTEGRATED_EXECUTION, **{k: v for k, v in c.ENGINE_SPLIT.items() if k != 'rl.py'}}
+    sources['execution.py'] = c.COMPILE_EXECUTION['execution.py'][1]
     sources['varlen_gdn.py'] = c.PACKED_CONV_PROBE['varlen_gdn.py'][1]
     sources.update({name: pair[1] for name, pair in c.LENGTH_BUCKETS.items()})
     signature = dict(stage='sft', batching={'seed': 42}, data='fixed',
                      packed_execution=dict(full_attention='segmented-sdpa', gated_delta_net='segmented-stock-forward'),
                      source_sha256=sources)
     previous = dict(signature, source_sha256={**sources, **{k: v[0] for k, v in c.LENGTH_BUCKETS.items()},
+                                               'execution.py': c.INTEGRATED_EXECUTION['execution.py'],
                                                'varlen_gdn.py': c.INTEGRATED_EXECUTION['varlen_gdn.py']})
     assert c.pre_cpt_tokens_match(previous, signature)
     assert not c.pre_cpt_tokens_match(previous, dict(signature, data='changed'))

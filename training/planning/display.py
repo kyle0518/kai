@@ -215,6 +215,21 @@ def print_report(result, *, details=False, default_data=False):
                 peaks = ', '.join(gib(value) for value in trial['measured_peak_bytes'])
                 print(f"  valid {trial['trial_effective_tokens']:,} | supervised "
                       f"{trial['trial_supervised_tokens']:,} | peak {peaks} | cache {trial.get('cache', 'off')}")
+        if compilation := result['benchmark'].get('compilation'):
+            print('torch.compile | selected ' + compilation.get('selected', 'off'))
+            if reason := compilation.get('reason'):
+                print('  ' + reason)
+            for row in compilation.get('runs', []):
+                if row['status'] != 'passed':
+                    print(f"  {row['compile_mode']} | {row['status']} | {row.get('error', '')}")
+                    continue
+                peaks = ', '.join(gib(value) for value in row['measured_peak_bytes'])
+                print(f"  {row['compile_mode']} | {row['tokens_per_second']:,.1f} tok/s | peak {peaks} | "
+                      f"warmup {row['warmup_seconds']:.2f}s | {row.get('compile', {}).get('graphs', 0)} graphs | "
+                      f"{row.get('decision', 'control')}")
+                if 'net_seconds_saved' in row:
+                    print(f"    break-even {row['break_even_updates']} trial updates | "
+                          f"estimated net saving {row['net_seconds_saved']:+.1f}s")
     if result.get('varlen'):
         print('Packed ' + execution.describe(result['varlen']))
     print_other_options(result)

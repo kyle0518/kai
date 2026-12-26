@@ -59,6 +59,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     # A supported kernel is not necessarily faster. Challenge automatic
     # native choices on the same layout, with the same CE and workload.
     overrides = {}
+    recipes = {}
     for position, layout in enumerate(profiles, 1):
         microbatches = (trial_units // layout.replicas if trial_units else
                         getattr(args, 'gradient_accumulation', None) or plan_benchmark.MICROBATCHES)
@@ -148,6 +149,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
             payload.update(benchmark_cache=str(directory.expanduser().resolve()),
                            selected_gpus=list(indices), free_bytes=[gpu.free for gpu in layout.cards],
                            estimated_bytes=[p.estimated for p in layout.peaks])
+        recipes[id(layout)] = visible, payload
         if progress is None or not progress.enabled:
             timing = plan_benchmark.worker_command(layout, visible, payload=payload)
         else:
@@ -209,6 +211,13 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     comparison = dict(runs=reports, warmup_steps=plan_benchmark.WARMUP, timed_steps=plan_benchmark.SAMPLES,
                       microbatches_per_step=max(r['microbatches_per_step'] for r in reports), startup_timeout=startup_timeout,
                       measurement_timeout=measurement_timeout, per_layout_timeout=startup_timeout + measurement_timeout)
+    if selected_run and args.goal == 'throughput' and getattr(args, 'compile_mode', 'off') != 'off':
+        from .compile_trials import challenge
+
+        visible, payload = recipes[id(winner)]
+        if reuse_snapshot and payload.get('snapshot_path'):
+            payload = dict(payload, reuse_snapshot=True)
+        comparison['compilation'] = challenge(args, winner, selected_run, visible, payload, progress)
     if selected_run:
         comparison['microbatches_per_step'] = selected_run['microbatches_per_step']
     if matched:

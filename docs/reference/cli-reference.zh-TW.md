@@ -15,6 +15,12 @@
 
 Plan 與訓練支援 `--varlen-attention`、`--varlen-gdn`，可選 `auto`、`native` 或 `segmented`。Plan 可加 `--benchmark-cache DIR`。訓練可加 `--prefetch-depth N` 與 `--profile summary`。
 
+用 `./kai verify --focus compile` 比較單張卡的原始訓練與 Inductor。預設 `--compile block` 編譯解碼層，保留現有的注意力與 GDN 核心調度。可改用 `--compile mlp` 只編譯前饋網路。驗證資料仍用原始路徑。
+
+CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`，預設關閉。續跑時要繼續編譯就再帶一次旗標。不同模式可互讀權重與優化器狀態，浮點結果可能有微小差異。
+
+`plan --goal throughput` 預設使用 `--compile auto`。有準備好的資料或 `--max-steps` 可估算訓練量時，會針對勝出的配置測試兩種編譯範圍。可用 `off` 跳過，或指定一種範圍作比較。只有數值、顯存餘裕、加速穩定性與暖機回本檢查都通過，推薦的訓練指令才會啟用編譯。
+
 <a id="plan"></a>
 ## 規劃：`./kai plan`
 

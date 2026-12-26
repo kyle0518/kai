@@ -443,6 +443,7 @@ def report(args, torch, *, progress=None):
             if layout is None:
                 result.pop('linear_ce', None)
                 result['reason'] = 'None of the tested layouts completed the synthetic training trial.'
+    args.compile_mode = result['compile_mode'] = chosen.get('compile_mode', 'off')
     if layout is not None and layout.batches:
         args = layout.batches.options(args)
         result['batch_size'] = args.batch_size
@@ -574,7 +575,7 @@ def main(argv=None):
     parser.add_argument('--batch-size', type=int, metavar='N',
                         help='fix examples per device (default: 1). Throughput can tune it using prepared lengths')
     add_token_batching_options(parser)
-    execution.add_options(parser, runtime=True)
+    execution.add_options(parser, runtime=True, planner=True)
     parser.add_argument('--benchmark-cache', type=Path, metavar='DIR',
                         help='reuse matching timings after a successful live warmup and VRAM check')
     parser.add_argument('--gdn-kernels', choices=('auto', 'off'), default='auto')
@@ -630,6 +631,8 @@ def main(argv=None):
     optimizer_mix.check_args(parser, args)
     mtp_config.check_args(parser, args)
     loss_config.check_args(parser, args)
+    if args.compile_mode in ('block', 'mlp') and (args.goal != 'throughput' or args.no_benchmark):
+        parser.error('Compile comparisons require --goal throughput with benchmarks enabled')
     if args.compare_fused and args.goal != 'throughput':
         parser.error('--compare-fused requires --goal throughput')
     if args.compare_fused and args.no_benchmark:

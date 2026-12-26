@@ -468,6 +468,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     args.require_gdn_kernels = payload.get('require_gdn_kernels', False)
     args.optimizer_mix = payload.get('optimizer_mix')
     args.linear_ce = payload.get('linear_ce')
+    args.compile_mode = payload.get('compile_mode', 'off')
     args.gdn_compile_workers = payload.get('gdn_compile_workers')
     with ExitStack() as stack:
         phase('Starting ' + target)
@@ -559,19 +560,27 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         warmup_elapsed = 0.
         for step in range(WARMUP + samples):
             if step < WARMUP:
-                phase('Warming up (may compile kernels)', completed=step)
+                phase('Compiling ' + args.compile_mode + ' and warming up' if 'compile' in hw
+                      else 'Warming up (may compile kernels)', completed=step)
             if group:
                 torch.cuda.synchronize(device)
                 torch.distributed.barrier(device_ids=[group.local])
             else:
                 for local_device in local_devices:
                     torch.cuda.synchronize(local_device)
-            if step == WARMUP and payload.get('benchmark_cache') and spec:
+            if step == WARMUP and payload.get('benchmark_cache') and spec and 'compile' not in hw:
                 if not rank:
                     handle, hit, cache_status = trial_cache.lookup(torch, payload, hw, WARMUP, SAMPLES)
                 if (any(group.numbers(int(bool(hit)), device)) if group else hit):
                     break
+            if step == WARMUP and 'compile' in hw:
+                graphs = hw['compile'].get('graphs', 0)
+                if not (group.all_finite(graphs > 0, device) if group else graphs):
+                    raise RuntimeError('torch.compile did not compile any training graphs on at least one rank')
             if step == WARMUP and device.type == 'cuda':
+                if payload.get('check_numerics') or payload.get('verify'):
+                    startup = [torch.cuda.max_memory_allocated(d) for d in local_devices]
+                    checks['startup_peak_bytes'] = group.numbers(startup[0], device) if group else startup
                 for local_device in local_devices:
                     torch.cuda.reset_peak_memory_stats(local_device)
             if step >= WARMUP:
@@ -583,7 +592,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                      if high else None)
             loss, norm = train.update(model, optimizer, scaler, rows, count, 0, device,
                                       parallel=parallel, mtp_depth=depth)
-            if payload.get('verify') and not step:
+            if not step and (payload.get('verify') or payload.get('check_numerics')):
                 from .verify import sample_gradients
                 checks.update(first_loss=loss, first_grad_norm=norm, gradients=sample_gradients(model))
             if group:
@@ -597,12 +606,20 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 times.append(elapsed)
             else:
                 warmup_elapsed += elapsed
+        if 'compile' in hw:
+            checks['compile'] = hw['compile']
+            stable = hw['compile']['graphs'] == graphs
+            if not (group.all_finite(stable, device) if group else stable):
+                raise RuntimeError('Unstable torch.compile graph count during timing')
         peaks = []
         if device.type == 'cuda':
             peaks = [torch.cuda.max_memory_allocated(d) for d in local_devices]
             if group:
                 peaks = group.numbers(peaks[0], device)
         if group is None or group.rank == 0:
+            if payload.get('verify') and sys.platform == 'linux':
+                import resource
+                checks['worker_peak_rss_bytes'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
             phase('Collecting trial results', completed=WARMUP + samples)
             if hit:
                 times, peaks = hit['step_seconds'], hit['measured_peak_bytes']
