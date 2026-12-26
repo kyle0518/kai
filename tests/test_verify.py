@@ -210,3 +210,42 @@ class VerifyTests(unittest.TestCase):
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     verify.main(['--focus', *options])
             self.assertEqual(run.call_count, 1)
+
+    def test_packing_rechecks_both_arms_in_reverse_and_reports_net_gain(self):
+        def speed(rate):
+            return dict(step_seconds=[1276 / rate] * 5, tokens_per_second=rate)
+
+        for rate, expected in [(282., 'CONFIRMED'), (350., 'INCONCLUSIVE')]:
+            report, calls = self.simulate(speed(327.8), speed(280.6), focus='packing',
+                                          extra=[speed(351.7), speed(353.3), speed(rate)],
+                                          durations=[48, 36, 31, 30, 37])
+            self.assertEqual(len(calls), 5)
+            self.assertEqual(calls[2]['workload'], calls[3]['workload'])
+            self.assertEqual(calls[1]['workload'], calls[4]['workload'])
+            runs = {r['name']: r for r in report['runs']}
+            self.assertEqual(runs['repeat-control']['status'], 'passed')
+            result = runs['padding-free']
+            self.assertEqual(result['comparison']['verdict'], expected)
+            self.assertAlmostEqual(result['recheck']['speed_delta'], 353.3 / rate - 1)
+            self.assertAlmostEqual(result['vs_chunked'], 351.7 / 327.8 - 1)
+
+    def test_grouped_candidate_is_remeasured_too(self):
+        fast = dict(step_seconds=[.8] * 5, tokens_per_second=125.)
+        report, calls = self.simulate({}, fast, focus='packing', extra=[fast, fast, {}])
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(calls[1]['workload'], calls[3]['workload'])
+        self.assertEqual(calls[0]['workload'], calls[4]['workload'])
+        self.assertEqual(report['runs'][1]['comparison']['verdict'], 'CONFIRMED')
+
+    def test_no_bfd_start_when_padding_would_use_recheck_budget(self):
+        fast = dict(step_seconds=[3.] * 5, tokens_per_second=130.)
+        report, calls = self.simulate(
+            dict(step_seconds=[4.] * 5, snapshot_status='saved', initialization_seconds=15),
+            dict(step_seconds=[4.] * 5, warmup_seconds=4.), memory=(12, 12), parallelism='auto',
+            extra=[fast, {}, fast, dict(step_seconds=[4.] * 5)],
+            durations=[46, 32, 31, 91, 31, 31])
+        runs = {r['name']: r for r in report['runs']}
+        self.assertEqual(runs['bfd-padded']['status'], 'skipped')
+        self.assertIn('estimate', runs['bfd-padded']['reason'])
+        self.assertEqual(runs['ddp-standard']['comparison']['verdict'], 'CONFIRMED')
+        self.assertEqual(len(calls), 6)

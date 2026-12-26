@@ -58,11 +58,13 @@ Linux 上若工作目錄有足夠空間，第一組會把初始 FP32 權重暫�
 | attention、gdn | padding-free | 每次只換一種原生核心 |
 | both | attention | 原生 attention 上再加原生 GDN |
 
-如果分組相同就沿用先前對照組。標準 CE 記憶體不足時，可完成的 chunked 會成為新基準，兩者間沒有可報告的加速比。缺少原生核心時顯示 FALLBACK 或 SKIP。時間用完、啟動逾時或 OOM 都會保留先前測量，不能當成勝出或落敗。
+首輪分組相同時沿用先前對照組。反序複測會重新執行兩組並列出 `Reverse pair`。BFD 可能增加補齊後的總長度，執行前會依先前的更新耗時和補齊後的位置數估算時間，剩餘預算不足時略過。標準 CE 記憶體不足時，可完成的 chunked 會成為新基準，兩者間沒有可報告的加速比。缺少原生核心時顯示 FALLBACK 或 SKIP。時間用完、啟動逾時或 OOM 都會保留先前測量，不能當成勝出或落敗。
 
 ## 如何判讀
 
-表格的 `tok/s` 是全域監督 token 吞吐量。`vs ctrl`、`Peak saved` 和判定都以該列的 Control 為準。`vs standard` 另列相對於單卡 Standard CE 的速度差，只有與該基準直接核對數值通過才會顯示。例如 DDP 比 chunked 快 35.8%，但 chunked 本身比 standard 慢 10.1%，合計相對 standard 約快 22.1%。
+表格的 `tok/s` 是全域監督 token 吞吐量。`vs ctrl`、`Peak saved` 和判定都以該列的 Control 為準。`vs standard` 另列相對於單卡 Standard CE 的速度差，只有與該基準直接核對數值通過才會顯示。`--focus packing` 會改列 `vs chunked`，用原始分組的分塊 CE 衡量整體收益。Padding-free 的 `vs ctrl` 只衡量在相同 BFD 分組下移除 padding 的效果。
+
+例如 DDP 比 chunked 快 35.8%，但 chunked 本身比 standard 慢 10.1%，合計相對 standard 約快 22.1%。
 
 - 首次更新核對監督和有效 token 數、loss、裁剪前完整梯度範數，以及裁剪後每個參數最多 16 點的梯度抽樣。FP32 的 loss 絕對誤差上限為 0.0001，梯度相對誤差上限為 0.001。混合精度容許值分別為 0.03 和 0.08。MISMATCH 會讓指令失敗。
 - FASTER 或 SLOWER 要求速度變化超過 5% 和兩倍相對中位數絕對偏差，且至少八成對應步驟同方向超過 2%。偏差超過 10% 標 NOISY。差異小標 SIMILAR，證據不足標 INCONCLUSIVE。
