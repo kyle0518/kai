@@ -178,6 +178,61 @@ class PackedGDNMetadataTests(unittest.TestCase):
                 varlen_gdn._prepare_cached(
                     hidden, cu_seqlens=cu, max_seqlen=5, ranges=((0, 10),))
 
+    def test_prepare_supports_inference_tensors_with_versioned_derived_metadata(self):
+        ordinary = torch.tensor([0, 5, 8, 10], dtype=torch.int64)
+        with torch.inference_mode():
+            inferred = torch.tensor([0, 5, 8, 10], dtype=torch.int64)
+            prepared = varlen_gdn.prepare(
+                total=10, device='cpu', cu_seqlens=inferred, max_seqlen=5,
+                ranges=((0, 5), (5, 8), (8, 10)))
+            self.assertFalse(torch.is_inference(prepared.cu_seqlens))
+            self.assertFalse(torch.is_inference(prepared.cu_seqlens_cpu))
+            self.assertFalse(torch.is_inference(prepared.seq_idx))
+            self.assertIsNotNone(varlen_gdn._tensor_version(prepared.cu_seqlens))
+            hidden = torch.zeros(1, 10, 4)
+            first = varlen_gdn._prepare_cached(
+                hidden, cu_seqlens=inferred, max_seqlen=5,
+                ranges=((0, 5), (5, 8), (8, 10)))
+            second = varlen_gdn._prepare_cached(
+                hidden, cu_seqlens=inferred, max_seqlen=5,
+                ranges=((0, 5), (5, 8), (8, 10)))
+            self.assertIsNot(first, second)
+            with varlen_gdn.prepared_scope(prepared):
+                reused = varlen_gdn._prepare_cached(
+                    hidden, cu_seqlens=inferred, max_seqlen=5,
+                    ranges=((0, 5), (5, 8), (8, 10)))
+            self.assertIs(reused, prepared)
+
+            converted = varlen_gdn.prepare(
+                total=10, device='cpu', cu_seqlens=ordinary, max_seqlen=5,
+                ranges=((0, 5), (5, 8), (8, 10)))
+            self.assertFalse(torch.is_inference(converted.cu_seqlens))
+
+            module = _module(learned_s0=True)
+            source = torch.randn(1, 10, module.hidden_size)
+            conv, gdn = _reference_operators(module, prepared.ranges)
+            actual = varlen_gdn._forward_packed_impl(
+                module, source, prepared, conv_fn=conv, gdn_fn=gdn)
+            expected = torch.cat([
+                varlen._unwrapped_forward(module, 'linear')(
+                    source[:, start:end], cache=None, attention_mask=None)
+                for start, end in prepared.ranges
+            ], dim=1)
+            torch.testing.assert_close(actual, expected, atol=3e-5, rtol=3e-5)
+
+    def test_prepare_cached_canonicalizes_generator_ranges_once(self):
+        hidden = torch.zeros(1, 10, 4)
+        cu = torch.tensor([0, 5, 8, 10], dtype=torch.int32)
+        with patch.object(varlen_gdn, 'prepare', wraps=varlen_gdn.prepare) as prepare:
+            first = varlen_gdn._prepare_cached(
+                hidden, cu_seqlens=cu, max_seqlen=5,
+                ranges=((start, end) for start, end in ((0, 5), (5, 8), (8, 10))))
+            second = varlen_gdn._prepare_cached(
+                hidden, cu_seqlens=cu, max_seqlen=5,
+                ranges=((start, end) for start, end in ((0, 5), (5, 8), (8, 10))))
+        self.assertIs(first, second)
+        self.assertEqual(prepare.call_count, 1)
+
     def test_prepared_scope_avoids_revalidation_in_each_layer(self):
         hidden = torch.zeros(1, 10, 4)
         cu = torch.tensor([0, 5, 8, 10], dtype=torch.int32)
@@ -215,6 +270,22 @@ class PackedGDNProbeTests(unittest.TestCase):
                         module, hidden, cu_seqlens=[0, 5, 8, 10], max_seqlen=5,
                         ranges=((0, 5), (5, 8), (8, 10)))
             self.assertEqual(capability.call_args.args[2], torch.bfloat16)
+
+    def test_capability_cache_includes_convolution_weight_dtype(self):
+        module = _module()
+        report = dict(available=True, support='full', reason=None)
+        with patch.object(varlen_gdn, 'probe', return_value=report) as probe:
+            first = varlen_gdn._capability_for(
+                module, 'cpu', torch.bfloat16, True)
+            module.to(dtype=torch.bfloat16)
+            second = varlen_gdn._capability_for(
+                module, 'cpu', torch.bfloat16, True)
+            repeated = varlen_gdn._capability_for(
+                module, 'cpu', torch.bfloat16, True)
+        self.assertIs(first, report)
+        self.assertIs(second, report)
+        self.assertIs(repeated, second)
+        self.assertEqual(probe.call_count, 2)
 
     def test_conv_probe_uses_actual_wrapper_and_rejects_reference_fallback(self):
         module = _module()
@@ -351,6 +422,28 @@ class PackedGDNProbeTests(unittest.TestCase):
         module._kai_varlen_gdn_probes.clear()
         varlen_gdn.attach(module, mode='off')
         self.assertFalse(module._kai_varlen_gdn_probes)
+
+    def test_auto_fallback_parses_once_and_off_skips_native_probe(self):
+        module = _module()
+        varlen.attach(module)
+        unavailable = dict(available=False, support='none', reason='test')
+        hidden = torch.randn(1, 10, module.hidden_size)
+        kwargs = dict(cu_seqlens=torch.tensor([0, 5, 8, 10], dtype=torch.int32),
+                      max_seqlen=5, use_cache=False)
+        with patch.object(varlen_gdn, '_capability_for', return_value=unavailable):
+            varlen_gdn.attach(module, mode='auto')
+            with patch.object(varlen, '_packed_arguments', wraps=varlen._packed_arguments) as packed, patch.object(
+                    varlen, '_ranges', wraps=varlen._ranges) as ranges:
+                module(hidden, **kwargs)
+            self.assertEqual(packed.call_count, 1)
+            self.assertEqual(ranges.call_count, 1)
+
+        with patch.object(varlen_gdn, '_capability_for') as capability:
+            varlen_gdn.attach(module, mode='off')
+            with patch.object(varlen, '_packed_arguments', wraps=varlen._packed_arguments) as packed:
+                module(hidden, **kwargs)
+            capability.assert_not_called()
+            self.assertEqual(packed.call_count, 1)
 
 
 class PackedGDNBenchmarkTests(unittest.TestCase):
@@ -533,6 +626,7 @@ class PackedGDNCUDAcceptanceTests(unittest.TestCase):
     def available_dtypes(self, module):
         result = []
         for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            module.to(dtype=dtype)
             report = varlen_gdn.probe(module, self.device, dtype, training=True)
             if report['available']:
                 result.append((dtype, report))
@@ -640,11 +734,11 @@ class PackedGDNCUDAcceptanceTests(unittest.TestCase):
         for moe in (False, True):
             module = _module(learned_s0=True, moe=moe, device=self.device).eval()
             for dtype in (torch.float32, torch.float16, torch.bfloat16):
+                module.to(dtype=dtype)
                 capability = varlen_gdn.probe(module, self.device, dtype, training=False)
                 if not capability['available']:
                     continue
                 with self.subTest(moe=moe, dtype=dtype):
-                    module.to(dtype=dtype)
                     hidden = torch.randn(1, 10, module.hidden_size, device=self.device, dtype=dtype)
                     cu = torch.tensor([0, 5, 8, 10], dtype=torch.int32, device=self.device)
                     ranges = ((0, 5), (5, 8), (8, 10))

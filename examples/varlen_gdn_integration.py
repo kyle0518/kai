@@ -76,8 +76,8 @@ def main(argv=None):
     if args.mode == 'off':
         print('probe skipped (mode off)')
     else:
-        print(varlen_gdn.format_report(module._kai_varlen_gdn_probes[
-            (str(hidden.device), str(hidden.dtype), bool(module.training), hasattr(module, 'kai_s0'))]))
+        report = varlen_gdn._capability_for(module, hidden.device, dtype, module.training)
+        print(varlen_gdn.format_report(report))
     print(f"mode={args.mode} native_layers={summary['native']} segmented_layers={summary['segmented']}")
     print(f'output={tuple(actual.shape)} max_abs={difference.max().item():.6g} '
           f'nonfinite={nonfinite}')
