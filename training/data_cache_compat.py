@@ -959,6 +959,32 @@ def before_multi_dataset_validation(current):
         **sources, **{name: pair[0] for name, pair in MULTI_DATASET_VALIDATION.items()}})
 
 
+def before_validation_signature_integration(current, previous=None):
+    """Bridge only signature construction changes for recorded validation runs.
+
+    Validation modules and the effective validation configuration stay exact. The
+    trainer hash changed when plan_storage.py was added to the signature, and the
+    shared packing sources may be either side of the scalable-packing merge.
+    """
+    sources = current.get('source_sha256', {})
+    train_pair = MULTI_DATASET_VALIDATION['train.py']
+    if ('validation' not in current or current.get('stage') not in ('cpt', 'sft')
+            or sources.get('train.py') != train_pair[1]):
+        return None
+    previous_sources = (previous or {}).get('source_sha256', {})
+    prior_sources = dict(sources)
+    prior_sources['train.py'] = train_pair[0]
+    for name, pair in SCALABLE_PACKING.items():
+        if name not in sources:
+            continue
+        if sources[name] != pair[1]:
+            return None
+        if previous_sources.get(name) != sources[name]:
+            prior_sources[name] = pair[0]
+    prior_sources.pop('plan_storage.py', None)
+    return dict(current, source_sha256=prior_sources)
+
+
 # The validation branch predates variable-length packing. Preserve exact legacy
 # checkpoints from that merge parent as well as the main-lineage bridge above.
 # Validation-enabled checkpoints remain strict: their execution code changed.
@@ -1065,6 +1091,11 @@ def pre_cpt_tokens_match(previous, current):
             if prior_packing is not None and (resume_matches(previous, prior_packing)
                                               or pre_cpt_tokens_match(previous, prior_packing)):
                 return True
+    prior_validation = before_validation_signature_integration(current, previous)
+    if prior_validation is not None and (previous == prior_validation
+                                         or resume_matches(previous, prior_validation)
+                                         or pre_cpt_tokens_match(previous, prior_validation)):
+        return True
     prior_pre_merge = before_multi_dataset_validation_pre_merge(current)
     if prior_pre_merge is not None and (previous == prior_pre_merge or resume_matches(previous, prior_pre_merge)
                                         or pre_cpt_tokens_match(previous, prior_pre_merge)):
