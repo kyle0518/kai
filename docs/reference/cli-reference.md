@@ -9,7 +9,7 @@ These tables cover commonly used options. Use `./kai --help`, `./kai plan --help
 
 Run `./kai verify` for a five-minute budget including worker setup and warmup. Add `--budget-seconds N` or `--json FILE` as needed. Use `--focus ce` for standard and chunked CE on single GPU and eligible DDP layouts, `--focus long-ce` for one full synthetic sequence on one GPU (default length 2048), or `--focus packing` for grouping and native kernels on one GPU. It measures matched random-weight training updates and checks first-step loss and gradients. CONFIRMED requires a second win with reversed run order. See the [verification guide in Traditional Chinese](../guides/verify.zh-TW.md).
 
-Run `./kai verify --focus gdn` for two isolated native GDN startup checks with Triton tuning and cache diagnostics. No training weights are allocated.
+Run `./kai verify --focus gdn` for two isolated native GDN startup checks with Triton tuning and cache diagnostics. No training weights are allocated. Use `--focus packed-gdn` to compare segmented and native packed GDN training directly with layer checks and tuning diagnostics.
 
 Use `--gdn-kernels off` for a PyTorch-only GDN comparison or `--gdn-probe-seconds N` to adjust the probe budget.
 

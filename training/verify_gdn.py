@@ -95,6 +95,7 @@ class Trace:
         self.cpu_start = process_time()
         self.limit = limit
         self.owner = threading.get_ident()
+        self.tuning_seconds = 0.
         self.counts = dict(main_trials=0, other_trials=0, hits=0, misses=0, prepared=0)
         self.active = 'imports'
 
@@ -154,7 +155,11 @@ class Trace:
                 # Record a miss before compilation so a timeout cannot hide it.
                 self.counts['misses'] += 1
                 self.emit(f'{name(t)} | autotune cache miss, testing {len(configs)} candidates')
-                return bench_fn()
+                tuning = perf_counter()
+                try:
+                    return bench_fn()
+                finally:
+                    self.tuning_seconds += perf_counter() - tuning
 
             hit = disk(t, tuning_key, configs, measure)
             if hit:
@@ -217,3 +222,47 @@ def diagnose(torch, args, dtype, config, phase, limit):
         trace.emit(f'finite output and gradients | workers {report.workers} | {trace.counts}')
     return dict(status='passed', probe_seconds=perf_counter()-trace.started, workers=report.workers,
                 backend=dispatch[0]['backend'], **trace.counts)
+
+
+@contextmanager
+def packed_trace(phase, checks):
+    """Trace the actual per-layer packed probe, removing hooks before warmup."""
+    from triton.runtime.autotuner import Autotuner
+    from kai_model import varlen_gdn
+    from . import triton_warmup
+
+    trace = Trace(phase, None)
+    probe = varlen_gdn.probe
+    durations = []
+
+    @wraps(probe)
+    def layer(module, *args, **kwargs):
+        label = f"packed GDN layer {getattr(module, 'layer_idx', '?')}"
+        trace.active = label
+        start = perf_counter()
+        result = probe(module, *args, **kwargs)
+        elapsed = perf_counter() - start
+        durations.append(elapsed)
+        if len(durations) == 1 or elapsed >= 1 or not result['available']:
+            trace.emit(f"{label} | {elapsed:.2f}s | {result['support']} | {result['reason'] or 'passed'}")
+        return result
+
+    with trace.observe(), ExitStack() as stack:
+        trace.instrument(stack, Autotuner, triton_warmup)
+        stack.enter_context(patch.object(varlen_gdn, 'probe', layer))
+        # Show each operator in the first layer. Later layers still run all
+        # numerical checks, with a separate line only for slow or failed layers.
+        def operator(fn, name):
+            traced = trace.timed(fn, name)
+
+            @wraps(fn)
+            def call(*args, **kwargs):
+                return (fn if durations else traced)(*args, **kwargs)
+            return call
+
+        for field, name in (('_probe_conv', 'packed convolution vs isolated'),
+                            ('_probe_gdn', 'packed delta rule vs isolated')):
+            stack.enter_context(patch.object(varlen_gdn, field, operator(getattr(varlen_gdn, field), name)))
+        yield
+    checks.update(packed_layer_seconds=durations, packed_tuning_seconds=trace.tuning_seconds)
+    trace.emit(f'packed GDN | {len(durations)} layers checked | tuning {trace.tuning_seconds:.2f}s | {trace.counts}')

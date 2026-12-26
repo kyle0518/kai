@@ -178,7 +178,11 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
         items = list(worker_phases(output))
         if trace:
             for item in items[forwarded:]:
-                trace(bounded_detail(item['name']))
+                name = bounded_detail(item['name'])
+                done = item.get('completed')
+                if type(done) is int and WARMUP <= done <= WARMUP + samples:
+                    name += f' | {done - WARMUP}/{samples} timed updates'
+                trace(name)
             forwarded = len(items)
         return items
 
@@ -325,9 +329,10 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
 
     try:
         diagnostic = payload.get('gdn_diagnostic')
+        stream_phases = diagnostic or payload.get('trace_packed_gdn')
         output, failure = wait_for_trial(worker, stop_worker, started=started, startup_timeout=startup_timeout,
-                                         timeout=timeout, show_progress=None if diagnostic else show_progress,
-                                         trace=show_progress if diagnostic else None,
+                                         timeout=timeout, show_progress=None if stream_phases else show_progress,
+                                         trace=show_progress if stream_phases else None,
                                          samples=payload.get('samples', SAMPLES), end_by=payload.get('end_by'))
     finally:
         # Also covers signals and progress callbacks inside timeout handling.
@@ -515,6 +520,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             if payload.get('verify') and target == 'cuda' and args.varlen_gdn in ('auto', 'native'):
                 from .triton_warmup import parallel_autotune
                 phase('Probing packed Gated DeltaNet forward/backward (may compile Triton)')
+                if payload.get('trace_packed_gdn'):
+                    from .verify_gdn import packed_trace
+                    probes.enter_context(packed_trace(phase, checks))
                 probes.enter_context(parallel_autotune(args.gdn_compile_workers))
             else:
                 phase('Checking packed execution backends')
