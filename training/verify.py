@@ -130,6 +130,11 @@ def spec_for(rows, world, packed, budget, prepared, *, grouped=False):
                 effective_tokens=sum(n - 1 for _, n, _ in rows), supervised_tokens=sum(t for _, _, t in rows))
 
 
+def padded_positions(spec):
+    return sum(len(batch) * max(n - 1 for _, n, _ in batch)
+               for rank in spec['ranks'] for batch in rank)
+
+
 def cuda_setup(args, torch, count):
     """Reuse Plan's allocation-free model inspection and the trainer's hard VRAM floor."""
     from . import plan_training
@@ -231,6 +236,8 @@ def _run(args, torch, snapshot_path):
         print(f'GDN probe budget {probe_seconds:g}s | fallback before the first measurement only', flush=True)
     chunk = dict(backend='chunked', chunk_size=args.chunk_size)
     standard = dict(backend='standard')
+    baseline_name = 'chunked' if focus == 'packing' else 'standard'
+    baseline_key = 'vs_' + baseline_name
     results = {}
     costs = []
     reuse_snapshot = False
@@ -282,10 +289,21 @@ def _run(args, torch, snapshot_path):
         visible = '' if cpu else plan_training.selected_visibility(
             tuple(indices[:world]), count, os.environ.get('CUDA_VISIBLE_DEVICES'))
         spec = spec_for(rows, world, packed, budget, bool(args.data), grouped=grouped)
-        if grouped and not packed and spec['ranks'] == controls.get(control, {}).get('ranks'):
-            results[name] = results[control]
-            controls[name] = spec
-            return skip(name, 'identical groups, reusing the control')
+        # A reverse trial intentionally has the same groups as its first run.
+        # Reuse identical groups only across distinct first-pass policies.
+        if grouped and not packed and not repeat:
+            prior = controls[control]
+            if spec['ranks'] == prior['ranks']:
+                results[name] = results[control]
+                controls[name] = spec
+                return skip(name, 'identical groups, reusing the control')
+            # BFD can increase padding. Scale update time only, keeping setup fixed.
+            ref = results[control]
+            work = sum(ref['step_seconds']) + ref.get('warmup_seconds', 0)
+            ratio = padded_positions(spec) / padded_positions(prior)
+            estimate = (cost(ref) + work * max(0, ratio - 1)) * 1.05
+            if remaining < estimate:
+                return skip(name, f'padded run estimate {estimate:.1f}s exceeds {remaining:.1f}s available')
         if not repeat:
             recipes[name] = dict(policy=policy, world=world, grouped=grouped, packed=packed,
                                  attention=attention, gdn=gdn)
@@ -315,6 +333,9 @@ def _run(args, torch, snapshot_path):
         row.update(name=name, control=control, policy=policy, world=world, token_budget=spec['token_budget'],
                    cuda_indices=[] if cpu else indices[:world],
                    elapsed_seconds=perf_counter()-started)
+        if deadline < end_by and row['status'] == 'timeout':
+            row['error'] = row['error'].replace('Total time budget exhausted.',
+                                                'Trial budget exhausted. Time reserved for recheck.')
         if (row.get('timeout_phase') == 'gdn_probe' and gdn_mode == 'auto'
                 and not results and not repeat and end_by - perf_counter() > 1):
             # No measurements exist yet. Restart the same control and keep
@@ -324,6 +345,7 @@ def _run(args, torch, snapshot_path):
             report['gdn_fallback'] = row['error']
             print('  TIMEOUT | ' + row['error'], flush=True)
             print('  Retrying with PyTorch GDN for all trials. Native GDN will be skipped.', flush=True)
+            print('  To repeat this backend without probing, use --gdn-kernels off.', flush=True)
             return trial(name, control, **recipes[name])
         report['runs'].append(row)
         if row['status'] != 'passed':
@@ -364,10 +386,10 @@ def _run(args, torch, snapshot_path):
             failures.append(name)
             if not repeat:
                 results.pop(name, None)
-        if control and check['parity'] and 'standard' in results:
-            baseline = compare(results['standard'], row, precision)
+        if control and check['parity'] and baseline_name in results:
+            baseline = compare(results[baseline_name], row, precision)
             if baseline['parity']:
-                row['vs_standard'] = baseline['speed_delta']
+                row[baseline_key] = baseline['speed_delta']
         if packed:
             print('  ' + execution.describe(row['varlen']), flush=True)
         peaks = ', '.join(f'{b / 2**30:.2f}' for b in row['measured_peak_bytes']) or 'n/a'
@@ -433,13 +455,16 @@ def _run(args, torch, snapshot_path):
                 if control and control['comparison']['parity']:
                     second = compare(control, again, precision)
                     winner['recheck'] = second
+                    print(f"Reverse pair | {winner['name']} vs {base['name']} | "
+                          f"{second['speed_delta']:+.1%} | {second['verdict']}", flush=True)
                     if not second['parity']:
                         failures.append(winner['name'])
                         winner['comparison']['verdict'] = 'MISMATCH'
                     else:
                         winner['comparison']['verdict'] = ('CONFIRMED' if second['verdict'] == 'FASTER'
                                                            else 'INCONCLUSIVE')
-    print('\nAblation             CE         Control             tok/s   vs ctrl   vs standard   Peak saved    Result')
+    print('\nAblation             CE         Control             tok/s   vs ctrl   '
+          f'vs {baseline_name:<8}   Peak saved    Result')
     for row in report['runs']:
         row.pop('gradients', None)
         check = row.get('comparison')
@@ -447,7 +472,7 @@ def _run(args, torch, snapshot_path):
             continue
         memory = '-' if not row['control'] or check['peak_saving'] is None else f"{check['peak_saving']:+.1%}"
         delta = f"{check['speed_delta']:+.1%}" if row['control'] else '-'
-        baseline = f"{row['vs_standard']:+.1%}" if 'vs_standard' in row else '-'
+        baseline = f"{row[baseline_key]:+.1%}" if baseline_key in row else '-'
         print(f"{row['name']:<20} {row['policy']['backend']:<10} {row['control'] or '-':<16} "
               f"{row['tokens_per_second']:>8.1f} {delta:>9} {baseline:>13} {memory:>12}    {check['verdict']}")
     incomplete = [r for r in report['runs'] if r['status'] != 'passed']
