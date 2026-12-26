@@ -804,6 +804,18 @@ LINEAR_CE_SOURCES = {
     'loss_config.py': '82503c73a3134c964c4f6edfa4ef1b2c932baa6719714cc76ac70ba449e2c88c',
 }
 
+# Standard CE now enters the same supervised forward and summed-loss interface as
+# chunked/fused CE. The math and token normalization are unchanged; bridge only
+# the exact reviewed sources so existing checkpoints keep their reduction order.
+UNIFIED_CE = {
+    'train.py': ('885795f0601ddd7d0f4e392020b1cca55a356f69296836c2a1f44f711ba32428',
+                 '0b2c5e3d7eb96457eec159de07bc8abc7ba60a15f732b3bd3fc3f718551cf4df'),
+    'mp_pipeline.py': ('b861d3d16d2f3fca131914d66cf0d910716eab7ba873db4b49717cf2b327921d',
+                       'e858d1825bba7ce44a8af087185f34fec5dc4ca4a0146a2e80af2228f7e32baa'),
+    'projection.py': ('c783807cdd4e43e312339c58828f75bdd24e036cb8f4b2fd9e63994914c7b621',
+                      'ddda4b1c07525a3cb0774d92c2124b1318fc986a1b5abbf68148e9155e00594a'),
+}
+
 
 # Only initialization changed. Device dispatch and package versions remain
 # part of the checkpoint, and every new process runs the GDN validation.
@@ -846,6 +858,9 @@ def pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    prior = _before_source_change(current, UNIFIED_CE)
+    if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+        return True
     prior = _before_source_change(current, GDN_WARMUP)
     if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
         return True

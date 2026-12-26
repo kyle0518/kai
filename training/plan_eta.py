@@ -114,7 +114,8 @@ def report(args, revision, benchmark):
             for trial in trials:
                 mode = trial['mode']
                 item = dict(mode=mode, mp_pipeline=trial['mp_pipeline'], gpus=trial['gpus'],
-                            trial_status=trial['status'])
+                            trial_status=trial['status'], linear_ce=trial.get('linear_ce'),
+                            selected=trial.get('selected', False))
                 if trial['status'] == 'passed':
                     rate = trial['tokens_per_second']
                     workers = len(trial['gpus']) if mode in ('ddp', 'fsdp2') else 1

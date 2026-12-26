@@ -1,7 +1,7 @@
 """Recommend one CUDA layout for a fresh full CPT/SFT run."""
 import argparse
 from copy import copy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import gc
 from itertools import permutations
 import json
@@ -9,8 +9,8 @@ import os
 from pathlib import Path
 import shlex
 
-from . import mp_pipeline, plan_choices, plan_eta, precision, qwen
-from kai_model import loss_config, mtp_config, ple_config
+from . import mp_pipeline, plan_choices, plan_eta, plan_search, precision, qwen
+from kai_model import ce, loss_config, mtp_config, ple_config
 from .arguments import (LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS, add_compile_workers, add_parallelism_option,
                         check_compile_workers, default_model_revision)
 from kai_model.architecture_config import public_architecture
@@ -52,6 +52,11 @@ class Layout:
     tf32: bool = False
     mp_pipeline: bool = False
     muon_compute_dtype: str | None = None
+    linear_ce: dict | None = field(default=None, hash=False)
+
+    @property
+    def replicas(self):
+        return len(self.cards) if self.mode in ('ddp', 'fsdp2') else 1
 
     @property
     def spare(self):
@@ -225,7 +230,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                                                    batch_size=batch_size, max_length=max_length,
                                                    mixed_precision=mixed, mp_pipeline=pipelined, mtp_depth=mtp_depth,
                                                    linear_ce=budget.get('linear_ce')),
-                             mixed, enabled, pipelined, muon_compute_dtype)
+                             mixed, enabled, pipelined, muon_compute_dtype, budget.get('linear_ce'))
 
     def usable(card):
         return ((mixed_precision != 'bf16' or card.bf16)
@@ -277,27 +282,16 @@ def choose(candidates, goal):
 
 
 def compare_layouts(args, selected, candidates, budget, count, *, progress=None):
-    """Verify DDP and time eligible multi-GPU layouts with real optimizer updates."""
+    """Time eligible CE and layout combinations with real optimizer updates."""
     eta = plan_eta.has_training_file(args) if hasattr(args, 'data') else False
-    if (getattr(args, 'no_benchmark', False) or selected is None or (selected.mode == 'single' and not eta)):
-        return selected, None
     goal = 'throughput' if getattr(args, 'parallelism', None) == 'ddp' else args.goal
-    # Compare the same precision and TF32 mode. A DDP replica uses the same
-    # batch and accumulation per rank, so count supervised tokens across ranks.
-    options = [(selected.mode, selected.mp_pipeline)]
-    for mode, pipelined in (('ddp', False), ('split', False), ('split', True), ('fsdp2', False)):
-        if (mode, pipelined) in options:
-            continue
-        if goal != 'throughput' and (selected.mode == 'single' or mode == 'ddp'
-                                     or (mode == 'split' and selected.mode == 'split') or pipelined):
-            continue
-        options.append((mode, pipelined))
-    profiles = [choose([x for x in candidates if (x.mode, x.mp_pipeline) == option
-                        and x.mixed_precision == selected.mixed_precision and x.tf32 == selected.tf32], goal)
-                for option in options]
-    profiles = [x for x in profiles if x is not None and (goal == 'throughput' or len(x.cards) == len(selected.cards))]
-    # Even if DDP is the only requested/fitting layout, verify that it works.
-    if not profiles or (len(profiles) < 2 and selected.mode != 'ddp' and not eta):
+    if (getattr(args, 'no_benchmark', False) or selected is None
+            or (goal != 'throughput' and selected.mode == 'single' and not eta)):
+        return selected, None
+    profiles = [layout for layout in plan_search.representatives(candidates, selected, goal)
+                if layout.spare >= 0]
+    if not profiles or (len(profiles) < 2 and selected.mode != 'ddp' and not eta and
+                        (args.goal != 'throughput' or not selected.linear_ce)):
         return selected, None
     order = {'ddp': 0, 'single': 1, 'split': 2, 'fsdp2': 3}
     profiles.sort(key=lambda x: (order[x.mode], x.mp_pipeline))
@@ -308,15 +302,18 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
                   else f'Verifying {option_name(selected.mode, selected.mp_pipeline)}')
         progress.stage(4, 'Layout trials', f'{action} with synthetic training')
     reports = []
-    passing = []
     startup_timeout = getattr(args, 'benchmark_startup_timeout', plan_benchmark.STARTUP_TIMEOUT)
     microbatches = getattr(args, 'gradient_accumulation', None) or plan_benchmark.MICROBATCHES
     default_timeout = plan_benchmark.TIMEOUT * max(1., microbatches / plan_benchmark.MICROBATCHES)
     measurement_timeout = getattr(args, 'benchmark_timeout', None) or default_timeout
     for position, layout in enumerate(profiles, 1):
+        policy = layout.linear_ce or budget.get('linear_ce')
         indices = tuple(g.index for g in layout.cards)
         visible = selected_visibility(indices, count, os.environ.get('CUDA_VISIBLE_DEVICES'))
-        trial = f'{option_name(layout.mode, layout.mp_pipeline)} ({position}/{len(profiles)})'
+        name = option_name(layout.mode, layout.mp_pipeline)
+        if policy and args.goal == 'throughput':
+            name += f' {plan_search.label(policy)}'
+        trial = f'{name} ({position}/{len(profiles)})'
 
         def show_trial(detail, *, count=None):
             progress.update(f'{trial}: {detail}', count=count)
@@ -330,8 +327,8 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
             payload['architecture_config'] = budget['architecture']
         if getattr(args, 'gdn_compile_workers', None):
             payload['gdn_compile_workers'] = args.gdn_compile_workers
-        if budget.get('linear_ce'):
-            payload['linear_ce'] = budget['linear_ce']
+        if policy:
+            payload['linear_ce'] = policy
         width = getattr(args, 'loop_layers', None)
         if width is None and (budget.get('architecture') or {}).get('architecture') == 'dualloop':
             width = len(budget['architecture']['layers'])
@@ -377,24 +374,14 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
                             count=(plan_benchmark.SAMPLES, plan_benchmark.SAMPLES, 'timed updates')
                             if progress.animated and status == 'passed' else None)
         reports.append(dict(mode=layout.mode, mixed_precision=layout.mixed_precision, tf32=layout.tf32,
-                            gpus=list(indices), mp_pipeline=layout.mp_pipeline, **timing))
-        if timing['status'] == 'passed':
-            passing.append((layout, timing['tokens_per_second']))
+                            gpus=list(indices), mp_pipeline=layout.mp_pipeline, linear_ce=policy,
+                            microbatches_per_step=microbatches, measurement_timeout=measurement_timeout,
+                            required_bytes=[p.required for p in layout.peaks], **timing))
+    winner, decision = plan_search.select_trial(profiles, reports, choose)
     comparison = dict(runs=reports, warmup_steps=plan_benchmark.WARMUP, timed_steps=plan_benchmark.SAMPLES,
                       microbatches_per_step=microbatches, startup_timeout=startup_timeout,
                       measurement_timeout=measurement_timeout, per_layout_timeout=startup_timeout + measurement_timeout)
-    if not passing:
-        return None, dict(comparison, decision='failed')
-    if len(passing) == 1:
-        return passing[0][0], dict(comparison, decision='only_completed')
-    fast = max(passing, key=lambda item: item[1])
-    close = [x for x, rate in passing if rate >= .95 * fast[1]]
-    if len(close) > 1:
-        # Preserve DDP's throughput priority within the noise band; otherwise
-        # don't pay for an extra in-flight decoder if serial MP is effectively tied.
-        ddp = next((layout for layout in close if layout.mode == 'ddp'), None)
-        return ddp or choose(close, 'fit'), dict(comparison, decision='near_tie')
-    return fast[0], dict(comparison, decision='faster')
+    return winner, dict(comparison, decision=decision)
 
 
 def recommend(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
@@ -516,7 +503,12 @@ def command(args, revision, layout, count, original_visibility):
         flags.append('--block-attnres')
     if getattr(args, 'mtp', False):
         flags.extend(mtp_config.flags(args))
-    flags.extend(loss_config.flags(args))
+    if layout.linear_ce and getattr(args, 'goal', None) == 'throughput':
+        flags.extend(('--loss-backend', layout.linear_ce['backend']))
+        if 'chunk_size' in layout.linear_ce:
+            flags.extend(('--logit-chunk-size', str(layout.linear_ce['chunk_size'])))
+    else:
+        flags.extend(loss_config.flags(args))
     if getattr(args, 'ple', False):
         flags.append('--ple')
         if args.ple_groups is not None:
@@ -545,8 +537,11 @@ def layout_report(layout):
 def layout_options(args, candidates, selected, comparison, *, nccl, cards):
     """Explain unselected paths independently of the display and measured scores."""
     options = []
-    tested = {(run['mode'], run.get('mp_pipeline', False)): run for run in (comparison or {}).get('runs', [])}
-    for mode, pipeline in (('ddp', False), ('split', True), ('split', False), ('fsdp2', False)):
+    tested = plan_search.best_runs((comparison or {}).get('runs', []))
+    modes = [('ddp', False), ('split', True), ('split', False), ('fsdp2', False)]
+    if any(layout.mode == 'single' for layout in candidates) and args.goal == 'throughput':
+        modes.append(('single', False))
+    for mode, pipeline in modes:
         key = (mode, pipeline)
         row = dict(mode=mode, mp_pipeline=pipeline)
         if selected is not None and key == (selected.mode, selected.mp_pipeline):
@@ -622,6 +617,12 @@ def report(args, torch, *, progress=None):
                   requested_parallelism=args.parallelism, requested_nproc=args.nproc,
                   max_length=args.max_length, batch_size=args.batch_size, goal=args.goal, gpus=[asdict(g) for g in cards],
                   notes=list(errors), recommendation=None)
+    if getattr(args, 'compare_fused', False):
+        availability = ce.fused_availability()
+        result['fused_ce'] = availability
+        if not availability['installed']:
+            action = 'is unavailable' if args.loss_backend == 'fused' else 'was not benchmarked'
+            result['notes'].append(f'Liger fused CE {action}: {availability["reason"]}.')
     if args.output is not None:
         try:
             planned_output = unused_output(args.output, args.stage)
@@ -637,6 +638,7 @@ def report(args, torch, *, progress=None):
         if torch_version and cuda_build is None:
             result['notes'].append('This PyTorch build has no CUDA support. Use the README GPU environment setup.')
         return result
+    args = copy(args)
     if args.parallelism is not None:
         required = args.nproc or 2
         if len(cards) < required:
@@ -688,12 +690,14 @@ def report(args, torch, *, progress=None):
         for kind in allowed:
             if kind not in budgets:
                 continue
-            for layout in layouts(cards, budgets[kind], goal=planning_goal, optimizer=kind, batch_size=batch,
-                                  max_length=length, nccl=nccl, stage=args.stage,
-                                  mixed_precision=args.mixed_precision, tf32=args.tf32, pipeline=args.mp_pipeline,
-                                  parallelism=args.parallelism, nproc=args.nproc):
-                if not layout.mp_pipeline or getattr(args, 'gradient_accumulation', None) != 1:
-                    yield plan_choices.Candidate(kind, layout)
+            for policy in plan_search.policies(args, budgets[kind].get('linear_ce'), length, batch):
+                profile = dict(budgets[kind], linear_ce=policy)
+                for layout in layouts(cards, profile, goal=planning_goal, optimizer=kind, batch_size=batch,
+                                      max_length=length, nccl=nccl, stage=args.stage,
+                                      mixed_precision=args.mixed_precision, tf32=args.tf32, pipeline=args.mp_pipeline,
+                                      parallelism=args.parallelism, nproc=args.nproc):
+                    if not layout.mp_pipeline or getattr(args, 'gradient_accumulation', None) != 1:
+                        yield plan_choices.Candidate(kind, layout)
 
     lengths = plan_choices.context_lengths(args.max_length, metadata.get('context_limit', plan_choices.CONTEXT_TARGET))
     decision = plan_choices.select_windows(lengths, candidates_at, goal=planning_goal, preference=allowed,
@@ -702,16 +706,21 @@ def report(args, torch, *, progress=None):
     closest = max(decision.candidates, key=lambda x: x.layout.spare, default=None)
     winner_or_closest = best or closest
     requested_optimizer, requested_length = args.optimizer, args.max_length
-    args = copy(args)
     args.optimizer = winner_or_closest.optimizer if winner_or_closest is not None else allowed[0]
     args.max_length = decision.max_length
     budget = budgets[args.optimizer]
     if budget.get('linear_ce'):
-        result['linear_ce'] = budget['linear_ce']
+        result['linear_ce'] = (winner_or_closest.layout.linear_ce if winner_or_closest else None) or budget['linear_ce']
         if budget['linear_ce']['backend'] == 'fused':
             result['notes'].append('Experimental Liger CE uses a conservative full projection allowance.')
     candidates = [item.layout for item in decision.candidates if item.optimizer == args.optimizer]
     layout = best.layout if best else None
+    if args.goal == 'throughput' and winner_or_closest:
+        result['ce_candidates'] = [
+            dict(mode=x.mode, mp_pipeline=x.mp_pipeline, linear_ce=x.linear_ce, gpus=[g.index for g in x.cards],
+                 mixed_precision=x.mixed_precision, tf32=x.tf32, required_bytes=[p.required for p in x.peaks],
+                 spare_bytes=x.spare, status='eligible' if x.spare >= 0 else 'insufficient_vram')
+            for x in plan_search.representatives(candidates, winner_or_closest.layout, args.goal)]
     if getattr(args, 'mtp', False):
         result['mtp'] = mtp_config.from_args(args)
     if getattr(args, 'esc', False):
@@ -780,7 +789,14 @@ def report(args, torch, *, progress=None):
         if comparison is not None:
             result['benchmark'] = comparison
             if layout is None:
+                result.pop('linear_ce', None)
                 result['reason'] = 'None of the tested layouts completed the synthetic training trial.'
+    if layout is not None and args.goal == 'throughput':
+        if layout.linear_ce:
+            result['linear_ce'] = layout.linear_ce
+        if comparison:
+            winner = next(r for r in comparison['runs'] if r.get('selected'))
+            result['tokens_per_second'] = winner['tokens_per_second']
     eta_stage = (5, 'Training time')
     if comparison is not None:
         if progress is not None and progress.stages >= 5:
@@ -904,8 +920,20 @@ def print_details(result, planned, gpus):
         if option['status'] == 'insufficient_vram':
             print(f"  {option_name(option['mode'], option['mp_pipeline'])}: cuda:{option['gpu']} "
                   f"has {gib(option['free_bytes'])} free, needs {gib(option['required_bytes'])} with margin.")
+    if candidates := result.get('ce_candidates'):
+        print('  CE memory estimates with safety margin:')
+        for item in candidates:
+            name = option_name(item['mode'], item['mp_pipeline'])
+            ce = plan_search.label(item['linear_ce'])
+            needs = ', '.join(f'cuda:{i} {gib(need)}' for i, need in zip(item['gpus'], item['required_bytes']))
+            status = 'fits' if item['status'] == 'eligible' else 'skipped, insufficient VRAM'
+            print(f'    {name} {ce} ({precision.LABELS[item["mixed_precision"]]}): {needs} ({status})')
     for trial in result.get('benchmark', {}).get('runs', []):
-        print(f"  {option_name(trial['mode'], trial.get('mp_pipeline', False))}: CUDA devices {trial['gpus']}; "
+        policy = plan_search.label(trial.get('linear_ce'))
+        label = option_name(trial['mode'], trial.get('mp_pipeline', False))
+        if policy:
+            label += f' {policy}'
+        print(f"  {label}: CUDA devices {trial['gpus']}; "
               f"{precision.LABELS[trial['mixed_precision']]}; TF32 {'on' if trial['tf32'] else 'off'}.")
         if trial['status'] == 'passed':
             print(f"    Synthetic trial: {trial['tokens_per_second']:,.0f} supervised tokens/s.")
@@ -926,8 +954,11 @@ def print_training_time(report, *, details=False):
 
     cap = f", cap {report['max_steps']:,} updates" if report['max_steps'] is not None else ''
     print(f"Estimated training time ({report['epochs']} epochs{cap}, training updates only):")
-    for row in report['layouts']:
+    rows = report['layouts'] if details else plan_search.best_runs(report['layouts']).values()
+    for row in rows:
         name = option_name(row['mode'], row['mp_pipeline'])
+        if row.get('linear_ce') and details:
+            name += ' ' + plan_search.label(row['linear_ce'])
         if 'estimated_training_seconds' not in row:
             print(f"  {name}: unavailable ({row['trial_status']})")
             continue
@@ -955,6 +986,10 @@ def print_report(result, *, details=False, default_data=False):
               'after the estimated peak and safety margin.')
         if policy := result.get('linear_ce'):
             print(f'Linear CE: {loss_config.describe(policy)}.')
+        if 'tokens_per_second' in result:
+            print(f"Measured {result['tokens_per_second']:,.0f} supervised tokens/s.")
+        elif result.get('goal') == 'throughput':
+            print('Estimate only. Throughput was not measured.')
         if reason := result.get('optimizer_reason'):
             print(f'Optimizer: {plan_choices.OPTIMIZER_LABELS[result["optimizer"]]} (auto: {reason}).')
         if target := result.get('automatic_context_target'):
@@ -994,6 +1029,15 @@ def print_report(result, *, details=False, default_data=False):
                       'compatible model with --model and omit --loop, then re-run plan.')
         else:
             print(result['reason'])
+    if result.get('goal') == 'throughput' and result.get('benchmark'):
+        print('Synthetic trials (* recommended)')
+        print('  Layout         CE             GPUs  Tokens/s')
+        for trial in result['benchmark']['runs']:
+            name = option_name(trial['mode'], trial['mp_pipeline'])
+            ce = plan_search.label(trial.get('linear_ce'))
+            rate = f"{trial['tokens_per_second']:,.1f}" if trial['status'] == 'passed' else trial['status']
+            marker = '*' if trial.get('selected') else ' '
+            print(f"{marker} {name:<14} {ce:<14} {len(trial['gpus']):>4}  {rate:>8}")
     print_other_options(result)
     if estimate := result.get('training_time'):
         print_training_time(estimate, details=details)
@@ -1041,8 +1085,10 @@ def main(argv=None):
 
     optimizer_mix.add_option(parser)
     parser.add_argument('--goal', choices=('fit', 'throughput'), default='fit',
-                        help='fit: check if the run fits using fewer GPUs; throughput: try to finish '
-                             'sooner with DDP when at least two GPUs can each fit a replica (default: fit)')
+                        help='fit favors fewer GPUs (default: fit). Throughput compares standard and chunked CE '
+                             'across eligible GPU layouts by aggregate tokens/s')
+    parser.add_argument('--compare-fused', action='store_true',
+                        help='include Liger fused CE in throughput trials when Doctor-compatible dependencies are installed')
     parser.add_argument('--max-length', type=int, metavar='N',
                         help='fixed context length; omit to try 2048 and shorter windows as needed')
     parser.add_argument('--batch-size', type=int, default=1, metavar='N',
@@ -1059,12 +1105,12 @@ def main(argv=None):
     parser.add_argument('--output', metavar='DIR',
                         help='exact output path, must not exist; omit for first free runs/<stage>-01, -02, etc.')
     parser.add_argument('--no-benchmark', action='store_true',
-                        help='use VRAM estimates only; skip synthetic multi-GPU training trials')
+                        help='use VRAM estimates only; skip synthetic training trials')
     from .plan_benchmark import STARTUP_TIMEOUT, TIMEOUT
     parser.add_argument('--benchmark-startup-timeout', type=int, default=STARTUP_TIMEOUT, metavar='SECONDS',
                         help=f'per-layout setup and warm-up limit (default: {STARTUP_TIMEOUT}s)')
     parser.add_argument('--benchmark-timeout', type=int, metavar='SECONDS',
-                        help=f'per-layout timed updates limit (default: {TIMEOUT}s, scaled for explicit accumulation)')
+                        help=f'per-layout timed updates limit (default: {TIMEOUT}s, scaled for accumulation)')
     display = parser.add_mutually_exclusive_group()
     display.add_argument('--details', action='store_true', help='show per-GPU estimates and notes after the summary')
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
@@ -1075,6 +1121,12 @@ def main(argv=None):
     optimizer_mix.check_args(parser, args)
     mtp_config.check_args(parser, args)
     loss_config.check_args(parser, args)
+    if args.compare_fused and args.goal != 'throughput':
+        parser.error('--compare-fused requires --goal throughput')
+    if args.compare_fused and args.no_benchmark:
+        parser.error('--compare-fused requires synthetic trials; omit --no-benchmark')
+    if args.compare_fused and args.mixed_precision == 'fp16':
+        parser.error('--compare-fused requires BF16 or FP32; fused CE does not support FP16')
     if args.ple_groups is not None:
         try:
             args.ple_groups = ','.join(map(str, ple_config.groups(args.ple_groups)))

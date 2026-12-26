@@ -57,9 +57,13 @@ def doctor(argv):
     from .arguments import add_gdn_options, check_compile_workers
     from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
     from .progress_style import CommandProgress
+    from kai_model import loss_config
 
     p = argparse.ArgumentParser(prog='kai doctor', description='Check the actual training Python and visible GPUs.')
     add_gdn_options(p)
+    loss_config.add_options(p)
+    p.add_argument('--check-ce', action='store_true',
+                   help='check standard/chunked CE numerical parity and probe Liger fused CE when available')
     add_loop_option(p, help='also probe the Loop gate and its configured schedule')
     add_loop_layers_option(p, allow_lora=False)
     p.add_argument('--model', default=qwen.MODEL_ID,
@@ -69,6 +73,9 @@ def doctor(argv):
     check_loop_layers(p, args)
     check_python(p)
     check_compile_workers(p, args)
+    loss_config.check_args(p, args)
+    if not args.check_ce and (args.loss_backend is not None or args.logit_chunk_size is not None):
+        p.error('--loss-backend and --logit-chunk-size require --check-ce')
     if args.require_gdn_kernels and args.gdn_kernels == 'off':
         p.error('--require-gdn-kernels cannot be combined with --gdn-kernels off')
     try:
@@ -150,6 +157,18 @@ def check_environment(args, progress):
             print(f'{label}: prepared {compile_report.prepared} Triton autotune candidates '
                   f'with up to {compile_report.workers} CPU workers.', flush=True)
         acceleration.report_gdn(dispatch)
+        if getattr(args, 'check_ce', False):
+            from kai_model import ce
+
+            progress.update(f'{label}: Testing CE backends and gradients', count=running, tty_only=True)
+            chunk = args.logit_chunk_size if type(args.logit_chunk_size) is int else 256
+            ce_report = ce.probe(torch, device, dtype, requested=args.loss_backend, chunk_size=chunk)
+            progress.clear()
+            print(f'{label}: CE {ce.format_probe(ce_report)}', flush=True)
+            if not ce_report['ok']:
+                failed = ', '.join(f"{name}: {row.get('reason', row['status'])}"
+                                   for name, row in ce_report['backends'].items() if row['status'] != 'ok')
+                fail(f'{label} failed the CE check.', f'{label}: CE check failed ({failed})')
     progress.finish('All GPU probes finished.', count=(count, count, 'GPUs'))
 
     progress.stage(3, 'Package versions', 'Checking the pinned versions')
@@ -179,3 +198,5 @@ def check_environment(args, progress):
         print('Optional Muon unavailable in this PyTorch build; Adafactor and AdamW are available.')
     print('GPU environment checks passed. Training will recheck and select local kernels automatically. '
           'No model or data was downloaded.')
+    if getattr(args, 'check_ce', False):
+        print('CE checks passed: native PyTorch standard/chunked parity; optional Liger status is shown above.')

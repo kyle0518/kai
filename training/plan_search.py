@@ -1,0 +1,102 @@
+"""Bound the planner's CE search and compare measured layouts."""
+from kai_model import ce
+
+
+CHUNKS = (2048, 1024, 512, 256, 128)
+
+
+def _fused_policy():
+    availability = ce.fused_availability()
+    if not availability['installed']:
+        return None
+    return dict(backend='fused', liger_version=availability['version'])
+
+
+def policies(args, baseline, length, batch):
+    """Respect explicit CE choices and optionally add measured Liger competition."""
+    backend = getattr(args, 'loss_backend', None)
+    if backend == 'fused':
+        return [baseline]
+    compare_fused = getattr(args, 'compare_fused', False) and args.goal == 'throughput'
+    fused = _fused_policy() if compare_fused else None
+    if (args.goal != 'throughput' or baseline is None
+            or (not compare_fused and (backend == 'standard'
+                or getattr(args, 'logit_chunk_size', None) not in (None, 'auto')))):
+        return [baseline]
+    choices = [] if backend == 'chunked' else [dict(backend='standard')]
+    targets = batch * (length - 1)
+    # A single chunk normally projects all positions exactly like standard CE.
+    # MTP still checkpoints each head, even if all positions fit in a chunk.
+    # Explicit chunked mode excludes standard, so its full-projection chunk is
+    # not redundant and must remain a candidate whenever it fits in one chunk.
+    if targets <= max(CHUNKS) and (getattr(args, 'mtp', False) or backend == 'chunked'):
+        size = min(n for n in CHUNKS if n >= targets)
+        choices.append(dict(backend='chunked', chunk_size=size))
+    choices.extend(dict(backend='chunked', chunk_size=n) for n in CHUNKS if n < targets)
+    if backend == 'standard':
+        choices = [baseline]
+    elif getattr(args, 'logit_chunk_size', None) not in (None, 'auto'):
+        choices = [baseline]
+    if fused is not None and fused not in choices:
+        choices.append(fused)
+    return choices
+
+
+def label(policy):
+    if not policy:
+        return ''
+    return policy['backend'] + (f"/{policy['chunk_size']}" if 'chunk_size' in policy else '')
+
+
+def representatives(candidates, selected, goal):
+    """Keep the placement with most headroom per CE, mode, pipeline and replica count."""
+    groups = {}
+    for layout in candidates:
+        if layout.mixed_precision != selected.mixed_precision or layout.tf32 != selected.tf32:
+            continue
+        if goal != 'throughput':
+            if len(layout.cards) != len(selected.cards) or layout.mode == 'ddp':
+                continue
+            if layout.mode == selected.mode and layout.mp_pipeline != selected.mp_pipeline:
+                continue
+            if layout.mode != selected.mode and (selected.mode == 'single' or layout.mp_pipeline):
+                continue
+        key = layout.mode, layout.mp_pipeline, layout.replicas, label(layout.linear_ce)
+        if key not in groups or layout.spare > groups[key].spare:
+            groups[key] = layout
+    return groups.values()
+
+
+def best_runs(rows):
+    """Summarize each mode by its best completed run, retaining failures if none passed."""
+    best = {}
+    for row in rows:
+        key = row['mode'], row.get('mp_pipeline', False)
+        if key not in best or row.get('tokens_per_second', 0) > best[key].get('tokens_per_second', 0):
+            best[key] = row
+    return best
+
+
+def select_trial(profiles, reports, choose):
+    """Apply the existing layout tie break only after selecting each mode's fastest CE."""
+    passing = [(layout, report) for layout, report in zip(profiles, reports, strict=True)
+               if report['status'] == 'passed']
+    if not passing:
+        return None, 'failed'
+    passing.sort(key=lambda pair: -pair[1]['tokens_per_second'])
+    fastest, top = passing[0]
+    close = {}
+    for layout, row in passing:
+        if row['tokens_per_second'] < 0.95 * top['tokens_per_second']:
+            break
+        close.setdefault((layout.mode, layout.mp_pipeline), layout)
+    winner = fastest
+    decision = 'only_completed' if len(passing) == 1 else 'faster'
+    if len(close) > 1:
+        winner = close.get(('ddp', False)) or choose(close.values(), 'fit')
+        decision = 'near_tie'
+    for layout, row in passing:
+        if layout is winner:
+            row['selected'] = True
+            break
+    return winner, decision

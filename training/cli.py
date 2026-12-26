@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 STAGES = ('cpt', 'sft', 'rl', 'qat')
 COMMANDS = {
     'setup': 'install pinned training dependencies without replacing the installed PyTorch',
-    'doctor': 'check imports, CUDA visibility, memory and a small backward pass',
+    'doctor': 'check imports, CUDA visibility, memory, backward and optional CE parity',
     'plan': 'recommend a GPU layout before starting full CPT or SFT',
     'clean': 'clean your TXT folder: clean --input TXT_DIR --output JSONL',
     'prepare': 'prepare or verify a split: prepare {cpt,sft,rl,qat} [options]',
