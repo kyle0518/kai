@@ -306,6 +306,10 @@ class PackedGDNProbeTests(unittest.TestCase):
             del kwargs
             if seq_idx is None:
                 return original(conv, hidden, cache, layer_idx, activation=activation)
+            if hidden.stride(1) != 1:
+                raise RuntimeError('seq_idx is only supported for channel last layout')
+            self.assertEqual(hidden.stride(2), module.conv_dim)
+            self.assertTrue(hidden.is_leaf and hidden.requires_grad)
             values = seq_idx[0].tolist()
             boundaries = [0]
             for index in range(1, len(values)):
@@ -320,9 +324,33 @@ class PackedGDNProbeTests(unittest.TestCase):
         supported = varlen_gdn._probe_conv(
             SimpleNamespace(causal_conv1d_forward=isolated_wrapper),
             module, 'cpu', torch.float32, True, ranges)
-        self.assertTrue(supported['forward'])
-        self.assertTrue(supported['backward'])
+        self.assertTrue(supported['forward'], supported['reason'])
+        self.assertTrue(supported['backward'], supported['reason'])
+        self.assertEqual(set(supported['metrics']), {'output', 'input', 'weight'})
         self.assertIsNone(supported['reason'])
+
+    def test_conv_failure_skips_packed_delta_rule_tuning(self):
+        from contextlib import nullcontext
+
+        module = _module()
+        packages = {
+            'causal_conv1d': SimpleNamespace(causal_conv1d_fn=lambda seq_idx: None),
+            'fla.ops.gated_delta_rule': SimpleNamespace(
+                chunk_gated_delta_rule=lambda cu_seqlens, cu_seqlens_cpu, initial_state: None),
+        }
+        for training, forward in [(False, False), (True, False), (True, True)]:
+            failure = dict(forward=forward, backward=False, reason='conv unsupported', metrics={})
+            with (self.subTest(training=training, forward=forward),
+                  patch.dict(sys.modules, packages),
+                  patch.object(torch.cuda, 'is_available', return_value=True),
+                  patch.object(torch.cuda, 'device', return_value=nullcontext()),
+                  patch.object(torch.random, 'fork_rng', return_value=nullcontext()),
+                  patch.object(varlen_gdn, '_probe_conv', return_value=failure),
+                  patch.object(varlen_gdn, '_probe_gdn', side_effect=AssertionError('unneeded tuning'))):
+                report = varlen_gdn.probe(module, 'cuda:0', torch.float32, training=training)
+                self.assertFalse(report['available'])
+                self.assertIn('conv unsupported', report['reason'])
+                self.assertIn('skipped', report['reason'])
 
     def test_missing_optional_packages_are_classified_without_installing(self):
         with patch('torch.cuda.is_available', return_value=True), patch.dict(
