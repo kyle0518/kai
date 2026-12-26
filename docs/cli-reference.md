@@ -84,10 +84,13 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--max-bad-batch-ratio R` | `0.05` | Refuse a skip if cumulative skipped attempts including it exceed R × max(20, total attempts including it). Requires `--skip-bad-batch`; R is in (0, 1]. |
 | `--save-every` | `50` optimizer updates | `--save-every 100` writes the rolling checkpoint every 100 updates. The run still saves at the end. |
 | `--validation-windows N` | `128` | Maximum validation rows for CPT, SFT and QAT. New runs use deterministic supervised-length quartiles, SHA-256 ordering and proportional largest-remainder allocation, then batch in original row order. The cap, seed, strata, selected-ID digest and selected supervised-token count are part of the resume signature. Legacy CPT resumes keep their saved prefix; legacy SFT resumes keep the complete split. |
-| `--eval-every N` / `--eval-every auto` | `auto` | `auto` measures initial validation and the first three successful optimizer updates, aggregates them with `median` (or `ema`), then chooses an interval targeting about 5% recurring-validation overhead (minimum interval: 1). It recalibrates once after the first completed periodic validation. The interval counts successful updates since the current run started; if it exceeds the remaining run, only initial/final validation runs. `--eval-every 100` validates every 100 updates; `--eval-every 0` disables periodic validation. Initial and final validation still run. Calibration inputs and the resolved interval are recorded in metrics, `run.json` and `summary.json`; periodic rows include `validation_loss`, timing, overhead and `validation_kind="periodic"`. |
+| `--validation-config PATH` | Unset (legacy validation) | Opt into [multi-level, multi-dataset validation](validation.md) from YAML. Dataset paths resolve relative to the YAML; Quick defaults to a 3% recurring cost budget and Full to 2%. |
+| `--validation-tokens N` | YAML Quick setting | Hard supervised-token cap for Quick validation. Requires `--validation-config` or a resumable validation checkpoint. Over-budget rows are skipped whole. |
+| `--eval-batch-size N\|auto` | YAML setting | Validation-only batch size, independent of training. `auto` probes complete transformed batches and falls back to 1 on OOM. The effective value is saved for resume. |
+| `--eval-every N` / `--eval-every auto` | `auto` | `auto` measures initial validation and the first three successful optimizer updates, aggregates them with `median` (or `ema`), then chooses an interval targeting about 5% recurring-validation overhead (minimum interval: 1). It recalibrates once after the first completed periodic validation. The interval counts successful updates since the current run started; if it exceeds the remaining run, only initial/final validation runs. `--eval-every 100` validates every 100 updates; `--eval-every 0` disables periodic validation. Initial and final validation still run. Calibration inputs and the resolved interval are recorded in metrics, `run.json` and `summary.json`; periodic rows include `validation_loss`, timing, overhead and `validation_kind="periodic"`. With a validation YAML, `auto` uses the configured Quick/Full budgets; `0` disables both periodic levels. Resume inherits the saved policy when omitted. |
 | `--calibration-method {median,ema}` | `median` | Aggregate auto-calibration samples. `ema` uses a fixed smoothing factor of `0.5`; both methods wait for three successful updates. |
-| `--save-best` | Off | `--save-best` writes a post-write-verified `checkpoint.best.pt` and atomic `checkpoint.best.json` checksum sidecar when the selected validation score improves. Requires `--eval-every > 0` or `auto`; `summary.json` records raw `best_validation_loss`/`best_step` and the selection `best_score`. Best state is local to each output run. |
-| `--best-loss-ema ALPHA` | `0` | With `--save-best`, select by an EMA of validation loss. `0` uses raw loss and `1` is equivalent to raw loss; values between smooth selection only. Raw best loss and step remain authoritative. Requires `--save-best`. |
+| `--save-best` | Off | `--save-best` writes a post-write-verified `checkpoint.best.pt` and atomic `checkpoint.best.json` checksum sidecar when the selected validation score improves. Requires `--eval-every > 0` or `auto`; `summary.json` records raw `best_validation_loss`/`best_step` and the selection `best_score`. Best state is local to each output run. With a validation YAML, only complete, finite, comparable Full results are eligible and `validation.selection` is required. |
+| `--best-loss-ema ALPHA` | `0` | With `--save-best`, select by an EMA of validation loss. `0` uses raw loss and `1` is equivalent to raw loss; values between smooth selection only. Raw best loss and step remain authoritative. Requires `--save-best`. Legacy-only; multi-dataset selection uses the raw configured objective. |
 | `--keep-best-previous` | Off | With `--save-best`, rotate the replaced best checkpoint and sidecar to `checkpoint.best.prev.pt` / `.json`. A corrupt primary can then fall back to the previous verified best. |
 | `--restore-best PATH` | Unset | Start from the best weights with a fresh optimizer, scaler and data cursor. For PLE, use `--ple` with the original model and architecture. Omit `--ple-groups` to inherit the saved groups. The trainer verifies and reuses the original n-gram index. The mixed optimizer uses trained PLE rates. `run.json` records the loaded path, SHA-256 and step. Incompatible with `--resume`, `--init-full` and `--dry-run`. |
 | `--loop` | Off (Dense) | Enable Loop Transformer. |
@@ -147,6 +150,18 @@ On two GPUs, this sweep uses pinned Qwen3.5-0.8B, FP32, serial MP, Adafactor and
 - With full 2,048-token CPT windows, batch size 1, and 16 accumulated batches, each GPU processes about 32K tokens per update. Check `metrics.jsonl` for the actual counts.
 - [Backups and resume](time-limits.md#retry-or-resume) covers same-stage resume, data checks, and Hugging Face backups. To start SFT from CPT, use [`--init-full`](training-stages.md#sft), not `--resume`.
 - For curves, see [Weights & Biases](wandb.md); for a local runtime check, see [GPU setup](environment.md).
+
+## Standalone multi-dataset evaluation
+
+`./kai evaluate` runs Quick or Full validation against a saved KAI checkpoint without creating an optimizer:
+
+```sh
+./kai evaluate --checkpoint runs/cpt-01/checkpoint.best.pt \
+  --validation-config configs/validation.yaml --mode full \
+  --output reports/cpt-01-full --device cuda
+```
+
+`--mode quick|full` and `--validation-config` are required. `--batch-size N|auto` controls validation batching, `--max-length N` overrides checkpoint tokenization length, and `--benchmark` runs the YAML capability benchmark. See [multi-dataset validation](validation.md) for the schema, metrics, selection, reports, and resume behavior.
 
 ## Evaluation and reviewed release
 

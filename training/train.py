@@ -72,7 +72,7 @@ def read_split(path, tokenizer, limit):
     return examples
 
 
-def collate(examples, pad, device):
+def collate(examples, pad, device, *, selective_logits=True):
     """Gather only the logits predicting target tokens, not prompt × 248k-vocab logits."""
     import torch
 
@@ -80,7 +80,7 @@ def collate(examples, pad, device):
         return math.ceil(n / 64) * 64 if device.type == 'tpu' else n
 
     length = width(max(e.length for e in examples) - 1)
-    targets = width(max(len(e.target) for e in examples))
+    targets = width(max(len(e.target) for e in examples)) if selective_logits else length
     inputs, masks, positions, labels = [], [], [], []
     for e in examples:
         # At position len(prompt)-1 we predict target[0]. Do not shift these labels again.
@@ -89,13 +89,18 @@ def collate(examples, pad, device):
         inputs.append(tokens + [pad] * padding)
         masks.append([1] * len(tokens) + [0] * padding)
         positions.append(list(range(len(e.prompt) - 1, len(tokens))) + [0] * ignored)
-        labels.append(e.target + [-100] * ignored)
+        if selective_logits:
+            labels.append(e.target + [-100] * ignored)
+        else:
+            labels.append([-100] * (len(e.prompt) - 1) + e.target + [-100] * padding)
 
     def tensor(x):
         return torch.tensor(x, dtype=torch.long, device=device)
 
-    return dict(input_ids=tensor(inputs), attention_mask=tensor(masks),
-                logits_to_keep=tensor(positions), use_cache=False), tensor(labels)
+    result = dict(input_ids=tensor(inputs), attention_mask=tensor(masks), use_cache=False)
+    if selective_logits:
+        result['logits_to_keep'] = tensor(positions)
+    return result, tensor(labels)
 
 
 def cross_entropy_sum(logits, labels):
@@ -104,15 +109,20 @@ def cross_entropy_sum(logits, labels):
     return F.cross_entropy(logits.flatten(0, 1).float(), labels.flatten(), reduction='sum')
 
 
-def loss_sum(model, batch, pad, device, *, track_components=False, mtp_depth=None):
-    inputs, labels = collate(batch, pad, device)
+def loss_sum(model, batch, pad, device, *, track_components=False, mtp_depth=None, selective_logits=True):
+    inputs, labels = collate(batch, pad, device, selective_logits=selective_logits)
     with full.precision(model):
         base = getattr(model, 'module', model)
         weight = getattr(base, '_kai_mtp_weight', None)
-        lengths = tuple(len(row.target) for row in batch)
+        lengths = tuple(len(row.target) for row in batch) if selective_logits else None
         if weight is None or not base.training:
             if getattr(base, '_kai_linear_ce', {}).get('backend') in ('chunked', 'fused'):
-                return model(**inputs, kai_labels=labels, kai_lengths=lengths)
+                if selective_logits:
+                    return model(**inputs, kai_labels=labels, kai_lengths=lengths)
+                # Full-logit validation deliberately bypasses the compact CE
+                # wrapper, whose forward contract requires logits_to_keep. Keep
+                # the call on the DDP/FSDP2 root so its forward hooks still run.
+                return cross_entropy_sum(model(**inputs, _kai_full_logits=True).logits, labels)
             return cross_entropy_sum(model(**inputs).logits, labels)
         from kai_model.mtp import positions_and_labels
         depth = base._kai_mtp_depth if mtp_depth is None else mtp_depth
@@ -213,6 +223,28 @@ def parse_eval_every(value):
     if interval < 0:
         raise argparse.ArgumentTypeError('--eval-every must be a non-negative integer or auto')
     return interval
+
+
+def parse_eval_batch_size(value):
+    if value == 'auto':
+        return value
+    try:
+        size = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError('--eval-batch-size must be a positive integer or auto') from error
+    if size < 1:
+        raise argparse.ArgumentTypeError('--eval-batch-size must be a positive integer or auto')
+    return size
+
+
+def parse_positive_int(value):
+    try:
+        number = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError('expected a positive integer') from error
+    if number < 1:
+        raise argparse.ArgumentTypeError('expected a positive integer')
+    return number
 
 
 def automatic_validation_interval(validation_seconds, update_seconds):
@@ -445,6 +477,80 @@ def _fsync_directory(path):
         os.close(descriptor)
 
 
+def _atomic_copy(source, destination):
+    """Durably copy a file without exposing a truncated destination."""
+    import shutil
+    import tempfile
+
+    source, destination = Path(source), Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=destination.name + ".", suffix=".tmp",
+                                            dir=destination.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as target, source.open("rb") as origin:
+            shutil.copyfileobj(origin, target)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary, destination)
+        _fsync_directory(destination.parent)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _copy_best_checkpoint(source, destination):
+    """Copy a verified best pair atomically, restoring the old pair on failure."""
+    source, destination = Path(source), Path(destination)
+    source_metadata = best_metadata_path(source)
+    destination_metadata = best_metadata_path(destination)
+    previous_metadata = _read_best_metadata(destination) if destination.exists() else None
+    backup = None
+    if destination.exists():
+        import tempfile
+
+        descriptor, backup_name = tempfile.mkstemp(prefix=destination.name + ".backup.",
+                                                  suffix=".tmp", dir=destination.parent)
+        os.close(descriptor)
+        os.unlink(backup_name)
+        backup = Path(backup_name)
+        _atomic_copy(destination, backup)
+    try:
+        _atomic_copy(source, destination)
+        if source_metadata.is_file():
+            _atomic_copy(source_metadata, destination_metadata)
+        elif destination_metadata.exists():
+            destination_metadata.unlink()
+            _fsync_directory(destination.parent)
+    except Exception:
+        if backup is not None:
+            _atomic_copy(backup, destination)
+        elif destination.exists():
+            destination.unlink()
+            _fsync_directory(destination.parent)
+        _restore_best_metadata(destination, previous_metadata)
+        raise
+    finally:
+        if backup is not None and backup.exists():
+            backup.unlink()
+            _fsync_directory(destination.parent)
+
+
+def _synchronize_rank_error(group, device, error):
+    """Make a rank-local publication failure visible before peers continue."""
+    if group is None:
+        if error is not None:
+            raise error
+        return
+    import torch.distributed as dist
+
+    message = None if error is None else f"{type(error).__name__}: {error}"
+    messages = [None] * group.size
+    dist.all_gather_object(messages, message)
+    failure = next((item for item in messages if item), None)
+    if failure is not None:
+        raise RuntimeError(f"Distributed checkpoint operation failed: {failure}")
+
+
 def resolve_checkpoint(path):
     """Return the newest readable checkpoint file, falling back to the rotated copy.
 
@@ -469,6 +575,33 @@ def resolve_checkpoint(path):
 
 
 BEST_CHECKPOINT_FORMAT = 'kai-best-checkpoint-v1'
+
+
+def effective_validation_eval_every(scheduler):
+    """Report the effective legacy-facing cadence for a validation scheduler."""
+    if scheduler.explicit_full_steps == 0 or scheduler.mode == "off":
+        return 0
+    if scheduler.explicit_quick_steps is not None:
+        return scheduler.explicit_quick_steps
+    return "auto"
+
+
+def validation_source_hashes():
+    """Hash every validation module without colliding with trainer basenames."""
+    from .validation import benchmark, benchmark_worker, config as validation_config_module
+    from .validation import datasets as validation_datasets_module
+    from .validation import distributed as validation_distributed_module, engine as validation_engine_module
+    from .validation import executor as validation_executor_module, metrics as validation_metrics_module
+    from .validation import monitoring as validation_monitoring_module, report as validation_report_module
+    from .validation import sampling as validation_sampling_module
+    from .validation import scheduler as validation_scheduler_module, selection as validation_selection_module
+
+    modules = (validation_config_module, validation_datasets_module, validation_distributed_module,
+               validation_executor_module, validation_metrics_module, validation_monitoring_module,
+               validation_report_module, validation_sampling_module, validation_scheduler_module,
+               validation_selection_module, validation_engine_module, benchmark, benchmark_worker)
+    return {f'validation/{Path(module.__file__).name}': prepare_sft.file_hash(Path(module.__file__))
+            for module in modules}
 
 
 def best_metadata_path(path):
@@ -797,7 +930,36 @@ def train(args, stack):
                 raise ValueError('Cannot change Loop width on resume; omit --loop-layers to inherit the checkpoint')
         mtp_config.inherit_resume_depth(args, saved)
         full.restore_lion(args, saved)
+        saved_validation_config = ((saved.get('validation') or {}).get('config'))
+        if saved_validation_config:
+            from .validation import ValidationConfig
+
+            inherited = ValidationConfig.from_mapping(saved_validation_config)
+            if args.validation_config_obj is None:
+                args.validation_config_obj = inherited
+            elif args.validation_config_obj.to_dict() != inherited.to_dict():
+                raise ValueError('--validation-config does not match the checkpoint validation configuration')
+            if getattr(args, 'eval_batch_size', None) is None:
+                args.eval_batch_size = (saved.get('validation') or {}).get('eval_batch_size')
         del saved_state
+    validation_tokens_override = getattr(args, 'validation_tokens', None)
+    if validation_tokens_override is not None:
+        if args.validation_config_obj is None:
+            raise ValueError('--validation-tokens requires --validation-config or a resumable validation checkpoint')
+        from dataclasses import replace
+
+        args.validation_config_obj = replace(
+            args.validation_config_obj,
+            quick=replace(args.validation_config_obj.quick, max_tokens=validation_tokens_override))
+    if args.save_best:
+        if args.eval_every == 0 and args.validation_config_obj is None:
+            raise ValueError('--save-best requires --eval-every > 0 or auto')
+        if args.validation_config_obj is not None:
+            if args.validation_config_obj.selection is None:
+                raise ValueError('--save-best requires validation.selection in --validation-config')
+            if getattr(args, 'best_loss_ema', 0.) != 0:
+                raise ValueError('--best-loss-ema is only supported by legacy validation; '
+                                 'multi-dataset selection uses the raw configured objective')
     args.linear_ce = loss_config.resolve(args, saved)
     optimizer_mix.resolve_training(args, saved)
     if args.stage == 'qat' and not args.init_full:
@@ -910,6 +1072,16 @@ def train(args, stack):
         selection_cap, selection_method = args.validation_windows, 'stratified'
     valid = validation_sampling.select_validation(
         valid, cap=selection_cap, seed=args.seed, kind=kind, method=selection_method)
+    validation_datasets = None
+    if args.validation_config_obj is not None:
+        if args.stage not in ('cpt', 'sft'):
+            raise ValueError('Multi-dataset validation currently supports CPT and SFT')
+        from .validation.datasets import load_datasets
+
+        cache_root = data_cache.location(args)
+        cache_dir = cache_root / 'validation' if cache_root is not None else None
+        validation_datasets = load_datasets(args.validation_config_obj, tokenizer, args.max_length,
+                                            cache_dir=cache_dir)
     splits = {}
     for name, rows in [('train', train), ('validation', valid)]:
         splits[name] = dict(**manifest['files'][name],
@@ -1030,6 +1202,17 @@ def train(args, stack):
             signature['tf32'] = hardware['tf32']
             signature['source_sha256']['precision.py'] = prepare_sft.file_hash(Path(precision.__file__))
     signature.update(full.signature(args))
+    if args.validation_config_obj is not None:
+        signature['validation'] = dict(
+            config=args.validation_config_obj.to_dict(),
+            eval_batch_size=args.eval_batch_size,
+            max_length=args.max_length,
+            datasets={name: dict(fingerprint=dataset.fingerprint,
+                                 source_fingerprint=dataset.source_fingerprint,
+                                 kind=dataset.kind, role=dataset.role, rows=len(dataset),
+                                 supervised_tokens=dataset.supervised_tokens())
+                      for name, dataset in validation_datasets.items()})
+        signature['source_sha256'].update(validation_source_hashes())
     from kai_model import projection
 
     if args.linear_ce:
@@ -1125,6 +1308,26 @@ def train(args, stack):
             type(start_streak) is not int or not 0 <= start_streak <= start_attempt - start):
         raise ValueError('Invalid checkpoint progress cursor')
     wrapper = model if sharded else group.wrap(model, device) if group else None
+    out = args.output
+    validation_engine = None
+    if args.validation_config_obj is not None:
+        from .validation.distributed import ValidationDistribution
+        from .validation.engine import ValidationEngine
+
+        distribution = ValidationDistribution.from_training(
+            group=group, sharded=sharded, parallelism=getattr(args, 'parallelism', None), device=device)
+        validation_state = cursor.get('validation')
+        if validation_state is None and cursor.get('tokens_seen') is not None:
+            validation_state = {'tokens_seen': cursor['tokens_seen']}
+        validation_engine = ValidationEngine(
+            args.validation_config_obj, validation_datasets, model=wrapper or model, pad=pad, device=device,
+            distribution=distribution, output=out, state=validation_state,
+            quick_steps=args.eval_every if isinstance(args.eval_every, int) else None,
+            full_steps=0 if args.eval_every == 0 else None, batch_size=args.eval_batch_size,
+            schedule_explicit=bool(getattr(args, '_eval_every_explicit', False)))
+    effective_eval_every = (effective_validation_eval_every(validation_engine.scheduler)
+                            if validation_engine is not None else args.eval_every)
+    effective_eval_interval = effective_eval_every if isinstance(effective_eval_every, int) else None
     at_stop = start_attempt >= attempt_limit or start >= stop
     from .timebox import finalization_mode
     local_error = None
@@ -1142,19 +1345,46 @@ def train(args, stack):
         finalize_only = bool(modes[0])
     elif local_error:
         raise local_error
-    out = args.output
     monitor = wandb_monitor.Monitor()
+    resume_best_error = None
+    resume_best = validation_engine is not None and validation_engine.best_step is not None and args.resume
     if lead:
         out.mkdir(parents=True)
+        if resume_best:
+            try:
+                source_best = args.resume.parent / 'checkpoint.best.pt'
+                if not source_best.is_file() and not previous_checkpoint(source_best).is_file():
+                    raise ValueError('Checkpoint records a best model but checkpoint.best.pt is missing')
+
+                best_path, best_state, _ = _resolve_best_checkpoint(source_best)
+                expected_loss = (validation_engine.best_result.target.loss
+                                 if validation_engine.best_result is not None
+                                 and validation_engine.best_result.target is not None else None)
+                verify_best_checkpoint(best_path, step=validation_engine.best_step, loss=expected_loss,
+                                       signature=signature, require_optimizer=True)
+                best_extra = best_state.get('extra') or {}
+                if best_extra.get('best_score') != validation_engine.best_score:
+                    raise ValueError('Best checkpoint score does not match validation resume state')
+                destination_best = out / 'checkpoint.best.pt'
+                if best_path.resolve() != destination_best.resolve():
+                    _copy_best_checkpoint(best_path, destination_best)
+            except Exception as error:
+                resume_best_error = error
+    if resume_best:
+        _synchronize_rank_error(group, device, resume_best_error)
+    if lead:
         monitor = wandb_monitor.start(args, out, args.stage, tracking.get('wandb'), stack)
     info = dict(signature=signature, hardware=hardware, start_step=start, stop_step=stop,
                 start_attempt=start_attempt, attempt_limit=attempt_limit, finalize_only=finalize_only,
                 start_consecutive_bad_batches=start_streak, bad_batch_policy=policy,
                 epochs=args.epochs, max_length=args.max_length, manifest=manifest,
-                eval_every=args.eval_every, save_best=args.save_best,
+                eval_every=effective_eval_every, requested_eval_every=args.eval_every,
+                eval_every_interval=effective_eval_interval, save_best=args.save_best,
                 keep_best_previous=getattr(args, 'keep_best_previous', False),
                 best_loss_ema=getattr(args, 'best_loss_ema', 0.),
                 calibration_method=getattr(args, 'calibration_method', 'median'),
+                eval_batch_size=args.eval_batch_size,
+                **({'validation_config': args.validation_config_obj.to_dict()} if validation_engine is not None else {}),
                 **restore_info,
                 versions={name: version(name) for name in ('torch', 'transformers', 'accelerate')})
     if budget:
@@ -1172,6 +1402,7 @@ def train(args, stack):
     streak = start_streak
     last_failure = None
     validation_seconds_total = 0.
+    validation_tokens_this_run = 0
     training_seconds_total = 0.
     checkpoint_seconds_total = 0.
     validation_deferred_total = 0
@@ -1198,6 +1429,9 @@ def train(args, stack):
                  'finalize' if done() and eligible else
                  'no_updates' if done() else 'train')
         extra = dict(cursor, attempt=attempt, consecutive_bad_batches=streak, phase=phase)
+        if validation_engine is not None:
+            extra['validation'] = validation_engine.state_dict()
+            extra['tokens_seen'] = validation_engine.tokens_seen
         started = perf_counter()
         try:
             checkpoint(path, signature, step, model, optimizer, scaler,
@@ -1215,15 +1449,17 @@ def train(args, stack):
             return save_checkpoint(out / 'checkpoint.pt')
         return 0.
 
-    # Best-checkpoint state is local to this output run. A resumed run starts a
-    # fresh metrics stream, so do not advertise a best file that was not copied
-    # from the source run.
-    cursor.pop('best_validation_loss', None)
-    cursor.pop('best_step', None)
-    cursor.pop('best_score', None)
-    best_loss = None
-    best_step = None
-    best_score = None
+    # Legacy best state is local to each output run. The opt-in validation
+    # engine persists its protocol, constraints and score for exact resume.
+    if validation_engine is None:
+        cursor.pop('best_validation_loss', None)
+        cursor.pop('best_step', None)
+        cursor.pop('best_score', None)
+    best_loss = (validation_engine.best_result.target.loss
+                 if validation_engine is not None and validation_engine.best_result is not None
+                 and validation_engine.best_result.target is not None else None)
+    best_step = validation_engine.best_step if validation_engine is not None else None
+    best_score = validation_engine.best_score if validation_engine is not None else None
     smoothed_loss = None
 
     def record_validation_score(validation_loss):
@@ -1234,91 +1470,131 @@ def train(args, stack):
             smoothed_loss, validation_loss, getattr(args, 'best_loss_ema', 0.))
         return smoothed_loss
 
-    def save_best_checkpoint(validation_step, validation_loss, validation_score, *, phase):
+    def save_best_checkpoint(validation_step, validation_loss, validation_score, *, phase,
+                             validation_result=None, selection_mode='min'):
         nonlocal best_loss, best_step, best_score, checkpoint_seconds_estimate, checkpoint_seconds_total
-        if not args.save_best or validation_loss is None or not (lead or sharded):
+        if not args.save_best or validation_loss is None:
             return 0.
-        if best_score is not None and validation_score >= best_score:
+        improved = (best_score is None or
+                    (validation_score > best_score if selection_mode == 'max'
+                     else validation_score < best_score))
+        if best_score is not None and not improved:
             return 0.
         extra = dict(cursor, attempt=attempt, consecutive_bad_batches=streak, phase=phase,
                      best_validation_loss=validation_loss, best_step=validation_step,
                      best_score=validation_score)
+        if validation_engine is not None and validation_result is not None:
+            # A best checkpoint is independently resumable. Persist the engine
+            # state with this candidate promoted before the atomic write; the
+            # in-memory promotion below still happens only after verification.
+            validation_state = validation_engine.state_dict()
+            validation_state.update(best_score=validation_score, best_step=validation_step,
+                                    best_result=validation_result.to_dict())
+            extra.update(validation=validation_state, tokens_seen=validation_engine.tokens_seen)
         path = out / 'checkpoint.best.pt'
-        # Every FSDP2 rank must enter portable_state() collectives, even though
-        # only rank 0 writes and verifies files. Non-leads still advance the
-        # synchronized in-memory best score after participating.
-        if not lead:
-            checkpoint(path, signature, validation_step, model, optimizer, scaler,
-                       extra=extra, wandb=monitor.identity, lead=False, rotate=False)
-            cursor.update(best_validation_loss=validation_loss, best_step=validation_step,
-                          best_score=validation_score)
-            best_loss, best_step, best_score = validation_loss, validation_step, validation_score
-            return 0.
-        metadata_path = best_metadata_path(path)
-        keep_previous = getattr(args, 'keep_best_previous', False)
-        rotated = keep_previous and path.exists()
-        previous_metadata = _read_best_metadata(path) if path.exists() else None
-        previous_identity = _checkpoint_identity(path) if rotated else None
-        rotated_metadata = None
-        if rotated:
-            try:
-                rotated_metadata = _read_best_metadata(previous_checkpoint(path))
-            except ValueError:
-                rotated_metadata = None
+        local_error = None
         best_started = perf_counter()
-        try:
-            # Rotate/remove the old sidecar before replacing its checkpoint.
-            # A crash then leaves either a valid legacy checkpoint or a valid
-            # rotated pair, never new bytes paired with an old checksum.
-            if rotated:
-                _rotate_best_metadata(path)
-            elif metadata_path.exists():
-                metadata_path.unlink()
-                _fsync_directory(out)
-            checkpoint(path, signature, validation_step, model, optimizer, scaler,
-                       extra=extra, wandb=monitor.identity, lead=lead, rotate=keep_previous)
-            _, digest, size = verify_best_checkpoint(
-                path, step=validation_step, loss=validation_loss, phase=phase,
-                signature=signature, require_optimizer=True, check_sidecar=False)
-            write_json(metadata_path, dict(format=BEST_CHECKPOINT_FORMAT, sha256=digest, bytes=size,
-                                           step=validation_step, loss=validation_loss,
-                                           score=validation_score, phase=phase))
-        except Exception:
-            # Never advertise a best score for an unverified write. A failure
-            # before checkpoint() rotates the primary leaves the current best
-            # untouched; restore both sidecars rather than overwriting it with
-            # the stale previous primary. Once the primary rotates, the previous
-            # pair is the last verified state and must be restored as a pair.
-            if rotated:
-                if _checkpoint_identity(path) == previous_identity:
-                    _restore_best_metadata(path, previous_metadata)
-                    _restore_best_metadata(previous_checkpoint(path), rotated_metadata)
-                elif (previous_checkpoint(path).is_file() or best_metadata_path(
-                        previous_checkpoint(path)).is_file()):
-                    _restore_best_previous(path)
-            elif not rotated:
-                if previous_metadata is not None and path.is_file():
+        if lead:
+            metadata_path = best_metadata_path(path)
+            keep_previous = getattr(args, 'keep_best_previous', False)
+            rotated = keep_previous and path.exists()
+            previous_metadata = None
+            previous_identity = None
+            rotated_metadata = None
+            gather_entered = False
+            mutation_started = False
+            try:
+                # Read the old pair before the FSDP2 gather, but defer any error
+                # until after the collective so non-leads cannot be stranded.
+                previous_metadata = _read_best_metadata(path) if path.exists() else None
+                previous_identity = _checkpoint_identity(path) if rotated else None
+                if rotated:
                     try:
-                        _, old_digest, old_size = verify_best_checkpoint(path, check_sidecar=False)
+                        rotated_metadata = _read_best_metadata(previous_checkpoint(path))
                     except ValueError:
-                        pass
-                    else:
-                        if (old_digest == previous_metadata['sha256']
-                                and old_size == previous_metadata['bytes']):
-                            write_json(metadata_path, previous_metadata)
-                if metadata_path.exists() and previous_metadata is None:
+                        rotated_metadata = None
+                # Rotate/remove the old sidecar before replacing its checkpoint.
+                # A crash then leaves either a valid legacy checkpoint or a valid
+                # rotated pair, never new bytes paired with an old checksum.
+                mutation_started = True
+                if rotated:
+                    _rotate_best_metadata(path)
+                elif metadata_path.exists():
                     metadata_path.unlink()
-            raise
-        finally:
-            # Include post-write hashing/loading, sidecar publication and any
-            # rollback in both the timebox estimate and reported overhead.
+                    _fsync_directory(out)
+                gather_entered = True
+                checkpoint(path, signature, validation_step, model, optimizer, scaler,
+                           extra=extra, wandb=monitor.identity, lead=lead, rotate=keep_previous)
+                _, digest, size = verify_best_checkpoint(
+                    path, step=validation_step, loss=validation_loss, phase=phase,
+                    signature=signature, require_optimizer=True, check_sidecar=False)
+                write_json(metadata_path, dict(format=BEST_CHECKPOINT_FORMAT, sha256=digest, bytes=size,
+                                               step=validation_step, loss=validation_loss,
+                                               score=validation_score, phase=phase))
+            except Exception as error:
+                # Never advertise a best score for an unverified write. Restore
+                # the last verified pair before broadcasting the failure.
+                try:
+                    if mutation_started:
+                        if rotated:
+                            if _checkpoint_identity(path) == previous_identity:
+                                _restore_best_metadata(path, previous_metadata)
+                                _restore_best_metadata(previous_checkpoint(path), rotated_metadata)
+                            elif (previous_checkpoint(path).is_file() or best_metadata_path(
+                                    previous_checkpoint(path)).is_file()):
+                                _restore_best_previous(path)
+                        elif not rotated:
+                            if previous_metadata is not None and path.is_file():
+                                try:
+                                    _, old_digest, old_size = verify_best_checkpoint(path, check_sidecar=False)
+                                except ValueError:
+                                    pass
+                                else:
+                                    if (old_digest == previous_metadata['sha256']
+                                            and old_size == previous_metadata['bytes']):
+                                        write_json(metadata_path, previous_metadata)
+                            if metadata_path.exists() and previous_metadata is None:
+                                metadata_path.unlink()
+                except Exception as rollback_error:
+                    error = rollback_error
+                local_error = error
+                if sharded and not gather_entered:
+                    # Preflight failed before rank 0 entered portable_state().
+                    # Join the single gather already waiting on non-lead ranks.
+                    try:
+                        from .fsdp2 import portable_state
+
+                        portable_state(model, optimizer, lead=True)
+                    except Exception as gather_error:
+                        local_error = gather_error
+        elif sharded:
+            # Every FSDP2 rank must enter portable_state() collectives, even though
+            # only rank 0 writes and verifies files. Commit state only after the
+            # rank-0 write has been synchronized as successful.
+            try:
+                checkpoint(path, signature, validation_step, model, optimizer, scaler,
+                           extra=extra, wandb=monitor.identity, lead=False, rotate=False)
+            except Exception as error:
+                local_error = error
+        # DDP non-leads skip file ownership but still wait here. No rank may enter
+        # the next training collective while rank 0 is aborting a failed write.
+        message = _synchronize_rank_error(group, device, local_error)
+        if message is not None:
+            if group is None:
+                raise local_error
+            raise RuntimeError(f"Distributed checkpoint operation failed: {message}")
+        if lead:
+            # Include post-write hashing/loading, sidecar publication, synchronization
+            # and any rollback in both the timebox estimate and reported overhead.
             best_elapsed = perf_counter() - best_started
             checkpoint_seconds_total += best_elapsed
             checkpoint_seconds_estimate = max(checkpoint_seconds_estimate, best_elapsed)
         cursor.update(best_validation_loss=validation_loss, best_step=validation_step,
                       best_score=validation_score)
         best_loss, best_step, best_score = validation_loss, validation_step, validation_score
-        return best_elapsed
+        if validation_engine is not None and validation_result is not None:
+            validation_engine.commit_best(validation_result, validation_score)
+        return best_elapsed if lead else 0.
 
     def best_write_deferred_by_budget():
         if budget is None:
@@ -1402,20 +1678,67 @@ def train(args, stack):
     # Auto scheduling stays pending until three successful updates provide a
     # stable update-time sample. None cannot accidentally satisfy a modulo test.
     eval_every = None if requested_eval_every == 'auto' else requested_eval_every
-    auto_eval_every = requested_eval_every == 'auto'
+    auto_eval_every = requested_eval_every == 'auto' and validation_engine is None
+
+    def run_engine_validation(level, step, *, validation_budget=budget, train_loss=None):
+        if validation_engine is None:
+            return None
+        from .validation.executor import ValidationInterrupted
+
+        try:
+            return validation_engine.run(level, step=step, budget=validation_budget, train_loss=train_loss)
+        except ValidationInterrupted:
+            # The engine never appended history or published a partial result.
+            return None
+
+    def save_engine_best(result, *, phase):
+        if validation_engine is None or result is None or result.level != 'full' or not args.save_best:
+            return 0., False, None
+        decision = validation_engine.selection_decision(result, best_score=best_score)
+        if not decision.eligible or not decision.improved:
+            return 0., False, decision
+        # An improving Full result is the only copy of these weights. Deferring
+        # it while training continues would permanently lose the best model when
+        # a later result is worse, so publish the candidate before the next update.
+        score = decision.score
+        elapsed = save_best_checkpoint(
+            result.step, result.target.loss, score, phase=phase, validation_result=result,
+            selection_mode=validation_engine.config.selection.mode)
+        return elapsed, False, decision
+
     initial_validation_seconds = None
     before = None
     if not finalize_only:
         if pause_if_due():
             return
-        validation_started = perf_counter()
-        before = validate(model, valid, args.batch_size, pad, device, budget=budget,
-                          group=group if sharded else None) if lead or sharded else None
-        validation_elapsed = perf_counter() - validation_started if lead or sharded else None
-        before, initial_validation_seconds = synchronize_validation(before, validation_elapsed)
+        if validation_engine is not None:
+            baseline_level = 'full' if validation_engine.config.baseline_full else 'quick'
+            initial_run = None
+            restored_baseline = validation_engine.baselines.get(baseline_level) if args.resume else None
+            if restored_baseline is not None:
+                before = restored_baseline.target.loss
+                initial_validation_seconds = 0.
+                validation_tokens = restored_baseline.total_tokens
+            else:
+                initial_run = run_engine_validation(baseline_level, start)
+            if initial_run is None and restored_baseline is None:
+                before, initial_validation_seconds = None, None
+            elif initial_run is not None:
+                before = initial_run.result.target.loss
+                initial_validation_seconds = initial_run.result.seconds
+                validation_tokens = initial_run.result.total_tokens
+                validation_tokens_this_run += validation_tokens
+                if lead:
+                    print(initial_run.text, flush=True)
+        else:
+            validation_started = perf_counter()
+            before = validate(model, valid, args.batch_size, pad, device, budget=budget,
+                              group=group if sharded else None) if lead or sharded else None
+            validation_elapsed = perf_counter() - validation_started if lead or sharded else None
+            before, initial_validation_seconds = synchronize_validation(before, validation_elapsed)
+            if initial_validation_seconds is not None:
+                calibration_validation_seconds.append(initial_validation_seconds)
         validation_seconds_total += initial_validation_seconds or 0.
-        if initial_validation_seconds is not None:
-            calibration_validation_seconds.append(initial_validation_seconds)
         if pause_if_due():
             return
         if lead:
@@ -1425,6 +1748,10 @@ def train(args, stack):
                                validation_kind='initial')
             if initial_validation_seconds and initial_validation_seconds > 0:
                 initial_row['validation_tokens_per_second'] = validation_tokens / initial_validation_seconds
+            if validation_engine is not None and initial_run is not None:
+                initial_row['validation_datasets'] = {
+                    name: item.loss for name, item in initial_run.result.datasets.items()}
+                initial_row['validation_level'] = initial_run.result.level
             print(json.dumps(initial_row), flush=True)
             monitor.mark(validation_loss_before=before,
                          validation_seconds_initial=initial_validation_seconds,
@@ -1527,6 +1854,9 @@ def train(args, stack):
                 step += 1
                 streak = 0
                 tokens += n
+                if validation_engine is not None:
+                    validation_engine.advance(n)
+                    validation_engine.observe_update(seconds, n)
                 row = dict(step=step, attempt=attempt, epoch=epoch + 1, loss=loss, grad_norm=norm,
                            skipped_batches_total=attempt-step, consecutive_bad_batches=streak,
                            supervised_tokens=n, seconds=seconds, supervised_tokens_per_second=n / seconds)
@@ -1563,13 +1893,37 @@ def train(args, stack):
                         row['eval_every_interval'] = eval_every
                 periodic_loss = None
                 periodic_seconds = None
-                updates_this_run = step - start
-                schedule_step = updates_this_run if auto_eval_every else step
-                periodic_due = (not done() and isinstance(eval_every, int) and eval_every > 0
-                                and schedule_step % eval_every == 0)
+                periodic_result = None
+                periodic_level = None
                 validation_deferred = False
+                if validation_engine is not None:
+                    average_tokens = validation_engine.scheduler.update_tokens_ema or n
+                    remaining_tokens = max(0, int((stop - step) * average_tokens))
+                    tokens_to_checkpoint = max(0, (args.save_every - step % args.save_every) * int(average_tokens))
+                    full_due = (not done() and validation_engine.due(
+                        'full', step=step, remaining_tokens=remaining_tokens,
+                        tokens_to_checkpoint=tokens_to_checkpoint))
+                    quick_due = (not done() and validation_engine.due(
+                        'quick', step=step, remaining_tokens=remaining_tokens,
+                        tokens_to_checkpoint=tokens_to_checkpoint))
+                    periodic_due = full_due or quick_due
+                    # When both levels are due, serve the one that has waited
+                    # longer. Always choosing Quick starves Full under a fast
+                    # Quick cadence (for example --eval-every 1).
+                    if full_due and quick_due:
+                        periodic_level = ('full' if step - validation_engine.scheduler.last_full_step
+                                          >= step - validation_engine.scheduler.last_quick_step else 'quick')
+                    else:
+                        periodic_level = 'quick' if quick_due else 'full'
+                else:
+                    updates_this_run = step - start
+                    schedule_step = updates_this_run if auto_eval_every else step
+                    periodic_due = (not done() and isinstance(eval_every, int) and eval_every > 0
+                                    and schedule_step % eval_every == 0)
                 if periodic_due:
-                    validation_estimate = max(calibration_validation_seconds or [0.])
+                    validation_estimate = max(
+                        [item.seconds for item in validation_engine.history] if validation_engine is not None
+                        else calibration_validation_seconds or [0.])
                     # This collective is intentionally outside any rank-local loss
                     # branch: every DDP/FSDP2 worker must make the same defer decision.
                     if budget and budget.requested(group, device, estimate=validation_estimate):
@@ -1577,6 +1931,55 @@ def train(args, stack):
                         validation_deferred_total += 1
                         row.update(validation_kind='periodic_deferred',
                                    validation_seconds_estimate=validation_estimate)
+                    elif validation_engine is not None:
+                        full.zero_grad(model, optimizer)
+                        periodic_run = run_engine_validation(periodic_level, step, train_loss=loss)
+                        if periodic_run is None:
+                            row['validation_kind'] = 'periodic_incomplete'
+                        else:
+                            periodic_result = periodic_run.result
+                            periodic_loss = periodic_result.target.loss
+                            periodic_seconds = periodic_result.seconds
+                            validation_tokens = periodic_result.total_tokens
+                            validation_tokens_this_run += validation_tokens
+                            validation_engine.mark(periodic_level, step=step)
+                            row.update(validation_loss=periodic_loss,
+                                       validation_kind='periodic_' + periodic_level,
+                                       validation_level=periodic_level,
+                                       validation_seconds=periodic_seconds,
+                                       validation_tokens=validation_tokens,
+                                       validation_datasets={name: item.loss
+                                                            for name, item in periodic_result.datasets.items()},
+                                       validation_issues=[issue.to_dict() for issue in periodic_run.issues])
+                            if periodic_seconds and periodic_seconds > 0:
+                                row['validation_tokens_per_second'] = validation_tokens / periodic_seconds
+                            validation_seconds_total += periodic_seconds
+                            if lead:
+                                print(periodic_run.text, flush=True)
+                            # A quick run may request an unscheduled full run. The
+                            # quick result remains valid history; only the complete
+                            # full result is eligible for best-checkpoint selection.
+                            if periodic_level == 'quick' and not done() and validation_engine.quick_requests_full():
+                                full_run = run_engine_validation('full', step, train_loss=loss)
+                                if full_run is not None:
+                                    periodic_result = full_run.result
+                                    periodic_loss = full_run.result.target.loss
+                                    periodic_seconds += full_run.result.seconds
+                                    validation_tokens += full_run.result.total_tokens
+                                    validation_tokens_this_run += full_run.result.total_tokens
+                                    validation_engine.mark('full', step=step)
+                                    row.update(validation_loss=periodic_loss,
+                                               validation_kind='periodic_full_triggered',
+                                               validation_level='full',
+                                               validation_seconds=periodic_seconds,
+                                               validation_tokens=validation_tokens,
+                                               validation_datasets={name: item.loss
+                                                                    for name, item in full_run.result.datasets.items()})
+                                    validation_seconds_total += full_run.result.seconds
+                                    if periodic_seconds and periodic_seconds > 0:
+                                        row['validation_tokens_per_second'] = validation_tokens / periodic_seconds
+                                    if lead:
+                                        print(full_run.text, flush=True)
                     else:
                         # Match the gradient-free initial/final validation path. Besides
                         # lowering peak memory, this keeps auto calibration comparable.
@@ -1609,16 +2012,26 @@ def train(args, stack):
                                                calibration_update_seconds=list(calibration_updates),
                                                calibration_validation_seconds=list(calibration_validation_seconds),
                                                eval_every_interval=eval_every)
-                score = record_validation_score(periodic_loss) if periodic_loss is not None else None
                 best_deferred = False
-                if args.save_best and periodic_loss is not None:
-                    best_deferred = best_write_deferred_by_budget()
-                    if best_deferred:
-                        best_checkpoint_deferred = True
-                    row['best_checkpoint_deferred'] = best_deferred
+                best_decision = None
                 best_elapsed = 0.
-                if periodic_loss is not None and not best_deferred:
-                    best_elapsed = save_best_checkpoint(step, periodic_loss, score, phase='train')
+                if validation_engine is not None:
+                    best_elapsed, best_deferred, best_decision = save_engine_best(
+                        periodic_result, phase='train')
+                    if best_decision is not None:
+                        row['best_selection'] = best_decision.reason
+                        row['best_constraint_violations'] = best_decision.violations
+                else:
+                    score = record_validation_score(periodic_loss) if periodic_loss is not None else None
+                    if args.save_best and periodic_loss is not None:
+                        best_deferred = best_write_deferred_by_budget()
+                        if best_deferred:
+                            best_checkpoint_deferred = True
+                        row['best_checkpoint_deferred'] = best_deferred
+                    if periodic_loss is not None and not best_deferred:
+                        best_elapsed = save_best_checkpoint(step, periodic_loss, score, phase='train')
+                if validation_engine is not None:
+                    row['best_checkpoint_deferred'] = best_deferred
                 row['checkpoint_seconds'] = checkpoint_elapsed + best_elapsed
                 row['wall_seconds'] = perf_counter() - t0
                 row['validation_overhead_seconds'] = periodic_seconds or 0.
@@ -1653,18 +2066,67 @@ def train(args, stack):
     # The unpublished terminal checkpoint lets a crash resume finalize without new updates.
     if saved != (step, attempt, 'finalize'):
         save_checkpoint(out / 'checkpoint.pt')
-    validation_started = perf_counter()
-    after = validate(model, valid, args.batch_size, pad, device) if lead or sharded else None
-    validation_elapsed = perf_counter() - validation_started if lead or sharded else None
-    after, final_validation_seconds = synchronize_validation(after, validation_elapsed)
-    validation_seconds_total += final_validation_seconds or 0.
-    final_score = record_validation_score(after)
-    final_best_deferred = bool(args.save_best and after is not None and best_write_deferred_by_budget())
-    if final_best_deferred:
-        best_checkpoint_deferred = True
-    elif after is not None:
-        save_best_checkpoint(step, after, final_score, phase='finalize')
+    final_result = None
+    final_validation_seconds = None
+    after = None
+    if validation_engine is not None:
+        if validation_engine.config.final_full:
+            final_result = validation_engine.result_at('full', step)
+            restored_final = final_result is not None
+            if final_result is None:
+                final_run = run_engine_validation('full', step, validation_budget=None)
+                if final_run is not None:
+                    final_result = final_run.result
+                    validation_tokens_this_run += final_result.total_tokens
+            if final_result is not None:
+                after = final_result.target.loss
+                final_validation_seconds = 0. if restored_final else final_result.seconds
+                validation_tokens = final_result.total_tokens
+                validation_seconds_total += final_validation_seconds
+                validation_engine.mark('full', step=step)
+                if lead and not restored_final:
+                    print(final_run.text, flush=True)
+        final_best_deferred = False
+        if final_result is not None:
+            _, final_best_deferred, final_decision = save_engine_best(final_result, phase='finalize')
+            if final_best_deferred:
+                best_checkpoint_deferred = True
+    else:
+        validation_started = perf_counter()
+        after = validate(model, valid, args.batch_size, pad, device) if lead or sharded else None
+        validation_elapsed = perf_counter() - validation_started if lead or sharded else None
+        after, final_validation_seconds = synchronize_validation(after, validation_elapsed)
+        validation_seconds_total += final_validation_seconds or 0.
+        final_score = record_validation_score(after)
+        final_best_deferred = bool(args.save_best and after is not None and best_write_deferred_by_budget())
+        if final_best_deferred:
+            best_checkpoint_deferred = True
+        elif after is not None:
+            save_best_checkpoint(step, after, final_score, phase='finalize')
     if saved != (step, attempt, 'publish'):
+        save_checkpoint(out / 'checkpoint.pt', published=True)
+    benchmark_status = None
+    benchmark_name = None
+    if validation_engine is not None and validation_engine.config.benchmark is not None \
+            and validation_engine.config.benchmark.run_at_end:
+        from .validation.benchmark import reconcile_final_benchmark
+
+        benchmark_config = validation_engine.config.benchmark
+        benchmark_name = benchmark_config.output_name
+        benchmark_status = reconcile_final_benchmark(
+            benchmark_config, out / 'checkpoint.pt', out / benchmark_name,
+            stored_status=validation_engine.benchmarks.get(benchmark_name),
+            resume=args.resume, device=args.device)
+    if group:
+        # Only rank 0 owns the optional worker/files. Share its serializable
+        # status before the FSDP2 state gather so every rank checkpoints it.
+        import torch.distributed as dist
+
+        shared = [benchmark_status]
+        dist.broadcast_object_list(shared, src=0)
+        benchmark_status = shared[0]
+    if validation_engine is not None and benchmark_name is not None:
+        validation_engine.benchmarks[benchmark_name] = benchmark_status
         save_checkpoint(out / 'checkpoint.pt', published=True)
     if not lead:
         return
@@ -1682,20 +2144,31 @@ def train(args, stack):
             f'(checkpoint step/attempt/streak {checkpoint_step}/{checkpoint_attempt}/{checkpoint_streak}, '
             f'summary step/attempt/streak {step}/{attempt}/{streak})')
     artifact = full.result(out)
+    reported_eval_every = effective_eval_every
+    reported_eval_interval = effective_eval_interval
+    if validation_engine is None:
+        reported_eval_every = requested_eval_every
+        reported_eval_interval = eval_every if isinstance(eval_every, int) else None
     summary = dict(start_step=start, step=step, start_attempt=start_attempt, attempt=attempt,
                    skipped_batches_this_run=(attempt - start_attempt) - (step - start),
                    skipped_batches_total=attempt-step, consecutive_bad_batches=streak,
                    stop_reason='epoch_limit' if attempt >= attempt_limit else 'max_steps',
                    supervised_tokens_this_run=tokens, training_complete=True,
                    **({'finalize_only': True} if finalize_only else {}), **artifact,
-                   eval_every=requested_eval_every,
-                   eval_every_interval=eval_every if isinstance(eval_every, int) else None,
+                   eval_every=reported_eval_every, requested_eval_every=requested_eval_every,
+                   eval_every_interval=reported_eval_interval,
                    validation_loss_before=before, validation_loss_after=after,
                    validation_seconds_initial=initial_validation_seconds,
                    validation_seconds_final=final_validation_seconds,
                    validation_seconds_total=validation_seconds_total,
                    validation_tokens=validation_tokens,
                    validation_deferred_total=validation_deferred_total,
+                   **({'tokens_seen': validation_engine.tokens_seen,
+                      'validation_datasets_after': ({name: item.loss for name, item in final_result.datasets.items()}
+                                                    if final_result is not None else None),
+                      'validation_fingerprint': validation_engine.fingerprint,
+                      'validation_scheduler': validation_engine.scheduler.to_dict()}
+                     if validation_engine is not None else {}),
                    best_checkpoint_deferred=best_checkpoint_deferred,
                    training_seconds_total=training_seconds_total,
                    checkpoint_seconds_total=checkpoint_seconds_total,
@@ -1711,10 +2184,27 @@ def train(args, stack):
     accounted_seconds = training_seconds_total + validation_seconds_total + checkpoint_seconds_total
     summary['validation_overhead_fraction'] = (
         validation_seconds_total / accounted_seconds if accounted_seconds > 0 else 0.)
+    if validation_engine is not None:
+        summary['validation_tokens_per_second'] = (
+            validation_tokens_this_run / validation_seconds_total if validation_seconds_total > 0 else None)
+        summary['validation_peak_bytes'] = max(
+            (item.peak_bytes for item in validation_engine.history), default=0)
     if args.save_best:
         summary.update(best_validation_loss=best_loss, best_step=best_step, best_score=best_score,
                        best_checkpoint='checkpoint.best.pt' if best_step is not None else None)
+    if validation_engine is not None:
+        summary['capability_benchmarks'] = validation_engine.benchmarks
     write_json(out / 'summary.json', summary)
+    if validation_engine is not None:
+        from .validation.monitoring import assess
+        from .validation.report import training_report
+
+        report_result = final_result or validation_engine.latest('full')
+        final_issues = (assess(validation_engine.config, validation_engine.baselines.get('full'), report_result,
+                               history=validation_engine.history, train_loss=loss if 'loss' in locals() else None)
+                        if report_result is not None else [])
+        training_report(out, summary, validation_engine.history,
+                        benchmarks=validation_engine.benchmarks, issues=final_issues)
     monitor.mark(validation_loss_after=after, optimizer_step=step, attempt=attempt,
                  skipped_batches_total=attempt-step, skipped_batches_this_run=summary['skipped_batches_this_run'],
                  validation_seconds_initial=initial_validation_seconds,
@@ -1755,6 +2245,12 @@ def main(argv=None, *, stage=None, prog=None):
         p.set_defaults(stage=stage)
     p.add_argument('--init-full', type=Path, help='previous full run directory, with checkpoint.pt + run/summary')
     p.add_argument('--validation-windows', type=int, default=128, help='maximum validation rows selected by supervised-length quartiles')
+    p.add_argument('--validation-config', type=Path,
+                   help='YAML multi-dataset validation config; omitted keeps legacy validation behavior')
+    p.add_argument('--validation-tokens', type=parse_positive_int,
+                   help='hard supervised-token cap for quick validation (overrides YAML)')
+    p.add_argument('--eval-batch-size', type=parse_eval_batch_size, default=None, metavar='N|auto',
+                   help='validation batch size independent of training; auto probes a safe value (default: YAML setting)')
     add_split(p, directory_only=stage is not None)
     add_runtime(p)
     from . import mp_pipeline
@@ -1793,7 +2289,7 @@ def main(argv=None, *, stage=None, prog=None):
                           ('batch-size', 1), ('gradient-accumulation', 16),
                           ('save-every', 50)]:
         p.add_argument('--' + name, type=int, default=default)
-    p.add_argument('--eval-every', type=parse_eval_every, default='auto', metavar='N|auto',
+    p.add_argument('--eval-every', type=parse_eval_every, default=None, metavar='N|auto',
                    help='validate after every N successful optimizer updates; auto budgets periodic '
                         'validation at about 5%% of update time (default: auto); 0 disables periodic validation')
     p.add_argument('--calibration-method', choices=('median', 'ema'), default='median',
@@ -1818,8 +2314,28 @@ def main(argv=None, *, stage=None, prog=None):
     p.add_argument('--max-bad-batch-ratio', type=float,
                    help='maximum cumulative skipped fraction (default: 0.05; first 20 attempts use a grace denominator)')
     args = p.parse_args(argv)
+    args._eval_every_explicit = args.eval_every is not None
+    if args.eval_every is None:
+        args.eval_every = 'auto'
     if args.validation_windows < 1:
         p.error('--validation-windows must be positive')
+    if args.validation_tokens is not None and args.validation_config is None and not args.resume:
+        p.error('--validation-tokens requires --validation-config or a resumable validation checkpoint')
+    if args.validation_config is not None:
+        from .validation import load_validation_config
+
+        try:
+            args.validation_config_obj = load_validation_config(args.validation_config)
+        except (OSError, ValueError) as error:
+            p.error(str(error))
+        if args.validation_tokens is not None:
+            from dataclasses import replace
+
+            args.validation_config_obj = replace(
+                args.validation_config_obj,
+                quick=replace(args.validation_config_obj.quick, max_tokens=args.validation_tokens))
+    else:
+        args.validation_config_obj = None
     limits = (args.max_consecutive_bad_batches, args.max_bad_batch_ratio)
     if any(value is not None for value in limits) and not args.skip_bad_batch:
         p.error('bad batch limits require --skip-bad-batch')
@@ -1827,12 +2343,17 @@ def main(argv=None, *, stage=None, prog=None):
         p.error('--max-consecutive-bad-batches must be positive')
     if args.max_bad_batch_ratio is not None and not 0 < args.max_bad_batch_ratio <= 1:
         p.error('--max-bad-batch-ratio must be in (0, 1]')
-    if args.save_best and args.eval_every == 0:
+    if args.save_best and args.eval_every == 0 and args.validation_config_obj is None and not args.resume:
         p.error('--save-best requires --eval-every > 0 or auto')
+    if args.save_best and args.validation_config_obj is not None and args.validation_config_obj.selection is None:
+        p.error('--save-best requires validation.selection in --validation-config')
     if not math.isfinite(args.best_loss_ema) or not 0 <= args.best_loss_ema <= 1:
         p.error('--best-loss-ema must be in [0, 1]')
     if args.best_loss_ema and not args.save_best:
         p.error('--best-loss-ema requires --save-best')
+    if args.best_loss_ema and args.validation_config_obj is not None:
+        p.error('--best-loss-ema is only supported by legacy validation; '
+                'multi-dataset selection uses the raw configured objective')
     if args.keep_best_previous and not args.save_best:
         p.error('--keep-best-previous requires --save-best')
     if args.restore_best is not None:

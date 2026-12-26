@@ -36,6 +36,15 @@ class BestCheckpointCLITests(unittest.TestCase):
         self.assert_parser_error(['--best-loss-ema', '-0.1', '--save-best', '--dry-run'],
                                  '--best-loss-ema must be in [0, 1]')
 
+    def test_best_loss_ema_is_rejected_for_multi_dataset_selection(self):
+        with TemporaryDirectory() as temporary:
+            config = Path(temporary) / 'validation.yaml'
+            config.write_text('datasets:\n  - name: target\n    path: target.jsonl\n    role: target\n',
+                              encoding='utf-8')
+            self.assert_parser_error(
+                ['--save-best', '--best-loss-ema', '0.5', '--validation-config', str(config), '--dry-run'],
+                '--best-loss-ema is only supported by legacy validation')
+
     def test_restore_best_cannot_replace_resume_or_parent_initialization(self):
         self.assert_parser_error(['--restore-best', 'best.pt', '--resume', 'resume.pt', '--dry-run'],
                                  '--restore-best cannot be combined with --resume or --init-full')

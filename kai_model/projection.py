@@ -68,6 +68,10 @@ def linear_ce(head, hidden, labels, policy, lengths=None, *, multiple_heads=Fals
 
 
 def _forward(base, *args, kai_labels=None, kai_lengths=None, **kwargs):
+    if kwargs.pop('_kai_full_logits', False):
+        if kai_labels is not None:
+            raise ValueError('Full-logit validation cannot also request compact CE labels')
+        return base._kai_original_forward(*args, **kwargs)
     if kai_labels is None:
         return base._kai_original_forward(*args, **kwargs)
     if args or kwargs.get('use_cache') is not False:

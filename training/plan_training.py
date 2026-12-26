@@ -500,6 +500,12 @@ def command(args, revision, layout, count, original_visibility):
         value = getattr(args, name, default)
         if value != default:
             flags.extend(('--' + name.replace('_', '-'), str(value)))
+    if getattr(args, 'validation_config', None) is not None:
+        flags.extend(('--validation-config', str(args.validation_config)))
+    if getattr(args, 'validation_tokens', None) is not None:
+        flags.extend(('--validation-tokens', str(args.validation_tokens)))
+    if getattr(args, 'eval_batch_size', None) is not None:
+        flags.extend(('--eval-batch-size', str(args.eval_batch_size)))
     if getattr(args, 'wsd', False):
         flags.append('--wsd')
     elif getattr(args, 'warmup', False):
@@ -1056,6 +1062,14 @@ def main(argv=None):
                         help='trial and training microbatches per update; omit for a short trial and the train default')
     parser.add_argument('--seed', type=int, default=plan_eta.TRAIN_SEED, metavar='N',
                         help='training shuffle seed (default: 42)')
+    from .train import parse_eval_batch_size, parse_positive_int
+
+    parser.add_argument('--validation-config', type=Path, metavar='PATH',
+                        help='YAML multi-dataset validation config to forward to kai train')
+    parser.add_argument('--validation-tokens', type=parse_positive_int, metavar='N',
+                        help='hard supervised-token cap for Quick validation')
+    parser.add_argument('--eval-batch-size', type=parse_eval_batch_size, default=None, metavar='N|auto',
+                        help='validation-only batch size; auto probes a safe complete batch')
     parser.add_argument('--output', metavar='DIR',
                         help='exact output path, must not exist; omit for first free runs/<stage>-01, -02, etc.')
     parser.add_argument('--no-benchmark', action='store_true',
@@ -1069,6 +1083,8 @@ def main(argv=None):
     display.add_argument('--details', action='store_true', help='show per-GPU estimates and notes after the summary')
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
+    if args.validation_tokens is not None and args.validation_config is None:
+        parser.error('--validation-tokens requires --validation-config')
     check_loop_layers(parser, args)
     check_compile_workers(parser, args)
     wsd.check_args(parser, args)

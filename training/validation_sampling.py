@@ -153,14 +153,150 @@ class ValidationSelection(Sequence):
                 'strata_allocations': list(self._spec['strata_allocations'])}
 
 
-def select_validation(rows, *, cap, seed, kind, method='stratified'):
+def _token_allocations(groups, targets, budget, seed, kind):
+    """Proportional supervised-token quotas with deterministic largest remainders."""
+    masses = [sum(targets[index] for index in group) for group in groups]
+    count = sum(masses)
+    if not count or budget >= count:
+        return list(masses)
+    quotas = [divmod(budget * mass, count) for mass in masses]
+    allocation = [quota for quota, _ in quotas]
+    remainders = [remainder for _, remainder in quotas]
+    ranked = sorted((stratum for stratum in range(STRATA) if remainders[stratum]),
+                    key=lambda value: (-remainders[value],
+                                       _order_digest(seed, kind, 'token-stratum', value), value))
+    for stratum in ranked[:budget - sum(allocation)]:
+        allocation[stratum] += 1
+    return allocation
+
+
+def select_validation_tokens(rows, *, max_tokens, seed, kind, method='stratified', cap=None):
+    """Select a deterministic stratified view capped by supervised target tokens.
+
+    ``max_tokens`` is a hard ceiling: an over-budget row is skipped rather than
+    truncated.  Initial quotas preserve each length quartile's token mass; a
+    second deterministic pass uses otherwise unused budget without changing the
+    selected row order.  ``cap`` optionally applies the legacy row limit too.
+    """
+    if isinstance(max_tokens, bool):
+        raise TypeError('max_tokens must be a non-negative integer')
+    try:
+        max_tokens = operator.index(max_tokens)
+    except TypeError:
+        raise TypeError('max_tokens must be a non-negative integer') from None
+    if max_tokens < 0:
+        raise ValueError('max_tokens must be a non-negative integer')
+    if cap is not None:
+        if isinstance(cap, bool):
+            raise TypeError('cap must be a non-negative integer')
+        try:
+            cap = operator.index(cap)
+        except TypeError:
+            raise TypeError('cap must be a non-negative integer') from None
+        if cap < 0:
+            raise ValueError('cap must be a non-negative integer')
+    if isinstance(seed, bool) or not isinstance(seed, (int, str)):
+        raise TypeError('seed must be an integer or string')
+    if not isinstance(kind, str) or not kind:
+        raise ValueError('kind must be a non-empty string')
+    if method not in METHODS:
+        raise ValueError(f'method must be one of {", ".join(METHODS)}')
+    targets, fallback_totals = _length_metadata(rows)
+    groups = _quartiles(targets)
+    row_cap = len(rows) if cap is None else min(cap, len(rows))
+    ranked_groups = []
+    for stratum, group in enumerate(groups):
+        ranked = sorted(group, key=lambda index: (
+            _order_digest(seed, kind, 'row', stratum, index, targets[index]), index))
+        ranked_groups.append(ranked)
+
+    if method == 'prefix':
+        candidates = list(range(row_cap))
+        allocations = [0] * STRATA
+        stratum_of = [0] * len(rows)
+        for stratum, group in enumerate(groups):
+            for index in group:
+                stratum_of[index] = stratum
+        for index in candidates:
+            allocations[stratum_of[index]] += 1
+        token_allocations = [max_tokens] * STRATA
+    else:
+        row_allocations = (_allocate(groups, row_cap, seed, kind) if row_cap < len(rows)
+                           else [len(group) for group in groups])
+        allocations = row_allocations
+        candidates = []
+        for ranked, allocation in zip(ranked_groups, row_allocations, strict=True):
+            candidates.extend(ranked[:allocation])
+        candidate_set = set(candidates)
+        token_allocations = _token_allocations(
+            [tuple(index for index in group if index in candidate_set) for group in groups],
+            targets, max_tokens, seed, kind)
+
+    chosen = set()
+    remaining = max_tokens
+    if method == 'prefix':
+        for index in candidates:
+            if targets[index] <= remaining:
+                chosen.add(index)
+                remaining -= targets[index]
+    else:
+        # When the budget can afford one row from every represented quartile,
+        # reserve the cheapest row in each first. Proportional token quotas alone
+        # can otherwise assign the longest stratum less than its shortest row and
+        # silently drop that entire length range.
+        reserved = {}
+        for stratum, (ranked, allocation) in enumerate(zip(ranked_groups, row_allocations, strict=True)):
+            eligible = ranked[:allocation]
+            if eligible:
+                index = min(eligible, key=lambda value: (
+                    targets[value], _order_digest(seed, kind, 'token-reserve', value, targets[value]), value))
+                reserved[stratum] = index
+        if sum(targets[index] for index in reserved.values()) <= max_tokens:
+            chosen.update(reserved.values())
+            remaining -= sum(targets[index] for index in reserved.values())
+        for stratum, (ranked, row_allocation, token_allocation) in enumerate(zip(
+                ranked_groups, row_allocations, token_allocations, strict=True)):
+            local_remaining = (max(0, token_allocation - targets[reserved[stratum]])
+                               if stratum in reserved and reserved[stratum] in chosen else token_allocation)
+            for index in ranked[:row_allocation]:
+                if index in chosen or targets[index] > local_remaining or targets[index] > remaining:
+                    continue
+                chosen.add(index)
+                local_remaining -= targets[index]
+                remaining -= targets[index]
+        # Fill unused quota without violating the original row allocations.
+        allowed = set(candidates)
+        for index in sorted(allowed - chosen, key=lambda value: (
+                _order_digest(seed, kind, 'token-fill', value, targets[value]), value)):
+            if targets[index] <= remaining:
+                chosen.add(index)
+                remaining -= targets[index]
+    indices = tuple(sorted(chosen))
+    totals = _total_lengths(rows, indices, fallback_totals) if indices else ()
+    digest = sha256(_canonical(list(indices))).hexdigest()
+    spec = dict(algorithm=ALGORITHM if method == 'stratified' else PREFIX_ALGORITHM,
+                version=VERSION, method=method, cap=cap, max_tokens=max_tokens, seed=seed, kind=kind,
+                strata=STRATA, row_count=len(rows), selected_count=len(indices),
+                strata_counts=[len(group) for group in groups],
+                strata_allocations=allocations, selected_digest=digest,
+                selected_supervised_tokens=sum(targets[index] for index in indices))
+    return ValidationSelection(rows, indices, targets, totals, spec)
+
+
+def select_validation(rows, *, cap=None, seed, kind, method='stratified', max_tokens=None):
     """Select at most ``cap`` validation rows without truncating the source reader.
 
     Selection is stratified by supervised-target-length rank quartiles. Each
     stratum is ordered by SHA-256, receives its exact proportional quota by
     largest remainder, and the final view is restored to original row order.
     ``method='prefix'`` preserves the legacy first-N view for exact resume.
+    ``max_tokens`` adds a hard supervised-token ceiling using the same strata.
     """
+    if max_tokens is not None:
+        return select_validation_tokens(rows, max_tokens=max_tokens, cap=cap, seed=seed,
+                                        kind=kind, method=method)
+    if cap is None:
+        raise TypeError('cap must be a non-negative integer')
     if isinstance(cap, bool):
         raise TypeError('cap must be a non-negative integer')
     try:

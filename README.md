@@ -112,6 +112,7 @@ Shared options:
 | `--model MODEL` | Select the base model or local weights |
 | `--max-length N` | Token limit for each CPT window or SFT conversation |
 | `--validation-windows N` | Maximum deterministic, length-stratified validation rows (default: 128) |
+| `--validation-config PATH` | Opt into [multi-level, multi-dataset validation](docs/validation.md) from YAML |
 | `--batch-size N` | Examples processed at once per GPU |
 | `--gradient-accumulation N` | Accumulate multiple batches before each optimizer update |
 | `--optimizer NAME` | For example `adafactor`, `adamw`, `muon`, `lion`, or `mix` |

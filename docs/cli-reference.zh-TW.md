@@ -85,10 +85,13 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--max-bad-batch-ratio R` | `0.05` | 若包含本次的累積跳過數超過 R × max(20, 含本次的總嘗試次數)，即停止；須搭配 `--skip-bad-batch`，R 介於 (0, 1]。 |
 | `--save-every` | 每 `50` 次權重更新 | `--save-every 100` 改為每 100 次更新存一次。訓練結束仍會存。 |
 | `--validation-windows N` | `128` | CPT、SFT 與 QAT 的最多驗證列數。新訓練依監督目標長度分四位群，以 SHA-256 排序並按最大餘數法配置比例，最後恢復原始順序分批。上限、seed、分層、所選列 ID 摘要與所選監督 token 數都會進入續跑簽章。舊 CPT 續跑保留原本前綴；舊 SFT 續跑保留完整切分。 |
-| `--eval-every N` / `--eval-every auto` | `auto` | `auto` 量測初始驗證與前三次成功權重更新，以 `median`（或 `ema`）聚合，再選出讓週期性驗證時間約佔訓練更新時間 `5%` 的間隔（最小為 1）。第一次週期性驗證完成後會重新校準一次。間隔從本次輸出的成功更新開始計算；若大於剩餘訓練，只會做初始與最終驗證。`--eval-every 100` 每 100 次更新驗證一次；`--eval-every 0` 關閉週期性驗證。開始與結束仍會驗證。校準輸入與算出的間隔會記錄在 metrics、`run.json` 和 `summary.json`；週期性驗證列包含 `validation_loss`、時間、額外開銷與 `validation_kind="periodic"`。 |
+| `--validation-config PATH` | 未設定（舊版驗證） | 用 YAML 啟用[多層級、多資料集驗證](validation.zh-TW.md)。資料集路徑以 YAML 所在目錄為基準；Quick 預設週期性成本上限 3%，Full 為 2%。 |
+| `--validation-tokens N` | YAML 的 Quick 設定 | Quick 驗證的監督 token 硬上限。須搭配 `--validation-config` 或可續跑的驗證 checkpoint。超過剩餘預算的整列會跳過。 |
+| `--eval-batch-size N\|auto` | YAML 設定 | 驗證專用 batch size，與訓練獨立。`auto` 會探測實際轉換後的完整批次，遇到 OOM 退回 1。有效值會寫入 checkpoint 供續跑沿用。 |
+| `--eval-every N` / `--eval-every auto` | `auto` | `auto` 量測初始驗證與前三次成功權重更新，以 `median`（或 `ema`）聚合，再選出讓週期性驗證時間約佔訓練更新時間 `5%` 的間隔（最小為 1）。第一次週期性驗證完成後會重新校準一次。間隔從本次輸出的成功更新開始計算；若大於剩餘訓練，只會做初始與最終驗證。`--eval-every 100` 每 100 次更新驗證一次；`--eval-every 0` 關閉週期性驗證。開始與結束仍會驗證。校準輸入與算出的間隔會記錄在 metrics、`run.json` 和 `summary.json`；週期性驗證列包含 `validation_loss`、時間、額外開銷與 `validation_kind="periodic"`。搭配驗證 YAML 時，`auto` 使用設定的 Quick／Full 預算；`0` 關閉兩個週期性層級。續跑省略時沿用已存政策。 |
 | `--calibration-method {median,ema}` | `median` | 自動校準的聚合方式。`ema` 使用固定 `0.5` 平滑係數；兩種方法都會等三次成功更新後才計算。 |
-| `--save-best` | 關閉 | `--save-best` 在選用的驗證分數改善時，寫入經寫入後核對的 `checkpoint.best.pt` 與原子式 `checkpoint.best.json` 校驗旁檔。須搭配 `--eval-every > 0` 或 `auto`；`summary.json` 記錄原始 `best_validation_loss`／`best_step` 與選用分數 `best_score`。最佳狀態只屬於本次輸出目錄。 |
-| `--best-loss-ema ALPHA` | `0` | 搭配 `--save-best`，以驗證 loss 的 EMA 選 checkpoint。`0` 使用原始 loss，`1` 等同原始 loss；中間值只平滑挑選分數。最佳原始 loss 與步數仍以實際值為準。須搭配 `--save-best`。 |
+| `--save-best` | 關閉 | `--save-best` 在選用的驗證分數改善時，寫入經寫入後核對的 `checkpoint.best.pt` 與原子式 `checkpoint.best.json` 校驗旁檔。須搭配 `--eval-every > 0` 或 `auto`；`summary.json` 記錄原始 `best_validation_loss`／`best_step` 與選用分數 `best_score`。最佳狀態只屬於本次輸出目錄。搭配驗證 YAML 時，只有完整、有限且可比較的 Full 結果符合資格，且必須有 `validation.selection`。 |
+| `--best-loss-ema ALPHA` | `0` | 搭配 `--save-best`，以驗證 loss 的 EMA 選 checkpoint。`0` 使用原始 loss，`1` 等同原始 loss；中間值只平滑挑選分數。最佳原始 loss 與步數仍以實際值為準。須搭配 `--save-best`。只適用舊版；多資料集挑選使用 YAML 設定的原始目標分數。 |
 | `--keep-best-previous` | 關閉 | 搭配 `--save-best`，把被替換的最佳 checkpoint 與旁檔輪轉為 `checkpoint.best.prev.pt`／`.json`。主檔損壞時可回退到前一份已核對的最佳結果。 |
 | `--restore-best PATH` | 未設定 | 從最佳權重開始新訓練，重設優化器、scaler 和資料游標。PLE 模型需加 `--ple` 並沿用原模型與架構。省略 `--ple-groups` 即沿用原群組。訓練器會還原並核對原始詞組索引，混合優化器使用已訓練 PLE 的學習率。實際載入的檔案、SHA-256 和步數記在 `run.json`。不可與 `--resume`、`--init-full` 或 `--dry-run` 同用。 |
 | `--loop` | 關閉（Dense） | 開啟 Loop Transformer。 |
@@ -148,6 +151,18 @@ python -m unittest -v tests.test_linear_ce
 - 若 CPT 設為 2,048 tokens、每卡 1 筆、累積 16 批，視窗填滿時每張卡約處理 32K tokens／更新；以 `metrics.jsonl` 的實際數量為準。
 - [備份與續跑](time-limits.zh-TW.md#重試或續跑)說明同階段續跑、資料指紋與 Hugging Face 備份。切換到 SFT 則用 [`--init-full`](training-stages.zh-TW.md#sft)，不是 `--resume`。
 - 若要記錄曲線，見 [Weights & Biases](wandb.zh-TW.md)；測試本機環境則見 [GPU 安裝指南](environment.zh-TW.md)。
+
+## 獨立多資料集評估
+
+`./kai evaluate` 可對已存 KAI checkpoint 執行 Quick 或 Full 驗證，不建立 optimizer：
+
+```sh
+./kai evaluate --checkpoint runs/cpt-01/checkpoint.best.pt \
+  --validation-config configs/validation.yaml --mode full \
+  --output reports/cpt-01-full --device cuda
+```
+
+`--mode quick|full` 與 `--validation-config` 為必填。`--batch-size N|auto` 控制驗證批次，`--max-length N` 覆蓋 checkpoint 的 tokenize 長度，`--benchmark` 執行 YAML 的 capability benchmark。格式、指標、挑選、報告與續跑行為見[多資料集驗證](validation.zh-TW.md)。
 
 ## 評估與人工發版
 

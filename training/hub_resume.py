@@ -123,6 +123,9 @@ def _defaults(path, stage, argv):
         cap = sampling.get('cap') if isinstance(sampling, dict) else valid.get('used_windows')
         if cap is not None:
             set_if_omitted('--validation-windows', cap)
+        validation = sig.get('validation') or {}
+        if isinstance(validation, dict) and validation.get('eval_batch_size') is not None:
+            set_if_omitted('--eval-batch-size', validation['eval_batch_size'])
     if sig.get('distribution') == 'fsdp2':
         if not (_has(argv, '--fsdp2') or _has(argv, '--parallelism')):
             extra.extend(('--parallelism', 'fsdp2'))

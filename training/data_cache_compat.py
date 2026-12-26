@@ -841,11 +841,37 @@ def before_rebase_upstream_parent(current):
     return _before_source_change(current, REBASE_UPSTREAM_PARENT)
 
 
+# The opt-in multi-dataset validation engine does not alter legacy optimizer
+# updates or data order. Bridge only the exact reviewed legacy trainer/sampler
+# pair; checkpoints that actually used validation.config must match exactly.
+MULTI_DATASET_VALIDATION = {
+    'train.py': ('885795f0601ddd7d0f4e392020b1cca55a356f69296836c2a1f44f711ba32428',
+                 '84292637ac6f9184b076b02f72437917b4f37ccee28754a2074e272cb9189556'),
+    'validation_sampling.py': ('9f8054058caecd87ed154ce798e412963634ee5b366007211280414d91170c7d',
+                               '4ad7133a684ae561ab86a6defc3538f8c5a9fdb2acb2c717b6fff6b8afa9ab1d'),
+    'projection.py': ('c783807cdd4e43e312339c58828f75bdd24e036cb8f4b2fd9e63994914c7b621',
+                      '3e6843ef80b11ab197c701aaf47470b79b0863f74312bb5e8f29acb967713570'),
+}
+
+
+def before_multi_dataset_validation(current):
+    sources = current.get('source_sha256', {})
+    if ('validation' in current or current.get('stage') not in ('cpt', 'sft', 'qat')
+            or any(sources.get(name) != pair[1] for name, pair in MULTI_DATASET_VALIDATION.items())):
+        return None
+    return dict(current, source_sha256={
+        **sources, **{name: pair[0] for name, pair in MULTI_DATASET_VALIDATION.items()}})
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    prior = before_multi_dataset_validation(current)
+    if prior is not None and (previous == prior or resume_matches(previous, prior)
+                              or pre_cpt_tokens_match(previous, prior)):
+        return True
     prior = _before_source_change(current, GDN_WARMUP)
     if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
         return True
