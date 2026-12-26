@@ -52,6 +52,34 @@ def summary(row, reference):
     return text
 
 
+def print_results(runs):
+    """Show every case together after the individual worker logs."""
+    devices = sorted({key for row in runs for key in row.get('peak_allocated_bytes_by_device', {})})
+    header = ['Length', 'CE', *devices, 'tok/s', 'vs std', 'First loss', 'Loss delta']
+    rows = [header]
+    reference = None
+    for run in runs:
+        ok = run['status'] == 'ok'
+        if run['case'] == 'standard':
+            reference = run if ok else None
+        cells = [str(run['max_length']), run['case']]
+        if not ok:
+            rows.append(cells + ['-'] * len(devices) + [run['status'].upper(), '-', '-', '-'])
+            continue
+        peaks = run['peak_allocated_bytes_by_device']
+        cells.extend(f'{peaks[gpu] / 2**30:.2f}' if gpu in peaks else '-' for gpu in devices)
+        rate, loss = run['effective_tokens_per_second'], run['initial_loss']
+        speed = delta = '-'
+        if reference is not None and run is not reference:
+            speed = f"{rate / reference['effective_tokens_per_second'] - 1:+.1%}"
+            delta = f"{loss - reference['initial_loss']:+.3g}"
+        rows.append(cells + [f'{rate:.1f}', speed, f'{loss:.6f}', delta])
+    widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
+    print('\nCE results' + (' (peak GPU memory in GiB)' if devices else ''))
+    for row in rows:
+        print('  '.join(cell.rjust(width) for cell, width in zip(row, widths, strict=True)), flush=True)
+
+
 def configure(parser, args):
     # A sweep uses the same training settings for every case, including standard.
     if any(value for key, value in vars(args).items()
@@ -67,16 +95,19 @@ def configure(parser, args):
     args.parallelism = args.parallelism or ('mp' if args.device == 'cuda' else 'single')
     args.gradient_accumulation = args.gradient_accumulation or 1
     args.mixed_precision = args.mixed_precision or 'off'
-    args.json = args.json or Path('ce.json')
 
 
 def sweep(args):
     revision = benchmark_revision(args.model, args.revision or qwen.REVISIONS.get(args.model))
-    args.json.parent.mkdir(parents=True, exist_ok=True)
+    if args.json:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
     report = dict(model=args.model, revision=revision, mixed_precision=args.mixed_precision,
                   stage=args.stage, optimizer=args.optimizer, parallelism=args.parallelism, seed=args.seed,
                   batch_size=args.batch_size, accumulation=args.gradient_accumulation,
                   warmup=args.warmup, repeats=args.repeats, runs=[])
+    precision = 'FP32' if args.mixed_precision == 'off' else args.mixed_precision.upper()
+    print(f'{args.model} | {args.stage.upper()} | {args.parallelism} | {precision} | {args.optimizer} | '
+          f'batch {args.batch_size} × {args.gradient_accumulation} accumulation', flush=True)
     for length in args.lengths:
         reference = None
         for chunk in [None, *args.chunks]:
@@ -89,15 +120,18 @@ def sweep(args):
             options.revision = revision
             row = dict(max_length=length, case=name, **isolated(options))
             report['runs'].append(row)
-            tmp = args.json.with_suffix(args.json.suffix + '.tmp')
-            tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n', encoding='utf-8')
-            tmp.replace(args.json)
+            if args.json:
+                tmp = args.json.with_suffix(args.json.suffix + '.tmp')
+                tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+                tmp.replace(args.json)
             print(summary(row, reference), flush=True)
             if chunk is None:
                 reference = row
-    print(f'\nSaved {args.json}', flush=True)
+    print_results(report['runs'])
+    if args.json:
+        print(f'\nSaved {args.json}', flush=True)
     if not any(r['status'] == 'ok' and r['case'] != 'standard' for r in report['runs']):
-        raise SystemExit('No chunked trial succeeded. Check the report before retrying.')
+        raise SystemExit('No chunked trial succeeded. Check the errors above before retrying.')
     return report
 
 

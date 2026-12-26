@@ -1,5 +1,5 @@
 """Numerical and integration gates for full-vocabulary projection backends."""
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 from importlib.util import find_spec
 import argparse
 import io
@@ -269,6 +269,30 @@ class IsolatedBenchmarkTests(unittest.TestCase):
             self.assertTrue(all(call.args[0].parallelism == 'mp' for call in worker.call_args_list))
             self.assertTrue(all(call.args[0].revision == report['revision'] for call in worker.call_args_list))
             self.assertIn('loss delta +0', out.getvalue())
+
+    def test_terminal_sweep_preserves_existing_files_and_compares_within_length(self):
+        from evaluation import bench_ce
+        from training import cli
+
+        base = dict(status='ok', peak_allocated_bytes_by_device={'cuda:0': 3 * 2**30, 'cuda:1': 2**30},
+                    initial_loss=9.5, effective_tokens_per_second=100)
+        candidate = dict(base, effective_tokens_per_second=120, initial_loss=9.5001)
+        trials = [base, candidate, dict(status='oom', reason='CUDA out of memory'), candidate]
+        with TemporaryDirectory() as folder, chdir(folder), redirect_stdout(io.StringIO()) as out:
+            Path('ce.json').write_text('keep')
+            with patch.object(bench_ce, 'isolated', side_effect=trials):
+                cli.main(['bench-train', '--model', 'Qwen/Qwen3.5-0.8B', '--lengths', '1024', '2048',
+                          '--chunks', '128'])
+            self.assertEqual(Path('ce.json').read_text(), 'keep')
+            self.assertNotIn('Saved', out.getvalue())
+            table = out.getvalue().split('CE results')[-1]
+            self.assertIn('cuda:0', table)
+            self.assertIn('cuda:1', table)
+            self.assertIn('OOM', table)
+            self.assertEqual(table.count('+20.0%'), 1)
+            self.assertEqual(table.count('+0.0001'), 1)
+            self.assertEqual(table.splitlines()[-1].split(), [
+                '2048', 'chunked/128', '3.00', '1.00', '120.0', '-', '9.500100', '-'])
 
     def test_sweep_rejects_ambiguous_flags_before_loading(self):
         from training import cli

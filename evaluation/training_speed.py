@@ -51,12 +51,12 @@ def parser():
     lengths.add_argument('--lengths', type=positive, nargs='+', metavar='N',
                          help='sweep standard vs chunked CE at each length (default chunk: 256)')
     p.add_argument('--chunks', type=positive, nargs='+', metavar='N',
-                   help='sweep CE chunk sizes against standard (default lengths: 1024 2048, FP32, output: ce.json)')
+                   help='sweep CE chunk sizes against standard (default lengths: 1024 2048, FP32)')
     p.add_argument('--warmup', type=positive, default=2)
     p.add_argument('--repeats', type=positive, default=5)
     p.add_argument('--seed', type=nonnegative, default=42)
     p.add_argument('--cpu-threads', type=positive)
-    p.add_argument('--json', type=Path, metavar='FILE')
+    p.add_argument('--json', type=Path, metavar='FILE', help='also save results to a JSON file')
     from training.arguments import add_attention_options
     add_attention_options(p)
     return p

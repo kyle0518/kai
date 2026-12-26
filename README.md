@@ -453,7 +453,7 @@ Compare standard projection with several [CE chunk sizes](docs/cli-reference.md#
 
 ```bash
 ./kai bench-train --model Qwen/Qwen3.5-0.8B --parallelism mp \
-  --lengths 1024 2048 --chunks 128 256 512 --json ce.json
+  --lengths 1024 2048 --chunks 128 256 512
 ```
 
 For the implementation, start with [the transformer forward pass](kai_model/forward.py) or the [repository map](docs/codebase.md).

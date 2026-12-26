@@ -453,7 +453,7 @@ Loop 預設使用 8 層中央核心，並依模型 config 自動調整位置。`
 
 ```bash
 ./kai bench-train --model Qwen/Qwen3.5-0.8B --parallelism mp \
-  --lengths 1024 2048 --chunks 128 256 512 --json ce.json
+  --lengths 1024 2048 --chunks 128 256 512
 ```
 
 想看各項功能接在模型的哪裡，從[前向流程](kai_model/forward.py)或[程式碼地圖](docs/codebase.zh-TW.md)開始。

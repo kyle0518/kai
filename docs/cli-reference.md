@@ -132,13 +132,13 @@ python -m unittest -v tests.test_linear_ce
   --loss-backend chunked --logit-chunk-size 256 --json ce.json
 ```
 
-Pass `--lengths` or `--chunks` to `./kai bench-train` for a CE sweep. Omit both for the usual paired comparison. Sweeps default to lengths 1024 and 2048 and chunk size 256. For one length, use `--max-length 1024 --chunks 128 256`. All cases share model and training options. Omit `--baseline-*`, `--loss-backend` and `--logit-chunk-size`. CUDA sweeps use two GPUs by default. For one GPU, add `--parallelism single`. Each update defaults to one microbatch and the report defaults to `ce.json`.
+Pass `--lengths` or `--chunks` to `./kai bench-train` for a CE sweep. Omit both for the usual paired comparison. Sweeps default to lengths 1024 and 2048 and chunk size 256. For one length, use `--max-length 1024 --chunks 128 256`. All cases share model and training options. Omit `--baseline-*`, `--loss-backend` and `--logit-chunk-size`. CUDA sweeps use two GPUs by default. For one GPU, add `--parallelism single`. Each update defaults to one microbatch. The terminal shows each trial and a final table of per-device peak GiB, tokens/s, and first loss. Changes are relative to `standard` at the same length. A dash indicates no comparison is available. Add `--json ce.json` to save a running report after each trial.
 
-On two GPUs, this sweep uses pinned Qwen3.5-0.8B, FP32, serial MP, Adafactor and matched synthetic CPT batches. Each length starts with `standard` followed by the requested chunk sizes. Trials run in separate processes and the sweep records CUDA OOMs before continuing. Compare `initial_loss` before any updates, per-device peaks and throughput after warmup. Use `--mixed-precision fp16` with a separate output filename for a half-precision run.
+On two GPUs, this sweep uses pinned Qwen3.5-0.8B, FP32, serial MP, Adafactor and matched synthetic CPT batches. Each length starts with `standard` followed by the requested chunk sizes. Trials run in separate processes and the sweep records CUDA OOMs before continuing. Compare `initial_loss` before any updates, per-device peaks and throughput after warmup. For a half-precision run, add `--mixed-precision fp16`.
 
 ```sh
 ./kai bench-train --model Qwen/Qwen3.5-0.8B --parallelism mp \
-  --lengths 1024 2048 --chunks 256 512 --json ce-fp32.json
+  --lengths 1024 2048 --chunks 256 512
 ```
 
 ## Training records and resumption
