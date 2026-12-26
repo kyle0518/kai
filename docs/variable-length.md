@@ -49,6 +49,8 @@ Packing supports one GPU, DDP, FSDP2, and serial model parallelism. It is reject
 
 The policy, seed, effective/requested budgets, source hashes, and packed capability record are saved in the run signature. Resume inherits omitted batching flags and rejects a changed policy. Bad-batch skipping advances the same deterministic data cursor without applying an optimizer update.
 
+For million-sample planning, see [Scalable packing and bounded epoch plans](scalable-packing.md) for the compact CSR plan format, dual-heap BFD index, `EpochPlanCache` integration, compatibility-signature checklist, and CPU benchmark commands.
+
 ## Sample isolation
 
 No dense block-diagonal attention mask is constructed.
