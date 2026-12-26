@@ -449,6 +449,13 @@ Loop 預設使用 8 層中央核心，並依模型 config 自動調整位置。`
   --max-length 128 --gradient-accumulation 2 --warmup 1 --repeats 3
 ```
 
+在兩張 GPU 上比較完整投影與不同的 [CE 分塊大小](docs/cli-reference.zh-TW.md#詞表投影與交叉熵)。
+
+```bash
+./kai bench-train --model Qwen/Qwen3.5-0.8B --parallelism mp \
+  --lengths 1024 2048 --chunks 128 256 512 --json ce.json
+```
+
 想看各項功能接在模型的哪裡，從[前向流程](kai_model/forward.py)或[程式碼地圖](docs/codebase.zh-TW.md)開始。
 
 <a id="詳細指南"></a>

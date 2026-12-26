@@ -449,6 +449,13 @@ Loop defaults to an 8-layer central core and adapts its position to the model co
   --max-length 128 --gradient-accumulation 2 --warmup 1 --repeats 3
 ```
 
+Compare standard projection with several [CE chunk sizes](docs/cli-reference.md#vocabulary-projection-and-cross-entropy) on two GPUs.
+
+```bash
+./kai bench-train --model Qwen/Qwen3.5-0.8B --parallelism mp \
+  --lengths 1024 2048 --chunks 128 256 512 --json ce.json
+```
+
 For the implementation, start with [the transformer forward pass](kai_model/forward.py) or the [repository map](docs/codebase.md).
 
 <a id="guides"></a>

@@ -17,7 +17,7 @@ COMMANDS = {
     'train': 'train a stage: train {cpt,sft,rl,qat} --data DIR --output NEW_DIR [options]',
     'eval': 'compare a completed run against the base model',
     'release': 'verify or approve a reviewed SFT Studio canary/release chain',
-    'bench-train': 'measure full-update speed for two architecture and MP configurations',
+    'bench-train': 'compare full training updates or sweep CE chunk sizes and sequence lengths',
     'upload-checkpoint': 'retry one checkpoint backup to an explicitly named private Hugging Face repo',
 }
 

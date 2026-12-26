@@ -1,20 +1,23 @@
-"""Compare full and chunked CE on two GPUs, isolating CUDA OOMs between trials."""
-import argparse
+"""Isolated standard vs chunked CE trials for kai bench-train."""
+from copy import copy
 import json
 import multiprocessing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from training import qwen
-from . import training_speed
-from .benchmark_utils import positive
+from .benchmark_utils import benchmark_revision
 
 
 def worker(args, path):
     import torch
+    from .training_speed import candidate_ple_index, measure_candidate
 
+    if args.cpu_threads:
+        torch.set_num_threads(args.cpu_threads)
     try:
-        result = training_speed.measure(torch, args, args.revision, args.architecture, args.parallelism)
+        index = candidate_ple_index(args, args.revision) if args.ple else None
+        result = measure_candidate(torch, args, args.revision, index)
         row = dict(status='ok', torch=str(torch.__version__), cuda=torch.version.cuda, **result)
     except torch.cuda.OutOfMemoryError as error:
         row = dict(status='oom', reason=str(error))
@@ -49,35 +52,40 @@ def summary(row, reference):
     return text
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--model', default='Qwen/Qwen3.5-0.8B', help='KAI pinned model or local snapshot')
-    parser.add_argument('--lengths', type=positive, nargs='+', default=[1024, 2048])
-    parser.add_argument('--chunks', type=positive, nargs='+', default=[256])
-    parser.add_argument('--mixed-precision', choices=['off', 'fp16', 'bf16'], default='off')
-    parser.add_argument('--warmup', type=positive, default=2)
-    parser.add_argument('--repeats', type=positive, default=5)
-    parser.add_argument('--json', type=Path, default=Path('ce.json'))
-    args = parser.parse_args(argv)
+def configure(parser, args):
+    # A sweep uses the same training settings for every case, including standard.
+    if any(value for key, value in vars(args).items()
+           if key.startswith('baseline_') and key != 'baseline_architecture') or args.baseline_architecture != 'dense':
+        parser.error('CE sweeps share one architecture and layout. Omit --baseline-* options.')
+    if args.loss_backend is not None or args.logit_chunk_size is not None:
+        parser.error('CE sweeps choose the loss backend and chunk sizes. Use --chunks only.')
+    args.lengths = args.lengths or ([args.max_length] if args.max_length else [1024, 2048])
+    args.chunks = args.chunks or [256]
     if min(args.lengths) < 2 or max(args.chunks) > 2**31 - 1:
         parser.error('lengths must be >= 2 and chunks must fit a positive 32-bit integer')
-    revision = qwen.training_revision(args.model)
+    args.max_length = min(args.lengths)  # Validate MTP against the shortest supervised span.
+    args.parallelism = args.parallelism or ('mp' if args.device == 'cuda' else 'single')
+    args.gradient_accumulation = args.gradient_accumulation or 1
+    args.mixed_precision = args.mixed_precision or 'off'
+    args.json = args.json or Path('ce.json')
+
+
+def sweep(args):
+    revision = benchmark_revision(args.model, args.revision or qwen.REVISIONS.get(args.model))
     args.json.parent.mkdir(parents=True, exist_ok=True)
     report = dict(model=args.model, revision=revision, mixed_precision=args.mixed_precision,
-                  stage='cpt', optimizer='adafactor', parallelism='mp', seed=42, batch_size=1,
-                  accumulation=1, warmup=args.warmup, repeats=args.repeats, runs=[])
+                  stage=args.stage, optimizer=args.optimizer, parallelism=args.parallelism, seed=args.seed,
+                  batch_size=args.batch_size, accumulation=args.gradient_accumulation,
+                  warmup=args.warmup, repeats=args.repeats, runs=[])
     for length in args.lengths:
         reference = None
         for chunk in [None, *args.chunks]:
             name = f'chunked/{chunk}' if chunk else 'standard'
             print(f'\n{length} tokens  {name}', flush=True)
-            flags = ['--loss-backend', 'chunked', '--logit-chunk-size', str(chunk)] if chunk else [
-                '--loss-backend', 'standard']
-            options = training_speed.parse_args([
-                '--model', args.model, '--device', 'cuda', '--stage', 'cpt', '--parallelism', 'mp',
-                '--mixed-precision', args.mixed_precision, '--optimizer', 'adafactor', '--seed', '42',
-                '--max-length', str(length), '--batch-size', '1', '--gradient-accumulation', '1',
-                '--warmup', str(args.warmup), '--repeats', str(args.repeats), *flags])
+            options = copy(args)
+            options.max_length = length
+            options.loss_backend = 'chunked' if chunk else 'standard'
+            options.logit_chunk_size = chunk
             options.revision = revision
             row = dict(max_length=length, case=name, **isolated(options))
             report['runs'].append(row)
@@ -90,7 +98,8 @@ def main(argv=None):
     print(f'\nSaved {args.json}', flush=True)
     if not any(r['status'] == 'ok' and r['case'] != 'standard' for r in report['runs']):
         raise SystemExit('No chunked trial succeeded. Check the report before retrying.')
+    return report
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit('CE sweeps moved to ./kai bench-train --model Qwen/Qwen3.5-0.8B --lengths 1024 2048 --chunks 256')

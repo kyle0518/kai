@@ -215,16 +215,21 @@ class TinyModelTests(unittest.TestCase):
         self.assertAlmostEqual(a['initial_loss'], b['initial_loss'], places=5)
         self.assertAlmostEqual(a['losses'][0], b['losses'][0], places=5)
 
-    def test_isolated_worker_runs_real_update(self):
-        from evaluation import bench_ce, training_speed
+    def test_cli_sweep_runs_real_updates_in_isolated_workers(self):
+        import subprocess
+        import sys
 
-        options = training_speed.parse_args([
-            '--model', str(self.path), '--device', 'cpu', '--max-length', '8',
-            '--gradient-accumulation', '1', '--warmup', '1', '--repeats', '1', '--logit-chunk-size', '2'])
-        row = bench_ce.isolated(options)
-        self.assertEqual(row['status'], 'ok')
-        self.assertEqual(row['linear_ce'], CHUNKED)
-        self.assertGreater(row['initial_loss'], 0)
+        report = self.root / 'ce.json'
+        entry = Path(__file__).resolve().parents[1] / 'kai'
+        result = subprocess.run([
+            sys.executable, str(entry), 'bench-train', '--model', str(self.path), '--device', 'cpu',
+            '--cpu-threads', '1', '--max-length', '8', '--chunks', '2', '--warmup', '1', '--repeats', '1',
+            '--json', str(report)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        a, b = json.loads(report.read_text())['runs']
+        self.assertEqual((a['linear_ce'], b['linear_ce']), (STANDARD, CHUNKED))
+        self.assertEqual((a['max_length'], b['max_length']), (8, 8))
+        self.assertAlmostEqual(a['initial_loss'], b['initial_loss'], places=5)
 
     def test_cpt_resume_keeps_chunks(self):
         import torch
@@ -248,6 +253,7 @@ class TinyModelTests(unittest.TestCase):
 class IsolatedBenchmarkTests(unittest.TestCase):
     def test_oom_does_not_skip_candidate_or_next_length(self):
         from evaluation import bench_ce
+        from training import cli
 
         success = dict(status='ok', peak_allocated_bytes_by_device={'cuda:0': 2**30},
                        initial_loss=9.5, effective_tokens_per_second=100)
@@ -255,10 +261,21 @@ class IsolatedBenchmarkTests(unittest.TestCase):
         with TemporaryDirectory() as folder, redirect_stdout(io.StringIO()) as out:
             path = Path(folder) / 'report.json'
             with patch.object(bench_ce, 'isolated', side_effect=trials) as worker:
-                bench_ce.main(['--json', str(path)])
+                cli.main(['bench-train', '--model', 'Qwen/Qwen3.5-0.8B', '--lengths', '1024', '2048',
+                          '--json', str(path)])
             report = json.loads(path.read_text())
             self.assertEqual([r['status'] for r in report['runs']], ['oom', 'ok', 'ok', 'ok'])
-            self.assertEqual([call.args[0].logit_chunk_size for call in worker.call_args_list], [None, 256]*2)
+            self.assertEqual([call.args[0].logit_chunk_size for call in worker.call_args_list], [None, 256] * 2)
             self.assertTrue(all(call.args[0].parallelism == 'mp' for call in worker.call_args_list))
             self.assertTrue(all(call.args[0].revision == report['revision'] for call in worker.call_args_list))
             self.assertIn('loss delta +0', out.getvalue())
+
+    def test_sweep_rejects_ambiguous_flags_before_loading(self):
+        from training import cli
+
+        for option in (['--lengths', '1'], ['--max-length', '8', '--lengths', '8'],
+                       ['--baseline-loop'], ['--baseline-loss-backend', 'standard'],
+                       ['--logit-chunk-size', '64'], ['--loss-backend', 'auto']):
+            with self.subTest(option=option), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                cli.main(['bench-train', '--model', 'unused', '--chunks', '128', *option])
+            self.assertEqual(ctx.exception.code, 2)

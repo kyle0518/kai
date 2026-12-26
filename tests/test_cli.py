@@ -47,7 +47,9 @@ class EntryTests(unittest.TestCase):
 
     def test_training_benchmark_is_available(self):
         self.assertIn('bench-train', self.command('--help').stdout)
-        self.assertIn('bench-train', self.command('bench-train', '--help').stdout)
+        help_text = self.command('bench-train', '--help').stdout
+        for term in ('bench-train', '--lengths', '--chunks'):
+            self.assertIn(term, help_text)
         for name in ('bench-forward', 'bench-generate', 'export'):
             result = self.command(name, '--help', success=False)
             self.assertEqual(result.returncode, 2)

@@ -18,7 +18,7 @@ from .benchmark_utils import benchmark_revision, nonnegative, positive, syntheti
 def parser():
     p = argparse.ArgumentParser(prog='kai bench-train', description=__doc__)
     p.add_argument('--model', required=True, help='Qwen3.5 Hub model or local snapshot to benchmark')
-    p.add_argument('--revision', help='Hub commit, tag or branch; omitted: latest Hub revision or a local snapshot')
+    p.add_argument('--revision', help='Hub commit, tag or branch (default: latest, or KAI pin for known CE sweep models)')
     add_loop_option(p)
     add_loop_layers_option(p)
     add_loop_option(p, baseline=True, help='enable Loop on the comparison baseline too')
@@ -32,7 +32,8 @@ def parser():
     p.add_argument('--baseline-s0', action='store_true', help='also train initial GDN states on the baseline')
     p.add_argument('--baseline-esc', action='store_true', help='also use embedding skips on the baseline')
     p.add_argument('--baseline-gated-residual', action='store_true', help='also gate the baseline writebacks')
-    p.add_argument('--parallelism', choices=('single', 'mp', 'mp-pipeline'), default='single')
+    p.add_argument('--parallelism', choices=('single', 'mp', 'mp-pipeline'),
+                   help='default: single, or mp for CUDA CE sweeps')
     p.add_argument('--baseline-parallelism', choices=('single', 'mp', 'mp-pipeline'),
                    help='omit to use --parallelism for the baseline too')
     p.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
@@ -44,8 +45,13 @@ def parser():
     p.add_argument('--mixed-precision', choices=('off', 'auto', 'bf16', 'fp16'))
     p.add_argument('--tf32', choices=('auto', 'on', 'off'))
     p.add_argument('--batch-size', type=positive, default=1)
-    p.add_argument('--gradient-accumulation', type=positive, default=16)
-    p.add_argument('--max-length', type=positive, default=128)
+    p.add_argument('--gradient-accumulation', type=positive, help='default: 16, or 1 for CE sweeps')
+    lengths = p.add_mutually_exclusive_group()
+    lengths.add_argument('--max-length', type=positive, help='single sequence length (default: 128 for paired runs)')
+    lengths.add_argument('--lengths', type=positive, nargs='+', metavar='N',
+                         help='sweep standard vs chunked CE at each length (default chunk: 256)')
+    p.add_argument('--chunks', type=positive, nargs='+', metavar='N',
+                   help='sweep CE chunk sizes against standard (default lengths: 1024 2048, FP32, output: ce.json)')
     p.add_argument('--warmup', type=positive, default=2)
     p.add_argument('--repeats', type=positive, default=5)
     p.add_argument('--seed', type=nonnegative, default=42)
@@ -160,6 +166,13 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
                 initial_loss=initial_loss, losses=loss, peak_allocated_bytes_by_device=peaks, hardware=hw)
 
 
+def measure_candidate(torch, args, revision, ple_index):
+    return measure(torch, args, revision, args.architecture, args.parallelism,
+                   s0=args.s0, block_attnres=args.block_attnres,
+                   gated_residual=args.gated_residual, esc=args.esc, ple_index=ple_index, mtp=args.mtp,
+                   loop_layers=args.loop_layers, loop_lora=args.loop_lora, loop_lora_rank=args.loop_lora_rank)
+
+
 def run(args):
     import torch
 
@@ -185,10 +198,7 @@ def run(args):
     gc.collect()
     if args.device == 'cuda':
         torch.cuda.empty_cache()
-    candidate = measure(torch, args, revision, args.architecture, args.parallelism,
-                        s0=args.s0, block_attnres=args.block_attnres,
-                        gated_residual=args.gated_residual, esc=args.esc, ple_index=ple_index, mtp=args.mtp,
-                        loop_layers=args.loop_layers, loop_lora=args.loop_lora, loop_lora_rank=args.loop_lora_rank)
+    candidate = measure_candidate(torch, args, revision, ple_index)
     rate = candidate['effective_tokens_per_second'] / baseline['effective_tokens_per_second']
     ratio = candidate['median_ms'] / baseline['median_ms']
     return dict(schema_version=1, workload='full optimizer updates on matched synthetic batches; sequential sessions',
@@ -207,6 +217,13 @@ def parse_args(argv):
 
     p = parser()
     args = p.parse_args(argv)
+    if args.lengths or args.chunks:
+        from .bench_ce import configure
+        configure(p, args)
+    else:
+        args.max_length = args.max_length or 128
+        args.parallelism = args.parallelism or 'single'
+        args.gradient_accumulation = args.gradient_accumulation or 16
     check_loop_layers(p, args)
     check_loop_layers(p, args, baseline=True)
     optimizer_mix.check_args(p, args)
@@ -237,9 +254,12 @@ def parse_args(argv):
 def main(argv=None):
     args = parse_args(argv)
     try:
+        if args.lengths:
+            from .bench_ce import sweep
+            return sweep(args)
         report = run(args)
     except (RuntimeError, ValueError, OSError) as error:
-        p.exit(1, str(error) + '\n')
+        raise SystemExit(str(error)) from error
     for label in ('baseline', 'candidate'):
         row = report[label]
         features = ''.join(f'+{name}' for name in ('loop_lora', 'ple', 'gated_residual', 's0', 'block_attnres', 'esc', 'mtp') if row.get(name)).replace('_', '-')
