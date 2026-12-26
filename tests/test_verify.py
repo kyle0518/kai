@@ -199,17 +199,53 @@ class VerifyTests(unittest.TestCase):
                     restored.rope.zero_()
         self.assertFalse(os.path.exists(path))
 
+    def test_packed_gdn_compares_only_matched_native_and_segmented_updates(self):
+        base = dict(gdn_dispatch=['fla+causal-conv1d'],
+                    varlen={'gdn': dict(backend='segmented', reason='control')})
+        native = dict(base, tokens_per_second=125., step_seconds=[.8] * 5,
+                      varlen={'gdn': dict(backend='native', reason='probe passed')})
+        report, calls = self.simulate(base, dict(native, packed_tuning_seconds=140.),
+                                      extra=[native, base], durations=[46, 174, 30, 30], focus='packed-gdn')
+        self.assertTrue(report['ok'])
+        self.assertEqual(report['runs'][1]['comparison']['verdict'], 'CONFIRMED')
+        self.assertEqual([c['varlen_gdn'] for c in calls], ['segmented', 'auto', 'auto', 'segmented'])
+        self.assertEqual([c['trace_packed_gdn'] for c in calls], [False, True, True, False])
+        for c in calls:
+            self.assertEqual(c['workload'], calls[0]['workload'])
+            self.assertEqual(c['workload']['packing'], 'bfd')
+            self.assertEqual(c['varlen_attention'], 'segmented')
+            self.assertTrue(c['require_gdn_kernels'])
+            self.assertIsNone(c['probe_seconds'])
+            self.assertEqual(c['end_by'], 300)
+
+    def test_packed_gdn_cannot_win_with_fallback_or_timed_out_control(self):
+        cold = dict(status='timeout', timeout_phase='gdn_probe', error='cold')
+        report, calls = self.simulate(cold, {}, focus='packed-gdn')
+        self.assertFalse(report['ok'])
+        self.assertEqual(len(calls), 1)
+        base = dict(gdn_dispatch=['fla+causal-conv1d'],
+                    varlen={'gdn': dict(backend='segmented', reason='control')})
+        for result in (dict(status='fallback', error='unavailable'), base):
+            report, calls = self.simulate(base, result, focus='packed-gdn')
+            self.assertFalse(report['ok'])
+            self.assertEqual(len(calls), 2)
+            self.assertNotIn('comparison', report['runs'][1])
+
     def test_focus_cli_defaults_and_conflicts(self):
         from contextlib import redirect_stderr
         with patch.object(verify, 'run', return_value=dict(ok=True)) as run:
             verify.main(['--focus', 'long-ce'])
             args = run.call_args.args[0]
             self.assertEqual((args.max_length, args.examples, args.parallelism), (2048, 1, 'single'))
-            for options in (['long-ce', '--data', 'train'], ['long-ce', '--examples', '4'],
+            verify.main(['--focus', 'packed-gdn'])
+            args = run.call_args.args[0]
+            self.assertEqual((args.timeout, args.parallelism), (240, 'single'))
+            for options in (['packed-gdn', '--device', 'cpu'], ['packed-gdn', '--gdn-kernels', 'off'],
+                            ['packed-gdn', '--parallelism', 'ddp'], ['long-ce', '--data', 'train'], ['long-ce', '--examples', '4'],
                             ['packing', '--fused'], ['packing', '--parallelism', 'ddp']):
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     verify.main(['--focus', *options])
-            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_count, 2)
 
     def test_packing_rechecks_both_arms_in_reverse_and_reports_net_gain(self):
         def speed(rate):
@@ -349,3 +385,36 @@ class GdnDiagnosticTests(unittest.TestCase):
         self.assertTrue(all(a[1] >= b[1] for a, b in zip(seen, seen[1:])))
         for label in ('FLA forward', 'causal-conv1d forward', 'combined backward'):
             self.assertTrue(any(label in msg for msg, _ in seen))
+
+    def test_packed_trace_preserves_per_layer_checks_and_restores_hooks(self):
+        import sys
+        from kai_model import varlen_gdn
+        from training import verify_gdn
+
+        class Tuner:
+            def check_disk_cache(self, key, configs, bench_fn):
+                bench_fn()
+                return False
+
+        def probe(module):
+            varlen_gdn._probe_conv()
+            varlen_gdn._probe_gdn()
+            Tuner().check_disk_cache(None, [1, 2], lambda: None)
+            return dict(available=True, support='full', reason=None)
+
+        original = Tuner.check_disk_cache
+        seen, checks = [], {}
+        with (patch.dict(sys.modules, {'triton.runtime.autotuner': NS(Autotuner=Tuner)}),
+              patch.object(varlen_gdn, 'probe', probe),
+              patch.object(varlen_gdn, '_probe_conv') as conv, patch.object(varlen_gdn, '_probe_gdn') as gdn):
+            with verify_gdn.packed_trace(lambda msg, **kw: seen.append(msg), checks):
+                for layer in range(3):
+                    self.assertTrue(varlen_gdn.probe(NS(layer_idx=layer))['available'])
+            self.assertIs(varlen_gdn.probe, probe)
+            self.assertIs(varlen_gdn._probe_conv, conv)
+            self.assertIs(varlen_gdn._probe_gdn, gdn)
+            self.assertIs(Tuner.check_disk_cache, original)
+            self.assertEqual((conv.call_count, gdn.call_count), (3, 3))
+        self.assertEqual(len(checks['packed_layer_seconds']), 3)
+        self.assertTrue(any('3 layers checked' in s for s in seen))
+        self.assertTrue(any('packed delta rule vs isolated' in s for s in seen))

@@ -17,8 +17,15 @@
 | 同樣工作量下，單卡和 DDP 各適合哪種 CE？ | `./kai verify --focus ce` |
 | 單條長序列下，分塊 CE 可以節省多少顯存？ | `./kai verify --focus long-ce --max-length 2048` |
 | 重新分組、移除 padding 和原生變長核心各有多少收益？ | `./kai verify --focus packing` |
+| 在相同分組下，GDN 改用原生變長核心能提升多少吞吐量？ | `./kai verify --focus packed-gdn` |
 
 `long-ce` 固定單卡、每步一筆合成樣本，預設長度 2048，因下一個 token 預測而有 2047 個輸入位置。`packing` 固定單卡，以 chunked 為起點，優先把時間留給原生核心，再視剩餘時間複測。這兩種模式都不啟用 DDP。不同模式或長度的結果應分開解讀。
+
+### 單獨比較 packed GDN
+
+若 `packing` 在 `Probing packed Gated DeltaNet` 階段逾時，可改用 `--focus packed-gdn`。這個模式直接執行兩組單卡訓練更新。兩組都使用 FLA、chunked CE、相同的 BFD 分組與 segmented attention，先跑分段 GDN，再測原生變長 GDN。沒有原生核心時無法完成比較。若跑出明顯加速且時間足夠，會反序複測。
+
+整輪預設 300 秒，每組啟動上限預設 240 秒。終端會顯示首層卷積和 GDN 與分段參考值的比較耗時、Triton 調校、較慢的層以及檢查的總層數。這些檢查在訓練計時前完成。`--json 新檔名` 會保存探測進度，成功時另含每層耗時。若只要測一般 GDN 的啟動與快取，請使用 `--focus gdn`。
 
 ## 中斷測速
 

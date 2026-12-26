@@ -184,6 +184,7 @@ def _run(args, torch, snapshot_path):
 
     focus = getattr(args, 'focus', 'all')
     long_ce = focus == 'long-ce'
+    packed_gdn = focus == 'packed-gdn'
     cpu = args.device == 'cpu'
     count = 1 if cpu else torch.cuda.device_count()
     if not count:
@@ -235,8 +236,11 @@ def _run(args, torch, snapshot_path):
     print(f"Budget {args.budget_seconds}s including setup | only matched, correct updates are compared",
           flush=True)
     gdn_mode = getattr(args, 'gdn_kernels', 'auto')
-    probe_seconds = getattr(args, 'gdn_probe_seconds', None) or min(45, args.budget_seconds * .15)
-    if not cpu and gdn_mode == 'auto':
+    probe_seconds = getattr(args, 'gdn_probe_seconds', None)
+    if packed_gdn:
+        print('Packed GDN | segmented vs native | fixed segmented attention | no PyTorch fallback', flush=True)
+    elif not cpu and gdn_mode == 'auto':
+        probe_seconds = probe_seconds or min(45, args.budget_seconds * .15)
         print(f'GDN probe budget {probe_seconds:g}s | fallback before the first measurement only', flush=True)
     chunk = dict(backend='chunked', chunk_size=args.chunk_size)
     standard = dict(backend='standard')
@@ -265,7 +269,8 @@ def _run(args, torch, snapshot_path):
     def cost(row):
         # Only the first successful publisher pays for random initialization and saving.
         saved = row.get('initialization_seconds', 0) if row.get('snapshot_status') == 'saved' else 0
-        return max(0, row['elapsed_seconds'] - saved)
+        # Only remove observed autotuning misses. Keep per-layer checks in the estimate.
+        return max(0, row['elapsed_seconds'] - saved - row.get('packed_tuning_seconds', 0))
 
     def optional_deadline():
         pair = best_pair()
@@ -281,12 +286,12 @@ def _run(args, torch, snapshot_path):
         deadline = optional_deadline() if (packed or grouped) and not repeat else end_by
         remaining = deadline - perf_counter()
         minimum = min(costs) * .85 if costs else 0
-        if gdn == 'auto' and focus != 'packing':
+        if gdn == 'auto' and focus == 'all':
             minimum += probe_seconds
         if remaining < max(1, minimum):
             reason = 'insufficient budget after reserving recheck' if deadline < end_by else 'insufficient remaining budget'
-            if gdn == 'auto' and focus != 'packing':
-                reason += ' | try --focus packing'
+            if gdn == 'auto' and focus == 'all':
+                reason += ' | try --focus packed-gdn'
             return skip(name, reason)
         mode = 'single' if world == 1 else 'ddp'
         layout = SimpleNamespace(mode=mode, cards=indices[:world])
@@ -319,6 +324,8 @@ def _run(args, torch, snapshot_path):
                        end_by=deadline, gdn_kernels=gdn_mode,
                        gdn_compile_workers=getattr(args, 'gdn_compile_workers', None),
                        probe_seconds=probe_seconds if not cpu and gdn_mode == 'auto' else None)
+        if packed_gdn:
+            payload.update(require_gdn_kernels=True, trace_packed_gdn=gdn == 'auto')
         if snapshot_path:
             payload.update(snapshot_path=snapshot_path, reuse_snapshot=reuse_snapshot)
         if attention == 'auto' or gdn == 'auto':
@@ -327,7 +334,11 @@ def _run(args, torch, snapshot_path):
         print(f'{name:<20} vs {control or "base":<16} | {remaining:.0f}s available{reserved}', flush=True)
         started = perf_counter()
 
+        events = []
+
         def progress(message, *, count=None):
+            if payload.get('trace_packed_gdn') and message.startswith('GDN +'):
+                events.append(message)
             if count:
                 done, total, unit = count
                 message += f' | {done}/{total} {unit}'
@@ -335,6 +346,8 @@ def _run(args, torch, snapshot_path):
 
         row = plan_benchmark.worker_command(layout, visible, payload=payload, timeout=args.timeout,
                                             startup_timeout=args.timeout, show_progress=progress)
+        if events:
+            row['packed_events'] = events
         row.update(name=name, control=control, policy=policy, world=world, token_budget=spec['token_budget'],
                    cuda_indices=[] if cpu else indices[:world],
                    elapsed_seconds=perf_counter()-started)
@@ -342,7 +355,7 @@ def _run(args, torch, snapshot_path):
             row['error'] = row['error'].replace('Total time budget exhausted.',
                                                 'Trial budget exhausted. Time reserved for recheck.')
         if (row.get('timeout_phase') == 'gdn_probe' and gdn_mode == 'auto'
-                and not results and not repeat and end_by - perf_counter() > 1):
+                and not packed_gdn and not results and not repeat and end_by - perf_counter() > 1):
             # No measurements exist yet. Restart the same control and keep
             # one backend for every comparison, including reverse pairs.
             report['runs'].append(dict(row, name=name + '-gdn-probe'))
@@ -352,10 +365,17 @@ def _run(args, torch, snapshot_path):
             print('  Retrying with PyTorch GDN for all trials. Native GDN will be skipped.', flush=True)
             print('  To repeat this backend without probing, use --gdn-kernels off.', flush=True)
             return trial(name, control, **recipes[name])
+        if packed_gdn and row['status'] == 'passed':
+            expected = 'native' if gdn == 'auto' else 'segmented'
+            actual = (row.get('varlen') or {}).get('gdn', {}).get('backend')
+            if actual != expected or set(row.get('gdn_dispatch', ())) != {'fla+causal-conv1d'}:
+                row.update(status='failed', error=f'Expected FLA with {expected} packed GDN, got {actual}')
         report['runs'].append(row)
         if row['status'] != 'passed':
             reason = row.get('error') if row['status'] == 'timeout' else row.get('detail') or row.get('error')
             print(f"  {row['status'].upper()} | {reason}", flush=True)
+            if name == 'gdn' and row['status'] == 'timeout' and not packed_gdn:
+                print('  To isolate native packed GDN, use kai verify --focus packed-gdn.', flush=True)
             if row['status'] not in ('oom', 'timeout', 'fallback'):
                 failures.append(name)
             return
@@ -391,7 +411,7 @@ def _run(args, torch, snapshot_path):
             failures.append(name)
             if not repeat:
                 results.pop(name, None)
-        if control and check['parity'] and baseline_name in results:
+        if not packed_gdn and control and check['parity'] and baseline_name in results:
             baseline = compare(results[baseline_name], row, precision)
             if baseline['parity']:
                 row[baseline_key] = baseline['speed_delta']
@@ -405,9 +425,13 @@ def _run(args, torch, snapshot_path):
               f"| gradient sample rel-L2 {check['gradient_rel_l2']:.3g}", flush=True)
         return row
 
-    if focus != 'packing':
-        trial('standard', None, policy=standard)
-    trial('chunked', 'standard' if 'standard' in results else None)
+    if packed_gdn:
+        trial('padding-free', None, packed=True)
+        trial('gdn', 'padding-free', packed=True, gdn='auto')
+    else:
+        if focus != 'packing':
+            trial('standard', None, policy=standard)
+        trial('chunked', 'standard' if 'standard' in results else None)
     if len(worlds) > 1:
         if len(rows) < 2 * max(worlds):
             for name in ('ddp-standard', 'ddp'):
@@ -468,8 +492,8 @@ def _run(args, torch, snapshot_path):
                     else:
                         winner['comparison']['verdict'] = ('CONFIRMED' if second['verdict'] == 'FASTER'
                                                            else 'INCONCLUSIVE')
-    print('\nAblation             CE         Control             tok/s   vs ctrl   '
-          f'vs {baseline_name:<8}   Peak saved    Result')
+    baseline_header = '' if packed_gdn else f'vs {baseline_name:<8}   '
+    print(f'\nAblation             CE         Control             tok/s   vs ctrl   {baseline_header}Peak saved    Result')
     for row in report['runs']:
         row.pop('gradients', None)
         check = row.get('comparison')
@@ -478,8 +502,9 @@ def _run(args, torch, snapshot_path):
         memory = '-' if not row['control'] or check['peak_saving'] is None else f"{check['peak_saving']:+.1%}"
         delta = f"{check['speed_delta']:+.1%}" if row['control'] else '-'
         baseline = f"{row[baseline_key]:+.1%}" if baseline_key in row else '-'
+        net = '' if packed_gdn else f' {baseline:>13}'
         print(f"{row['name']:<20} {row['policy']['backend']:<10} {row['control'] or '-':<16} "
-              f"{row['tokens_per_second']:>8.1f} {delta:>9} {baseline:>13} {memory:>12}    {check['verdict']}")
+              f"{row['tokens_per_second']:>8.1f} {delta:>9}{net} {memory:>12}    {check['verdict']}")
     incomplete = [r for r in report['runs'] if r['status'] != 'passed']
     if incomplete:
         print('Unmeasured | ' + ', '.join(f"{r['name']} {r['status']}" for r in incomplete))
@@ -514,9 +539,9 @@ def main(argv=None):
     p.add_argument('--nproc', type=int)
     p.add_argument('--mixed-precision', choices=['auto', 'off', 'bf16', 'fp16'], default='auto')
     p.add_argument('--optimizer', choices=['adafactor', 'adamw', 'lion'], default='adafactor')
-    p.add_argument('--focus', choices=('all', 'ce', 'long-ce', 'packing', 'gdn'), default='all',
+    p.add_argument('--focus', choices=('all', 'ce', 'long-ce', 'packing', 'gdn', 'packed-gdn'), default='all',
                    help='ce includes DDP, long-ce uses one full sequence, packing prioritizes native kernels, '
-                        'gdn diagnoses native startup twice without training')
+                        'gdn diagnoses startup, packed-gdn compares segmented and native training')
     p.add_argument('--max-length', type=int, help='default 512, or 2048 for --focus long-ce')
     p.add_argument('--examples', type=int, help='default 4, fixed at 1 for --focus long-ce')
     p.add_argument('--token-budget', type=int)
@@ -528,27 +553,27 @@ def main(argv=None):
     p.add_argument('--gdn-kernels', choices=('auto', 'off'), default='auto',
                    help='use off to compare with PyTorch GDN without the local CUDA probe')
     p.add_argument('--gdn-probe-seconds', type=int,
-                   help='CUDA GDN probe limit (15%% of budget up to 45s, no extra cap for --focus gdn)')
+                   help='CUDA GDN probe limit (15%% of budget up to 45s, no extra cap for GDN modes)')
     p.add_argument('--repeats', type=int, default=5)
     p.add_argument('--json', type=Path, metavar='FILE', help='also save measurements to a new JSON file')
     args = p.parse_args(argv)
     args.started = started
     check_compile_workers(p, args)
+    gdn_focus = args.focus in ('gdn', 'packed-gdn')
     if args.timeout is None:
-        args.timeout = 240 if args.focus == 'gdn' else 120
-    if args.focus == 'gdn':
-        if args.device != 'cuda' or args.gdn_kernels == 'off':
-            p.error('--focus gdn needs CUDA and enabled GDN kernels')
-        if args.data or args.token_budget is not None or args.fused:
-            p.error('--focus gdn only probes kernels and does not run training updates')
+        args.timeout = 240 if gdn_focus else 120
+    if gdn_focus and (args.device != 'cuda' or args.gdn_kernels == 'off'):
+        p.error(f'--focus {args.focus} needs CUDA and enabled GDN kernels')
+    if args.focus == 'gdn' and (args.data or args.token_budget is not None):
+        p.error('--focus gdn only probes kernels and does not run training updates')
     long_ce = args.focus == 'long-ce'
-    if args.focus in ('long-ce', 'packing', 'gdn'):
+    if args.focus in ('long-ce', 'packing', 'gdn', 'packed-gdn'):
         if args.parallelism == 'ddp' or args.nproc is not None:
             p.error('DDP requires --focus all or --focus ce')
         args.parallelism = 'single'
     if long_ce and (args.data or args.examples not in (None, 1) or args.token_budget is not None):
         p.error('--focus long-ce uses one synthetic sequence with --max-length')
-    if args.focus == 'packing' and args.fused:
+    if (args.focus == 'packing' or gdn_focus) and args.fused:
         p.error('--fused requires a CE comparison')
     if args.max_length is None:
         args.max_length = 2048 if long_ce else 512
