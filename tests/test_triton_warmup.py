@@ -130,6 +130,49 @@ class DoctorTritonWarmupTests(TestCase):
         self.assertIs(fixture.autotuner.prune_configs, original_prune)
         self.assertIs(fixture.autotuner._bench, original_bench)
 
+    def test_backward_probes_stay_on_the_hook_owner_and_restore_autograd(self):
+        import torch
+
+        fixture = runtime_fixture()
+        tuner = fixture.autotuner(fixture.jit())
+        owner = get_ident()
+        observed = []
+
+        def backward(grad):
+            observed.append((get_ident(), torch.autograd.is_multithreading_enabled()))
+            tuner.trial(grad)
+            return grad
+
+        with (torch.autograd.set_multithreading_enabled(True),
+              patch.object(warmup, '_triton_runtime', return_value=fixture.api),
+              patch.object(warmup, 'available_workers', return_value=2)):
+            x = torch.tensor(3., requires_grad=True)
+            x.register_hook(backward)
+            with warmup.parallel_autotune() as report:
+                (x * x).backward()
+            self.assertTrue(torch.autograd.is_multithreading_enabled())
+            self.assertEqual(observed, [(owner, False)])
+            self.assertEqual(report.prepared, 2)
+            self.assertEqual(x.grad.item(), 6.)
+            self.assertEqual(fixture.gpu, [(2, owner, True), (4, owner, True)])
+            with self.assertRaisesRegex(RuntimeError, 'probe error'), warmup.parallel_autotune():
+                self.assertFalse(torch.autograd.is_multithreading_enabled())
+                raise RuntimeError('probe error')
+            self.assertTrue(torch.autograd.is_multithreading_enabled())
+            with torch.autograd.set_multithreading_enabled(False):
+                with warmup.parallel_autotune():
+                    self.assertFalse(torch.autograd.is_multithreading_enabled())
+                self.assertFalse(torch.autograd.is_multithreading_enabled())
+
+    def test_serial_or_unavailable_warmup_preserves_backward_threading(self):
+        import torch
+
+        with (torch.autograd.set_multithreading_enabled(True),
+              patch.object(warmup, '_triton_runtime', return_value=None)):
+            for count in (1, 4):
+                with warmup.parallel_autotune(count):
+                    self.assertTrue(torch.autograd.is_multithreading_enabled())
+
     def test_failed_warmup_does_not_leave_a_failed_future_in_the_jit_cache(self):
         fixture = runtime_fixture(fail=2)
         kernel = fixture.jit()

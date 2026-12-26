@@ -331,7 +331,12 @@ class GdnDiagnosticTests(unittest.TestCase):
             modules['causal_conv1d'].causal_conv1d_fn()
             torch.tensor(1., requires_grad=True).backward()
             t = Tuner()
-            t.check_disk_cache(False, [1, 2], t._bench)
+
+            def benchmark():
+                self.assertIn('autotune cache miss', seen[-1][0])
+                return t._bench()
+
+            t.check_disk_cache(False, [1, 2], benchmark)
             t.check_disk_cache(True, [1, 2], t._bench)
             return {}, [dict(backend='fla+causal-conv1d')], NS(workers=1)
 

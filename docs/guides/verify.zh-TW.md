@@ -42,6 +42,8 @@
 
 終端會列出版本、形狀、載入階段、前後向呼叫時間與 Triton 調校狀況。每 10 秒列出累積 CPU 秒數和執行中函式。調校快取的 `hits` 和 `misses` 僅計入觀察到的 Triton 磁碟查詢，與編譯二進位快取分開。`main_trials` 與 `other_trials` 分別統計主執行緒與其他執行緒的候選測量次數，`prepared` 是平行預備完成的候選數。時間包含 CPU 與等待，CUDA 呼叫可能非同步。可選填 `--json 新檔名` 保存紀錄，或用 `--gdn-compile-workers 1` 限制預編譯。一般 verify 不啟用這些診斷掛鉤。
 
+平行預編譯啟用時，`probe backward on calling thread` 表示反向探測由安裝 Triton 掛鉤的執行緒發起。CPU 工作池負責平行準備候選，GPU 仍依序測量各候選。探測結束後會恢復原本的 autograd 設定。首次遇到尚未調校的核心時，可查看 `preparing`、`parallel preparation` 和 `main_trials`。若調校快取已命中，直接使用快取即可，此時 `prepared=0` 屬正常情況。
+
 ## 冷啟動與逾時
 
 終端會分別標出 GDN 探測、隨機權重初始化、模型放置、後端檢查及暖機。預設 GDN 探測可用總預算的 15%，最多 45 秒。只有在還沒有完成對照組且探測逾時時，才會重啟同一組，後續統一使用 PyTorch GDN，略過原生 GDN 實驗。這種結果只適用於 PyTorch 路徑。相同實驗的 GDN 後端若不同，工具會跳過該比較。

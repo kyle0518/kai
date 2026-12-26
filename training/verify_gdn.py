@@ -149,14 +149,23 @@ class Trace:
         def lookup(t, tuning_key, configs, bench_fn):
             self.active = f'{name(t)} ({len(configs)} candidates)'
             start = perf_counter()
-            hit = disk(t, tuning_key, configs, bench_fn)
-            self.counts['hits' if hit else 'misses'] += 1
+
+            def measure():
+                # Record a miss before compilation so a timeout cannot hide it.
+                self.counts['misses'] += 1
+                self.emit(f'{name(t)} | autotune cache miss, testing {len(configs)} candidates')
+                return bench_fn()
+
+            hit = disk(t, tuning_key, configs, measure)
+            if hit:
+                self.counts['hits'] += 1
             self.emit(f"{name(t)} | {len(configs)} candidates | autotune cache "
                       f"{'hit' if hit else 'miss'} | {perf_counter()-start:.2f}s")
             return hit
 
         def compile_batch(t, jit, configs, *args):
             self.active = f'preparing {name(t)} ({len(configs)} candidates)'
+            self.emit(self.active)
             start = perf_counter()
             n = prepare(t, jit, configs, *args)
             self.counts['prepared'] += n
@@ -197,7 +206,12 @@ def diagnose(torch, args, dtype, config, phase, limit):
                                   (torch.Tensor, 'backward', 'combined backward')):
             stack.enter_context(patch.object(obj, field, trace.timed(getattr(obj, field), label)))
         torch.manual_seed(319)
-        _, dispatch, report = triton_warmup.probe(torch, [device], dtype, args, trace.emit)
+
+        def progress(message):
+            policy = 'device workers' if torch.autograd.is_multithreading_enabled() else 'calling thread'
+            trace.emit(f'{message} | probe backward on {policy}')
+
+        _, dispatch, report = triton_warmup.probe(torch, [device], dtype, args, progress)
         if dispatch[0]['backend'] == 'torch':
             raise RuntimeError('Native GDN probe selected PyTorch')
         trace.emit(f'finite output and gradients | workers {report.workers} | {trace.counts}')
