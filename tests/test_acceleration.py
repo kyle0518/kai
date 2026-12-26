@@ -143,11 +143,6 @@ class AutoAcceleration(unittest.TestCase):
             acceleration.route_gdn(modeling_qwen3_5, [])
         self.assertTrue(all(getattr(modeling_qwen3_5, name) is fn for name, fn in original.items()))
 
-    def test_kaggle_bundle_includes_runtime_module(self):
-        from training.kaggle_cli import sources
-
-        self.assertIn('training/acceleration.py', sources())
-
 
 if __name__ == '__main__':
     unittest.main()

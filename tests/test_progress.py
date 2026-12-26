@@ -10,7 +10,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from training import cli, distributed, kaggle_job, progress, progress_style, run_output
+from training import cli, distributed, progress, progress_style, run_output
 from training.progress_style import NOTEBOOK_PREFIX
 
 
@@ -403,19 +403,6 @@ class ProgressTests(unittest.TestCase):
         self.assertIn('checking data before training', stream.getvalue())
         self.assertIn('10 supervised tokens', stream.getvalue())
         self.assertNotIn('"validation"', stream.getvalue())
-
-    def test_hosted_job_uses_console_wrapper_for_rl_and_sft(self):
-        for stage in ('rl', 'sft'):
-            cfg = {**kaggle_job.DEFAULTS, 'stage': stage, 'max_length': 512,
-                   'group_size': 4, 'max_new_tokens': 16}
-            calls = []
-            with patch.object(kaggle_job, 'execute', side_effect=lambda argv, env: calls.append(argv)):
-                with self.assertRaisesRegex(RuntimeError, 'expected outputs'):
-                    kaggle_job.train_job('/usr/bin/python3', cfg, self.run / 'data', self.run, {})
-            # Hosted runs validate data in the real trainer rather than scanning and tokenizing it twice.
-            self.assertEqual([cmd[1:4] for cmd in calls], [['-m', 'training.progress', stage]])
-            self.assertNotIn('--dry-run', calls[0])
-            self.assertEqual(calls[0][-2:], ['--output', self.run / 'train'])
 
     def test_miscellaneous_stdout_passes_through_in_order(self):
         out = FakeTerminal()

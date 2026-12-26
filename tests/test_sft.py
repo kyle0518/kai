@@ -47,6 +47,29 @@ def tiny_model(folder, layer_types=('linear_attention', 'full_attention')):
     return model.model.language_model.state_dict()
 
 
+def two_answer_snapshot(folder):
+    """Fit a tiny synthetic policy with two likely numbers for offline RL tests."""
+    import torch
+    tiny_model(folder)
+    model = qwen.load_model(str(folder), dtype=torch.float32)
+    tok = qwen.load_tokenizer(str(folder))
+    # Tiny random policies almost never sample both a correct answer and EOS.
+    # Give this one a noisy binary prior on a separate prompt, not a test answer key.
+    prompt = qwen.render_prompt(tok, [{'role': 'user', 'content': '請猜一個數字。'}])
+    prefix = tok.encode(prompt, add_special_tokens=False)
+    examples = torch.tensor([prefix + tok.encode(x, add_special_tokens=False) + [tok.eos_token_id]
+                             for x in ('7', '8')])
+    labels = examples.clone()
+    labels[:, :len(prefix)] = -100
+    opt = torch.optim.AdamW(model.parameters(), lr=.02)
+    for _ in range(30):
+        opt.zero_grad(set_to_none=True)
+        loss = model(input_ids=examples, labels=labels, use_cache=False).loss
+        loss.backward()
+        opt.step()
+    model.save_pretrained(folder)
+
+
 @unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers')),
                      'install training/requirements-sft.txt plus PyTorch')
 class SFTTests(unittest.TestCase):
@@ -126,7 +149,7 @@ class SFTTests(unittest.TestCase):
 
     def test_legacy_sft_resume_keeps_the_complete_validation_view(self):
         import torch
-        from training.data_cache_compat import AUTO_VALIDATION, VALIDATION_SAMPLING
+        from training.data_cache_compat import AUTO_VALIDATION, ESC_OFF, VALIDATION_SAMPLING
 
         def train(folder, *extra):
             with redirect_stdout(io.StringIO()):
@@ -137,7 +160,9 @@ class SFTTests(unittest.TestCase):
                            weights_only=True, map_location='cpu')
         state['signature']['data']['validation'].pop('sampling')
         state['signature']['source_sha256'].pop('validation_sampling.py')
-        state['signature']['source_sha256']['train.py'] = AUTO_VALIDATION['train.py'][1]
+        sources = state['signature']['source_sha256']
+        sources.update({name: ESC_OFF[name][0] for name in sources.keys() & ESC_OFF.keys()})
+        sources['train.py'] = AUTO_VALIDATION['train.py'][1]
         state['signature']['source_sha256']['data_cache.py'] = VALIDATION_SAMPLING['data_cache.py'][0]
         legacy = self.root / 'legacy-sft.pt'
         torch.save(state, legacy)

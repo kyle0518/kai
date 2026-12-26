@@ -25,7 +25,7 @@ COMMANDS = {
 def smoke(argv):
     from . import full, optimizer_mix, prepare_sft, train, qwen
     from kai_model import mtp_config, ple_config
-    from kai_model.architecture_config import add_gated_residual_option
+    from kai_model.architecture_config import add_residual_options
     from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers, loop_flags
     from .arguments import (add_attention_options, add_model_split, add_parallelism_option,
                             check_attention_options, check_model_split)
@@ -42,7 +42,7 @@ def smoke(argv):
     p.add_argument('--revision')
     add_loop_option(p)
     add_loop_layers_option(p)
-    add_gated_residual_option(p)
+    add_residual_options(p)
     p.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
     p.add_argument('--optimizer', choices=tuple(full.OPTIMIZER_IDS))
     optimizer_mix.add_option(p)
@@ -70,7 +70,11 @@ def smoke(argv):
                            *(['--optimizer', args.optimizer] if args.optimizer else []),
                            *(['--optimizer-config', str(args.optimizer_config)] if args.optimizer_config else []),
                            *(['--wsd'] if args.wsd else []),
-                           *loop_flags(args.architecture, args.loop_layers),
+                           *loop_flags(args.architecture, args.loop_layers, loop_lora=args.loop_lora,
+                                       loop_lora_rank=args.loop_lora_rank),
+                           *(['--block-attnres'] if args.block_attnres else []),
+                           *(['--s0'] if args.s0 else []),
+                           *(['--esc'] if args.esc else []),
                            *(['--gated-residual'] if args.gated_residual else []),
                            '--gradient-accumulation', '2' if args.parallelism == 'mp-pipeline' else '1',
                            '--save-every', '1',

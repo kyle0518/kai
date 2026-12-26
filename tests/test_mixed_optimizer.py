@@ -208,7 +208,6 @@ class MixedOptimizerTests(unittest.TestCase):
     def test_bench_and_planner_keep_custom_mix_config(self):
         from types import SimpleNamespace
         from training import cli, plan_training
-        from training import kaggle_cli
         from .test_plan_training import card
         from .test_sft import tiny_model
         import torch
@@ -225,11 +224,7 @@ class MixedOptimizerTests(unittest.TestCase):
             cli.main(['bench-train', '--model', str(self.root/'tiny'), '--device', 'cpu',
                       '--gradient-accumulation', '1', '--max-length', '8', '--warmup', '1',
                       '--repeats', '1', '--json', str(report_path), *args])
-            kaggle_cli.main(['build', '--kernel', 'testuser/custom-mix', '--accelerator', 'NvidiaL4',
-                             '--output', str(self.root/'notebook'), *args])
         self.assertEqual(json.loads(report_path.read_text())['optimizer_mix'], config)
-        notebook = json.loads((self.root/'notebook'/'kai-plan.json').read_text())
-        self.assertEqual(notebook['job']['optimizer_mix'], config)
         options = SimpleNamespace(stage='cpt', architecture='dense', model=str(self.root/'tiny'),
                                   optimizer='mix', optimizer_mix=config, optimizer_config=path,
                                   max_length=64, batch_size=1, data=None, output=None, revision=None)

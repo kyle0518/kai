@@ -31,11 +31,55 @@ KAI 以[官方 Qwen3.5](https://huggingface.co/collections/Qwen/qwen35) 的文�
 | --- | --- | --- |
 | Dense | 原版 Qwen3.5 文字解碼器，更新所有參數。 | 不加 `--loop` |
 | Loop | 中間兩個可變長度核心各跑兩輪（預設共 8 層），兩個寫回閘門以零起步。 | `--loop`；可加 `--loop-layers N` |
+| S₀ | 每個 Gated DeltaNet 層各有一份可訓練的初始記憶，從零開始，與主幹一起更新。 | `--s0` |
+| Block AttnRes | 每四層讀取前面各組的更新，以零初始化閘門加回殘差。 | `--block-attnres` |
+| ESC | 各層首次執行前，用獨立的零初始化係數加回正規化後的輸入 embedding。 | `--esc` |
 | Gated Residual | Attention／DeltaNet 與 MLP 的殘差增加閘門，初始化不改變原輸出。 | `--gated-residual` |
 | N-gram PLE | 共享一組精確 bigram/trigram 表。各位置有自己的寫回，預設按深度分布。 | `--ple`；可加 `--ple-groups 1,3,5` |
 | 遞迴 MTP | 用原本的共享模組預測後面的 token；預設每次 optimizer 更新從 1–2 步抽一次。 | `--mtp`；可加 `--mtp-min-depth 2 --mtp-max-depth 3` |
 
 基礎架構只有 Dense 和 Loop。其餘是獨立開關，先比較單項，再根據結果測組合。如果補上正確前文就能解題，先修資料或檢索，不必先加模型深度。
+
+## S0
+
+`--s0` 參考 [S₀ Tuning](https://arxiv.org/abs/2604.01168) 的初始狀態設計。原論文凍結主幹，KAI 在全參數 CPT 或 SFT 同時更新主幹和各層的 `linear_attn.kai_s0`。預設關閉。每個 Gated DeltaNet 實體層增加一個形狀為「V 頭數 × K 頭維度 × V 頭維度」的矩陣。初值為零，卷積和全注意力的初始化維持原樣。
+
+每個獨立訓練視窗或新對話從相同的已學權重起步。Loop 兩輪共用起始值，各自更新快取。續接快取時直接使用先前的狀態，沒有額外的逐 token 矩陣運算。重新開啟對話不會帶入上次的聊天內容。
+
+| 模型 | 實體層數（GDN） | 新增參數 | BF16 權重 | FP32 權重 |
+| --- | ---: | ---: | ---: | ---: |
+| 0.8B | 18 | 4,718,592 | 9 MiB | 18 MiB |
+| 4B | 24 | 12,582,912 | 24 MiB | 48 MiB |
+
+可單獨使用或搭配 Loop。續訓須保留相同開關。CPT 轉 SFT 時保留 `--s0` 可繼承初始矩陣，新增開關從零開始，省略會移除。支援 CPU／CUDA 全參數訓練與 PyTorch 推論，尚未支援 TPU、QAT、RL、原生 ARM 引擎及標準 GGUF 匯出。繁中對話品質需另行評估。
+
+```bash
+./kai plan cpt --model Qwen/Qwen3.5-0.8B --loop --loop-lora --s0
+```
+
+## Block AttnRes
+
+`--block-attnres` 是 KAI 參考 [Attention Residuals](https://arxiv.org/abs/2603.15031) 設計的輕量版。保留原始殘差，僅在 L4、L8、L12 等每組起點第一次執行前讀取，層號從零起算。每個 token 的來源包括原始 embedding 與先前每四層的淨更新（組末輸出減去組首輸入）。Loop 重訪不讀寫，核心後的邊界使用閘門合併後的結果。加回結果後才做 ESC。
+
+每個邊界各有一個查詢向量 q 和一個純量 g。對每個來源 s 計算 `q · RMSNorm(s)`，沿深度做 softmax，再把原始來源的加權和乘上 `tanh(g)` 加回主幹。兩個參數都從零開始，第一步先學閘門，之後才學查詢。0.8B 有 5 個邊界、5,125 個參數，4B 有 7 個邊界、17,927 個參數。讀取需要暫存當次前向的更新，不增加跨 token 的 KV 或 DeltaNet 快取槽。
+
+可在 CPU／CUDA 全參數 CPT、SFT、PyTorch 評估與測速使用。續訓保留原開關。CPT 轉 SFT 時保留開關可繼承權重，新增開關從零開始，省略會移除。雙卡切層使用 `--parallelism mp`，目前不支援 MP pipeline、QAT、RL 或標準 GGUF 匯出。
+
+```bash
+./kai plan cpt --model Qwen/Qwen3.5-0.8B --loop --loop-lora --block-attnres
+```
+
+## ESC
+
+`--esc` 重用原始 token embedding，每次前向只做一次無可訓練權重的 RMSNorm。實體層 i 首次執行前，更新 `h = h + α[i] × RMSNorm(embedding)`。Loop 第二輪跳過這一步。PLE 保留自己的動態閘門，在指定層執行後寫回詞組資訊。
+
+`model.kai_esc` 的係數從零開始，0.8B 增加 24 個參數，4B 增加 32 個。續訓必須沿用原開關。從 CPT 用 `--init-full` 轉 SFT 時，保留 `--esc` 可繼承係數，新增會從零開始，省略會移除。
+
+先在 0.8B 固定繁中資料、種子、訓練 token 數及評估題，跑 Dense、`--esc`、`--ple` 和 `--esc --ple` 四組。比較未見對話題的品質、驗證損失和相同上下文長度下的解碼速度。
+
+在 `./kai eval --full-run …` 加上 `--probe-writes`，會用第一題的第一輪提示另外量一次，將各層 ESC 係數、ESC 寫入的均方根值及各位置 PLE 寫入的均方根值存到 `full/writes.json`。這項診斷不計入生成時間，單題的數值只能用來檢查訊號。
+
+目前支援 CPU／CUDA 全參數 CPT、SFT 和 PyTorch 評估。雙卡切層請用 `--parallelism mp`。尚未支援 MP pipeline、QAT、RL 或標準 GGUF 匯出。量化 4B 的 CPU 速度需要在支援 ESC 的推論引擎上另測。
 
 ## 做可比較的對照
 

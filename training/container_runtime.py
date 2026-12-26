@@ -1,4 +1,4 @@
-"""GPU Linux setup and preflight. Never auto-install PyTorch, start jobs, or access Kaggle."""
+"""GPU Linux setup and preflight. Never auto-install PyTorch or start jobs."""
 import argparse
 from importlib.metadata import PackageNotFoundError, version
 import os
@@ -61,7 +61,7 @@ def doctor(argv):
     p = argparse.ArgumentParser(prog='kai doctor', description='Check the actual training Python and visible GPUs.')
     add_gdn_options(p)
     add_loop_option(p, help='also probe the Loop gate and its configured schedule')
-    add_loop_layers_option(p)
+    add_loop_layers_option(p, allow_lora=False)
     p.add_argument('--model', default=qwen.MODEL_ID,
                    help='model whose native GDN shape to probe (default: pinned Qwen3.5-2B)')
     p.add_argument('--revision', help='Hub revision for --model; built-in Qwen pins are automatic')

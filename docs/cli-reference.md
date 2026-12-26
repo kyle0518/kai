@@ -18,6 +18,11 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--revision REF` | Built-ins stay pinned; other Hub models use their latest default-branch commit | A Hub commit, tag, or branch can override this. The planner prints the resolved SHA for training. Omit for local snapshots. |
 | `--loop` | Off (Dense) | Enable the two repeated central cores for the plan and suggested command. |
 | `--loop-layers N` | `8` with `--loop` | Set the fresh central width. N is a multiple of 4, at least 8, and leaves complete groups on both sides; the planner and emitted command use the same width. |
+| `--loop-lora` | Off | Requires `--loop`. Apply LoRA to DeltaNet or full attention and the MLP in every core layer on its second visit. Fresh runs also give this visit two independent RMSNorms per layer. |
+| `--loop-lora-rank R` | `8` when new | Requires `--loop-lora`. Omit to inherit the saved rank on resume or transfer. |
+| `--s0` | off | Train one zero-initialized recurrent state per Gated DeltaNet layer alongside the backbone. |
+| `--block-attnres` | off | Read earlier group updates at four-layer boundaries with a zero-initialized gate. |
+| `--esc` | off | Add the normalized input embedding before each layer’s first visit using a separate scalar initialized to zero. |
 | `--gated-residual` | off | Apply identity-initialized residual gates on Dense or Loop. |
 | `--ple` / `--ple-groups 1,3,5` | off / automatic by depth | Estimate the shared N-gram tables and per-group read-outs; recommend serial MP rather than MP pipeline. |
 | `--optimizer {auto,adafactor,adamw,muon,lion,mix}` | `auto` | Prefers Muon for CPT on native BF16 or AdamW for SFT when the same layout fits; can choose Adafactor to save memory. A named optimizer is fixed. |
@@ -81,10 +86,15 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--save-best` | Off | `--save-best` writes a post-write-verified `checkpoint.best.pt` and atomic `checkpoint.best.json` checksum sidecar when the selected validation score improves. Requires `--eval-every > 0` or `auto`; `summary.json` records raw `best_validation_loss`/`best_step` and the selection `best_score`. Best state is local to each output run. |
 | `--best-loss-ema ALPHA` | `0` | With `--save-best`, select by an EMA of validation loss. `0` uses raw loss and `1` is equivalent to raw loss; values between smooth selection only. Raw best loss and step remain authoritative. Requires `--save-best`. |
 | `--keep-best-previous` | Off | With `--save-best`, rotate the replaced best checkpoint and sidecar to `checkpoint.best.prev.pt` / `.json`. A corrupt primary can then fall back to the previous verified best. |
-| `--restore-best PATH` | Unset | Start a fresh run from `checkpoint.best.pt` weights only. Never restores optimizer, scaler, data cursor or resume signature; cannot be combined with `--resume`, `--init-full` or `--dry-run`. |
+| `--restore-best PATH` | Unset | Start from the best weights with a fresh optimizer, scaler and data cursor. For PLE, use `--ple` with the original model and architecture. Omit `--ple-groups` to inherit the saved groups. The trainer verifies and reuses the original n-gram index. The mixed optimizer uses trained PLE rates. `run.json` records the loaded path, SHA-256 and step. Incompatible with `--resume`, `--init-full` and `--dry-run`. |
 | `--loop` | Off (Dense) | Enable Loop Transformer. |
 | `--loop-layers N` | `8` for a fresh Loop; inherited on resume | Adjust the central width (multiple of 4, minimum 8). Resume and same-type transfer omit it to keep the exact saved interval; an explicit conflicting width is rejected. |
 | `--ple` | Off | Enable N-gram gated injection; set reader sites with `--ple-groups`. |
+| `--loop-lora` | Off | Requires `--loop`. Apply LoRA to DeltaNet or full attention and the MLP in every core layer on its second visit. Fresh runs also give this visit two independent RMSNorms per layer. |
+| `--loop-lora-rank R` | `8` when new | Requires `--loop-lora`. Omit to inherit the saved rank on resume or transfer. |
+| `--s0` | off | Train one zero-initialized recurrent state per Gated DeltaNet layer alongside the backbone. |
+| `--block-attnres` | off | Read earlier group updates at four-layer boundaries with a zero-initialized gate. |
+| `--esc` | off | Add the normalized input embedding before each layer’s first visit using a separate scalar initialized to zero. |
 | `--gated-residual` | Off | Enable layer-level residual gates. |
 | `--mtp` | Off | Reuse the pretrained Qwen3.5 MTP block for sequential future-token losses. [MTP settings](mtp.md). |
 | `--mtp-min-depth` | `1` | Lower bound of the sampled extra prediction steps. |
@@ -111,6 +121,6 @@ Non-finite loss/gradient normally stops training and saves diagnostics and the l
 
 ## Evaluation and reviewed release
 
-`./kai eval` accepts `--full-run`, optional `--prepared-data`, and an optional preregistered `--seal`. `--write-seal PATH` writes the current benchmark/decoding protocol without loading Torch or a model. A sealed Studio canary must use paired `base/full` variants, bind the exact prepared manifest, and complete every blind-review label before release.
+`./kai eval` accepts `--full-run`, optional `--prepared-data`, and an optional preregistered `--seal`. With `--full-run`, add `--probe-writes` to save ESC and PLE update magnitudes for the first prompt in `full/writes.json`. `--write-seal PATH` writes the current benchmark/decoding protocol without loading Torch or a model. A sealed Studio canary must use paired `base/full` variants, bind the exact prepared manifest, and complete every blind-review label before release.
 
 `./kai release verify|approve|check` verifies the offline chain from a strict two-conversation `kai_sft_export_v3` export through prepared data, completed SFT training, checkpoint checksum, sealed evaluation, and human review. `approve` writes a new immutable receipt; `check` rejects any artifact chain that does not match an approved receipt. See the [SFT Studio guide](sft-studio.zh-TW.md) for full commands.

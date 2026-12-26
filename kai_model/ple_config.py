@@ -145,8 +145,8 @@ def supports(args):
     return args.stage in ('cpt', 'sft') and args.method == 'full' and args.device in ('cpu', 'cuda')
 
 
-def resolve(args, rows, tokenizer, parent, group=None):
-    """Reuse the saved index on resume/transfer; DDP counts it just once."""
+def resolve(args, rows, tokenizer, parent, group=None, *, best_index=None):
+    """Reuse a verified best index or the saved resume/transfer index before counting fresh keys."""
     import torch
 
     requested = getattr(args, 'ple', False)
@@ -158,9 +158,9 @@ def resolve(args, rows, tokenizer, parent, group=None):
     path = args.resume if args.resume else (
         args.init_full / 'checkpoint.pt' if parent and parent.get('ple') else None)
     source = torch.load(path, map_location='cpu', mmap=True, weights_only=True) if path else None
-    saved = from_checkpoint(source) if source is not None else None
+    saved = from_checkpoint(source) if source is not None else best_index
     if saved is not None and selected is not None and groups(selected) != tuple(saved['groups']):
-        raise ValueError('Cannot change the trained PLE groups on resume or stage transfer')
+        raise ValueError('Cannot change the trained PLE groups on resume, stage transfer or --restore-best')
     if args.resume and saved is None:
         raise ValueError('Checkpoint was trained without --ple; omit it to resume')
     if (not supports(args) or args.architecture_config['architecture'] not in ('dense', 'dualloop')):

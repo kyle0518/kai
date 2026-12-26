@@ -314,7 +314,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
 
     from . import distributed, fsdp2, full, mp_pipeline, precision, qwen, train
     from kai_model import mtp, mtp_config
-    from kai_model.architecture_config import architecture_settings
+    from kai_model.architecture_config import architecture_settings, stored_lora_version
 
     phase('Reading model configuration')
     mode = payload['mode']
@@ -326,12 +326,20 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             saved_architecture['architecture'], layers=saved_architecture['layers'],
             repeats=saved_architecture.get('repeats'), experts=saved_architecture.get('experts'),
             depth=payload['config']['num_hidden_layers'],
-            gated_residual=saved_architecture.get('gated_residual', False))
+            s0=saved_architecture.get('s0', False),
+            block_attnres=saved_architecture.get('block_attnres', False),
+            loop_lora=saved_architecture.get('loop_lora', False),
+            loop_lora_rank=saved_architecture.get('loop_lora_rank'),
+            loop_lora_version=stored_lora_version(saved_architecture),
+            gated_residual=saved_architecture.get('gated_residual', False), esc=saved_architecture.get('esc', False))
     else:
         settings = architecture_settings(
             payload['architecture'], depth=payload['config']['num_hidden_layers'],
-            gated_residual=payload.get('gated_residual', False),
-            loop_layers=payload.get('loop_layers'))
+            gated_residual=payload.get('gated_residual', False), esc=payload.get('esc', False),
+            s0=payload.get('s0', False),
+            block_attnres=payload.get('block_attnres', False),
+            loop_lora_rank=payload.get('loop_lora_rank'),
+            loop_lora=payload.get('loop_lora', False), loop_layers=payload.get('loop_layers'))
     args = SimpleNamespace(stage=payload['stage'], model=payload['model'], revision=None, device='cuda',
                            method='full', architecture_config=settings,
                            loop_layers=payload.get('loop_layers'),

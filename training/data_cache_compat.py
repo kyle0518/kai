@@ -682,32 +682,139 @@ REBASE_UPSTREAM_PARENT = dict(LOOP_WIDTH_BASE, **{
 })
 
 
-def _before_loop_width(current, pairs):
+# With ESC disabled the existing Dense and Loop schedules and state dicts are unchanged.
+ESC_OFF = {
+    'train.py': ('e4c8159ad189c1eaed7610a3d52d2e92da6c019981e344503ef58080ff3e254d',
+                 'ec0d1427b9f1c5f56fdbae6d87f1af0aa34ad2a8b6bf8048071bc0c1d3f99c68'),
+    'full.py': ('ebf782ff2cacbfd8c1e9681a0973ee3e09c42b21452a75d5adac7add80971636',
+                 '38793a7d1e941ed9e58bbbf92d6ef59600ad303519424d27e5759fa53c968148'),
+    'architecture.py': ('8d10f5f5f66b0e9cebba709c3a4e5683473468f9b3011f70c26e26fc7b5d89e0',
+                 'e2cac430a6053a897d614559ad62f07f246ce79258d6c888ac5ce092c398859a'),
+    'architecture_config.py': ('9ccb0367d0eb361436759a4e062702035a8ccbe3f51ad9f8cef08d08ca2f1232',
+                 'b17bc67e0b8c759fbe171f952472a1a6b1cc1f8b7f82f40a4a02e9d86c9a9dda'),
+    'forward.py': ('495384bea3db047fe00cfffaf63ee5213931f841278f5ed3bb6a09addf21ccb6',
+                 '93033f14d971c10fad6a3e97e3ba809868bb4fd46659ce5ceb1a86ab8cc88e31'),
+    'dual_loop.py': ('d8cf24e66ad8f93516f95c584534dad50b83899502030486468ec289e5830cc8',
+                 '926d2d0f57d15e445fd13f7341acb9f0539cfe765cb32a520f8d069af7ad5d31'),
+}
+
+
+# Removing the notebook packager changed only CLI registration and diagnostics.
+CLI_CLEANUP = {
+    'train.py': (ESC_OFF['train.py'][1],
+        '50d7e9ea6786ae96458bdd807ca7a16e0d8e071e41ce196fd7978dd11e5bbf80'),
+    'architecture_config.py': (ESC_OFF['architecture_config.py'][1],
+        '15a392a20c068b2e514f3d0044922dad68eff7ec121f73c06295bd10ebd8070b'),
+}
+
+
+# Without second-visit adapters the original Loop and Dense computations are unchanged.
+LOOP_LORA_OFF = {
+    'train.py': (CLI_CLEANUP['train.py'][1],
+        '3544f263f4fc7f54fb16e80f93289d9ffb61e1b9d8b6b0edd9222681adc2db05'),
+    'full.py': (ESC_OFF['full.py'][1],
+        '6dc45ebb9f5ee20b6ccd687e59ee48d7087be835bebb0dcbfa4a2f7c2db5a6c3'),
+    'architecture.py': (ESC_OFF['architecture.py'][1],
+        '06cc65e012e3aa339b5dd198f7c4c6040df52ab06741094e5f94eff3fd08936e'),
+    'architecture_config.py': (CLI_CLEANUP['architecture_config.py'][1],
+        'e713bc6ebe3ea41bca981bce6a13d997a3a40a66eb4f93e24eeaf6a558607da1'),
+    'forward.py': (ESC_OFF['forward.py'][1],
+        '5375656c23b6c20bf09f79ee57ab2acbafac1f0ae4234b60ba2118570b6bcba9'),
+}
+
+
+# The v1 layout retains its original two o_proj adapters and parameter order.
+LOOP_LORA_V1 = {
+    'train.py': (LOOP_LORA_OFF['train.py'][1],
+        'c8afff969e38e1fa5cb3ebb517917a7a848a138f8e596d7902b0c7ba4c530628'),
+    'full.py': (LOOP_LORA_OFF['full.py'][1],
+        '8adad963ec57a12d4070b4ee565a8a5e81f3527c88a0cdaf4a514e1db6ce2517'),
+    'architecture.py': (LOOP_LORA_OFF['architecture.py'][1],
+        '803594dcfc7b223fb6cf353361b48837d02ec4d1123296de205e74f3ac681d5c'),
+    'architecture_config.py': (LOOP_LORA_OFF['architecture_config.py'][1],
+        '31a3ede30fea2cc791891dd97665d3a860a9c6aa3a361f3665935acbbbcd8d52'),
+    'loop_lora.py': ('f610330cc0e63f916a80c75beeb765c12b54590e8c8ae30e3654b1b719bdf012',
+        'c8c43472959fbdb6eef7605c51566882d442f875c22ac1b4d2e68a63ad0d84ee'),
+}
+
+
+# Boundary reads are opt-in. With them off, all original paths and tensor layouts are unchanged.
+BLOCK_ATTNRES_OFF = {
+    'train.py': (LOOP_LORA_V1['train.py'][1],
+        'aa6adc35ae887c9bd9f2486ae927586fce50eaa68866ec97c334aa35ad8de804'),
+    'full.py': (LOOP_LORA_V1['full.py'][1],
+        '64fbc7d8d77d1e2947ecf5e60fd3b402dbbd0c780761eeb1e0928b5e65c532ed'),
+    'architecture.py': (LOOP_LORA_V1['architecture.py'][1],
+        '86cbff732e29a45eb21cf9fbec44545ad5235d082078bdf6f3a1e60c2ae0fbbd'),
+    'architecture_config.py': (LOOP_LORA_V1['architecture_config.py'][1],
+        'b92d8e4de5ea5892698c6262d66eccd6b0e89f2ad85e3aaf37588b000556f913'),
+    'forward.py': (LOOP_LORA_OFF['forward.py'][1],
+        '926be186d64b97e5c09cae2a0db1d4af0d44debbe2d09dadaeca8dfeef34655d'),
+    'dual_loop.py': ('926d2d0f57d15e445fd13f7341acb9f0539cfe765cb32a520f8d069af7ad5d31',
+        '70d76f0e586f5480c9b75589a3a010324b0c99cdecd646434e4ca5e2f380d151'),
+}
+
+
+# Version 1 and 2 keep shared RMSNorms. The training entry point is unchanged.
+LOOP_SHARED_NORMS = {
+    'loop_lora.py': (LOOP_LORA_V1['loop_lora.py'][1],
+        'bb021c97946cd97d392858cc64fc729a8a9e3bc8a43324026b133511aefde224'),
+    'architecture_config.py': (BLOCK_ATTNRES_OFF['architecture_config.py'][1],
+        '1803c9817ab8aac79e2153c5b685a5eb56c796aa621155c7fc9a4ec6cbc0efbd'),
+    'full.py': (BLOCK_ATTNRES_OFF['full.py'][1],
+        'f77ec55470049295c6af83d217ce5a585a1320044b11f97fde3f1fde9f1d3cc9'),
+}
+
+
+# S0 is strictly opt-in. Existing runs retain the upstream zero-state GDN path.
+S0_OFF = {
+    'architecture.py': (BLOCK_ATTNRES_OFF['architecture.py'][1],
+        '1d5914963a2f3709dc577e2c628c39dc142d8a2d2c330368dc64419f5335ac14'),
+    'architecture_config.py': (LOOP_SHARED_NORMS['architecture_config.py'][1],
+        'f2cda49aaf8513528bb61356bc67276daf4a20b30afd708dd66bbcfac3b0a2a8'),
+    'full.py': (LOOP_SHARED_NORMS['full.py'][1],
+        '9c3d6db2101a615243afe73446d12fbb804e660a899cba9b1421a527e552367f'),
+    'train.py': (BLOCK_ATTNRES_OFF['train.py'][1],
+        'ebb8824f6348ab6231801584f57b9ab1d710c622dd99cb0b1cbd1d5b91cb86e4'),
+}
+
+
+# Only fresh --restore-best initialization changed. Resume still reads the
+# serialized PLE index and the saved mixed-optimizer rate selection.
+BEST_PLE_RESTORE = {
+    'train.py': (S0_OFF['train.py'][1],
+        '3dfaf6a72dfcff0f4e5602e4c2b5d27c4f462eed8faae3f9f58a80c4f3c2d4b7'),
+    'ple_config.py': (LOOP_WIDTH['ple_config.py'][1],
+        '1daaa120d4f6432093b0f3a8b59bf319e57e2bcb35d0c0eb1424b12d9150bd2a'),
+}
+
+
+def _before_source_change(current, pairs, *, anchor='train.py'):
     sources = current.get('source_sha256', {})
     changed = sources.keys() & pairs.keys()
-    if 'train.py' not in changed or any(sources[name] != pairs[name][1] for name in changed):
+    if anchor not in changed or any(sources[name] != pairs[name][1] for name in changed):
         return None
     return dict(current, source_sha256={**sources, **{name: pairs[name][0] for name in changed}})
 
 
 def before_loop_width(current):
-    return _before_loop_width(current, LOOP_WIDTH)
+    return _before_source_change(current, LOOP_WIDTH)
 
 
 def before_loop_width_draft(current):
-    return _before_loop_width(current, LOOP_WIDTH_DRAFT)
+    return _before_source_change(current, LOOP_WIDTH_DRAFT)
 
 
 def before_loop_width_base(current):
-    return _before_loop_width(current, LOOP_WIDTH_BASE)
+    return _before_source_change(current, LOOP_WIDTH_BASE)
 
 
 def before_rebase_loop_parent(current):
-    return _before_loop_width(current, REBASE_LOOP_PARENT)
+    return _before_source_change(current, REBASE_LOOP_PARENT)
 
 
 def before_rebase_upstream_parent(current):
-    return _before_loop_width(current, REBASE_UPSTREAM_PARENT)
+    return _before_source_change(current, REBASE_UPSTREAM_PARENT)
 
 
 def pre_cpt_tokens_match(previous, current):
@@ -715,6 +822,37 @@ def pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    prior = _before_source_change(current, BEST_PLE_RESTORE)
+    if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+        return True
+    if not (current.get('architecture') or {}).get('s0'):
+        prior = _before_source_change(current, S0_OFF)
+        if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+            return True
+    if ((current.get('architecture') or {}).get('loop_lora_version', 1) in (1, 2)
+            and current.get('source_sha256', {}).get('train.py') == BLOCK_ATTNRES_OFF['train.py'][1]):
+        prior = _before_source_change(current, LOOP_SHARED_NORMS, anchor='full.py')
+        if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+            return True
+    if not (current.get('architecture') or {}).get('block_attnres'):
+        prior = _before_source_change(current, BLOCK_ATTNRES_OFF)
+        if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+            return True
+    if 'loop_lora_version' not in (current.get('architecture') or {}):
+        prior = _before_source_change(current, LOOP_LORA_V1)
+        if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+            return True
+    if not (current.get('architecture') or {}).get('loop_lora'):
+        prior = _before_source_change(current, LOOP_LORA_OFF)
+        if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+            return True
+    prior = _before_source_change(current, CLI_CLEANUP)
+    if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+        return True
+    if not (current.get('architecture') or {}).get('esc'):
+        prior = _before_source_change(current, ESC_OFF)
+        if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+            return True
     prior_sync = before_cpu_sync_optimizations(current)
     if prior_sync is not None and (previous == prior_sync
                                    or resume_matches(previous, prior_sync)

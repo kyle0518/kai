@@ -1,10 +1,23 @@
-"""Serializable KAI architecture settings. The Kaggle builder uses only the stdlib."""
+"""Serializable KAI architecture settings."""
 # Keep the stored identity distinct from retired checkpoints labeled 'loop'.
 ARCHITECTURES = ('dense', 'dualloop')
 PUBLIC_ARCHITECTURES = ('dense', 'loop')
 PUBLIC_RECURRENT = ('loop',)
 DEFAULT_LOOP_LAYERS = 8
 LOOP_GROUP_SIZE = 4
+DEFAULT_LOOP_LORA_RANK = 8
+LOOP_LORA_VERSION = 3
+
+
+def stored_lora_version(settings):
+    """Unversioned LoRA checkpoints target only Full Attention o_proj."""
+    return settings.get('loop_lora_version', 1 if settings.get('loop_lora') else None)
+
+
+def validate_loop_lora_rank(rank):
+    if type(rank) is not int or rank < 1:
+        raise ValueError('Loop LoRA rank must be a positive integer')
+    return rank
 
 
 def public_architecture(value):
@@ -118,13 +131,29 @@ def hybrid_depth(decoder):
 
 
 def architecture_settings(architecture='dense', layers=None, repeats=None, experts=None, *,
-                          gated_residual=False, depth=None, loop_layers=None):
+                          gated_residual=False, esc=False, block_attnres=False, s0=False, depth=None, loop_layers=None,
+                          loop_lora=False, loop_lora_rank=None, loop_lora_version=None):
+    if type(s0) is not bool:
+        raise ValueError('Invalid S0 setting')
+    if type(block_attnres) is not bool:
+        raise ValueError('Invalid Block AttnRes setting')
+    if type(esc) is not bool:
+        raise ValueError('Invalid embedding skip setting')
     if type(gated_residual) is not bool:
         raise ValueError('Invalid gated residual setting')
     if architecture == 'loop':
         architecture = 'dualloop'
     if architecture not in ARCHITECTURES:
         raise ValueError(f'architecture must be one of {PUBLIC_ARCHITECTURES}')
+    if type(loop_lora) is not bool:
+        raise ValueError('Invalid Loop LoRA setting')
+    if loop_lora_rank is not None and not loop_lora:
+        raise ValueError('--loop-lora-rank requires --loop-lora')
+    if loop_lora_version is not None and (not loop_lora or type(loop_lora_version) is not int
+                                          or loop_lora_version not in (1, 2, LOOP_LORA_VERSION)):
+        raise ValueError('Invalid Loop LoRA version')
+    if loop_lora and architecture != 'dualloop':
+        raise ValueError('--loop-lora requires --loop')
     if loop_layers is not None:
         loop_layers = validate_loop_layers(loop_layers)
         if architecture != 'dualloop':
@@ -162,9 +191,27 @@ def architecture_settings(architecture='dense', layers=None, repeats=None, exper
     # Preserve exact metadata/signatures when disabled.
     if gated_residual:
         settings['gated_residual'] = True
+    if loop_lora:
+        settings['loop_lora'] = True
+        if loop_lora_version != 1:
+            settings['loop_lora_version'] = loop_lora_version or LOOP_LORA_VERSION
+        settings['loop_lora_rank'] = (DEFAULT_LOOP_LORA_RANK if loop_lora_rank is None
+                                      else validate_loop_lora_rank(loop_lora_rank))
+    if s0:
+        settings['s0'] = True
+    if block_attnres:
+        settings['block_attnres'] = True
+    if esc:
+        settings['esc'] = True
     return settings
 
 
-def add_gated_residual_option(parser):
+def add_residual_options(parser):
+    parser.add_argument('--s0', action='store_true',
+                        help='jointly train a zero-initialized recurrent state per Gated DeltaNet layer')
+    parser.add_argument('--block-attnres', action='store_true',
+                        help='add zero-gated attention over completed four-layer groups at block boundaries')
+    parser.add_argument('--esc', action='store_true',
+                        help='add a zero-initialized embedding skip before each physical layer on its first visit')
     parser.add_argument('--gated-residual', action='store_true',
                         help='gate the Attention/GDN and MLP residual writebacks in all Qwen3.5 layers')

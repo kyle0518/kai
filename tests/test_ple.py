@@ -8,6 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -191,10 +192,74 @@ class PLETests(unittest.TestCase):
             torch.testing.assert_close(actual, engine.model.generate(ids, use_cache=False, max_new_tokens=2))
         self.assertEqual(actual.shape, (1, 6))
 
-    def test_planner_meta_shape_and_kaggle_settings(self):
+    def test_restore_best_keeps_cpt_keys_and_trained_rates_on_new_sft_data(self):
+        from training import train
+
+        def run(stage, name, *options):
+            with redirect_stdout(io.StringIO()):
+                return train.main([
+                    '--stage', stage, '--model', str(self.source), '--device', 'cpu',
+                    '--data', str(self.root / stage), '--output', str(self.root / name),
+                    '--ple', '--max-length', '1024', '--max-steps', '1',
+                    '--gradient-accumulation', '1', '--no-hf-upload', '--no-wandb',
+                    '--no-data-cache', *map(str, options)])
+
+        # Keep the offline optimizer and checkpoint small. Real table sizes are
+        # checked independently in test_real_weight_budget_and_boundaries.
+        with patch.dict(ple_config.ROWS_BY_VERSION, {ple_config.VERSION: 4096}):
+            run('cpt', 'best-source', '--save-best', '--ple-groups', '2,4')
+            folder = self.root / 'best-source'
+            path = folder / 'checkpoint.best.pt'
+            original = torch.load(path, map_location='cpu', weights_only=True)
+            with patch.object(ple_config, 'build', side_effect=AssertionError('unexpected new PLE keys')):
+                with self.assertRaisesRegex(ValueError, 'Cannot change the trained PLE groups'):
+                    run('sft', 'wrong-groups', '--restore-best', path, '--ple-groups', '1,3,5')
+                with self.assertRaisesRegex(ValueError, 'same model architecture'):
+                    run('sft', 'wrong-layout', '--restore-best', path, '--loop')
+                reference = run('sft', 'from-final', '--init-full', folder, '--optimizer', 'mix')
+                with patch.object(train, 'verify_best_checkpoint', wraps=train.verify_best_checkpoint) as verify:
+                    restored = run('sft', 'from-best', '--restore-best', path, '--optimizer', 'mix')
+                    verify.assert_called_once_with(path)
+            self.assertEqual(restored['start_step'], 0)
+            self.assertEqual(restored['validation_loss_before'], reference['validation_loss_before'])
+            result = torch.load(self.root / 'from-best/checkpoint.pt', map_location='cpu', weights_only=True)
+            control = torch.load(self.root / 'from-final/checkpoint.pt', map_location='cpu', weights_only=True)
+            self.assertTrue(result['signature']['optimizer_mix_ple_pretrained'])
+            self.assertEqual(result['ple_index'], original['ple_index'])
+            self.assertEqual(result['signature']['ple'], original['signature']['ple'])
+            torch.testing.assert_close(result['full'], control['full'], rtol=0, atol=0)
+
+            # Rotation may leave only the backup if the job stops between renames.
+            backup = train.previous_checkpoint(path)
+            path.rename(backup)
+            train.best_metadata_path(path).rename(train.best_metadata_path(backup))
+            with patch.object(ple_config, 'build', side_effect=AssertionError('unexpected new PLE keys')):
+                recovered = run('sft', 'from-backup', '--restore-best', path)
+            info = json.loads((self.root / 'from-backup/run.json').read_text())
+            receipt = json.loads(train.best_metadata_path(backup).read_text())
+            self.assertEqual(info['restore_best'], str(backup))
+            self.assertEqual(info['restore_best_sha256'], receipt['sha256'])
+            self.assertEqual(info['restore_best_step'], original['step'])
+            self.assertEqual(info['signature']['ple'], original['signature']['ple'])
+            self.assertEqual(recovered['validation_loss_before'], reference['validation_loss_before'])
+
+    def test_best_restore_change_preserves_exact_resume_only(self):
+        from training.data_cache_compat import BEST_PLE_RESTORE, pre_cpt_tokens_match
+
+        for enabled in (False, True):
+            names = ('train.py', 'ple_config.py') if enabled else ('train.py',)
+            old = dict(stage='cpt', source_sha256={k: BEST_PLE_RESTORE[k][0] for k in names})
+            if enabled:
+                old.update(ple=ple_config.metadata(self.index()), optimizer_mix_ple_pretrained=False)
+            new = dict(old, source_sha256={k: BEST_PLE_RESTORE[k][1] for k in names})
+            self.assertTrue(pre_cpt_tokens_match(old, new))
+            self.assertFalse(pre_cpt_tokens_match(old, dict(new, optimizer_mix_ple_pretrained=True)))
+            for name in names:
+                changed = dict(new, source_sha256={**new['source_sha256'], name: 'unreviewed'})
+                self.assertFalse(pre_cpt_tokens_match(old, changed))
+
+    def test_planner_meta_shape_and_memory(self):
         from training import plan_training, plan_memory
-        from training.kaggle_job import normalize_settings
-        from training.kaggle_cli import RUNTIME
 
         config = dict(model=qwen.MODEL_ID, revision=None, max_length=256, architecture='dualloop',
                       optimizer='adafactor', ple_groups=None)
@@ -209,11 +274,6 @@ class PLETests(unittest.TestCase):
                            plan_memory.estimate(stock['shape'], [stock['single']], mode='single',
                                                 cut=stock['cut'], batch_size=1, max_length=256,
                                                 mixed_precision='off')[0].required)
-        self.assertEqual(normalize_settings(dict(ple=True, architecture='dualloop'))['ple_groups'], [1, 3, 5])
-        with self.assertRaises(ValueError):
-            normalize_settings(dict(ple=True, architecture='dualloop', parallelism='mp-pipeline'))
-        self.assertIn('kai_model/ple.py', RUNTIME)
-        self.assertIn('kai_model/ple_config.py', RUNTIME)
 
     def test_non_ple_resume_fingerprint_and_ple_index_integrity(self):
         from training.data_cache_compat import PLE_OFF, pre_cpt_tokens_match

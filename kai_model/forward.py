@@ -1,11 +1,13 @@
 """Transformer forward: embedding → decoder visits → norm → Qwen language head.
 
 Stock Dense uses Transformers' native decoder (including its native cache).
-KAI's Dense+PLE, split Dense, and Loop use the execution entry below:
+KAI's Dense with PLE, ESC or Block AttnRes, split Dense, and Loop use the execution entry below:
   1. Embed tokens and prepare positions, RoPE, and attention masks.
   2. Look up N-gram features once when PLE is attached.
-  3. Visit physical decoder layers. PLE writes after selected layers, once on
-     the first visit for new indices. Loop visits its two cores twice, then
+  3. Block AttnRes reads prior groups at physical group boundaries.
+     ESC adds normalized input embeddings before each first layer visit.
+     PLE writes once after selected layers on the first visit for new
+     indices. Loop visits its two cores twice, then
      merges each core; legacy PLE readers continue to write after the merge.
      The optional Gated Residual is inside each physical decoder layer.
   4. Normalize the final hidden states; Qwen's tied head produces logits.
@@ -17,9 +19,11 @@ optional parts, and training/ owns data loading, losses, placement and updates.
 import torch
 from torch import nn
 
+from .architecture_config import LOOP_GROUP_SIZE
+
 
 class CachelessBackbone(nn.Module):
-    """Run custom visits; only single-device PLE opts in to Dense caching."""
+    """Run custom visits; single-device PLE, ESC and Block AttnRes support Dense caching."""
 
     def __init__(self, dense):
         super().__init__()
@@ -50,7 +54,7 @@ class CachelessBackbone(nn.Module):
 
     def decode_cache(self, cache, legacy, use_cache):
         if cache is not None or legacy is not None or use_cache:
-            if not hasattr(self, 'kai_ple'):
+            if not any(hasattr(self, name) for name in ('kai_ple', 'kai_esc', 'kai_block_attnres')):
                 raise ValueError('Layer-split backbone requires use_cache=False')
             from .loop_cache import KAICache
 
@@ -107,7 +111,7 @@ class CachelessBackbone(nn.Module):
                 'linear_attention': create_recurrent_attention_mask(**args)}
 
     def run_decoder(self, hidden, state, kwargs, cache, ple_values):
-        visit = LayerVisits(self, state, kwargs, ple_values)
+        visit = LayerVisits(self, state, kwargs, ple_values, hidden)
         return visit(hidden, 0, len(self.layers), cache)
 
     def _ple_values(self, input_ids, attention_mask, positions, cache=None):
@@ -120,17 +124,40 @@ class CachelessBackbone(nn.Module):
         return hidden
 
 
+def enable_esc(decoder):
+    """One scalar per physical layer, owned by the backbone for FSDP and serial MP."""
+    if hasattr(decoder, 'kai_esc'):
+        raise ValueError('ESC has already been attached')
+    if not isinstance(decoder, CachelessBackbone):
+        decoder = CachelessBackbone(decoder)
+    decoder.kai_esc = nn.Parameter(torch.zeros(len(decoder.layers), device=decoder.embed_tokens.weight.device,
+                                               dtype=torch.float32))
+    return decoder
+
+
 class LayerVisits:
     """Run stock or Gated Residual layers; transfer decoder context once per device."""
 
-    def __init__(self, backbone, state, kwargs, ple_values):
+    def __init__(self, backbone, state, kwargs, ple_values, embedding):
         self.backbone = backbone
         self.state = state
         self.kwargs = kwargs
         self.ple_values = ple_values
         self.contexts = {}
+        self.history = None
+        if hasattr(backbone, 'kai_block_attnres'):
+            from .block_attnres import BlockHistory
 
-    def __call__(self, hidden, start, end, cache, *, read_ple=True):
+            self.history = BlockHistory(backbone.kai_block_attnres, embedding)
+        # Request-local, differentiable, and shared across both Loop cores. Cached
+        # decoding only normalizes the new tokens. Keep the embedding table tied.
+        self.esc = ()
+        if hasattr(backbone, 'kai_esc'):
+            normalized = nn.functional.rms_norm(embedding.float(), (embedding.size(-1),),
+                                                eps=backbone.config.rms_norm_eps)
+            self.esc = (normalized, backbone.kai_esc.float())
+
+    def __call__(self, hidden, start, end, cache, *, read_ple=True, first_visit=True):
         rotary, masks, positions = self.state
         backbone = self.backbone
         for index in range(start, end):
@@ -141,11 +168,21 @@ class LayerVisits:
                     tuple(t.to(target) for t in rotary),
                     {kind: mask.to(target) if mask is not None else None for kind, mask in masks.items()},
                     positions.to(target) if positions is not None else None,
+                    tuple(t.to(target) for t in self.esc),
                 )
-            pos, attention, ids = self.contexts[target]
-            hidden = layer(hidden.to(target), position_embeddings=pos,
+            pos, attention, ids, esc = self.contexts[target]
+            hidden = hidden.to(target)
+            if self.history is not None and first_visit and index and index % LOOP_GROUP_SIZE == 0:
+                hidden = self.history.boundary(hidden, index)
+            if esc and first_visit:
+                embedding, alpha = esc
+                hidden = torch.addcmul(hidden.float(), embedding, alpha[index]).to(hidden.dtype)
+            kwargs = self.kwargs
+            if not first_visit and index in getattr(backbone, 'loop_lora_layers', ()):
+                kwargs = dict(kwargs, kai_loop_second=True)
+            hidden = layer(hidden, position_embeddings=pos,
                            attention_mask=attention[backbone.config.layer_types[index]],
-                           position_ids=ids, cache=cache, use_cache=cache is not None, **self.kwargs)
+                           position_ids=ids, cache=cache, use_cache=cache is not None, **kwargs)
             if read_ple:
                 hidden = backbone._ple_after(hidden, index, self.ple_values)
         return hidden

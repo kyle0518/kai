@@ -245,6 +245,8 @@ Notes:
 
 ### 2.3 Data route B: generate conversations with SFT Studio
 
+When generating SFT data, include [multi-turn memory questions](docs/sft-studio.zh-TW.md#多輪對話記憶) that test recall after several turns, resistance to distractions, and the distinction between confirmed changes and withdrawn proposals.
+
 SFT Studio generates multi-turn conversations with OpenAI, Mistral, or Gemini, using KAI's character and an optional SillyTavern V2/V3 card. Credentials and the workspace stay outside the Git checkout by default:
 
 - `~/.config/kai/sft-studio.env`, which must have mode `600`
@@ -423,14 +425,19 @@ Higher reward does not necessarily mean better quality. Roll back to SFT if read
 
 ## Model switches
 
-KAI provides four optional improvements on the Qwen3.5 text backbone. Add the flags you want to `./kai plan` or `./kai train`; you can combine them.
+KAI provides five optional improvements on the Qwen3.5 text backbone. Add the flags you want to `./kai plan` or `./kai train`; you can combine them.
 
 | Improvement | What it does | Flag |
 | --- | --- | --- |
 | <a id="ple"></a>[N-gram PLE](docs/architecture-lab.md#n-gram-ple-placement) | Uses shared two- and three-token lookups at the input, thinking-core start, and thinking-core end boundaries. | `--ple` |
+| <a id="s0"></a>[S₀](docs/architecture-lab.md#s0) | Train one zero-initialized recurrent state per Gated DeltaNet layer alongside the backbone. | `--s0` |
+| <a id="block-attnres"></a>[Block AttnRes](docs/architecture-lab.md#block-attnres) | Read earlier group updates at four-layer boundaries with a zero-initialized gate. | `--block-attnres` |
+| <a id="esc"></a>[ESC](docs/architecture-lab.md#esc) | Add the normalized input embedding before each layer’s first visit using a separate scalar initialized to zero. | `--esc` |
 | <a id="gated-residual"></a>[Gated Residual](docs/architecture-lab.md) | Gives the DeltaNet/Attention and MLP branches separate gates to control how much each writes back to the backbone. | `--gated-residual` |
 | <a id="loop"></a>[Loop Transformer](docs/dual-loop.md) | Runs two central cores one extra time each with shared weights and independent second-pass gates. | `--loop`; optional `--loop-layers N` |
 | [MTP](docs/mtp.md) | Trains the model to predict later tokens as well as the next token. It does not enable speculative decoding. | `--mtp` |
+
+Use `--loop --loop-lora` for [Loop LoRA](docs/dual-loop.md#loop-lora) on the second visit to every layer in both cores. The default rank is 8. Fresh runs also copy both RMSNorms per core layer for independent use on the second visit. Training still updates the full backbone.
 
 Loop defaults to an 8-layer central core and adapts its position to the model config. `--loop-layers N` changes a fresh run's width in complete four-layer groups. Resume and evaluation restore the exact saved interval and PLE index rather than applying new defaults.
 

@@ -9,56 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from training import kaggle_cli, kaggle_job, prepare_sft, prepare_stage
-
-
-class BuildTPUTests(unittest.TestCase):
-    def test_build_all_four_stages_dense(self):
-        self.enterContext(redirect_stdout(io.StringIO()))
-        root = Path(self.enterContext(TemporaryDirectory()))
-        for arch in ('dense',):
-            prev = None
-            for stage in ('cpt', 'sft', 'rl', 'qat'):
-                out = root / f'{arch}-{stage}'
-                args = ['build', '--kernel', f'owner/kai-{arch}-{stage}', '--device', 'tpu',
-                        '--stage', stage, '--output', str(out), '--mode', 'train',
-                        '--from-dataset', f'owner/data-{stage}']
-                args.extend(['--from-kernel', prev] if prev else ['--model', kaggle_job.MODEL_ID])
-                cfg = kaggle_cli.main(args)
-                plan = json.loads((out / 'kai-plan.json').read_text())
-                self.assertEqual((cfg['enable_gpu'], cfg['enable_tpu']), ('false', 'true'))
-                self.assertNotIn('method', plan['job'])
-                self.assertEqual(plan['job']['architecture'], arch)
-                self.assertEqual(plan['job']['from_kernel'], prev)
-                self.assertEqual(kaggle_job.normalize_settings(plan['job']), plan['job'])
-                prev = cfg['id']
-
-    def test_download_free_probe_and_rejection_of_other_devices(self):
-        self.enterContext(redirect_stdout(io.StringIO()))
-        root = Path(self.enterContext(TemporaryDirectory()))
-        out = root/'notebook'
-        kaggle_cli.main(['build', '--kernel', 'owner/kai-tpu-probe', '--device', 'tpu', '--mode', 'probe',
-                         '--offline', '--no-install', '--output', str(out)])
-        cfg = json.loads((out/'kai-plan.json').read_text())['job']
-        self.assertEqual(kaggle_job.normalize_settings(cfg), cfg)
-        self.assertIsNone(cfg['architecture_layers'])
-        self.assertIn('training/tpu_probe.py', json.loads((out/'kai-plan.json').read_text())['code_files'])
-        for override in ({'device':'cuda'}, {'architecture_layers':[0]}, {'method':'rslora'}, {'max_steps': 2}):
-            with self.assertRaises(ValueError): kaggle_job.normalize_settings({**cfg, **override})
-        cfg['output'] = str(root/'working/probe')
-        (root/'working').mkdir()
-        seen = []
-        def execute(argv, env):
-            self.assertIn('training.tpu_probe', argv)
-            self.assertEqual(env['HF_HUB_OFFLINE'], '1')
-            seen.append(argv)
-            Path(argv[-1]).write_text(json.dumps(dict(synthetic=True, update_steps=1, device='cpu',
-                                                       architecture='dense', grad_norm=1, checkpoint_bytes=2)))
-        with patch.object(kaggle_job, 'preflight'), patch.object(kaggle_job, 'execute', side_effect=execute):
-            with self.assertRaisesRegex(RuntimeError, 'native TPU'):
-                kaggle_job.run(cfg, root)
-        self.assertEqual(len(seen), 1)
-        self.assertEqual(json.loads((Path(cfg['output'])/'job.json').read_text())['status'], 'failed')
+from training import prepare_sft, prepare_stage
 
 
 @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers')), 'install training dependencies')
@@ -101,7 +52,7 @@ class HostUpdateTests(unittest.TestCase):
     def test_real_gradients_resume_and_cross_stage_transfer(self):
         import torch
         from training import full, qwen, rl
-        from .test_kaggle_chain import two_answer_snapshot
+        from .test_sft import two_answer_snapshot
         two_answer_snapshot(self.snap)
         prepare_stage.prepare('cpt', self.root / 'cpt')
         prepare_sft.main(['--output', str(self.root/'sft')])
@@ -120,7 +71,7 @@ class HostUpdateTests(unittest.TestCase):
         self.train('cpt', 'two', '--max-steps', '2')
         torch.testing.assert_close(checkpoint('two')['full'], checkpoint('resumed')['full'], rtol=0, atol=0)
         self.assertTrue(any(not torch.equal(v,checkpoint('two')['full'][k]) for k,v in one['full'].items()))
-        # The architecture and full FP32 weights must survive the whole Kaggle stage order.
+        # The architecture and full FP32 weights must survive each stage transfer.
         self.train('sft','s1','--init-full',str(self.root/'c1'))
         summary = rl.main(['--device','tpu','--model',str(self.snap),'--data',str(self.root/'rl'),
                            '--init-full',str(self.root/'s1'),'--group-size','64','--max-new-tokens','6',
@@ -144,7 +95,7 @@ class HostUpdateTests(unittest.TestCase):
     def test_bucketed_decode_matches_unpadded_greedy(self):
         import torch
         from training import qwen, rl, train
-        from .test_kaggle_chain import two_answer_snapshot
+        from .test_sft import two_answer_snapshot
         two_answer_snapshot(self.snap)
         tokenizer = qwen.load_tokenizer(str(self.snap))
         device, dtype, _ = train.configure_device('tpu')

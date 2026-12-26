@@ -245,6 +245,8 @@ checkpoint.pt
 
 ### 2.3 資料路線 B：用 SFT Studio 產生對話
 
+生成 SFT 資料時，記得設計[多輪記憶題](docs/sft-studio.zh-TW.md#多輪對話記憶)，考模型能否隔幾輪仍記得前文、排除干擾，並分辨已生效的變更和撤回的提議。
+
 SFT Studio 可搭配 OpenAI、Mistral 或 Gemini，以 KAI 人設及選用的 SillyTavern V2／V3 角色卡產生多輪對話。密鑰與工作區預設放在 Git checkout 外：
 
 - `~/.config/kai/sft-studio.env`，權限必須為 `600`
@@ -423,14 +425,19 @@ reward 上升不代表真實品質上升。若可讀性、誠實度或一般對�
 
 ## 模型開關
 
-KAI 在 Qwen3.5 文字主幹上提供四項選配改進。把想用的參數加到 `./kai plan` 或 `./kai train`，也可以一起使用。
+KAI 在 Qwen3.5 文字主幹上提供五項選配改進。把想用的參數加到 `./kai plan` 或 `./kai train`，也可以一起使用。
 
 | 改進 | 做什麼 | 開啟參數 |
 | --- | --- | --- |
 | <a id="ple"></a>[N-gram PLE](docs/architecture-lab.zh-TW.md#n-gram-ple-接線) | 用共用的 2／3-token 組合表，在輸入、思考核心起點與核心終點三個段落邊界補充詞組資訊。 | `--ple` |
+| <a id="s0"></a>[S₀](docs/architecture-lab.zh-TW.md#s0) | 每個 Gated DeltaNet 層各有一份可訓練的初始記憶，從零開始，與主幹一起更新。 | `--s0` |
+| <a id="block-attnres"></a>[Block AttnRes](docs/architecture-lab.zh-TW.md#block-attnres) | 每四層讀取前面各組的更新，以零初始化閘門加回殘差。 | `--block-attnres` |
+| <a id="esc"></a>[ESC](docs/architecture-lab.zh-TW.md#esc) | 各層首次執行前，用獨立的零初始化係數加回正規化後的輸入 embedding。 | `--esc` |
 | <a id="gated-residual"></a>[Gated Residual](docs/architecture-lab.zh-TW.md) | 在每層替 DeltaNet／Attention 和 MLP 各加一道閘門，調整各分支寫回主幹的幅度。 | `--gated-residual` |
 | <a id="loop"></a>[Loop Transformer](docs/dual-loop.zh-TW.md) | 中間兩個核心各多跑一輪，共用原本權重，並以獨立閘門控制第二輪寫回。 | `--loop`；可加 `--loop-layers N` |
 | [MTP](docs/mtp.zh-TW.md) | 除了下一個 token，訓練時也預測後面幾個 token；不會開啟推測解碼。 | `--mtp` |
+
+搭配 `--loop --loop-lora` 可在 A、B 兩個核心每層的第二輪加上 [Loop LoRA](docs/dual-loop.zh-TW.md#loop-lora)，預設 rank 為 8。新建時每層的第二輪另有兩組獨立 RMSNorm，從第一輪權重複製。主幹仍參與全參數訓練。
 
 Loop 預設使用 8 層中央核心，並依模型 config 自動調整位置。`--loop-layers N` 可按完整四層組調整全新訓練的寬度。resume 與評估會還原確切的舊區間及 PLE 索引，不套用新預設。
 

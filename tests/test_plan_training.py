@@ -645,8 +645,10 @@ print('result-marker', flush=True)
         self.assertNotIn('--revision', tokens)
         self.assertEqual(tokens[tokens.index('--data')+1], args.data)
         self.assertEqual(tokens[tokens.index('--output')+1], destination)
-        with self.assertRaisesRegex(ValueError, 'Output already exists'):
-            plan.unused_output(str(used), 'cpt')
+        self.assertEqual(plan.unused_output(str(used), 'cpt'), str(used / 'run-0001'))
+        self.assertFalse((used / 'run-0001').exists())
+        args.esc = True
+        self.assertIn('--esc', shlex.split(plan.command(args, qwen.BASE_REVISION, choice, 2, '3,5')))
         for flag in ('--max-steps', '--gradient-accumulation', '--validation-windows',
                      '--no-hf-upload', '--no-wandb'):
             self.assertNotIn(flag, tokens)
@@ -684,7 +686,7 @@ print('result-marker', flush=True)
         self.assertEqual(recommended('cpt'), 'runs/cpt-03')
         self.assertEqual(recommended('cpt', '--output', 'runs/cpt-09'), 'runs/cpt-09')
         (runs / 'cpt-09').touch()
-        with chdir(root), self.assertRaisesRegex(ValueError, 'Output already exists'):
+        with chdir(root), self.assertRaisesRegex(ValueError, 'Output exists but is not a directory'):
             plan.unused_output('runs/cpt-09', 'cpt')
         self.assertEqual(recommended('sft', '--output', 'runs/my sft'), 'runs/my sft')
         self.assertEqual({p.name for p in runs.iterdir()}, {'cpt-01', 'cpt-02', 'cpt-09'})
@@ -736,8 +738,9 @@ print('result-marker', flush=True)
         self.assertNotIn('recommended_usage', doc)
 
         out, err = io.StringIO(), io.StringIO()
-        with patch.dict(sys.modules, {'torch': fake_torch}), redirect_stdout(out), redirect_stderr(err):
-            cli.main(['plan'])
+        with (patch.dict(sys.modules, {'torch': fake_torch}), redirect_stdout(out), redirect_stderr(err),
+              patch.object(plan.plan_eta, 'has_training_file', return_value=False)):
+            cli.main(['plan', '--esc'])
         self.assertIn('No recommended training command.', out.getvalue())
         self.assertIn('Plan [1/4] Python & CUDA | [WARN] Could not read any CUDA GPU.', err.getvalue())
         self.assertNotIn('Plan [2/4]', err.getvalue())
@@ -1098,7 +1101,8 @@ class RealModelPlan(unittest.TestCase):
             initial.extend([model.lm_head.weight, model.lm_head.weight.detach().clone()])
             return original_optimizer(model, rate, kind)
 
-        group = SimpleNamespace(rank=0, local=0, size=2, wrap=wrap, numbers=lambda n, d: [n, n])
+        group = SimpleNamespace(rank=0, local=0, size=2, wrap=wrap, numbers=lambda n, d: [n, n],
+                                all_finite=lambda finite, device: finite)
         out = io.StringIO()
         with (patch.object(distributed.Group, 'open', return_value=group),
               patch.object(train, 'configure_device', return_value=(cpu, torch.float32, {})),

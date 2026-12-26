@@ -208,9 +208,10 @@ class EntryTests(unittest.TestCase):
     def test_model_switches_are_independent_opt_in_flags(self):
         from training import train
 
-        defaults = dict(architecture='dense', ple=False, gated_residual=False, mtp=False)
+        defaults = dict(architecture='dense', ple=False, gated_residual=False, esc=False, mtp=False, s0=False, block_attnres=False)
         flags = {'--loop': ('architecture', 'loop'), '--ple': ('ple', True),
-                 '--gated-residual': ('gated_residual', True), '--mtp': ('mtp', True)}
+                 '--block-attnres': ('block_attnres', True), '--s0': ('s0', True),
+                 '--gated-residual': ('gated_residual', True), '--esc': ('esc', True), '--mtp': ('mtp', True)}
         for extra in ([], *([flag] for flag in flags), list(flags)):
             with self.subTest(flags=extra), patch.object(train, 'run', side_effect=lambda args: args):
                 args = cli.main(['train', 'cpt', '--model', 'Qwen/Qwen3.5-2B', '--device', 'cpu',

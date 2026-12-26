@@ -120,7 +120,11 @@ def model_budget(args, torch):
     if args.max_length is not None and args.max_length > config.max_position_embeddings:
         raise ValueError(f'--max-length exceeds the model context ({config.max_position_embeddings:,})')
     settings = architecture_settings(args.architecture, depth=config.num_hidden_layers,
-                                     gated_residual=getattr(args, 'gated_residual', False),
+                                     block_attnres=getattr(args, 'block_attnres', False),
+                                     s0=getattr(args, 's0', False),
+                                     esc=getattr(args, 'esc', False), gated_residual=getattr(args, 'gated_residual', False),
+                                     loop_lora=getattr(args, 'loop_lora', False),
+                                     loop_lora_rank=getattr(args, 'loop_lora_rank', None),
                                      loop_layers=getattr(args, 'loop_layers', None))
     selected_groups = None
     # Meta tensors provide shapes only. Never read safetensors or allocate model weights.
@@ -211,7 +215,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             split_variants = ((requested[1],) if requested is not None and mode == 'split' else
                               (False, True) if pipeline is None else (pipeline,))
             for pipelined in (split_variants if mode == 'split' else (False,)):
-                if pipelined and (mtp_depth or shape.ple_layers):
+                if pipelined and (mtp_depth or shape.ple_layers or shape.esc or shape.block_attnres):
                     continue
                 yield Layout(mode, cards, estimate(shape, states, mode=mode, cut=profile['cut'],
                                                    batch_size=batch_size, max_length=max_length,
@@ -328,6 +332,15 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
             payload['optimizer_mix'] = args.optimizer_mix
         if getattr(args, 'gated_residual', False):
             payload['gated_residual'] = True
+        if getattr(args, 'loop_lora', False):
+            payload['loop_lora'] = True
+            payload['loop_lora_rank'] = getattr(args, 'loop_lora_rank', None)
+        if getattr(args, 'esc', False):
+            payload['esc'] = True
+        if getattr(args, 's0', False):
+            payload['s0'] = True
+        if getattr(args, 'block_attnres', False):
+            payload['block_attnres'] = True
         if getattr(args, 'mtp', False):
             payload.update(mtp_depth=args.mtp_depth, mtp_min_depth=getattr(args, 'mtp_min_depth', args.mtp_depth),
                            mtp_weight=args.mtp_weight, seed=getattr(args, 'seed', plan_eta.TRAIN_SEED))
@@ -463,7 +476,9 @@ def command(args, revision, layout, count, original_visibility):
     indices = tuple(g.index for g in layout.cards)
     visible = selected_visibility(indices, count, original_visibility)
     flags = ['./kai', 'train', args.stage, '--device', 'cuda',
-             *loop_flags(args.architecture, getattr(args, 'loop_layers', None)),
+             *loop_flags(args.architecture, getattr(args, 'loop_layers', None),
+                         loop_lora=getattr(args, 'loop_lora', False),
+                         loop_lora_rank=getattr(args, 'loop_lora_rank', None)),
              '--model', args.model, '--optimizer', args.optimizer,
              '--mixed-precision', layout.mixed_precision, '--tf32', 'on' if layout.tf32 else 'off',
              '--max-length', str(args.max_length),
@@ -484,6 +499,12 @@ def command(args, revision, layout, count, original_visibility):
         flags.extend(('--warmup-steps', str(warmup)))
     if getattr(args, 'gated_residual', False):
         flags.append('--gated-residual')
+    if getattr(args, 'esc', False):
+        flags.append('--esc')
+    if getattr(args, 's0', False):
+        flags.append('--s0')
+    if getattr(args, 'block_attnres', False):
+        flags.append('--block-attnres')
     if getattr(args, 'mtp', False):
         flags.extend(mtp_config.flags(args))
     if getattr(args, 'ple', False):
@@ -679,6 +700,19 @@ def report(args, torch, *, progress=None):
     layout = best.layout if best else None
     if getattr(args, 'mtp', False):
         result['mtp'] = mtp_config.from_args(args)
+    if getattr(args, 'esc', False):
+        result['esc'] = dict(parameters=len(budget['shape'].layer_types))
+        result['notes'].append('ESC injects once per physical layer and uses serial MP for split models.')
+    if getattr(args, 'block_attnres', False):
+        shape = budget['shape']
+        boundaries = len(shape.layer_types) // 4 - 1
+        result['block_attnres'] = dict(boundaries=boundaries, parameters=boundaries * (shape.hidden + 1))
+        result['notes'].append('Block AttnRes reads once per four-layer boundary and uses serial MP for split models.')
+    if getattr(args, 's0', False):
+        shape = budget['shape']
+        count = len(shape.s0_layers)
+        result['s0'] = dict(layers=count, parameters=count * shape.delta_heads * shape.delta_key_dim * shape.delta_value_dim)
+        result['notes'].append('S0 trains one initial state per physical Gated DeltaNet layer, shared across Loop visits.')
     if getattr(args, 'gated_residual', False):
         shape = budget['shape']
         result['gated_residual'] = dict(modules=2 * len(shape.layer_types),
@@ -703,6 +737,11 @@ def report(args, torch, *, progress=None):
                                            delta_visits=visits.count('linear_attention'),
                                            attention_visits=visits.count('full_attention'),
                                            gate_updates=len(shape.dual_cores), cores=list(map(list, shape.dual_cores)))
+        if getattr(args, 'loop_lora', False):
+            result['loop_lora'] = dict(rank=shape.loop_lora_rank, layers=list(shape.loop_lora_layers),
+                                       parameters=shape.loop_lora_parameters)
+            result['loop_rmsnorm'] = dict(modules=shape.loop_rmsnorm_parameters // shape.hidden,
+                                           parameters=shape.loop_rmsnorm_parameters)
         if display_profile.get('cut') is not None and counts:
             left = sum(g[0] < display_profile['cut'] for g in counts)
             result['architecture_work']['split_layer_visits'] = [left, len(counts) - left]
@@ -966,9 +1005,9 @@ def main(argv=None):
     add_parallelism_option(parser, planner=True)
     mp_pipeline.add_option(parser, argparse)
     mtp_config.add_options(parser)
-    from kai_model.architecture_config import add_gated_residual_option
+    from kai_model.architecture_config import add_residual_options
 
-    add_gated_residual_option(parser)
+    add_residual_options(parser)
     ple_config.add_options(parser)
     parser.add_argument('--nproc', type=int, metavar='N',
                         help='fix the number of GPUs for --parallelism ddp or fsdp2')
@@ -1023,6 +1062,10 @@ def main(argv=None):
             parser.error(str(error))
         if not args.ple:
             parser.error('--ple-groups requires --ple')
+    if args.block_attnres and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):
+        parser.error('--block-attnres requires serial MP, use --parallelism mp')
+    if args.esc and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):
+        parser.error('--esc requires serial MP, use --parallelism mp')
     if args.ple and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):
         parser.error('PLE uses Dense or Loop, with serial MP rather than MP pipeline')
     if args.benchmark_startup_timeout < 1 or (args.benchmark_timeout is not None and args.benchmark_timeout < 1):

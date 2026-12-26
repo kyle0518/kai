@@ -2,8 +2,8 @@
 
 Physical layers are never cloned. Training runs both visits even with gates
 initialized to zero; inference likewise uses the serialized schedule and
-independent token histories. There is no attention over depth or additional
-token mixer.
+independent token histories. Optional Block AttnRes reads only at first-visit group
+boundaries, after any preceding core merge.
 """
 import torch
 from torch import nn
@@ -59,6 +59,10 @@ class DualLoopBackbone(CachelessBackbone):
         return self._run_range(x, 0, len(self.layers), state, kwargs, cache, ple_values=ple_values)
 
     def pipeline_stage(self, x, start, end, state):
+        if hasattr(self, 'kai_block_attnres'):
+            raise ValueError('Block AttnRes needs the depth history on both stages; use serial MP')
+        if hasattr(self, 'kai_esc'):
+            raise ValueError('ESC needs the original embedding on both stages; use serial MP')
         # A split can be before, between or after the cores, never within one.
         if any(core[0] < cut <= core[-1] for core in self.cores for cut in (start, end)):
             raise ValueError('Loop MP cannot split a recurrent core')
@@ -67,7 +71,7 @@ class DualLoopBackbone(CachelessBackbone):
     def _run_range(self, x, start, end, state, kwargs, cache, *, ple_values=None):
         from .loop_cache import CacheOffset
 
-        stock = LayerVisits(self, state, kwargs, ple_values)
+        stock = LayerVisits(self, state, kwargs, ple_values, x)
         memory = getattr(self, 'kai_ple', None)
         readers = memory.readers if memory is not None else {}
         version = memory.settings.get('version') if memory is not None else None
@@ -91,7 +95,7 @@ class DualLoopBackbone(CachelessBackbone):
             # equal core width. For A=4/B=8, B starts at D+4, not D+8.
             offset = len(self.layers) + preceding - lo
             second = stock(first, lo, hi, CacheOffset(cache, offset) if cache is not None else None,
-                           read_ple=False)
+                           read_ple=False, first_visit=False)
             x = self.loop_gates[group](first, second)
             if version == 1:
                 # v1 readers are post-merge. A legacy four-layer core keeps

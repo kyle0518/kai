@@ -232,7 +232,7 @@ class DualLoopTests(unittest.TestCase):
         self.assertGreater(data['candidate']['effective_tokens_per_second'], 0)
         self.assertEqual(data['candidate']['effective_tokens_per_update'], data['baseline']['effective_tokens_per_update'])
 
-    def test_training_cli_measures_all_four_features_on_matched_full_updates(self):
+    def test_training_cli_measures_all_features_on_matched_full_updates(self):
         from shutil import copytree
         import torch
         from safetensors.torch import load_file, save_file
@@ -249,14 +249,23 @@ class DualLoopTests(unittest.TestCase):
         shard = next(source.glob('*.safetensors'))
         save_file({**load_file(shard), **tensors}, shard, metadata={'format': 'pt'})
 
-        out = self.root / 'bench-train-four.json'
+        out = self.root / 'bench-train-combined.json'
         result = self.invoke('bench-train', '--model', source, '--device', 'cpu', '--cpu-threads', '1',
-                             '--loop', '--ple', '--gated-residual', '--mtp', '--max-length', '12',
+                             '--loop', '--ple', '--esc', '--gated-residual', '--s0', '--mtp', '--max-length', '12',
+                             '--loop-lora', '--loop-lora-rank', '16',
                              '--gradient-accumulation', '2', '--warmup', '1', '--repeats', '2', '--json', out)
         report = json.loads(out.read_text())
         base, candidate = report['baseline'], report['candidate']
         self.assertEqual(base['architecture'], 'dense')
         self.assertFalse(base['gated_residual'])
+        self.assertFalse(base['esc'])
+        self.assertTrue(candidate['esc'])
+        self.assertEqual(candidate['loop_lora_rank'], 16)
+        self.assertEqual(candidate['hardware']['loop_lora_layers'], list(range(8, 16)))
+        self.assertFalse(base['s0'])
+        self.assertTrue(candidate['s0'])
+        self.assertEqual(candidate['hardware']['s0_layers'], 18)
+        self.assertEqual(candidate['hardware']['esc_parameters'], 24)
         self.assertIsNone(base['ple'])
         self.assertIsNone(base['mtp'])
         self.assertEqual(candidate['architecture'], 'loop')
@@ -324,35 +333,6 @@ class DualLoopTests(unittest.TestCase):
         with (patch.object(HfApi, 'model_info', side_effect=ConnectionError('offline')),
               self.assertRaisesRegex(ValueError, 'use a local snapshot')):
             benchmark_revision(qwen.MODEL_ID)
-
-    def test_kaggle_job_forwards_fixed_architecture(self):
-        from training.kaggle_job import architecture_args, job_architecture, normalize_settings
-        from training.kaggle_cli import RUNTIME
-
-        for path in ('kai_model/dual_loop.py', 'training/mp_dual.py', 'evaluation/training_speed.py',
-                     'evaluation/benchmark_utils.py'):
-            self.assertIn(path, RUNTIME)
-        self.assertNotIn('evaluation/forward_speed.py', RUNTIME)
-        normalized = normalize_settings(dict(architecture='dualloop', parallelism='mp-pipeline'))
-        self.assertEqual(normalized['gradient_accumulation'], 2)
-        with self.assertRaisesRegex(ValueError, 'microbatches'):
-            normalize_settings(dict(architecture='dualloop', parallelism='mp-pipeline', gradient_accumulation=1))
-
-        cfg = dict(architecture='dualloop', architecture_layers=None)
-        self.assertEqual(job_architecture(cfg), architecture_settings('dualloop'))
-        self.assertEqual(architecture_args(cfg),
-                         ['--loop'])
-
-    def test_kaggle_job_forwards_custom_loop_width(self):
-        from training.kaggle_job import architecture_args, normalize_settings
-
-        cfg = normalize_settings(dict(architecture='loop', loop_layers=12))
-        self.assertEqual(architecture_args(cfg), ['--loop', '--loop-layers', '12'])
-        self.assertEqual(normalize_settings(cfg), cfg)
-        resumed = normalize_settings(dict(architecture='loop', resume='/kaggle/input/prior/checkpoint.pt'))
-        self.assertIsNone(resumed['loop_layers'])
-        self.assertIsNone(resumed['architecture_layers'])
-        self.assertEqual(architecture_args(resumed), ['--loop'])
 
     def test_previous_dense_checkpoint_fingerprints_are_not_dualloop(self):
         from training.data_cache_compat import DUAL_LOOP_INTRO, pre_cpt_tokens_match

@@ -150,6 +150,38 @@ class BestCheckpointFileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'No readable best checkpoint'):
             train.restore_best(path, torch.nn.Linear(3, 2))
 
+    def test_ple_index_mismatch_fails_before_copy_and_invalid_index_uses_backup(self):
+        import torch
+        from kai_model import ple, ple_config
+
+        def make_model(index):
+            model = torch.nn.Module()
+            model.model = torch.nn.Linear(2, 2)
+            model.model.kai_ple = ple.Memory(2, index)
+            return model
+
+        path = self.root / 'checkpoint.best.pt'
+        index = dict(version=ple_config.VERSION, groups=[1], excluded=[0], bigram=[1, 2], trigram=[3])
+        other = dict(index, bigram=[1, 4])
+        with patch.dict(ple_config.ROWS_BY_VERSION, {ple_config.VERSION: 8}):
+            source, target = make_model(index), make_model(other)
+            state = dict(step=4, signature=dict(ple=ple_config.metadata(index)), ple_index=index,
+                         full={k: v.detach() for k, v in source.named_parameters()})
+            torch.save(state, path)
+            before = {k: v.detach().clone() for k, v in target.named_parameters()}
+            with self.assertRaisesRegex(ValueError, 'PLE index does not match'):
+                train.restore_best(path, target)
+            torch.testing.assert_close(dict(target.named_parameters()), before, rtol=0, atol=0)
+            for bad in (None, other):
+                torch.save(dict(state, ple_index=bad), path)
+                with self.assertRaisesRegex(ValueError, 'PLE checkpoint index'):
+                    train.verify_best_checkpoint(path)
+            torch.save(state, train.previous_checkpoint(path))
+            same = make_model(index)
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(train.restore_best(path, same), 4)
+            torch.testing.assert_close(dict(same.named_parameters()), state['full'], rtol=0, atol=0)
+
 
 @unittest.skipUnless(HAS_TRAINING_DEPS, 'install training dependencies')
 class BestCheckpointTrainingTests(unittest.TestCase):

@@ -391,7 +391,7 @@ class BudgetTests(unittest.TestCase):
     def test_rl_completion_uploads_but_no_signal_does_not(self):
         from training import rl
         from .test_sft import tiny_model
-        from .test_kaggle_chain import two_answer_snapshot
+        from .test_sft import two_answer_snapshot
 
         with TemporaryDirectory() as td, ExitStack() as stack:
             root = Path(td)

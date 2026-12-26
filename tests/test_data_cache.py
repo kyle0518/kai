@@ -144,21 +144,20 @@ class CacheTests(unittest.TestCase):
             self.assertGreater(len(rows), 0)
         self.assertFalse(self.cache.exists())
 
-    def test_kaggle_staging_copies_only_opted_in_matching_portable_cache(self):
-        from contextlib import redirect_stdout
-        from io import StringIO
-        from training import kaggle_cli
+    def test_flat_cache_replays_only_matching_portable_files(self):
+        from shutil import copyfile
 
         self.cpt_fixture()
         self.cache = self.data / 'token-cache'
         with ExitStack() as stack:
             data_cache.load(self.args(), stack, self.data, 'cpt', FastFixture(), self.verify_cpt)
         (self.cache / ('a' * 64 + '.sqlite3')).write_bytes(b'ignore unrelated file')
-        output = self.root / 'upload'
-        with redirect_stdout(StringIO()):
-            kaggle_cli.main(['stage-data', '--dataset', 'testuser/reviewed', '--stage', 'cpt',
-                             '--prepared', str(self.data), '--output', str(output),
-                             '--include-token-cache', '--license', 'other', '--license-description', 'fixture'])
+        output = self.root / 'flat'
+        output.mkdir()
+        for name in ('manifest.json', 'train.jsonl', 'validation.jsonl'):
+            copyfile(self.data / name, output / name)
+        for path, name in data_cache.portable_files(self.data, 'cpt'):
+            copyfile(path, output / name)
         portable, = output.glob(data_cache.PORTABLE_PREFIX + '*.sqlite3')
         self.assertFalse(portable.name.endswith('a' * 64 + '.sqlite3'))
         self.cache = self.root / 'missing'
@@ -316,9 +315,18 @@ class CacheTests(unittest.TestCase):
 
         old, new = compat.AUTO_VALIDATION['train.py']
         root = Path(__file__).resolve().parents[1]
-        current_hash = compat.VALIDATION_SAMPLING['train.py'][1]
+        prior, intermediate = compat.ESC_OFF['train.py']
+        self.assertEqual(compat.CLI_CLEANUP['train.py'][0], intermediate)
+        prior_lora, first_lora = compat.LOOP_LORA_OFF['train.py']
+        self.assertEqual(compat.LOOP_LORA_V1['train.py'][0], first_lora)
+        self.assertEqual(compat.BLOCK_ATTNRES_OFF['train.py'][0], compat.LOOP_LORA_V1['train.py'][1])
+        self.assertEqual(compat.S0_OFF['train.py'][0], compat.BLOCK_ATTNRES_OFF['train.py'][1])
+        self.assertEqual(compat.BEST_PLE_RESTORE['train.py'][0], compat.S0_OFF['train.py'][1])
+        current_hash = compat.BEST_PLE_RESTORE['train.py'][1]
+        self.assertEqual(compat.CLI_CLEANUP['train.py'][1], prior_lora)
         self.assertEqual(current_hash, file_hash(root / 'training/train.py'))
-        self.assertEqual(compat.TESTED['train.py'], current_hash)
+        self.assertEqual(compat.VALIDATION_SAMPLING['train.py'][1], prior)
+        self.assertEqual(compat.TESTED['train.py'], prior)
         self.assertEqual(compat.VALIDATION_SAMPLING['train.py'][0], new)
         current = dict(stage='cpt', data={'train': 'abc'},
                        source_sha256={'train.py': new, 'full.py': 'same'})

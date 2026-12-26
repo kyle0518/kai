@@ -104,13 +104,16 @@ class FamilyTests(unittest.TestCase):
                 ids = torch.tensor([[5, 7, 19, 28, 11]])
                 with torch.no_grad():
                     expected = model(ids, use_cache=False).logits
-                settings = architecture_settings('loop', gated_residual=True, depth=n)
+                settings = architecture_settings('loop', gated_residual=True, loop_lora=True, s0=True, depth=n)
                 idx = dict(version=2, groups=list(ple_config.default_groups(n)), bigram=[], trigram=[], excluded=[])
                 with patch.dict(ple_config.ROWS_BY_VERSION, {2: 8}):
                     compose_model(model, settings, ple_index=idx)
                 with torch.no_grad():
                     zero = model(ids, use_cache=False).logits
                     torch.testing.assert_close(zero, expected)
+                    for layer in model.model.layers:
+                        if layer.block_type == 'linear_attention':
+                            layer.linear_attn.kai_s0.normal_(std=.1)
                     for gate in model.model.loop_gates:
                         gate.bias.fill_(.2)
                     expected = model(ids, use_cache=False).logits

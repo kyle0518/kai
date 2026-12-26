@@ -30,6 +30,14 @@ class Shape:
     dual_cores: tuple = ()
     gated_residual: bool = False
     ple_layers: tuple = ()
+    esc: bool = False
+    loop_lora_layers: tuple = ()
+    loop_lora_rank: int = 0
+    loop_lora_parameters: int = 0
+    loop_lora_workspace: int = 0
+    block_attnres: bool = False
+    loop_rmsnorm_parameters: int = 0
+    s0_layers: tuple = ()
 
     @classmethod
     def from_model(cls, model, config):
@@ -52,12 +60,24 @@ class Shape:
         intermediate = (config.moe_intermediate_size * config.num_experts_per_tok
                         + config.shared_expert_intermediate_size
                         if getattr(config, 'model_type', None) == 'qwen3_5_moe_text' else config.intermediate_size)
+        lora_params = norm_params = workspace = 0
+        for i in getattr(decoder, 'loop_lora_layers', ()):
+            norm_params += sum(m.kai_second_norm.weight.numel() for m in decoder.layers[i].modules()
+                               if hasattr(m, 'kai_second_norm'))
+            projections = [m for m in decoder.layers[i].modules() if hasattr(m, 'kai_lora_a')]
+            lora_params += sum(m.kai_lora_a.weight.numel() + m.kai_lora_b.weight.numel() for m in projections)
+            workspace = max(workspace, sum(2 * m.out_features + decoder.loop_lora_rank for m in projections))
         return cls(config.hidden_size, intermediate, config.vocab_size,
                    config.num_attention_heads, config.head_dim, config.linear_num_value_heads,
                    config.linear_key_head_dim, config.linear_value_head_dim,
                    model.lm_head.weight.numel(), sum(p.numel() for p in model.parameters()) - sum(elements),
                    elements, tuple(config.layer_types), groups, dual,
-                   bool(getattr(model, '_kai_architecture', {}).get('gated_residual')), ple_layers)
+                   bool(getattr(model, '_kai_architecture', {}).get('gated_residual')), ple_layers,
+                   hasattr(decoder, 'kai_esc'), getattr(decoder, 'loop_lora_layers', ()),
+                   getattr(decoder, 'loop_lora_rank', 0), lora_params, workspace,
+                   hasattr(decoder, 'kai_block_attnres'), norm_params,
+                   tuple(i for i, layer in enumerate(decoder.layers)
+                         if hasattr(getattr(layer, 'linear_attn', None), 'kai_s0')))
 
 
 def fsdp_state(shapes, count, optimizer='adamw', *, muon_masks=None, optimizer_methods=None,
@@ -160,6 +180,15 @@ def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precisio
         stash = boundary * len(groups) + 4 * tokens_squared  # causal mask
         # FP32 delta, RMS, tanh and their backward saves at each local gate.
         stash += 6 * 4 * hidden * sum(start <= g[-1] < end for g in shape.dual_cores)
+        block_work = 0
+        if shape.block_attnres:
+            # FP32 block deltas plus one checkpointed depth read and its backward work.
+            sources = len(shape.layer_types) // 4
+            stash += 4 * hidden * (sources + 2)
+            block_work = 4 * hidden * (5 * sources + 2)
+        if shape.esc:
+            # FP32 normalized embedding, its backward path and writeback workspace.
+            stash += 4 * 4 * hidden
         if shape.ple_layers:
             # Exact index buffers, shared lookup gradients, and retained read-out activations.
             from kai_model.ple_config import ROWS, WIDTH
@@ -168,6 +197,14 @@ def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precisio
                 stash += 2 * ROWS * 8 + 4 * n * (2 * WIDTH + 8)
             stash += 4 * n * (shape.hidden + 8 * WIDTH) * sum(start <= i < end for i in shape.ple_layers)
         work = max((layer_work[g[0]] for g in groups), default=0)
+        if any(start <= i < end for i in shape.loop_lora_layers):
+            # A checkpoint replays a single visit at a time.
+            work += 4 * n * shape.loop_lora_workspace
+        if any(start <= i < end for i in shape.s0_layers):
+            # Initial states and gradients for a rematerialized batch. Model
+            # weights and optimizer state are already counted per physical layer.
+            work += 2 * 4 * batch_size * shape.delta_heads * dk * dv
+        work = max(work, block_work)
         if mode != 'split' or part == 0:
             work = max(work, head_backward)
             if mtp_depth:

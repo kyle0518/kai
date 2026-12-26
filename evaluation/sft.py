@@ -82,9 +82,8 @@ class HFEngine:
             torch.cuda.empty_cache()
         model = self._load_stock()
         if name != 'base':
-            from kai_model.architecture import apply_architecture
-            cfg = {k: v for k, v in self.architecture.items() if k != 'version'}
-            model = apply_architecture(model, **cfg)
+            from kai_model.architecture import compose_model
+            model = compose_model(model, self.architecture)
             self.initialize_variant(model)
         self.model = model.to(self.device).eval()
         self.variant = name
@@ -127,6 +126,36 @@ class HFEngine:
             calls.append(call)
             history.append(dict(role='assistant', content=answer))
         return dict(answers=answers, calls=calls, likelihood=None)
+
+
+def probe_writes(decoder, input_ids):
+    """Measure ESC and PLE updates on a separate unpadded prefill outside generation timing."""
+    import torch
+    from contextlib import ExitStack
+
+    def rms(t):
+        return t.float().square().mean().sqrt()
+
+    def record(reader, inputs, output):
+        writes[names[reader]] = rms(output.float() - inputs[0].float())
+
+    writes = {}
+    result = dict(tokens=input_ids.size(1))
+    with torch.inference_mode(), ExitStack() as stack:
+        hidden = decoder.embed_tokens(input_ids)
+        if hasattr(decoder, 'kai_esc'):
+            normalized = torch.nn.functional.rms_norm(hidden.float(), (hidden.size(-1),),
+                                                      eps=decoder.config.rms_norm_eps)
+            alpha = decoder.kai_esc.float()
+            result['esc_alpha'] = alpha.tolist()
+            result['esc_rms'] = (alpha.abs() * rms(normalized)).tolist()
+        if hasattr(decoder, 'kai_ple'):
+            names = {reader: layer for layer, reader in decoder.kai_ple.readers.items()}
+            for reader in names:
+                stack.enter_context(reader.register_forward_hook(record))
+            decoder(input_ids=input_ids, use_cache=False)
+            result['ple_rms'] = {layer: value.item() for layer, value in writes.items()}
+    return result
 
 
 def diagnose(question, grade, result):
@@ -264,6 +293,14 @@ def report(folder):
     if architecture:
         kind = '全量訓練'
         gate = '＋Gated Residual' if architecture.get('gated_residual') else ''
+        if architecture.get('loop_lora'):
+            gate += '＋Loop LoRA'
+        if architecture.get('block_attnres'):
+            gate += '＋Block AttnRes'
+        if architecture.get('s0'):
+            gate += '＋S0'
+        if architecture.get('esc'):
+            gate += '＋ESC'
         lines[2:2] = [f"原始 dense 文字主幹 vs. {public_architecture(architecture['architecture'])}{gate}＋{kind}。",
                      ('兩組都使用生成快取。' if summary.get('generation_use_cache') else '兩組都不使用生成快取。')
                      + '耗時不可拿去宣稱已達部署效能。' if architecture['architecture'] in RECURRENT else '', '']
@@ -318,6 +355,8 @@ def run(engine, args):
     config = dict(engine=engine.info, benchmark_sha256=digest(list(cases())), variants=variants,
                   profile=args.profile, max_new_tokens=args.max_new_tokens, seed=42,
                   decoding='greedy', enable_thinking=False)
+    if getattr(args, 'probe_writes', False):
+        config['probe_writes'] = True
     if getattr(args, '_prepared_lineage', None) is not None:
         config['prepared_data'] = public_prepared_info(args._prepared_lineage)
     if getattr(args, 'seal', None):
@@ -346,6 +385,12 @@ def run(engine, args):
             suite.save(path, dict(id=req['id'], **result))
             if (i+1) % 4 == 0:
                 print(name, i+1, flush=True)
+        if name == 'full' and config.get('probe_writes'):
+            req, _ = next(iter(cases()))
+            prompt = qwen.render_prompt(engine.tokenizer, [dict(role='user', content=req['turns'][0])])
+            ids = engine.tokenizer(prompt, add_special_tokens=False, return_tensors='pt').input_ids
+            metrics = probe_writes(engine.model.model, ids.to(engine.device))
+            suite.save(dest / 'writes.json', dict(case=req['id'], **metrics))
         if args.profile:
             target = dest / 'focus'
             target.mkdir(exist_ok=True)
@@ -366,6 +411,8 @@ def main(argv=None, *, engine_type=None):
     parser.add_argument('--model', default=qwen.MODEL_ID)
     parser.add_argument('--revision', help='Hub revision (pinned by default for built-in Qwen3.5 models)')
     parser.add_argument('--full-run', type=Path, help='completed KAI full run directory')
+    parser.add_argument('--probe-writes', action='store_true',
+                        help='record per-layer ESC and PLE update RMS on the first prompt in full/writes.json')
     parser.add_argument('--prepared-data', type=Path,
                         help='reviewed prepared SFT directory to bind against --full-run')
     parser.add_argument('--seal', type=Path,
@@ -385,6 +432,8 @@ def main(argv=None, *, engine_type=None):
     args = parser.parse_args(argv)
     if args.max_new_tokens <= 0:
         parser.error('--max-new-tokens must be positive')
+    if args.probe_writes and not args.full_run:
+        parser.error('--probe-writes requires --full-run')
     if args.prepared_data and not args.full_run:
         parser.error('--prepared-data requires --full-run')
     if args.write_seal:

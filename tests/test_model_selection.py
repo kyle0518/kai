@@ -118,7 +118,7 @@ class InheritedModel(unittest.TestCase):
         self.assert_conflict(conflicting,'--revision','b'*40)
 
     def test_full_parents_inherit_local_model(self):
-        from .test_kaggle_chain import two_answer_snapshot
+        from .test_sft import two_answer_snapshot
         two_answer_snapshot(self.model)
         cli.main(['prepare','rl','--smoke','--output',str(self.root/'tasks')])
         common = ['--device','cpu','--gradient-accumulation','1','--max-steps','1']

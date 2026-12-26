@@ -33,7 +33,7 @@ jobs:
       - name: Test through the public entry point
         run: |
           ./kai --help
-          python -m unittest -v tests.test_architecture tests.test_dual_loop tests.test_gated_residual tests.test_ple tests.test_acceleration tests.test_fsdp2 tests.test_data_cache tests.test_cpt_tokens tests.test_plan_training tests.test_data_progress tests.test_skip_bad_batch
+          python -m unittest -v tests.test_architecture tests.test_dual_loop tests.test_loop_lora tests.test_block_attnres tests.test_s0 tests.test_esc tests.test_gated_residual tests.test_ple tests.test_acceleration tests.test_fsdp2 tests.test_data_cache tests.test_cpt_tokens tests.test_plan_training tests.test_data_progress tests.test_skip_bad_batch
       - name: Check the other training entry points
         run: |
-          python -m unittest -v tests.test_cli tests.test_lr_schedule tests.test_prepare_stage tests.test_prepare_sft tests.test_uv_setup tests.test_gpu_kernels tests.test_triton_warmup tests.test_build_causal_conv1d_wheel tests.test_progress tests.test_attention tests.test_model_selection tests.test_wandb tests.test_timebox tests.test_mtp tests.test_distributed tests.test_full tests.test_kaggle_cli tests.test_kaggle_job
+          python -m unittest -v tests.test_cli tests.test_lr_schedule tests.test_prepare_stage tests.test_prepare_sft tests.test_uv_setup tests.test_gpu_kernels tests.test_triton_warmup tests.test_build_causal_conv1d_wheel tests.test_progress tests.test_attention tests.test_model_selection tests.test_wandb tests.test_timebox tests.test_mtp tests.test_distributed tests.test_full

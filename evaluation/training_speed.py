@@ -10,7 +10,7 @@ from time import perf_counter
 from types import SimpleNamespace
 
 from kai_model import mtp_config, ple_config
-from kai_model.architecture_config import add_gated_residual_option, architecture_settings
+from kai_model.architecture_config import add_residual_options, architecture_settings
 from training.model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
 from .benchmark_utils import benchmark_revision, nonnegative, positive, synthetic_ple_index, timing_summary
 
@@ -23,9 +23,12 @@ def parser():
     add_loop_layers_option(p)
     add_loop_option(p, baseline=True, help='enable Loop on the comparison baseline too')
     add_loop_layers_option(p, baseline=True)
-    add_gated_residual_option(p)
+    add_residual_options(p)
     ple_config.add_options(p)
     mtp_config.add_options(p)
+    p.add_argument('--baseline-block-attnres', action='store_true', help='also use Block AttnRes on the baseline')
+    p.add_argument('--baseline-s0', action='store_true', help='also train initial GDN states on the baseline')
+    p.add_argument('--baseline-esc', action='store_true', help='also use embedding skips on the baseline')
     p.add_argument('--baseline-gated-residual', action='store_true', help='also gate the baseline writebacks')
     p.add_argument('--parallelism', choices=('single', 'mp', 'mp-pipeline'), default='single')
     p.add_argument('--baseline-parallelism', choices=('single', 'mp', 'mp-pipeline'),
@@ -80,8 +83,8 @@ def candidate_ple_index(args, revision):
     return synthetic_ple_index(rows, config.vocab_size, args.seed, args.ple_groups or default)
 
 
-def measure(torch, args, revision, architecture, parallelism, *, gated_residual=False, ple_index=None, mtp=False,
-            loop_layers=None):
+def measure(torch, args, revision, architecture, parallelism, *, gated_residual=False, esc=False, ple_index=None, mtp=False,
+            s0=False, block_attnres=False, loop_layers=None, loop_lora=False, loop_lora_rank=None):
     from training import full, mp_pipeline, precision, train
 
     split = parallelism != 'single'
@@ -99,7 +102,8 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     options.mp_pipeline = parallelism == 'mp-pipeline'
     options.loop_layers = loop_layers
     options.architecture_config = architecture_settings(
-        architecture, gated_residual=gated_residual, loop_layers=loop_layers)
+        architecture, gated_residual=gated_residual, esc=esc, s0=s0, block_attnres=block_attnres, loop_layers=loop_layers,
+        loop_lora=loop_lora, loop_lora_rank=loop_lora_rank)
     device, _, hw = train.configure_device(args.device)
     dtype = precision.runtime(torch, options, device, hw)
     torch.manual_seed(args.seed)
@@ -143,7 +147,8 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     return dict(result, architecture=architecture,
                 loop_layers=(len(options.architecture_config['layers'])
                              if options.architecture_config['architecture'] == 'dualloop' else None),
-                gated_residual=gated_residual, ple=hw.get('ple'),
+                loop_lora_rank=options.architecture_config.get('loop_lora_rank'),
+                gated_residual=gated_residual, esc=esc, s0=s0, block_attnres=block_attnres, loop_lora=loop_lora, ple=hw.get('ple'),
                 mtp=mtp_config.from_args(args) if mtp else None,
                 parallelism=parallelism, effective_tokens_per_update=tokens,
                 losses=loss, peak_allocated_bytes_by_device=peaks, hardware=hw)
@@ -164,13 +169,16 @@ def run(args):
         baseline_width = args.loop_layers if args.architecture == 'loop' else None
     baseline = measure(torch, args, revision, args.baseline_architecture,
                        args.baseline_parallelism or args.parallelism,
-                       gated_residual=args.baseline_gated_residual, loop_layers=baseline_width)
+                       loop_lora=args.baseline_loop_lora, loop_lora_rank=args.baseline_loop_lora_rank,
+                       s0=args.baseline_s0, block_attnres=args.baseline_block_attnres,
+                       gated_residual=args.baseline_gated_residual, esc=args.baseline_esc, loop_layers=baseline_width)
     gc.collect()
     if args.device == 'cuda':
         torch.cuda.empty_cache()
     candidate = measure(torch, args, revision, args.architecture, args.parallelism,
-                        gated_residual=args.gated_residual, ple_index=ple_index, mtp=args.mtp,
-                        loop_layers=args.loop_layers)
+                        s0=args.s0, block_attnres=args.block_attnres,
+                        gated_residual=args.gated_residual, esc=args.esc, ple_index=ple_index, mtp=args.mtp,
+                        loop_layers=args.loop_layers, loop_lora=args.loop_lora, loop_lora_rank=args.loop_lora_rank)
     rate = candidate['effective_tokens_per_second'] / baseline['effective_tokens_per_second']
     ratio = candidate['median_ms'] / baseline['median_ms']
     return dict(schema_version=1, workload='full optimizer updates on matched synthetic batches; sequential sessions',
@@ -203,15 +211,21 @@ def main(argv=None):
             args.ple_groups = ple_config.groups(args.ple_groups)
         except ValueError as error:
             p.error(str(error))
-    if args.parallelism == 'mp-pipeline' and (args.ple or args.mtp):
-        p.error('--ple and --mtp need single-device or serial MP training; use --parallelism single or mp')
+    if args.baseline_block_attnres and (args.baseline_parallelism or args.parallelism) == 'mp-pipeline':
+        p.error('--baseline-block-attnres requires --baseline-parallelism single or mp')
+    if args.parallelism == 'mp-pipeline' and args.block_attnres:
+        p.error('--block-attnres requires --parallelism single or mp')
+    if args.baseline_esc and (args.baseline_parallelism or args.parallelism) == 'mp-pipeline':
+        p.error('--baseline-esc requires --baseline-parallelism single or mp')
+    if args.parallelism == 'mp-pipeline' and (args.ple or args.mtp or args.esc):
+        p.error('--esc, --ple and --mtp need single-device or serial MP training; use --parallelism single or mp')
     try:
         report = run(args)
     except (RuntimeError, ValueError, OSError) as error:
         p.exit(1, str(error) + '\n')
     for label in ('baseline', 'candidate'):
         row = report[label]
-        features = ''.join(f'+{name}' for name in ('ple', 'gated_residual', 'mtp') if row[name]).replace('_', '-')
+        features = ''.join(f'+{name}' for name in ('loop_lora', 'ple', 'gated_residual', 's0', 'block_attnres', 'esc', 'mtp') if row.get(name)).replace('_', '-')
         print(f"{label}: {row['architecture']}{features}/{row['parallelism']}: {row['median_ms']:.2f} ms/step, "
               f"{row['effective_tokens_per_second']:.1f} effective tokens/s; "
               f"peak bytes: {row['peak_allocated_bytes_by_device'] or 'not a CUDA run'}")

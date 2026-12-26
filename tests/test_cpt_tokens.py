@@ -5,6 +5,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+from shutil import copyfile
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -12,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from training import cpt, cpt_tokens, data_cache, kaggle_cli, prepare_stage, qwen, validation_sampling
+from training import cpt, cpt_tokens, data_cache, prepare_stage, qwen, validation_sampling
 
 
 @unittest.skipUnless(find_spec('tokenizers') and find_spec('transformers'), 'needs the pinned tokenizer packages')
@@ -72,7 +73,7 @@ class DocumentTokenTests(unittest.TestCase):
                     self.assertEqual(got[:], expected[:])
         self.assertEqual(hashes, {name: path.read_bytes() for name, path in paths.items()})
 
-    def test_attach_to_existing_split_and_stage_without_touching_manifest(self):
+    def test_attach_and_replay_flat_tokens_without_touching_manifest(self):
         prepare_stage.prepare('cpt', self.data, [self.src])
         manifest = (self.data / 'manifest.json').read_bytes()
         data_first = {f'{s}.jsonl': (self.data / f'{s}.jsonl').read_bytes() for s in cpt_tokens.SPLITS}
@@ -83,11 +84,12 @@ class DocumentTokenTests(unittest.TestCase):
         self.assertTrue(all((self.data / name).read_bytes() == content for name, content in data_first.items()))
         with patch.object(data_cache, 'ids', side_effect=AssertionError('retokenized existing prepared artifact')):
             cpt_tokens.build(self.data, str(self.model))
-        staged = self.root / 'staged'
-        with redirect_stdout(StringIO()):
-            kaggle_cli.main(['stage-data', '--dataset', 'testuser/reviewed', '--stage', 'cpt',
-                            '--prepared', str(self.data), '--output', str(staged),
-                            '--include-token-cache', '--license', 'other', '--license-description', 'fixture'])
+        staged = self.root / 'flat'
+        staged.mkdir()
+        for name in ('manifest.json', *data_first):
+            copyfile(self.data / name, staged / name)
+        for path, name in cpt_tokens.portable_files(self.data):
+            copyfile(path, staged / name)
         self.assertEqual(len(list(staged.glob(cpt_tokens.PREFIX + '*'))), 5)
         with ExitStack() as stack, patch.object(data_cache, 'ids', side_effect=AssertionError('retokenized staged')):
             args = SimpleNamespace(max_length=32)

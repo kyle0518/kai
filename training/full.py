@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from . import lineage, optimizer_mix, prepare_sft, qwen
-from kai_model.architecture_config import DEFAULT_LOOP_LAYERS, RECURRENT, architecture_settings
+from kai_model.architecture_config import DEFAULT_LOOP_LAYERS, RECURRENT, architecture_settings, stored_lora_version
 
 # torch.optim.Adafactor uses a *relative* step size, not AdamW's absolute LR.
 LR = {'cpt': 3e-4, 'sft': 2e-4, 'rl': 2e-5, 'qat': 5e-5}
@@ -158,7 +158,10 @@ def resolve_architecture(args, depth):
     args.architecture_config = settings = architecture_settings(
         settings['architecture'], layers=layers, repeats=settings.get('repeats'),
         experts=settings.get('experts'), gated_residual=settings.get('gated_residual', False),
-        depth=depth, loop_layers=width)
+        s0=settings.get('s0', False), block_attnres=settings.get('block_attnres', False),
+        esc=settings.get('esc', False), loop_lora=settings.get('loop_lora', False),
+        loop_lora_version=stored_lora_version(settings),
+        loop_lora_rank=settings.get('loop_lora_rank'), depth=depth, loop_layers=width)
     args._kai_architecture_resolved = True
     return settings
 
@@ -208,7 +211,7 @@ def create(args, dtype, device, hardware):
                     f'{(static + temporary) / 2**30:.2f} GiB for the FP32 full-training state and '
                     f'largest {optimizer_kind} update, before activations. {advice}')
         parts.append(part)
-    if count == 2 and settings['architecture'] == 'dense' and ple_index is None:
+    if count == 2 and not isinstance(model.model, CachelessBackbone):
         model.model = CachelessBackbone(model.model)
     model.config.use_cache = False
     model._kai_no_cache = count == 2 or ple_index is not None or settings['architecture'] in RECURRENT
@@ -255,6 +258,24 @@ def create(args, dtype, device, hardware):
                     physical_layers=len(model.model.layers),
                     logical_layers=len(getattr(model.model, 'schedule', model.model.layers)),
                     parameter_and_optimizer_bytes=sum(pair[0] for pair in memory))
+    if settings.get('loop_lora'):
+        from kai_model.loop_lora import norm_sources, parameter_names
+
+        named = weights(model)
+        names = parameter_names(settings, moe=model.config.model_type == 'qwen3_5_moe_text')
+        hardware.update(loop_lora_rank=settings['loop_lora_rank'], loop_lora_layers=list(model.model.loop_lora_layers),
+                        loop_lora_parameters=sum(named[k].numel() for k in names),
+                        loop_rmsnorm_parameters=sum(named[k].numel() for k in norm_sources(settings)))
+    if settings.get('s0'):
+        from kai_model.s0 import parameter_names
+
+        states = parameter_names(model.model)
+        hardware.update(s0_layers=len(states), s0_parameters=sum(p.numel() for k, p in weights(model).items()
+                                                               if k in states))
+    if settings.get('block_attnres'):
+        hardware['block_attnres_parameters'] = sum(p.numel() for p in model.model.kai_block_attnres.parameters())
+    if settings.get('esc'):
+        hardware['esc_parameters'] = model.model.kai_esc.numel()
     if settings.get('gated_residual'):
         from kai_model.gated_residual import parameter_names
 
@@ -370,8 +391,19 @@ def inspect(folder, stage, model, revision, tokenizer, snapshots):
     arch = sig['architecture']
     if (arch['architecture'] not in ('dense', *RECURRENT) or
             architecture_settings(arch['architecture'], arch['layers'], arch['repeats'], arch['experts'],
-                                  gated_residual=arch.get('gated_residual', False)) != arch):
+                                  s0=arch.get('s0', False),
+                                  block_attnres=arch.get('block_attnres', False),
+                                  loop_lora=arch.get('loop_lora', False),
+                                  loop_lora_rank=arch.get('loop_lora_rank'),
+                                  loop_lora_version=stored_lora_version(arch),
+                                  gated_residual=arch.get('gated_residual', False), esc=arch.get('esc', False)) != arch):
         raise ValueError('Invalid full run architecture: choose Dense or Loop')
+    if arch.get('s0') and stage not in ('cpt', 'sft', 'eval'):
+        raise ValueError('S0 supports full CPT/SFT and PyTorch evaluation only')
+    if arch.get('block_attnres') and stage not in ('cpt', 'sft', 'eval'):
+        raise ValueError('Block AttnRes supports full CPT/SFT and unquantized evaluation, not GGUF/QAT/RL')
+    if arch.get('esc') and stage not in ('cpt', 'sft', 'eval'):
+        raise ValueError('ESC supports full CPT/SFT and unquantized evaluation, not GGUF/QAT/RL')
     if arch.get('gated_residual') and stage not in ('cpt', 'sft', 'eval'):
         raise ValueError('Gated Residual supports full CPT/SFT and unquantized evaluation only; '
                          'stock GGUF/QAT/RL is not supported')
@@ -429,6 +461,56 @@ def initialize(model, folder, parent):
             raise ValueError('Previous stage PLE index or groups do not match')
     params = weights(model)
     saved = state['full']
+    new_lora = set()
+    new_norms = {}
+    if sig['architecture'].get('loop_lora') or parent.get('initializes_loop_lora'):
+        from kai_model.loop_lora import norm_sources, parameter_names
+
+        moe = model.config.model_type == 'qwen3_5_moe_text'
+        expected = parameter_names(sig['architecture'], moe=moe)
+        expected_norms = norm_sources(sig['architecture'])
+        if {k for k in saved if '.kai_second_norm.' in k} != expected_norms.keys():
+            raise ValueError('Loop RMSNorm checkpoint metadata and tensors disagree')
+        if {k for k in saved if '.kai_lora_' in k} != expected:
+            raise ValueError('Loop LoRA checkpoint metadata and tensors disagree')
+        if parent.get('drops_loop_lora'):
+            saved = {k: v for k, v in saved.items() if k not in expected and k not in expected_norms}
+        if parent.get('initializes_loop_lora'):
+            new_lora = parameter_names(model._kai_architecture, moe=moe)
+            new_norms = norm_sources(model._kai_architecture)
+            if expected or not new_lora or not new_lora <= params.keys():
+                raise ValueError('Invalid Loop LoRA stage transfer')
+    new_states = set()
+    if sig['architecture'].get('s0') or parent.get('initializes_s0') or parent.get('drops_s0'):
+        from kai_model.s0 import parameter_names
+
+        states = parameter_names(model.model)
+        expected_states = states if sig['architecture'].get('s0') else set()
+        if not states or {k for k in saved if k.endswith('.kai_s0')} != expected_states:
+            raise ValueError('S0 checkpoint metadata and tensors disagree')
+        if parent.get('drops_s0'):
+            if not expected_states or states & params.keys():
+                raise ValueError('Invalid S0 stage transfer')
+            saved = {k: v for k, v in saved.items() if k not in states}
+        if parent.get('initializes_s0'):
+            if expected_states or not states <= params.keys():
+                raise ValueError('Invalid S0 stage transfer')
+            new_states = states
+    block_keys = {'model.kai_block_attnres.query', 'model.kai_block_attnres.gate'}
+    expected_block = block_keys if sig['architecture'].get('block_attnres') else set()
+    if {k for k in saved if k.startswith('model.kai_block_attnres.')} != expected_block:
+        raise ValueError('Block AttnRes checkpoint metadata and tensors disagree')
+    if parent.get('drops_block_attnres'):
+        if not expected_block or block_keys & params.keys():
+            raise ValueError('Invalid Block AttnRes stage transfer')
+        saved = {k: v for k, v in saved.items() if k not in block_keys}
+    esc_key = 'model.kai_esc'
+    if bool(sig['architecture'].get('esc')) != (esc_key in saved):
+        raise ValueError('ESC checkpoint metadata and tensors disagree')
+    if parent.get('drops_esc'):
+        if esc_key not in saved or esc_key in params:
+            raise ValueError('Invalid ESC stage transfer')
+        saved = {name: value for name, value in saved.items() if name != esc_key}
     if parent.get('drops_ple'):
         saved = {name: param for name, param in saved.items() if not name.startswith('model.kai_ple.')}
     if parent.get('drops_loop'):
@@ -454,6 +536,14 @@ def initialize(model, folder, parent):
             or getattr(model, '_kai_architecture', {}).get('architecture') != 'dualloop'
             or len(new_gates) != 4):
         raise ValueError('Invalid Dense-to-Loop stage transfer')
+    if parent.get('initializes_block_attnres'):
+        if expected_block or not block_keys <= params.keys():
+            raise ValueError('Invalid Block AttnRes stage transfer')
+        new_gates |= block_keys
+    if parent.get('initializes_esc'):
+        if esc_key in saved or esc_key not in params:
+            raise ValueError('Invalid ESC stage transfer')
+        new_gates.add(esc_key)
     if parent.get('initializes_gated_residual'):
         from kai_model.gated_residual import parameter_names
 
@@ -462,21 +552,27 @@ def initialize(model, folder, parent):
                 getattr(model, '_kai_architecture', {}).get('gated_residual') or len(gated_names) != 4 * len(model.model.layers)):
             raise ValueError('Invalid Gated Residual stage transfer')
         new_gates |= gated_names
-    if ({k for k in params if not k.startswith('mtp.')} - new_gates - new_ple !=
+    # Preserve the fresh random down-projections and zero up-projections.
+    initialized = new_gates | new_ple | new_lora | new_norms.keys() | new_states
+    if ({k for k in params if not k.startswith('mtp.')} - initialized !=
             {k for k in saved if not k.startswith('mtp.')}):
         raise ValueError('Full model parameter names do not match')
     if bool(sig.get('mtp')) != any(k.startswith('mtp.') for k in saved):
         raise ValueError('MTP checkpoint metadata and tensors disagree')
     if any(k.startswith('mtp.') for k in params) and any(k.startswith('mtp.') for k in saved):
-        if params.keys() - new_gates - new_ple != saved.keys():
+        if params.keys() - initialized != saved.keys():
             raise ValueError('MTP parameter names do not match')
 
     with torch.no_grad():
         for name, param in params.items():
-            if name in new_gates:
+            if name in new_gates or name in new_states:
                 param.zero_()
                 continue
-            if name in new_ple or (name not in saved and name.startswith('mtp.')):
+            # New adapters must start from the trained parent, not the base snapshot.
+            if name in new_norms:
+                param.copy_(saved[new_norms[name]])
+                continue
+            if name in initialized or (name not in saved and name.startswith('mtp.')):
                 continue
             value = saved[name]
             if value.dtype != torch.float32 or value.shape != param.shape:
@@ -504,9 +600,18 @@ def resolve(args, tokenizer, snapshots):
         saved_width = len(prior['layers'])
         if requested is not None and requested != saved_width:
             raise ValueError('Cannot change Loop width during stage transfer; initialize fresh gates explicitly')
+        rank = target.get('loop_lora_rank')
+        version = stored_lora_version(target)
+        if prior.get('loop_lora') and target.get('loop_lora'):
+            rank = prior['loop_lora_rank']
+            version = stored_lora_version(prior)
+            if getattr(args, 'loop_lora_rank', None) not in (None, rank):
+                raise ValueError('Cannot change Loop LoRA rank during stage transfer')
         target = args.architecture_config = architecture_settings(
             prior['architecture'], layers=prior['layers'], repeats=prior['repeats'],
-            experts=prior['experts'], gated_residual=target.get('gated_residual', False),
+            loop_lora=target.get('loop_lora', False), loop_lora_rank=rank, loop_lora_version=version,
+            s0=target.get('s0', False), block_attnres=target.get('block_attnres', False),
+            experts=prior['experts'], gated_residual=target.get('gated_residual', False), esc=target.get('esc', False),
             depth=getattr(args, '_kai_depth', None))
         args._kai_architecture_resolved = True
     if args.stage != 'sft':
@@ -516,6 +621,14 @@ def resolve(args, tokenizer, snapshots):
 
     if prior['architecture'] != target['architecture']:
         parent['initializes_dualloop' if target['architecture'] == 'dualloop' else 'drops_loop'] = True
+    if bool(prior.get('loop_lora')) != bool(target.get('loop_lora')):
+        parent['initializes_loop_lora' if target.get('loop_lora') else 'drops_loop_lora'] = True
+    if bool(prior.get('s0')) != bool(target.get('s0')):
+        parent['initializes_s0' if target.get('s0') else 'drops_s0'] = True
+    if bool(prior.get('block_attnres')) != bool(target.get('block_attnres')):
+        parent['initializes_block_attnres' if target.get('block_attnres') else 'drops_block_attnres'] = True
+    if bool(prior.get('esc')) != bool(target.get('esc')):
+        parent['initializes_esc' if target.get('esc') else 'drops_esc'] = True
     if bool(prior.get('gated_residual')) != bool(target.get('gated_residual')):
         parent['initializes_gated_residual' if target.get('gated_residual') else 'drops_gated_residual'] = True
     if parent.get('ple') and not getattr(args, 'ple', False):

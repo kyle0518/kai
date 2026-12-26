@@ -12,7 +12,7 @@ import sys
 from time import perf_counter
 
 from . import data_cache, full, lineage, prepare_sft, qwen, validation_sampling, wandb_monitor, wsd
-from kai_model.architecture_config import RECURRENT, architecture_settings
+from kai_model.architecture_config import RECURRENT, architecture_settings, stored_lora_version
 
 LOCAL_MAX_LENGTH = 2048
 TPU_MAX_LENGTH = 512
@@ -142,7 +142,7 @@ def configure_device(name, *, local_rank=None):
         try:
             import torch_tpu  # noqa: F401 - registers the native backend
         except ImportError as exc:
-            raise RuntimeError('Native TorchTPU required; see docs/kaggle-sft.md') from exc
+            raise RuntimeError('Native TorchTPU is required for --device tpu') from exc
         if not torch.accelerator.is_available() or torch.accelerator.current_accelerator().type != 'tpu':
             raise RuntimeError('No TPU device available')
         props = torch.tpu.get_device_properties()
@@ -520,6 +520,16 @@ def verify_best_checkpoint(path, *, step=None, loss=None, phase=None, signature=
         raise ValueError(f'Best checkpoint step mismatch: {state["step"]} != {step}')
     if signature is not None and state.get('signature') != signature:
         raise ValueError('Best checkpoint signature mismatch')
+    # The PLE lookup keys are non-persistent buffers. An embedding tensor's
+    # shape alone cannot establish which n-gram each row represents.
+    sig = state.get('signature', {})
+    if not isinstance(sig, dict):
+        raise ValueError('Invalid best checkpoint signature')
+    if 'ple' in sig or 'ple_index' in state or any(k.startswith('model.kai_ple.') for k in state['full']):
+        from kai_model import ple_config
+
+        if not sig.get('ple') or ple_config.from_checkpoint(state) is None:
+            raise ValueError('Missing PLE index or signature in best checkpoint')
     if require_optimizer and not isinstance(state.get('optimizer'), dict):
         raise ValueError('Best checkpoint has no optimizer state')
     extra = state.get('extra')
@@ -552,14 +562,14 @@ def _resolve_best_checkpoint(path):
             failures.append(f'{candidate}: missing')
             continue
         try:
-            state, _, _ = verify_best_checkpoint(candidate)
+            state, digest, _ = verify_best_checkpoint(candidate)
         except Exception as error:  # noqa: BLE001 - any unreadable/corrupt best may fall back
             failures.append(f'{candidate}: {error}')
             continue
         if candidate != path:
             print(f'KAI | {path} is unreadable ({failures[0].split(": ", 1)[-1]}); '
                   f'falling back to {candidate}', file=sys.stderr, flush=True)
-        return candidate, state
+        return candidate, state, digest
     raise ValueError('No readable best checkpoint; ' + '; '.join(failures))
 
 
@@ -569,19 +579,28 @@ def restore_best(path, model):
     Unlike resume(), this never reads or requires optimizer, scaler, cursor, or tracking
     state. A corrupt primary falls back to checkpoint.best.prev.pt when one was retained.
     """
+    _, state, _ = _resolve_best_checkpoint(path)
+    return _restore_best_weights(state, model)
+
+
+def _restore_best_weights(state, model):
+    """Copy from the same verified mapping used to construct the model."""
     import torch
 
-    _, state = _resolve_best_checkpoint(path)
+    memory = getattr(getattr(model, 'model', None), 'kai_ple', None)
+    if getattr(memory, 'settings', None) != state.get('signature', {}).get('ple'):
+        raise ValueError('Best checkpoint PLE index does not match the model')
     params = full.weights(model)
     saved = state['full']
     if params.keys() != saved.keys():
         raise ValueError('Best checkpoint parameters do not match')
+    for name, parameter in params.items():
+        value = saved[name]
+        if not torch.is_tensor(value) or parameter.shape != value.shape or parameter.dtype != value.dtype:
+            raise ValueError(f'Best checkpoint parameters do not match: {name}')
     with torch.no_grad():
         for name, parameter in params.items():
-            value = saved[name]
-            if parameter.shape != value.shape or parameter.dtype != value.dtype:
-                raise ValueError(f'Best checkpoint parameters do not match: {name}')
-            parameter.copy_(value)
+            parameter.copy_(saved[name])
     full.refreshed(model)
     return state['step']
 
@@ -751,6 +770,9 @@ def train(args, stack):
                                      'ple': getattr(args, 'ple', False), 'mtp': getattr(args, 'mtp', False)})
         resume_architecture = saved.get('architecture') or {}
         if resume_architecture.get('architecture') in RECURRENT:
+            rank = getattr(args, 'loop_lora_rank', None)
+            if rank is not None and rank != resume_architecture.get('loop_lora_rank'):
+                raise ValueError('Cannot change Loop LoRA rank on resume')
             saved_width = len(resume_architecture.get('layers', ()))
             requested_width = getattr(args, 'loop_layers', None)
             if requested_width is not None and requested_width != saved_width:
@@ -807,12 +829,32 @@ def train(args, stack):
             args.architecture_config = architecture_settings(
                 resume_architecture['architecture'], layers=resume_architecture['layers'],
                 repeats=resume_architecture['repeats'], experts=resume_architecture['experts'],
-                gated_residual=resume_architecture.get('gated_residual', False), depth=args._kai_depth)
+                gated_residual=resume_architecture.get('gated_residual', False),
+                loop_lora=resume_architecture.get('loop_lora', False),
+                loop_lora_rank=resume_architecture.get('loop_lora_rank'),
+                loop_lora_version=stored_lora_version(resume_architecture),
+                s0=resume_architecture.get('s0', False),
+                block_attnres=resume_architecture.get('block_attnres', False),
+                esc=resume_architecture.get('esc', False), depth=args._kai_depth)
             args._kai_architecture_resolved = True
         else:
             full.resolve_architecture(args, args._kai_depth)
     parent = full.resolve(args, tokenizer, local_files)
     settings = args.architecture_config
+    if settings.get('block_attnres'):
+        if args.stage not in ('cpt', 'sft') or args.device not in ('cpu', 'cuda'):
+            raise ValueError('Block AttnRes supports full CPT/SFT on CPU or CUDA')
+        if args.mp_pipeline:
+            raise ValueError('Block AttnRes requires serial MP, use --parallelism mp')
+        args.mp_pipeline = False
+    if settings.get('esc'):
+        if args.stage not in ('cpt', 'sft') or args.device not in ('cpu', 'cuda'):
+            raise ValueError('ESC supports full CPT/SFT on CPU or CUDA')
+        if args.mp_pipeline:
+            raise ValueError('ESC requires serial MP, use --parallelism mp')
+        args.mp_pipeline = False
+    if settings.get('s0') and (args.stage not in ('cpt', 'sft') or args.device not in ('cpu', 'cuda')):
+        raise ValueError('S0 supports full CPT/SFT on CPU or CUDA')
     if settings.get('gated_residual') and (args.stage not in ('cpt', 'sft') or args.device not in ('cpu', 'cuda')):
         raise ValueError('Gated Residual supports full CPT/SFT on CPU or CUDA')
     if settings['architecture'] in RECURRENT and (
@@ -879,10 +921,27 @@ def train(args, stack):
     import torch
     from kai_model import ple_config
 
+    best_state = best_index = None
+    restore_info = {}
+    if getattr(args, 'restore_best', None) is not None:
+        best_path, best_state, digest = _resolve_best_checkpoint(args.restore_best)
+        restore_info = dict(restore_best=str(best_path), restore_best_sha256=digest,
+                            restore_best_step=best_state['step'])
+        best_index = best_state.get('ple_index')
+        if (best_index is not None) != args.ple:
+            raise ValueError('--restore-best requires the same --ple setting as the checkpoint')
+        if best_index is not None:
+            sig = best_state['signature']
+            if (sig.get('snapshots') != local_files
+                    or (not local_files and (sig.get('model'), sig.get('revision')) != (args.model, args.revision))
+                    or sig.get('template_sha256') != lineage.template_hash(tokenizer)):
+                raise ValueError('PLE best checkpoint requires the same model, revision and tokenizer')
+            if sig.get('architecture') != settings:
+                raise ValueError('PLE best checkpoint requires the same model architecture and Loop layout')
     if getattr(args, 'ple', False):
-        if lead and not args.resume and not (parent and parent.get('ple')):
+        if lead and best_index is None and not args.resume and not (parent and parent.get('ple')):
             print('Building exact PLE bigram/trigram keys from the training split', flush=True)
-        args._kai_ple_index = ple_config.resolve(args, train, tokenizer, parent, group)
+        args._kai_ple_index = ple_config.resolve(args, train, tokenizer, parent, group, best_index=best_index)
     torch.manual_seed(args.seed)
     model = create_model(args, dtype, device, hardware)
     from . import mp_pipeline
@@ -890,11 +949,12 @@ def train(args, stack):
     mp_pipeline.configure(model, args, hardware)
     if parent:
         full.initialize(model, args.init_full, parent)
-    if getattr(args, 'restore_best', None) is not None:
+    if best_state is not None:
         # This is a fresh run initialized from weights only. It must not inherit the
         # best checkpoint's optimizer, scaler, data cursor, or resume signature.
         # Restore before FSDP2 wrapping so parameters are ordinary local tensors.
-        restore_best(args.restore_best, model)
+        _restore_best_weights(best_state, model)
+        del best_state
     if sharded:
         from . import fsdp2
         fsdp2.wrap(model, device, group, dtype, args.fsdp_cpu_offload)
@@ -905,7 +965,7 @@ def train(args, stack):
         from . import qat
         scheme = qat.enable_full(model)
     args.pretrained_ple = (saved.get('optimizer_mix_ple_pretrained', False) if saved is not None else
-                           bool(args.ple and parent and parent.get('ple')))
+                           bool(args.ple and (best_index is not None or (parent and parent.get('ple')))))
     optimizer = full.optimizer(model, args.learning_rate, args.optimizer,
                                mix_config=getattr(args, 'optimizer_mix', None), stage=args.stage,
                                pretrained_ple=args.pretrained_ple)
@@ -919,7 +979,7 @@ def train(args, stack):
     distribution = 'fsdp2' if sharded else 'ddp'
     if group:
         hardware.update(distribution=distribution, backend=group.backend, world_size=world)
-    # Local Kaggle snapshots can be replaced without changing their path. Bind resumes to
+    # Local snapshots can be replaced without changing their path. Bind resumes to
     # their actual weights and tokenizer as well as the train and validation checksums.
     signature = dict(stage=args.stage, parent=parent, model=args.model, revision=args.revision, dtype=str(dtype), snapshots=local_files,
                      source_sha256={Path(f).name: prepare_sft.file_hash(Path(f))
@@ -994,6 +1054,18 @@ def train(args, stack):
     signature['source_sha256'].update(
         {Path(f).name: prepare_sft.file_hash(Path(f))
          for f in (architecture.__file__, architecture_config.__file__, forward.__file__)})
+    if settings.get('loop_lora'):
+        from kai_model import loop_lora
+
+        signature['source_sha256']['loop_lora.py'] = prepare_sft.file_hash(Path(loop_lora.__file__))
+    if settings.get('s0'):
+        from kai_model import s0
+
+        signature['source_sha256']['s0.py'] = prepare_sft.file_hash(Path(s0.__file__))
+    if settings.get('block_attnres'):
+        from kai_model import block_attnres
+
+        signature['source_sha256']['block_attnres.py'] = prepare_sft.file_hash(Path(block_attnres.__file__))
     if settings.get('gated_residual'):
         from kai_model import gated_residual
 
@@ -1055,8 +1127,7 @@ def train(args, stack):
                 keep_best_previous=getattr(args, 'keep_best_previous', False),
                 best_loss_ema=getattr(args, 'best_loss_ema', 0.),
                 calibration_method=getattr(args, 'calibration_method', 'median'),
-                **({'restore_best': str(args.restore_best)}
-                   if getattr(args, 'restore_best', None) is not None else {}),
+                **restore_info,
                 versions={name: version(name) for name in ('torch', 'transformers', 'accelerate')})
     if budget:
         info['budget'] = budget.info()
@@ -1674,10 +1745,10 @@ def main(argv=None, *, stage=None, prog=None):
     add_loop_layers_option(p)
     p.set_defaults(method='full')
     from kai_model import mtp_config, ple_config
-    from kai_model.architecture_config import add_gated_residual_option
+    from kai_model.architecture_config import add_residual_options
 
     mtp_config.add_options(p)
-    add_gated_residual_option(p)
+    add_residual_options(p)
     ple_config.add_options(p)
     p.add_argument('--optimizer', choices=tuple(full.OPTIMIZER_IDS),
                    help='default: Adafactor (FSDP2: AdamW); mix uses configurable parameter groups')
@@ -1740,7 +1811,7 @@ def main(argv=None, *, stage=None, prog=None):
             p.error('--restore-best cannot be combined with --resume or --init-full')
         if args.dry_run:
             p.error('--restore-best cannot be combined with --dry-run')
-        if not args.restore_best.is_file():
+        if not args.restore_best.is_file() and not previous_checkpoint(args.restore_best).is_file():
             p.error(f'--restore-best checkpoint does not exist: {args.restore_best}')
     check_loop_layers(p, args)
     wsd.check_args(p, args)
@@ -1757,6 +1828,14 @@ def main(argv=None, *, stage=None, prog=None):
             p.error(str(error))
     if args.ple and not ple_config.supports(args):
         p.error('--ple supports full Dense/Loop CPT and SFT on CPU or CUDA')
+    if args.block_attnres and args.mp_pipeline:
+        p.error('--block-attnres requires serial MP, use --parallelism mp')
+    if args.block_attnres and (args.stage not in ('cpt', 'sft') or args.device == 'tpu'):
+        p.error('--block-attnres requires full CPT/SFT on CPU or CUDA')
+    if args.s0 and (args.stage not in ('cpt', 'sft') or args.device == 'tpu'):
+        p.error('--s0 requires full CPT/SFT on CPU or CUDA')
+    if args.esc and args.mp_pipeline:
+        p.error('--esc requires serial MP, use --parallelism mp')
     if args.ple and args.mp_pipeline:
         p.error('--ple supports serial MP, not --parallelism mp-pipeline')
     if args.mp_pipeline and not mp_pipeline.compatible(args):
@@ -1773,6 +1852,8 @@ def main(argv=None, *, stage=None, prog=None):
     args.backup_repo, args.budget = configure(p, args, started)
     require_model_source(p, args)
     mtp_config.check_args(p, args, supported=args.device != 'tpu')
+    if args.esc and (args.stage not in ('cpt', 'sft') or args.device == 'tpu'):
+        p.error('--esc requires full CPT/SFT on CPU or CUDA')
     if args.gated_residual and (args.stage not in ('cpt', 'sft') or args.device == 'tpu'):
         p.error('--gated-residual requires full CPT/SFT on CPU or CUDA')
     if args.fsdp_cpu_offload and (not args.fsdp2 or args.device != 'cuda'):
@@ -1826,7 +1907,9 @@ def main(argv=None, *, stage=None, prog=None):
         p.error('Training sizes and learning rate must be positive and finite')
     try:
         args.architecture_config = architecture_settings(
-            args.architecture, gated_residual=args.gated_residual, loop_layers=args.loop_layers)
+            args.architecture, gated_residual=args.gated_residual, esc=args.esc,
+            s0=args.s0, block_attnres=args.block_attnres,
+            loop_layers=args.loop_layers, loop_lora=args.loop_lora, loop_lora_rank=args.loop_lora_rank)
     except ValueError as e:
         p.error(str(e))
     return run(args)

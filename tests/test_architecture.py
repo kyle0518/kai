@@ -58,7 +58,7 @@ class PackageCompatibilityTests(unittest.TestCase):
 
         root = Path(__file__).resolve().parents[1]
         expected = {
-            'training/train.py': 'e4c8159ad189c1eaed7610a3d52d2e92da6c019981e344503ef58080ff3e254d',
+            'training/train.py': '3dfaf6a72dfcff0f4e5602e4c2b5d27c4f462eed8faae3f9f58a80c4f3c2d4b7',
             'training/data_cache.py': '1f027baeab25aa5fbf57a5a3eac08fdb74dd0bb00105c8876bd0505cde1ebd84',
             'training/validation_sampling.py': '9f8054058caecd87ed154ce798e412963634ee5b366007211280414d91170c7d',
             'training/rl.py': '012bc554cf0775d4ea67041230fd604454bba253cbcd32df351e29cd2a66ff70',
@@ -66,16 +66,119 @@ class PackageCompatibilityTests(unittest.TestCase):
             'training/distributed.py': '41f6bb548a9bf976dfffadeb890b3f5efaa135153fb6746bbec5656985925d0d',
             'kai_model/mtp.py': 'b95d946d903cdaf5b65871a32ba46e17ba326f8355cacade457c05f96aee417d',
             'kai_model/ple.py': 'fd7003febabcd433880d14ee688c58852094bad654e1753900018194aed0e3e7',
-            'kai_model/ple_config.py': '06d3a863cb0e9ee30b323096c3ad54d68bb6d0662720cff39221516f34e6dc2d',
-            'training/full.py': 'ebf782ff2cacbfd8c1e9681a0973ee3e09c42b21452a75d5adac7add80971636',
-            'kai_model/architecture.py': '8d10f5f5f66b0e9cebba709c3a4e5683473468f9b3011f70c26e26fc7b5d89e0',
-            'kai_model/architecture_config.py': '9ccb0367d0eb361436759a4e062702035a8ccbe3f51ad9f8cef08d08ca2f1232',
-            'kai_model/dual_loop.py': 'd8cf24e66ad8f93516f95c584534dad50b83899502030486468ec289e5830cc8',
+            'kai_model/ple_config.py': '1daaa120d4f6432093b0f3a8b59bf319e57e2bcb35d0c0eb1424b12d9150bd2a',
+            'training/full.py': '9c3d6db2101a615243afe73446d12fbb804e660a899cba9b1421a527e552367f',
+            'kai_model/architecture.py': '1d5914963a2f3709dc577e2c628c39dc142d8a2d2c330368dc64419f5335ac14',
+            'kai_model/architecture_config.py': 'f2cda49aaf8513528bb61356bc67276daf4a20b30afd708dd66bbcfac3b0a2a8',
+            'kai_model/s0.py': '715410e55fa73b9eee45d1189c739fad74a590d7a23b65dae322635692425798',
+            'kai_model/block_attnres.py': '8b94c4e33c8de2ef2cc293959c1fbf1217c46328513b9194b41331eb1855f918',
+            'kai_model/loop_lora.py': 'bb021c97946cd97d392858cc64fc729a8a9e3bc8a43324026b133511aefde224',
+            'kai_model/forward.py': '926be186d64b97e5c09cae2a0db1d4af0d44debbe2d09dadaeca8dfeef34655d',
+            'kai_model/dual_loop.py': '70d76f0e586f5480c9b75589a3a010324b0c99cdecd646434e4ca5e2f380d151',
             'training/qwen.py': '8196f291d193410ac8ac6bcb09be2dda105662b0ef11994b89495462e1ca74d9',
             'kai_model/gated_residual.py': 'd6b497134dfe8a59b9cc16c23fd1b30174027b928506108c5168773cc95a5af3',
         }
         for path, digest in expected.items():
             self.assertEqual(file_hash(root / path), digest, path)
+
+    def test_s0_migration_preserves_original_zero_state_only(self):
+        from training.data_cache_compat import S0_OFF, pre_cpt_tokens_match
+
+        for enabled in (False, True):
+            arch = architecture_settings('loop', loop_lora=True, block_attnres=True, s0=enabled)
+            current = dict(stage='cpt', architecture=arch, source_sha256={k: v[1] for k, v in S0_OFF.items()})
+            previous = dict(current, source_sha256={k: v[0] for k, v in S0_OFF.items()})
+            self.assertEqual(pre_cpt_tokens_match(previous, current), not enabled)
+            for name in S0_OFF:
+                changed = dict(current, source_sha256={**current['source_sha256'], name: 'unreviewed'})
+                self.assertFalse(pre_cpt_tokens_match(previous, changed))
+
+    def test_resume_preserves_shared_norms_and_checks_source(self):
+        from training.data_cache_compat import BLOCK_ATTNRES_OFF, LOOP_SHARED_NORMS, pre_cpt_tokens_match
+
+        for version in (None, 1, 2, 3):
+            arch = architecture_settings('loop', loop_lora=version is not None, loop_lora_version=version)
+            sources = {'train.py': BLOCK_ATTNRES_OFF['train.py'][1]}
+            pairs = {k: v for k, v in LOOP_SHARED_NORMS.items() if version or k != 'loop_lora.py'}
+            current = dict(stage='cpt', architecture=arch, source_sha256={**sources, **{k: v[1] for k, v in pairs.items()}})
+            previous = dict(current, source_sha256={**sources, **{k: v[0] for k, v in pairs.items()}})
+            self.assertEqual(pre_cpt_tokens_match(previous, current), version != 3)
+            for name in current['source_sha256']:
+                changed = dict(current, source_sha256={**current['source_sha256'], name: 'unreviewed'})
+                self.assertFalse(pre_cpt_tokens_match(previous, changed))
+
+    def test_block_attnres_migration_is_opt_in(self):
+        from training.data_cache_compat import BLOCK_ATTNRES_OFF as hashes, pre_cpt_tokens_match
+
+        for enabled in (False, True):
+            arch = architecture_settings('loop', loop_lora=True, loop_lora_version=2, block_attnres=enabled)
+            current = dict(stage='cpt', architecture=arch, source_sha256={k: v[1] for k, v in hashes.items()})
+            previous = dict(current, source_sha256={k: v[0] for k, v in hashes.items()})
+            self.assertEqual(pre_cpt_tokens_match(previous, current), not enabled)
+            current['source_sha256']['forward.py'] = 'unreviewed'
+            self.assertFalse(pre_cpt_tokens_match(previous, current))
+
+    def test_old_lora_migration_preserves_adapter_sites(self):
+        from training.data_cache_compat import LOOP_LORA_V1, pre_cpt_tokens_match
+
+        old = architecture_settings('loop', loop_lora=True, loop_lora_version=1)
+        new = architecture_settings('loop', loop_lora=True)
+        current = dict(stage='cpt', architecture=old, source_sha256={k: v[1] for k, v in LOOP_LORA_V1.items()})
+        previous = dict(current, source_sha256={k: v[0] for k, v in LOOP_LORA_V1.items()})
+        self.assertTrue(pre_cpt_tokens_match(previous, current))
+        self.assertFalse(pre_cpt_tokens_match(previous, dict(current, architecture=new)))
+        self.assertFalse(pre_cpt_tokens_match(dict(previous, architecture=new), dict(current, architecture=new)))
+        for name in LOOP_LORA_V1:
+            hashes = {**current['source_sha256'], name: 'unreviewed'}
+            self.assertFalse(pre_cpt_tokens_match(previous, dict(current, source_sha256=hashes)))
+
+    def test_loop_lora_resume_never_reinterprets_old_weights(self):
+        from training.data_cache_compat import LOOP_LORA_OFF, pre_cpt_tokens_match
+
+        for arch in ('dense', 'loop'):
+            current = dict(stage='cpt', architecture=architecture_settings(arch, esc=True),
+                           source_sha256={k: pair[1] for k, pair in LOOP_LORA_OFF.items()})
+            previous = dict(current, source_sha256={k: pair[0] for k, pair in LOOP_LORA_OFF.items()})
+            self.assertTrue(pre_cpt_tokens_match(previous, current))
+            enabled = architecture_settings('loop', esc=True, loop_lora=True)
+            self.assertFalse(pre_cpt_tokens_match(dict(previous, architecture=enabled),
+                                                  dict(current, architecture=enabled)))
+            for name in LOOP_LORA_OFF:
+                hashes = {**current['source_sha256'], name: 'unreviewed'}
+                self.assertFalse(pre_cpt_tokens_match(previous, dict(current, source_sha256=hashes)))
+
+    def test_cli_cleanup_keeps_resume_for_both_esc_settings(self):
+        from training.data_cache_compat import CLI_CLEANUP, pre_cpt_tokens_match
+
+        for esc in (True, False):
+            current = dict(stage='sft', architecture=architecture_settings(esc=esc),
+                           source_sha256={k: pair[1] for k, pair in CLI_CLEANUP.items()})
+            previous = dict(current, source_sha256={k: pair[0] for k, pair in CLI_CLEANUP.items()})
+            self.assertTrue(pre_cpt_tokens_match(previous, current))
+            self.assertFalse(pre_cpt_tokens_match(dict(previous, architecture=architecture_settings(esc=not esc)),
+                                                  current))
+            for name in CLI_CLEANUP:
+                hashes = {**current['source_sha256'], name: 'unreviewed'}
+                self.assertFalse(pre_cpt_tokens_match(previous, dict(current, source_sha256=hashes)))
+
+    def test_pre_esc_resume_requires_unchanged_model_and_sources(self):
+        from training.data_cache_compat import ESC_OFF, pre_cpt_tokens_match
+
+        for arch in ('dense', 'loop'):
+            keys = set(ESC_OFF)
+            if arch == 'dense':
+                keys.remove('dual_loop.py')
+            current = dict(stage='sft', architecture=architecture_settings(arch), data='same',
+                           source_sha256={k: ESC_OFF[k][1] for k in keys})
+            previous = dict(current, source_sha256={k: ESC_OFF[k][0] for k in keys})
+            self.assertTrue(pre_cpt_tokens_match(previous, current))
+            self.assertFalse(pre_cpt_tokens_match(dict(previous, data='different'), current))
+            enabled = architecture_settings(arch, esc=True)
+            self.assertFalse(pre_cpt_tokens_match(dict(previous, architecture=enabled),
+                                                  dict(current, architecture=enabled)))
+            for name in keys:
+                hashes = {**current['source_sha256'], name: 'unreviewed'}
+                self.assertFalse(pre_cpt_tokens_match(previous, dict(current, source_sha256=hashes)))
 
     def test_bridge_is_exact_and_still_checks_the_whole_signature(self):
         from training.data_cache_compat import MODEL_PACKAGE, pre_cpt_tokens_match

@@ -18,6 +18,11 @@
 | `--revision REF` | 內建模型沿用固定版本；其他 Hub 模型用預設分支最新 commit | 可用 Hub commit、標籤或分支覆寫；建議指令會帶入解析後的 SHA。本機權重不用填。 |
 | `--loop` | 關閉（Dense） | 規劃並產生採用 Loop 中間雙核心的訓練指令。 |
 | `--loop-layers N` | 搭配 `--loop` 時為 `8` | 設定全新中央寬度。N 需為 4 的倍數且至少 8，並前後保留完整組；規劃與產生的指令使用相同寬度。 |
+| `--loop-lora` | 關閉 | 需搭配 `--loop`。兩個核心的每一層都在第二輪對 DeltaNet 或全注意力投影，以及 MLP 投影加入 LoRA。新建時第二輪獨立訓練兩組 RMSNorm。 |
+| `--loop-lora-rank R` | 新建為 `8` | 需搭配 `--loop-lora`。續訓與沿用既有 LoRA 時省略即可繼承原值。 |
+| `--s0` | 關閉 | 每個 Gated DeltaNet 層各有一份可訓練的初始記憶，從零開始，與主幹一起更新。 |
+| `--block-attnres` | 關閉 | 每四層讀取前面各組的更新，以零初始化閘門加回殘差。 |
+| `--esc` | 關閉 | 各層首次執行前，用獨立的零初始化係數加回正規化後的輸入 embedding。 |
 | `--gated-residual` | 關閉 | 在 Dense 或 Loop 使用初始化不改輸出的殘差閘門。 |
 | `--ple`／`--ple-groups 1,3,5` | 關閉／依深度自動選擇 | 計入 N-gram 表與各組讀取器；雙卡分層只試序列 MP。 |
 | `--optimizer {auto,adafactor,adamw,muon,lion,mix}` | `auto` | 同一配置放得下時，CPT 在原生 BF16 卡上偏好 Muon，SFT 偏好 AdamW；顯存吃緊時可選 Adafactor。指定名稱就固定。 |
@@ -82,10 +87,15 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--save-best` | 關閉 | `--save-best` 在選用的驗證分數改善時，寫入經寫入後核對的 `checkpoint.best.pt` 與原子式 `checkpoint.best.json` 校驗旁檔。須搭配 `--eval-every > 0` 或 `auto`；`summary.json` 記錄原始 `best_validation_loss`／`best_step` 與選用分數 `best_score`。最佳狀態只屬於本次輸出目錄。 |
 | `--best-loss-ema ALPHA` | `0` | 搭配 `--save-best`，以驗證 loss 的 EMA 選 checkpoint。`0` 使用原始 loss，`1` 等同原始 loss；中間值只平滑挑選分數。最佳原始 loss 與步數仍以實際值為準。須搭配 `--save-best`。 |
 | `--keep-best-previous` | 關閉 | 搭配 `--save-best`，把被替換的最佳 checkpoint 與旁檔輪轉為 `checkpoint.best.prev.pt`／`.json`。主檔損壞時可回退到前一份已核對的最佳結果。 |
-| `--restore-best PATH` | 未設定 | 只從 `checkpoint.best.pt` 載入權重並開始新訓練。不會還原優化器、scaler、資料游標或續跑簽章；不可與 `--resume`、`--init-full` 或 `--dry-run` 同用。 |
+| `--restore-best PATH` | 未設定 | 從最佳權重開始新訓練，重設優化器、scaler 和資料游標。PLE 模型需加 `--ple` 並沿用原模型與架構。省略 `--ple-groups` 即沿用原群組。訓練器會還原並核對原始詞組索引，混合優化器使用已訓練 PLE 的學習率。實際載入的檔案、SHA-256 和步數記在 `run.json`。不可與 `--resume`、`--init-full` 或 `--dry-run` 同用。 |
 | `--loop` | 關閉（Dense） | 開啟 Loop Transformer。 |
 | `--loop-layers N` | 全新 Loop 為 `8`；續跑時繼承舊值 | 調整中央寬度（4 的倍數、至少 8）。resume 與同類型轉移省略它就保留確切的舊區間；明確指定衝突寬度會被拒絕。 |
 | `--ple` | 關閉 | 注入 N-gram 查表特徵；用 `--ple-groups` 控制注入位置。 |
+| `--loop-lora` | 關閉 | 需搭配 `--loop`。兩個核心的每一層都在第二輪對 DeltaNet 或全注意力投影，以及 MLP 投影加入 LoRA。新建時第二輪獨立訓練兩組 RMSNorm。 |
+| `--loop-lora-rank R` | 新建為 `8` | 需搭配 `--loop-lora`。續訓與沿用既有 LoRA 時省略即可繼承原值。 |
+| `--s0` | 關閉 | 每個 Gated DeltaNet 層各有一份可訓練的初始記憶，從零開始，與主幹一起更新。 |
+| `--block-attnres` | 關閉 | 每四層讀取前面各組的更新，以零初始化閘門加回殘差。 |
+| `--esc` | 關閉 | 各層首次執行前，用獨立的零初始化係數加回正規化後的輸入 embedding。 |
 | `--gated-residual` | 關閉 | 開啟每層內的殘差閘門。 |
 | `--mtp` | 關閉 | 重用原廠 Qwen3.5 MTP block 做多步輔助預測。見 [MTP 設定](mtp.zh-TW.md)。 |
 | `--mtp-min-depth` | `1` | 隨機抽取的額外預測步數下限。 |
@@ -112,6 +122,6 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 
 ## 評估與人工發版
 
-`./kai eval` 接受 `--full-run`、選用的 `--prepared-data` 與預先封存的 `--seal`。`--write-seal PATH` 只寫入目前 benchmark／解碼協定，不載入 Torch 或模型。Studio canary 必須使用 `base/full` 配對評估、綁定實際 prepared manifest，並在發版前填完所有 blind-review labels。
+`./kai eval` 接受 `--full-run`、選用的 `--prepared-data` 與預先封存的 `--seal`。搭配 `--full-run` 時可加 `--probe-writes`，將第一題提示的 ESC 與 PLE 寫入強度存到 `full/writes.json`。`--write-seal PATH` 只寫入目前 benchmark／解碼協定，不載入 Torch 或模型。Studio canary 必須使用 `base/full` 配對評估、綁定實際 prepared manifest，並在發版前填完所有 blind-review labels。
 
 `./kai release verify|approve|check` 會離線驗證從 strict 兩段對話 `kai_sft_export_v3` export、prepared 資料、完成的 SFT training、checkpoint checksum、sealed evaluation 到人工 review 的整條鏈。`approve` 寫入新的不可覆寫 receipt；`check` 會拒絕與 approved receipt 不一致的產物鏈。完整指令見 [SFT Studio 指南](sft-studio.zh-TW.md)。

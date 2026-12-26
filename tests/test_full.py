@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from training import full, prepare_sft, prepare_stage, qwen, sft
-from .test_sft import tiny_model
+from .test_sft import tiny_model, two_answer_snapshot
 
 
 @unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers')), 'install training dependencies')
@@ -123,7 +123,6 @@ class FullTests(unittest.TestCase):
     def test_sampled_rl_and_full_qat_inherit_dense(self):
         import torch
         from training import rl
-        from .test_kaggle_chain import two_answer_snapshot
 
         two_answer_snapshot(self.model)
         prepare_stage.prepare('rl', self.root / 'rl')
