@@ -229,12 +229,13 @@ class PlanTests(unittest.TestCase):
         serial = plan.Layout('split', cards, peaks)
         pipeline = plan.Layout('split', cards, peaks, mp_pipeline=True)
         args = SimpleNamespace(goal='throughput', stage='cpt', model=qwen.BASE_ID, architecture='dualloop',
-                               optimizer='adafactor', max_length=1024, batch_size=1)
+                               optimizer='adafactor', max_length=1024, batch_size=1, gdn_compile_workers=3)
         with (patch.object(plan_benchmark, 'worker_command', side_effect=[
                dict(status='passed', tokens_per_second=400),
                dict(status='passed', tokens_per_second=350)]) as worker, redirect_stderr(io.StringIO())):
             choice, comparison = plan.compare_layouts(args, pipeline, [serial, pipeline],
                                                          dict(config={}, parameters=1000), 2)
+        self.assertTrue(all(c.kwargs['payload']['gdn_compile_workers'] == 3 for c in worker.call_args_list))
         self.assertIs(choice, serial)
         self.assertEqual(comparison['decision'], 'faster')
         self.assertEqual([c.kwargs['payload']['mp_pipeline'] for c in worker.call_args_list], [False, True])
@@ -653,8 +654,10 @@ print('result-marker', flush=True)
                      '--no-hf-upload', '--no-wandb'):
             self.assertNotIn(flag, tokens)
         args.revision = 'override-tag'
+        args.gdn_compile_workers = 2
         override = shlex.split(plan.command(args, 'e' * 40, choice, 2, '3,5'))
         self.assertEqual(override[override.index('--revision') + 1], 'e' * 40)
+        self.assertEqual(override[override.index('--gdn-compile-workers') + 1], '2')
         self.assertEqual(list(root.iterdir()), [used])
         self.assertEqual(plan.selected_visibility((0, 1), 2, '3,5'), '3,5')
 

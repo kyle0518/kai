@@ -1,4 +1,4 @@
-"""Parallel, compile-only warm-up for FLA's CUDA autotuner in KAI doctor."""
+"""Parallel, compile-only warm-up for FLA's CUDA autotuner during CUDA initialization."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,7 +16,9 @@ def available_workers(requested=None):
     """Use the process's full available CPU capacity unless explicitly limited."""
     if requested == 1:
         return 1
-    available = cpu_workers(round_up_quota=True)
+    # torchrun ranks on one host normally see the same CPU affinity and quota.
+    ranks = max(1, int(os.environ.get('LOCAL_WORLD_SIZE', '1')))
+    available = max(1, cpu_workers(round_up_quota=True) // ranks)
     return available if requested is None else max(1, min(available, requested))
 
 
@@ -137,3 +139,33 @@ def parallel_autotune(requested=None):
                 autotuner._bench = bench
     finally:
         _PATCH.release()
+
+
+def probe(torch, devices, dtype, args, progress):
+    """Run the real GDN probe under compile-only warm-up before loading weights."""
+    from . import acceleration, qwen
+
+    mode = getattr(args, 'gdn_kernels', 'auto')
+    required = getattr(args, 'require_gdn_kernels', False)
+    model = getattr(args, 'model', None) or qwen.MODEL_ID
+    revision = getattr(args, 'revision', None)
+    label = ', '.join(map(str, devices))
+    # Only the dedicated CE sweep process supplies a cache, never training ranks.
+    cache = getattr(args, '_gdn_probe_cache', None)
+    key = (tuple(devices), dtype, model, revision, mode, required)
+    if cache is not None and key in cache:
+        progress(f'{label}: Reusing Gated DeltaNet probe for {dtype}')
+        return *cache[key], CompileReport()
+
+    requested = getattr(args, 'gdn_compile_workers', None) if mode != 'off' else 1
+    with parallel_autotune(requested) as report:
+        if mode != 'off':
+            detail = f'{label}: Testing Gated DeltaNet (may compile)'
+            if report.workers > 1:
+                detail += f' with up to {report.workers} CPU workers for Triton'
+            progress(detail)
+        result = acceleration.gdn_plan(torch, devices, dtype, mode=mode, required=required,
+                                       model=model, revision=revision)
+    if cache is not None:
+        cache[key] = result
+    return *result, report

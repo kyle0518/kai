@@ -54,7 +54,7 @@ def setup(argv):
 
 def doctor(argv):
     from . import qwen
-    from .arguments import add_gdn_options
+    from .arguments import add_gdn_options, check_compile_workers
     from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
     from .progress_style import CommandProgress
 
@@ -65,13 +65,10 @@ def doctor(argv):
     p.add_argument('--model', default=qwen.MODEL_ID,
                    help='model whose native GDN shape to probe (default: pinned Qwen3.5-2B)')
     p.add_argument('--revision', help='Hub revision for --model; built-in Qwen pins are automatic')
-    p.add_argument('--gdn-compile-workers', type=int, metavar='N',
-                   help='CPU workers for cold Triton autotune candidates (default: all available CPUs; 1 = serial)')
     args = p.parse_args(argv)
     check_loop_layers(p, args)
     check_python(p)
-    if args.gdn_compile_workers is not None and args.gdn_compile_workers < 1:
-        p.error('--gdn-compile-workers must be a positive integer')
+    check_compile_workers(p, args)
     if args.require_gdn_kernels and args.gdn_kernels == 'off':
         p.error('--require-gdn-kernels cannot be combined with --gdn-kernels off')
     try:
@@ -82,7 +79,7 @@ def doctor(argv):
 
 
 def check_environment(args, progress):
-    from . import acceleration, gpu_kernels, qwen, triton_warmup
+    from . import acceleration, gpu_kernels, triton_warmup
     from .arguments import PARALLELISMS
 
     def fail(message, detail):
@@ -142,16 +139,8 @@ def check_environment(args, progress):
                 out.float().mean().backward()
                 if not torch.equal(out, first) or gate.bias.grad is None or not gate.bias.grad.abs().sum().item():
                     raise RuntimeError('Loop gate lost zero-init identity or gradient')
-            requested = getattr(args, 'gdn_compile_workers', None) if args.gdn_kernels != 'off' else 1
-            with triton_warmup.parallel_autotune(requested) as compile_report:
-                if args.gdn_kernels != 'off':
-                    detail = (f'{label}: Testing Gated DeltaNet (may compile)'
-                              + (f'; up to {compile_report.workers} CPU workers for Triton'
-                                 if compile_report.workers > 1 else ''))
-                    progress.update(detail, count=running)
-                _, dispatch = acceleration.gdn_plan(
-                    torch, [device], dtype, mode=args.gdn_kernels, required=args.require_gdn_kernels,
-                    model=getattr(args, 'model', None) or qwen.MODEL_ID, revision=getattr(args, 'revision', None))
+            _, dispatch, compile_report = triton_warmup.probe(
+                torch, [device], dtype, args, lambda detail: progress.update(detail, count=running))
         except (RuntimeError, OSError, ValueError) as error:
             fail(f'{label} failed the attention or kernel check.', f'{label}: attention check failed: {error}')
         progress.clear()

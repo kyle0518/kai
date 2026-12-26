@@ -11,8 +11,8 @@ import shlex
 
 from . import mp_pipeline, plan_choices, plan_eta, precision, qwen
 from kai_model import loss_config, mtp_config, ple_config
-from .arguments import (LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS, add_parallelism_option,
-                        default_model_revision)
+from .arguments import (LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS, add_compile_workers, add_parallelism_option,
+                        check_compile_workers, default_model_revision)
 from kai_model.architecture_config import public_architecture
 from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers, loop_flags
 from .plan_memory import GIB, Shape, estimate, fsdp_state
@@ -328,6 +328,8 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
                        measurement_timeout=measurement_timeout)
         if budget.get('architecture') is not None:
             payload['architecture_config'] = budget['architecture']
+        if getattr(args, 'gdn_compile_workers', None):
+            payload['gdn_compile_workers'] = args.gdn_compile_workers
         if budget.get('linear_ce'):
             payload['linear_ce'] = budget['linear_ce']
         width = getattr(args, 'loop_layers', None)
@@ -493,7 +495,7 @@ def command(args, revision, layout, count, original_visibility):
              '--output', unused_output(args.output, args.stage)]
     if args.optimizer == 'mix' and getattr(args, 'optimizer_config', None) is not None:
         flags.extend(('--optimizer-config', str(args.optimizer_config)))
-    for name, default in (('epochs', 1), ('max_steps', None), ('gradient_accumulation', None),
+    for name, default in (('gdn_compile_workers', None), ('epochs', 1), ('max_steps', None), ('gradient_accumulation', None),
                           ('seed', plan_eta.TRAIN_SEED)):
         value = getattr(args, name, default)
         if value != default:
@@ -1016,6 +1018,7 @@ def main(argv=None):
     parser.add_argument('stage', nargs='?', choices=('cpt', 'sft'), default='cpt',
                         help='fresh full-weight training stage (default: cpt)')
     precision.add_options(parser, planner=True)
+    add_compile_workers(parser)
     add_parallelism_option(parser, planner=True)
     mp_pipeline.add_option(parser, argparse)
     mtp_config.add_options(parser)
@@ -1067,6 +1070,7 @@ def main(argv=None):
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
     check_loop_layers(parser, args)
+    check_compile_workers(parser, args)
     wsd.check_args(parser, args)
     optimizer_mix.check_args(parser, args)
     mtp_config.check_args(parser, args)

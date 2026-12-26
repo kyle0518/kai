@@ -113,10 +113,11 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     options.architecture_config = architecture_settings(
         architecture, gated_residual=gated_residual, esc=esc, s0=s0, block_attnres=block_attnres, loop_layers=loop_layers,
         loop_lora=loop_lora, loop_lora_rank=loop_lora_rank)
+    initializing = perf_counter()
     device, _, hw = train.configure_device(args.device)
     dtype = precision.runtime(torch, options, device, hw)
     torch.manual_seed(args.seed)
-    print(f'Loading {architecture}/{parallelism}; model loading is not timed.', file=sys.stderr, flush=True)
+    print(f'Preparing {architecture}/{parallelism} on {device} (outside timing)', file=sys.stderr, flush=True)
     model = train.create_model(options, dtype, device, hw)
     if args.max_length > model.config.max_position_embeddings:
         raise ValueError('--max-length exceeds the model context')
@@ -127,10 +128,16 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     cards = tuple(p['device'] for p in hw['partitions']) if device.type == 'cuda' else ()
     samples, loss, depths, peaks = [], [], [], dict.fromkeys(cards, 0)
     initial_loss = None
+    setup_seconds = perf_counter() - initializing
+    warmup_seconds = 0.
     for i in range(args.warmup + args.repeats):
         rows = synthetic_rows(model.config, args, i)
         tokens = train.token_count(rows)
         timed = i >= args.warmup
+        if i == 0:
+            print(f'Model ready in {setup_seconds:.1f}s | Warmup ({args.warmup} steps)', file=sys.stderr, flush=True)
+        elif i == args.warmup:
+            print(f'Warmup done in {warmup_seconds:.1f}s | Measuring {args.repeats} steps', file=sys.stderr, flush=True)
         for dev in cards:
             torch.cuda.synchronize(dev)
             if timed:
@@ -141,6 +148,8 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
         for dev in cards:
             torch.cuda.synchronize(dev)
         elapsed = (perf_counter() - start) * 1000
+        if not timed:
+            warmup_seconds += elapsed / 1000
         if i == 0:
             initial_loss = value
         if timed:
@@ -163,6 +172,7 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
                 gated_residual=gated_residual, esc=esc, s0=s0, block_attnres=block_attnres, loop_lora=loop_lora, ple=hw.get('ple'),
                 mtp=mtp_config.from_args(args) if mtp else None,
                 parallelism=parallelism, effective_tokens_per_update=tokens,
+                setup_seconds=setup_seconds, warmup_seconds=warmup_seconds,
                 initial_loss=initial_loss, losses=loss, peak_allocated_bytes_by_device=peaks, hardware=hw)
 
 

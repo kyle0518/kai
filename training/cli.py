@@ -81,6 +81,7 @@ def smoke(argv):
                            '--gradient-accumulation', '2' if args.parallelism == 'mp-pipeline' else '1',
                            '--save-every', '1',
                            '--attention-backend', args.attention_backend, '--gdn-kernels', args.gdn_kernels,
+                           *(['--gdn-compile-workers', str(args.gdn_compile_workers)] if args.gdn_compile_workers else []),
                            *(['--require-gdn-kernels'] if args.require_gdn_kernels else []),
                            *[part for key in ('time_limit', 'upload_buffer', 'hf_repo') if getattr(args, key) is not None
                              for part in ('--'+key.replace('_','-'), str(getattr(args, key)))],

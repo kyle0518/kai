@@ -19,11 +19,8 @@ GPU training uses native PyTorch SDPA for full attention. See [CUDA training acc
 
 Use `./kai` for new runs. Previously prepared datasets and checkpoints stay on disk; use the original checkout for them or prepare a new dataset and start a new run.
 
-The first Gated DeltaNet probe can compile several Triton candidates even when the
-causal-conv1d wheel is already installed. `./kai doctor` prepares cold candidates
-in parallel using all CPU capacity available to the process, respecting CPU affinity
-and visible container CPU quotas. It then times each candidate and checks gradients
-as before. Use `./kai doctor --gdn-compile-workers 1` for serial compilation or pass
-another worker count. If the parallel warm-up is
-unavailable, doctor uses the normal serial path. This is not a CUDA speed test;
-it does not make a single kernel compilation or GPU autotuning run in parallel.
+### Gated DeltaNet startup checks
+
+`doctor`, `bench-train`, `train`, `smoke` and CUDA trials in `plan` share the GDN probe. Before loading model weights onto the GPU, Triton may need CPU time to compile candidate kernels. Progress messages show the probe phase and the parallel worker limit when available. Different precisions or shapes can trigger compilation even with a causal-conv1d wheel installed.
+
+KAI estimates the CPU budget per process from CPU affinity, container quotas and local rank count. Set `--gdn-compile-workers 2` to cap it at two. Use `1` for serial compilation. Incompatible Triton runtimes also use the serial path. Parallel compilation covers distinct uncached candidates. GPU timings still run sequentially, followed by forward and backward checks.

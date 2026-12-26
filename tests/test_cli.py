@@ -381,6 +381,13 @@ class EntryTests(unittest.TestCase):
         result = self.command('doctor', '--gdn-compile-workers', '0', success=False)
         self.assertIn('--gdn-compile-workers must be a positive integer', result.stderr)
 
+    def test_gdn_compile_workers_shared_by_gpu_commands(self):
+        for flags in (('bench-train', '--model', 'tiny'), ('train', 'cpt', '--model', 'tiny',
+                      '--data', 'any', '--output', 'out'), ('smoke', '--output', 'out'), ('plan', 'cpt')):
+            with self.subTest(flags=flags):
+                result = self.command(*flags, '--gdn-compile-workers', '0', success=False)
+                self.assertIn('--gdn-compile-workers must be a positive integer', result.stderr)
+
     def test_doctor_flushes_current_stage_before_a_gpu_probe(self):
         from training import acceleration, gpu_kernels, prep_workers, triton_warmup
 

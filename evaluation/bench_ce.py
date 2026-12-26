@@ -1,41 +1,68 @@
 """Isolated standard vs chunked CE trials for kai bench-train."""
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack, contextmanager
 from copy import copy
+import gc
 import json
 import multiprocessing
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from training import qwen
 from .benchmark_utils import benchmark_revision
 
 
-def worker(args, path):
+# Only CPU metadata is retained in the sweep's private spawned worker.
+_PROBES = {}
+
+
+def worker(args):
     import torch
     from .training_speed import candidate_ple_index, measure_candidate
 
     if args.cpu_threads:
         torch.set_num_threads(args.cpu_threads)
+    args._gdn_probe_cache = _PROBES
+    devices = range(1 if args.parallelism == 'single' else 2) if args.device == 'cuda' else ()
     try:
+        before = [torch.cuda.memory_allocated(i) for i in devices]
         index = candidate_ple_index(args, args.revision) if args.ple else None
+        # measure_candidate creates a fresh model, optimizer, scaler and RNG seed.
         result = measure_candidate(torch, args, args.revision, index)
-        row = dict(status='ok', torch=str(torch.__version__), cuda=torch.version.cuda, **result)
+        del index
+        gc.collect()  # Bound forward methods on the model can form cycles.
+        for i in devices:
+            torch.cuda.synchronize(i)
+        if devices:
+            torch.cuda.empty_cache()
+        retained = [torch.cuda.memory_allocated(i) - before[i] for i in devices]
+        return dict(status='ok', torch=str(torch.__version__), cuda=torch.version.cuda,
+                    retained_bytes_by_device=retained, **result)
     except torch.cuda.OutOfMemoryError as error:
-        row = dict(status='oom', reason=str(error))
+        return dict(status='oom', reason=str(error))
     except FloatingPointError as error:
-        row = dict(status='nonfinite', reason=str(error))
-    path.write_text(json.dumps(row, allow_nan=False), encoding='utf-8')
+        return dict(status='nonfinite', reason=str(error))
 
 
-def isolated(args):
-    # A failed projection may leave a large graph alive. Start each case clean.
-    with TemporaryDirectory() as folder:
-        output = Path(folder) / 'trial.json'
-        process = multiprocessing.get_context('spawn').Process(target=worker, args=(args, output))
-        process.start()
-        process.join()
-        if process.exitcode or not output.exists():
-            raise SystemExit(f'CE trial failed (exit {process.exitcode}). See worker error above.')
-        return json.loads(output.read_text(encoding='utf-8'))
+@contextmanager
+def trials():
+    """Keep compiled kernels across clean trials. Discard the process on failure or leaked tensors."""
+    with ExitStack() as stack:
+        pool = None
+
+        def run(options):
+            nonlocal pool
+            if pool is None:
+                pool = stack.enter_context(ProcessPoolExecutor(
+                    max_workers=1, mp_context=multiprocessing.get_context('spawn')))
+            result = pool.submit(worker, options).result()
+            if result['status'] != 'ok' or any(n > 0 for n in result.get('retained_bytes_by_device', ())):
+                stack.close()
+                pool = None
+                if result['status'] == 'ok':
+                    print('GPU allocations remain after cleanup. Starting fresh for the next trial.', flush=True)
+            return result
+
+        yield run
 
 
 def summary(row, reference):
@@ -108,25 +135,26 @@ def sweep(args):
     precision = 'FP32' if args.mixed_precision == 'off' else args.mixed_precision.upper()
     print(f'{args.model} | {args.stage.upper()} | {args.parallelism} | {precision} | {args.optimizer} | '
           f'batch {args.batch_size} × {args.gradient_accumulation} accumulation', flush=True)
-    for length in args.lengths:
-        reference = None
-        for chunk in [None, *args.chunks]:
-            name = f'chunked/{chunk}' if chunk else 'standard'
-            print(f'\n{length} tokens  {name}', flush=True)
-            options = copy(args)
-            options.max_length = length
-            options.loss_backend = 'chunked' if chunk else 'standard'
-            options.logit_chunk_size = chunk
-            options.revision = revision
-            row = dict(max_length=length, case=name, **isolated(options))
-            report['runs'].append(row)
-            if args.json:
-                tmp = args.json.with_suffix(args.json.suffix + '.tmp')
-                tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n', encoding='utf-8')
-                tmp.replace(args.json)
-            print(summary(row, reference), flush=True)
-            if chunk is None:
-                reference = row
+    with trials() as run:
+        for length in args.lengths:
+            reference = None
+            for chunk in [None, *args.chunks]:
+                name = f'chunked/{chunk}' if chunk else 'standard'
+                print(f'\n{length} tokens  {name}', flush=True)
+                options = copy(args)
+                options.max_length = length
+                options.loss_backend = 'chunked' if chunk else 'standard'
+                options.logit_chunk_size = chunk
+                options.revision = revision
+                row = dict(max_length=length, case=name, **run(options))
+                report['runs'].append(row)
+                if args.json:
+                    tmp = args.json.with_suffix(args.json.suffix + '.tmp')
+                    tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+                    tmp.replace(args.json)
+                print(summary(row, reference), flush=True)
+                if chunk is None:
+                    reference = row
     print_results(report['runs'])
     if args.json:
         print(f'\nSaved {args.json}', flush=True)

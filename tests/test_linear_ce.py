@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from kai_model import loss_config
 from .test_sft import tiny_model
@@ -215,7 +215,7 @@ class TinyModelTests(unittest.TestCase):
         self.assertAlmostEqual(a['initial_loss'], b['initial_loss'], places=5)
         self.assertAlmostEqual(a['losses'][0], b['losses'][0], places=5)
 
-    def test_cli_sweep_runs_real_updates_in_isolated_workers(self):
+    def test_cli_sweep_runs_real_updates_in_reused_worker(self):
         import subprocess
         import sys
 
@@ -227,6 +227,9 @@ class TinyModelTests(unittest.TestCase):
             '--json', str(report)], capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
         a, b = json.loads(report.read_text())['runs']
+        self.assertEqual(result.stderr.count('Model ready in'), 2)
+        self.assertEqual(result.stderr.count('Warmup done in'), 2)
+        self.assertTrue(all(r['setup_seconds'] > 0 and r['warmup_seconds'] > 0 for r in (a, b)))
         self.assertEqual((a['linear_ce'], b['linear_ce']), (STANDARD, CHUNKED))
         self.assertEqual((a['max_length'], b['max_length']), (8, 8))
         self.assertAlmostEqual(a['initial_loss'], b['initial_loss'], places=5)
@@ -260,14 +263,22 @@ class IsolatedBenchmarkTests(unittest.TestCase):
         trials = [dict(status='oom', reason='CUDA out of memory'), success, success, success]
         with TemporaryDirectory() as folder, redirect_stdout(io.StringIO()) as out:
             path = Path(folder) / 'report.json'
-            with patch.object(bench_ce, 'isolated', side_effect=trials) as worker:
+            with patch.object(bench_ce, 'ProcessPoolExecutor') as factory:
+                pools = [MagicMock(), MagicMock()]
+                factory.side_effect = pools
+                for pool, cases in zip(pools, [trials[:1], trials[1:]], strict=True):
+                    pool.__enter__.return_value = pool
+                    pool.submit.return_value.result.side_effect = cases
                 cli.main(['bench-train', '--model', 'Qwen/Qwen3.5-0.8B', '--lengths', '1024', '2048',
                           '--json', str(path)])
             report = json.loads(path.read_text())
             self.assertEqual([r['status'] for r in report['runs']], ['oom', 'ok', 'ok', 'ok'])
-            self.assertEqual([call.args[0].logit_chunk_size for call in worker.call_args_list], [None, 256] * 2)
-            self.assertTrue(all(call.args[0].parallelism == 'mp' for call in worker.call_args_list))
-            self.assertTrue(all(call.args[0].revision == report['revision'] for call in worker.call_args_list))
+            self.assertEqual(factory.call_count, 2)
+            self.assertEqual([p.submit.call_count for p in pools], [1, 3])
+            options = [call.args[1] for p in pools for call in p.submit.call_args_list]
+            self.assertEqual([a.logit_chunk_size for a in options], [None, 256] * 2)
+            self.assertTrue(all(a.parallelism == 'mp' for a in options))
+            self.assertTrue(all(a.revision == report['revision'] for a in options))
             self.assertIn('loss delta +0', out.getvalue())
 
     def test_terminal_sweep_preserves_existing_files_and_compares_within_length(self):
@@ -280,7 +291,8 @@ class IsolatedBenchmarkTests(unittest.TestCase):
         trials = [base, candidate, dict(status='oom', reason='CUDA out of memory'), candidate]
         with TemporaryDirectory() as folder, chdir(folder), redirect_stdout(io.StringIO()) as out:
             Path('ce.json').write_text('keep')
-            with patch.object(bench_ce, 'isolated', side_effect=trials):
+            with patch.object(bench_ce, 'trials') as runner:
+                runner.return_value.__enter__.return_value.side_effect = trials
                 cli.main(['bench-train', '--model', 'Qwen/Qwen3.5-0.8B', '--lengths', '1024', '2048',
                           '--chunks', '128'])
             self.assertEqual(Path('ce.json').read_text(), 'keep')
@@ -293,6 +305,19 @@ class IsolatedBenchmarkTests(unittest.TestCase):
             self.assertEqual(table.count('+0.0001'), 1)
             self.assertEqual(table.splitlines()[-1].split(), [
                 '2048', 'chunked/128', '3.00', '1.00', '120.0', '-', '9.500100', '-'])
+
+    def test_retire_worker_after_retained_allocation(self):
+        from evaluation import bench_ce
+
+        with patch.object(bench_ce, 'ProcessPoolExecutor') as factory, bench_ce.trials() as run:
+            pool = factory.return_value.__enter__.return_value
+            pool.submit.return_value.result.side_effect = [
+                dict(status='ok', retained_bytes_by_device=[0, 1]),
+                dict(status='ok', retained_bytes_by_device=[0, 0])]
+            with redirect_stdout(io.StringIO()):
+                run('first')
+                run('second')
+            self.assertEqual(factory.call_count, 2)
 
     def test_sweep_rejects_ambiguous_flags_before_loading(self):
         from training import cli

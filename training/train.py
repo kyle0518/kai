@@ -161,14 +161,18 @@ def create_model(args, dtype, device, hardware):
     backend = getattr(args, 'attention_backend', 'eager')
     hardware['attention_backend'] = backend
     if device.type == 'cuda':
-        from . import acceleration
+        from . import acceleration, triton_warmup
 
         count = full.placement_count(device, getattr(args, 'split_model', False))
         devices = [torch.device('cuda', i if device.index is None else device.index) for i in range(count)]
         mode = getattr(args, 'gdn_kernels', 'auto')
-        packages, dispatch = acceleration.gdn_plan(torch, devices, dtype, mode=mode,
-                                                   required=getattr(args, 'require_gdn_kernels', False),
-                                                   model=args.model, revision=args.revision)
+
+        def progress(detail):
+            print(f'KAI | {detail}', file=sys.stderr, flush=True)
+
+        packages, dispatch, report = triton_warmup.probe(torch, devices, dtype, args, progress)
+        if report.prepared:
+            progress(f'Prepared {report.prepared} Triton candidates with up to {report.workers} CPU workers')
         from transformers.models.qwen3_5 import modeling_qwen3_5
         from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
         acceleration.route_gdn(modeling_qwen3_5, dispatch)
@@ -177,6 +181,7 @@ def create_model(args, dtype, device, hardware):
         hardware.update(gdn_kernel_packages=packages, gdn_kernel_dispatch=dispatch, gdn_mode=mode)
         if getattr(args, 'require_gdn_kernels', False):
             hardware['gdn_kernel_probe'] = 'passed'
+        progress(f'Building model and placing weights on {", ".join(map(str, devices))}')
     policy = getattr(args, 'linear_ce', None)
     if policy and policy['backend'] == 'fused' and dtype == torch.float16:
         raise ValueError('Fused CE requires --mixed-precision bf16 or off')

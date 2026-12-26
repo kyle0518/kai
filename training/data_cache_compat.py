@@ -805,6 +805,14 @@ LINEAR_CE_SOURCES = {
 }
 
 
+# Only initialization changed. Device dispatch and package versions remain
+# part of the checkpoint, and every new process runs the GDN validation.
+GDN_WARMUP = {
+    'train.py': (LINEAR_CE['train.py'][1],
+        '885795f0601ddd7d0f4e392020b1cca55a356f69296836c2a1f44f711ba32428'),
+}
+
+
 def _before_source_change(current, pairs, *, anchor='train.py'):
     sources = current.get('source_sha256', {})
     changed = sources.keys() & pairs.keys()
@@ -838,6 +846,9 @@ def pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    prior = _before_source_change(current, GDN_WARMUP)
+    if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+        return True
     # Old supervised runs retain their padded projection and reduction order.
     # RL shares train.py but never enters the supervised loss path.
     if 'linear_ce' not in current:

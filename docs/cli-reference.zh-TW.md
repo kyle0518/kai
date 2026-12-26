@@ -135,7 +135,7 @@ python -m unittest -v tests.test_linear_ce
 
 `./kai bench-train` 加上 `--lengths` 或 `--chunks` 會比較多組 CE 設定。兩者都省略時沿用一般雙組比較。批次比較預設測試 1024、2048，塊大小為 256。只測一種長度可用 `--max-length 1024 --chunks 128 256`。所有組別共用相同的模型和訓練設定，請省略 `--baseline-*`、`--loss-backend` 和 `--logit-chunk-size`。CUDA 批次比較預設使用兩張 GPU，單卡請加 `--parallelism single`。預設每次更新用一個微批。終端會逐組顯示結果，最後用表格列出各卡顯存峰值（GiB）、每秒 token 數與初始 loss。速度與 loss 的差異以相同長度的 `standard` 為基準，無法比較時顯示 `-`。加上 `--json ce.json` 才會逐組更新報告檔。
 
-以下範例用兩張 GPU 比較固定版本的 Qwen3.5-0.8B。它會用 FP32、串行 MP、Adafactor 和相同的合成 CPT 批次。每種長度先跑 `standard`，再依序跑每個塊大小。每組都開獨立程序，遇到 CUDA OOM 會記錄並繼續。比較更新前的 `initial_loss`、各卡的記憶體峰值及暖身後的吞吐量。加上 `--mixed-precision fp16` 可另測半精度。
+以下範例用兩張 GPU 比較固定版本的 Qwen3.5-0.8B。它會用 FP32、串行 MP、Adafactor 和相同的合成 CPT 批次。每種長度先跑 `standard`，再依序跑每個塊大小。同一輪測試會重用程序和相符的 GDN 探測結果。每組都重新載入初始權重、重設亂數種子並建立新的 optimizer。遇到 CUDA OOM、非有限數值，或清理後 PyTorch 顯存配置仍高於測試前，下一組會換新程序。終端分開顯示初始化與暖身時間，兩者都不計入吞吐量。比較更新前的 `initial_loss`、各卡的記憶體峰值及暖身後的吞吐量。加上 `--mixed-precision fp16` 可另測半精度。
 
 ```sh
 ./kai bench-train --model Qwen/Qwen3.5-0.8B --parallelism mp \

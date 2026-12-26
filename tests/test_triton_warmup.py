@@ -1,4 +1,4 @@
-"""Doctor-only compile warm-up preserves the real Triton autotuner."""
+"""Shared compile warm-up preserves the real Triton autotuner."""
 from contextvars import ContextVar
 from threading import Barrier, get_ident
 from types import SimpleNamespace
@@ -212,3 +212,94 @@ class DoctorTritonWarmupTests(TestCase):
               patch.object(prep_workers, '_read_text', return_value='')):
             self.assertEqual(warmup.available_workers(), 8)
             self.assertEqual(warmup.available_workers(), 1)
+
+
+class SharedWarmupTests(TestCase):
+    def test_rank_budget_divides_local_capacity(self):
+        with patch.object(warmup, 'cpu_workers', return_value=8), patch.dict(warmup.os.environ, LOCAL_WORLD_SIZE='2'):
+            self.assertEqual(warmup.available_workers(), 4)
+            self.assertEqual(warmup.available_workers(20), 4)
+            self.assertEqual(warmup.available_workers(2), 2)
+            warmup.os.environ['LOCAL_WORLD_SIZE'] = '16'
+            self.assertEqual(warmup.available_workers(), 1)
+
+    def test_sweep_reuses_only_matching_probe_and_skips_disabled_triton(self):
+        from training import acceleration
+        progress = []
+        args = SimpleNamespace(model='local', revision=None, gdn_compile_workers=1, _gdn_probe_cache={})
+        with (patch.object(acceleration, 'gdn_plan', return_value=({}, [])) as plan,
+              patch.object(warmup, '_triton_runtime', side_effect=AssertionError)):
+            for device, dtype in [('cuda:0', 'fp32'), ('cuda:0', 'fp32'), ('cuda:1', 'fp32'), ('cuda:1', 'fp16')]:
+                warmup.probe(None, [device], dtype, args, progress.append)
+            self.assertEqual(plan.call_count, 3)
+            self.assertIn('Reusing', progress[1])
+            args.revision = 'changed'
+            warmup.probe(None, ['cuda:1'], 'fp16', args, progress.append)
+            self.assertEqual(plan.call_count, 4)
+            args.gdn_compile_workers = 8
+            args.gdn_kernels = 'off'
+            warmup.probe(None, ['cuda:1'], 'fp16', args, progress.append)
+            self.assertEqual(plan.call_args.kwargs['mode'], 'off')
+            self.assertEqual(plan.call_count, 5)
+
+    def test_training_create_model_uses_warmup_and_restores_hooks_before_weights(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        import io
+        from importlib.util import find_spec
+        if not find_spec('torch') or not find_spec('transformers'):
+            self.skipTest('requires PyTorch and Transformers')
+        import torch
+        from training import acceleration, full, train
+
+        fixture = runtime_fixture()
+        original = fixture.autotuner._bench
+        kernel = fixture.jit()
+        progress = io.StringIO()
+        args = SimpleNamespace(model='local', revision=None, gdn_compile_workers=2)
+
+        def probe(*args, **kwargs):
+            self.assertIn('up to 2 CPU workers', progress.getvalue())
+            fixture.autotuner(kernel).trial(object())
+            return {}, []
+
+        def create(*args, **kwargs):
+            self.assertIs(fixture.autotuner._bench, original)
+            self.assertIn('Building model', progress.getvalue())
+            return 'model'
+
+        with (patch.object(warmup, '_triton_runtime', return_value=fixture.api),
+              patch.object(warmup, 'cpu_workers', return_value=4),
+              patch.dict(warmup.os.environ, LOCAL_WORLD_SIZE='1'),
+              patch.object(acceleration, 'gdn_plan', side_effect=probe),
+              patch.object(acceleration, 'route_gdn'),
+              patch.object(full, 'create', side_effect=create),
+              redirect_stderr(progress), redirect_stdout(io.StringIO())):
+            result = train.create_model(args, torch.float32, torch.device('cuda'), {})
+        self.assertEqual(result, 'model')
+        self.assertEqual(len(set(fixture.compiled_by)), 2)
+        self.assertIn('Prepared 2 Triton candidates', progress.getvalue())
+
+    def test_failed_probe_restores_hooks_and_is_never_cached(self):
+        from training import acceleration
+        fixture = runtime_fixture()
+        original = fixture.autotuner._bench
+        args = SimpleNamespace(_gdn_probe_cache={})
+        with (patch.object(warmup, '_triton_runtime', return_value=fixture.api),
+              patch.object(warmup, 'available_workers', return_value=2),
+              patch.object(acceleration, 'gdn_plan', side_effect=RuntimeError('failed probe')),
+              self.assertRaisesRegex(RuntimeError, 'failed probe')):
+            warmup.probe(None, ['cuda:0'], 'fp32', args, lambda message: None)
+        self.assertEqual(args._gdn_probe_cache, {})
+        self.assertIs(fixture.autotuner._bench, original)
+
+    def test_resume_bridge_only_accepts_the_initialization_change(self):
+        from training.data_cache_compat import GDN_WARMUP, pre_cpt_tokens_match
+
+        old, new = GDN_WARMUP['train.py']
+        prior = dict(stage='cpt', linear_ce=dict(backend='chunked', chunk_size=128),
+                     gdn_kernel_packages={'causal-conv1d': 'version'}, source_sha256={'train.py': old})
+        current = dict(prior, source_sha256={'train.py': new})
+        self.assertTrue(pre_cpt_tokens_match(prior, current))
+        for changed in (dict(gdn_kernel_packages={}), dict(gdn_reference_devices=[0]),
+                        dict(linear_ce=dict(backend='standard')), dict(source_sha256={'train.py': 'changed'})):
+            self.assertFalse(pre_cpt_tokens_match(prior, dict(current, **changed)))

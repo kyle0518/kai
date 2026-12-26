@@ -19,4 +19,8 @@ GPU 訓練的完整注意力使用 PyTorch 內建的 SDPA。Gated DeltaNet 必�
 
 新訓練使用 `./kai`。原有資料與 checkpoint 不會被修改；若要使用舊檔，請用產生它們的 Git 版本，或重新準備資料並開新的訓練。
 
-即使已安裝預編譯的 causal-conv1d wheel，Gated DeltaNet 第一次探測仍可能需要編譯多個 Triton 候選。`./kai doctor` 預設用程序可使用的全部 CPU 先並行編譯候選，並遵守 CPU 綁定和容器可見的 CPU 配額，再依序在 GPU 上量測，最後照常驗證前後向與梯度。用 `./kai doctor --gdn-compile-workers 1` 可改回串行，也可指定其他 worker 數。Triton 不支援時自動沿用原本的方式。這不會把單個 kernel 的編譯或 GPU 上的調校變成並行。
+### Gated DeltaNet 啟動檢查
+
+`doctor`、`bench-train`、`train`、`smoke` 和 `plan` 的 CUDA 短測會共用 GDN 探測流程。首次啟動可能需要先用 CPU 編譯 Triton 候選核心，才會把完整模型載入 GPU。終端會顯示探測階段及可用的平行編譯上限。即使已安裝 causal-conv1d wheel，改變精度或形狀仍可能需要編譯。
+
+預設依 CPU 綁定、容器配額和本機訓練程序數估算每個程序可用的 worker，指定 `--gdn-compile-workers 2` 可以限制上限。設為 `1` 或 Triton 不支援平行預編譯時會依序編譯。只有尚未快取的不同候選可平行編譯。GPU 仍依序測速並驗證前後向和梯度。
