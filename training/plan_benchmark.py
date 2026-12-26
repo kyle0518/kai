@@ -12,6 +12,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 from time import perf_counter
 import traceback
 from types import SimpleNamespace
@@ -156,10 +157,11 @@ def worker_phases(output):
         yield item
 
 
-def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, show_progress=None):
+def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, show_progress=None, end_by=None):
     # Popen.communicate can be retried after TimeoutExpired without losing the
     # captured output. The worker and parent share the system monotonic clock.
-    startup_deadline = started + startup_timeout
+    end_by = math.inf if end_by is None else end_by
+    startup_deadline = min(started + startup_timeout, end_by)
     deadline = startup_deadline
     measuring = False
     current = None
@@ -197,7 +199,7 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
                 if (not measuring and item.get('timing') is True and type(stamp) in (int, float)
                         and started <= stamp <= min(now, startup_deadline)):
                     measuring = True
-                    deadline = stamp + timeout
+                    deadline = min(stamp + timeout, end_by)
             if now >= deadline:
                 output = stop_worker() or error.output
                 # stdout may have advanced during cleanup; timeout_phase still
@@ -228,6 +230,18 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
 
 
 def worker_command(layout, visible, *, payload, timeout=None, startup_timeout=None, show_progress=None):
+    raw = json.dumps(payload, separators=(',', ':'))
+    options = dict(timeout=timeout, startup_timeout=startup_timeout, show_progress=show_progress)
+    if len(raw) < 64000:
+        return _launch(layout, visible, payload, raw, **options)
+    # Avoid Linux's per-argument size limit on large packed updates.
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8') as file:
+        file.write(raw)
+        file.flush()
+        return _launch(layout, visible, payload, '@' + file.name, **options)
+
+
+def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_progress):
     timeout = payload.get('measurement_timeout', TIMEOUT) if timeout is None else timeout
     startup_timeout = payload.get('startup_timeout', STARTUP_TIMEOUT) if startup_timeout is None else startup_timeout
     ranks = len(layout.cards) if layout.mode in ('ddp', 'fsdp2') else 1
@@ -247,7 +261,7 @@ def worker_command(layout, visible, *, payload, timeout=None, startup_timeout=No
                   f'--nproc-per-node={ranks}', '--module']
     else:
         child += ['-m']
-    child += ['training.plan_benchmark', json.dumps(payload, separators=(',', ':'))]
+    child += ['training.plan_benchmark', raw]
     started = perf_counter()
     try:
         worker = subprocess.Popen(child, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -267,14 +281,15 @@ def worker_command(layout, visible, *, payload, timeout=None, startup_timeout=No
             return error.output
 
     output, failure = wait_for_trial(worker, stop_worker, started=started, startup_timeout=startup_timeout,
-                                     timeout=timeout, show_progress=show_progress)
+                                     timeout=timeout, show_progress=show_progress,
+                                     end_by=payload.get('end_by'))
     if failure is not None:
         return failure
     for line in reversed(output.splitlines()):
         if worker.returncode == 0 and line.startswith(MARKER):
             try:
                 result = json.loads(line[len(MARKER):])
-                if all(math.isfinite(t) and t > 0 for t in result['step_seconds']) and len(result['step_seconds']) == SAMPLES:
+                if all(math.isfinite(t) and t > 0 for t in result['step_seconds']) and len(result['step_seconds']) == payload.get('samples', SAMPLES):
                     rate = result['tokens_per_step'] / statistics.median(result['step_seconds'])
                     if rate > 0 and math.isfinite(rate):
                         return dict(status='passed', tokens_per_second=rate, **result)
@@ -315,6 +330,7 @@ def synthetic_targets(index, length, vocab_size):
 
 
 def train_trial(payload, *, phase=lambda _name, **_state: None):
+    started = perf_counter()
     phase('Importing training packages')
     import torch
 
@@ -324,6 +340,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
 
     phase('Reading model configuration')
     mode = payload['mode']
+    target = payload.get('device', 'cuda')
+    samples = payload.get('samples', SAMPLES)
+    checks = {}
     is_fsdp = mode == 'fsdp2'
     microbatches = payload.get('microbatches', MICROBATCHES)
     saved_architecture = payload.get('architecture_config')
@@ -346,7 +365,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             block_attnres=payload.get('block_attnres', False),
             loop_lora_rank=payload.get('loop_lora_rank'),
             loop_lora=payload.get('loop_lora', False), loop_layers=payload.get('loop_layers'))
-    args = SimpleNamespace(stage=payload['stage'], model=payload['model'], revision=None, device='cuda',
+    args = SimpleNamespace(stage=payload['stage'], model=payload['model'], revision=None, device=target,
                            method='full', architecture_config=settings,
                            loop_layers=payload.get('loop_layers'),
                            attention_backend='sdpa', split_model=mode == 'split', fsdp2=is_fsdp,
@@ -367,13 +386,24 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             mtp.attach(model, mtp.Predictor(model.config).to(dtype=dtype), payload['mtp_weight'], depth)
         return model
 
+    from . import execution, trial_workload, trial_cache
+
+    spec = payload.get('workload')
+    args.packing = spec['packing'] if spec else 'off'
+    if payload.get('attention_backend', 'auto') != 'auto':
+        args._explicit_attention = True
+        args.attention_backend = payload['attention_backend']
+    args.varlen_attention = payload.get('varlen_attention')
+    args.varlen_gdn = payload.get('varlen_gdn')
+    args.gdn_kernels = payload.get('gdn_kernels', 'auto')
+    args.require_gdn_kernels = payload.get('require_gdn_kernels', False)
     args.optimizer_mix = payload.get('optimizer_mix')
     args.linear_ce = payload.get('linear_ce')
     args.gdn_compile_workers = payload.get('gdn_compile_workers')
     with ExitStack() as stack:
-        phase('Starting CUDA')
+        phase('Starting ' + target)
         group = distributed.Group.open('cuda', stack) if mode in ('ddp', 'fsdp2') else None
-        device, _, hw = train.configure_device('cuda', local_rank=group.local if group else None)
+        device, _, hw = train.configure_device(target, local_rank=group.local if group else None)
         dtype = precision.runtime(torch, args, device, hw, group=group)
         requested_ple = payload.get('ple_groups')
         count = payload['batch_size']
@@ -385,23 +415,27 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         def example(index):
             return train.Example([1], synthetic_targets(index, length, config.vocab_size))
 
-        indices = range(rank, total, world)
+        if spec:
+            if len(spec['ranks']) != world:
+                raise ValueError('Trial rank count mismatch')
+            examples, fallback, lookup = trial_workload.materialize(
+                spec, rank, config.vocab_size, ple=bool(requested_ple))
+            tokens = spec['supervised_tokens']
+        else:
+            lookup = [example(i) for i in range(total)] if requested_ple else None
+            examples = [example(i) for i in range(rank, total, world)]
+            fallback = examples[:count]
+            tokens = total * (length - 1)
         if requested_ple:
             from kai_model import ple_config
-
-            # Build the same lookup vocabulary on every replica before taking its shard.
-            rows = [example(i) for i in range(total)]
             args._kai_ple_index = ple_config.build(
-                rows, SimpleNamespace(all_special_ids=[], eos_token_id=None, pad_token_id=0), requested_ple)
-            examples = [rows[i] for i in indices]
-            del rows
-        else:
-            examples = [example(i) for i in indices]
-        tokens = count * world * (length - 1) * microbatches
+                lookup, SimpleNamespace(all_special_ids=[], eos_token_id=None, pad_token_id=0), requested_ple)
+            del lookup
         torch.manual_seed(319)
         phase('Building synthetic model and checking kernels')
         with patch.object(qwen, 'load_model', random_backbone):
             model = train.create_model(args, dtype, device, hw)
+        execution.configure(model, args, dtype, device, hw, group=group)
         phase('Setting up the optimizer and GPU layout')
         args.mtp = bool(payload.get('mtp_depth'))
         mp_pipeline.configure(model, args, hw)
@@ -412,14 +446,21 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 wrapper = model
             else:
                 wrapper = group.wrap(model, device)
-            parallel = (group, wrapper, tokens, examples[:count])
+            parallel = (group, wrapper, tokens, fallback)
         lr = full.default_lr(args.stage, args.optimizer)
         mix = dict(mix_config=args.optimizer_mix, stage=args.stage) if args.optimizer == 'mix' else {}
         optimizer = full.optimizer(model, lr, args.optimizer, **mix)
         scaler = torch.amp.GradScaler('cuda', enabled=(dtype == torch.float16))
         times = []
         local_devices = (0, 1) if mode == 'split' else (device,)
-        for step in range(WARMUP + SAMPLES):
+        if target == 'cpu':
+            torch.set_num_threads(1)
+            local_devices = ()
+        handle = hit = None
+        cache_status = 'off'
+        setup_elapsed = perf_counter() - started
+        warmup_elapsed = 0.
+        for step in range(WARMUP + samples):
             if step < WARMUP:
                 phase('Warming up (may compile kernels)', completed=step)
             if group:
@@ -428,14 +469,26 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             else:
                 for local_device in local_devices:
                     torch.cuda.synchronize(local_device)
+            if step == WARMUP and payload.get('benchmark_cache') and spec:
+                if not rank:
+                    handle, hit, cache_status = trial_cache.lookup(torch, payload, hw, WARMUP, SAMPLES)
+                if (any(group.numbers(int(bool(hit)), device)) if group else hit):
+                    break
+            if step == WARMUP and device.type == 'cuda':
+                for local_device in local_devices:
+                    torch.cuda.reset_peak_memory_stats(local_device)
             if step >= WARMUP:
                 phase('Measuring', completed=step, timing=step == WARMUP)
             start = perf_counter()
-            rows = list(train.batches(examples, count)) if group else examples
+            rows = list(train.batches(examples, count)) if group and not spec else examples
             high = payload.get('mtp_depth')
             depth = (mtp_config.depth_at(payload.get('seed', 42), step, payload.get('mtp_min_depth', high), high)
                      if high else None)
-            train.update(model, optimizer, scaler, rows, count, 0, device, parallel=parallel, mtp_depth=depth)
+            loss, norm = train.update(model, optimizer, scaler, rows, count, 0, device,
+                                      parallel=parallel, mtp_depth=depth)
+            if payload.get('verify') and not step:
+                from .verify import sample_gradients
+                checks = dict(first_loss=loss, first_grad_norm=norm, gradients=sample_gradients(model))
             if group:
                 torch.cuda.synchronize(device)
                 elapsed = max(group.numbers(round((perf_counter() - start) * 1e6), device)) / 1e6
@@ -445,9 +498,25 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 elapsed = perf_counter() - start
             if step >= WARMUP:
                 times.append(elapsed)
+            else:
+                warmup_elapsed += elapsed
+        peaks = []
+        if device.type == 'cuda':
+            peaks = [torch.cuda.max_memory_allocated(d) for d in local_devices]
+            if group:
+                peaks = group.numbers(peaks[0], device)
         if group is None or group.rank == 0:
             phase('Collecting trial results', completed=WARMUP + SAMPLES)
-            print(MARKER + json.dumps(dict(step_seconds=times, tokens_per_step=tokens)), flush=True)
+            if hit:
+                times, peaks = hit['step_seconds'], hit['measured_peak_bytes']
+            elif handle:
+                cache_status += '/' + trial_cache.save(handle, payload, times, peaks)
+            effective = spec['effective_tokens'] if spec else tokens
+            print(MARKER + json.dumps(dict(
+                step_seconds=times, tokens_per_step=tokens, supervised_tokens=tokens,
+                effective_tokens=effective, effective_tokens_per_second=effective / statistics.median(times),
+                measured_peak_bytes=peaks, cache=cache_status, setup_seconds=setup_elapsed,
+                warmup_seconds=warmup_elapsed, varlen=hw.get('varlen'), **checks)), flush=True)
 
 
 def worker_main(raw):
@@ -462,6 +531,8 @@ def worker_main(raw):
 
     try:
         phase(current_phase)
+        if raw.startswith('@'):
+            raw = Path(raw[1:]).read_text(encoding='utf-8')
         train_trial(json.loads(raw), phase=phase)
     except Exception as error:
         try:

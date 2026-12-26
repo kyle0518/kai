@@ -11,7 +11,7 @@ from pathlib import Path
 import shlex
 from types import SimpleNamespace
 
-from . import mp_pipeline, plan_choices, plan_eta, plan_search, precision, qwen
+from . import execution, trial_workload, mp_pipeline, plan_choices, plan_eta, plan_search, precision, qwen
 from kai_model import ce, loss_config, mtp_config, ple_config
 from .arguments import (LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS, add_compile_workers, add_parallelism_option,
                         check_compile_workers, default_model_revision)
@@ -313,9 +313,20 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
         action = ('Comparing eligible layouts' if len(profiles) > 1
                   else f'Verifying {option_name(selected.mode, selected.mp_pipeline)}')
         progress.stage(4, 'Layout trials', f'{action} with synthetic training')
+    prepared = None
+    shape_error = None
+    if eta:
+        try:
+            prepared = batching_lengths(args, getattr(args, '_trial_revision', None))
+        except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+            shape_error = str(error)
+    workloads = {}
     reports = []
     startup_timeout = getattr(args, 'benchmark_startup_timeout', plan_benchmark.STARTUP_TIMEOUT)
     trial_units = plan_search.trial_units(args, profiles, plan_benchmark.MICROBATCHES)
+    # A supported kernel is not necessarily faster. Challenge automatic
+    # native choices on the same layout, with the same CE and workload.
+    overrides = {}
     for position, layout in enumerate(profiles, 1):
         microbatches = (trial_units // layout.replicas if trial_units else
                         getattr(args, 'gradient_accumulation', None) or plan_benchmark.MICROBATCHES)
@@ -327,6 +338,9 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
         name = option_name(layout.mode, layout.mp_pipeline)
         if policy and args.goal == 'throughput':
             name += f' {plan_search.label(policy)}'
+        override = overrides.get(id(layout), {})
+        if override:
+            name += ' segmented ' + '+'.join(k.removeprefix('varlen_') for k in override)
         trial = f'{name} ({position}/{len(profiles)})'
 
         def show_trial(detail, *, count=None):
@@ -372,6 +386,24 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
                 config['num_hidden_layers'], config.get('model_type'), width or 8,
                 architecture.get('layers') if architecture.get('architecture') == 'dualloop' else None)
             payload['ple_groups'] = budget.get('ple_groups') or ple_config.groups(args.ple_groups or default)
+        train_accumulation = plan_search.accumulation(args, layout)
+        key = layout.replicas, train_accumulation, microbatches
+        if key not in workloads:
+            workloads[key] = trial_workload.workload(
+                args, world=layout.replicas, accumulation=train_accumulation,
+                microbatches=microbatches, prepared=prepared)
+        spec = workloads[key]
+        payload.update(workload=spec, revision=getattr(args, '_trial_revision', None),
+                       varlen_attention=getattr(args, 'varlen_attention', None),
+                       varlen_gdn=getattr(args, 'varlen_gdn', None),
+                       gdn_kernels=getattr(args, 'gdn_kernels', 'auto'),
+                       require_gdn_kernels=getattr(args, 'require_gdn_kernels', False),
+                       attention_backend=getattr(args, 'attention_backend', 'auto'))
+        payload.update(override)
+        if directory := getattr(args, 'benchmark_cache', None):
+            payload.update(benchmark_cache=str(directory.expanduser().resolve()),
+                           selected_gpus=list(indices), free_bytes=[gpu.free for gpu in layout.cards],
+                           estimated_bytes=[p.estimated for p in layout.peaks])
         if progress is None or not progress.enabled:
             timing = plan_benchmark.worker_command(layout, visible, payload=payload)
         else:
@@ -387,11 +419,34 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
             progress.finish(f'{trial}: {summary}.', status='OK' if status == 'passed' else 'WARN',
                             count=(plan_benchmark.SAMPLES, plan_benchmark.SAMPLES, 'timed updates')
                             if progress.animated and status == 'passed' else None)
-        train_accumulation = plan_search.accumulation(args, layout)
+        if timing['status'] == 'passed' and timing.get('measured_peak_bytes'):
+            peaks = timing['measured_peak_bytes']
+            if len(peaks) != len(layout.cards) or any(
+                    peak + estimate.margin > gpu.free
+                    for peak, estimate, gpu in zip(peaks, layout.peaks, layout.cards)):
+                timing.update(status='insufficient_vram', error='Measured peak leaves too little VRAM headroom.')
+        if not override and goal == 'throughput' and spec['packing'] == 'bfd':
+            native = [key for key in ('varlen_attention', 'varlen_gdn')
+                      if payload[key] in (None, 'auto') and (
+                          (timing.get('varlen') or {}).get(key[7:], {}).get('backend') == 'native')]
+            # Only test alternatives to paths the worker actually selected.
+            alternatives = [[key] for key in native]
+            if len(native) > 1:
+                alternatives.append(native)
+            if timing['status'] in ('oom', 'failed') and not native:
+                fallback = [k for k in ('varlen_attention', 'varlen_gdn') if payload[k] in (None, 'auto')]
+                if fallback:
+                    alternatives.append(fallback)
+            for keys in alternatives:
+                challenger = copy(layout)
+                overrides[id(challenger)] = dict.fromkeys(keys, 'segmented')
+                profiles.append(challenger)
         reports.append(dict(mode=layout.mode, mixed_precision=layout.mixed_precision, tf32=layout.tf32,
                             gpus=list(indices), mp_pipeline=layout.mp_pipeline, linear_ce=policy,
                             microbatches_per_step=microbatches, measurement_timeout=measurement_timeout,
-                            trial_global_batch_size=args.batch_size * microbatches * layout.replicas,
+                            trial_global_batch_size=spec['examples'], workload=spec['kind'],
+                            trial_effective_tokens=spec['effective_tokens'],
+                            trial_supervised_tokens=spec['supervised_tokens'],
                             gradient_accumulation=train_accumulation,
                             global_batch_size=args.batch_size * train_accumulation * layout.replicas,
                             required_bytes=[p.required for p in layout.peaks], **timing))
@@ -403,6 +458,8 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
                       measurement_timeout=measurement_timeout, per_layout_timeout=startup_timeout + measurement_timeout)
     if selected_run:
         comparison['microbatches_per_step'] = selected_run['microbatches_per_step']
+    if shape_error:
+        comparison['workload_warning'] = 'Could not read prepared lengths, using fixed synthetic rows: ' + shape_error
     return winner, dict(comparison, decision=decision)
 
 
@@ -624,6 +681,13 @@ def command(args, revision, layout, count, original_visibility):
         flags.extend(('--validation-tokens', str(args.validation_tokens)))
     if getattr(args, 'eval_batch_size', None) is not None:
         flags.extend(('--eval-batch-size', str(args.eval_batch_size)))
+    flags.extend(execution.flags(args))
+    if getattr(args, 'gdn_kernels', 'auto') == 'off':
+        flags.extend(('--gdn-kernels', 'off'))
+    if getattr(args, 'require_gdn_kernels', False):
+        flags.append('--require-gdn-kernels')
+    if getattr(args, 'attention_backend', 'auto') != 'auto':
+        flags.extend(('--attention-backend', args.attention_backend))
     if getattr(args, 'packing', None) is not None:
         flags.extend(('--packing', args.packing))
     if getattr(args, 'token_budget', None) is not None:
@@ -833,6 +897,7 @@ def report(args, torch, *, progress=None):
     if progress is not None:
         progress.stage(2, 'Model shape', 'Reading configuration (no model weights)')
     revision, metadata = model_budget(model_args, torch)
+    args._trial_revision = revision
     if progress is not None:
         progress.finish('Model dimensions ready.')
         progress.stage(3, 'Memory fit', 'Estimating VRAM for allowed layouts')
@@ -846,7 +911,8 @@ def report(args, torch, *, progress=None):
 
         def token_shape(mode, layout_cards):
             replicas = len(layout_cards) if mode in ('ddp', 'fsdp2') else 1
-            accumulation = args.gradient_accumulation or 16
+            accumulation = (max(1, args._global_units // replicas) if args._global_units else
+                            args.gradient_accumulation or plan_eta.TRAIN_ACCUMULATION)
             policy = batching_policy(args, world=replicas, accumulation=accumulation)
             key = (length, policy.token_budget, policy.packing)
             if key not in memory_shapes:
@@ -962,8 +1028,7 @@ def report(args, torch, *, progress=None):
                            'Model/data access and runtime errors unrelated to VRAM are not checked.')
     if args.packing == 'bfd' or args.token_budget is not None:
         result['notes'].append('Token-batching VRAM uses prepared BFD-bin dimensions when available and a worst-case '
-                               'physical-token envelope otherwise. Layout trials still time legacy fixed batches '
-                               'and do not validate packed kernels.')
+                               'physical-token envelope otherwise. Timed updates use the selected token policy.')
     comparison = None
     if layout is not None:
         if progress is not None:
@@ -974,6 +1039,11 @@ def report(args, torch, *, progress=None):
             progress.finish(why, status='SKIP', stage=(4, 'Layout trials'))
         if comparison is not None:
             result['benchmark'] = comparison
+            chosen = next((trial for trial in comparison['runs'] if trial.get('selected')), {})
+            if chosen.get('varlen'):
+                result['varlen'] = chosen['varlen']
+                for kind, row in chosen['varlen'].items():
+                    setattr(args, 'varlen_' + kind, row['backend'])
             if len({run['trial_global_batch_size'] for run in comparison['runs']}) > 1:
                 result['batch_warning'] = ('Fixed per-rank accumulation gives different global batches. '
                                            'Use --global-batch-size for equal work per update.')
@@ -1011,9 +1081,10 @@ def report(args, torch, *, progress=None):
                     if item['trial_status'] != 'passed':
                         continue
                     workers = len(item['gpus']) if item['mode'] in ('ddp', 'fsdp2') else 1
+                    local_accumulation = (args._global_units // workers if args._global_units else accumulation)
                     if workers not in budgets:
                         budgets[workers] = batching_update_budget(
-                            args, revision, batching_policy(args, world=workers, accumulation=accumulation),
+                            args, revision, batching_policy(args, world=workers, accumulation=local_accumulation),
                             world=workers)
                     updates, tokens = budgets[workers]
                     seconds = tokens / item['tokens_per_second']
@@ -1269,7 +1340,10 @@ def print_report(result, *, details=False, default_data=False):
     if result.get('goal') == 'throughput' and result.get('benchmark'):
         if warning := result.get('batch_warning'):
             print('Warning: ' + warning)
-        print('Synthetic trials (* recommended)')
+        if warning := result['benchmark'].get('workload_warning'):
+            print('Warning: ' + warning)
+        kind = result['benchmark']['runs'][0].get('workload', 'fixed-synthetic')
+        print(f'Synthetic trials (* recommended) | {kind} | random weights and token IDs')
         print('  Layout         CE             GPUs  Global batch  Tokens/s')
         for trial in result['benchmark']['runs']:
             name = option_name(trial['mode'], trial['mp_pipeline'])
@@ -1277,6 +1351,12 @@ def print_report(result, *, details=False, default_data=False):
             rate = f"{trial['tokens_per_second']:,.1f}" if trial['status'] == 'passed' else trial['status']
             marker = '*' if trial.get('selected') else ' '
             print(f"{marker} {name:<14} {ce:<14} {len(trial['gpus']):>4}  {trial['trial_global_batch_size']:>12}  {rate:>8}")
+            if trial.get('measured_peak_bytes'):
+                peaks = ', '.join(gib(value) for value in trial['measured_peak_bytes'])
+                print(f"  valid {trial['trial_effective_tokens']:,} | supervised "
+                      f"{trial['trial_supervised_tokens']:,} | peak {peaks} | cache {trial.get('cache', 'off')}")
+    if result.get('varlen'):
+        print('Packed ' + execution.describe(result['varlen']))
     print_other_options(result)
     if estimate := result.get('training_time'):
         print_training_time(estimate, details=details)
@@ -1334,6 +1414,12 @@ def main(argv=None):
     parser.add_argument('--batch-size', type=int, default=1, metavar='N',
                         help='examples per batch per device (default: 1)')
     add_token_batching_options(parser)
+    execution.add_options(parser, runtime=True)
+    parser.add_argument('--benchmark-cache', type=Path, metavar='DIR',
+                        help='reuse matching timings after a successful live warmup and VRAM check')
+    parser.add_argument('--gdn-kernels', choices=('auto', 'off'), default='auto')
+    parser.add_argument('--require-gdn-kernels', action='store_true')
+    parser.add_argument('--attention-backend', choices=('auto', 'sdpa', 'eager'), default='auto')
     parser.add_argument('--data', metavar='DIR',
                         help='prepared directory for trainee command and time estimate (default: data/<stage>)')
     parser.add_argument('--epochs', type=int, default=1, metavar='N', help='full passes in the estimate (default: 1)')
@@ -1370,6 +1456,11 @@ def main(argv=None):
     if args.validation_tokens is not None and args.validation_config is None:
         parser.error('--validation-tokens requires --validation-config')
     check_token_batching_args(parser, args)
+    execution.check(parser, args)
+    if args.require_gdn_kernels and args.gdn_kernels == 'off':
+        parser.error('--require-gdn-kernels conflicts with --gdn-kernels off')
+    if args.packing != 'bfd' and 'native' in (args.varlen_attention, args.varlen_gdn) and not args.validation_config:
+        parser.error('native varlen requires --packing bfd or padding-free validation')
     check_loop_layers(parser, args)
     check_compile_workers(parser, args)
     wsd.check_args(parser, args)

@@ -996,17 +996,75 @@ def before_multi_dataset_validation_pre_merge(current):
         **sources, **{name: MULTI_DATASET_VALIDATION_PRE_MERGE[name][0] for name in changed}})
 
 
+# Only the reviewed synchronous-equivalent read order and inactive adapters
+# may bridge. Never rewrite backend selections, batching, sampler or data.
+INTEGRATED_EXECUTION = {
+    'train.py': 'e1c676f8742eb6334824be50422b949bb857389b7833e5de95b850763a465691',
+    'update_stream.py': '346daad3db2c5cc69b41ed5719023d5e06c7df76cdc0199677ccf238e104420a',
+    'prefetch.py': 'ef8f6cc25eec86d76e553387371c80d6f983339ab98954b96df4fd39ebfa306f',
+    'plan_storage.py': '8ebaba4acdd0f532a1cde2da2e5c9be30e2aa7290f2ecf8ed996397c60994722',
+    'variable.py': '8f5a8db00aefc2c4f555cf2105bf6edeb69c4f75a1c6863161cfc4d04dbe3f2a',
+    'token_batching.py': '932549b7add76ea51de1e0ffad37a78d71d76d96070b073b4ae96fb7c1a9598d',
+    'execution.py': '104b9afdbc9cded9c5be2671a277d5a44afed8a08f919c3760db4617ca199da5',
+    'varlen.py': '33a00567d0c14beab6fcf36a4cdb7f9a599a8a2d01f16220f2e7bdd16e26d76c',
+    'varlen_gdn.py': '1cc04e5f3e58ae9a904df642ea0e40bb25bb58dbe05f43313cb94929511e3be0',
+    'varlen_attention.py': '459bada95c61b68b82677dfd0566be1392fa29a8a6ba99240093dd2e87219ca2',
+}
+PRE_STORAGE_TRAIN = '47c6ef0046a4890b156b3934448388b15f333fc6df8e265a8ec1cbd292c155ac'
+PRE_EXECUTION = {
+    'train.py': MULTI_DATASET_VALIDATION['train.py'][1],
+    'varlen.py': '2fa8abdb5d605bcbca9d900a0ba799e5b20fec3a92ca2861a38f25bc8c0790a4',
+}
+
+
+def before_execution(previous, current):
+    src = current.get('source_sha256', {})
+    old = previous.get('source_sha256', {})
+    if (current.get('stage') not in ('cpt', 'sft', 'qat', 'rl')
+            or src.get('train.py') != INTEGRATED_EXECUTION['train.py']
+            or old.get('train.py') in (None, src['train.py'])):
+        return None
+    required = {'train.py'}
+    if current.get('stage') != 'rl':
+        required.update(('prefetch.py', 'update_stream.py'))
+    if 'batching' in current:
+        required.update(('variable.py', 'token_batching.py', 'plan_storage.py'))
+    if 'packed_execution' in current:
+        packed = current['packed_execution']
+        if (packed.get('full_attention') != 'segmented-sdpa'
+                or packed.get('gated_delta_net') != 'segmented-stock-forward'):
+            return None
+        required.update(('variable.py', 'plan_storage.py', 'varlen.py', 'execution.py', 'varlen_gdn.py', 'varlen_attention.py'))
+    if any(src.get(name) != INTEGRATED_EXECUTION[name] for name in required):
+        return None
+    prior = dict(src)
+    for name in required:
+        if name in PRE_EXECUTION:
+            prior[name] = PRE_EXECUTION[name]
+        elif name not in ('variable.py', 'token_batching.py', 'plan_storage.py') and name not in old:
+            del prior[name]
+    if old.get('train.py') == PRE_STORAGE_TRAIN:
+        prior['train.py'] = PRE_STORAGE_TRAIN
+        prior.pop('plan_storage.py', None)
+    return dict(current, source_sha256=prior)
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
-    for bridge in (before_scalable_packing, before_plan_storage_signature):
-        prior_packing = bridge(current)
-        if prior_packing is not None and (previous == prior_packing
-                                          or resume_matches(previous, prior_packing)
-                                          or pre_cpt_tokens_match(previous, prior_packing)):
-            return True
+    prior = before_execution(previous, current)
+    if prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)):
+        return True
+    sources = current.get('source_sha256', {})
+    if (sources.get('train.py') == PRE_EXECUTION['train.py']
+            and sources.get('plan_storage.py') == INTEGRATED_EXECUTION['plan_storage.py']):
+        for bridge in (before_scalable_packing, before_plan_storage_signature):
+            prior_packing = bridge(current)
+            if prior_packing is not None and (resume_matches(previous, prior_packing)
+                                              or pre_cpt_tokens_match(previous, prior_packing)):
+                return True
     prior_pre_merge = before_multi_dataset_validation_pre_merge(current)
     if prior_pre_merge is not None and (previous == prior_pre_merge or resume_matches(previous, prior_pre_merge)
                                         or pre_cpt_tokens_match(previous, prior_pre_merge)):

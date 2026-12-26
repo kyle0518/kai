@@ -95,11 +95,14 @@ class ValidationResumeTests(unittest.TestCase):
 
     def test_validation_compatibility_pins_match_current_sources(self):
         from training import prepare_sft
-        from training.data_cache_compat import MULTI_DATASET_VALIDATION
+        from training.data_cache_compat import MULTI_DATASET_VALIDATION, INTEGRATED_EXECUTION, PRE_EXECUTION
 
         root = Path(__file__).resolve().parents[1]
         for name, (_, current) in MULTI_DATASET_VALIDATION.items():
             with self.subTest(source=name):
+                if name in PRE_EXECUTION:
+                    self.assertEqual(current, PRE_EXECUTION[name])
+                    current = INTEGRATED_EXECUTION[name]
                 path = root / ("kai_model" if name == "projection.py" else "training") / name
                 self.assertEqual(prepare_sft.file_hash(path), current)
 

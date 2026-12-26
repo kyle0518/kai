@@ -230,7 +230,15 @@ def _attention_forward(self, hidden_states, position_embeddings, attention_mask=
     query_states, key_states = rotate(query_states, key_states, cos, sin)
     dropout = 0.0 if not self.training else self.attention_dropout
     backend = self.config._attn_implementation
-    if backend.startswith('flash_attention') and hidden_states.is_cuda:
+    if getattr(self, 'kai_varlen_attention_backend', None) == 'native':
+        from .varlen_attention import attention_packed
+
+        output = attention_packed(
+            self, query_states, key_states, value_states,
+            cu_seqlens=cu.to(device=query_states.device, dtype=torch.int32),
+            max_seqlen=max(end - start for start, end in ranges), dropout=dropout)
+    elif (not hasattr(self, 'kai_varlen_attention_backend') and backend.startswith('flash_attention')
+          and hidden_states.is_cuda):
         maximum = max(end - start for start, end in ranges)
         output = _flash_varlen(self, query_states, key_states, value_states,
                                cu.to(device=query_states.device, dtype=torch.int32),
@@ -295,10 +303,14 @@ def describe(model):
     """Stable capability record for doctor, plans and run signatures."""
     modules = [module for module in model.modules() if _kind(module) is not None]
     backend = getattr(model.config, '_attn_implementation', 'unknown')
+    selected = getattr(model, '_kai_packed_backends', {})
+    attention = selected.get('attention', {}).get('backend')
+    flash = attention == 'native' if attention else backend.startswith('flash_attention')
+    native_gdn = selected.get('gdn', {}).get('backend') == 'native'
     return dict(schema_version=1, supported=supports(model), attention_backend=backend,
-                full_attention=('flash-attention-varlen' if backend.startswith('flash_attention')
+                full_attention=('flash-attention-varlen' if flash
                                 else 'segmented-sdpa'),
-                gated_delta_net='segmented-stock-forward',
-                causal_conv1d='isolated-per-sample',
+                gated_delta_net='native-varlen' if native_gdn else 'segmented-stock-forward',
+                causal_conv1d='native-varlen' if native_gdn else 'isolated-per-sample',
                 dense_block_diagonal_mask=False,
                 modules=len(modules))

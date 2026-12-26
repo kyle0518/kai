@@ -50,7 +50,7 @@ def parser():
 
     batching = p.add_argument_group(
         'token-budget batching plans',
-        'Record policy and epoch metrics for matched synthetic lengths; timed GPU updates keep the legacy fixed batches.')
+        'Measure matched synthetic examples using the selected physical microbatches.')
     add_token_batching_options(batching)
     baseline_batching = p.add_argument_group('baseline token-budget batching plan')
     add_token_batching_options(baseline_batching, prefix='baseline-')
@@ -67,6 +67,8 @@ def parser():
     p.add_argument('--json', type=Path, metavar='FILE', help='also save results to a JSON file')
     from training.arguments import add_attention_options
     add_attention_options(p)
+    from training import execution
+    execution.add_options(p)
     return p
 
 
@@ -138,6 +140,14 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     torch.manual_seed(args.seed)
     print(f'Preparing {architecture}/{parallelism} on {device} (outside timing)', file=sys.stderr, flush=True)
     model = train.create_model(options, dtype, device, hw)
+    from training import execution, token_batching
+
+    report = execution.configure(model, options, dtype, device, hw)
+    if report:
+        print('Packed ' + execution.describe(report), file=sys.stderr, flush=True)
+    policy = token_batching.policy_from_args(options, world=1)
+    plan = (token_batching.build_epoch_plan(synthetic_rows(model.config, args, 0), policy, world=1, epoch=0)
+            if policy else None)
     if args.max_length > model.config.max_position_embeddings:
         raise ValueError('--max-length exceeds the model context')
     mp_pipeline.configure(model, options, hw)
@@ -152,6 +162,11 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     for i in range(args.warmup + args.repeats):
         rows = synthetic_rows(model.config, args, i)
         tokens = train.token_count(rows)
+        valid = sum(row.length - 1 for row in rows)
+        if plan is not None:
+            # Preserve exactly one optimizer update over the same global sample
+            # set on both sides, even when the budget changes the bin count.
+            rows = token_batching.materialize(rows, plan.bins, packing=plan.packing)
         timed = i >= args.warmup
         if i == 0:
             print(f'Model ready in {setup_seconds:.1f}s | Warmup ({args.warmup} steps)', file=sys.stderr, flush=True)
@@ -180,7 +195,10 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
                 depths.append(depth)
             for dev in cards:
                 peaks[dev] = max(peaks[dev], torch.cuda.max_memory_allocated(dev))
-    result = timing_summary(samples, tokens)
+    result = timing_summary(samples, valid)
+    result['supervised_tokens_per_second'] = 1000 * tokens / result['median_ms']
+    result['supervised_tokens_per_update'] = tokens
+    result['physical_microbatches'] = len(plan.bins) if plan else args.gradient_accumulation
     result['effective_tokens_per_second'] = result.pop('input_tokens_per_second')
     if mtp:
         result['mtp_sampled_depths'] = depths
@@ -191,7 +209,7 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
                 loop_lora_rank=options.architecture_config.get('loop_lora_rank'),
                 gated_residual=gated_residual, esc=esc, s0=s0, block_attnres=block_attnres, loop_lora=loop_lora, ple=hw.get('ple'),
                 mtp=mtp_config.from_args(args) if mtp else None,
-                parallelism=parallelism, effective_tokens_per_update=tokens,
+                parallelism=parallelism, effective_tokens_per_update=valid,
                 setup_seconds=setup_seconds, warmup_seconds=warmup_seconds,
                 initial_loss=initial_loss, losses=loss, peak_allocated_bytes_by_device=peaks, hardware=hw,
                 **({'batching': batching[0], 'batching_metrics': batching[1]} if batching else {}))
@@ -220,6 +238,8 @@ def run(args):
     baseline_args = SimpleNamespace(**vars(args))
     for name in ('packing', 'token_budget', 'token_budget_scope', 'packing_shuffle'):
         setattr(baseline_args, name, getattr(args, 'baseline_' + name))
+    if baseline_args.packing != 'bfd':
+        baseline_args.varlen_gdn = baseline_args.varlen_attention = None
     if args.baseline_loss_backend is not None or args.baseline_logit_chunk_size is not None:
         baseline_args.loss_backend = args.baseline_loss_backend
         baseline_args.logit_chunk_size = args.baseline_logit_chunk_size
@@ -268,6 +288,13 @@ def parse_args(argv):
             for name in ('packing', 'token_budget', 'token_budget_scope', 'packing_shuffle')):
         p.error('token batching plans require paired full updates; omit --lengths and --chunks')
     optimizer_mix.check_args(p, args)
+    from training import execution
+    execution.check(p, args)
+    if (args.lengths or args.chunks) and (args.varlen_attention or args.varlen_gdn):
+        p.error('Varlen options require paired full updates')
+    if ((args.token_budget and args.parallelism == 'mp-pipeline') or
+            (args.baseline_token_budget and (args.baseline_parallelism or args.parallelism) == 'mp-pipeline')):
+        p.error('Token batching requires single or serial MP')
     check_attention_options(p, args)
     mtp_config.check_args(p, args)
     loss_config.check_args(p, args)

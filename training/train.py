@@ -1,7 +1,7 @@
 """Full-parameter Qwen3.5 CPT, answer-only SFT and QAT."""
 import argparse
 from dataclasses import dataclass
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from importlib.metadata import version
 import json
 import math
@@ -13,6 +13,7 @@ from time import perf_counter
 
 from . import data_cache, full, lineage, prepare_sft, qwen, validation_sampling, wandb_monitor, wsd
 from .variable import VariableLengthBatch
+from . import execution, update_stream
 from kai_model.architecture_config import RECURRENT, architecture_settings, stored_lora_version
 from kai_model import loss_config
 
@@ -374,8 +375,9 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
         total, components = 0., None
         if parallel:
             from .distributed import backward
-            result = backward(wrapper, examples, fallback, group, global_tokens, scaler, pad, device,
-                              track_components=track_components, mtp_depth=mtp_depth)
+            with update_stream.span('distributed_forward_backward', device):
+                result = backward(wrapper, examples, fallback, group, global_tokens, scaler, pad, device,
+                                  track_components=track_components, mtp_depth=mtp_depth)
             if track_components:
                 total, components = result
             else:
@@ -386,25 +388,28 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
         else:
             microbatches = examples if planned else batches(examples, batch_size)
             for batch in microbatches:
-                value = loss_sum(model, batch, pad, device, track_components=track_components, mtp_depth=mtp_depth)
+                with update_stream.span('forward_loss', device):
+                    value = loss_sum(model, batch, pad, device, track_components=track_components, mtp_depth=mtp_depth)
                 if track_components:
                     value, parts = value
                     normalized = parts / count
                     components = normalized if components is None else components + normalized
                 loss = value / count
                 total = total + loss.detach()
-                scaler.scale(loss).backward()
+                with update_stream.span('backward', device):
+                    scaler.scale(loss).backward()
         if not torch.isfinite(total).item():
             raise NonFiniteLoss('Non-finite train loss')
         if getattr(model, '_kai_full', False):
             full.check_gradients(model)
-        scaler.unscale_(optimizer)
-        parameters = full.gradient_parameters(model)
-        # Separate the norm check from clipping: a NaN clipping coefficient contaminates
-        # otherwise finite gradients, and an infinite norm can silently turn them to zero.
-        norm = torch.nn.utils.get_total_norm(
-            [p.grad for p in parameters if p.grad is not None], foreach=False)
-        finite = bool(torch.isfinite(norm).item())
+        with update_stream.span('gradient_processing', device):
+            scaler.unscale_(optimizer)
+            parameters = full.gradient_parameters(model)
+            # Separate the norm check from clipping: a NaN clipping coefficient contaminates
+            # otherwise finite gradients, and an infinite norm can silently turn them to zero.
+            norm = torch.nn.utils.get_total_norm(
+                [p.grad for p in parameters if p.grad is not None], foreach=False)
+            finite = bool(torch.isfinite(norm).item())
         if parallel:
             # All ranks must abort/retry/step together, including in AMP.
             finite = parallel[0].all_finite(finite, device)
@@ -427,8 +432,9 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
             continue
         torch.nn.utils.clip_grads_with_norm_(parameters, 1., norm, foreach=False)
         old_scale = scaler.get_scale()
-        scaler.step(optimizer)
-        scaler.update()
+        with update_stream.span('optimizer', device):
+            scaler.step(optimizer)
+            scaler.update()
         if scaler.get_scale() >= old_scale:
             full.refreshed(model)
             if components is not None:
@@ -1151,15 +1157,7 @@ def train(args, stack):
     from . import token_batching
 
     batching_policy = token_batching.policy_from_args(args, world)
-    epoch_plans = {}
-
-    def plan_for_epoch(epoch):
-        if batching_policy is None:
-            return None
-        if epoch not in epoch_plans:
-            epoch_plans[epoch] = token_batching.build_epoch_plan(
-                train, batching_policy, world=world, epoch=epoch)
-        return epoch_plans[epoch]
+    plan_for_epoch = token_batching.EpochPlanCache(train, batching_policy, world=world)
 
     if batching_policy is None:
         group_size = world * args.batch_size * args.gradient_accumulation
@@ -1177,7 +1175,7 @@ def train(args, stack):
         splits.update(wsd.preview(schedule))
         if batching_policy is not None:
             splits['batching'] = batching_policy.record()
-            splits['batching_metrics'] = token_batching.epoch_metrics(plan_for_epoch(0))
+            splits['batching_metrics'] = plan_for_epoch.epoch_zero_metrics
         if args.linear_ce:
             splits['linear_ce'] = args.linear_ce
         splits.update(attempt_limit=attempt_limit, planned_optimizer_steps=stop, bad_batch_policy=policy,
@@ -1213,6 +1211,10 @@ def train(args, stack):
         args._kai_ple_index = ple_config.resolve(args, train, tokenizer, parent, group, best_index=best_index)
     torch.manual_seed(args.seed)
     model = create_model(args, dtype, device, hardware)
+    hardware['prefetch_depth'] = getattr(args, 'prefetch_depth', 0)
+    packed_report = execution.configure(model, args, dtype, device, hardware, group=group, saved=saved)
+    if lead and packed_report:
+        print('KAI | Packed ' + execution.describe(packed_report), flush=True)
     from . import mp_pipeline
 
     mp_pipeline.configure(model, args, hardware)
@@ -1263,6 +1265,10 @@ def train(args, stack):
                                          if 'studio_export' in source]),
                      lr=args.learning_rate, attention_backend=hardware['attention_backend'],
                      gdn_kernel_packages=hardware.get('gdn_kernel_packages', {}))
+    from . import prefetch
+    for module in (update_stream, prefetch):
+        path = Path(module.__file__)
+        signature['source_sha256'][path.name] = prepare_sft.file_hash(path)
     if batching_policy is not None:
         from . import plan_storage, token_batching as batching_module, variable
 
@@ -1309,6 +1315,11 @@ def train(args, stack):
                 path = Path(module.__file__)
                 signature['source_sha256'][path.name] = prepare_sft.file_hash(path)
             signature['packed_execution'] = varlen.describe(model)
+    if 'packed_execution' in signature:
+        from kai_model import varlen_gdn, varlen_attention
+        for module in (execution, varlen_gdn, varlen_attention):
+            path = Path(module.__file__)
+            signature['source_sha256'][path.name] = prepare_sft.file_hash(path)
     from kai_model import projection
 
     if args.linear_ce:
@@ -1487,7 +1498,7 @@ def train(args, stack):
         info['budget'] = budget.info()
     if batching_policy is not None:
         info['batching'] = batching_policy.record()
-        info['batching_metrics'] = token_batching.epoch_metrics(plan_for_epoch(0))
+        info['batching_metrics'] = plan_for_epoch.epoch_zero_metrics
     if backup_repo:
         info['hf_backup_repo'] = backup_repo
     if monitor.identity is not None:
@@ -1856,6 +1867,8 @@ def train(args, stack):
             monitor.mark(validation_loss_before=before,
                          validation_seconds_initial=initial_validation_seconds,
                          validation_tokens=validation_tokens)
+    readers = stack.enter_context(ExitStack())
+    profiler = stack.enter_context(update_stream.profiling(args, group))
     with ((out / 'metrics.jsonl').open('x', encoding='utf-8') if lead else open(os.devnull, 'w')) as log:
         if finalize_only:
             row = dict(finalize_only=True, step=step, attempt=attempt)
@@ -1869,48 +1882,31 @@ def train(args, stack):
                 prepared = enumerate(batches(rows, group_size))
             else:
                 plan = plan_for_epoch(epoch)
+                first = max(0, attempt - epoch * steps_per_epoch)
                 prepared = ((group_index, plan.group_indices(group_index))
-                            for group_index in range(len(plan)))
-            for index, indices in prepared:
+                            for group_index in range(first, len(plan)))
+            stream = update_stream.updates(
+                prepared, train, args=args, epoch=epoch, start=max(0, attempt - epoch * steps_per_epoch),
+                plan=plan if batching_policy is not None else None, group=group, device=device)
+            readers.enter_context(closing(stream))
+            for index, indices, read in stream:
                 if done():
                     break
-                if epoch * steps_per_epoch + index < attempt:
-                    continue
                 if pause_if_due(longest_update):
                     return
                 t0 = perf_counter()
+                if profiler:
+                    profiler.begin_step(attempt)
                 parallel = None
-                rank_metrics = None
-                if batching_policy is not None:
-                    plan = plan_for_epoch(epoch)
-                    rank_metrics = plan.metrics(index)
+                rank_metrics = plan.metrics(index) if batching_policy is not None else None
+                with update_stream.span('data_wait'):
+                    examples, fallback = read()
                 if group:
-                    # Shard before reading rows. With an uneven tail every rank still runs the same
-                    # number of backwards, but only real examples enter the token denominator.
-                    if batching_policy is None:
-                        micro = args.batch_size
-                        offset = group.rank * micro
-                        examples = [[train[i] for i in batch[offset:offset+micro]]
-                                    for batch in batches(indices, world * micro)]
-                    else:
-                        examples = token_batching.materialize_group(plan, train, index, group.rank)
-                        local_count = len(examples)
-                        counts = group.numbers(local_count, device)
-                        examples.extend([None] * (max(counts) - local_count))
-                    rank_tokens = group.numbers(sum(token_count(batch) for batch in examples), device)
+                    with update_stream.span('communication', device):
+                        rank_tokens = group.numbers(sum(token_count(batch) for batch in examples), device)
                     n = sum(rank_tokens)
-                    if batching_policy is None:
-                        fallback = train[indices[0]]
-                    else:
-                        fallback = (token_batching.fallback_batch(plan, train)
-                                    if any(batch is None for batch in examples) else None)
                     parallel = (group, wrapper, n, fallback)
                 else:
-                    if batching_policy is None:
-                        examples = [train[i] for i in indices]
-                    else:
-                        examples = token_batching.materialize(
-                            train, plan.group_bins(index), packing=plan.packing)
                     n = token_count(examples)
                 apply_schedule = optimizer_mix.apply_schedule if args.optimizer == 'mix' else wsd.apply
                 lr_metrics = apply_schedule(optimizer, args.learning_rate, schedule, step)
@@ -1922,6 +1918,8 @@ def train(args, stack):
                                         pad, device, parallel=parallel, loss_metrics=objectives,
                                         mtp_depth=mtp_depth)
                 except NonFiniteLoss as error:
+                    if profiler:
+                        update_stream.finish(profiler, n, rank_metrics, skipped=True)
                     # Never change weights, the LR schedule, or MTP depth on a failed update.
                     # Only explicitly permitted skips advance the dataset cursor.
                     next_attempt, next_streak = attempt + 1, streak + 1
@@ -1971,7 +1969,6 @@ def train(args, stack):
                     # Calibration and ETA must use the slowest worker, not a
                     # potentially faster rank-0 replica.
                     import torch.distributed as dist
-
                     shared_seconds = torch.tensor([seconds], dtype=torch.float64, device=device)
                     dist.all_reduce(shared_seconds, op=dist.ReduceOp.MAX)
                     seconds = float(shared_seconds[0])
@@ -2010,7 +2007,8 @@ def train(args, stack):
                         row['peak_allocated_per_gpu'] = full.peaks(hardware)
                 # Keep the normal save schedule, but make a due save durable before
                 # optional validation can fail or hit the time budget.
-                checkpoint_elapsed = save_for_attempt(True)
+                with update_stream.span('checkpoint'):
+                    checkpoint_elapsed = save_for_attempt(True)
                 if auto_eval_every:
                     calibration_updates.append(seconds)
                     update_estimate = calibration_seconds(
@@ -2068,7 +2066,8 @@ def train(args, stack):
                                    validation_seconds_estimate=validation_estimate)
                     elif validation_engine is not None:
                         full.zero_grad(model, optimizer)
-                        periodic_run = run_engine_validation(periodic_level, step, train_loss=loss)
+                        with update_stream.span('validation', device):
+                            periodic_run = run_engine_validation(periodic_level, step, train_loss=loss)
                         if periodic_run is None:
                             row['validation_kind'] = 'periodic_incomplete'
                         else:
@@ -2167,6 +2166,8 @@ def train(args, stack):
                         best_elapsed = save_best_checkpoint(step, periodic_loss, score, phase='train')
                 if validation_engine is not None:
                     row['best_checkpoint_deferred'] = best_deferred
+                if profiler:
+                    update_stream.finish(profiler, n, rank_metrics)
                 row['checkpoint_seconds'] = checkpoint_elapsed + best_elapsed
                 row['wall_seconds'] = perf_counter() - t0
                 row['validation_overhead_seconds'] = periodic_seconds or 0.
@@ -2180,6 +2181,7 @@ def train(args, stack):
                     break
                 if pause_if_due():
                     return
+            readers.close()
             if done():
                 break
     full.zero_grad(model, optimizer)
@@ -2295,7 +2297,7 @@ def train(args, stack):
                        'supervised_tokens_per_second': (tokens / training_seconds_total
                                                         if training_seconds_total > 0 else None),
                        'batching': batching_policy.record(),
-                       'batching_metrics': token_batching.epoch_metrics(plan_for_epoch(0))}
+                       'batching_metrics': plan_for_epoch.epoch_zero_metrics}
                       if batching_policy is not None else {}),
                    **({'finalize_only': True} if finalize_only else {}), **artifact,
                    eval_every=reported_eval_every, requested_eval_every=requested_eval_every,
@@ -2470,14 +2472,9 @@ def main(argv=None, *, stage=None, prog=None):
                           ('batch-size', 1), ('gradient-accumulation', 16),
                           ('save-every', 50)]:
         p.add_argument('--' + name, type=int, default=default)
-    p.add_argument('--packing', choices=('off', 'bfd'), default=None,
-                   help='opt-in Best-Fit Decreasing sequence packing; off keeps samples isolated')
-    p.add_argument('--token-budget', type=int, metavar='N',
-                   help='decoder-token budget per microbatch; automatically chooses its example count')
-    p.add_argument('--token-budget-scope', choices=('rank', 'global'), default=None,
-                   help='whether --token-budget is per rank and microbatch or per whole optimizer step (default: rank)')
-    p.add_argument('--packing-shuffle', action=argparse.BooleanOptionalAction, default=None,
-                   help='seeded per-epoch repacking and bin shuffle (default: on)')
+    from .cli import add_token_batching_options
+    add_token_batching_options(p)
+    execution.add_options(p, runtime=True)
     p.add_argument('--eval-every', type=parse_eval_every, default=None, metavar='N|auto',
                    help='validate after every N successful optimizer updates; auto budgets periodic '
                         'validation at about 5%% of update time (default: auto); 0 disables periodic validation')
@@ -2503,6 +2500,7 @@ def main(argv=None, *, stage=None, prog=None):
     p.add_argument('--max-bad-batch-ratio', type=float,
                    help='maximum cumulative skipped fraction (default: 0.05; first 20 attempts use a grace denominator)')
     args = p.parse_args(argv)
+    execution.check(p, args)
     args._eval_every_explicit = args.eval_every is not None
     if args.eval_every is None:
         args.eval_every = 'auto'
@@ -2649,7 +2647,7 @@ def main(argv=None, *, stage=None, prog=None):
         p.error('--output is required unless --dry-run')
     if any(value <= 0 or not math.isfinite(value) for key, value in vars(args).items()
            if type(value) in (int, float) and key not in (
-                'seed', 'warmup_steps', 'eval_every', 'best_loss_ema')):
+                'seed', 'warmup_steps', 'eval_every', 'best_loss_ema', 'prefetch_depth')):
         p.error('Training sizes and learning rate must be positive and finite')
     try:
         args.architecture_config = architecture_settings(
