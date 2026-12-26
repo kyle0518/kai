@@ -112,14 +112,14 @@ class ValidationResumeTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         validation_hashes = train.validation_source_hashes()
         base_sources = {
-            'train.py': compat.MULTI_DATASET_VALIDATION['train.py'][1],
+            'train.py': compat.TRAINER_SIGNATURE_INTEGRATION[1],
             'validation/config.py': validation_hashes['validation/config.py'],
             'validation/executor.py': validation_hashes['validation/executor.py'],
         }
         base = dict(stage='sft', validation={'config': {'padding_free': False}},
                     source_sha256=base_sources)
         previous = dict(base, source_sha256={
-            **base_sources, 'train.py': compat.MULTI_DATASET_VALIDATION['train.py'][0]})
+            **base_sources, 'train.py': compat.TRAINER_SIGNATURE_INTEGRATION[0]})
         self.assertTrue(compat.pre_cpt_tokens_match(previous, base))
 
         packing_sources = {
@@ -134,7 +134,7 @@ class ValidationResumeTests(unittest.TestCase):
                       source_sha256=packing_sources)
         old_packing = {
             **packing_sources,
-            'train.py': compat.MULTI_DATASET_VALIDATION['train.py'][0],
+            'train.py': compat.TRAINER_SIGNATURE_INTEGRATION[0],
             **{name: pair[0] for name, pair in compat.SCALABLE_PACKING.items()},
         }
         old_packing.pop('plan_storage.py')
@@ -147,12 +147,26 @@ class ValidationResumeTests(unittest.TestCase):
         self.assertTrue(compat.pre_cpt_tokens_match(
             dict(packed, source_sha256=main_packing), packed))
 
+        validation_only = dict(packed)
+        validation_only.pop('batching')
+        validation_only_current_sources = dict(packing_sources)
+        validation_only_current_sources.pop('token_batching.py')
+        validation_only['source_sha256'] = validation_only_current_sources
+        validation_only_sources = dict(main_packing)
+        validation_only_sources.pop('token_batching.py')
+        self.assertTrue(compat.pre_cpt_tokens_match(
+            dict(validation_only, source_sha256=validation_only_sources), validation_only))
+
         self.assertFalse(compat.pre_cpt_tokens_match(
             dict(previous, validation={'config': {'padding_free': True}}), base))
         self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(base, source_sha256={
             **base_sources, 'validation/executor.py': 'unreviewed'})))
         self.assertFalse(compat.pre_cpt_tokens_match(
             dict(packed, source_sha256={**main_packing, 'plan_storage.py': 'unreviewed'}), packed))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            dict(validation_only, source_sha256=validation_only_sources),
+            dict(validation_only, source_sha256={**validation_only['source_sha256'],
+                                                 'plan_storage.py': '0' * 64})))
         self.assertFalse(compat.pre_cpt_tokens_match(
             dict(packed, source_sha256=old_packing), dict(packed, source_sha256={
                 **packing_sources, 'variable.py': 'unreviewed'})))

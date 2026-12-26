@@ -885,12 +885,18 @@ SCALABLE_PACKING = {
     'token_batching.py': ('ab64e3d86a52f25546e628acc18022eb006cb5adf4e3a9959c272784f47cd772',
                           '932549b7add76ea51de1e0ffad37a78d71d76d96070b073b4ae96fb7c1a9598d'),
 }
+PLAN_STORAGE_SHA256 = '8ebaba4acdd0f532a1cde2da2e5c9be30e2aa7290f2ecf8ed996397c60994722'
+TRAINER_SIGNATURE_INTEGRATION = (
+    '47c6ef0046a4890b156b3934448388b15f333fc6df8e265a8ec1cbd292c155ac',
+    '7c9265e0f5a6803f1109e4abe78fa0ea59695a570cb454e5ee4bd8516f3318eb',
+)
 
 
 def before_scalable_packing(current):
     sources = current.get('source_sha256', {})
     if (current.get('stage') not in ('cpt', 'sft', 'qat')
-            or not ('batching' in current or 'packed_execution' in current or 'variable.py' in sources)):
+            or not ('batching' in current or 'packed_execution' in current or 'variable.py' in sources)
+            or ('plan_storage.py' in sources and sources['plan_storage.py'] != PLAN_STORAGE_SHA256)):
         return None
     changed = sources.keys() & SCALABLE_PACKING.keys()
     if not changed or any(sources[name] != SCALABLE_PACKING[name][1] for name in changed):
@@ -903,7 +909,8 @@ def before_scalable_packing(current):
 def before_plan_storage_signature(current):
     """Allow main@0eb7342 packed checkpoints that predate the new source pin."""
     sources = current.get('source_sha256', {})
-    if (current.get('stage') not in ('cpt', 'sft', 'qat') or 'plan_storage.py' not in sources
+    if (current.get('stage') not in ('cpt', 'sft', 'qat')
+            or sources.get('plan_storage.py') != PLAN_STORAGE_SHA256
             or sources.get('variable.py') != SCALABLE_PACKING['variable.py'][1]):
         return None
     prior_sources = dict(sources)
@@ -959,21 +966,22 @@ def before_multi_dataset_validation(current):
         **sources, **{name: pair[0] for name, pair in MULTI_DATASET_VALIDATION.items()}})
 
 
-def before_validation_signature_integration(current, previous=None):
-    """Bridge only signature construction changes for recorded validation runs.
+def before_trainer_signature_integration(current, previous=None):
+    """Bridge only the reviewed trainer/signature construction transition.
 
     Validation modules and the effective validation configuration stay exact. The
     trainer hash changed when plan_storage.py was added to the signature, and the
     shared packing sources may be either side of the scalable-packing merge.
     """
     sources = current.get('source_sha256', {})
-    train_pair = MULTI_DATASET_VALIDATION['train.py']
-    if ('validation' not in current or current.get('stage') not in ('cpt', 'sft')
-            or sources.get('train.py') != train_pair[1]):
+    old_train, new_train = TRAINER_SIGNATURE_INTEGRATION
+    if (current.get('stage') not in ('cpt', 'sft', 'qat')
+            or sources.get('train.py') != new_train
+            or ('plan_storage.py' in sources and sources['plan_storage.py'] != PLAN_STORAGE_SHA256)):
         return None
     previous_sources = (previous or {}).get('source_sha256', {})
     prior_sources = dict(sources)
-    prior_sources['train.py'] = train_pair[0]
+    prior_sources['train.py'] = old_train
     for name, pair in SCALABLE_PACKING.items():
         if name not in sources:
             continue
@@ -1036,7 +1044,6 @@ INTEGRATED_EXECUTION = {
     'varlen_gdn.py': '1cc04e5f3e58ae9a904df642ea0e40bb25bb58dbe05f43313cb94929511e3be0',
     'varlen_attention.py': '459bada95c61b68b82677dfd0566be1392fa29a8a6ba99240093dd2e87219ca2',
 }
-PRE_STORAGE_TRAIN = '47c6ef0046a4890b156b3934448388b15f333fc6df8e265a8ec1cbd292c155ac'
 PRE_EXECUTION = {
     'train.py': MULTI_DATASET_VALIDATION['train.py'][1],
     'varlen.py': '2fa8abdb5d605bcbca9d900a0ba799e5b20fec3a92ca2861a38f25bc8c0790a4',
@@ -1069,9 +1076,6 @@ def before_execution(previous, current):
             prior[name] = PRE_EXECUTION[name]
         elif name not in ('variable.py', 'token_batching.py', 'plan_storage.py') and name not in old:
             del prior[name]
-    if old.get('train.py') == PRE_STORAGE_TRAIN:
-        prior['train.py'] = PRE_STORAGE_TRAIN
-        prior.pop('plan_storage.py', None)
     return dict(current, source_sha256=prior)
 
 
@@ -1091,10 +1095,9 @@ def pre_cpt_tokens_match(previous, current):
             if prior_packing is not None and (resume_matches(previous, prior_packing)
                                               or pre_cpt_tokens_match(previous, prior_packing)):
                 return True
-    prior_validation = before_validation_signature_integration(current, previous)
-    if prior_validation is not None and (previous == prior_validation
-                                         or resume_matches(previous, prior_validation)
-                                         or pre_cpt_tokens_match(previous, prior_validation)):
+    prior_trainer = before_trainer_signature_integration(current, previous)
+    if prior_trainer is not None and (resume_matches(previous, prior_trainer)
+                                      or pre_cpt_tokens_match(previous, prior_trainer)):
         return True
     prior_pre_merge = before_multi_dataset_validation_pre_merge(current)
     if prior_pre_merge is not None and (previous == prior_pre_merge or resume_matches(previous, prior_pre_merge)

@@ -65,7 +65,7 @@ epoch_plan_cache.epoch_zero_metrics
 - `training/token_batching.py`
 - 整合者的 `training/train.py`
 
-`training/data_cache_compat.py` 使用 `SCALABLE_PACKING` 的 exact old/new hash pair 橋接舊 packed checkpoint，並以 `before_plan_storage_signature` 相容已採用新容器、但尚未記錄 `plan_storage.py` 的 checkpoint。橋接不改變 batching policy、seed、資料或 optimizer 欄位；任一來源雜湊不符或政策／資料改動仍會拒絕續跑。
+`training/data_cache_compat.py` 使用 `SCALABLE_PACKING` 的 exact old/new hash pair 橋接舊 packed checkpoint，並以 `before_plan_storage_signature` 相容已採用新容器、但尚未記錄 `plan_storage.py` 的 checkpoint。`TRAINER_SIGNATURE_INTEGRATION` 另保留 `7c9e373`／`72f3802` 產生的訓練與 validation checkpoint。橋接不改變 batching policy、seed、資料或 optimizer 欄位；任一來源雜湊不符或政策／資料改動仍會拒絕續跑。
 
 ## 重現命令
 

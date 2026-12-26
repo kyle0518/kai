@@ -86,6 +86,11 @@ def test_packed_checkpoint_source_changes_are_atomic():
                      source_sha256=sources)
     old = dict(signature, source_sha256={**c.PRE_EXECUTION, **{k: v[0] for k, v in c.SCALABLE_PACKING.items()}})
     assert c.pre_cpt_tokens_match(old, signature)
+    recorded = dict(old, validation={'config': {'padding_free': True}},
+                    source_sha256={**old['source_sha256'], 'train.py': c.TRAINER_SIGNATURE_INTEGRATION[0]})
+    current = dict(signature, validation=recorded['validation'])
+    assert c.pre_cpt_tokens_match(recorded, current)
+    assert not c.pre_cpt_tokens_match(recorded, dict(current, validation={'config': {'padding_free': False}}))
     assert not c.pre_cpt_tokens_match(dict(old, data='changed'), signature)
     for name in sources:
         assert not c.pre_cpt_tokens_match(old, dict(signature, source_sha256={**sources, name: 'unknown'}))

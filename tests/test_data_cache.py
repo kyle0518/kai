@@ -393,6 +393,7 @@ class CacheTests(unittest.TestCase):
         }
         self.assertEqual({name: current_sources[name] for name in compat.SCALABLE_PACKING},
                          {name: pair[1] for name, pair in compat.SCALABLE_PACKING.items()})
+        self.assertEqual(current_sources['plan_storage.py'], compat.PLAN_STORAGE_SHA256)
         current = dict(stage='cpt', data={'train': 'abc'}, batching={'mode': 'packed'},
                        source_sha256=current_sources)
         legacy_sources = {
@@ -411,6 +412,33 @@ class CacheTests(unittest.TestCase):
         main_previous = dict(current, source_sha256=main_sources)
         self.assertTrue(compat.pre_cpt_tokens_match(main_previous, current))
 
+        # Checkpoints produced by the merged validation branch recorded the
+        # intermediate trainer hash and either side of scalable packing.
+        merged_sources = {**current_sources, 'train.py': compat.TRAINER_SIGNATURE_INTEGRATION[0]}
+        merged_sources.pop('plan_storage.py')
+        merged_previous = dict(current, source_sha256=merged_sources)
+        self.assertTrue(compat.pre_cpt_tokens_match(merged_previous, current))
+        pre_scalable_sources = {
+            **merged_sources, **{name: pair[0] for name, pair in compat.SCALABLE_PACKING.items()}}
+        self.assertTrue(compat.pre_cpt_tokens_match(
+            dict(current, source_sha256=pre_scalable_sources), current))
+
+        padded_sources = dict(current_sources)
+        padded_sources.pop('varlen.py')
+        padded = dict(current, batching={'mode': 'padded-tokens'}, source_sha256=padded_sources)
+        padded_previous_sources = {**padded_sources, 'train.py': compat.TRAINER_SIGNATURE_INTEGRATION[0]}
+        padded_previous_sources.pop('plan_storage.py')
+        self.assertTrue(compat.pre_cpt_tokens_match(
+            dict(padded, source_sha256=padded_previous_sources), padded))
+
+        legacy_current = dict(stage='cpt', data={'train': 'abc'}, source_sha256={
+            'train.py': compat.TRAINER_SIGNATURE_INTEGRATION[1],
+            'validation_sampling.py': compat.MULTI_DATASET_VALIDATION['validation_sampling.py'][1],
+        })
+        legacy_previous = dict(legacy_current, source_sha256={
+            **legacy_current['source_sha256'], 'train.py': compat.TRAINER_SIGNATURE_INTEGRATION[0]})
+        self.assertTrue(compat.pre_cpt_tokens_match(legacy_previous, legacy_current))
+
         self.assertFalse(compat.pre_cpt_tokens_match(
             dict(legacy, data={'train': 'different'}), current))
         self.assertFalse(compat.pre_cpt_tokens_match(
@@ -419,6 +447,13 @@ class CacheTests(unittest.TestCase):
             **current_sources, 'variable.py': 'unreviewed'})))
         self.assertFalse(compat.pre_cpt_tokens_match(
             dict(main_previous, source_sha256={**main_sources, 'plan_storage.py': 'unreviewed'}), current))
+        tampered_current = dict(current, source_sha256={**current_sources, 'plan_storage.py': '0' * 64})
+        for previous in (legacy, main_previous, merged_previous):
+            with self.subTest(previous=previous['source_sha256']['train.py']):
+                self.assertFalse(compat.pre_cpt_tokens_match(previous, tampered_current))
+        self.assertFalse(compat.pre_cpt_tokens_match(
+            dict(padded, source_sha256=padded_previous_sources),
+            dict(padded, source_sha256={**padded_sources, 'plan_storage.py': '0' * 64})))
 
     def test_pre_merge_validation_branch_legacy_signature_bridges(self):
         from training import data_cache_compat as compat
