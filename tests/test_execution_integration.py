@@ -122,7 +122,8 @@ def test_ablation_needs_parity_low_noise_and_persistent_gain():
 
 
 def test_budget_keeps_completed_rows_and_skips_late_launches():
-    fake = NS(cuda=NS(device_count=lambda: 1, get_device_name=lambda _: 'test'),
+    fake = NS(cuda=NS(device_count=lambda: 1, mem_get_info=lambda _: (12, 16),
+                      get_device_name=lambda _: 'test'),
               __version__='test', version=NS(cuda='test'))
     now = [0.]
     def worker(*_args, **kwargs):
@@ -132,10 +133,9 @@ def test_budget_keeps_completed_rows_and_skips_late_launches():
     args = NS(device='cuda', model='mock', revision=None, stage='cpt', started=0., budget_seconds=10,
               parallelism='single', nproc=None, mixed_precision='off', max_length=32, data=None, examples=4,
               token_budget=None, repeats=5, chunk_size=16, optimizer='adafactor', fused=False, timeout=60)
-    config = NS(max_position_embeddings=128, to_dict=lambda: {})
+    budget = dict(single=(5, 2), config=dict(max_position_embeddings=128))
     with (patch.object(verify, 'perf_counter', side_effect=lambda: now[0]),
-          patch.object(plan_training, 'model_revision', return_value=None),
-          patch('training.qwen.config_for_model', return_value=config),
+          patch.object(plan_training, 'model_budget', return_value=(None, budget)),
           patch('training.plan_benchmark.worker_command', side_effect=worker) as timed_run,
           redirect_stdout(io.StringIO())):
         report = verify.run(args, fake)
@@ -144,18 +144,18 @@ def test_budget_keeps_completed_rows_and_skips_late_launches():
 
 
 def test_ablation_confirms_only_when_the_reverse_pair_wins():
-    fake = NS(cuda=NS(device_count=lambda: 1, get_device_name=lambda _: 'test'),
+    fake = NS(cuda=NS(device_count=lambda: 1, mem_get_info=lambda _: (12, 16),
+                      get_device_name=lambda _: 'test'),
               __version__='test', version=NS(cuda='test'))
     args = NS(device='cuda', model='mock', revision=None, stage='cpt', started=0., budget_seconds=60,
               parallelism='single', nproc=None, mixed_precision='off', max_length=32, data=None, examples=4,
               token_budget=None, repeats=5, chunk_size=16, optimizer='adafactor', fused=False, timeout=60)
-    config = NS(max_position_embeddings=128, to_dict=lambda: {})
+    budget = dict(single=(5, 2), config=dict(max_position_embeddings=128))
     for second, verdict in [(.8, 'CONFIRMED'), (1.01, 'INCONCLUSIVE')]:
         cases = [timed([1.]*5), timed([.8]*5), timed([.8]*5), timed([.8]*5, varlen={}),
                  dict(status='fallback', error='no native'), timed([second]*5), timed([1.]*5)]
         with (patch.object(verify, 'perf_counter', return_value=0.),
-              patch.object(plan_training, 'model_revision', return_value=None),
-              patch('training.qwen.config_for_model', return_value=config),
+              patch.object(plan_training, 'model_budget', return_value=(None, budget)),
               patch('training.plan_benchmark.worker_command', side_effect=cases) as worker,
               redirect_stdout(io.StringIO())):
             report = verify.run(args, fake)

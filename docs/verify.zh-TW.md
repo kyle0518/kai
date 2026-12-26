@@ -6,7 +6,13 @@
 ./.venv/bin/python kai verify
 ```
 
-預設為 CPT、Qwen3.5-0.8B、Adafactor、最長 512、每次更新 4 個混合長度樣本。自動模式會在所選卡都支援時用 BF16，其他情況用 FP32。關閉 TF32。能看見兩張以上 GPU 時會比較單卡與雙卡 DDP。用 `--parallelism single` 限制為單卡，用 `--nproc N` 指定 DDP 卡數並設定 `--examples` 至少為卡數的兩倍。
+預設為 CPT、Qwen3.5-0.8B、Adafactor、最長 512、每次更新 4 個混合長度樣本。自動模式會在所選卡都支援時用 BF16，其他情況用 FP32。關閉 TF32。有兩張以上可容納完整副本的 GPU 時會比較單卡與雙卡 DDP。用 `--parallelism single` 限制為單卡，用 `--nproc N` 指定 DDP 卡數並設定 `--examples` 至少為卡數的兩倍。
+
+## 顯存不足
+
+`verify` 會先用和 `plan` 相同的模型形狀計算每張卡的最低顯存需求，並列出每張可見 GPU 的可用顯存。這個下限包含 FP32 訓練狀態與最大單次更新，尚未計入 activation 和 logits。通過檢查後仍可能 OOM。
+
+單卡對照優先使用剩餘顯存最多的卡。自動模式只有一張卡符合時會略過 DDP。明確要求 `--parallelism ddp` 或 `--nproc N` 時，數量不足會在建立權重前停止。可用 `nvidia-smi` 查詢佔用，或透過 `CUDA_VISIBLE_DEVICES` 限制可用卡。顯存低於下限時縮小 CE chunk 無法解決問題。
 
 ## 冷啟動與逾時
 
