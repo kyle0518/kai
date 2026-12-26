@@ -111,7 +111,7 @@ def loss_sum(model, batch, pad, device, *, track_components=False, mtp_depth=Non
         weight = getattr(base, '_kai_mtp_weight', None)
         lengths = tuple(len(row.target) for row in batch)
         if weight is None or not base.training:
-            if getattr(base, '_kai_linear_ce', {}).get('backend') in ('chunked', 'fused'):
+            if getattr(base, '_kai_linear_ce', None) is not None:
                 return model(**inputs, kai_labels=labels, kai_lengths=lengths)
             return cross_entropy_sum(model(**inputs).logits, labels)
         from kai_model.mtp import positions_and_labels

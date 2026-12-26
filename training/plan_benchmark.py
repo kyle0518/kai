@@ -308,6 +308,12 @@ def random_model(config, dtype, attention_backend):
     return model
 
 
+def synthetic_targets(index, length, vocab_size):
+    """The same global row has identical tokens regardless of the number of replicas."""
+    rng = random.Random(371 + index)
+    return [rng.randrange(1, vocab_size) for _ in range(length - 1)]
+
+
 def train_trial(payload, *, phase=lambda _name, **_state: None):
     phase('Importing training packages')
     import torch
@@ -370,18 +376,27 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         device, _, hw = train.configure_device('cuda', local_rank=group.local if group else None)
         dtype = precision.runtime(torch, args, device, hw, group=group)
         requested_ple = payload.get('ple_groups')
-        # Use the same bounded synthetic lookup vocabulary on every PLE replica.
-        rng = random.Random(371 + (group.rank if group and not requested_ple else 0))
         count = payload['batch_size']
         length = payload['max_length']
-        examples = [train.Example([1], [rng.randrange(1, config.vocab_size) for _ in range(length - 1)])
-                    for _ in range(count * microbatches)]
+        world = group.size if group else 1
+        rank = group.rank if group else 0
+        total = count * microbatches * world
+
+        def example(index):
+            return train.Example([1], synthetic_targets(index, length, config.vocab_size))
+
+        indices = range(rank, total, world)
         if requested_ple:
             from kai_model import ple_config
 
+            # Build the same lookup vocabulary on every replica before taking its shard.
+            rows = [example(i) for i in range(total)]
             args._kai_ple_index = ple_config.build(
-                examples, SimpleNamespace(all_special_ids=[], eos_token_id=None, pad_token_id=0), requested_ple)
-        world = group.size if group else 1
+                rows, SimpleNamespace(all_special_ids=[], eos_token_id=None, pad_token_id=0), requested_ple)
+            examples = [rows[i] for i in indices]
+            del rows
+        else:
+            examples = [example(i) for i in indices]
         tokens = count * world * (length - 1) * microbatches
         torch.manual_seed(319)
         phase('Building synthetic model and checking kernels')

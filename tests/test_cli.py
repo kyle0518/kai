@@ -378,8 +378,16 @@ class EntryTests(unittest.TestCase):
         help_text = self.command('doctor', '--help').stdout
         self.assertIn('--gdn-compile-workers', help_text)
         self.assertIn('all available CPUs', ' '.join(help_text.split()))
+        self.assertIn('--check-ce', help_text)
+        self.assertIn('--loss-backend', help_text)
+        self.assertIn('--logit-chunk-size', help_text)
         result = self.command('doctor', '--gdn-compile-workers', '0', success=False)
         self.assertIn('--gdn-compile-workers must be a positive integer', result.stderr)
+        result = self.command('doctor', '--loss-backend', 'standard', success=False)
+        self.assertIn('require --check-ce', result.stderr)
+        result = self.command('doctor', '--check-ce', '--loss-backend', 'standard',
+                              '--logit-chunk-size', '4', success=False)
+        self.assertIn('--logit-chunk-size requires', result.stderr)
 
     def test_gdn_compile_workers_shared_by_gpu_commands(self):
         for flags in (('bench-train', '--model', 'tiny'), ('train', 'cpt', '--model', 'tiny',
@@ -389,6 +397,7 @@ class EntryTests(unittest.TestCase):
                 self.assertIn('--gdn-compile-workers must be a positive integer', result.stderr)
 
     def test_doctor_flushes_current_stage_before_a_gpu_probe(self):
+        from kai_model import ce
         from training import acceleration, gpu_kernels, prep_workers, triton_warmup
 
         flushed = []
@@ -471,14 +480,25 @@ class EntryTests(unittest.TestCase):
         req.write_text('fixture-one==1\nfixture-two==2\n', encoding='utf-8')
         fake_packages = dict(torch=torch, transformers=SimpleNamespace(Qwen3_5ForCausalLM=object()))
         torch.optim = fake_packages['torch.optim'] = SimpleNamespace(Adafactor=object(), Muon=object())
+        ce_report = dict(ok=True, liger=dict(version=None), backends={
+            name: dict(status='ok' if name != 'fused' else 'unavailable', max_abs_delta=dict(loss=0.))
+            for name in ('standard', 'chunked', 'fused')})
         flushed.clear()
         stdout, stderr = io.StringIO(), Output()
         with (patch.dict(sys.modules, fake_packages), patch.dict(os.environ, WORLD_SIZE='1'),
               patch.object(gpu_kernels, 'check_installed', side_effect=packages),
               patch.object(acceleration, 'gdn_plan', side_effect=gdn),
               patch.object(runtime, 'REQ', req), patch.object(runtime, 'version', side_effect=['1', '2']),
+              patch.object(ce, 'probe', return_value=ce_report) as ce_probe,
+              patch.object(ce, 'format_probe', return_value='standard=ok; chunked=ok; fused=unavailable'),
               redirect_stdout(stdout), redirect_stderr(stderr)):
-            runtime.doctor([])
+            runtime.doctor(['--check-ce'])
+        self.assertEqual(ce_probe.call_count, 2)
+        for index, call in enumerate(ce_probe.call_args_list):
+            self.assertEqual(call.args, (torch, f'cuda:{index}', 'float16'))
+            self.assertEqual(call.kwargs, dict(requested=None, chunk_size=256))
+        self.assertIn('CE standard=ok; chunked=ok; fused=unavailable', stdout.getvalue())
+        self.assertIn('CE checks passed', stdout.getvalue())
         display = stderr.getvalue()
         self.assertRegex(display, r'2/2 GPUs\s+100% \| \[OK\] All GPU probes finished\.')
         self.assertRegex(display, r'2/2 packages\s+100% \| \[OK\] All pinned versions match\.')

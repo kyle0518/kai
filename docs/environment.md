@@ -24,3 +24,7 @@ Use `./kai` for new runs. Previously prepared datasets and checkpoints stay on d
 `doctor`, `bench-train`, `train`, `smoke` and CUDA trials in `plan` share the GDN probe. Before loading model weights onto the GPU, Triton may need CPU time to compile candidate kernels. Progress messages show the probe phase and the parallel worker limit when available. Different precisions or shapes can trigger compilation even with a causal-conv1d wheel installed.
 
 KAI estimates the CPU budget per process from CPU affinity, container quotas and local rank count. Set `--gdn-compile-workers 2` to cap it at two. Use `1` for serial compilation. Incompatible Triton runtimes also use the serial path. Parallel compilation covers distinct uncached candidates. GPU timings still run sequentially, followed by forward and backward checks.
+
+### Cross-entropy preflight
+
+Run `./kai doctor --check-ce` to compare native standard/chunked CE loss and gradients on every visible GPU. If Liger Kernel and Triton are installed, Doctor also probes fused CE. Use `./kai doctor --check-ce --loss-backend fused` when fused is required and its failure must stop the check. Then use `./kai plan cpt --goal throughput --compare-fused` to measure which CE backend is fastest for the planned layouts.

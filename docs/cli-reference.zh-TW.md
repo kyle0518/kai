@@ -29,10 +29,11 @@
 | `--optimizer-config JSON` | 內建預設配置 | 搭配 `--optimizer mix` 自訂每組優化器、weight decay、學習率。 |
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | 有原生 BF16 優先使用。沒有就先估 FP32；CPT 只有在較穩健的配置都放不下時才建議 FP16 並警告。SFT 要手動選 FP16。 |
 | `--tf32 {auto,on,off}` | `auto` | 選用的顯卡支援時，預設允許適用的 FP32 運算用 TF32；與混合精度獨立。 |
-| `--goal {fit,throughput}` | `fit` | **`fit`：** 不確定設定跑不跑得動，或想少用 GPU，先用這個。**`throughput`：** 有多張可用的卡、想縮短長訓練時用；DDP 放得下就會實際短測；同精度下，其他放得下而且更快的配置也可能勝出。 |
+| `--goal {fit,throughput}` | `fit` | `fit` 優先少用 GPU。`throughput` 依顯存篩選 CE 和 GPU 配置，再用相同精度短測單卡、DDP、串行 MP、流水線 MP 和 FSDP2，比較所有卡合計的監督 token/s。 |
 | `--parallelism MODE` | 不設定則自動選擇 | 指定後只評估 `ddp`、`fsdp2`、`mp` 或 `mp-pipeline` 中選的那個。 |
 | `--max-length N` | 先試 `2048` tokens | 只有沒指定時才會嘗試縮短。 |
-| `--loss-backend` / `--logit-chunk-size` | `auto` | 記憶體估算、短測與建議訓練指令使用相同的詞表投影設定。 |
+| `--loss-backend` / `--logit-chunk-size` | `auto` | `throughput` 比較 standard 和 chunked。可指定後端或分塊大小來限縮範圍。 |
+| `--compare-fused` | 關閉 | 搭配 `--goal throughput`，在已安裝選用相依套件時把 Liger fused CE 加入合成短測；建議的訓練指令會帶入實測勝出的設定。 |
 | `--batch-size N` | 每卡 `1` 筆 | 每張卡每批處理的樣本數。 |
 | `--epochs N` | `1` | 設定完整訓練輪數，並帶入建議指令。 |
 | `--max-steps N` | 不限制 | 以實際訓練更新數封頂；各配置每次更新的全域批數可能不同。 |
@@ -40,7 +41,7 @@
 | `--warmup` | 關閉 | 建議訓練指令會帶上自動學習率 warmup，不會改變測速暖身。 |
 | `--wsd` | 關閉 | 在建議訓練指令帶上自動 WSD 排程。 |
 | `--seed N` | `42` | 有步數上限而只跑部分 epoch 時，按此種子模擬正式訓練的資料順序。 |
-| `--no-benchmark` | 關閉 | 只估算顯存，不做 DDP／MP／FSDP2 合成短測。 |
+| `--no-benchmark` | 關閉 | 只估顯存，略過所有合成短測。 |
 | `--details` | 關閉 | 顯示顯存估算、各候選配置與測試診斷。 |
 | `--json` | 關閉 | 輸出機器可讀的 JSON，而非一般文字。 |
 | `-h`／`--help` | 關閉 | 只顯示說明，不探測 GPU。 |
@@ -121,6 +122,16 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 CPT、SFT、QAT 和驗證都使用完整詞表。`standard` 一次投影整批目標。`chunked` 先略過右側 padding，再依位置分塊，最後按全域主目標 token 數正規化。一般訓練若只需一塊，就直接計算。多塊或 MTP 訓練會在反向傳播時重算投影，以額外運算換取較低的 logits 記憶體用量。分塊大小是固定上限，沒有自動測速調參。
 
 `fused` 是需手動啟用的實驗選項。要在 CUDA 使用 BF16 或 FP32，另裝支援 `accum_dtype` 的 [Liger Kernel](https://github.com/linkedin/Liger-Kernel) 與 Triton。核心自行分塊，無法指定塊大小。相依套件不符時會報錯。規劃器保守預留完整投影空間，實際峰值和速度請在目標 GPU 上量測。
+
+選擇後端前，可先用 Doctor 檢查實際 GPU。`--check-ce` 會以同一組參考值比較 standard 與 chunked 的 loss、hidden-state 梯度及 tied-head 梯度，並在安裝 Liger 時一併探測。若加上 `--loss-backend fused`，Liger 失敗會讓檢查失敗；未明確要求時，已安裝但不相容的選用核心只會回報狀態，不會否定原生 PyTorch CE。
+
+```sh
+./kai doctor --check-ce
+./kai doctor --check-ce --loss-backend fused
+./kai plan cpt --goal throughput --compare-fused --json plan.json
+```
+
+最後一個指令會在符合條件的 GPU 配置上實測 standard、chunked 與 fused CE。直接執行輸出中的 `recommended_usage`，訓練就會採用實測選出的後端與分塊大小。未加 `--compare-fused` 時，throughput 規劃只比較原生 PyTorch 路徑。
 
 `--resume` 會沿用 checkpoint 的設定。更換後端、塊大小或已記錄的 Liger 版本會中止續跑。舊版 checkpoint 請省略這兩個旗標，以沿用原本的算法。
 

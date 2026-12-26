@@ -97,7 +97,7 @@ def projection_loss(model, decoded, lengths=None):
     with full.precision(model):
         selected = slice_logits_to_keep(h, positions)
         policy = getattr(model, '_kai_linear_ce', None)
-        if policy and policy['backend'] != 'standard':
+        if policy is not None:
             from kai_model.projection import linear_ce
             return linear_ce(model.lm_head, selected, labels, policy, lengths)
         logits = model.lm_head(selected)

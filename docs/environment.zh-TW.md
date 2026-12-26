@@ -24,3 +24,7 @@ GPU 訓練的完整注意力使用 PyTorch 內建的 SDPA。Gated DeltaNet 必�
 `doctor`、`bench-train`、`train`、`smoke` 和 `plan` 的 CUDA 短測會共用 GDN 探測流程。首次啟動可能需要先用 CPU 編譯 Triton 候選核心，才會把完整模型載入 GPU。終端會顯示探測階段及可用的平行編譯上限。即使已安裝 causal-conv1d wheel，改變精度或形狀仍可能需要編譯。
 
 預設依 CPU 綁定、容器配額和本機訓練程序數估算每個程序可用的 worker，指定 `--gdn-compile-workers 2` 可以限制上限。設為 `1` 或 Triton 不支援平行預編譯時會依序編譯。只有尚未快取的不同候選可平行編譯。GPU 仍依序測速並驗證前後向和梯度。
+
+### Cross-entropy 預檢
+
+執行 `./kai doctor --check-ce`，在每張可見 GPU 上比較原生 standard／chunked CE 的 loss 與梯度。若已安裝 Liger Kernel 與 Triton，也會一併探測 fused CE。若 fused 是必要後端，請用 `./kai doctor --check-ce --loss-backend fused`，讓核心失敗時直接中止檢查。之後用 `./kai plan cpt --goal throughput --compare-fused` 實測哪些 CE 後端在規劃的 GPU 配置上最快。
