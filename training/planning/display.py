@@ -192,6 +192,9 @@ def print_report(result, *, details=False, default_data=False):
             print(f"MP | {result['mp_size']} GPUs {result['selected_gpus']} | layer cuts {result['mp_cuts']}")
         if result.get('fsdp_policy'):
             print('FSDP2 communication | ' + result['fsdp_policy'])
+        if lastkv := result.get('lastkv'):
+            print(f"LastKV | {lastkv['chunk_size']} tokens/chunk | up to {lastkv['chunks']} chunks | "
+                  f"{lastkv['full_attention_layers']} Full Attention layers | trained history blending")
         if 'activation_checkpointing' in result:
             print(f"Activation checkpointing {result['activation_checkpointing']} | H2D prefetch {result['h2d_prefetch']}")
         if policy := result.get('linear_ce'):

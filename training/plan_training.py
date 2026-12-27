@@ -97,7 +97,8 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                 options = dict(batch_size=layout_batch_size, max_length=layout_max_length, mixed_precision=mixed,
                                mp_pipeline=pipelined, mtp_depth=mtp_depth, linear_ce=budget.get('linear_ce'),
                                tiled_fused=measure and goal == 'throughput' and stage == 'cpt',
-                               pipeline_window=min(len(cards), accumulation or len(cards)),
+                               pipeline_window=(2 if shape.lastkv_chunk_size else
+                                                min(len(cards), accumulation or len(cards))),
                                activation_checkpointing=activation_checkpointing,
                                activation_offload_mib=activation_offload_mib, **envelope)
                 cuts = ()
@@ -231,7 +232,7 @@ def smaller_settings(args, cards, budget, nccl, *, candidates_at=None):
     first = 1 << max(0, (args.max_length - 1).bit_length() - 1)
     for batch in dict.fromkeys((args.batch_size, 1)):
         length = first
-        while length >= 64:
+        while length >= 64 and length > (getattr(args, 'lastkv_chunk_size', None) or 0) + 1:
             if fits(length, batch):
                 return dict(max_length=length, batch_size=batch)
             length //= 2
@@ -425,6 +426,10 @@ def report(args, torch, *, progress=None):
                     yield plan_choices.Candidate(kind, layout)
 
     lengths = plan_choices.context_lengths(args.max_length, metadata.get('context_limit', plan_choices.CONTEXT_TARGET))
+    if size := getattr(args, 'lastkv_chunk_size', None):
+        lengths = tuple(length for length in lengths if length > size + 1)
+        if not lengths:
+            raise ValueError('LastKV needs a longer context. Set --max-length above --lastkv-chunk-size + 1')
     decision = plan_choices.select_windows(lengths, candidates_at, goal=planning_goal, preference=allowed,
                                            automatic_precision=args.mixed_precision == 'auto')
     best = decision.choice
@@ -450,6 +455,13 @@ def report(args, torch, *, progress=None):
             for x in plan_search.representatives(candidates, winner_or_closest.layout, args.goal)]
     if getattr(args, 'mtp', False):
         result['mtp'] = mtp_config.from_args(args)
+    if size := getattr(args, 'lastkv_chunk_size', None):
+        shape = budget['shape']
+        layers = shape.layer_types.count('full_attention')
+        result['lastkv'] = dict(chunk_size=size, chunks=(args.max_length - 2) // size + 1,
+                                full_attention_layers=layers, gate_parameters=(layers - 1) * shape.kv_heads)
+        result['notes'].append('LastKV changes attention history. Training retains differentiable chunk states. '
+                               'The long-term inference KV ratio does not predict peak training VRAM.')
     if getattr(args, 'esc', False):
         result['esc'] = dict(parameters=len(budget['shape'].layer_types))
         result['notes'].append('ESC injects once per physical layer and uses serial MP for split models.')
@@ -648,7 +660,9 @@ def main(argv=None):
     mtp_config.add_options(parser)
     loss_config.add_options(parser)
     from kai_model.architecture_config import add_residual_options
+    from .model_flags import add_lastkv_option, check_lastkv
 
+    add_lastkv_option(parser)
     add_residual_options(parser)
     ple_config.add_options(parser)
     parser.add_argument('--nproc', type=int, metavar='N',
@@ -737,6 +751,7 @@ def main(argv=None):
     if args.packing != 'bfd' and 'native' in (args.varlen_attention, args.varlen_gdn) and not args.validation_config:
         parser.error('native varlen requires --packing bfd or padding-free validation')
     check_loop_layers(parser, args)
+    check_lastkv(parser, args)
     check_compile_workers(parser, args)
     wsd.check_args(parser, args)
     optimizer_mix.check_args(parser, args)

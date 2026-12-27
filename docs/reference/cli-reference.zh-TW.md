@@ -9,6 +9,8 @@
 
 預設總預算五分鐘，含程序啟動、編譯與暖機。可加 `--budget-seconds N` 或 `--json FILE`。用 `--focus ce` 測單卡與 DDP 的一般及分塊 CE，`--focus long-ce` 測單卡一條完整合成序列（預設 2048），`--focus packing` 測單卡分組與原生核心。各組比較相同工作量的訓練更新，並核對首步 loss 與梯度。詳見[限時消融實驗](../guides/verify.zh-TW.md)。
 
+用 `./kai verify cpt --focus lastkv --lastkv-chunk-size 256` 分別比較 [LastKV](architecture-lab.zh-TW.md#lastkv) 的訓練速度、峰值顯存和評估時的 KV 用量。兩種架構各自檢查梯度，允許 loss 不同。
+
 執行 `./kai verify --focus gdn` 可用兩個獨立程序診斷原生 GDN 啟動、Triton 調校與快取，無須建立訓練權重。 用 `--focus packed-gdn` 直接比較分段與原生變長 GDN 訓練，並查看逐層檢查與調校進度。
 
 可用 `--gdn-kernels off` 固定採用 PyTorch GDN，或用 `--gdn-probe-seconds N` 調整探測預算。
@@ -45,6 +47,7 @@ CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`�
 | `--loop-layers N` | 搭配 `--loop` 時為 `8` | 設定全新中央寬度。N 需為 4 的倍數且至少 8，並前後保留完整組；規劃與產生的指令使用相同寬度。 |
 | `--loop-lora` | 關閉 | 需搭配 `--loop`。兩個核心的每一層都在第二輪對 DeltaNet 或全注意力投影，以及 MLP 投影加入 LoRA。新建時第二輪獨立訓練兩組 RMSNorm。 |
 | `--loop-lora-rank R` | 新建為 `8` | 需搭配 `--loop-lora`。續訓與沿用既有 LoRA 時省略即可繼承原值。 |
+| `--lastkv-chunk-size N` | 關閉 | 使用 LastKV，每區塊 N 個解碼器輸入 token。會改變注意力歷史，續訓或轉階段時須沿用 N。 |
 | `--s0` | 關閉 | 每個 Gated DeltaNet 層各有一份可訓練的初始記憶，從零開始，與主幹一起更新。 |
 | `--block-attnres` | 關閉 | 每四層讀取前面各組的更新，以零初始化閘門加回殘差。 |
 | `--esc` | 關閉 | 各層首次執行前，用獨立的零初始化係數加回正規化後的輸入 embedding。 |
@@ -138,6 +141,7 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--ple` | 關閉 | 注入 N-gram 查表特徵；用 `--ple-groups` 控制注入位置。 |
 | `--loop-lora` | 關閉 | 需搭配 `--loop`。兩個核心的每一層都在第二輪對 DeltaNet 或全注意力投影，以及 MLP 投影加入 LoRA。新建時第二輪獨立訓練兩組 RMSNorm。 |
 | `--loop-lora-rank R` | 新建為 `8` | 需搭配 `--loop-lora`。續訓與沿用既有 LoRA 時省略即可繼承原值。 |
+| `--lastkv-chunk-size N` | 關閉 | 使用 LastKV，每區塊 N 個解碼器輸入 token。會改變注意力歷史，續訓或轉階段時須沿用 N。 |
 | `--s0` | 關閉 | 每個 Gated DeltaNet 層各有一份可訓練的初始記憶，從零開始，與主幹一起更新。 |
 | `--block-attnres` | 關閉 | 每四層讀取前面各組的更新，以零初始化閘門加回殘差。 |
 | `--esc` | 關閉 | 各層首次執行前，用獨立的零初始化係數加回正規化後的輸入 embedding。 |

@@ -1174,6 +1174,55 @@ FSDP_POLICIES = {
 }
 
 
+LASTKV_OFF = {
+    'train.py': ('5fc5e771d7ce8e97822b564f5bf6becb367cd198960ee9c197a73ed0229e029f',
+                 '57a8c989cc438ce73ed020f1db268caec912ab566940462304bab8ef901b50b8'),
+    'full.py': ('5dc2b967d9625a59fd198a241540c5ca4862fc182edb40ded5982adf2eaba133',
+                '625f8e3904b91a1f5919de5bb12759d3583095474ccbd73f95fb6451897c8521'),
+    'engine/options.py': ('8c2530a4a32e6b86a21752311a9adcc49c13649a95d03afd81dfb624790c7ce2',
+                          '97d63433a8a4442ef3e2c2e80e4686b1d18e182a1a6b1430635571e909d4f032'),
+    'engine/signature.py': ('b547eaf83d312a423c2cb4f8de4a2f26ed0b202a1472e4d9dfd586d4644ac116',
+                            'fd7a94dfb327a9361cde70cb26ef65f94bbba4bc93c77c4fa3fbe511953130c4'),
+    'mp_pipeline.py': ('dd032a69955975f0aaf4e4f5faf41cadd31343b6b2ea5628b9f8c92042a3676b',
+                       'a45d592118acd8bfc251191f88f80e7098204fd3927b3fae6fb3bdc8ea69dc21'),
+    'fsdp2.py': ('650dc4ddad02bc9a5569c6f93b9be4887d40e5487a1ad9837134d3abd54da362',
+                 '1a49e4e44c3e334a86c0e89b80bb20c9c0a9cb41752d7dafaeac291ba34281de'),
+    'execution.py': ('9ac510bd1e9e7228b97b4a33e335a2e88ec5c752c9a6ef6e2e070e2806ec76e2',
+                     '1b96f54ad97ace8c73698259b27f5a95f5a2ef95cc4a2f753d7a19405f027396'),
+    'validation/benchmark.py': ('a6cb26dd2f93009ca45938fa7e14b076a0bb61f0c132e3601dd15303034c74b8',
+                                '385f5a81c63a54d42757db4cc6912428a31e96e88830bd1034ecc2fa062a694b'),
+    'architecture.py': ('1d5914963a2f3709dc577e2c628c39dc142d8a2d2c330368dc64419f5335ac14',
+                        '0470730238984af84f5e3e6ffd1c9bfa752729b302956c67ada48dd06763e2a1'),
+    'architecture_config.py': ('f2cda49aaf8513528bb61356bc67276daf4a20b30afd708dd66bbcfac3b0a2a8',
+                               'bf561a13852190da502f5cd8e0ed2ddcf0affd31e3f73a0a01840f2f818c18e1'),
+    'forward.py': ('4c2bd6a82af5b0ccef8eea8b133d0915c12fee85b3050afd2c77266e3c40b58a',
+                   '3bf0573a913c8b57f71f5cbab810a6ca45bffb1bc601e9a9d7206e0878cb07e2'),
+}
+
+
+def before_lastkv(current):
+    """Only unchanged non-LastKV runs have a predecessor before chunked attention."""
+    sources = current.get('source_sha256', {})
+    if (current.get('stage') not in ('cpt', 'sft', 'qat', 'rl')
+            or 'lastkv_chunk_size' in (current.get('architecture') or {})
+            or 'lastkv.py' in sources):
+        return None
+    required = {'train.py', 'engine/signature.py', 'engine/options.py'}
+    if 'architecture' in current:
+        required.update(('architecture.py', 'architecture_config.py', 'forward.py', 'full.py'))
+    if current.get('distribution') == 'fsdp2':
+        required.add('fsdp2.py')
+    if 'packed_execution' in current:
+        required.add('execution.py')
+    if 'validation' in current:
+        required.add('validation/benchmark.py')
+    if current.get('mp_pipeline'):
+        required.add('mp_pipeline.py')
+    if not required <= sources.keys():
+        return None
+    return _before_source_change(current, LASTKV_OFF)
+
+
 def before_fsdp_policies(current):
     """Only the unchanged default FSDP2 policy can predate policy selection."""
     sources = current.get('source_sha256', {})
@@ -1216,6 +1265,9 @@ def pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    if current.get('source_sha256', {}).get('engine/signature.py') == LASTKV_OFF['engine/signature.py'][1]:
+        prior = before_lastkv(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if current.get('source_sha256', {}).get('engine/signature.py') == FSDP_POLICIES['engine/signature.py'][1]:
         prior = before_fsdp_policies(current)
         return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))

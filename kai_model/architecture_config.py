@@ -132,7 +132,7 @@ def hybrid_depth(decoder):
 
 def architecture_settings(architecture='dense', layers=None, repeats=None, experts=None, *,
                           gated_residual=False, esc=False, block_attnres=False, s0=False, depth=None, loop_layers=None,
-                          loop_lora=False, loop_lora_rank=None, loop_lora_version=None):
+                          loop_lora=False, loop_lora_rank=None, loop_lora_version=None, lastkv_chunk_size=None):
     if type(s0) is not bool:
         raise ValueError('Invalid S0 setting')
     if type(block_attnres) is not bool:
@@ -203,6 +203,10 @@ def architecture_settings(architecture='dense', layers=None, repeats=None, exper
         settings['block_attnres'] = True
     if esc:
         settings['esc'] = True
+    if lastkv_chunk_size is not None:
+        if type(lastkv_chunk_size) is not int or lastkv_chunk_size < 2:
+            raise ValueError('--lastkv-chunk-size must be an integer of at least 2')
+        settings['lastkv_chunk_size'] = lastkv_chunk_size
     return settings
 
 

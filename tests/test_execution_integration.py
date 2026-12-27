@@ -119,6 +119,9 @@ def test_packed_checkpoint_source_changes_are_atomic():
         if name in c.FSDP_POLICIES:
             assert expected == c.FSDP_POLICIES[name][0]
             expected = c.FSDP_POLICIES[name][1]
+        if name in c.LASTKV_OFF:
+            assert expected == c.LASTKV_OFF[name][0]
+            expected = c.LASTKV_OFF[name][1]
         assert file_hash(path) == expected
 
 

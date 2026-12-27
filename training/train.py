@@ -54,6 +54,11 @@ def loss_sum(model, batch, pad, device, *, track_components=False, mtp_depth=Non
         weight = getattr(base, '_kai_mtp_weight', None)
         model_inputs = {key: value for key, value in inputs.items()
                         if key not in ('loss_mask', 'sample_ids', 'document_ids')}
+        if (not packed and weight is None and hasattr(getattr(base, 'model', None), 'kai_lastkv_chunk_size')):
+            # The KAI collator only pads on the right and assigns no loss to
+            # these positions. Causal mixing cannot affect any earlier token.
+            # Keep SDPA on its lower-right bias path without a GPU mask scan.
+            model_inputs['attention_mask'] = None
         projection_labels = labels
         if packed:
             # The trunk consumes every prompt token, but the vocabulary head only
@@ -336,6 +341,7 @@ def train(args, stack):
                 loop_lora=resume_architecture.get('loop_lora', False),
                 loop_lora_rank=resume_architecture.get('loop_lora_rank'),
                 loop_lora_version=stored_lora_version(resume_architecture),
+                lastkv_chunk_size=resume_architecture.get('lastkv_chunk_size'),
                 s0=resume_architecture.get('s0', False),
                 block_attnres=resume_architecture.get('block_attnres', False),
                 esc=resume_architecture.get('esc', False), depth=args._kai_depth)

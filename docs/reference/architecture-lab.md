@@ -32,6 +32,7 @@ For example, `--model Qwen/Qwen3.5-4B --loop --loop-layers 16 --ple` selects A=L
 | Dense | Stock Qwen3.5 text decoder; all parameters train. | Omit `--loop` |
 | Loop | Two central variable-length cores each execute twice (8 layers by default). The two write-back gates start at zero. | `--loop`; optional `--loop-layers N` |
 | S₀ | Train one zero-initialized recurrent state per Gated DeltaNet layer alongside the backbone. | `--s0` |
+| LastKV | Share the final Full Attention layer’s history and learn a blend for the preceding chunk. | `--lastkv-chunk-size N` |
 | Block AttnRes | Read earlier group updates at four-layer boundaries with a zero-initialized gate. | `--block-attnres` |
 | ESC | Add the normalized input embedding before each layer’s first visit using a separate scalar initialized to zero. | `--esc` |
 | Gated Residual | Adds identity-initialized gates to attention/DeltaNet and MLP residual updates. | `--gated-residual` |
@@ -39,6 +40,16 @@ For example, `--model Qwen/Qwen3.5-4B --loop --loop-layers 16 --ple` selects A=L
 | Recurrent MTP | Train the shared module on a depth sampled once per optimizer update (default: 1–2 extra tokens). | `--mtp`; optional `--mtp-min-depth 2 --mtp-max-depth 3` |
 
 The base architectures are Dense and Loop. The options are separate changes: first test one change against a matched baseline, then test combinations if the individual results justify them. If supplying the correct context fixes a task, improve data or retrieval before adding model depth.
+
+## LastKV
+
+`--lastkv-chunk-size 256` divides each sample into chunks of 256 decoder input tokens. This changes the model’s access to past tokens. The default is off. Plan only estimates and benchmarks this architecture on request. Specify the same chunk size on resume and transfer from CPT to SFT.
+
+KAI implements the [LastKV authors’ reusekv variant](https://zefancai.com/en/blog/lastkv/). Each layer uses its own causal attention within the current chunk. For the previous complete chunk, a learned gate per receiving layer and KV head blends local and final-layer KV, initially in equal proportions. Older chunks use the last layer’s post-RoPE keys and corresponding values directly. Gated DeltaNet keeps its convolution tail and recurrent state per logical visit. Gradients cross chunk boundaries. Packed samples have independent histories and use segmented execution. Leave native VarLen overrides unset.
+
+For a single device with uniform KV widths, let F be the number of Full Attention visits, T the context length and C the chunk size. At a complete chunk boundary, inference stores `T + (F − 1) × C` KV pairs per head in place of `F × T`. An open chunk also holds local KV for each visit. This count excludes GDN, weights, device replicas and tensors retained for backward. Attention still reads every past position.
+
+Run [the cost comparison](../guides/verify.zh-TW.md#lastkv), then compare late-context loss and cross-chunk retrieval on held-out examples after training on identical data and token budgets. The cache supports KAI PyTorch evaluation. Speculative rollback, native ARM inference and standard GGUF export are currently unsupported.
 
 ## S0
 

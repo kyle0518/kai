@@ -9,6 +9,8 @@ These tables cover commonly used options. Use `./kai --help`, `./kai plan --help
 
 Run `./kai verify` for a five-minute budget including worker setup and warmup. Add `--budget-seconds N` or `--json FILE` as needed. Use `--focus ce` for standard and chunked CE on single GPU and eligible DDP layouts, `--focus long-ce` for one full synthetic sequence on one GPU (default length 2048), or `--focus packing` for grouping and native kernels on one GPU. It measures matched random-weight training updates and checks first-step loss and gradients. CONFIRMED requires a second win with reversed run order. See the [verification guide in Traditional Chinese](../guides/verify.zh-TW.md).
 
+Use [LastKV](architecture-lab.md#lastkv) with `./kai verify cpt --focus lastkv --lastkv-chunk-size 256` to compare training speed, peak memory and evaluation KV storage separately. It checks gradients within each architecture. Loss parity across architectures is not expected.
+
 Run `./kai verify --focus gdn` for two isolated native GDN startup checks with Triton tuning and cache diagnostics. No training weights are allocated. Use `--focus packed-gdn` to compare segmented and native packed GDN training directly with layer checks and tuning diagnostics.
 
 Use `--gdn-kernels off` for a PyTorch-only GDN comparison or `--gdn-probe-seconds N` to adjust the probe budget.
@@ -45,6 +47,7 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--loop-layers N` | `8` with `--loop` | Set the fresh central width. N is a multiple of 4, at least 8, and leaves complete groups on both sides; the planner and emitted command use the same width. |
 | `--loop-lora` | Off | Requires `--loop`. Apply LoRA to DeltaNet or full attention and the MLP in every core layer on its second visit. Fresh runs also give this visit two independent RMSNorms per layer. |
 | `--loop-lora-rank R` | `8` when new | Requires `--loop-lora`. Omit to inherit the saved rank on resume or transfer. |
+| `--lastkv-chunk-size N` | off | Use LastKV with N decoder tokens per chunk. Changes attention history. Use the same N to resume or transfer. |
 | `--s0` | off | Train one zero-initialized recurrent state per Gated DeltaNet layer alongside the backbone. |
 | `--block-attnres` | off | Read earlier group updates at four-layer boundaries with a zero-initialized gate. |
 | `--esc` | off | Add the normalized input embedding before each layer’s first visit using a separate scalar initialized to zero. |
@@ -137,6 +140,7 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--ple` | Off | Enable N-gram gated injection; set reader sites with `--ple-groups`. |
 | `--loop-lora` | Off | Requires `--loop`. Apply LoRA to DeltaNet or full attention and the MLP in every core layer on its second visit. Fresh runs also give this visit two independent RMSNorms per layer. |
 | `--loop-lora-rank R` | `8` when new | Requires `--loop-lora`. Omit to inherit the saved rank on resume or transfer. |
+| `--lastkv-chunk-size N` | off | Use LastKV with N decoder tokens per chunk. Changes attention history. Use the same N to resume or transfer. |
 | `--s0` | off | Train one zero-initialized recurrent state per Gated DeltaNet layer alongside the backbone. |
 | `--block-attnres` | off | Read earlier group updates at four-layer boundaries with a zero-initialized gate. |
 | `--esc` | off | Add the normalized input embedding before each layer’s first visit using a separate scalar initialized to zero. |

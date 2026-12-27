@@ -201,7 +201,8 @@ def export_hf_checkpoint(checkpoint, output):
     signature = state.get("signature", {})
     architecture = signature.get("architecture") or {}
     if architecture.get("architecture") != "dense" or any(
-            architecture.get(key) for key in ("gated_residual", "loop_lora", "s0", "block_attnres", "esc")):
+            architecture.get(key) for key in ("gated_residual", "loop_lora", "s0", "block_attnres", "esc",
+                                              "lastkv_chunk_size")):
         raise ValueError("lm_eval HF export currently requires a stock Dense checkpoint; "
                          "use benchmark.backend=command for custom KAI architectures")
     model = qwen.load_model(signature["model"], signature.get("revision"), dtype=torch.float32,

@@ -39,14 +39,24 @@ class CachelessBackbone(nn.Module):
                 cache=None, inputs_embeds=None, use_cache=None, **kwargs):
         from transformers.modeling_outputs import BaseModelOutputWithPast, MoeModelOutputWithPast
 
-        cache = self.decode_cache(cache, kwargs.pop('past_key_values', None), use_cache)
+        legacy = kwargs.pop('past_key_values', None)
         if kwargs.pop('output_attentions', False) or kwargs.pop('output_hidden_states', False):
             raise ValueError(self.hidden_dump_error)
-        hidden, rotary, masks, positions = self.prepare_decoder(
-            input_ids, attention_mask, position_ids, inputs_embeds, cache)
-        values = self._ple_values(input_ids, None if isinstance(attention_mask, dict) else attention_mask,
-                                  positions, cache)
-        hidden = self.run_decoder(hidden, (rotary, masks, positions), kwargs, cache, values)
+        if hasattr(self, 'kai_lastkv_chunk_size'):
+            from .lastkv import run_chunks
+
+            if cache is not None or legacy is not None or use_cache:
+                from .lastkv_cache import LastKVCache
+
+                cache = self._request_cache(cache, legacy, use_cache, LastKVCache)
+            hidden = run_chunks(self, input_ids, inputs_embeds, attention_mask, position_ids, kwargs, cache)
+        else:
+            cache = self.decode_cache(cache, legacy, use_cache)
+            hidden, rotary, masks, positions = self.prepare_decoder(
+                input_ids, attention_mask, position_ids, inputs_embeds, cache)
+            values = self._ple_values(input_ids, None if isinstance(attention_mask, dict) else attention_mask,
+                                      positions, cache)
+            hidden = self.run_decoder(hidden, (rotary, masks, positions), kwargs, cache, values)
         hidden = self.norm(hidden.to(self.norm.weight.device))
         output = MoeModelOutputWithPast if self.config.model_type == 'qwen3_5_moe_text' else BaseModelOutputWithPast
         return output(last_hidden_state=hidden, cache=cache)
@@ -142,7 +152,8 @@ class LayerVisits:
     def __init__(self, backbone, state, kwargs, ple_values, embedding):
         self.backbone = backbone
         self.state = state
-        self.kwargs = kwargs
+        self.kwargs = dict(kwargs)
+        self.chunk = self.kwargs.pop('_kai_chunk', None)
         self.ple_values = ple_values
         self.contexts = {}
         self.history = None
@@ -181,9 +192,12 @@ class LayerVisits:
             kwargs = self.kwargs
             if not first_visit and index in getattr(backbone, 'loop_lora_layers', ()):
                 kwargs = dict(kwargs, kai_loop_second=True)
-            hidden = layer(hidden, position_embeddings=pos,
-                           attention_mask=attention[backbone.config.layer_types[index]],
-                           position_ids=ids, cache=cache, use_cache=cache is not None, **kwargs)
+            mask = attention[backbone.config.layer_types[index]]
+            if self.chunk is not None:
+                hidden = self.chunk.visit(layer, index, first_visit, hidden, pos, mask, ids, kwargs)
+            else:
+                hidden = layer(hidden, position_embeddings=pos, attention_mask=mask,
+                               position_ids=ids, cache=cache, use_cache=cache is not None, **kwargs)
             if read_ple:
                 hidden = backbone._ple_after(hidden, index, self.ple_values)
         return hidden

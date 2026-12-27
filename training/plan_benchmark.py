@@ -423,6 +423,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             repeats=saved_architecture.get('repeats'), experts=saved_architecture.get('experts'),
             depth=payload['config']['num_hidden_layers'],
             s0=saved_architecture.get('s0', False),
+            lastkv_chunk_size=saved_architecture.get('lastkv_chunk_size'),
             block_attnres=saved_architecture.get('block_attnres', False),
             loop_lora=saved_architecture.get('loop_lora', False),
             loop_lora_rank=saved_architecture.get('loop_lora_rank'),
@@ -433,6 +434,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             payload['architecture'], depth=payload['config']['num_hidden_layers'],
             gated_residual=payload.get('gated_residual', False), esc=payload.get('esc', False),
             s0=payload.get('s0', False),
+            lastkv_chunk_size=payload.get('lastkv_chunk_size'),
             block_attnres=payload.get('block_attnres', False),
             loop_lora_rank=payload.get('loop_lora_rank'),
             loop_lora=payload.get('loop_lora', False), loop_layers=payload.get('loop_layers'))
@@ -536,7 +538,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             model = train.create_model(args, dtype, device, hw)
         kind = payload.get('probe_kind')
         with ExitStack() as probes:
-            if (target == 'cuda' and args.packing == 'bfd' and args.gdn_kernels != 'off'
+            if (target == 'cuda' and 'lastkv_chunk_size' not in settings
+                    and args.packing == 'bfd' and args.gdn_kernels != 'off'
                     and args.varlen_gdn in (None, 'auto', 'native')):
                 from .triton_warmup import parallel_autotune
                 phase('Probing packed Gated DeltaNet forward/backward (may compile Triton)')
@@ -610,6 +613,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             high = payload.get('mtp_depth')
             depth = (mtp_config.depth_at(payload.get('seed', 42), step, payload.get('mtp_min_depth', high), high)
                      if high else None)
+            if not step and payload.get('verify_lastkv_gates'):
+                from .verify_lastkv import HistoryGradients, gate_gradients
+                history = HistoryGradients(model)
             loss, norm = train.update(model, optimizer, scaler, rows, count, 0, device,
                                       parallel=parallel, mtp_depth=depth)
             if not step and payload.get('verify'):
@@ -620,6 +626,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 else:
                     gradients = sample_gradients(model)
                 checks.update(first_loss=loss, first_grad_norm=norm, gradients=gradients)
+                if payload.get('verify_lastkv_gates'):
+                    checks['history_grad_norms'] = history.finish()
+                    checks.update(gate_gradients(model))
             if group:
                 torch.cuda.synchronize(device)
                 elapsed = max(group.numbers(round((perf_counter() - start) * 1e6), device)) / 1e6
@@ -651,6 +660,15 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             if payload.get('verify') and sys.platform == 'linux':
                 import resource
                 checks['worker_peak_rss_bytes'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+            if length := payload.get('eval_cache_tokens'):
+                from .verify_lastkv import measure_cache
+
+                # Freeze training timings and peaks before the evaluation pass.
+                phase('Measuring persistent evaluation KV', completed=WARMUP + samples)
+                try:
+                    checks['eval_cache'] = measure_cache(model, device, length)
+                except torch.OutOfMemoryError:
+                    checks['eval_cache_error'] = 'Out of memory during evaluation'
             phase('Collecting trial results', completed=WARMUP + samples)
             if hit:
                 times, peaks = hit['step_seconds'], hit['measured_peak_bytes']

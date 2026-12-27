@@ -99,6 +99,7 @@ def model_budget(args, torch):
     settings = architecture_settings(args.architecture, depth=config.num_hidden_layers,
                                      block_attnres=getattr(args, 'block_attnres', False),
                                      s0=getattr(args, 's0', False),
+                                     lastkv_chunk_size=getattr(args, 'lastkv_chunk_size', None),
                                      esc=getattr(args, 'esc', False), gated_residual=getattr(args, 'gated_residual', False),
                                      loop_lora=getattr(args, 'loop_lora', False),
                                      loop_lora_rank=getattr(args, 'loop_lora_rank', None),

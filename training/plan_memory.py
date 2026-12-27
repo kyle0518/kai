@@ -38,6 +38,10 @@ class Shape:
     block_attnres: bool = False
     loop_rmsnorm_parameters: int = 0
     s0_layers: tuple = ()
+    lastkv_chunk_size: int | None = None
+    kv_heads: int = 0
+    conv_kernel: int = 4
+    delta_key_heads: int = 0
 
     @classmethod
     def from_model(cls, model, config):
@@ -77,7 +81,10 @@ class Shape:
                    getattr(decoder, 'loop_lora_rank', 0), lora_params, workspace,
                    hasattr(decoder, 'kai_block_attnres'), norm_params,
                    tuple(i for i, layer in enumerate(decoder.layers)
-                         if hasattr(getattr(layer, 'linear_attn', None), 'kai_s0')))
+                         if hasattr(getattr(layer, 'linear_attn', None), 'kai_s0')),
+                   getattr(decoder, 'kai_lastkv_chunk_size', None),
+                   getattr(config, 'num_key_value_heads', 0), getattr(config, 'linear_conv_kernel_dim', 4),
+                   getattr(config, 'linear_num_key_heads', 0))
 
 
 def fsdp_state(shapes, count, optimizer='adamw', *, muon_masks=None, optimizer_methods=None,
@@ -198,33 +205,55 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
     # Budget for the math SDPA fallback (padded masks or different CUDA kernels),
     # and the non-fused PyTorch Gated DeltaNet with 64-token chunks, even if a
     # machine's optional fused kernels would reduce memory.
-    mha = 3 * 4 * tokens_squared * shape.attention_heads
-    # Each padded row rounds up independently to a 64-token GDN chunk.
     rows = padded_rows or batch_size
-    chunks = (n + 63 * rows) // 64
     dk, dv = shape.delta_key_dim, shape.delta_value_dim
-    delta = (4 * chunks * shape.delta_heads
-             * (dk * dv + 8 * 64**2 + 4 * 64 * (3 * dk + dv)))
-    # Retained activation/casts inside one rematerialized decoder block: norms,
-    # projections, FFN gate/up/product, attention and their backward workspaces.
-    base_layer = 4 * n * (6 * shape.hidden + 4 * shape.intermediate)
+    size = shape.lastkv_chunk_size or max_length
+    width = min(size, max_length)
+    seams = (max_length - 1) // size
+    rectangle = n * width
+    base_per_token = 4 * (6 * shape.hidden + 4 * shape.intermediate)
     if shape.gated_residual:
-        # Two sublayer writebacks; checkpointing replays only one physical
-        # layer at a time. Budget FP32 casts, scores, scales and backward saves.
-        base_layer += 12 * 4 * hidden
-    layer_work = tuple(base_layer + (
-        mha + 6 * precision * n * shape.attention_heads * shape.attention_head_dim
-        if kind == 'full_attention' else delta
-    ) + (precision * params if precision < 4 and mode != 'fsdp2' else 0)
-                       for kind, params in zip(shape.layer_types, shape.layer_elements, strict=True))
+        base_per_token += 12 * 4 * shape.hidden
+    delta_per_tile = 4 * shape.delta_heads * (dk * dv + 8 * 64**2 + 4 * 64 * (3 * dk + dv))
+    score_bytes = 3 * 4 * shape.attention_heads
+    qkv_bytes = precision * shape.attention_heads * shape.attention_head_dim
+
+    def workspace(tokens, area, tiles, kv_tokens):
+        # A replay sees only one chunk of queries, but potentially the entire
+        # prefix of K/V. Account for GQA expansion on the math SDPA path.
+        attn = score_bytes * area + qkv_bytes * (4 * tokens + 2 * kv_tokens)
+        return tuple(base_per_token * tokens + (attn if kind == 'full_attention' else tiles * delta_per_tile)
+                     + (precision * params if precision < 4 and mode != 'fsdp2' else 0)
+                     for kind, params in zip(shape.layer_types, shape.layer_elements, strict=True))
+
+    active = batch_size * width
+    layer_work = workspace(active, rectangle, (active + 63 * rows) // 64, n)
+    retained = layer_work
+    if seams and activation_checkpointing in ('alternate', 'off'):
+        # Uncheckpointed layers retain every chunk's concatenated prefix.
+        # Sum C + 2C + ... + (chunks - 1)C + T, including a partial tail.
+        kv_tokens = n + batch_size * size * seams * (seams + 1) // 2
+        tiles = (n + 63 * (rows + batch_size * seams)) // 64
+        retained = workspace(n, tokens_squared, tiles, kv_tokens)
 
     def stage(part, start, end, state):
         static, largest_update = state
         groups = tuple(g for g in shape.checkpoint_groups if start <= g[0] < end)
-        stash = boundary * len(groups) + 4 * tokens_squared  # causal mask
+        stash = boundary * len(groups) + 4 * rectangle  # causal mask
+        if seams:
+            # Differentiable state at every seam. Never divide all training
+            # activations by layer count as one might for a decoding KV cache.
+            full = sum(shape.layer_types[g[0]] == 'full_attention' for g in groups)
+            archived = full + int(full > 0 and end < len(shape.layer_types))
+            stash += 2 * 4 * n * shape.kv_heads * shape.attention_head_dim * archived
+            channels = 2 * (shape.delta_key_heads or shape.delta_heads) * dk + shape.delta_heads * dv
+            state = shape.delta_heads * dk * dv + (shape.conv_kernel - 1) * channels
+            stash += 4 * batch_size * seams * state * (len(groups) - full)
+            if part == 0:
+                stash += 4 * hidden  # concatenated decoder output
         if activation_checkpointing in ('alternate', 'off'):
             # Live non-checkpointed layers keep their forward saves across the decoder.
-            stash += sum(layer_work[g[0]] for g in groups if activation_checkpointing == 'off' or g[0] % 2)
+            stash += sum(retained[g[0]] for g in groups if activation_checkpointing == 'off' or g[0] % 2)
         elif activation_checkpointing == 'offload':
             # Only the residual input to each checkpoint moves to the host.
             # Leave one in transit and one being restored. Bound by the rank budget.
@@ -266,7 +295,7 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
                 # MTP keeps a hidden boundary per hop but recomputes one
                 # full-attention draft block and one vocabulary chunk at a time.
                 stash += (mtp_depth + 1) * boundary
-                work = max(work, base_layer + mha + head_backward)
+                work = max(work, base_per_token * n + score_bytes * tokens_squared + head_backward)
         backward = static + stash + work
         if mode == 'split' and mp_pipeline:
             # At most one active decoder kernel per stage for N-way MP.

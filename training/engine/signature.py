@@ -62,7 +62,8 @@ def record_features(signature, args, model, hardware, *, device, batching_policy
     if getattr(model, '_kai_mp_pipeline', None) is not None:
         signature['mp_pipeline'] = hardware['mp_pipeline']
         record(mp_pipeline)
-        if settings['architecture'] == 'dualloop' or len(hardware['partitions']) > 2:
+        if 'lastkv_chunk_size' not in settings and (
+                settings['architecture'] == 'dualloop' or len(hardware['partitions']) > 2):
             from .. import mp_dual
 
             record(mp_dual)
@@ -141,6 +142,11 @@ def record_features(signature, args, model, hardware, *, device, batching_policy
 
     signature['architecture'] = settings
     record(architecture, architecture_config, forward)
+    if settings.get('lastkv_chunk_size'):
+        from kai_model import lastkv, varlen
+        from .. import model_flags
+
+        record(lastkv, varlen, model_flags)
     if settings.get('loop_lora'):
         from kai_model import loop_lora
 

@@ -32,6 +32,7 @@ KAI 以[官方 Qwen3.5](https://huggingface.co/collections/Qwen/qwen35) 的文�
 | Dense | 原版 Qwen3.5 文字解碼器，更新所有參數。 | 不加 `--loop` |
 | Loop | 中間兩個可變長度核心各跑兩輪（預設共 8 層），兩個寫回閘門以零起步。 | `--loop`；可加 `--loop-layers N` |
 | S₀ | 每個 Gated DeltaNet 層各有一份可訓練的初始記憶，從零開始，與主幹一起更新。 | `--s0` |
+| LastKV | Full Attention 共用最後一層的歷史 KV，最近一個完整區塊保留各層的混合閘門。 | `--lastkv-chunk-size N` |
 | Block AttnRes | 每四層讀取前面各組的更新，以零初始化閘門加回殘差。 | `--block-attnres` |
 | ESC | 各層首次執行前，用獨立的零初始化係數加回正規化後的輸入 embedding。 | `--esc` |
 | Gated Residual | Attention／DeltaNet 與 MLP 的殘差增加閘門，初始化不改變原輸出。 | `--gated-residual` |
@@ -39,6 +40,16 @@ KAI 以[官方 Qwen3.5](https://huggingface.co/collections/Qwen/qwen35) 的文�
 | 遞迴 MTP | 用原本的共享模組預測後面的 token；預設每次 optimizer 更新從 1–2 步抽一次。 | `--mtp`；可加 `--mtp-min-depth 2 --mtp-max-depth 3` |
 
 基礎架構只有 Dense 和 Loop。其餘是獨立開關，先比較單項，再根據結果測組合。如果補上正確前文就能解題，先修資料或檢索，不必先加模型深度。
+
+## LastKV
+
+`--lastkv-chunk-size 256` 會把每份樣本切成每塊 256 個解碼器輸入 token。這個選項預設關閉，會改變模型讀取前文的方式。Plan 只在明確指定後估算和測量這個架構。新訓練、續訓和 CPT 轉 SFT 都要傳入相同的區塊大小。
+
+KAI 採用 [LastKV 作者的 reusekv 方法](https://zefancai.com/en/blog/lastkv/)。目前區塊照常做各層的因果注意力。上一個完整區塊會混合本層與最後一層的 KV，每層每個 KV 頭有一個可訓練閘門，兩者初始各占一半。更早的區塊只讀最後一層已套用 RoPE 的 K 和對應的 V。Gated DeltaNet 的卷積尾端和遞迴狀態依執行順序分開保存，梯度會穿過區塊邊界。不同樣本的歷史彼此隔離。打包資料會分段執行，請勿強制使用原生 VarLen 核心。
+
+以單卡、每層 KV 大小相同、剛好填滿區塊為例，令 F 為 Full Attention 的執行次數、T 為總長度、C 為區塊大小。推論快取從 `F × T` 降至 `T + (F − 1) × C` 份 KV。正在填的區塊另有各層的局部 KV。此式不含 GDN、權重、跨卡副本和訓練反向傳播所需的中間張量。長上下文仍需讀取所有歷史位置。
+
+先用[限時驗證](../guides/verify.zh-TW.md#lastkv)量測成本，再用相同訓練資料、token 數和驗證集比較長文後段的 loss 及跨區塊檢索能力。現有快取適用於 KAI 的 PyTorch 評估，尚未支援推測解碼回退、原生 ARM 引擎或標準 GGUF 匯出。
 
 ## S0
 

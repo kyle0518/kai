@@ -52,11 +52,13 @@ def configure(model, args, hardware):
     if requested is False:
         hardware['mp_pipeline'] = 'off'
         return
-    window = min(len(cards), getattr(args, 'gradient_accumulation', 2))
+    lastkv = hasattr(model.model, 'kai_lastkv_chunk_size')
+    window = 2 if lastkv else min(len(cards), getattr(args, 'gradient_accumulation', 2))
     peaks = estimate(Shape.from_model(model, model.config), standard, mode='split', cut=cut,
                      batch_size=args.batch_size, max_length=args.max_length,
                      mixed_precision=hardware['mixed_precision'], mp_pipeline=True, pipeline_window=window,
                      activation_checkpointing=hardware.get('activation_checkpointing', 'full'),
+                     tiled_fused=args.stage == 'cpt',
                      linear_ce=getattr(model, '_kai_linear_ce', None))
     too_tight = [(i, p.required, part['free_bytes']) for i, (p, part) in enumerate(zip(peaks, cards, strict=True))
                  if p.required > part['free_bytes']]
@@ -67,7 +69,11 @@ def configure(model, args, hardware):
                                f'{free/GIB:.2f} GiB was free. Use --no-mp-pipeline or run plan again.')
         hardware['mp_pipeline'] = 'off (insufficient headroom)'
         return
-    if len(cards) > 2:
+    if lastkv:
+        # A chunk's last stage feeds the next chunk's first stage. Keep the
+        # entire decoder graph in one slot instead of detaching stage outputs.
+        pipeline, version = Pipeline(torch, len(cards)), 'lastkv-two-slot-v1'
+    elif len(cards) > 2:
         from . import mp_dual
 
         pipeline, version = mp_dual.Pipeline(torch, cuts, window), mp_dual.MULTI_VERSION
@@ -128,9 +134,9 @@ def schedule(groups, stage, finish):
 
 
 class Pipeline:
-    def __init__(self, torch):
+    def __init__(self, torch, count=2):
         self.torch = torch
-        self.devices = (torch.device('cuda:0'), torch.device('cuda:1'))
+        self.devices = tuple(torch.device(f'cuda:{i}') for i in range(count))
         self.decoder = tuple(tuple(torch.cuda.Stream(device=d) for d in self.devices) for _ in range(2))
         self.head = torch.cuda.Stream(device=self.devices[0])
 
@@ -159,10 +165,10 @@ class Pipeline:
         def finish(slot, flight):
             nonlocal total
             decoded, lengths = flight
-            stream0, stream1 = self.decoder[slot]
+            streams = self.decoder[slot]
             # The last norm is colocated with the tied projection on cuda:0.
             # GPU-to-GPU copies already order their source/destination streams.
-            self.head.wait_stream(stream0)
+            self.head.wait_stream(streams[0])
             with torch.cuda.stream(self.head):
                 for tensor in decoded:
                     tensor.record_stream(self.head)
@@ -170,8 +176,8 @@ class Pipeline:
                 scaler.scale(ce).backward()
                 # Before another head/backward starts, join the decoder's
                 # backward streams. This also orders tied-parameter gradients.
-                self.head.wait_stream(stream0)
-                self.head.wait_stream(stream1)
+                for stream in streams:
+                    self.head.wait_stream(stream)
                 total = total + ce.detach()
 
         try:

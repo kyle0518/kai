@@ -125,7 +125,7 @@ def load_evaluation_model(state, device):
     model.config.use_cache = False
     model._kai_no_cache = (ple_index is not None or architecture.get("architecture") in RECURRENT
                            or any(architecture.get(key) for key in
-                                  ("gated_residual", "s0", "esc", "block_attnres", "loop_lora")))
+                                  ("gated_residual", "s0", "esc", "block_attnres", "loop_lora", "lastkv_chunk_size")))
     model._kai_full = True
     if quantized:
         from . import qat

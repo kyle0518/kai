@@ -97,6 +97,7 @@ def _packed(model, args, dtype, device, hardware, group, saved, doctor):
             raise ValueError('Native varlen requires --packing bfd or padding-free validation')
         return
     prior = (saved or {}).get('packed_execution', {})
+    lastkv = hasattr(getattr(model, 'model', None), 'kai_lastkv_chunk_size')
     layers = [m for m in model.modules() if getattr(m, '_kai_varlen_attached', False)]
     output = {}
     for kind, tag in [('attention', 'attention'), ('gdn', 'linear')]:
@@ -104,6 +105,10 @@ def _packed(model, args, dtype, device, hardware, group, saved, doctor):
         if mode is None and prior:
             mode = ('native' if prior.get('full_attention' if kind == 'attention' else 'gated_delta_net')
                     in ('flash-attention-varlen', 'native-varlen') else 'segmented')
+        if lastkv:
+            if mode == 'native':
+                raise ValueError('LastKV requires segmented packed samples')
+            mode = 'segmented'
         if kind == 'gdn' and getattr(args, 'gdn_kernels', None) == 'off':
             if mode == 'native':
                 raise ValueError('Saved or required native GDN conflicts with --gdn-kernels off')
@@ -115,7 +120,8 @@ def _packed(model, args, dtype, device, hardware, group, saved, doctor):
         error = None
         try:
             if mode == 'segmented':
-                reports.append((False, 'segmented path selected by policy'))
+                reports.append((False, 'independent LastKV history per sample' if lastkv
+                                else 'segmented path selected by policy'))
             else:
                 for module in modules:
                     param = next(module.parameters(), None)

@@ -176,6 +176,7 @@ def resolve_architecture(args, depth):
         settings['architecture'], layers=layers, repeats=settings.get('repeats'),
         experts=settings.get('experts'), gated_residual=settings.get('gated_residual', False),
         s0=settings.get('s0', False), block_attnres=settings.get('block_attnres', False),
+        lastkv_chunk_size=settings.get('lastkv_chunk_size'),
         esc=settings.get('esc', False), loop_lora=settings.get('loop_lora', False),
         loop_lora_version=stored_lora_version(settings),
         loop_lora_rank=settings.get('loop_lora_rank'), depth=depth, loop_layers=width)
@@ -237,7 +238,8 @@ def create(args, dtype, device, hardware):
     if count > 1 and not isinstance(model.model, CachelessBackbone):
         model.model = CachelessBackbone(model.model)
     model.config.use_cache = False
-    model._kai_no_cache = count > 1 or ple_index is not None or settings['architecture'] in RECURRENT
+    model._kai_no_cache = (count > 1 or ple_index is not None or settings['architecture'] in RECURRENT
+                           or 'lastkv_chunk_size' in settings)
     model._kai_full = True
     model._kai_muon_compute_dtype = muon_compute_dtype
     model._kai_amp = dtype if device.type == 'cuda' and dtype != torch.float32 else None
@@ -269,6 +271,10 @@ def create(args, dtype, device, hardware):
                     physical_layers=len(model.model.layers),
                     logical_layers=len(getattr(model.model, 'schedule', model.model.layers)),
                     parameter_and_optimizer_bytes=sum(pair[0] for pair in memory))
+    if 'lastkv_chunk_size' in settings:
+        hardware.update(lastkv_chunk_size=settings['lastkv_chunk_size'],
+                        lastkv_gate_parameters=sum(p.numel() for name, p in weights(model).items()
+                                                   if name.endswith('.kai_lastkv_gate')))
     if settings.get('loop_lora'):
         from kai_model.loop_lora import norm_sources, parameter_names
 
@@ -403,12 +409,15 @@ def inspect(folder, stage, model, revision, tokenizer, snapshots):
     if (arch['architecture'] not in ('dense', *RECURRENT) or
             architecture_settings(arch['architecture'], arch['layers'], arch['repeats'], arch['experts'],
                                   s0=arch.get('s0', False),
+                                  lastkv_chunk_size=arch.get('lastkv_chunk_size'),
                                   block_attnres=arch.get('block_attnres', False),
                                   loop_lora=arch.get('loop_lora', False),
                                   loop_lora_rank=arch.get('loop_lora_rank'),
                                   loop_lora_version=stored_lora_version(arch),
                                   gated_residual=arch.get('gated_residual', False), esc=arch.get('esc', False)) != arch):
         raise ValueError('Invalid full run architecture: choose Dense or Loop')
+    if arch.get('lastkv_chunk_size') and stage not in ('cpt', 'sft', 'eval'):
+        raise ValueError('LastKV supports full CPT/SFT and PyTorch evaluation only')
     if arch.get('s0') and stage not in ('cpt', 'sft', 'eval'):
         raise ValueError('S0 supports full CPT/SFT and PyTorch evaluation only')
     if arch.get('block_attnres') and stage not in ('cpt', 'sft', 'eval'):
@@ -603,6 +612,8 @@ def resolve(args, tokenizer, snapshots):
         return None
     parent = inspect(args.init_full, args.stage, args.model, args.revision, tokenizer, snapshots)
     prior, target = parent['architecture'], args.architecture_config
+    if prior.get('lastkv_chunk_size') != target.get('lastkv_chunk_size'):
+        raise ValueError('Stage transfer requires the same --lastkv-chunk-size as the previous full run')
     if prior['architecture'] == target['architecture'] and prior['architecture'] in RECURRENT:
         # Gates are tied to core boundaries even though their tensor shapes do
         # not change. Inherit the exact saved interval when width is omitted;
@@ -622,6 +633,7 @@ def resolve(args, tokenizer, snapshots):
             prior['architecture'], layers=prior['layers'], repeats=prior['repeats'],
             loop_lora=target.get('loop_lora', False), loop_lora_rank=rank, loop_lora_version=version,
             s0=target.get('s0', False), block_attnres=target.get('block_attnres', False),
+            lastkv_chunk_size=target.get('lastkv_chunk_size'),
             experts=prior['experts'], gated_residual=target.get('gated_residual', False), esc=target.get('esc', False),
             depth=getattr(args, '_kai_depth', None))
         args._kai_architecture_resolved = True

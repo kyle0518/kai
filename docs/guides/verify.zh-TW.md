@@ -24,6 +24,26 @@
 
 `doctor` 負責環境與核心檢查，`verify` 做跨配置數值對照，`plan` 負責測速與顯存選型。換硬體、精度、套件版本或執行路徑後，重跑受影響的測試即可。
 
+## LastKV
+
+```bash
+./.venv/bin/python kai verify cpt --focus lastkv --model Qwen/Qwen3.5-0.8B \
+  --optimizer mix --max-length 1024 --lastkv-chunk-size 256 --repeats 3 --budget-seconds 300
+```
+
+單卡各測一次原架構和 [LastKV](../reference/architecture-lab.zh-TW.md#lastkv)，使用相同的合成序列、全層啟用重算與分塊 CE。每組先暖機一次，再計時三次更新。`--lastkv-chunk-size` 控制歷史區塊，`--chunk-size` 控制 CE 分塊，兩者獨立。請讓 `--max-length - 1` 大於兩個歷史區塊，才能測到更早的共用歷史。
+
+- `First boundary gradients` 會檢查第一個區塊傳往後續區塊的 KV 和 GDN 狀態是否收到梯度，另檢查每層混合閘門。兩種架構的 loss 和梯度可以不同。
+- `LastKV vs dense` 顯示訓練吞吐量和訓練峰值顯存的差異。只有工作量、CE、裝置和 GDN 後端一致且兩組都完成才會比較。
+- `Eval Full Attention KV saved` 單獨量測推論時，最後一個完整區塊邊界上的 KV 儲存量。它不含 GDN、權重和訓練中間張量。若推論沒有完成，請看 `Eval cache unavailable`。
+
+要進一步比較 LastKV 在同一架構下的執行方式，可保留 `--lastkv-chunk-size 256 --max-length 1024`，將焦點改為 `--focus mp` 或 `--focus fsdp2`。要為實際資料選擇執行方式，可用下列命令。
+
+```bash
+./.venv/bin/python kai plan cpt --model Qwen/Qwen3.5-0.8B --data data/cpt \
+  --optimizer mix --max-length 1024 --lastkv-chunk-size 256 --budget-seconds 360
+```
+
 ## 比較 torch.compile
 
 ```bash
