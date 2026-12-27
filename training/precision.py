@@ -104,9 +104,15 @@ def runtime(torch, args, device, hardware, *, group=None):
         hardware.update(mixed_precision=mode, tf32={'matmul': False, 'convolution': False})
         return torch.bfloat16 if mode == 'bf16' else torch.float32
     if getattr(args, 'split_model', False):
-        if torch.cuda.device_count() < 2:
-            raise ValueError('--split-model requires at least two visible CUDA GPUs.')
-        caps = merge([capable(torch, i) for i in (0, 1)])
+        from . import full, qwen
+        size = getattr(args, 'mp_size', None)
+        if size is None and getattr(args, 'parallelism', None) in ('mp', 'mp-pipeline'):
+            depth = qwen.model_depth(args.model, args.revision)
+            settings = getattr(args, 'architecture_config', {})
+            width = len(settings.get('layers', ())) if settings.get('architecture') == 'dualloop' else 0
+            size = min(torch.cuda.device_count(), depth - max(0, width - 2))
+        args.mp_size = full.placement_count(device, True, mp_size=size)
+        caps = merge([capable(torch, i) for i in range(args.mp_size)])
     else:
         local = capable(torch, device.index if device.index is not None else torch.cuda.current_device())
         caps = merge([Capabilities.from_bits(bits) for bits in group.numbers(local.bits(), device)]) if group else local

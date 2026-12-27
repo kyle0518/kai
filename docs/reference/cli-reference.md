@@ -19,7 +19,15 @@ Use `./kai verify --focus compile` to compare eager training and Inductor on one
 
 For CPT, SFT and QAT, `train` accepts `--compile off|mlp|block` on CPU and CUDA. The default is off. Reapply the flag on resume to keep compiling. Module names and checkpoint weights are portable between modes. Floating-point rounding can differ.
 
-With `plan --goal throughput`, the default `--compile auto` tests both scopes on the winning layout when training duration can be estimated from prepared data or `--max-steps`. Set `off` to skip or name one scope to restrict the comparison. The three fresh workers share one additional layout budget. A recommendation requires matching loss and gradients, VRAM headroom, consistent speed gains and enough training to recover extra warmup time. ETA reports steady training time separately.
+With `plan --goal throughput`, the default `--compile auto` tests both scopes on the winning layout when prepared data or `--max-steps` supplies a training duration. Recompute, prefetch and compilation trials share one additional layout budget. Recommendations require VRAM headroom, consistent speed gains and enough training to recover warmup costs.
+
+### Command roles and memory options
+
+- `doctor` checks devices, packages and kernel availability. Use `doctor --check-ce` to check CE numerics.
+- `verify --focus execution` compares recomputation, prefetch and CPU offload. `verify --focus mp` compares serial and pipelined MP at identical cuts. Recheck affected paths after hardware, precision, kernel or code changes.
+- `plan` times training updates, checks per-device memory and estimates warmup payback. Runtime kernel probes and nonfinite guards remain active. Cross-configuration loss and sampled gradient comparisons belong to `verify`.
+- `train` defaults to `--activation-checkpointing full`. Use `alternate` for every other layer, `off` to disable decoder recomputation, or `offload` to save checkpoint inputs on CPU. `--activation-offload-mib` defaults to 1024 MiB of live offloaded data per process. `--h2d-prefetch on` stages the next microbatch on a CUDA stream. MP pipelines manage their own input transfers. Repeat these options on resume to retain them.
+- Throughput planning with prepared data tries feasible recomputation policies and tests prefetch for multiple microbatches. Automatic CPU offload is a fallback for tight single-GPU, DDP or FSDP2 placements. Pin the options above to restrict the search.
 
 <a id="plan"></a>
 ## Plan: `./kai plan`
@@ -46,7 +54,7 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--optimizer-config JSON` | Built-in config | With `--optimizer mix`, set the optimizer, weight decay and learning rates per group. |
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | Use native BF16 when available. Otherwise prefer FP32; CPT can fall back to FP16 with a warning if needed to fit. For SFT, FP16 is opt-in. |
 | `--tf32 {auto,on,off}` | `auto` | Independently allow TF32 for eligible FP32 CUDA operations when the selected GPUs support it. |
-| `--goal {fit,throughput}` | `fit` | `fit` favors fewer GPUs. `throughput` checks VRAM for each CE and layout combination, then compares aggregate supervised tokens/s on eligible single GPU, DDP, serial MP, pipelined MP and FSDP2 runs at the same precision. |
+| `--goal {auto,fit,throughput}` | `auto` | Use throughput with prepared data and benchmarking enabled, otherwise fit. `fit` favors fewer GPUs. `throughput` checks VRAM for each CE and layout combination, then compares aggregate supervised tokens/s on eligible single GPU, DDP, serial MP, pipelined MP and FSDP2 runs at the same precision. |
 | `--parallelism MODE` | Unset (automatic) | Only consider `ddp`, `fsdp2`, `mp`, or `mp-pipeline` when explicitly chosen. |
 | `--max-length N` | Start at `2048` tokens | Try shorter windows only if no length was specified. |
 | `--loss-backend` / `--logit-chunk-size` | `auto` | `throughput` compares standard and chunked CE. Pin a backend or a chunk size to narrow the search. |
@@ -137,7 +145,7 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--mtp-depth N` | Unset | Fix the depth instead of sampling. Do not combine with the bounds. |
 | `--mtp-weight` | `0.3` when MTP is on | `--mtp --mtp-weight 0.1` reduces the auxiliary loss weight. |
 | `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | Unset (one device) | Choose replicated DDP, sharded FSDP2, serial MP, or pipelined MP. See [multi-GPU options](../guides/multi-gpu.md). |
-| `--nproc N` | 2 with DDP/FSDP2 | Set local worker count for DDP or FSDP2. MP uses one process on two GPUs. |
+| `--nproc N` | 2 with DDP/FSDP2 | Set local worker count for DDP or FSDP2. MP uses one process with at least two GPUs. Limit the width with `--mp-size N`. |
 | `--hf-repo` | `HF_CHECKPOINT_REPO` if set; otherwise no uploads | `--hf-repo OWNER/PRIVATE_MODEL_REPO` enables the final backup and overrides the shell setting. |
 | `--wandb-project PROJECT` | `WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project kai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
 | `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `HF_CHECKPOINT_REPO` or `--hf-repo`. See [timed runs](../guides/time-limits.md). |

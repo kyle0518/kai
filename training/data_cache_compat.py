@@ -1134,11 +1134,64 @@ def before_execution(previous, current):
     return dict(current, source_sha256=prior)
 
 
+# Keep historical execution fingerprints intact. A migration removes only
+# the exact helpers introduced with the new placement and memory policies.
+NWAY_MP = {
+    'train.py': ('e50bcb6e7f40205b17272b6f9861e94a5fbb6b073041e0fe4c6c0d4f9cb84cba',
+                 '5fc5e771d7ce8e97822b564f5bf6becb367cd198960ee9c197a73ed0229e029f'),
+    'full.py': ('212345fd29f75ac3400b5c046fd25a566933c5e369ec975d3671ad8c3a7997bd',
+                '5dc2b967d9625a59fd198a241540c5ca4862fc182edb40ded5982adf2eaba133'),
+    'precision.py': ('503d6c3bcef0bbd8ad1f531d64a76d5abb4303b8a83ccc652172170def344c33',
+                     '8c3d9e11a93deb1ecc3aa5ee40d8d622b03eda41c83ed95737f62970db5eed03'),
+    'distributed.py': ('91266c10453767910d603c88729621f79666af8757376c5ddcf1543d5ea3f4f1',
+                       '0cb7b51085fff65d9e037f73a3268db9d6d6dd280f4ee70481d8d36eb018e7fc'),
+    'execution.py': ('027dd92439adb5e04c72bd52f7803ff37cae8c036f0bb1ab41f6a19058f445fb',
+                     'ac736c7486625edde2d965a68b4464642d555f3c50f5c833cf649ef6f81f8db6'),
+    'mp_pipeline.py': ('e858d1825bba7ce44a8af087185f34fec5dc4ca4a0146a2e80af2228f7e32baa',
+                       'dd032a69955975f0aaf4e4f5faf41cadd31343b6b2ea5628b9f8c92042a3676b'),
+    'mp_dual.py': ('188ad6086dc8a9659ad4613d1e08330086398ffd9dec5bdefaefcb182183808c',
+                   '3207ef1ebf31275f563612d5601f815eeb8c8f0828df2603095d25126a233e1e'),
+    'engine/devices.py': ('c9825ee059dc8c9a70e34cb5ac21adbe33259a7b18e8ab7f3868bb73c637d446',
+                          '71a2adcfe06e7e4ae27f3f87b488e752cc2cbc2d5544a5856301186d32cc5d81'),
+    'engine/signature.py': ('6c010546b9fe3fc19af7d8155226b66845a2f7200da78637e0a0b93d988bfd28',
+                            'f4bc03e50c3d1a6946337ebdaff67bbbe284bf4ec330e8ff8cd0759afcedf948'),
+}
+NWAY_HELPERS = {
+    'activations.py': 'd7b57d509bd41eceb81c7c967ecc4649d4c328d7df40b7e03504c0c8c575d62b',
+    'mp_layout.py': '6ab36e49e29ff84fd9d85fd0f0a331cd6fb8f613f5256bf903376af388bb342d',
+}
+
+
+def before_nway_mp(current):
+    from .mp_layout import LEGACY, VERSION
+
+    if current.get('placement') == VERSION or current.get('stage') not in ('cpt', 'sft', 'qat', 'rl'):
+        return None
+    old = _before_source_change(current, NWAY_MP)
+    if old is None:
+        return None
+    sources = old['source_sha256']
+    if any(sources.get(name) != ENGINE_SPLIT[name] for name in ('engine/signature.py', 'engine/devices.py')):
+        return None
+    helpers = set() if current['stage'] == 'rl' else {'activations.py'}
+    if current.get('placement') == LEGACY and current['stage'] != 'rl':
+        helpers.add('mp_layout.py')
+    if sources.keys() & NWAY_HELPERS.keys() != helpers:
+        return None
+    for name in helpers:
+        if sources.pop(name) != NWAY_HELPERS[name]:
+            return None
+    return old
+
+
 def pre_cpt_tokens_match(previous, current):
     from .data_cache import resume_matches
 
     if not isinstance(previous, dict):
         return False
+    if current.get('source_sha256', {}).get('train.py') == NWAY_MP['train.py'][1]:
+        prior = before_nway_mp(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if current.get('source_sha256', {}).get('train.py') == ENGINE_SPLIT['train.py']:
         prior_execution = _before_source_change(current, COMPILE_EXECUTION, anchor='execution.py')
         if prior_execution is not None:

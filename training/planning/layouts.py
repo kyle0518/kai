@@ -9,7 +9,7 @@ from ..arguments import LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS
 MODES = {
     'single': 'Single GPU',
     'ddp': 'DDP (full replica per GPU)',
-    'split': 'Two-GPU layer split',
+    'split': 'Layer split',
     'fsdp2': 'FSDP2 (sharded weights, gradients and optimizer)',
 }
 
@@ -25,6 +25,9 @@ class Layout:
     muon_compute_dtype: str | None = None
     linear_ce: dict | None = field(default=None, hash=False)
     batches: Batches | None = None
+    cuts: tuple = ()
+    activation_checkpointing: str = 'full'
+    activation_options: tuple = ()
 
     @property
     def replicas(self):
@@ -54,6 +57,7 @@ def layout_report(layout):
     return dict(mode=layout.mode, parallelism=LAYOUT_PARALLELISMS.get((layout.mode, layout.mp_pipeline)),
                 **({'muon_compute_dtype': muon_dtype} if muon_dtype else {}),
                 selected_gpus=[g.index for g in layout.cards],
+                **(dict(mp_size=len(layout.cards), mp_cuts=list(layout.cuts)) if layout.mode == 'split' else {}),
                 mixed_precision=layout.mixed_precision, tf32=layout.tf32, mp_pipeline=layout.mp_pipeline,
                 floor_bytes=[p.floor for p in layout.peaks], backward_bytes=[p.backward for p in layout.peaks],
                 estimated_peak_bytes=[p.estimated for p in layout.peaks], required_bytes=[p.required for p in layout.peaks],

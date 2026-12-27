@@ -44,6 +44,8 @@ def record_features(signature, args, model, hardware, *, device, batching_policy
 
     from .. import prefetch
     record(update_stream, prefetch)
+    from .. import activations
+    record(activations)
     if batching_policy is not None:
         from .. import plan_storage, token_batching as batching_module, variable
 
@@ -54,10 +56,13 @@ def record_features(signature, args, model, hardware, *, device, batching_policy
 
             record(varlen)
             signature['packed_execution'] = varlen.describe(model)
+    if getattr(args, 'split_model', False):
+        from .. import mp_layout
+        record(mp_layout)
     if getattr(model, '_kai_mp_pipeline', None) is not None:
         signature['mp_pipeline'] = hardware['mp_pipeline']
         record(mp_pipeline)
-        if settings['architecture'] == 'dualloop':
+        if settings['architecture'] == 'dualloop' or len(hardware['partitions']) > 2:
             from .. import mp_dual
 
             record(mp_dual)

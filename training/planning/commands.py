@@ -117,6 +117,10 @@ def command(args, revision, layout, count, original_visibility):
     mode = LAYOUT_PARALLELISMS.get((layout.mode, layout.mp_pipeline))
     if mode:
         flags.extend(('--parallelism', mode))
+    if layout.mode == 'split':
+        flags.extend(('--mp-size', str(len(indices))))
+        if layout.cuts:
+            flags.extend(('--mp-cuts', ','.join(map(str, layout.cuts))))
     if layout.mode in ('ddp', 'fsdp2'):
         flags.extend(('--nproc', str(len(indices))))
     return ('CUDA_VISIBLE_DEVICES=' + shlex.quote(visible) + ' ' if visible is not None else '') + shlex.join(flags)

@@ -99,13 +99,21 @@ def matched_rows(args, profiles, prepared, trial_units, minimum):
 
 
 def placement(layout):
-    return layout.mode, layout.mp_pipeline, layout.replicas
+    return layout.mode, layout.mp_pipeline, len(layout.cards) if layout.mode == 'split' else layout.replicas
 
 
 def screen(profiles):
     """One fitting size per CE family and placement for the baseline."""
     if not any(p.batches for p in profiles):
-        return profiles, []
+        if len(profiles) <= 24:
+            return profiles, []
+        # Keep every viable device count. For a large search, time only
+        # the largest fitting chunk at each placement alongside other CE families.
+        families = {}
+        for layout in profiles:
+            key = placement(layout), (layout.linear_ce or {}).get('backend')
+            families.setdefault(key, layout)
+        return list(families.values()), []
     first, later, seen = [], [], set()
     baseline = 'fixed/1' if any(p.batches.label == 'fixed/1' for p in profiles) else 'bucket'
     for layout in profiles:

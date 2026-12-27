@@ -41,7 +41,7 @@ def create_model(args, dtype, device, hardware):
     if device.type == 'cuda':
         from .. import acceleration, triton_warmup
 
-        count = full.placement_count(device, getattr(args, 'split_model', False))
+        count = full.placement_count(device, getattr(args, 'split_model', False), mp_size=getattr(args, 'mp_size', None))
         devices = [torch.device('cuda', i if device.index is None else device.index) for i in range(count)]
         mode = getattr(args, 'gdn_kernels', 'auto')
 

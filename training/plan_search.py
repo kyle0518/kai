@@ -76,7 +76,16 @@ def trial_units(args, profiles, minimum):
     if units is None or getattr(args, 'global_batch_size', None):
         return units
     multiple = lcm(*(layout.replicas for layout in profiles))
-    return min(units, minimum * multiple)
+    window = max((len(layout.cards) for layout in profiles if layout.mp_pipeline), default=1)
+    return min(units, max(minimum, (window + multiple - 1) // multiple) * multiple)
+
+
+def placement_score(layout):
+    cards = layout.cards
+    direct = 0
+    if layout.mode == 'split':
+        direct = sum(b.index in getattr(a, 'peers', ()) for a, b in zip(cards, (*cards[1:], cards[0])))
+    return layout.spare >= 0, direct, layout.spare
 
 
 def representatives(candidates, selected, goal):
@@ -92,8 +101,8 @@ def representatives(candidates, selected, goal):
                 continue
             if layout.mode != selected.mode and (selected.mode == 'single' or layout.mp_pipeline):
                 continue
-        key = layout.mode, layout.mp_pipeline, layout.replicas, label(layout.linear_ce), layout.batches
-        if key not in groups or layout.spare > groups[key].spare:
+        key = layout.mode, layout.mp_pipeline, len(layout.cards), label(layout.linear_ce), layout.batches
+        if key not in groups or placement_score(layout) > placement_score(groups[key]):
             groups[key] = layout
     return groups.values()
 

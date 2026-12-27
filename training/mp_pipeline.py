@@ -1,4 +1,4 @@
-"""Bounded two-slot pipeline for a single process's two-GPU layer split.
+"""Pipeline dispatch and legacy two-slot dense trainer.
 
 A microbatch's decoder crosses cuda:0 -> cuda:1 -> cuda:0. The two slots
 enqueue decoder work on independent per-device streams; one guarded head
@@ -40,7 +40,8 @@ def configure(model, args, hardware):
         requested = bool(state.get('signature', {}).get('mp_pipeline'))
         del state
     cards = hardware['partitions']
-    cut = cards[0]['end_layer']
+    cuts = tuple(part['end_layer'] for part in cards[:-1])
+    cut = cuts[0] if len(cards) == 2 else cuts
     standard = [tuple(part[key] for key in ('parameters_gradients_state_bytes', 'largest_update_bytes'))
                 for part in cards]
     if getattr(args, 'gradient_accumulation', 2) < 2:
@@ -51,9 +52,11 @@ def configure(model, args, hardware):
     if requested is False:
         hardware['mp_pipeline'] = 'off'
         return
+    window = min(len(cards), getattr(args, 'gradient_accumulation', 2))
     peaks = estimate(Shape.from_model(model, model.config), standard, mode='split', cut=cut,
                      batch_size=args.batch_size, max_length=args.max_length,
-                     mixed_precision=hardware['mixed_precision'], mp_pipeline=True,
+                     mixed_precision=hardware['mixed_precision'], mp_pipeline=True, pipeline_window=window,
+                     activation_checkpointing=hardware.get('activation_checkpointing', 'full'),
                      linear_ce=getattr(model, '_kai_linear_ce', None))
     too_tight = [(i, p.required, part['free_bytes']) for i, (p, part) in enumerate(zip(peaks, cards, strict=True))
                  if p.required > part['free_bytes']]
@@ -64,7 +67,11 @@ def configure(model, args, hardware):
                                f'{free/GIB:.2f} GiB was free. Use --no-mp-pipeline or run plan again.')
         hardware['mp_pipeline'] = 'off (insufficient headroom)'
         return
-    if getattr(model, '_kai_architecture', {}).get('architecture') == 'dualloop':
+    if len(cards) > 2:
+        from . import mp_dual
+
+        pipeline, version = mp_dual.Pipeline(torch, cuts, window), mp_dual.MULTI_VERSION
+    elif getattr(model, '_kai_architecture', {}).get('architecture') == 'dualloop':
         from . import mp_dual
 
         pipeline, version = mp_dual.Pipeline(torch, cut), mp_dual.VERSION
@@ -72,6 +79,7 @@ def configure(model, args, hardware):
         pipeline, version = Pipeline(torch), VERSION
     model._kai_mp_pipeline = pipeline
     hardware['mp_pipeline'] = version
+    hardware['pipeline_window'] = window
 
 
 def decoder_batch(model, rows, pad, device):

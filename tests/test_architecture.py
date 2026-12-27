@@ -54,7 +54,7 @@ class ArchitectureSettingsTests(unittest.TestCase):
 class PackageCompatibilityTests(unittest.TestCase):
     def test_current_source_fingerprints(self):
         # Keep current source pins separate from historical resume fixtures.
-        from training.data_cache_compat import ENGINE_SPLIT
+        from training.data_cache_compat import ENGINE_SPLIT, NWAY_MP, NWAY_HELPERS
         from training.prepare_sft import file_hash
 
         root = Path(__file__).resolve().parents[1]
@@ -83,6 +83,11 @@ class PackageCompatibilityTests(unittest.TestCase):
             'training/qwen.py': '219722b7dd238310b916839e20b039f77df933d9115be3467035dad9d13b6036',
             'kai_model/gated_residual.py': 'd6b497134dfe8a59b9cc16c23fd1b30174027b928506108c5168773cc95a5af3',
         }
+        for name, (old, current) in NWAY_MP.items():
+            if 'training/' + name in expected:
+                self.assertEqual(old, expected['training/' + name])
+            expected['training/' + name] = current
+        expected.update({'training/' + key: value for key, value in NWAY_HELPERS.items()})
         for path, digest in expected.items():
             self.assertEqual(file_hash(root / path), digest, path)
 

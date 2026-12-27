@@ -10,7 +10,7 @@ KAI 預設只用第一張可見 GPU。就算環境看得到兩張或更多，也
 | 你的情況 | 選哪種模式 |
 |---|---|
 | 一張卡就放得下 | 不加多卡旗標，預設單卡。 |
-| 單卡放不下，兩張合起來才夠 | `--parallelism mp`：把一份完整模型按層分到前兩張可見 GPU，降低單卡所需顯存。 |
+| 單張卡放不下 | 用 `--parallelism mp` 將一份模型按連續層切到多張 GPU。 |
 | 每張卡都放得下，想提高吞吐 | `--parallelism ddp` 可搭配 `--nproc N`。DDP 讓每張卡各有一份完整模型，各自處理部分資料再同步梯度，不合併顯存。 |
 
 ```bash
@@ -18,9 +18,17 @@ KAI 預設只用第一張可見 GPU。就算環境看得到兩張或更多，也
 CUDA_VISIBLE_DEVICES=0,1 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-split \
   --parallelism mp
 
-### 雙卡分層的流水線
+```
 
-全量 CUDA CPT/SFT 可用 `--parallelism mp-pipeline`：兩組 CUDA stream 最多多保留一個 decoder 微批，仍共用單一 tied LM head，並以原順序累積梯度。只剩一個微批時照串行執行。需設定 `--gradient-accumulation` 至少為 2，也要有額外顯存。`plan` 會納入這筆成本；顯存不足時可推薦串行版，或用 `--parallelism mp-pipeline`／`--parallelism mp` 限定想評估的分層版本。
+### 多卡分層與流水線
+
+全量 CUDA CPT／SFT 可用 `--parallelism mp-pipeline`。每張卡負責一段連續層，第一張卡保留詞嵌入、最後的正規化和輸出頭。流水線同時保留的微批數上限取卡數與梯度累積次數的較小值。請設定 `--gradient-accumulation` 至少為 2。Token batching、MTP、PLE、ESC 和 Block AttnRes 使用串行 MP。
+
+直接執行 MP 時，預設使用可見 GPU，最多每個可獨立放置的層組一張卡。可用 `--mp-size N` 限定張數。Plan 會考慮顯存、每卡 SM 數和 GPU 間的直接存取能力，再比較可行配置的吞吐量。保留建議指令的 `CUDA_VISIBLE_DEVICES` 順序和 `--mp-cuts`。例如 `--mp-cuts 6,14` 會在第 6、14 層之前切分，層號從 0 起算。
+
+```bash
+./kai plan cpt --data data/cpt --optimizer mix --goal throughput
+./kai verify cpt --focus mp --optimizer mix --mp-size 3 --mp-cuts 6,14
 
 # 用兩份模型分攤資料，提高吞吐
 CUDA_VISIBLE_DEVICES=0,1 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-ddp \
@@ -29,20 +37,21 @@ CUDA_VISIBLE_DEVICES=0,1 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 
 - 分層和 DDP 不能同時用。Loop 的兩個可變長度核心各自留在同一張卡，切分點在核心以外。自行用 `torchrun --standalone --nproc-per-node=2 ./kai train cpt --parallelism ddp …` 時不加 `--nproc`；若另指定 Hub 版本，請傳完整 commit SHA。
 - DDP 的每次更新批次是卡數 × 每卡 batch × 累積步數。上面用 2 卡各累積 8 次，對齊單卡累積 16 次。
-- 在 `run.json` 中，分層記錄為 `signature.placement=cuda-two-gpu-layer-split-v1`；DDP 記錄 `hardware.backend=nccl` 和 `signature.world_size`。`metrics.jsonl` 有每卡峰值；只有 rank 0 存 checkpoint。要精確續跑，保留原本的訓練模式和卡數。
+- 在 `run.json` 中，指定切點的分層使用 `cuda-layer-split-v2`，保存卡數與切點。續跑會沿用配置，也能讀取舊的雙卡 v1。DDP 記錄 `hardware.backend=nccl` 和 `signature.world_size`。`metrics.jsonl` 有每卡峰值；只有 rank 0 存 checkpoint。要精確續跑，保留原本的訓練模式和卡數。
 
 
-`train` 不指定 `--parallelism` 時用單張卡。可選 `ddp`、`fsdp2`、`mp`（串行）或 `mp-pipeline`（流水線）。DDP／FSDP2 預設啟動兩個本機程序，可用 `--nproc N` 指定數量，或自行用 `torchrun`。MP 固定以一個程序用兩張卡。舊指令仍可用，但 `plan` 只產生新語法。想固定評估一種策略，例如 `./kai plan --parallelism fsdp2 --nproc 2`，放不下時不會換成別的策略。
+`train` 不指定 `--parallelism` 時用單張卡。可選 `ddp`、`fsdp2`、`mp`（串行）或 `mp-pipeline`（流水線）。DDP／FSDP2 預設啟動兩個本機程序，可用 `--nproc N` 指定數量，或自行用 `torchrun`。MP 使用單一程序和至少兩張 GPU。舊指令仍可用，但 `plan` 只產生新語法。想固定評估一種策略，例如 `./kai plan --parallelism fsdp2 --nproc 2`，放不下時不會換成別的策略。
 
 <a id="plan-before-training"></a>
 ## 開訓前先用工具看建議
 
 新開全量訓練可先跑 `./kai plan cpt --data data/cpt`。選哪個目標，取決於你想少用 GPU，還是想縮短訓練時間：
 
-- **`--goal fit`（預設）：** 不確定目前設定放不放得下，或想把其他 GPU 留給別的工作，先用這個。同一精度下，有餘裕就用一張，否則考慮分層或 FSDP2。
+- **`--goal auto`（預設）** 偵測到準備好的 `train.jsonl` 且啟用測速就使用 throughput，其餘使用 fit。
+- **`--goal fit`** 不確定目前設定放不放得下，或想把其他 GPU 留給別的工作，先用這個。同一精度下，有餘裕就用一張，否則考慮分層或 FSDP2。
 - **`--goal throughput`** 會分別估算單卡、DDP、串行 MP、流水線 MP 和 FSDP2 在 standard CE 與分塊 CE 下的顯存。預設嘗試 128、256、512、1024、2048 個目標位置，略過不需分塊的重複測試。完整投影放不下的 DDP 仍可用分塊 CE 參加。指定 `--logit-chunk-size 512` 可只測該大小；加上 `--compare-fused` 會在已安裝選用相依套件時，把實驗性 Liger fused CE 加入相同的合成短測。
 
-每個通過顯存檢查的組合在相同精度與最佳化器下用合成資料暖身一次、計時兩次，依所有卡合計的監督 token/s 排序。每種配置先挑最快的 CE。配置之間若與最快結果相差 5% 以內，優先選 DDP，再偏好較簡單的配置。終端表格以星號標出建議組合。短測失敗的組合不會被推薦。
+搜尋範圍大時，Plan 先為各配置挑出可容納的最大 CE 分塊，保留每個可行的卡數。入選組合在相同精度與最佳化器下用合成資料暖身一次、計時兩次，依所有卡合計的監督 token/s 排序。每種配置先挑最快的 CE。配置之間若與最快結果相差 5% 以內，優先選 DDP，再偏好較簡單的配置。終端表格以星號標出建議組合。短測失敗的組合不會被推薦。
 
 以雙卡、每卡 batch 1 且 DDP 可用為例，預設短測每次更新共 4 筆，正式訓練共 16 筆。雙卡 DDP 正式訓練每張卡累積 8 次，單卡或 MP 則累積 16 次。一般情況下，正式訓練的全域 batch 從每卡 batch 的 16 倍起算，向上調至可由指定或可見卡數均分。想讓短測與正式訓練每次都處理相同的總樣本數，可指定 `--global-batch-size 16`。手動指定 `--gradient-accumulation` 則固定每個 rank 的累積次數，各配置的全域 batch 可能不同。
 

@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import random
 import signal
-from statistics import median
 from time import perf_counter
 from types import SimpleNamespace
 
@@ -45,28 +44,14 @@ def compare(reference, candidate, precision):
     norm_error = abs(candidate['first_grad_norm'] / reference['first_grad_norm'] - 1)
     loss_error = abs(candidate['first_loss'] - reference['first_loss'])
     loss_tol, grad_tol = ((1e-4, 1e-3) if precision == 'off' else (0.03, 0.08))
-    speed = candidate['tokens_per_second'] / reference['tokens_per_second'] - 1
-    peaks = candidate['measured_peak_bytes']
-    base = reference['measured_peak_bytes']
-    saving = 1 - max(peaks) / max(base) if base and peaks else None
+    from .planning.timing import compare_speed
+    timing = compare_speed(reference, candidate)
     same = all(candidate[k] == reference[k] for k in ('effective_tokens', 'supervised_tokens'))
     ok = same and loss_error <= loss_tol and max(grad_error, norm_error) <= grad_tol
-    times = candidate['step_seconds']
-    jitter = median(abs(x - median(times)) for x in times) / median(times)
-    ref_times = reference['step_seconds']
-    noise = max(jitter, median(abs(x - median(ref_times)) for x in ref_times) / median(ref_times))
-    threshold = max(.05, 2 * noise)
-    # Require a consistent direction in at least four of five matched steps.
-    ratios = [a / b - 1 for a, b in zip(ref_times, times, strict=True)]
-    votes = math.ceil(.8 * len(ratios))
-    faster = speed > threshold and sum(r > .02 for r in ratios) >= votes
-    slower = speed < -threshold and sum(r < -.02 for r in ratios) >= votes
-    verdict = ('MISMATCH' if not ok else 'NOISY' if noise > .1 else
-               'FASTER' if faster else 'SLOWER' if slower else
-               'INCONCLUSIVE' if abs(speed) > .05 else 'SIMILAR')
-    return dict(verdict=verdict, parity=ok, loss_abs=loss_error, gradient_rel_l2=grad_error,
-                norm_relative_error=norm_error, loss_limit=loss_tol, gradient_limit=grad_tol,
-                speed_delta=speed, peak_saving=saving, relative_mad=noise)
+    if not ok:
+        timing['verdict'] = 'MISMATCH'
+    return dict(**timing, parity=ok, loss_abs=loss_error, gradient_rel_l2=grad_error,
+                norm_relative_error=norm_error, loss_limit=loss_tol, gradient_limit=grad_tol)
 
 
 @contextmanager
@@ -145,6 +130,32 @@ def padded_positions(spec):
                for rank in spec['ranks'] for batch in rank)
 
 
+def mp_setup(args, torch, count, revision, model):
+    from . import precision
+
+    width = args.mp_size or min(count, len(model['mp_costs'].boundaries) - 1)
+    if not 2 <= width <= count:
+        raise ValueError('MP verification needs the requested number of visible CUDA GPUs (at least two)')
+    indices = list(range(width))
+    profile = model
+    if model.get('fp32_muon') and not all(precision.capable(torch, i).bf16 for i in indices):
+        profile = model['fp32_muon']
+    costs = profile['mp_costs']
+    cuts = args.mp_cuts or costs.partition(width)
+    states = costs.layout(cuts)
+    inventory = []
+    for i, state in enumerate(states):
+        free, total = torch.cuda.mem_get_info(i)
+        required = sum(state)
+        print(f'  cuda:{i} {free / 2**30:.2f}/{total / 2**30:.2f} GiB free | '
+              f'stage needs > {required / 2**30:.2f} GiB before activations', flush=True)
+        if free <= required:
+            raise ValueError(f'Insufficient free memory on MP stage {i}')
+        inventory.append(dict(index=i, free_bytes=free, total_bytes=total, eligible=True, required_bytes=required))
+    args.mp_size, args.mp_cuts = width, cuts
+    return revision, model['config'], indices, inventory, None
+
+
 def cuda_setup(args, torch, count):
     """Reuse Plan's allocation-free model inspection and the trainer's hard VRAM floor."""
     from . import plan_training, precision
@@ -152,6 +163,8 @@ def cuda_setup(args, torch, count):
     print('Checking per-GPU memory before allocating synthetic weights', flush=True)
     options = SimpleNamespace(**{**vars(args), 'architecture': 'dense'})
     revision, model = plan_training.model_budget(options, torch)
+    if getattr(args, 'focus', None) == 'mp':
+        return mp_setup(args, torch, count, revision, model)
     minimum = sum(model['single'])
     fp32 = sum(model['fp32_muon']['single']) if model.get('fp32_muon') else minimum
     inventory = []
@@ -225,10 +238,14 @@ def _run(args, torch, snapshot_path):
             revision, config, indices, inventory, minimum = cuda_setup(args, torch, count)
         if args.max_length > config['max_position_embeddings']:
             raise ValueError('Requested length exceeds the model context')
+        if focus == 'mp' and args.examples is None:
+            args.examples = 2 * len(indices)
         rows = shapes(args, revision)
+        if focus in ('mp', 'execution') and len(rows) < 3:
+            raise ValueError('This comparison requires at least two microbatches (3 or more examples)')
         if long_ce:
             rows = rows[:1]  # First synthetic example uses the full context.
-    worlds = [1, len(indices)] if len(indices) > 1 else [1]
+    worlds = [1, len(indices)] if len(indices) > 1 and focus != 'mp' else [1]
     precision = args.mixed_precision
     if precision == 'auto':
         precision = ('bf16' if not cpu and all(torch.cuda.get_device_capability(i)[0] >= 8
@@ -250,7 +267,10 @@ def _run(args, torch, snapshot_path):
     if args.optimizer == 'mix':
         report['optimizer_mix'] = args.optimizer_mix
     print(f"KAI verify | {args.model} | {args.stage} | {precision} | {args.optimizer} | {report['devices']}")
-    if not cpu:
+    if focus == 'mp':
+        report.update(mp_size=args.mp_size, mp_cuts=list(args.mp_cuts))
+        print(f'MP serial vs pipeline | {args.mp_size} GPUs | cuts {args.mp_cuts}', flush=True)
+    elif not cpu:
         print('Selected ' + ', '.join(f'cuda:{i}' for i in indices) + f' | single-GPU control on cuda:{indices[0]}')
     print(f"{report['shapes']} | max length {args.max_length} | random weights & token IDs | "
           f"{len(rows)} example{'s' if len(rows) != 1 else ''}/update | "
@@ -305,7 +325,8 @@ def _run(args, torch, snapshot_path):
         return end_by - 1.05 * sum(map(cost, pair))
 
     def trial(name, control, *, policy=chunk, world=1, grouped=False, packed=False, bucket=False,
-              attention='segmented', gdn='segmented', compile_mode='off', repeat=False):
+              attention='segmented', gdn='segmented', compile_mode='off', repeat=False,
+              pipeline=False, checkpointing='full', h2d='off'):
         nonlocal gdn_mode, reuse_snapshot
         if control and control not in results:
             return skip(name, 'no completed control')
@@ -319,10 +340,11 @@ def _run(args, torch, snapshot_path):
             if gdn == 'auto' and focus == 'all':
                 reason += ' | try --focus packed-gdn'
             return skip(name, reason)
-        mode = 'single' if world == 1 else 'ddp'
-        layout = SimpleNamespace(mode=mode, cards=indices[:world])
+        mode = 'split' if focus == 'mp' else 'single' if world == 1 else 'ddp'
+        devices = indices if focus == 'mp' else indices[:world]
+        layout = SimpleNamespace(mode=mode, cards=devices)
         visible = '' if cpu else plan_training.selected_visibility(
-            tuple(indices[:world]), count, os.environ.get('CUDA_VISIBLE_DEVICES'))
+            tuple(devices), count, os.environ.get('CUDA_VISIBLE_DEVICES'))
         spec = spec_for(rows, world, packed, budget, bool(args.data), grouped=grouped, bucket=bucket)
         # A reverse trial intentionally has the same groups as its first run.
         # Reuse identical groups only across distinct first-pass policies.
@@ -341,7 +363,8 @@ def _run(args, torch, snapshot_path):
                 return skip(name, f'padded run estimate {estimate:.1f}s exceeds {remaining:.1f}s available')
         if not repeat:
             recipes[name] = dict(policy=policy, world=world, grouped=grouped, packed=packed, bucket=bucket,
-                                 attention=attention, gdn=gdn, compile_mode=compile_mode)
+                                 attention=attention, gdn=gdn, compile_mode=compile_mode, pipeline=pipeline,
+                                 checkpointing=checkpointing, h2d=h2d)
         payload = dict(stage=args.stage, model=args.model, revision=revision, config=config, architecture='dense',
                        optimizer=args.optimizer, mode=mode, device=args.device, mixed_precision=precision,
                        tf32=False, batch_size=1 if long_ce else 2, max_length=args.max_length, linear_ce=policy,
@@ -350,6 +373,11 @@ def _run(args, torch, snapshot_path):
                        end_by=deadline, gdn_kernels=gdn_mode, compile_mode=compile_mode,
                        gdn_compile_workers=getattr(args, 'gdn_compile_workers', None),
                        probe_seconds=probe_seconds if not cpu and gdn_mode == 'auto' else None)
+        if focus == 'mp':
+            payload.update(mp_size=args.mp_size, mp_cuts=args.mp_cuts, mp_pipeline=pipeline)
+        elif focus == 'execution':
+            payload.update(activation_checkpointing=checkpointing, h2d_prefetch=h2d,
+                           activation_offload_mib=args.activation_offload_mib)
         if args.optimizer == 'mix':
             payload['optimizer_mix'] = args.optimizer_mix
         if packed_gdn:
@@ -385,7 +413,7 @@ def _run(args, torch, snapshot_path):
         row.update(name=name, control=control, policy=policy, world=world, token_budget=spec['token_budget'],
                    microbatches=batches, sequences_per_batch=len(rows)/batches, padding_ratio=padding,
                    physical_positions=physical,
-                   cuda_indices=[] if cpu else indices[:world],
+                   cuda_indices=[] if cpu else devices,
                    elapsed_seconds=perf_counter()-started)
         if deadline < end_by and row['status'] == 'timeout':
             row['error'] = row['error'].replace('Total time budget exhausted.',
@@ -426,7 +454,9 @@ def _run(args, torch, snapshot_path):
             results[name] = row
             controls[name] = spec
         ref = results[control] if control else row
-        if focus == 'compile' and (rss := row.get('worker_peak_rss_bytes')):
+        if row.get('offloaded_bytes'):
+            print(f"  Pinned activation payload peak {row['offloaded_bytes'] / 2**20:.1f} MiB", flush=True)
+        if focus in ('compile', 'execution') and (rss := row.get('worker_peak_rss_bytes')):
             base_rss = ref.get('worker_peak_rss_bytes')
             delta = f' ({rss / base_rss - 1:+.1%})' if control and base_rss else ''
             print(f'  Host RAM | worker peak RSS {rss / 2**30:.2f} GiB{delta} | excludes child processes', flush=True)
@@ -476,7 +506,17 @@ def _run(args, torch, snapshot_path):
               f"| gradient sample rel-L2 {check['gradient_rel_l2']:.3g}", flush=True)
         return row
 
-    if focus == 'compile':
+    if focus == 'mp':
+        trial('mp', None)
+        trial('mp-pipeline', 'mp', pipeline=True)
+    elif focus == 'execution':
+        trial('full', None)
+        trial('alternate', 'full', checkpointing='alternate')
+        trial('no-recompute', 'full', checkpointing='off')
+        if not cpu:
+            trial('h2d-prefetch', 'full', h2d='on')
+            trial('offload', 'full', checkpointing='offload')
+    elif focus == 'compile':
         trial('eager', None)
         trial(args.compile_mode, 'eager', compile_mode=args.compile_mode)
     elif packed_gdn:
@@ -596,13 +636,18 @@ def main(argv=None):
     p.add_argument('--device', choices=['cuda', 'cpu'], default='cuda')
     p.add_argument('--parallelism', choices=['auto', 'single', 'ddp'], default='auto',
                    help='auto compares single and two-rank DDP when available')
+    from .mp_layout import parse_cuts
     p.add_argument('--nproc', type=int)
+    p.add_argument('--mp-size', type=int, help='number of visible stages for --focus mp')
+    p.add_argument('--mp-cuts', type=parse_cuts, help='decoder boundaries from Plan for --focus mp')
+    p.add_argument('--activation-offload-mib', type=int, default=1024)
     p.add_argument('--mixed-precision', choices=['auto', 'off', 'bf16', 'fp16'], default='auto')
     p.add_argument('--optimizer', choices=['adafactor', 'adamw', 'lion', 'muon', 'mix'], default='adafactor')
     optimizer_mix.add_option(p)
     p.add_argument('--compile', dest='compile_mode', choices=('block', 'mlp'), help='scope for --focus compile (block)')
-    p.add_argument('--focus', choices=('all', 'compile', 'ce', 'long-ce', 'packing', 'batching', 'gdn', 'packed-gdn'), default='all',
-                   help='ce includes DDP, long-ce uses one full sequence, packing prioritizes native kernels, '
+    p.add_argument('--focus', choices=('all', 'mp', 'execution', 'compile', 'ce', 'long-ce', 'packing', 'batching', 'gdn', 'packed-gdn'), default='all',
+                   help='mp compares serial and pipelined MP, execution checks recomputation and transfers, '
+                        'ce includes DDP, long-ce uses one full sequence, packing prioritizes native kernels, '
                         'batching compares grouping policies, gdn diagnoses startup, packed-gdn compares GDN training')
     p.add_argument('--max-length', type=int, help='default 512, or 2048 for --focus long-ce')
     p.add_argument('--examples', type=int, help='default 4, fixed at 1 for --focus long-ce')
@@ -633,19 +678,30 @@ def main(argv=None):
     if args.focus == 'gdn' and (args.data or args.token_budget is not None):
         p.error('--focus gdn only probes kernels and does not run training updates')
     long_ce = args.focus == 'long-ce'
-    if args.focus in ('compile', 'long-ce', 'packing', 'batching', 'gdn', 'packed-gdn'):
+    if args.focus == 'mp':
+        if args.device != 'cuda' or args.parallelism != 'auto' or args.token_budget is not None:
+            p.error('--focus mp requires CUDA with no --parallelism or token budget')
+        if args.mp_cuts:
+            if args.mp_size not in (None, len(args.mp_cuts) + 1):
+                p.error('--mp-size and --mp-cuts disagree')
+            args.mp_size = len(args.mp_cuts) + 1
+    elif args.mp_size is not None or args.mp_cuts:
+        p.error('MP options require --focus mp')
+    if args.activation_offload_mib < 1:
+        p.error('--activation-offload-mib must be positive')
+    if args.focus in ('mp', 'execution', 'compile', 'long-ce', 'packing', 'batching', 'gdn', 'packed-gdn'):
         if args.parallelism == 'ddp' or args.nproc is not None:
             p.error('DDP requires --focus all or --focus ce')
         args.parallelism = 'single'
     if long_ce and (args.data or args.examples not in (None, 1) or args.token_budget is not None):
         p.error('--focus long-ce uses one synthetic sequence with --max-length')
-    if (args.focus in ('compile', 'packing', 'batching') or gdn_focus) and args.fused:
+    if (args.focus in ('mp', 'execution', 'compile', 'packing', 'batching') or gdn_focus) and args.fused:
         p.error('--fused requires a CE comparison')
     if args.max_length is None:
         args.max_length = 2048 if long_ce else 512
-    if args.examples is None:
+    if args.examples is None and args.focus != 'mp':
         args.examples = 1 if long_ce else 4
-    if (args.budget_seconds < 1 or args.max_length < 4 or (not long_ce and args.examples < 2)
+    if (args.budget_seconds < 1 or args.max_length < 4 or (not long_ce and args.examples is not None and args.examples < 2)
             or args.repeats < 3 or args.timeout < 1
             or args.gdn_probe_seconds is not None and args.gdn_probe_seconds < 1
             or args.chunk_size < 1 or args.token_budget is not None and args.token_budget < 1):

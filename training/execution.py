@@ -6,6 +6,8 @@ def add_options(parser, *, runtime=False, planner=False):
         parser.add_argument('--varlen-' + kind, choices=('auto', 'native', 'segmented'),
                             help='packed ' + kind + ' backend, default auto. Native requires a successful probe')
     if runtime:
+        from . import activations
+        activations.add_options(parser, planner=planner)
         parser.add_argument('--compile', dest='compile_mode', choices=(('auto',) if planner else ()) + ('off', 'mlp', 'block'),
                             default='auto' if planner else 'off',
                             help='torch.compile training forwards with dynamic shapes'
@@ -19,6 +21,8 @@ def add_options(parser, *, runtime=False, planner=False):
 
 
 def check(parser, args):
+    from . import activations
+    activations.check(parser, args)
     if getattr(args, 'compile_mode', 'off') != 'off' and getattr(args, 'device', None) == 'tpu':
         parser.error('--compile uses Inductor and requires CPU or CUDA')
     for key in ('prefetch_mib', 'profile_interval'):
@@ -29,6 +33,8 @@ def check(parser, args):
 
 
 def flags(args):
+    from . import activations
+    yield from activations.flags(args)
     if getattr(args, 'compile_mode', None) in ('mlp', 'block'):
         yield '--compile'
         yield args.compile_mode
@@ -55,6 +61,9 @@ def _decision(mode, reports, group, device):
 
 def configure(model, args, dtype, device, hardware, *, group=None, saved=None, doctor=False):
     result = _packed(model, args, dtype, device, hardware, group, saved, doctor)
+    if not doctor:
+        from . import activations
+        activations.configure(model, args, hardware)
     mode = getattr(args, 'compile_mode', 'off')
     if not doctor and mode != 'off':
         from . import compilation

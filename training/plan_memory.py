@@ -131,8 +131,9 @@ class Peak:
         return self.estimated + self.margin
 
 
-def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precision, mp_pipeline=False,
-             mtp_depth=0, linear_ce=None, padded_rows=None):
+def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_pipeline=False,
+                    mtp_depth=0, linear_ce=None, padded_rows=None, pipeline_window=2,
+                    activation_checkpointing='full', activation_offload_mib=0):
     """One allowance per position in the trainer's placement, in CUDA bytes."""
     # Bound both the padded input length and supervised positions by max_length.
     # CPT usually scores almost every token. SFT only gathers targets, but without
@@ -190,11 +191,21 @@ def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precisio
     ) + (precision * params if precision < 4 and mode != 'fsdp2' else 0)
                        for kind, params in zip(shape.layer_types, shape.layer_elements, strict=True))
 
-    peaks = []
-    for part, (static, largest_update) in enumerate(states):
-        start, end = ((0, cut) if part == 0 else (cut, len(layer_work))) if mode == 'split' else (0, len(layer_work))
+    def stage(part, start, end, state):
+        static, largest_update = state
         groups = tuple(g for g in shape.checkpoint_groups if start <= g[0] < end)
         stash = boundary * len(groups) + 4 * tokens_squared  # causal mask
+        if activation_checkpointing in ('alternate', 'off'):
+            # Live non-checkpointed layers keep their forward saves across the decoder.
+            stash += sum(layer_work[g[0]] for g in groups if activation_checkpointing == 'off' or g[0] % 2)
+        elif activation_checkpointing == 'offload':
+            # Only the residual input to each checkpoint moves to the host.
+            # Leave one in transit and one being restored. Bound by the rank budget.
+            if mode != 'split' and not mp_pipeline and hidden:
+                # Only whole saves can move. Reserve FP32 capacity and credit
+                # the smaller AMP representation if residuals use that dtype.
+                slots = (activation_offload_mib << 20) // (4 * hidden)
+                stash -= precision * hidden * min(max(0, len(groups) - 2), slots)
         # FP32 delta, RMS, tanh and their backward saves at each local gate.
         stash += 6 * 4 * hidden * sum(start <= g[-1] < end for g in shape.dual_cores)
         block_work = 0
@@ -231,10 +242,9 @@ def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precisio
                 work = max(work, base_layer + mha + head_backward)
         backward = static + stash + work
         if mode == 'split' and mp_pipeline:
-            # One lookahead decoder retains another set of checkpoint boundaries.
-            # Its forward may overlap one rematerialized layer or the single LM
-            # head, but there is never a second live vocabulary-sized CE graph.
-            backward += stash + max(layer_work[start:end], default=0) + GIB // 4
+            # At most one active decoder kernel per stage for N-way MP.
+            # All live flights retain boundaries, but only one head runs CE.
+            backward += (pipeline_window - 1) * stash + max(layer_work[start:end], default=0) + GIB // 4
         comms = 0
         if mode == 'ddp':
             # Before gradient_as_bucket_view aliases are established, a gradient
@@ -251,5 +261,16 @@ def estimate(shape, states, *, mode, cut, batch_size, max_length, mixed_precisio
         # Keep room for CUDA context, libraries, allocation granularity and
         # fragmentation; not a replacement for a dry run on the real GPU.
         margin = max(5 * GIB // 4, (peak + 7) // 8) + comms
-        peaks.append(Peak(static + largest_update, backward, margin))
-    return tuple(peaks)
+        return Peak(static + largest_update, backward, margin)
+
+    return stage
+
+
+def estimate(shape, states, *, mode, cut, **options):
+    from .mp_layout import intervals
+
+    stage = stage_estimator(shape, mode=mode, **options)
+    depth = len(shape.layer_types)
+    ranges = (intervals(depth, (cut,) if isinstance(cut, int) else cut)
+              if mode == 'split' else ((0, depth),) * len(states))
+    return tuple(stage(i, a, b, state) for i, ((a, b), state) in enumerate(zip(ranges, states, strict=True)))

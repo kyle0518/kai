@@ -101,7 +101,8 @@ def _defaults(path, stage, argv):
             # Make the inherited width explicit in the reconstructed Hub
             # command; the trainer still verifies it against the checkpoint.
             set_if_omitted('--loop-layers', len(arch['layers']))
-        if arch.get('architecture') == 'dualloop' and sig.get('placement') == 'cuda-two-gpu-layer-split-v1':
+        from . import mp_layout
+        if sig.get('placement') in (mp_layout.LEGACY, mp_layout.VERSION):
             if not any(_has(argv, flag) for flag in ('--parallelism', '--split-model',
                                                     '--mp-pipeline', '--no-mp-pipeline')):
                 extra.extend(('--parallelism', 'mp-pipeline' if sig.get('mp_pipeline') else 'mp'))

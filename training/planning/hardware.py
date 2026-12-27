@@ -18,6 +18,8 @@ class GPU:
     bf16: bool
     fp16: bool = True
     tf32: bool | None = None
+    sms: int = 1
+    peers: tuple = ()
 
     def __post_init__(self):
         if self.tf32 is None:
@@ -47,8 +49,13 @@ def detect(torch):
             with torch.cuda.device(index):
                 free, total = torch.cuda.mem_get_info()
                 caps = precision.capable(torch, index)
+                try:
+                    sms = torch.cuda.get_device_properties(index).multi_processor_count
+                    peers = tuple(j for j in range(count) if j != index and torch.cuda.can_device_access_peer(index, j))
+                except (RuntimeError, AttributeError, OSError):
+                    sms, peers = 1, ()
                 cards.append(GPU(index, torch.cuda.get_device_name(index), free, total,
-                                 caps.bf16, caps.fp16, caps.tf32))
+                                 caps.bf16, caps.fp16, caps.tf32, sms, peers))
         except (RuntimeError, OSError) as error:
             errors.append(f'cuda:{index}: unable to measure memory: {error}')
     nccl = bool(count and torch.distributed.is_available() and torch.distributed.is_nccl_available())
@@ -142,9 +149,11 @@ def model_budget(args, torch):
             fp32_cut, fp32_split = (
                 full.plan(model, 2, settings, kind, mix_config=mix_config, muon_compute_dtype='fp32')
                 if len(model.model.layers) > 1 else (None, ()))
-            fp32 = dict(single=fp32_single[0], split=tuple(fp32_split), cut=fp32_cut)
+            fp32 = dict(single=fp32_single[0], split=tuple(fp32_split), cut=fp32_cut,
+                        mp_costs=full.layer_costs(model, kind, mix_config=mix_config, muon_compute_dtype='fp32'))
         muon_masks = tuple(id(p) in matrices for p in params) if kind == 'muon' else None
         by_optimizer[kind] = dict(single=single[0], split=tuple(split), cut=cut,
+                                  mp_costs=full.layer_costs(model, kind, mix_config=mix_config),
                                   shapes=shapes, muon_masks=muon_masks, shape=shape,
                                   optimizer_methods=tuple(methods[id(p)] for p in params) if methods else None,
                                   requires_muon=uses_muon, fp32_muon=fp32,

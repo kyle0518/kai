@@ -124,11 +124,16 @@ def backward(wrapper, local_batches, fallback, group, global_tokens, scaler, pad
     from .train import loss_sum
 
     total, components = None, None
+    count = len(local_batches)
+    base = getattr(wrapper, 'module', wrapper)
+    if hasattr(base, '_kai_copy_stream'):
+        from .activations import prefetch
+        local_batches = prefetch(base, local_batches, pad)
     for index, batch in enumerate(local_batches):
         # DDP requires that all ranks participate, including a partially empty final global batch.
         # FSDP2 synchronizes each microbatch so unsharded gradients never
         # accumulate between backwards. DDP still reduces only the last one.
-        sync = (nullcontext() if getattr(wrapper, '_kai_fsdp2', False) or index + 1 == len(local_batches)
+        sync = (nullcontext() if getattr(wrapper, '_kai_fsdp2', False) or index + 1 == count
                 else wrapper.no_sync())
         with sync:
             # Token-planned ranks pad with None and consume their deterministic
