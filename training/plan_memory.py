@@ -131,6 +131,15 @@ class Peak:
         return self.estimated + self.margin
 
 
+def fsdp_peaks(peaks, policy, parameters, mixed_precision):
+    """Conservatively add all retained decoder weights and FP32 gradients."""
+    from .fsdp2 import delay_sync, keep_weights
+
+    per_weight = (4 if mixed_precision == 'off' else 2) if keep_weights(policy) else 0
+    extra = parameters * (per_weight + (4 if delay_sync(policy) else 0))
+    return tuple(Peak(p.floor, p.backward + extra, p.margin + (extra + 7) // 8) for p in peaks)
+
+
 def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_pipeline=False,
                     mtp_depth=0, linear_ce=None, padded_rows=None, pipeline_window=2,
                     activation_checkpointing='full', activation_offload_mib=0):

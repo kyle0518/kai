@@ -168,6 +168,8 @@ def record_features(signature, args, model, hardware, *, device, batching_policy
         if sharded:
             from .. import fsdp2
             signature['fsdp_cpu_offload'] = args.fsdp_cpu_offload
+            if hardware.get('fsdp_policy', 'full') != 'full':
+                signature['fsdp_policy'] = hardware['fsdp_policy']
             record(fsdp2)
             if args.optimizer in ('adafactor', 'muon', 'mix'):
                 from .. import fsdp_optimizers

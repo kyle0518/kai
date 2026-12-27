@@ -20,7 +20,7 @@
 ./kai verify --focus batching --examples 16 --max-length 128 --token-budget 640
 ```
 
-當準備好的訓練資料可讀且未鎖定批次設定時，Plan 依長度分位抽樣，保留每筆樣本的監督長度。測速使用隨機權重和 token ID。先按顯存篩選 GPU 配置和 CE，每種 CE 測一個可行尺寸，再選至多兩種配置試其他分組。固定微批測 1 和 2 筆，變長資料也測長度分桶與 BFD。自動 token 預算為 `max_length - 1`。若給定 `--token-budget`，則只比較兩種 token 分組。指定 `--packing` 可鎖定分組。沒有準備好的資料或停用測速時，Plan 不會自行開啟打包。
+Plan 先篩選顯存、計算量和 padding。在準備好的資料上依長度分位抽樣，保留每筆的監督長度，測速用隨機權重和 token ID。自動微批從全域筆數的合法因數挑選邊界和代表性中間值。有變長資料時也考慮分桶和 BFD，預算預設為 `max_length - 1`。指定 `--token-budget` 只比較 token 分組，`--packing` 可固定分組。指定 `--global-batch-size` 就只考慮固定筆數。
 
 每組測速都用相同的樣本和監督量。終端列出微批平均序列數、padding 比例與實際後端。同一配置的分段核心若達到全場最快吞吐量的 95%，Plan 會優先選擇依賴較少的實測路徑。短測結果只適用於當次資料分布、硬體和精度。自動採用 token 分組時，Plan 會依樣本估算梯度累積次數，每次更新的實際樣本數會變動。需要固定每步樣本數時，請用 `--global-batch-size`。
 

@@ -54,7 +54,7 @@ def _restore(torch, build, path):
     return model
 
 
-def initialize(torch, build, payload, phase):
+def initialize(torch, build, payload, phase, *, rank=0):
     """Always recover the same initial tensors, with seeded construction as fallback."""
     torch.manual_seed(319)  # Reset CUDA RNG too, even when restoring CPU state.
     path = payload.get('snapshot_path')
@@ -67,7 +67,7 @@ def initialize(torch, build, payload, phase):
             torch.manual_seed(319)
     phase('Initializing synthetic weights on CPU')
     model = build()
-    if path and not payload.get('reuse_snapshot') and payload['mode'] in ('single', 'split'):
+    if path and not payload.get('reuse_snapshot') and rank == 0:
         phase('Saving initial weights for this run')
         try:
             if _save(torch, model, path):

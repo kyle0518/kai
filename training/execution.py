@@ -6,12 +6,16 @@ def add_options(parser, *, runtime=False, planner=False):
         parser.add_argument('--varlen-' + kind, choices=('auto', 'native', 'segmented'),
                             help='packed ' + kind + ' backend, default auto. Native requires a successful probe')
     if runtime:
-        from . import activations
+        from . import activations, fsdp2
         activations.add_options(parser, planner=planner)
+        parser.add_argument('--fsdp-policy', choices=fsdp2.POLICIES,
+                            help='FSDP2 communication: keep weights through backward and/or accumulate gradients '
+                                 'before synchronizing' + (' (default: benchmark when eligible)' if planner
+                                                           else ' (default: full sharding)'))
         parser.add_argument('--compile', dest='compile_mode', choices=(('auto',) if planner else ()) + ('off', 'mlp', 'block'),
                             default='auto' if planner else 'off',
                             help='torch.compile training forwards with dynamic shapes'
-                                 + (' (auto benchmarks the throughput winner)' if planner else ' (default off)'))
+                                 + (' (auto benchmarks throughput finalists)' if planner else ' (default off)'))
         parser.add_argument('--prefetch-depth', type=int, default=0, choices=range(0, 9),
                             help='ordered CPU updates to prepare ahead (0 disables the worker)')
         parser.add_argument('--prefetch-mib', type=int, default=256, help='CPU queue budget in MiB')
@@ -23,6 +27,11 @@ def add_options(parser, *, runtime=False, planner=False):
 def check(parser, args):
     from . import activations
     activations.check(parser, args)
+    if getattr(args, 'fsdp_policy', None):
+        if getattr(args, 'parallelism', None) != 'fsdp2' and not getattr(args, 'fsdp2', False):
+            parser.error('--fsdp-policy requires --parallelism fsdp2')
+        if args.fsdp_policy != 'full' and getattr(args, 'fsdp_cpu_offload', False):
+            parser.error('--fsdp-cpu-offload requires --fsdp-policy full')
     if getattr(args, 'compile_mode', 'off') != 'off' and getattr(args, 'device', None) == 'tpu':
         parser.error('--compile uses Inductor and requires CPU or CUDA')
     for key in ('prefetch_mib', 'profile_interval'):
@@ -35,6 +44,8 @@ def check(parser, args):
 def flags(args):
     from . import activations
     yield from activations.flags(args)
+    if getattr(args, 'fsdp_policy', None) not in (None, 'full'):
+        yield from ('--fsdp-policy', args.fsdp_policy)
     if getattr(args, 'compile_mode', None) in ('mlp', 'block'):
         yield '--compile'
         yield args.compile_mode
@@ -64,6 +75,9 @@ def configure(model, args, dtype, device, hardware, *, group=None, saved=None, d
     if not doctor:
         from . import activations
         activations.configure(model, args, hardware)
+        if getattr(args, 'fsdp2', False):
+            from . import fsdp2
+            fsdp2.configure(model, args, hardware, saved)
     mode = getattr(args, 'compile_mode', 'off')
     if not doctor and mode != 'off':
         from . import compilation

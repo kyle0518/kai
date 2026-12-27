@@ -45,24 +45,28 @@ CUDA_VISIBLE_DEVICES=0,1 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 <a id="plan-before-training"></a>
 ## Plan before training
 
-Run `./kai plan cpt --data data/cpt` for a fresh full-weight run. Choose the goal based on whether you want to use fewer GPUs or finish sooner:
+Run `./kai plan cpt --data data/cpt --optimizer mix`. Plan honors a pinned optimizer, context and execution settings. Trials use random weights and token IDs. Prepared data supplies real example lengths. Without data, Plan uses fixed-length synthetic examples.
 
-- **`--goal auto` (default)** selects throughput when a prepared `train.jsonl` is present and benchmarking is enabled. Otherwise it selects fit.
+- **`--goal auto` (default)** uses throughput with benchmarking enabled and fit with `--no-benchmark`.
 - **`--goal fit`** Start here if you’re not sure the run fits or you want to keep other GPUs free. Within the same precision, it tries one GPU first, then layer splitting or FSDP2.
-- **`--goal throughput`** estimates VRAM separately for single GPU, DDP, serial MP, pipelined MP and FSDP2 with standard and chunked CE. The search tries 128, 256, 512, 1024 and 2048 targets per chunk, skipping redundant full projections. DDP can qualify with chunked CE even when standard CE exceeds the memory budget. Set `--logit-chunk-size 512` to test only that size. Add `--compare-fused` to include experimental Liger fused CE in the same synthetic trials when its optional dependencies are installed.
+- **`--goal throughput`** compares aggregate supervised tokens per second. An asterisk marks the recommended run.
 
-For large searches, Plan shortlists the largest fitting CE chunk per placement and keeps each viable GPU count. At the chosen precision and optimizer, each shortlisted combination runs one warm-up and two timed synthetic updates. The planner picks the fastest CE for each layout by aggregate supervised tokens/s. Among layouts within 5% of the fastest, it prefers DDP, then simpler layouts. The terminal marks the recommendation with an asterisk. Failed trials cannot win.
+1. **Estimate.** Check VRAM and headroom on every GPU for single, DDP, FSDP2, serial MP and pipelined MP. Use layer work, pipeline fill, peer access, padding and microbatch capacity to narrow the field. If standard CE cannot fit, start with a large fitting chunk and keep a smaller one in reserve for OOM. Use `--compare-fused` to include Liger.
+2. **Screen.** Run one warmup and two timed updates per shortlisted placement. Calibrate the common sample size using the first worker. Re-run it if the sample grows. Probe larger batches, length buckets and BFD where useful. Failed trials cannot win.
+3. **Recheck.** When time allows, repeat the two leaders in reverse order using the same examples, CE and kernels, with three timed updates and no timing cache. A third result can advance if both drop. Test feasible checkpointing, FSDP2 communication, prefetch and compilation changes on finalists. Charge extra warmup against expected savings. A gap within 5% is a near tie with no automatic preference for any parallel mode.
 
-On two GPUs with batch size 1 and eligible DDP, trials use 4 examples per update and training uses 16. The training command accumulates 8 microbatches per rank for DDP or 16 for single GPU and MP. In general the global training batch starts at 16 times the per-device batch, rounding the multiplier up to a multiple of the requested or visible GPU count. Set `--global-batch-size 16` to use the same total for trials and training. Explicit `--gradient-accumulation` fixes microbatches per rank, so global batches may differ.
+The default global update starts at 16 times the initial microbatch size, rounding 16 up to a multiple of the GPU count. Trials can use shorter updates. Use `--global-batch-size 16` to target 16 examples in both trials and training. With `--gradient-accumulation` pinned, layouts can have different global batch sizes.
 
-Before measuring current free VRAM, the planner runs Python garbage collection and frees unused PyTorch CUDA cache in its own process. It cannot release active tensors or another process's cache. Omit `--max-length` to try 2048 tokens and reduce it if needed. An explicit context length and per-device batch size are never changed. The planner estimates the per-GPU VRAM peak from the checkpointed decoder, the selected CE projection and backward pass, optimizer update, and distributed overhead; it requires extra headroom on every selected GPU. The VRAM check and synthetic trials are not guarantees that your data and pretrained weights will train without issues. The trials do not read your data, download model weights, or write checkpoints, and give each layout separate budgets for setup plus warm-up (300 seconds by default) and measurement (120 seconds after warm-up, scaled for more than two microbatches per rank). Use `--benchmark-startup-timeout SECONDS` or `--benchmark-timeout SECONDS` to adjust them. The live status shows the current phase; the bar counts completed updates, not estimated compilation time. Eligible comparison layouts start their trial once the VRAM estimate passes; there is no separate host-RAM threshold. A reported host RAM allocation failure is shown separately from a CUDA VRAM OOM. Pass `--no-benchmark` to use only the VRAM estimate and layout rules. If the requested settings do not clear the estimate, it reports the closest layout and may suggest re-planning with a smaller length or batch. It never silently changes the requested settings or prints a training command that does not clear the estimate. Copy the command at the top under **Recommended usage**. Use `--details` to see per-GPU memory, estimates, and the underlying error and Python/Transformers environment if a short trial fails, or `--json` for machine-readable output (`recommended_usage` contains the command). Use `./kai doctor` to check the training environment.
+`--budget-seconds 600` covers all worker startup, warmup, retries, rechecks and compilation. Initial model metadata, dataset inspection and final cleanup are separate. Each worker also has a 300-second startup limit and a measurement limit starting at 120 seconds scaled for microbatches. Override these with `--benchmark-startup-timeout` and `--benchmark-timeout`. Automatic GDN probing can spend up to one third of the budget before the first measurements. On a probe timeout, Plan reports and pins PyTorch GDN. Use `--require-gdn-kernels` to forbid that fallback.
+
+Use `--details` for exclusions, per-GPU memory and rechecks. Read `ce_candidates`, `benchmark.search`, `benchmark.finalists` and `recommended_usage` in `--json`. Results apply to this machine, workload and budget. Data loading, competing processes and longer examples can change real training performance.
 
 To estimate how long each measured layout takes with prepared data:
 
 ```bash
 ./kai plan cpt --data data/cpt --goal throughput --epochs 2 --details
 ./kai doctor --check-ce --loss-backend fused
-./kai plan cpt --data data/cpt --goal throughput --compare-fused --json plan.json
+./kai plan cpt --data data/cpt --goal throughput --compare-fused --json
 ```
 
 `doctor --check-ce` verifies native CE loss/gradient parity and reports whether Liger can run on each visible GPU. `--compare-fused` adds the optional kernel to the planner's real synthetic updates; failed fused trials cannot win, and the recommended command contains the measured CE flags.
@@ -86,6 +90,8 @@ The planner keeps any named optimizer fixed. With `--optimizer auto`, it prefers
 Omitting the flags on `train` keeps the old defaults for existing commands. Use the same effective precision and TF32 settings when resuming a run.
 
 ## FSDP2: shard weights, gradients and optimizer state
+
+Direct training uses `--fsdp-policy full`. Use `keep` to retain gathered weights through backward, `accumulate` to defer gradient synchronization to the last microbatch, or `keep-accumulate` for both. These variants need extra VRAM. CPU offload requires `full`. Resume inherits the saved policy, with `full` for older checkpoints. Plan tests feasible variants on FSDP2 finalists unless you pin the policy.
 
 [PyTorch FSDP2](https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html) uses per-parameter shards. It all-gathers each active layer for computation and reduce-scatters the gradients. This saves persistent GPU memory but costs communication; it is not necessarily faster than DDP or the two-GPU layer split.
 

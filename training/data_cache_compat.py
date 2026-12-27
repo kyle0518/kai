@@ -1170,6 +1170,33 @@ NWAY_HELPERS = {
 }
 
 
+FSDP_POLICIES = {
+    'engine/signature.py': ('f4bc03e50c3d1a6946337ebdaff67bbbe284bf4ec330e8ff8cd0759afcedf948',
+                            'b547eaf83d312a423c2cb4f8de4a2f26ed0b202a1472e4d9dfd586d4644ac116'),
+    'execution.py': ('ac736c7486625edde2d965a68b4464642d555f3c50f5c833cf649ef6f81f8db6',
+                     '9ac510bd1e9e7228b97b4a33e335a2e88ec5c752c9a6ef6e2e070e2806ec76e2'),
+    'distributed.py': ('0cb7b51085fff65d9e037f73a3268db9d6d6dd280f4ee70481d8d36eb018e7fc',
+                       '0e1557175fb85b0c302c82aace2462db7c3ece0b3f7699c9569891b066b117b7'),
+    'fsdp2.py': ('9ef544db0881e0a82f374b2119a8fb2c6f343207841c2554f391925d0ecf8a18',
+                 '650dc4ddad02bc9a5569c6f93b9be4887d40e5487a1ad9837134d3abd54da362'),
+}
+
+
+def before_fsdp_policies(current):
+    """Only the unchanged default FSDP2 policy can predate policy selection."""
+    sources = current.get('source_sha256', {})
+    if ('fsdp_policy' in current or current.get('stage') not in ('cpt', 'sft', 'qat', 'rl')
+            or sources.get('train.py') != NWAY_MP['train.py'][1]):
+        return None
+    if current.get('distribution') in ('ddp', 'fsdp2') and 'distributed.py' not in sources:
+        return None
+    if current.get('distribution') == 'fsdp2' and 'fsdp2.py' not in sources:
+        return None
+    if 'packed_execution' in current and 'execution.py' not in sources:
+        return None
+    return _before_source_change(current, FSDP_POLICIES, anchor='engine/signature.py')
+
+
 def before_nway_mp(current):
     from .mp_layout import LEGACY, VERSION
 
@@ -1204,6 +1231,9 @@ def _pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    if current.get('source_sha256', {}).get('engine/signature.py') == FSDP_POLICIES['engine/signature.py'][1]:
+        prior = before_fsdp_policies(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if current.get('source_sha256', {}).get('train.py') == NWAY_MP['train.py'][1]:
         prior = before_nway_mp(current)
         return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))

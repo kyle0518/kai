@@ -72,7 +72,9 @@ def test_dynamic_training_replay_and_eager_restore(scope, monkeypatch):
 
 def test_packed_source_pin():
     old, new = data_cache_compat.COMPILE_EXECUTION['execution.py']
-    assert (new, sha256(Path(execution.__file__).read_bytes()).hexdigest()) == data_cache_compat.NWAY_MP['execution.py']
+    before, current = data_cache_compat.FSDP_POLICIES['execution.py']
+    assert (new, before) == data_cache_compat.NWAY_MP['execution.py']
+    assert sha256(Path(execution.__file__).read_bytes()).hexdigest() == current
     sig = dict(stage='sft', packed_execution={'gated_delta_net': 'native-varlen'},
                source_sha256={'execution.py': new, 'train.py': data_cache_compat.ENGINE_SPLIT['train.py'],
                               'plan_storage.py': data_cache_compat.PLAN_STORAGE_SHA256})
@@ -112,7 +114,7 @@ def test_only_verify_runs_numerical_comparisons(change):
     assert verify.compare(timing(), timing(**change), 'off')['verdict'] == 'MISMATCH'
 
 
-def test_plan_challenges_only_winner_and_renders_measured_mode(tmp_path, monkeypatch):
+def test_plan_single_recipe_renders_measured_compile_mode(tmp_path, monkeypatch):
     from .test_plan_training import PlanTests, card
 
     monkeypatch.setattr(plan_training, 'detect', lambda _: ([card(0, 64)], 1, True, []))
@@ -131,7 +133,8 @@ def test_plan_challenges_only_winner_and_renders_measured_mode(tmp_path, monkeyp
         return row
 
     monkeypatch.setattr(plan_benchmark, 'worker_command', worker)
-    args = ['plan', 'cpt', '--goal', 'throughput', '--json', '--max-steps', '100',
+    args = ['plan', 'cpt', '--goal', 'throughput', '--json', '--batch-size', '1', '--max-steps', '100',
+            '--activation-checkpointing', 'full', '--h2d-prefetch', 'off',
             '--max-length', '64', '--optimizer', 'adafactor', '--data', str(tmp_path)]
     result = cli.main(args)
     assert [p['compile_mode'] for p in calls] == ['off', 'mlp', 'block']

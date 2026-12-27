@@ -19,7 +19,7 @@ Use `./kai verify --focus compile` to compare eager training and Inductor on one
 
 For CPT, SFT and QAT, `train` accepts `--compile off|mlp|block` on CPU and CUDA. The default is off. Reapply the flag on resume to keep compiling. Module names and checkpoint weights are portable between modes. Floating-point rounding can differ.
 
-With `plan --goal throughput`, the default `--compile auto` tests both scopes on the winning layout when prepared data or `--max-steps` supplies a training duration. Recompute, prefetch and compilation trials share one additional layout budget. Recommendations require VRAM headroom, consistent speed gains and enough training to recover warmup costs.
+With `plan --goal throughput`, the default `--compile auto` tests compilation on finalists when prepared data or `--max-steps` supplies a training horizon. Checkpointing, prefetch, FSDP2 communication and compilation share the overall worker budget. Changes must fit each GPU and show a stable speedup that repays extra warmup.
 
 ### Command roles and memory options
 
@@ -27,7 +27,7 @@ With `plan --goal throughput`, the default `--compile auto` tests both scopes on
 - `verify --focus execution` compares recomputation, prefetch and CPU offload. `verify --focus mp` compares serial and pipelined MP at identical cuts. Recheck affected paths after hardware, precision, kernel or code changes.
 - `plan` times training updates, checks per-device memory and estimates warmup payback. Runtime kernel probes and nonfinite guards remain active. Cross-configuration loss and sampled gradient comparisons belong to `verify`.
 - `train` defaults to `--activation-checkpointing full`. Use `alternate` for every other layer, `off` to disable decoder recomputation, or `offload` to save checkpoint inputs on CPU. `--activation-offload-mib` defaults to 1024 MiB of live offloaded data per process. `--h2d-prefetch on` stages the next microbatch on a CUDA stream. MP pipelines manage their own input transfers. Repeat these options on resume to retain them.
-- Throughput planning with prepared data tries feasible recomputation policies and tests prefetch for multiple microbatches. Automatic CPU offload is a fallback for tight single-GPU, DDP or FSDP2 placements. Pin the options above to restrict the search.
+- Throughput planning considers feasible recomputation policies and tests prefetch for multiple microbatches. Automatic CPU offload is reserved for memory pressure on single GPU, DDP and FSDP2. Pin the settings above to opt out.
 
 <a id="plan"></a>
 ## Plan: `./kai plan`
@@ -54,12 +54,12 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--optimizer-config JSON` | Built-in config | With `--optimizer mix`, set the optimizer, weight decay and learning rates per group. |
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | Use native BF16 when available. Otherwise prefer FP32; CPT can fall back to FP16 with a warning if needed to fit. For SFT, FP16 is opt-in. |
 | `--tf32 {auto,on,off}` | `auto` | Independently allow TF32 for eligible FP32 CUDA operations when the selected GPUs support it. |
-| `--goal {auto,fit,throughput}` | `auto` | Use throughput with prepared data and benchmarking enabled, otherwise fit. `fit` favors fewer GPUs. `throughput` checks VRAM for each CE and layout combination, then compares aggregate supervised tokens/s on eligible single GPU, DDP, serial MP, pipelined MP and FSDP2 runs at the same precision. |
+| `--goal {auto,fit,throughput}` | `auto` | Defaults to throughput with benchmarks and fit otherwise. Fit favors fewer GPUs. Throughput estimates first, screens promising configurations, then rechecks finalists. |
 | `--parallelism MODE` | Unset (automatic) | Only consider `ddp`, `fsdp2`, `mp`, or `mp-pipeline` when explicitly chosen. |
 | `--max-length N` | Start at `2048` tokens | Try shorter windows only if no length was specified. |
 | `--loss-backend` / `--logit-chunk-size` | `auto` | `throughput` compares standard and chunked CE. Pin a backend or a chunk size to narrow the search. |
 | `--compare-fused` | Off | With `--goal throughput`, add Liger fused CE to the synthetic trials when its optional dependencies are installed. The recommended train command carries the measured winner. |
-| `--batch-size N` | `1` per GPU | Set examples per batch per device. |
+| `--batch-size N` | Automatic | Pin examples per GPU. Throughput can test divisors of the global batch when omitted. |
 | `--packing {off,bucket,bfd}` | Automatic | Throughput can compare bucketing and packing on prepared lengths. Both `bucket` and `bfd` require `--token-budget`. [Grouping rules](variable-length.md) |
 | `--token-budget N` | Unset | Set decoder tokens per microbatch and choose its example count automatically. |
 | `--token-budget-scope {rank,global}` | `rank` | `global` divides the requested budget by data-parallel ranks and gradient accumulation. |
@@ -70,6 +70,8 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--gradient-accumulation N` | Depends on layout | Pin microbatches per rank. Global batches can differ between layouts. Mutually exclusive with `--global-batch-size`. |
 | `--warmup` | Off | Pass automatic LR warmup to the recommended train command. Does not change benchmark warmup. |
 | `--seed N` | `42` | Match the training shuffle when estimating a capped, partial epoch. |
+| `--budget-seconds N` | `600` | Total worker seconds including startup, warmup, retries, rechecks and compilation. |
+| `--fsdp-policy` | Automatic | With `--parallelism fsdp2`, pin `full`, `keep`, `accumulate` or `keep-accumulate`. |
 | `--no-benchmark` | Off | Estimate VRAM and skip all synthetic trials. |
 | `--details` | Off | Show memory estimates, candidate layouts, and trial diagnostics. |
 | `--json` | Off | Print machine-readable output instead of text. |
@@ -166,7 +168,7 @@ Use Doctor to check the actual GPU before choosing a backend. `--check-ce` compa
 ```sh
 ./kai doctor --check-ce
 ./kai doctor --check-ce --loss-backend fused
-./kai plan cpt --goal throughput --compare-fused --json plan.json
+./kai plan cpt --goal throughput --compare-fused --json
 ```
 
 The last command measures standard, chunked and fused CE across eligible layouts. Copy its `recommended_usage` to train with the selected backend and chunk size. Without `--compare-fused`, throughput planning keeps the native PyTorch comparison.

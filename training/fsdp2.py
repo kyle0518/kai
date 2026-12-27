@@ -1,4 +1,40 @@
 """Native PyTorch FSDP2 for full-weight single-node CPT/SFT."""
+from contextlib import contextmanager
+
+
+POLICIES = ('full', 'keep', 'accumulate', 'keep-accumulate')
+
+
+def keep_weights(policy):
+    return policy in ('keep', 'keep-accumulate')
+
+
+def delay_sync(policy):
+    return policy in ('accumulate', 'keep-accumulate')
+
+
+def configure(model, args, hardware, saved):
+    prior = (saved or {}).get('fsdp_policy', 'full')
+    policy = getattr(args, 'fsdp_policy', None) or prior
+    if policy not in POLICIES or (saved and policy != prior):
+        raise ValueError('FSDP2 communication policy must match the checkpoint')
+    if policy != 'full' and getattr(args, 'fsdp_cpu_offload', False):
+        raise ValueError('FSDP2 CPU offload requires --fsdp-policy full')
+    model._kai_fsdp_policy = hardware['fsdp_policy'] = policy
+
+
+@contextmanager
+def defer_sync(model):
+    """Hold full gradients locally until the final (possibly dummy) backward."""
+    model.set_requires_gradient_sync(False)
+    try:
+        model.set_is_last_backward(False)
+        yield
+    finally:
+        model.set_requires_gradient_sync(True)
+        model.set_is_last_backward(True)
+
+
 def wrap(model, device, group, dtype, offload):
     import torch
     from torch.distributed.device_mesh import init_device_mesh
@@ -7,7 +43,8 @@ def wrap(model, device, group, dtype, offload):
     mesh = init_device_mesh(device.type, (group.size,))
     precision = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32) \
         if dtype == torch.bfloat16 else MixedPrecisionPolicy()
-    options = dict(mesh=mesh, mp_policy=precision, reshard_after_forward=True)
+    policy = getattr(model, '_kai_fsdp_policy', 'full')
+    options = dict(mesh=mesh, mp_policy=precision, reshard_after_forward=not keep_weights(policy))
     if offload:
         options['offload_policy'] = CPUOffloadPolicy()
     decoder = model.model
@@ -20,6 +57,7 @@ def wrap(model, device, group, dtype, offload):
     if model.config.tie_word_embeddings and model.lm_head.weight is not decoder.embed_tokens.weight:
         raise RuntimeError('FSDP2 lost Qwen input/output weight tying')
     model._kai_fsdp2 = True
+    model._kai_fsdp_delay = delay_sync(policy)
     # The FSDP2 mixed precision policy already casts gathered parameters.
     model._kai_amp = None
     return model

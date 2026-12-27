@@ -54,7 +54,8 @@ def mp_groups(cards, width):
 def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             stage='cpt', mixed_precision='auto', tf32='auto', pipeline=None, parallelism=None, nproc=None,
             token_batching=False, token_memory_shape=None, mp_size=None, accumulation=None,
-            activation_checkpointing='full', activation_offload_mib=0, auto_activations=False, measure=True):
+            activation_checkpointing='full', activation_offload_mib=0, auto_activations=False, measure=True,
+            fsdp_policy=None):
     shape = budget['shape']
     requested = PARALLEL_LAYOUTS.get(parallelism)
     mtp_depth = budget.get('mtp_depth', 0)
@@ -114,15 +115,21 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                         if cuts is None:
                             cuts = costs.partition(len(cards))
                         states = costs.layout(cuts)
-                peaks = estimate(shape, states, mode=mode, cut=cuts, **options)
+                sharding = (fsdp_policy or 'full') if mode == 'fsdp2' else 'full'
+
+                def forecast(name):
+                    values = estimate(shape, states, mode=mode, cut=cuts,
+                                      **dict(options, activation_checkpointing=name))
+                    if sharding == 'full':
+                        return values
+                    from .plan_memory import fsdp_peaks
+                    return fsdp_peaks(values, sharding, budget['parameters'], mixed)
+
+                peaks = forecast(activation_checkpointing)
                 policy, alternatives = activation_checkpointing, ()
                 if auto_activations:
                     def safe(estimates):
                         return all(p.required <= g.free for p, g in zip(estimates, cards, strict=True))
-
-                    def forecast(name):
-                        return estimate(shape, states, mode=mode, cut=cuts,
-                                        **dict(options, activation_checkpointing=name))
 
                     if safe(peaks) and goal == 'throughput':
                         alternatives = tuple((name, trial) for name in ('off', 'alternate')
@@ -134,7 +141,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                             policy, peaks = 'offload', host
                 yield Layout(mode, cards, peaks, mixed, enabled, pipelined, muon_compute_dtype,
                              budget.get('linear_ce'), cuts=cuts, activation_checkpointing=policy,
-                             activation_options=alternatives)
+                             activation_options=alternatives, fsdp_policy=sharding)
 
     def usable(card):
         return ((mixed_precision != 'bf16' or card.bf16)
@@ -407,7 +414,7 @@ def report(args, torch, *, progress=None):
                                       accumulation=units or args.gradient_accumulation,
                                       activation_checkpointing=args.activation_checkpointing,
                                       auto_activations=args._auto_activations and not args.no_benchmark,
-                                      measure=not args.no_benchmark,
+                                      measure=not args.no_benchmark, fsdp_policy=args.fsdp_policy,
                                       activation_offload_mib=args.activation_offload_mib,
                                       token_memory_shape=token_shape if token_batching else None):
                     if units and units % layout.replicas:
@@ -491,8 +498,8 @@ def report(args, torch, *, progress=None):
                            'backward (including logits/loss), optimizer update and extra safety margin. '
                            'Model/data access and runtime errors unrelated to VRAM are not checked.')
     if layout and layout.batches:
-        result['notes'].append('Throughput trials use the same length-stratified sample. '
-                               'Shortlisted placements use their measured CE when it fits.')
+        result['notes'].append('Trials share a sample of prepared lengths or fixed synthetic rows. '
+                               'Estimates only prioritize candidates. Timed updates determine throughput.')
     elif args.token_budget is not None and args.packing is None:
         args.packing = 'bucket'
     comparison = None
@@ -506,6 +513,13 @@ def report(args, torch, *, progress=None):
             progress.finish(why, status='SKIP', stage=(4, 'Layout trials'))
         if comparison is not None:
             result['benchmark'] = comparison
+            screening = comparison.pop('screening', None)
+            if screening and result.get('ce_candidates'):
+                for item, decision in zip(result['ce_candidates'], screening, strict=True):
+                    item.update(decision)
+            if comparison.get('gdn_fallback'):
+                args.gdn_kernels = result['gdn_kernels'] = 'off'
+                result['notes'].append('Automatic GDN probe timed out. All timings and the command use PyTorch GDN.')
             chosen = next((trial for trial in comparison['runs'] if trial.get('selected')), {})
             if chosen.get('varlen'):
                 result['varlen'] = chosen['varlen']
@@ -520,6 +534,8 @@ def report(args, torch, *, progress=None):
     args.activation_checkpointing = result['activation_checkpointing'] = chosen.get(
         'activation_checkpointing', layout.activation_checkpointing if layout else args.activation_checkpointing)
     args.h2d_prefetch = result['h2d_prefetch'] = chosen.get('h2d_prefetch', 'on' if args.h2d_prefetch == 'on' else 'off')
+    if layout is not None and layout.mode == 'fsdp2':
+        args.fsdp_policy = result['fsdp_policy'] = layout.fsdp_policy
     args.compile_mode = result['compile_mode'] = chosen.get('compile_mode', 'off')
     if layout is not None and layout.batches:
         args = layout.batches.options(args)
@@ -647,7 +663,7 @@ def main(argv=None):
 
     optimizer_mix.add_option(parser)
     parser.add_argument('--goal', choices=('auto', 'fit', 'throughput'), default='auto',
-                        help='auto uses throughput with prepared data and benchmarks, otherwise fit. '
+                        help='auto uses throughput with benchmarks, otherwise fit. '
                              'Fit favors fewer GPUs. Throughput compares standard and chunked CE '
                              'across eligible GPU layouts by aggregate tokens/s')
     parser.add_argument('--compare-fused', action='store_true',
@@ -655,7 +671,7 @@ def main(argv=None):
     parser.add_argument('--max-length', type=int, metavar='N',
                         help='fixed context length; omit to try 2048 and shorter windows as needed')
     parser.add_argument('--batch-size', type=int, metavar='N',
-                        help='fix examples per device (default: 1). Throughput can tune it using prepared lengths')
+                        help='fix examples per device. Throughput tunes legal microbatch sizes when omitted')
     add_token_batching_options(parser)
     execution.add_options(parser, runtime=True, planner=True)
     parser.add_argument('--benchmark-cache', type=Path, metavar='DIR',
@@ -687,6 +703,9 @@ def main(argv=None):
                         help='exact output path, must not exist; omit for first free runs/<stage>-01, -02, etc.')
     parser.add_argument('--no-benchmark', action='store_true',
                         help='use VRAM estimates only; skip synthetic training trials')
+    from .planning.budget import DEFAULT_SECONDS
+    parser.add_argument('--budget-seconds', type=parse_positive_int, default=DEFAULT_SECONDS, metavar='SECONDS',
+                        help=f'total trial budget including worker startup, warm-up and rechecks (default: {DEFAULT_SECONDS}s)')
     from .plan_benchmark import STARTUP_TIMEOUT, TIMEOUT
     parser.add_argument('--benchmark-startup-timeout', type=int, default=STARTUP_TIMEOUT, metavar='SECONDS',
                         help=f'per-layout setup and warm-up limit (default: {STARTUP_TIMEOUT}s)')
@@ -697,7 +716,7 @@ def main(argv=None):
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
     if args.goal == 'auto':
-        args.goal = 'throughput' if not args.no_benchmark and plan_eta.has_training_file(args) else 'fit'
+        args.goal = 'fit' if args.no_benchmark else 'throughput'
     args._auto_activations = args.activation_checkpointing == 'auto'
     if args._auto_activations:
         args.activation_checkpointing = 'full'

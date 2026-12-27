@@ -1,5 +1,5 @@
 """Single-node launch and token-weighted reduction shared by DDP and FSDP2."""
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 import os
@@ -129,35 +129,39 @@ def backward(wrapper, local_batches, fallback, group, global_tokens, scaler, pad
     if hasattr(base, '_kai_copy_stream'):
         from .activations import prefetch
         local_batches = prefetch(base, local_batches, pad)
-    for index, batch in enumerate(local_batches):
-        # DDP requires that all ranks participate, including a partially empty final global batch.
-        # FSDP2 synchronizes each microbatch so unsharded gradients never
-        # accumulate between backwards. DDP still reduces only the last one.
-        sync = (nullcontext() if getattr(wrapper, '_kai_fsdp2', False) or index + 1 == count
-                else wrapper.no_sync())
-        with sync:
-            # Token-planned ranks pad with None and consume their deterministic
-            # packed/padded fallback directly. Legacy uneven tails instead contain
-            # an empty list; keep the historical one-row fallback contract so
-            # collate() never sees an empty batch. Both paths have zero token weight.
-            if batch is None:
-                effective = fallback
-            elif isinstance(batch, (list, tuple)) and not batch:
-                from .variable import VariableLengthBatch
+    sharded = getattr(wrapper, '_kai_fsdp2', False)
+    with ExitStack() as accumulation:
+        if sharded and count > 1 and getattr(wrapper, '_kai_fsdp_delay', False):
+            from .fsdp2 import defer_sync
+            accumulation.enter_context(defer_sync(wrapper))
+        for index, batch in enumerate(local_batches):
+            last = index + 1 == count
+            if last:
+                accumulation.close()
+            sync = nullcontext() if sharded or last else wrapper.no_sync()
+            with sync:
+                # Token-planned ranks pad with None and consume their deterministic
+                # packed/padded fallback directly. Legacy uneven tails instead contain
+                # an empty list; keep the historical one-row fallback contract so
+                # collate() never sees an empty batch. Both paths have zero token weight.
+                if batch is None:
+                    effective = fallback
+                elif isinstance(batch, (list, tuple)) and not batch:
+                    from .variable import VariableLengthBatch
 
-                effective = fallback if isinstance(fallback, VariableLengthBatch) else [fallback]
-            else:
-                effective = batch
-            ce = loss_sum(wrapper, effective, pad, device,
-                          track_components=track_components, mtp_depth=mtp_depth)
-            scale = group.size / global_tokens if batch else 0.0
-            if track_components:
-                ce, parts = ce
-                weighted = parts * scale
-                components = weighted if components is None else components + weighted
-            value = ce * scale
-            scaler.scale(value).backward()
-        total = value.detach() if total is None else total + value.detach()
+                    effective = fallback if isinstance(fallback, VariableLengthBatch) else [fallback]
+                else:
+                    effective = batch
+                ce = loss_sum(wrapper, effective, pad, device,
+                              track_components=track_components, mtp_depth=mtp_depth)
+                scale = group.size / global_tokens if batch else 0.0
+                if track_components:
+                    ce, parts = ce
+                    weighted = parts * scale
+                    components = weighted if components is None else components + weighted
+                value = ce * scale
+                scaler.scale(value).backward()
+            total = value.detach() if total is None else total + value.detach()
     if components is not None:
         # One small collective, with the same token weights as the update.
         reduced = torch.cat((total.view(1), components))

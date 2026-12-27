@@ -382,7 +382,7 @@ class PlanTests(unittest.TestCase):
         args.no_benchmark = False
         with redirect_stderr(io.StringIO()):
             for responses, expected, decision in (
-                ([p(299), p(302)], mp, 'near_tie'),
+                ([p(299), p(302)], fsdp, 'near_tie'),
                 ([dict(status='oom'), p(302)], fsdp, 'only_completed'),
                 ([dict(status='oom'), dict(status='timeout')], None, 'failed'),
             ):
@@ -409,20 +409,20 @@ class PlanTests(unittest.TestCase):
                   patch.object(plan_benchmark, 'worker_command', side_effect=responses) as worker,
                   redirect_stdout(stdout)):
                 cli.main(['plan', 'cpt', '--goal', 'throughput', '--optimizer', 'adafactor',
-                          '--max-length', '128', '--json', *tail])
+                          '--batch-size', '1', '--max-length', '128', '--json', *tail])
             return json.loads(stdout.getvalue()), worker.call_args_list
 
         def result(rate):
             return dict(status='passed', tokens_per_second=rate)
 
-        doc, calls = run([dict(status='failed', error='NCCL failed'), result(300), result(250), result(220)])
-        self.assertEqual([x.kwargs['payload']['mode'] for x in calls], ['ddp', 'split', 'split', 'fsdp2'])
+        doc, calls = run([dict(status='failed', error='NCCL failed'), result(220), result(300), result(250)])
+        self.assertEqual([x.kwargs['payload']['mode'] for x in calls], ['ddp', 'fsdp2', 'split', 'split'])
         self.assertEqual(doc['parallelism'], 'mp')
         self.assertEqual(doc['layout_options'][0]['status'], 'trial_failed')
         self.assertIn('--parallelism mp', doc['recommended_usage'])
 
         doc, _ = run([result(296), result(300), result(220), result(210)])
-        self.assertEqual(doc['parallelism'], 'ddp')
+        self.assertEqual(doc['parallelism'], 'fsdp2')
         self.assertEqual(doc['benchmark']['decision'], 'near_tie')
 
         doc, calls = run([dict(status='oom')] * 4)
@@ -544,7 +544,7 @@ class PlanTests(unittest.TestCase):
                   patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': ','.join(str(i) for i in range(len(devices)))}),
                   redirect_stdout(out)):
                 cli.main(['plan', 'cpt', '--parallelism', mode, '--optimizer', 'adafactor',
-                          '--max-length', '128', '--json', *tail])
+                          '--batch-size', '1', '--max-length', '128', '--json', *tail])
             result = json.loads(out.getvalue())
             if mode == 'ddp' and result['recommendation']:
                 worker.assert_called_once()
@@ -908,7 +908,7 @@ print('result-marker', flush=True)
                   patch.object(plan, 'detect', return_value=(gpu, 1, False, [])),
                   patch.object(plan, 'model_budget', return_value=(
                       qwen.BASE_REVISION, dict(self.budget, parameters=100)))):
-                cli.main(['plan', stage, '--max-length', '128', *opts])
+                cli.main(['plan', stage, '--no-benchmark', '--max-length', '128', *opts])
             lines = out.getvalue().splitlines()
             self.assertEqual(lines[0], 'Recommended usage:')
             command = shlex.split(lines[1])
@@ -1198,13 +1198,14 @@ class RealModelPlan(unittest.TestCase):
                 return dict(status='passed', tokens_per_second={512: 620, 256: 610, 128: 550}[size])
             return dict(status='passed', tokens_per_second=380)
 
-        doc = self.dual_t4_plan(4096, measure)
+        doc = self.dual_t4_plan(4096, measure, '--batch-size', '1')
         runs = doc['benchmark']['runs']
-        self.assertEqual({(r['mode'], r['mp_pipeline']) for r in runs},
+        self.assertLess(len(runs), len(doc['ce_candidates']))
+        self.assertEqual({(r['mode'], r['mp_pipeline']) for r in doc['ce_candidates']},
                          {('ddp', False), ('single', False), ('split', False), ('split', True), ('fsdp2', False)})
         self.assertEqual({r['global_batch_size'] for r in runs}, {16})
         self.assertEqual({r['trial_global_batch_size'] for r in runs}, {4})
-        self.assertEqual({r['linear_ce']['chunk_size'] for r in runs if r['mode'] == 'ddp'}, {128, 256, 512})
+        self.assertEqual({r['linear_ce']['chunk_size'] for r in runs if r['mode'] == 'ddp'}, {512})
         standard = next(row for row in doc['ce_candidates']
                         if row['mode'] == 'ddp' and row['linear_ce']['backend'] == 'standard')
         self.assertEqual(standard['status'], 'insufficient_vram')
@@ -1231,7 +1232,7 @@ class RealModelPlan(unittest.TestCase):
             fast = layout.mode == 'split' and not layout.mp_pipeline and layout.linear_ce['backend'] == 'standard'
             return dict(status='passed', tokens_per_second=500 if fast else 400)
 
-        doc = self.dual_t4_plan(2048, measure, '--global-batch-size', '6')
+        doc = self.dual_t4_plan(2048, measure, '--batch-size', '1', '--global-batch-size', '6')
         self.assertEqual(doc['parallelism'], 'mp')
         self.assertEqual(doc['linear_ce'], dict(backend='standard'))
         self.assertIn('--loss-backend standard', doc['recommended_usage'])
@@ -1561,8 +1562,8 @@ class RealModelPlan(unittest.TestCase):
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             cli.main(['train','cpt','--device','cpu','--validation-windows','1','--no-wandb','--no-hf-upload',*flags])
         seen = sum(json.loads(x)['supervised_tokens'] for x in (destination/'metrics.jsonl').read_text().splitlines())
-        serial = next(x for x in eta['layouts'] if x['mode']=='split' and not x['mp_pipeline'])
-        self.assertEqual(seen, serial['supervised_tokens'])
+        single = next(x for x in eta['layouts'] if x['mode'] == 'single')
+        self.assertEqual(seen, single['supervised_tokens'])
         text = io.StringIO()
         with redirect_stdout(text):
             plan.print_training_time(eta)

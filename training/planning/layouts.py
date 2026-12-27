@@ -1,5 +1,5 @@
 """Layout representation, feasibility preferences and explanations."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .. import plan_search
 from .batch_search import Batches
@@ -28,6 +28,17 @@ class Layout:
     cuts: tuple = ()
     activation_checkpointing: str = 'full'
     activation_options: tuple = ()
+    fsdp_policy: str = 'full'
+
+    def execution(self, activation, fsdp_policy, parameters):
+        """Start from a measured base. Include both storage and communication costs."""
+        peaks = self.peaks if activation == self.activation_checkpointing else dict(self.activation_options)[activation]
+        if fsdp_policy != self.fsdp_policy:
+            from ..plan_memory import fsdp_peaks
+            if self.mode != 'fsdp2' or self.fsdp_policy != 'full':
+                raise ValueError('Cannot override a fixed FSDP2 layout')
+            peaks = fsdp_peaks(peaks, fsdp_policy, parameters, self.mixed_precision)
+        return replace(self, activation_checkpointing=activation, fsdp_policy=fsdp_policy, peaks=peaks)
 
     @property
     def replicas(self):
@@ -56,6 +67,7 @@ def layout_report(layout):
     muon_dtype = getattr(layout, 'muon_compute_dtype', None)
     return dict(mode=layout.mode, parallelism=LAYOUT_PARALLELISMS.get((layout.mode, layout.mp_pipeline)),
                 **({'muon_compute_dtype': muon_dtype} if muon_dtype else {}),
+                **(dict(fsdp_policy=layout.fsdp_policy) if layout.mode == 'fsdp2' else {}),
                 selected_gpus=[g.index for g in layout.cards],
                 **(dict(mp_size=len(layout.cards), mp_cuts=list(layout.cuts)) if layout.mode == 'split' else {}),
                 mixed_precision=layout.mixed_precision, tf32=layout.tf32, mp_pipeline=layout.mp_pipeline,
@@ -68,6 +80,9 @@ def layout_options(args, candidates, selected, comparison, *, nccl, cards):
     """Explain unselected paths independently of the display and measured scores."""
     options = []
     tested = plan_search.best_runs((comparison or {}).get('runs', []))
+    search = (comparison or {}).get('search', {})
+    excluded = {(item['mode'], item['mp_pipeline']): item['reasons']
+                for item in search.get('excluded', [])}
     modes = [('ddp', False), ('split', True), ('split', False), ('fsdp2', False)]
     if any(layout.mode == 'single' for layout in candidates) and args.goal == 'throughput':
         modes.append(('single', False))
@@ -83,9 +98,8 @@ def layout_options(args, candidates, selected, comparison, *, nccl, cards):
                            reason=trial.get('error', trial['status']))
             else:
                 winner = tested.get((selected.mode, selected.mp_pipeline)) if selected else None
-                if winner and trial['tokens_per_second'] >= .95 * winner['tokens_per_second']:
-                    reason = ('within 5%; preferred DDP' if selected.mode == 'ddp' else
-                              'within 5%; preferred the simpler layout')
+                if winner and plan_search.score(trial) >= .95 * plan_search.score(winner):
+                    reason = 'similar measured throughput'
                     row.update(status='near_tie', reason=reason)
                 else:
                     row.update(status='slower', reason='lower measured throughput')
@@ -118,14 +132,19 @@ def layout_options(args, candidates, selected, comparison, *, nccl, cards):
                 gpu, need = min(zip(best.cards, best.peaks, strict=True), key=lambda pair: pair[0].free - pair[1].required)
                 row.update(status='insufficient_vram', reason='not enough VRAM', gpu=gpu.index,
                            free_bytes=gpu.free, required_bytes=need.required)
-            elif selected and selected.mode == 'single':
-                row.update(status='not_tested', reason='one GPU was enough')
             elif args.no_benchmark:
                 row.update(status='not_tested', reason='benchmark disabled')
             elif selected and comparison and not any(
                     x.spare >= 0 and x.mixed_precision == selected.mixed_precision and x.tf32 == selected.tf32
                     for x in same):
                 row.update(status='not_tested', reason='does not fit at the trial precision')
+            elif key in excluded and (why := next((reason for reason in excluded[key]
+                                                   if not reason.startswith('extra CE')), None)):
+                row.update(status='not_tested', reason=why)
+            elif comparison and comparison.get('budget_limited'):
+                row.update(status='not_tested', reason='trial budget reached')
+            elif selected and args.goal == 'fit' and selected.mode == 'single':
+                row.update(status='not_tested', reason='one GPU was enough')
             elif selected and args.goal == 'fit' and len(best.cards) > len(selected.cards):
                 row.update(status='not_tested', reason='needs more GPUs')
             else:
