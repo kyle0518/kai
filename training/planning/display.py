@@ -119,6 +119,24 @@ def print_training_time(report, *, details=False):
               'Training time is projected from supervised tokens/s.')
 
 
+def print_scaling(benchmark):
+    """Compare the fastest observed recipes only when they used the same work."""
+    # Fixed batches draw the same seeded prefix. Regrouped rows need the
+    # shared sample, since the same token count could describe other examples.
+    passed = [r for r in benchmark['runs'] if r['status'] == 'passed'
+              and (benchmark.get('sample') or not r.get('token_budget'))]
+    single = max((r for r in passed if r['mode'] == 'single'), key=lambda r: r['tokens_per_second'], default=None)
+    multi = max((r for r in passed if r['mode'] != 'single'), key=lambda r: r['tokens_per_second'], default=None)
+    if not single or not multi or single['tokens_per_second'] <= 0:
+        return
+    fields = ('workload', 'trial_global_batch_size', 'trial_supervised_tokens', 'trial_effective_tokens')
+    if any(single.get(k) is None or single[k] != multi.get(k) for k in fields):
+        return
+    change = multi['tokens_per_second'] / single['tokens_per_second'] - 1
+    name = option_name(multi['mode'], multi['mp_pipeline'])
+    print(f'  Single GPU baseline | no inter-GPU traffic | best measured multi-GPU ({name}) {change:+.1%} tok/s')
+
+
 def print_search(benchmark, details):
     if not (search := benchmark.get('search')):
         return
@@ -127,6 +145,7 @@ def print_search(benchmark, details):
           f"{search['completed']}/{search['measured']} initial and batch trials passed")
     print(f"Trial workers | {benchmark['workers_launched']} launches in "
           f"{benchmark['elapsed_seconds']:.1f}/{benchmark['budget_seconds']}s including setup and rechecks")
+    print_scaling(benchmark)
     if details:
         if extra := search.get('lower_recompute'):
             print(f"  {extra} extra trials used smaller CE projections to reduce recomputation")

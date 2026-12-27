@@ -7,6 +7,7 @@ from . import plan_eta
 
 
 CHUNKS = (2048, 1024, 512, 256, 128)
+SMALL_CHUNKS = (64, 32)
 
 
 def compare_fused(args):
@@ -62,6 +63,40 @@ def label(policy):
     if not policy:
         return ''
     return policy['backend'] + (f"/{policy['chunk_size']}" if 'chunk_size' in policy else '')
+
+
+def ce_layouts(args, choices, estimate):
+    """Try narrow projections only to admit a previously infeasible placement."""
+    backoff = (args.stage == 'cpt' and args.goal == 'throughput' and not args.no_benchmark
+               and getattr(args, 'logit_chunk_size', None) in (None, 'auto')
+               and dict(backend='chunked', chunk_size=min(CHUNKS)) in choices)
+
+    def key(layout):
+        # DDP can enlarge its replica group once the projection shrinks.
+        width = None if layout.mode == 'ddp' else len(layout.cards)
+        return layout.mode, layout.mp_pipeline, width, layout.mixed_precision, layout.tf32
+
+    blocked, fits = set(), set()
+    for choice in choices:
+        for layout in estimate(choice):
+            if backoff:
+                if layout.spare >= 0:
+                    fits.add(key(layout))
+                elif choice.get('chunk_size') == min(CHUNKS):
+                    blocked.add(key(layout))
+            yield layout
+    missing = blocked - fits
+    for size in SMALL_CHUNKS:
+        if not missing:
+            break
+        # Avoid repartitioning MP or rebuilding FSDP state to retry just DDP.
+        modes = {mode for mode, *_ in missing}
+        for layout in estimate(dict(backend='chunked', chunk_size=size), modes=modes):
+            if key(layout) in missing:
+                if layout.spare >= 0:
+                    fits.add(key(layout))
+                yield layout
+        missing.difference_update(fits)
 
 
 def global_units(args, cards):

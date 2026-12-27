@@ -55,7 +55,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             stage='cpt', mixed_precision='auto', tf32='auto', pipeline=None, parallelism=None, nproc=None,
             token_batching=False, token_memory_shape=None, mp_size=None, accumulation=None,
             activation_checkpointing='full', activation_offload_mib=0, auto_activations=False, measure=True,
-            fsdp_policy=None):
+            fsdp_policy=None, modes=None):
     shape = budget['shape']
     requested = PARALLEL_LAYOUTS.get(parallelism)
     mtp_depth = budget.get('mtp_depth', 0)
@@ -63,6 +63,8 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
     uses_muon = budget.get('requires_muon', optimizer == 'muon')
 
     def make(mode, cards):
+        if modes is not None and mode not in modes:
+            return
         if (requested is not None and requested[0] != mode) or (pipeline is True and mode != 'split'):
             return
         caps = precision.merge([gpu.capabilities() for gpu in cards])
@@ -406,9 +408,10 @@ def report(args, torch, *, progress=None):
                 if args.global_batch_size % batch:
                     continue
                 units = args.global_batch_size // batch
-            for policy in plan_search.policies(args, budgets[kind].get('linear_ce'), policy_length, policy_batch):
+
+            def project(policy, *, modes=None):
                 profile = dict(budgets[kind], linear_ce=policy, global_units=units)
-                for layout in layouts(cards, profile, goal=planning_goal, optimizer=kind, batch_size=batch,
+                for layout in layouts(cards, profile, goal=planning_goal, optimizer=kind, batch_size=batch, modes=modes,
                                       max_length=length, nccl=nccl, stage=args.stage,
                                       mixed_precision=args.mixed_precision, tf32=args.tf32, pipeline=args.mp_pipeline,
                                       parallelism=args.parallelism, nproc=args.nproc,
@@ -423,7 +426,11 @@ def report(args, torch, *, progress=None):
                         continue
                     if layout.mp_pipeline and (units == 1 or getattr(args, 'gradient_accumulation', None) == 1):
                         continue
-                    yield plan_choices.Candidate(kind, layout)
+                    yield layout
+
+            choices = plan_search.policies(args, budgets[kind].get('linear_ce'), policy_length, policy_batch)
+            for layout in plan_search.ce_layouts(args, choices, project):
+                yield plan_choices.Candidate(kind, layout)
 
     lengths = plan_choices.context_lengths(args.max_length, metadata.get('context_limit', plan_choices.CONTEXT_TARGET))
     if size := getattr(args, 'lastkv_chunk_size', None):
