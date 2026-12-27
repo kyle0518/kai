@@ -149,7 +149,10 @@ class SFTTests(unittest.TestCase):
 
     def test_legacy_sft_resume_keeps_the_complete_validation_view(self):
         import torch
-        from training.data_cache_compat import AUTO_VALIDATION, ESC_OFF, VALIDATION_SAMPLING, before_engine_split
+        from training.data_cache_compat import (
+            AUTO_VALIDATION, ESC_OFF, LENGTH_BUCKETS, VALIDATION_SAMPLING,
+            _before_source_change, before_engine_split,
+        )
 
         def train(folder, *extra):
             with redirect_stdout(io.StringIO()):
@@ -158,10 +161,14 @@ class SFTTests(unittest.TestCase):
         train('legacy-source', '--max-steps', '1', '--eval-every', '0', '--loss-backend', 'standard')
         state = torch.load(self.root / 'legacy-source/checkpoint.pt',
                            weights_only=True, map_location='cpu')
-        from .resume_helpers import validation_at_buckets, validation_before_engine
+        from .resume_helpers import validation_at_buckets
 
         state['signature'] = validation_at_buckets(state['signature'])
-        state['signature'] = before_engine_split(validation_before_engine(state['signature']))
+        # Build the legacy fixture in the same order as the strict resume bridges.
+        prior = _before_source_change(state['signature'], LENGTH_BUCKETS, anchor='engine/policy.py')
+        self.assertIsNotNone(prior)
+        state['signature'] = before_engine_split(prior)
+        self.assertIsNotNone(state['signature'])
         state['signature']['data']['validation'].pop('sampling')
         state['signature']['source_sha256'].pop('validation_sampling.py')
         state['signature'].pop('linear_ce')

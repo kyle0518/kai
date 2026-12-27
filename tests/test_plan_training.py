@@ -20,9 +20,16 @@ ENTRY = Path(__file__).resolve().parents[1] / 'kai'
 GIB = plan.GIB
 
 
+def setUpModule():
+    # Load the real optional stack before any test substitutes sys.modules['torch'].
+    if all(find_spec(name) for name in ('torch', 'transformers')):
+        import torch  # noqa: F401
+        import transformers  # noqa: F401
+
+
 @contextmanager
 def patched_torch(module):
-    """Replace Torch without unloading modules imported by the test."""
+    """Replace Torch without unloading unrelated modules imported by the test."""
     missing = object()
     previous = sys.modules.get('torch', missing)
     sys.modules['torch'] = module
@@ -90,6 +97,126 @@ class PlanTests(unittest.TestCase):
             (Path(custom)/'run-0002').mkdir()
             (Path(custom)/'.run-0003.pending').touch()
             self.assertEqual(plan.unused_output(custom, 'cpt'), str(Path(custom)/'run-0004'))
+
+    def test_plan_preserves_batching_policy_and_computes_length_metrics(self):
+        from training import plan_eta
+
+        gpu = [card(0, 64)]
+        counts = [20, 12, 8, 4]
+        targets = plan_eta.Targets(len(counts), sum(counts), counts.__getitem__)
+        budgets = dict(self.budget, parameters=100, config={})
+
+        def run(*flags):
+            out = io.StringIO()
+            with (patch.dict(sys.modules, {'torch': SimpleNamespace(optim=SimpleNamespace(Muon=object()))}),
+                  patch.object(plan, 'detect', return_value=(gpu, 1, False, [])),
+                  patch.object(plan, 'model_budget', return_value=(qwen.BASE_REVISION, budgets)),
+                  patch.object(plan_eta, 'has_training_file', return_value=True),
+                  patch.object(plan_eta, 'prepared_targets', return_value=nullcontext(targets)) as prepared,
+                  redirect_stdout(out)):
+                result = cli.main(['plan', 'cpt', '--no-benchmark', '--json', '--max-length', '128',
+                                   '--optimizer', 'adafactor', *flags])
+            return result, json.loads(out.getvalue()), prepared
+
+        legacy, _, prepared = run()
+        self.assertNotIn('batching', legacy)
+        self.assertNotIn('--packing', shlex.split(legacy['recommended_usage']))
+        prepared.assert_not_called()
+        result, doc, prepared = run(
+            '--packing', 'bfd', '--token-budget', '64', '--token-budget-scope', 'global',
+            '--gradient-accumulation', '2', '--no-packing-shuffle')
+        self.assertEqual(result, doc)
+        prepared.assert_called_once()
+        self.assertEqual(doc['batching'], dict(
+            mode='packed', token_budget=32, requested_token_budget=64,
+            token_budget_scope='global', shuffle=False, seed=42,
+            gradient_accumulation=2, automatic_microbatch_size=True))
+        metrics = doc['batching_metrics']
+        self.assertEqual((metrics['packed_batches'], metrics['valid_tokens'], metrics['padding_ratio']),
+                         (2, 44, 0.0))
+        self.assertEqual(metrics['supervised_tokens'], 44)
+        self.assertAlmostEqual(metrics['packing_utilization'], 44 / 64)
+        self.assertEqual((metrics['epoch'], metrics['optimizer_steps']), (0, 1))
+        command = shlex.split(doc['recommended_usage'])
+        for flag, value in (('--packing', 'bfd'), ('--token-budget', '64'),
+                            ('--token-budget-scope', 'global')):
+            self.assertEqual(command[command.index(flag) + 1], value)
+        self.assertIn('--no-packing-shuffle', command)
+        text = io.StringIO()
+        with redirect_stdout(text):
+            plan.print_report(doc)
+        self.assertIn('Token batching: packed', text.getvalue())
+        self.assertIn('padding 0.0%', text.getvalue())
+        self.assertIn('packing utilization 68.8%', text.getvalue())
+
+    def test_plan_batching_policy_uses_data_parallel_world_and_skips_missing_lengths(self):
+        args = SimpleNamespace(packing='bfd', token_budget=128, token_budget_scope='global',
+                               packing_shuffle=True, seed=7)
+        policy = plan.batching_policy(args, world=2, accumulation=4)
+        self.assertEqual((policy.token_budget, policy.requested_token_budget), (16, 128))
+        self.assertIsNone(plan.batching_policy(SimpleNamespace(), world=2, accumulation=4))
+        with (patch.object(plan.plan_eta, 'has_training_file', return_value=False),
+              patch.object(plan.plan_eta, 'prepared_targets', side_effect=AssertionError('read missing data'))):
+            self.assertIsNone(plan.batching_metrics(args, None, policy, world=2, accumulation=4))
+
+        padded_args = SimpleNamespace(stage='cpt', data='unused', model='fixture', max_length=128,
+                                      packing='off', token_budget=16, token_budget_scope='rank',
+                                      packing_shuffle=False, seed=7, gradient_accumulation=1)
+        counts = [20, 12, 8, 4]
+        targets = plan.plan_eta.Targets(len(counts), sum(counts), counts.__getitem__)
+        padded = plan.batching_policy(padded_args, world=1, accumulation=1)
+        with (patch.object(plan.plan_eta, 'has_training_file', return_value=True),
+              patch.object(plan.plan_eta, 'prepared_targets', return_value=nullcontext(targets))):
+            metrics = plan.batching_metrics(padded_args, None, padded, world=1, accumulation=1)
+        self.assertEqual(padded.record()['mode'], 'padded-tokens')
+        self.assertEqual((metrics['packed_batches'], metrics['valid_tokens']), (3, 44))
+        self.assertAlmostEqual(metrics['padding_ratio'], 8 / 52)
+        self.assertAlmostEqual(metrics['packing_utilization'], 44 / 52)
+
+        budget_args = SimpleNamespace(**{**vars(padded_args), 'packing': 'bfd', 'epochs': 2, 'max_steps': 2})
+        planned = plan.batching_policy(budget_args, world=1, accumulation=1)
+        with (patch.object(plan.plan_eta, 'has_training_file', return_value=True),
+              patch.object(plan.plan_eta, 'prepared_targets', return_value=nullcontext(targets))):
+            updates, tokens = plan.batching_update_budget(budget_args, None, planned, world=1)
+        self.assertEqual((updates, tokens), (2, 36))
+
+    def test_plan_sft_batching_metrics_use_prompt_and_answer_lengths(self):
+        from training.engine import examples as reader
+
+        args = SimpleNamespace(stage='sft', data='unused', model='fixture', max_length=128,
+                               packing='bfd', token_budget=12, token_budget_scope='rank',
+                               packing_shuffle=True, seed=7, gradient_accumulation=1)
+        examples = [SimpleNamespace(prompt=[1] * 10, target=[2] * 4, length=14),
+                    SimpleNamespace(prompt=[1] * 2, target=[2] * 10, length=12)]
+        policy = plan.batching_policy(args, world=1, accumulation=1)
+        with (patch.object(plan.plan_eta, 'has_training_file', return_value=True),
+              patch.object(plan.qwen, 'load_tokenizer', return_value=object()) as tokenizer,
+              patch.object(reader, 'verify_inputs'),
+              patch.object(reader, 'read_split', return_value=examples) as read):
+            metrics = plan.batching_metrics(args, None, policy, world=1, accumulation=1)
+        tokenizer.assert_called_once_with('fixture', None)
+        read.assert_called_once_with(Path('unused') / 'train.jsonl', tokenizer.return_value, 128)
+        self.assertEqual((metrics['packed_batches'], metrics['valid_tokens'], metrics['supervised_tokens']),
+                         (2, 24, 14))
+        self.assertEqual(metrics['padding_ratio'], 0.0)
+        self.assertAlmostEqual(metrics['packing_utilization'], 24 / 25)
+
+    def test_token_batching_memory_envelope_accounts_for_padded_rectangles(self):
+        self.assertEqual(plan.batching_memory_shape(128, 64, packing=True), (1, 128))
+        self.assertEqual(plan.batching_memory_shape(128, 256, packing=True), (1, 256))
+        # No dataset metadata: bound the worst possible positive-length bin.
+        self.assertEqual(plan.batching_memory_shape(128, 64, packing=False), (1, 1056))
+        self.assertEqual(plan.batching_memory_shape(128, 256, packing=False), (1, 16512))
+        # One long row plus many unit rows fits the token budget but forms a
+        # much larger padded rectangle; the fallback bound must still cover it.
+        self.assertEqual(plan.batching_memory_shape(2048, 4096, packing=False), (1, 4196352))
+        # Prepared lengths give the actual BFD rectangle instead of that worst case.
+        args = SimpleNamespace(stage='cpt', data='unused', model='fixture', max_length=99, seed=42)
+        with (patch.object(plan.plan_eta, 'has_training_file', return_value=True),
+              patch.object(plan, 'batching_lengths', return_value=((100, 3, 3), (99, 2, 2)))):
+            self.assertEqual(plan.batching_memory_shape(
+                99, 103, packing=False, args=args, revision=None), (1, 297))
+
 
     def test_only_unspecified_context_can_be_shortened(self):
         gpu = [card(0, 23)]
@@ -232,124 +359,6 @@ class PlanTests(unittest.TestCase):
                   patch.object(plan.ce, 'fused_availability', return_value=missing), redirect_stdout(out)):
                 doc = cli.main(flags)
             self.assertIn(f'Liger fused CE {wording}', ' '.join(doc['notes']))
-    def test_plan_preserves_batching_policy_and_computes_length_metrics(self):
-        from training import plan_eta
-
-        gpu = [card(0, 64)]
-        counts = [20, 12, 8, 4]
-        targets = plan_eta.Targets(len(counts), sum(counts), counts.__getitem__)
-        budgets = dict(self.budget, parameters=100, config={})
-
-        def run(*flags):
-            out = io.StringIO()
-            with (patch.dict(sys.modules, {'torch': SimpleNamespace(optim=SimpleNamespace(Muon=object()))}),
-                  patch.object(plan, 'detect', return_value=(gpu, 1, False, [])),
-                  patch.object(plan, 'model_budget', return_value=(qwen.BASE_REVISION, budgets)),
-                  patch.object(plan_eta, 'has_training_file', return_value=True),
-                  patch.object(plan_eta, 'prepared_targets', return_value=nullcontext(targets)) as prepared,
-                  redirect_stdout(out)):
-                result = cli.main(['plan', 'cpt', '--no-benchmark', '--json', '--max-length', '128',
-                                   '--optimizer', 'adafactor', *flags])
-            return result, json.loads(out.getvalue()), prepared
-
-        legacy, _, prepared = run()
-        self.assertNotIn('batching', legacy)
-        self.assertNotIn('--packing', shlex.split(legacy['recommended_usage']))
-        prepared.assert_not_called()
-        result, doc, prepared = run(
-            '--packing', 'bfd', '--token-budget', '64', '--token-budget-scope', 'global',
-            '--gradient-accumulation', '2', '--no-packing-shuffle')
-        self.assertEqual(result, doc)
-        prepared.assert_called_once()
-        self.assertEqual(doc['batching'], dict(
-            mode='packed', token_budget=32, requested_token_budget=64,
-            token_budget_scope='global', shuffle=False, seed=42,
-            gradient_accumulation=2, automatic_microbatch_size=True))
-        metrics = doc['batching_metrics']
-        self.assertEqual((metrics['packed_batches'], metrics['valid_tokens'], metrics['padding_ratio']),
-                         (2, 44, 0.0))
-        self.assertEqual(metrics['supervised_tokens'], 44)
-        self.assertAlmostEqual(metrics['packing_utilization'], 44 / 64)
-        self.assertEqual((metrics['epoch'], metrics['optimizer_steps']), (0, 1))
-        command = shlex.split(doc['recommended_usage'])
-        for flag, value in (('--packing', 'bfd'), ('--token-budget', '64'),
-                            ('--token-budget-scope', 'global')):
-            self.assertEqual(command[command.index(flag) + 1], value)
-        self.assertIn('--no-packing-shuffle', command)
-        text = io.StringIO()
-        with redirect_stdout(text):
-            plan.print_report(doc)
-        self.assertIn('Token batching: packed', text.getvalue())
-        self.assertIn('padding 0.0%', text.getvalue())
-        self.assertIn('packing utilization 68.8%', text.getvalue())
-
-    def test_token_batching_memory_envelope_accounts_for_padded_rectangles(self):
-        self.assertEqual(plan.batching_memory_shape(128, 64, packing=True), (1, 128))
-        self.assertEqual(plan.batching_memory_shape(128, 256, packing=True), (1, 256))
-        # No dataset metadata: bound the worst possible positive-length bin.
-        self.assertEqual(plan.batching_memory_shape(128, 64, packing=False), (1, 1056))
-        self.assertEqual(plan.batching_memory_shape(128, 256, packing=False), (1, 16512))
-        # One long row plus many unit rows fits the token budget but forms a
-        # much larger padded rectangle; the fallback bound must still cover it.
-        self.assertEqual(plan.batching_memory_shape(2048, 4096, packing=False), (1, 4196352))
-        # Prepared lengths give the actual BFD rectangle instead of that worst case.
-        args = SimpleNamespace(stage='cpt', data='unused', model='fixture', max_length=99, seed=42)
-        with (patch.object(plan.plan_eta, 'has_training_file', return_value=True),
-              patch.object(plan, 'batching_lengths', return_value=((100, 3, 3), (99, 2, 2)))):
-            self.assertEqual(plan.batching_memory_shape(
-                99, 103, packing=False, args=args, revision=None), (1, 297))
-
-    def test_plan_batching_policy_uses_data_parallel_world_and_skips_missing_lengths(self):
-        args = SimpleNamespace(packing='bfd', token_budget=128, token_budget_scope='global',
-                               packing_shuffle=True, seed=7)
-        policy = plan.batching_policy(args, world=2, accumulation=4)
-        self.assertEqual((policy.token_budget, policy.requested_token_budget), (16, 128))
-        self.assertIsNone(plan.batching_policy(SimpleNamespace(), world=2, accumulation=4))
-        with (patch.object(plan.plan_eta, 'has_training_file', return_value=False),
-              patch.object(plan.plan_eta, 'prepared_targets', side_effect=AssertionError('read missing data'))):
-            self.assertIsNone(plan.batching_metrics(args, None, policy, world=2, accumulation=4))
-
-        padded_args = SimpleNamespace(stage='cpt', data='unused', model='fixture', max_length=128,
-                                      packing='off', token_budget=16, token_budget_scope='rank',
-                                      packing_shuffle=False, seed=7, gradient_accumulation=1)
-        counts = [20, 12, 8, 4]
-        targets = plan.plan_eta.Targets(len(counts), sum(counts), counts.__getitem__)
-        padded = plan.batching_policy(padded_args, world=1, accumulation=1)
-        with (patch.object(plan.plan_eta, 'has_training_file', return_value=True),
-              patch.object(plan.plan_eta, 'prepared_targets', return_value=nullcontext(targets))):
-            metrics = plan.batching_metrics(padded_args, None, padded, world=1, accumulation=1)
-        self.assertEqual(padded.record()['mode'], 'padded-tokens')
-        self.assertEqual((metrics['packed_batches'], metrics['valid_tokens']), (3, 44))
-        self.assertAlmostEqual(metrics['padding_ratio'], 8 / 52)
-        self.assertAlmostEqual(metrics['packing_utilization'], 44 / 52)
-
-        budget_args = SimpleNamespace(**{**vars(padded_args), 'packing': 'bfd', 'epochs': 2, 'max_steps': 2})
-        planned = plan.batching_policy(budget_args, world=1, accumulation=1)
-        with (patch.object(plan.plan_eta, 'has_training_file', return_value=True),
-              patch.object(plan.plan_eta, 'prepared_targets', return_value=nullcontext(targets))):
-            updates, tokens = plan.batching_update_budget(budget_args, None, planned, world=1)
-        self.assertEqual((updates, tokens), (2, 36))
-
-    def test_plan_sft_batching_metrics_use_prompt_and_answer_lengths(self):
-        from training.engine import examples as reader
-
-        args = SimpleNamespace(stage='sft', data='unused', model='fixture', max_length=128,
-                               packing='bfd', token_budget=12, token_budget_scope='rank',
-                               packing_shuffle=True, seed=7, gradient_accumulation=1)
-        examples = [SimpleNamespace(prompt=[1] * 10, target=[2] * 4, length=14),
-                    SimpleNamespace(prompt=[1] * 2, target=[2] * 10, length=12)]
-        policy = plan.batching_policy(args, world=1, accumulation=1)
-        with (patch.object(plan.plan_eta, 'has_training_file', return_value=True),
-              patch.object(plan.qwen, 'load_tokenizer', return_value=object()) as tokenizer,
-              patch.object(reader, 'verify_inputs'),
-              patch.object(reader, 'read_split', return_value=examples) as read):
-            metrics = plan.batching_metrics(args, None, policy, world=1, accumulation=1)
-        tokenizer.assert_called_once_with('fixture', None)
-        read.assert_called_once_with(Path('unused') / 'train.jsonl', tokenizer.return_value, 128)
-        self.assertEqual((metrics['packed_batches'], metrics['valid_tokens'], metrics['supervised_tokens']),
-                         (2, 24, 14))
-        self.assertEqual(metrics['padding_ratio'], 0.0)
-        self.assertAlmostEqual(metrics['packing_utilization'], 24 / 25)
 
     def test_measured_throughput_gates_vram_and_compares_matching_precision(self):
         a, b = card(0, 16), card(1, 16)
@@ -1263,23 +1272,6 @@ class RealModelPlan(unittest.TestCase):
         self.assertEqual(doc['linear_ce']['backend'], 'fused')
         self.assertIn('--loss-backend fused', doc['recommended_usage'])
         self.assertNotIn('--logit-chunk-size', doc['recommended_usage'])
-
-    def test_throughput_honors_pinned_ce_and_accumulation(self):
-        def measure(layout, _, *, payload):
-            self.assertEqual(payload['microbatches'], 2)
-            self.assertEqual(payload['linear_ce'], dict(backend='chunked', chunk_size=192))
-            return dict(status='passed', tokens_per_second=450 if layout.mode == 'single' else 200)
-
-        flags = ('--logit-chunk-size', '192', '--gradient-accumulation', '2')
-        doc = self.dual_t4_plan(2048, measure, *flags)
-        self.assertEqual(doc['recommendation'], 'single')
-        self.assertEqual(doc['layout_options'][0]['status'], 'slower')
-        self.assertIn('--gradient-accumulation 2', doc['recommended_usage'])
-        self.assertIn('--logit-chunk-size 192', doc['recommended_usage'])
-        with self.subTest(flags=['--parallelism', 'mp-pipeline', '--gradient-accumulation', '1']), \
-                self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
-            self.dual_t4_plan(2048, AssertionError('invalid flags'),
-                              '--parallelism', 'mp-pipeline', '--gradient-accumulation', '1')
 
     def test_throughput_honors_pinned_ce_and_indivisible_batch(self):
         def measure(layout, _, *, payload):

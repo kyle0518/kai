@@ -485,15 +485,22 @@ class PeriodicValidationTests(unittest.TestCase):
 
     def test_legacy_cpt_resume_uses_prefix_and_compatibility_bridge(self):
         import torch
-        from training.data_cache_compat import AUTO_VALIDATION, ESC_OFF, VALIDATION_SAMPLING, before_engine_split
+        from training.data_cache_compat import (
+            AUTO_VALIDATION, ESC_OFF, LENGTH_BUCKETS, VALIDATION_SAMPLING,
+            _before_source_change, before_engine_split,
+        )
 
         self.train('source', '--eval-every', '0', '--validation-windows', '128',
                    '--loss-backend', 'standard', max_steps=1)
         state = torch.load(self.root / 'source/checkpoint.pt', weights_only=True, map_location='cpu')
-        from .resume_helpers import validation_at_buckets, validation_before_engine
+        from .resume_helpers import validation_at_buckets
 
         state['signature'] = validation_at_buckets(state['signature'])
-        state['signature'] = before_engine_split(validation_before_engine(state['signature']))
+        # Build the legacy fixture in the same order as the strict resume bridges.
+        prior = _before_source_change(state['signature'], LENGTH_BUCKETS, anchor='engine/policy.py')
+        self.assertIsNotNone(prior)
+        state['signature'] = before_engine_split(prior)
+        self.assertIsNotNone(state['signature'])
         state['signature']['data']['validation'].pop('sampling')
         state['signature']['source_sha256'].pop('validation_sampling.py')
         state['signature'].pop('linear_ce')

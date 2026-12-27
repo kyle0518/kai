@@ -110,7 +110,7 @@ def numerical_check(torch, device, policy, *, dtype=None, vocab_size=320, hidden
         head.zero_grad(set_to_none=True)
         hidden = base_hidden.detach().clone().requires_grad_(True)
         autocast = (torch.autocast(device_type=device.type, dtype=dtype, cache_enabled=False)
-                     if dtype != torch.float32 else nullcontext())
+                    if dtype != torch.float32 else nullcontext())
         with autocast:
             loss = linear_ce(head, hidden, labels, selected, (valid, sequence_length))
         loss.backward()
