@@ -7,6 +7,17 @@ from .request import Arm
 from .runner import Runner
 
 
+def _depths(exp, report):
+    if exp.model_options.get('mtp_depth'):
+        from kai_model import mtp_config
+        model_options = exp.model_options
+        high = model_options['mtp_depth']
+        depths = [mtp_config.depth_at(model_options['seed'], step, model_options['mtp_min_depth'], high)
+                  for step in range(1 + exp.args.repeats)]
+        report['mtp_depths'] = depths
+        print(f'MTP | warmup depth {depths[0]} | timed depths {depths[1:]}', flush=True)
+
+
 def _combined(runner):
     exp, report = runner.experiment, runner.report
     args = exp.args
@@ -14,14 +25,6 @@ def _combined(runner):
     spec = Arm(**enabled).workload(exp)
     recipe.validate_batches(enabled, spec)
     report.update(parallelism=args.parallelism, batch_size=args.batch_size, workload=spec)
-    if exp.model_options.get('mtp_depth'):
-        from kai_model import mtp_config
-        model_options = exp.model_options
-        high = model_options['mtp_depth']
-        depths = [mtp_config.depth_at(model_options['seed'], step, model_options['mtp_min_depth'], high)
-                  for step in range(1 + args.repeats)]
-        report['mtp_depths'] = depths
-        print(f'MTP | warmup depth {depths[0]} | timed depths {depths[1:]}', flush=True)
     combined.measure(report, enabled, controls, runner.trial, runner.skip, runner.failures, cost, runner.remaining)
     report.update(elapsed_seconds=runner.clock() - args.started, gdn_kernels=runner.gdn_mode)
     print(f"Elapsed {report['elapsed_seconds']:.1f}s | GDN kernels {runner.gdn_mode}", flush=True)
@@ -162,6 +165,7 @@ def run(runner: Runner):
     exp, report = runner.experiment, runner.report
     args, focus, trial = exp.args, exp.focus, runner.trial
     display.header(exp, report)
+    _depths(exp, report)
     if focus == 'combo':
         return _combined(runner)
     if focus == 'lastkv':
@@ -176,7 +180,10 @@ def run(runner: Runner):
         report.update(failed=runner.failures, elapsed_seconds=runner.clock() - args.started,
                       gdn_kernels=runner.gdn_mode, float8=args.float8)
         return float8.finish(report, runner.results.get('bf16'), runner.results.get('float8'))
-    if focus in (*GROUP_FOCUS, 'mp'):
+    if getattr(args, 'sweep', False):
+        from . import sweep
+        sweep.measure(runner)
+    elif focus in (*GROUP_FOCUS, 'mp'):
         _layout(runner)
     elif focus == 'execution':
         _execution(runner)
@@ -198,4 +205,6 @@ def run(runner: Runner):
                   failed=runner.failures, ok=not runner.failures and any(
                       row.get('control') and row.get('comparison', {}).get('parity') for row in report['runs']))
     display.summary(exp, report)
+    if getattr(args, 'sweep', False):
+        sweep.coverage(report)
     return report

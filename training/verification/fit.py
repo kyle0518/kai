@@ -39,8 +39,15 @@ def _estimate(args, model, mode, devices, free, native, length):
     mixed = ('bf16' if native else 'off') if opts.mixed_precision == 'auto' else opts.mixed_precision
     profile = (model.get('fp32_muon') or model) if not native else model
     recipe, controls = recipes(opts, devices, model['config'], mixed)
-    arms = {'combined': recipe, **{('all-off' if name == 'overall' else 'without-' + name): arm
-                                   for name, arm in controls.items()}}
+    if getattr(args, 'sweep', False):
+        arms = {'combined': controls['checkpoint']}
+        if not args.checks or 'ce' in args.checks:
+            arms['standard'] = controls['overall']
+        if not args.checks or 'checkpoint' in args.checks:
+            arms['alternate'] = recipe
+    else:
+        arms = {'combined': recipe, **{('all-off' if name == 'overall' else 'without-' + name): arm
+                                       for name, arm in controls.items()}}
     split = mode in MP
     kind = 'split' if split else mode
     shape = model['shape']
@@ -113,7 +120,7 @@ def _layouts(args, model, devices, nccl):
 
 def choose(args, torch, count, model):
     """Keep explicit sizes and hardware choices. Never shrink a supplied workload."""
-    if (args.data or args.packing == 'bfd' or not model.get('shape')
+    if (args.data and not getattr(args, 'sweep', False) or args.packing == 'bfd' or not model.get('shape')
             or args.max_length > model['config']['max_position_embeddings']):
         return
     free, native = {}, {}

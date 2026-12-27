@@ -4,7 +4,7 @@ from pathlib import Path
 
 from .. import activations, fsdp2, kernels
 from ..arguments import CONTEXT_MODES
-from .recipe import FEATURES, GROUP_FOCUS, MP, SINGLE_SEQUENCE, layout, modified_backbone
+from .recipe import CHECKS, FEATURES, GROUP_FOCUS, MP, SINGLE_SEQUENCE, fixed_layout, layout, modified_backbone
 
 
 def add_options(parser):
@@ -27,17 +27,47 @@ def add_options(parser):
                        help='only measure these removals, in order (default all active, plus overall gain)')
 
 
+def diagnostic_defaults(parser, args):
+    """Leave Plan/Train opt-in. Bare CPT diagnostics use the whole KAI model."""
+    from .. import model_preset
+
+    explicit = modified_backbone(args) or args.kai or args.lastkv_chunk_size is not None
+    if args.dense and explicit:
+        parser.error('--dense cannot be combined with model additions')
+    if args.stage == 'cpt' and args.focus == 'all' and not explicit and not args.dense:
+        model_preset.enable(args)
+    complete = (args.architecture == 'loop' and args.lastkv_chunk_size is not None
+                and all(getattr(args, flag) for flag in model_preset.SWITCHES))
+    args.sweep = args.focus == 'all' and complete
+    args.optimizer = args.optimizer or ('mix' if args.sweep else 'adafactor')
+    if args.repeats is None:
+        args.repeats = 3 if args.sweep else 5
+    if args.checks:
+        if not args.sweep:
+            parser.error('--checks selects groups in full KAI verification. Use --focus all --kai')
+        if len(set(args.checks)) != len(args.checks):
+            parser.error('Choose each --checks group once')
+
+
 def check_combination(parser, args):
     from kai_model import loss_config
     from .. import execution
 
     if args.focus != 'combo':
-        if args.parallelism in (*MP, 'fsdp2') or any(getattr(args, name) is not None for name in (
-                'loss_backend', 'logit_chunk_size', 'activation_checkpointing', 'batch_size', 'packing',
-                'h2d_prefetch', 'attention_backend', 'fused_ops', 'ddp_batched_grad_copy', 'fsdp_policy',
-                'fsdp_prefetch_depth', 'ablate')):
+        if (not args.sweep and args.parallelism in (*MP, 'fsdp2') or
+                any(getattr(args, name) is not None for name in (
+                    'loss_backend', 'logit_chunk_size', 'activation_checkpointing', 'batch_size', 'packing',
+                    'h2d_prefetch', 'attention_backend', 'fused_ops', 'ddp_batched_grad_copy', 'fsdp_policy',
+                    'fsdp_prefetch_depth', 'ablate'))):
             parser.error('Combined recipe options require --focus combo')
-        return
+        if not args.sweep:
+            return
+        if args.compile_mode is not None:
+            parser.error('Use --checks compile for both modes, or --focus compile for one scope')
+        if args.token_budget is not None and not (args.data or 'packing' in (args.checks or ())):
+            parser.error('Use --checks packing with --token-budget for mixed-length synthetic data')
+        if args.checks == ['parallel'] and args.parallelism == 'auto':
+            args.parallelism = 'fsdp2'
 
     args._combo_auto = args.parallelism == 'auto'
     if args._combo_auto:
@@ -50,11 +80,15 @@ def check_combination(parser, args):
         parser.error('FSDP2 requires FP32 or BF16')
     if args.packing == 'bfd' and (args.batch_size is not None or args.parallelism == 'mp-pipeline'):
         parser.error('--packing bfd fixes the groups and conflicts with --batch-size and mp-pipeline')
-    if args.token_budget is not None and args.packing != 'bfd':
+    if args.token_budget is not None and args.packing != 'bfd' and not args.sweep:
         parser.error('Use --packing bfd with --token-budget in combo mode')
     if args.batch_size is not None and args.batch_size < 1:
         parser.error('--batch-size must be positive')
     specified = [key for key in ('fused', 'streamed', 'cut') if getattr(args, key)]
+    if args.sweep:
+        if specified and args.checks and 'ce' not in args.checks:
+            parser.error('Include ce in --checks for CE comparisons')
+        specified = []  # Eligible CE backends are candidates. Keep the same control.
     if len(specified) > 1 or specified and args.loss_backend:
         parser.error('Choose exactly one CE backend for the combined recipe')
     args.loss_backend = specified[0] if specified else args.loss_backend or 'chunked'
@@ -125,13 +159,18 @@ def parse(argv, *, started, description):
     p.add_argument('--mp-cuts', type=parse_cuts, help='decoder boundaries from Plan for --focus mp')
     p.add_argument('--activation-offload-mib', type=int, default=1024)
     p.add_argument('--mixed-precision', choices=['auto', 'off', 'bf16', 'fp16'], default='auto')
-    p.add_argument('--optimizer', choices=['adafactor', 'adamw', 'lion', 'muon', 'mix'], default='adafactor')
+    p.add_argument('--optimizer', choices=['adafactor', 'adamw', 'lion', 'muon', 'mix'],
+                   help='default mix in the KAI sweep, adafactor in focused comparisons')
     optimizer_mix.add_option(p)
     float8_training.add_options(p)
     p.add_argument('--compile', dest='compile_mode', choices=('off', 'block', 'mlp'), help='scope for compile (block) or combo (off)')
     from ..model_flags import add_lastkv_option, check_lastkv
     from .. import model_preset
     model_preset.add_option(p)
+    p.add_argument('--dense', action='store_true',
+                   help='test the unmodified backbone. Default CPT --focus all uses full KAI')
+    p.add_argument('--checks', nargs='+', choices=CHECKS,
+                   help='run selected groups of the KAI sweep in order, with one shared time budget')
     add_lastkv_option(p)
     add_options(p)
     add_model_options(p)
@@ -159,14 +198,15 @@ def parse(argv, *, started, description):
                    help='use off to compare with PyTorch GDN without the local CUDA probe')
     p.add_argument('--gdn-probe-seconds', type=int,
                    help='CUDA GDN probe limit (15%% of budget up to 45s, no extra cap for GDN modes)')
-    p.add_argument('--repeats', type=int, default=5)
+    p.add_argument('--repeats', type=int, help='timed updates per arm (3 for the KAI sweep, otherwise 5)')
     p.add_argument('--json', type=Path, metavar='FILE', help='also save measurements to a new JSON file')
     args = p.parse_args(argv)
     args.started = started
+    diagnostic_defaults(p, args)
     check_compile_workers(p, args)
     optimizer_mix.check_args(p, args)
     check_combination(p, args)
-    if args.focus != 'combo':
+    if not fixed_layout(args):
         if args.compile_mode and (args.focus != 'compile' or args.compile_mode == 'off'):
             p.error('--compile block or mlp requires --focus compile or combo')
         args.compile_mode = args.compile_mode or 'block'
@@ -222,7 +262,7 @@ def parse(argv, *, started, description):
         p.error('--streamed and --cut require --focus ce, long-ce or all')
     args._auto_length = args.max_length is None
     if args.max_length is None:
-        args.max_length = 2048 if long_ce or args.focus == 'cp-fsdp2' else 1024 if args.kai else 512
+        args.max_length = 2048 if long_ce or args.focus == 'cp-fsdp2' else 1024 if args.kai or args.sweep else 512
     if args.focus == 'lastkv' and args.lastkv_chunk_size is None:
         args.lastkv_chunk_size = model_preset.LASTKV_CHUNK_SIZE
     if args.lastkv_chunk_size is not None and args.focus not in (
@@ -234,11 +274,11 @@ def parse(argv, *, started, description):
     if args.focus == 'lastkv' and args.max_length - 1 <= 2 * args.lastkv_chunk_size:
         p.error('LastKV comparison needs at least three chunks to exercise shared history. '
                 'Increase --max-length or decrease --lastkv-chunk-size')
-    if args.examples is None and args.focus not in ('combo', 'mp', *GROUP_FOCUS):
+    if args.examples is None and not fixed_layout(args) and args.focus not in ('mp', *GROUP_FOCUS):
         args.examples = 1 if long_ce else 4
     if args.focus == 'cp':
         args.examples = 1
-    min_examples = 1 if long_ce or args.focus == 'combo' else 2
+    min_examples = 1 if long_ce or fixed_layout(args) else 2
     if (args.budget_seconds < 1 or args.max_length < 4 or (args.examples is not None and args.examples < min_examples)
             or args.repeats < 3 or args.timeout < 1
             or args.gdn_probe_seconds is not None and args.gdn_probe_seconds < 1

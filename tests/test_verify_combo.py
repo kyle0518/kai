@@ -209,3 +209,18 @@ def test_combined_worker_must_execute_the_selected_features():
     model.model = NS(kai_lastkv_chunk_size=8)
     checks.audit_worker(dict(payload, architecture_config=dict(lastkv_chunk_size=8)),
                               model, dict(activation_checkpointing='mixer'))
+    for key, addition in [('PLE', dict(ple_groups=[1])), ('MTP', dict(mtp_depth=2)),
+                          ('Loop', dict(architecture_config=dict(architecture='dualloop', layers=[0, 1])))]:
+        with pytest.raises(RuntimeError, match=key):
+            checks.audit_worker({**payload, **addition}, NS(_kai_linear_ce=policy), {})
+
+
+def test_sweep_marks_budget_exhaustion_partial_and_rejects_missing_evidence(simulate):
+    args = ['--focus', 'all', '--kai', '--lastkv-chunk-size', '8', '--checks', 'checkpoint', 'ce']
+    report, calls = simulate(*args, '--budget-seconds', '25')
+    assert len(calls) == 2 and calls[1]['activation_checkpointing'] == 'alternate'
+    assert report['coverage']['matched'] == 1 and not report['coverage']['complete']
+    assert report['coverage']['pending_groups'] == ['checkpoint', 'ce']
+    assert report['ok']
+    _, calls = simulate(*args, changes={1: dict(gradients=[])}, expect_failure=True)
+    assert calls

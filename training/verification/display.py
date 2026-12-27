@@ -2,14 +2,14 @@
 from .. import execution
 from ..arguments import CONTEXT_MODES
 from ..planning.display import architecture_label
-from .recipe import GROUP_FOCUS
+from .recipe import GROUP_FOCUS, fixed_layout
 
 
 def header(experiment, report):
     args, focus = experiment.args, experiment.focus
     cpu, indices, rows = experiment.cpu, experiment.indices, experiment.rows
     layout_kind, precision = experiment.layout, experiment.precision
-    lastkv, combo = focus == 'lastkv', focus == 'combo'
+    lastkv, combo = focus == 'lastkv', fixed_layout(args)
     print(f"KAI verify | {args.model} | {args.stage} | {precision} | {args.optimizer} | {report['devices']}")
     if settings := report.get('architecture'):
         print('Architecture | ' + architecture_label(dict(settings, ple=report['ple_groups'],

@@ -7,15 +7,20 @@ SWITCHES = ('loop_lora', 's0', 'block_attnres', 'esc', 'gated_residual', 'ple', 
 FLAGS = ('--loop', *('--' + key.replace('_', '-') for key in SWITCHES))
 
 
+def enable(args):
+    """Only explicit --kai or the diagnostic entry points opt into this model."""
+    args.kai = True
+    args.architecture = 'loop'
+    for name in SWITCHES:
+        setattr(args, name, True)
+    if getattr(args, 'lastkv_chunk_size', None) is None:
+        args.lastkv_chunk_size = LASTKV_CHUNK_SIZE
+    return args
+
+
 class _Kai(argparse.Action):
     def __call__(self, parser, args, values, option_string=None):
-        args.kai = True
-        args.architecture = 'loop'
-        for name in SWITCHES:
-            setattr(args, name, True)
-        # Explicit sizes win regardless of flag order.
-        if getattr(args, 'lastkv_chunk_size', None) is None:
-            args.lastkv_chunk_size = LASTKV_CHUNK_SIZE
+        enable(args)
 
 
 def add_option(parser):

@@ -36,13 +36,13 @@ class Experiment:
 
     @property
     def batch_size(self):
-        if self.focus == 'combo':
+        if recipe.fixed_layout(self.args):
             return self.args.batch_size
         return 1 if self.focus in (*SINGLE_SEQUENCE, 'cp-fsdp2') else 2
 
     @property
     def baseline(self):
-        if self.focus in ('packing', 'batching'):
+        if self.focus in ('packing', 'batching') or getattr(self.args, 'sweep', False):
             return 'chunked'
         return {'compile': 'eager', 'kernels': 'sdpa'}.get(self.focus, 'standard')
 
@@ -51,7 +51,7 @@ def prepare(args, torch, *, clock):
     """Preserve the caller's requested limits while sizing a private working copy."""
     args = copy(args)
     focus = getattr(args, 'focus', 'all')
-    combo = focus == 'combo'
+    combo = recipe.fixed_layout(args)
     layout_kind = recipe.layout(args)
     long_ce = focus in SINGLE_SEQUENCE
     packed_gdn = focus == 'packed-gdn'
@@ -79,9 +79,16 @@ def prepare(args, torch, *, clock):
         if focus in CONTEXT_MODES:
             from kai_model.context_parallel import validate_config
             validate_config(config, len(indices))
+        sweep = getattr(args, 'sweep', False)
+        varied = sweep and 'packing' in (args.checks or ())
         if combo and args.examples is None:
             ranks = len(indices) if layout_kind in ('ddp', 'fsdp2') else 1
-            if args.kai and args._combo_auto and not args.data and args.packing != 'bfd':
+            if sweep:
+                # A second microbatch lets H2D overlap compute and tests delayed
+                # reductions. Keep the default short on single/serial layouts.
+                pair = 'transfer' in (args.checks or ()) or layout_kind in ('ddp', 'fsdp2')
+                args.examples = (4 if varied or args.data else 2 if pair else 1) * ranks
+            elif args.kai and args._combo_auto and not args.data and args.packing != 'bfd':
                 args.examples = args.batch_size * ranks * (2 if args.h2d_prefetch == 'on' else 1)
             else:
                 args.examples = max(4, 2 * args.batch_size * ranks)
@@ -95,7 +102,7 @@ def prepare(args, torch, *, clock):
             raise ValueError('Supply at least four examples per GPU for two full microbatches per rank.')
         if focus in ('mp', 'execution') and len(rows) < 3:
             raise ValueError('This comparison requires at least two microbatches (3 or more examples)')
-        fixed = combo and not args.data and args.packing != 'bfd'
+        fixed = combo and not varied and not args.data and args.packing != 'bfd'
         if fixed:
             rows = [[i, args.max_length, rows[0][2]] for i in range(args.examples)]
         if long_ce:

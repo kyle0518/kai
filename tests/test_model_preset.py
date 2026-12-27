@@ -7,6 +7,38 @@ import torch
 from training import cli, hub_resume, model_preset, plan_training, verify
 
 
+def test_plan_cpt_keeps_architecture_opt_in_and_preserves_individual_flags(monkeypatch):
+    from .test_plan_training import card
+
+    monkeypatch.setattr(plan_training, 'detect', lambda *_: ([card(0, 48)], 1, False, []))
+    common = ['cpt', '--model', 'Qwen/Qwen3.5-0.8B', '--max-length', '1024',
+              '--optimizer', 'mix', '--no-benchmark', '--json']
+    for flags in ([], ['--ple'], [*model_preset.FLAGS, '--lastkv-chunk-size', '128']):
+        result = plan_training.main([*common, *flags])
+        command = shlex.split(result['recommended_usage'])
+        assert '--kai' not in command
+        assert set(model_preset.FLAGS).intersection(command) == set(model_preset.FLAGS).intersection(flags)
+        assert bool(result.get('lastkv')) == ('--lastkv-chunk-size' in flags)
+        if result.get('lastkv'):
+            assert command[command.index('--lastkv-chunk-size') + 1] == '128'
+
+
+def test_cpt_verify_defaults_are_isolated_from_plan_and_targeted_checks(monkeypatch):
+    captured = []
+    monkeypatch.setattr(verify, 'run', lambda args, torch: captured.append(args) or dict(ok=True))
+    for flags in ([], ['--dense'], ['--ple'], ['--focus', 'gdn'], ['sft'], ['--optimizer', 'lion']):
+        verify.main(flags)
+    full, plain, partial, gdn, sft, override = captured
+    assert full.kai and full.sweep and full.optimizer == 'mix' and full.repeats == 3
+    assert full.max_length == 1024 and full.lastkv_chunk_size == 256 and full.mtp and full.ple
+    assert all(not opt.kai and not opt.sweep for opt in (plain, partial, gdn, sft))
+    assert partial.ple and not partial.mtp
+    assert override.sweep and override.optimizer == 'lion'
+    for bad in (['--kai', '--dense'], ['--dense', '--checks', 'ce'], ['--checks', 'ce', 'ce']):
+        with pytest.raises(SystemExit):
+            verify.main(bad)
+
+
 def check_settings(settings, size):
     assert settings['architecture'] == 'dualloop'
     assert settings['lastkv_chunk_size'] == size

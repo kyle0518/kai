@@ -78,8 +78,9 @@ def doctor(argv):
                    help='check standard and chunked CE, then probe streamed, Liger and Cut CE when supported')
     p.add_argument('--device', choices=('cuda', 'cpu'), default='cuda',
                    help='acceptance device (default: cuda); cpu is only for --gpu-smoke self-tests')
-    p.add_argument('--gpu-smoke', nargs='?', const='resume', choices=('tiny', 'resume'),
-                   help='run an offline tiny-model update; resume also checks checkpoint save/load/continue parity')
+    p.add_argument('--gpu-smoke', nargs='?', const='resume', choices=('off', 'tiny', 'resume'),
+                   help='two tiny full-KAI CPT updates per GPU (default tiny). Bare flag or resume also '
+                        'checks checkpoint continuation. Use off for environment checks only')
     p.add_argument('--output', '--json', dest='output', type=Path, metavar='FILE',
                    help='atomically write a portable JSON report, including failures')
     add_loop_option(p, help='also probe the Loop gate and its configured schedule')
@@ -99,21 +100,23 @@ def doctor(argv):
     if args.require_gdn_kernels and args.gdn_kernels == 'off':
         p.error('--require-gdn-kernels cannot be combined with --gdn-kernels off')
     if args.device == 'cpu':
-        if args.gpu_smoke is None:
+        if args.gpu_smoke in (None, 'off'):
             p.error('--device cpu requires --gpu-smoke')
         if args.mixed_precision in ('bf16', 'fp16'):
             p.error('--device cpu requires --mixed-precision off or auto')
         if args.require_gdn_kernels:
             p.error('--require-gdn-kernels requires CUDA')
 
-    report = acceptance.new_report(args, argv) if args.output or args.gpu_smoke else None
+    args.gpu_smoke = args.gpu_smoke or 'tiny'
+    smoke = args.gpu_smoke != 'off'
+    report = acceptance.new_report(args, argv) if args.output or smoke else None
     try:
-        with CommandProgress('Doctor', 5 if args.gpu_smoke else 4) as progress:
+        with CommandProgress('Doctor', 5 if smoke else 4) as progress:
             environment = check_environment(args, progress, report=report)
             if report is not None:
                 acceptance.environment_passed(report)
-            if args.gpu_smoke:
-                progress.stage(5, 'Training acceptance', 'Running offline tiny-model checks')
+            if smoke:
+                progress.stage(5, 'Training acceptance', 'Checking full KAI on a tiny hybrid model')
                 acceptance.run(args, environment, progress, report)
         if report is not None:
             acceptance.finish(report, 'passed')

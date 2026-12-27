@@ -41,12 +41,13 @@ class AcceptanceTests(unittest.TestCase):
     def test_tiny_config_is_local_hybrid_and_deterministic_examples(self):
         config = acceptance.tiny_config()
         self.assertEqual(config.model_type, 'qwen3_5_text')
-        self.assertEqual(config.num_hidden_layers, 4)
-        self.assertEqual(config.layer_types, ['linear_attention'] * 3 + ['full_attention'])
+        self.assertEqual(config.num_hidden_layers, 24)
+        self.assertEqual(config.layer_types, (['linear_attention'] * 3 + ['full_attention']) * 6)
         self.assertTrue(config.tie_word_embeddings)
         self.assertFalse(config.use_cache)
-        examples = acceptance._examples()
-        self.assertEqual(len(examples), 4)
+        examples = acceptance.backbone.examples()
+        self.assertEqual(len(examples), 2)
+        self.assertEqual(examples, acceptance.backbone.examples())
         self.assertTrue(all(example.prompt and example.target for example in examples))
         self.assertLess(max(max(example.prompt + example.target) for example in examples), config.vocab_size)
 
@@ -72,6 +73,15 @@ class AcceptanceTests(unittest.TestCase):
         self.assertTrue(math.isfinite(check['validation_loss']))
         self.assertTrue(math.isfinite(check['loss']))
         self.assertTrue(math.isfinite(check['gradient_norm']))
+        self.assertEqual(check['model']['optimizer'], 'mix')
+        self.assertEqual(check['model']['architecture']['lastkv_chunk_size'], 4)
+        self.assertEqual(check['model']['ple']['groups'], [1, 3, 5])
+        self.assertEqual(check['objectives']['mtp_depth'], 2)
+        self.assertGreater(check['second_update']['objectives']['mtp_loss'], 0.)
+        self.assertEqual(set(check['feature_gradient_norms']),
+                         {'loop', 'loop_lora', 'loop_norm', 's0', 'block_attnres', 'esc',
+                          'gated_residual', 'ple', 'mtp', 'lastkv'})
+        self.assertTrue(all(math.isfinite(x) and x > 0 for x in check['feature_gradient_norms'].values()))
         self.assertEqual(check['resume']['status'], 'passed')
         self.assertEqual(check['resume']['restored_step'], 1)
         self.assertTrue(all(value == 0. for value in

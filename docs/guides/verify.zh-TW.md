@@ -8,11 +8,53 @@
 ./.venv/bin/python kai verify
 ```
 
-預設為 CPT、Qwen3.5-0.8B、Adafactor、最長 512、每次更新 4 個混合長度樣本。自動模式會在所選卡都支援時用 BF16，其他情況用 FP32。關閉 TF32。有兩張以上可容納完整副本的 GPU 時會比較單卡與雙卡 DDP。用 `--parallelism single` 限制為單卡，用 `--nproc N` 指定 DDP 卡數並設定 `--examples` 至少為卡數的兩倍。
+## 從驗證到正式 CPT
+
+`doctor` 和 `verify cpt` 的綜合檢查會測全開 KAI。`plan` 和 `train` 只會啟用你指定的模型功能。可以一項一項選，也可以自行加上 `--kai`。以下三步在相同 GPU 環境執行。
+
+```bash
+./kai doctor --gpu-smoke --check-ce
+./kai verify cpt --budget-seconds 300
+./kai plan cpt --model Qwen/Qwen3.5-0.8B --optimizer mix --data data/cpt \
+  --max-length 1024 --budget-seconds 600 \
+  --loop --loop-lora --s0 --block-attnres --esc --gated-residual \
+  --ple --mtp --lastkv-chunk-size 256
+```
+
+1. Doctor 在每張卡用窄版 24 層混合模型、隨機權重和 `mix` 跑兩步。Loop 閘門從零開始，第二步才檢查第二輪 LoRA 與獨立 RMSNorm 的梯度。這個小模型用 PyTorch GDN，真實尺寸的 GDN 核心另行探測。`--gpu-smoke` 另驗證 checkpoint 續跑，`--check-ce` 核對 CE 後端。需要個別硬體回歸時另跑 `./kai doctor --gpu-tests`。
+2. Verify 在目標模型上比較執行策略。先看 `Architecture`、分卡、樣本長度及 `Coverage`。碰到 `MISMATCH` 或 `FAILED` 要先處理。時間不足、缺套件、OOM 或使用 fallback 都不能證明原生優化有效。通過數值對照的策略仍可能較慢。
+3. Plan 先估算顯存、挑候選，再依時間預算測速。確認 `Recommended usage` 中的架構、資料、精度、全域批次和顯存餘裕。短更新推算的速度仍需實際確認。複製它產生的 `./kai train cpt ...` 指令開始訓練。用真實資料檢查 loss、顯存，以及第一份 checkpoint 的續跑。合成更新不能證明收斂或語料品質。
+
+### 綜合驗證的範圍
+
+預設 `./kai verify cpt` 使用 Qwen3.5-0.8B、完整 KAI、`mix`、一輪暖機和三輪計時。預設最長 1024，必要時在合成測試中縮短，指定 `--max-length` 可固定。未指定布局時，為共同對照估算單卡、FSDP2、串行 MP 的顯存。這個選擇只用來讓對照組放得下。正式訓練的布局由 Plan 測速選擇。
+
+綜合實驗以 chunked CE 和完整重算為基準。每一列只換一個執行選項，固定模型功能與權重。用 `--checks` 選擇想補測的群組，依參數順序執行。每次命令各有一份總預算。
+
+| 群組 | 執行內容 |
+| --- | --- |
+| `ce` | standard、streamed 和相容的 Liger fused、Cut CE |
+| `checkpoint` | 隔層、mixer、MLP、關閉重算 |
+| `transfer` | CUDA 預取與卸載，指定此群組會預留兩個微批 |
+| `kernels` | Liger 解碼器操作、原生 GDN 與 PyTorch GDN 的對照，列出 FlashAttention、FP8 的限制 |
+| `parallel` | FSDP2 保留權重與延後同步，或 DDP 批次複製梯度 |
+| `packing` | 分桶、BFD、同分組的 padding-free，指定此群組時用混合長度 |
+| `compile` | CUDA 上分別編譯 MLP 或整個區塊，記錄實際產生的圖和暖機成本 |
+
+```bash
+./kai verify cpt --checks ce checkpoint
+./kai verify cpt --checks parallel --parallelism fsdp2 --nproc 2
+./kai verify cpt --checks transfer packing
+./kai verify cpt --checks compile --budget-seconds 600
+```
+
+全開 KAI 的 LastKV 需要分段注意力和獨立歷史，部分原生核心與管線模式不適用。**Coverage 只計算本次環境、布局和工作量下可執行的選項**。比較對照和反向複測會共用預算。結果中的 `COMPLETE` 也只代表當次列出的範圍。分卡或樣本改變時，請以新一輪的對照為準。
+
+`--dense` 可改測原始模型。個別模型開關只測指定功能。選擇特定 `--focus` 時，請明確加上 `--kai` 以測試全開架構。專門診斷原始模型的模式會拒絕不相容的組合。
 
 ## 整套設定逐項消融
 
-`--kai` 在 `plan`、`verify`、`train` 的 CPT 和 SFT 入口啟用相同的模型架構。包含 Loop、第二輪 LoRA 與獨立 RMSNorm、S₀、Block AttnRes、ESC、Gated Residual、PLE、MTP 和 LastKV。LastKV 預設每塊 256 個解碼器輸入 token，可用 `--lastkv-chunk-size N` 覆寫。一般消融的每一組都保留這些模組，包含 `all-off`。省略全部架構旗標時沿用原本的 Dense 模型。
+`--kai` 在 `plan`、`verify`、`train` 的 CPT 和 SFT 入口啟用相同的模型架構。包含 Loop、第二輪 LoRA 與獨立 RMSNorm、S₀、Block AttnRes、ESC、Gated Residual、PLE、MTP 和 LastKV。LastKV 預設每塊 256 個解碼器輸入 token，可用 `--lastkv-chunk-size N` 覆寫。一般消融的每一組都保留這些模組，包含 `all-off`。Plan、Train 和單項驗證省略全部架構旗標時沿用原本的 Dense 模型。
 
 在終端看 `Architecture` 和 `LastKV` 可確認實際配置。單卡或串行 MP 的等長合成樣本跨越區塊時，`combo` 也會在暖機後檢查每層 LastKV 混合閘門的梯度。至少要有三個區塊才會讀到較早的共用歷史。若需續訓，把原本的區塊大小和其他架構設定一起帶入。
 
@@ -181,7 +223,7 @@ Linux 上若工作目錄有足夠空間，第一組會把初始 FP32 權重暫�
 
 ## 實際測量範圍
 
-各組在獨立程序使用同一份模型設定、固定種子的隨機權重和 token ID，執行完整的 forward、backward、梯度裁剪和 optimizer step。相同樣本在各組保有相同的 ID、長度及監督範圍。多卡固定全域工作量，計時採最慢 rank。每組暖機一步，再以五次更新的中位數算每秒監督 token，也顯示有效 token/s 與每卡 PyTorch 配置的顯存峰值。表格的顯存節省比例比較各組最高的單卡峰值。
+各組在獨立程序使用同一份模型設定、固定種子的隨機權重和 token ID，執行完整的 forward、backward、梯度裁剪和 optimizer step。相同樣本在各組保有相同的 ID、長度及監督範圍。多卡固定全域工作量，計時採最慢 rank。每組暖機一步，綜合驗證預設三次計時。下表為 `--dense` 原始模型的實驗，以五次更新的中位數算每秒監督 token，也顯示有效 token/s 與每卡 PyTorch 配置的顯存峰值。表格的顯存節省比例比較各組最高的單卡峰值。
 
 | 實驗 | 對照組 | 變更 |
 | --- | --- | --- |

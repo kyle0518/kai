@@ -20,7 +20,12 @@ def machine(monkeypatch):
     def worker(layout, visible, *, payload, **kwargs):
         calls.append(payload)
         spec = payload['workload']
-        return dict(status='passed', gradients=[.1], first_loss=1., first_grad_norm=3.,
+        info = {}
+        if payload['compile_mode'] != 'off':
+            info['compile'] = dict(mode=payload['compile_mode'], graphs=2)
+        if payload.get('activation_checkpointing') == 'offload':
+            info['offloaded_bytes'] = 256
+        return dict(status='passed', gradients=[.1], first_loss=1., first_grad_norm=3., **info,
                     tokens_per_second=100., effective_tokens_per_second=100., gdn_dispatch=['torch'],
                     supervised_tokens=spec['supervised_tokens'], effective_tokens=spec['effective_tokens'],
                     step_seconds=[11.] * payload['samples'], warmup_seconds=12.,
@@ -34,6 +39,65 @@ def machine(monkeypatch):
                             '--optimizer', 'mix', '--kai', '--repeats', '3', *extra])
 
     return run, free, calls
+
+
+def test_bare_cpt_sweep_pins_backbone_and_fits_the_whole_control_pair(machine, capsys):
+    _, _, calls = machine
+    report = verify.main(['cpt'])
+    anchor = calls[0]
+    assert report['memory_fit']['mode'] == 'mp'
+    assert report['max_sample_chunks'] >= 3 and report['examples'] == 1
+    assert report['mtp_depths'] == [1, 1, 1, 2]
+    assert report['optimizer'] == 'mix' and anchor['linear_ce']['backend'] == 'chunked'
+    assert anchor['ple_groups'] and anchor['mtp_depth'] == 2
+    assert report['coverage']['matched'] >= 8
+    for trial in calls:
+        for key in ('architecture_config', 'ple_groups', 'mtp_depth', 'mtp_min_depth', 'optimizer_mix',
+                    'workload', 'mp_size', 'mp_cuts', 'lastkv_chunk_size'):
+            assert trial[key] == anchor[key]
+        assert trial['verify_combo'] and trial['activation_checkpointing']
+    assert {trial['compile_mode'] for trial in calls} == {'off', 'block', 'mlp'}
+    assert {trial['activation_checkpointing'] for trial in calls} == {
+        'alternate', 'full', 'mixer', 'mlp', 'off', 'offload'}
+    assert all('gradients' not in r for r in report['runs'])
+    assert 'Coverage |' in capsys.readouterr().out
+
+
+def test_requested_sweep_group_exercises_parallelism_and_overlapping_copies(machine):
+    _, free, calls = machine
+    free[:] = [48., 48.]
+    report = verify.main(['cpt', '--checks', 'parallel', 'transfer', '--parallelism', 'fsdp2'])
+    assert report['examples'] == 4 and all(p['mode'] == 'fsdp2' for p in calls)
+    assert {p['fsdp_policy'] for p in calls} == {'full', 'accumulate', 'keep', 'keep-accumulate'}
+    assert all(p['fsdp_prefetch_depth'] == 0 and p['microbatches'] == 2 for p in calls)
+    assert any(p['h2d_prefetch'] == 'on' for p in calls)
+    assert report['coverage']['matched'] == 5
+
+
+def test_only_explicit_gdn_ablation_can_change_the_gdn_backend(machine, monkeypatch):
+    from kai_model import ce
+
+    _, _, calls = machine
+    original = plan_benchmark.worker_command
+    monkeypatch.setattr(ce, 'fused_availability', lambda: dict(installed=False, version=None, reason='missing'))
+
+    def worker(*args, payload, **kwargs):
+        row = original(*args, payload=payload, **kwargs)
+        if payload['gdn_kernels'] == 'auto':
+            row.update(gdn_dispatch=['fla+causal-conv1d'])
+        return row
+
+    monkeypatch.setattr(plan_benchmark, 'worker_command', worker)
+    report = verify.main(['cpt', '--checks', 'kernels'])
+    assert report['coverage']['matched'] == 1
+    assert [p['gdn_kernels'] for p in calls] == ['auto', 'off']
+    assert report['runs'][0]['comparison']['verdict'] == 'REFERENCE'
+    measured = [c for c in report['checks'] if c['status'] == 'matched']
+    assert [c['name'] for c in measured] == ['torch-gdn']
+    monkeypatch.setattr(plan_benchmark, 'worker_command', original)
+    with pytest.raises(SystemExit) as outcome:
+        verify.main(['cpt', '--checks', 'kernels'])
+    assert outcome.value.code == 1
 
 
 def test_auto_sizes_for_standard_ce_and_reuses_the_same_cut(machine, capsys):

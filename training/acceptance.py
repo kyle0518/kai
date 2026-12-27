@@ -10,6 +10,8 @@ import math
 from pathlib import Path
 from time import perf_counter
 
+from .diagnostics import backbone
+
 
 SCHEMA = "kai-doctor-acceptance-v1"
 SEED = 1729
@@ -92,10 +94,11 @@ def tiny_config():
         linear_value_head_dim=8,
         linear_num_key_heads=2,
         linear_num_value_heads=4,
-        num_hidden_layers=4,
+        num_hidden_layers=backbone.DEPTH,
+        mtp_num_hidden_layers=1,
         tie_word_embeddings=True,
         use_cache=False,
-        layer_types=(["linear_attention"] * 3 + ["full_attention"]),
+        layer_types=(["linear_attention"] * 3 + ["full_attention"]) * (backbone.DEPTH // 4),
         attn_implementation="sdpa",
         attention_dropout=0.,
         rope_parameters={
@@ -107,17 +110,6 @@ def tiny_config():
     )
 
 
-def _examples():
-    from .engine.examples import Example
-
-    return [
-        Example(prompt=[1, 2, 3, 4, 5], target=[6, 7, 8]),
-        Example(prompt=[9, 10], target=[11, 12, 13, 14]),
-        Example(prompt=[15, 16, 17], target=[18, 19]),
-        Example(prompt=[20, 21, 22, 23], target=[24, 25, 26]),
-    ]
-
-
 def _dtype_from_name(torch, name):
     return {
         "float32": torch.float32,
@@ -127,16 +119,13 @@ def _dtype_from_name(torch, name):
 
 
 def _build(torch, device, dtype):
-    from . import full, plan_benchmark
+    from . import full
 
     torch.manual_seed(SEED)
     # FP32 master weights match full-parameter training. CUDA compute precision
     # is selected by Doctor and applied through the production autocast helper.
-    model = plan_benchmark.random_model(tiny_config(), torch.float32, "sdpa")
-    model.to(device)
-    model.train()
-    model._kai_amp = dtype if device.type == "cuda" else None
-    optimizer = full.optimizer(model, 1e-3, kind="adamw")
+    model = backbone.build(torch, tiny_config(), device, dtype)
+    optimizer = full.optimizer(model, full.default_lr('cpt', 'mix'), kind='mix', stage='cpt')
     scaler = torch.amp.GradScaler(
         "cuda" if device.type == "cuda" else "cpu",
         enabled=device.type == "cuda" and dtype == torch.float16,
@@ -176,8 +165,9 @@ def _update(torch, device, dtype, model, optimizer, scaler, examples):
         torch.cuda.reset_peak_memory_stats(device)
     _synchronize(torch, device)
     started = perf_counter()
+    objectives = {}
     loss, gradient_norm = train.update(
-        model, optimizer, scaler, examples, batch_size=2, pad=0, device=device)
+        model, optimizer, scaler, examples, batch_size=2, pad=0, device=device, loss_metrics=objectives)
     _synchronize(torch, device)
     seconds = perf_counter() - started
     if not math.isfinite(loss) or not math.isfinite(gradient_norm) or gradient_norm <= 0:
@@ -186,6 +176,7 @@ def _update(torch, device, dtype, model, optimizer, scaler, examples):
     result = {
         "loss": loss,
         "gradient_norm": gradient_norm,
+        "objectives": objectives,
         "seconds": seconds,
     }
     if device.type == "cuda":
@@ -289,13 +280,11 @@ def _close_metrics(torch, expected, actual, *, device, dtype):
     }
 
 
-def _resume_check(torch, device, dtype, first_update, reference, reference_optimizer,
+def _resume_check(torch, device, dtype, first_update, reference_second, reference, reference_optimizer,
                   reference_scaler, examples):
     from .engine.checkpoints import checkpoint, resume
     from tempfile import TemporaryDirectory
 
-    reference_second = _update(
-        torch, device, dtype, reference, reference_optimizer, reference_scaler, examples)
     reference_state = _state_snapshot(torch, reference, reference_optimizer, reference_scaler)
 
     variant, variant_optimizer, variant_scaler = _build(torch, device, dtype)
@@ -308,6 +297,7 @@ def _resume_check(torch, device, dtype, first_update, reference, reference_optim
         "device": device.type,
         "dtype": str(dtype).removeprefix("torch."),
         "seed": SEED,
+        **backbone.signature(variant),
     }
     with TemporaryDirectory(prefix="kai-doctor-") as scratch:
         path = Path(scratch) / "checkpoint.pt"
@@ -317,6 +307,7 @@ def _resume_check(torch, device, dtype, first_update, reference, reference_optim
             torch, _state_snapshot(torch, variant, variant_optimizer, variant_scaler),
             {key: saved[key] for key in ("full", "optimizer", "scaler")},
             exact=True, device=device)
+        del saved, variant, variant_optimizer, variant_scaler
 
         resumed, resumed_optimizer, resumed_scaler = _build(torch, device, dtype)
         step = resume(path, signature, resumed, resumed_optimizer, resumed_scaler)
@@ -351,28 +342,37 @@ def _run_device(torch, args, progress, device, dtype, index, count):
     progress.update(f"{label}: Running tiny-model training acceptance", count=running)
     try:
         model, optimizer, scaler = _build(torch, device, dtype)
-        examples = _examples()
+        examples = backbone.examples()
         validation_loss = train.validate(model, examples, batch_size=2, pad=0, device=device)
         if not math.isfinite(validation_loss):
             raise RuntimeError(f"non-finite validation loss: {validation_loss!r}")
         before = _weights_snapshot(torch, model)
         first_update = _update(torch, device, dtype, model, optimizer, scaler, examples)
         maximum, changed = _parameter_delta(torch, before, model)
+        del before
         if maximum <= 0 or changed == 0:
             raise RuntimeError("optimizer step did not change any model parameters")
+        # The zero-initialized Loop gate learns on update one. Its second-pass
+        # adapters and separate norms can only receive signal on update two.
+        second_update = _update(torch, device, dtype, model, optimizer, scaler, examples)
+        gradients = backbone.gradient_norms(torch, model)
         check = {
             "name": f"{label}.tiny_update",
             "status": "passed",
             "device": label,
             "dtype": str(dtype).removeprefix("torch."),
             "validation_loss": validation_loss,
+            "model": backbone.signature(model),
+            "gdn": "torch",
+            "feature_gradient_norms": gradients,
+            "second_update": second_update,
             "max_parameter_delta": maximum,
             "changed_parameters": changed,
             **first_update,
         }
         if args.gpu_smoke == "resume":
             check["resume"] = _resume_check(
-                torch, device, dtype, first_update, model, optimizer, scaler, examples)
+                torch, device, dtype, first_update, second_update, model, optimizer, scaler, examples)
         return check
     except Exception as error:
         progress.clear()
@@ -398,10 +398,13 @@ def run(args, environment, progress, report):
     if not devices or len(devices) != len(dtypes):
         raise RuntimeError("Doctor did not report a usable device for acceptance")
 
+    print("Doctor | tiny KAI CPT | Loop + Loop LoRA + S0 + Block AttnRes + ESC + "
+          "Gated Residual + PLE + MTP + LastKV | mix | reference GDN", flush=True)
     for index, (device, dtype) in enumerate(zip(devices, dtypes)):
         label = "cpu" if device.type == "cpu" else f"cuda:{device.index}"
         try:
-            check = _run_device(torch, args, progress, device, dtype, index, len(devices))
+            with backbone.reference_kernels(device):
+                check = _run_device(torch, args, progress, device, dtype, index, len(devices))
         except Exception as error:
             report["checks"].append({
                 "name": f"{label}.training_acceptance",
@@ -414,7 +417,8 @@ def run(args, environment, progress, report):
         print(
             f"{label}: tiny update OK | loss {check['loss']:.4f} | "
             f"gradient norm {check['gradient_norm']:.4f} | "
-            f"max parameter delta {check['max_parameter_delta']:.3g}",
+            f"max parameter delta {check['max_parameter_delta']:.3g} | "
+            f"{len(check['feature_gradient_norms'])} KAI gradient groups OK",
             flush=True,
         )
         if mode == "resume":

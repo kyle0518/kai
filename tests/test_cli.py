@@ -108,10 +108,13 @@ class EntryTests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertNotIn('Traceback', result.stderr)
         with (patch.object(runtime, 'check_environment') as check,
+              patch('training.acceptance.run') as smoke,
               redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO())):
             runtime.doctor(['--packing', 'bfd', '--token-budget', '128',
                             '--token-budget-scope', 'global', '--no-packing-shuffle'])
         args = check.call_args.args[0]
+        self.assertEqual(args.gpu_smoke, 'tiny')
+        smoke.assert_called_once()
         self.assertEqual((args.packing, args.token_budget, args.token_budget_scope, args.packing_shuffle),
                          ('bfd', 128, 'global', False))
 
@@ -638,13 +641,13 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(outcome.exception.code, 1)
         self.assertIn('end of probe fixture', stderr.getvalue())
         display = stderr.getvalue()
-        self.assertIn('Doctor [1/4] Python & CUDA | Importing PyTorch', display)
+        self.assertIn('Doctor [1/5] Python & CUDA | Importing PyTorch', display)
         self.assertIn('up to 12 CPU workers for Triton', display)
         self.assertIn('Looking for CUDA GPUs', display)
         self.assertIn('0/2 GPUs', display)
         self.assertIn('1/2 GPUs', display)
         self.assertNotIn('2/2 GPUs', display)
-        self.assertNotIn('Doctor [3/4]', display)
+        self.assertNotIn('Doctor [3/5]', display)
         self.assertNotIn('Doctor [', stdout.getvalue())
 
         stop_on_second = False
@@ -664,7 +667,7 @@ class EntryTests(unittest.TestCase):
               patch.object(ce, 'probe', return_value=ce_report) as ce_probe,
               patch.object(ce, 'format_probe', return_value='standard=ok; chunked=ok; fused=unavailable'),
               redirect_stdout(stdout), redirect_stderr(stderr)):
-            runtime.doctor(['--check-ce'])
+            runtime.doctor(['--check-ce', '--gpu-smoke', 'off'])
         self.assertEqual(ce_probe.call_count, 2)
         for index, call in enumerate(ce_probe.call_args_list):
             self.assertEqual(call.args, (torch, f'cuda:{index}', 'float32'))

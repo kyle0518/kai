@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from . import budget, display, lastkv
-from .evidence import compare
+from .evidence import compare, validate
 from .experiment import Experiment
 from .request import Arm, launch, payload_for
 
@@ -113,19 +113,35 @@ class Runner:
             self.results[name] = row
             return row
         ref = self.results[control] if control else row
-        display.resources(row, ref, exp.focus, arm.compile_mode)
-        if set(ref.get('gdn_dispatch', ())) != set(row.get('gdn_dispatch', ())):
+        display.resources(row, ref, 'compile' if arm.compile_mode != 'off' else exp.focus, arm.compile_mode)
+        native_control = set(ref.get('gdn_dispatch', ())) == {'fla+causal-conv1d'}
+        if arm.reference_gdn and set(row.get('gdn_dispatch', ())) != {'torch'}:
+            row.update(status='failed', error='PyTorch GDN control did not run the requested reference kernels')
+            self.failures.append(name)
+            print('  FAILED | ' + row['error'], flush=True)
+            return
+        if (not (native_control and arm.reference_gdn)
+                and set(ref.get('gdn_dispatch', ())) != set(row.get('gdn_dispatch', ()))):
             row.update(status='skipped', reason='GDN backend differs from control')
             print('  SKIP | ' + row['reason'], flush=True)
             return
         try:
+            if getattr(exp.args, 'sweep', False):
+                validate(row, self.report)
+                info = row.get('compile') or {}
+                if arm.compile_mode != 'off' and (info.get('mode') != arm.compile_mode or not info.get('graphs')):
+                    raise ValueError('missing compiled graphs')
+                if arm.checkpointing == 'offload' and not row.get('offloaded_bytes'):
+                    raise ValueError('no activation checkpoints were offloaded')
+                if ref.get('stage_ends') != row.get('stage_ends'):
+                    raise ValueError('unmatched MP cuts')
             check = row['comparison'] = compare(ref, row, exp.precision)
-        except ValueError as exc:
+        except (ValueError, KeyError, TypeError) as exc:
             self.failures.append(name)
             row.update(status='mismatch', error=str(exc))
             print(f'  MISMATCH | {exc}', flush=True)
             return
-        if exp.focus == 'compile' and control and not repeat and check['parity']:
+        if arm.compile_mode != 'off' and control and not repeat and check['parity']:
             from ..compilation import break_even
             steps = row['break_even_updates'] = break_even(ref, row)
             print('  Estimated break-even | ' + ('no saving' if steps is None else f'{steps} timed updates'),
@@ -134,6 +150,7 @@ class Runner:
             check['verdict'] = 'REFERENCE'
         if not check['parity']:
             self.failures.append(name)
+            row['status'] = 'mismatch'
         elif not repeat:
             self.results[name] = row
             self.workloads[name] = spec

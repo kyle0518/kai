@@ -76,7 +76,7 @@ def cuda_setup(args, torch, count):
     print('Checking per-GPU memory before allocating synthetic weights', flush=True)
     options = SimpleNamespace(**{'architecture': 'dense', **vars(args)})
     revision, model = hardware.model_budget(options, torch)
-    if getattr(args, 'focus', None) == 'combo':
+    if recipe.fixed_layout(args):
         from . import fit as fitting
         if fit := fitting.choose(args, torch, count, model):
             fitting.apply(args, fit)

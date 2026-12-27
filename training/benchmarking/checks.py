@@ -3,9 +3,23 @@
 
 def audit_worker(payload, model, hw):
     """Check actual paths on every participating rank, outside the timed region."""
-    if (payload.get('architecture_config') or {}).get('lastkv_chunk_size') != getattr(
-            getattr(model, 'model', None), 'kai_lastkv_chunk_size', None):
+    requested = payload.get('architecture_config') or {}
+    decoder = getattr(model, 'model', None)
+    if requested.get('lastkv_chunk_size') != getattr(decoder, 'kai_lastkv_chunk_size', None):
         raise RuntimeError('Combined trial did not install the selected LastKV architecture')
+    if requested.get('architecture') == 'dualloop':
+        installed = getattr(model, '_kai_architecture', {})
+        # JSON converts the saved interval to a list. The model resolves it to
+        # canonical layer indices before construction.
+        if (tuple(installed.get('layers', ())) != tuple(requested['layers'])
+                or any(installed.get(k) != v for k, v in requested.items() if k != 'layers')):
+            raise RuntimeError('Trial backbone differs from the requested Loop architecture')
+    groups = getattr(getattr(decoder, 'kai_ple', None), 'settings', {}).get('groups')
+    if tuple(groups or ()) != tuple(payload.get('ple_groups') or ()):
+        raise RuntimeError('Trial PLE groups differ from the requested model')
+    if (payload.get('mtp_depth') != getattr(model, '_kai_mtp_depth', None)
+            or payload.get('mtp_weight') != getattr(model, '_kai_mtp_weight', None)):
+        raise RuntimeError('Trial MTP head differs from the requested model')
     if getattr(model, '_kai_linear_ce', None) != payload['linear_ce']:
         raise RuntimeError('Combined trial did not install the requested CE policy')
     if hw.get('activation_checkpointing') != payload['activation_checkpointing']:

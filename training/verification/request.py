@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from ..benchmarking import warmup
 from ..planning.hardware import selected_visibility
+from .recipe import fixed_layout
 from .workload import padded_positions, spec_for
 
 
@@ -18,6 +19,7 @@ class Arm:
     bucket: bool = False
     attention: str = 'segmented'
     gdn: str = 'segmented'
+    reference_gdn: bool = False
     compile_mode: str = 'off'
     pipeline: bool = False
     checkpointing: str = 'full'
@@ -51,6 +53,8 @@ class Arm:
 def payload_for(experiment, arm, name, spec, *, deadline, gdn_mode, snapshot, reuse_snapshot):
     """No probing, timing or device allocation while building a request."""
     args, focus, layout_kind = experiment.args, experiment.focus, experiment.layout
+    if arm.reference_gdn:
+        gdn_mode = 'off'
     mode = arm.placement(experiment).mode
     payload = dict(stage=args.stage, model=args.model, revision=experiment.revision, config=experiment.config,
                    architecture='dense', optimizer=args.optimizer, mode=mode, device=args.device,
@@ -70,9 +74,9 @@ def payload_for(experiment, arm, name, spec, *, deadline, gdn_mode, snapshot, re
         payload['ddp_batched_grad_copy'] = arm.batched_copy
     elif layout_kind == 'mp':
         payload.update(mp_size=args.mp_size, mp_cuts=args.mp_cuts, mp_pipeline=arm.pipeline)
-    if focus == 'combo':
+    if fixed_layout(args):
         payload['verify_combo'] = True
-    if focus in ('execution', 'combo'):
+    if focus == 'execution' or fixed_layout(args):
         payload.update(activation_checkpointing=arm.checkpointing, h2d_prefetch=arm.h2d,
                        activation_offload_mib=args.activation_offload_mib)
     if focus == 'lastkv':

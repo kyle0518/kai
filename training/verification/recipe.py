@@ -6,13 +6,18 @@ SINGLE_SEQUENCE = ('long-ce', 'lastkv', 'kernels', 'float8', 'cp')
 GROUP_FOCUS = ('fsdp2', 'ddp', *CONTEXT_MODES)
 
 MP = ('mp', 'mp-pipeline')
+CHECKS = ('ce', 'checkpoint', 'transfer', 'kernels', 'parallel', 'packing', 'compile')
 FEATURES = ('compile', 'checkpoint', 'ce', 'pipeline', 'packing', 'h2d', 'attention', 'fused-ops',
             'grad-copy', 'fsdp-keep', 'fsdp-accumulate', 'fsdp-prefetch')
 
 
+def fixed_layout(args):
+    return getattr(args, 'focus', None) == 'combo' or getattr(args, 'sweep', False)
+
+
 def layout(args):
     """Select the same GPU inventory and worker layout for every arm."""
-    if getattr(args, 'focus', None) == 'combo':
+    if fixed_layout(args):
         return 'mp' if args.parallelism in MP else args.parallelism
     return getattr(args, 'focus', 'all')
 
