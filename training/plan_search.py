@@ -7,10 +7,24 @@ from . import plan_eta
 
 
 CHUNKS = (2048, 1024, 512, 256, 128)
+SMALL_CHUNKS = (64, 32)
 
 
-def _fused_policy():
-    availability = ce.fused_availability()
+def compare_fused(args):
+    """Default to a Liger challenger only for unpinned, timed CPT searches."""
+    if (args.goal != 'throughput' or getattr(args, 'no_benchmark', False)
+            or getattr(args, 'mixed_precision', None) == 'fp16'):
+        return False
+    explicit = getattr(args, 'compare_fused', None)
+    if explicit is not None:
+        return explicit
+    return (getattr(args, 'stage', None) == 'cpt' and getattr(args, 'loss_backend', None) in (None, 'auto')
+            and getattr(args, 'logit_chunk_size', None) in (None, 'auto'))
+
+
+def _fused_policy(args):
+    # Reuse the package inventory across lengths, batch sizes and optimizers.
+    availability = getattr(args, '_fused_ce', None) or ce.fused_availability()
     if not availability['installed']:
         return None
     return dict(backend='fused', liger_version=availability['version'])
@@ -21,10 +35,9 @@ def policies(args, baseline, length, batch):
     backend = getattr(args, 'loss_backend', None)
     if backend == 'fused':
         return [baseline]
-    compare_fused = getattr(args, 'compare_fused', False) and args.goal == 'throughput'
-    fused = _fused_policy() if compare_fused else None
+    fused = _fused_policy(args) if compare_fused(args) else None
     if (args.goal != 'throughput' or baseline is None
-            or (not compare_fused and (backend == 'standard'
+            or (not fused and (backend == 'standard'
                 or getattr(args, 'logit_chunk_size', None) not in (None, 'auto')))):
         return [baseline]
     choices = [] if backend == 'chunked' else [dict(backend='standard')]
@@ -50,6 +63,40 @@ def label(policy):
     if not policy:
         return ''
     return policy['backend'] + (f"/{policy['chunk_size']}" if 'chunk_size' in policy else '')
+
+
+def ce_layouts(args, choices, estimate):
+    """Try narrow projections only to admit a previously infeasible placement."""
+    backoff = (args.stage == 'cpt' and args.goal == 'throughput' and not args.no_benchmark
+               and getattr(args, 'logit_chunk_size', None) in (None, 'auto')
+               and dict(backend='chunked', chunk_size=min(CHUNKS)) in choices)
+
+    def key(layout):
+        # DDP can enlarge its replica group once the projection shrinks.
+        width = None if layout.mode == 'ddp' else len(layout.cards)
+        return layout.mode, layout.mp_pipeline, width, layout.mixed_precision, layout.tf32
+
+    blocked, fits = set(), set()
+    for choice in choices:
+        for layout in estimate(choice):
+            if backoff:
+                if layout.spare >= 0:
+                    fits.add(key(layout))
+                elif choice.get('chunk_size') == min(CHUNKS):
+                    blocked.add(key(layout))
+            yield layout
+    missing = blocked - fits
+    for size in SMALL_CHUNKS:
+        if not missing:
+            break
+        # Avoid repartitioning MP or rebuilding FSDP state to retry just DDP.
+        modes = {mode for mode, *_ in missing}
+        for layout in estimate(dict(backend='chunked', chunk_size=size), modes=modes):
+            if key(layout) in missing:
+                if layout.spare >= 0:
+                    fits.add(key(layout))
+                yield layout
+        missing.difference_update(fits)
 
 
 def global_units(args, cards):

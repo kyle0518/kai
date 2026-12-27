@@ -49,7 +49,9 @@ def launch(argv, *, stage, prog, run):
     p.add_argument('--nproc', type=int, metavar='N',
                    help='local workers with --parallelism ddp or fsdp2 (default: 2)')
     from ..model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
+    from ..model_flags import add_lastkv_option, check_lastkv
 
+    add_lastkv_option(p)
     add_loop_option(p)
     add_loop_layers_option(p)
     p.set_defaults(method='full')
@@ -193,6 +195,7 @@ def launch(argv, *, stage, prog, run):
     check_precision_args(p, args)
     if args.max_length is None:
         args.max_length = TPU_MAX_LENGTH if args.device == 'tpu' else LOCAL_MAX_LENGTH
+    check_lastkv(p, args)
     resolve_split(p, args)
     args.backup_repo, args.budget = configure(p, args, started)
     require_model_source(p, args)
@@ -253,6 +256,7 @@ def launch(argv, *, stage, prog, run):
     try:
         args.architecture_config = architecture_settings(
             args.architecture, gated_residual=args.gated_residual, esc=args.esc,
+            lastkv_chunk_size=args.lastkv_chunk_size,
             s0=args.s0, block_attnres=args.block_attnres,
             loop_layers=args.loop_layers, loop_lora=args.loop_lora, loop_lora_rank=args.loop_lora_rank)
     except ValueError as e:

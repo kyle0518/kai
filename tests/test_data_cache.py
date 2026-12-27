@@ -329,7 +329,8 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(compat.MULTI_DATASET_VALIDATION['train.py'][0],
                          compat.VARIABLE_LENGTH_LEGACY['train.py'][1])
         self.assertEqual(compat.PRE_EXECUTION['train.py'], compat.MULTI_DATASET_VALIDATION['train.py'][1])
-        current_hash = compat.NWAY_MP['train.py'][1]
+        self.assertEqual(compat.NWAY_MP['train.py'][1], compat.LASTKV_OFF['train.py'][0])
+        current_hash = compat.LASTKV_OFF['train.py'][1]
         self.assertEqual(compat.CLI_CLEANUP['train.py'][1], prior_lora)
         self.assertEqual(current_hash, file_hash(root / 'training/train.py'))
         self.assertEqual(compat.VALIDATION_SAMPLING['train.py'][1], prior)
@@ -475,7 +476,7 @@ class CacheTests(unittest.TestCase):
         paths = {name: root / ('kai_model' if name in ('projection.py', 'forward.py', 'mtp.py') else 'training') / name
                  for name in compat.MULTI_DATASET_VALIDATION_PRE_MERGE}
         current_sources = {name: file_hash(path) for name, path in paths.items()}
-        for changes in (compat.FSDP_POLICIES, compat.NWAY_MP):
+        for changes in (compat.LASTKV_OFF, compat.FSDP_POLICIES, compat.NWAY_MP):
             for name in current_sources.keys() & changes.keys():
                 old, new = changes[name]
                 self.assertEqual(current_sources[name], new)

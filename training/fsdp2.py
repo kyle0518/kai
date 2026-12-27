@@ -49,8 +49,27 @@ def wrap(model, device, group, dtype, offload):
         options['offload_policy'] = CPUOffloadPolicy()
     decoder = model.model
     decoder._kai_fsdp_device = device
+    lastkv = hasattr(decoder, 'kai_lastkv_chunk_size')
+    if lastkv and group.size > 1:
+        def align(visits):
+            # All ranks already agree on the outer microbatch schedule. A
+            # sharded decoder additionally needs one gather per layer visit.
+            count = torch.tensor(visits, device=device, dtype=torch.long)
+            torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.MAX)
+            return int(count.item())
+
+        decoder._kai_align_chunks = align
+    gdn_options = options
+    if lastkv and dtype == torch.bfloat16:
+        from dataclasses import replace
+
+        # The embedding and other decoder layers already output BF16.
+        # Recursively casting kai_past here would round the FP32 recurrent
+        # state at every boundary, including on the native FLA path.
+        gdn_options = dict(options, mp_policy=replace(precision, cast_forward_inputs=False))
     for layer in decoder.layers:
-        fully_shard(layer, **options)
+        recurrent = lastkv and layer.block_type == 'linear_attention'
+        fully_shard(layer, **(gdn_options if recurrent else options))
     # The root owns the tied token embedding and LM head. Never shard
     # the two aliases in separate groups.
     fully_shard(model, **options)

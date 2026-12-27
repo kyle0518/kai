@@ -9,6 +9,8 @@ These tables cover commonly used options. Use `./kai --help`, `./kai plan --help
 
 Run `./kai verify` for a five-minute budget including worker setup and warmup. Add `--budget-seconds N` or `--json FILE` as needed. Use `--focus ce` for standard and chunked CE on single GPU and eligible DDP layouts, `--focus long-ce` for one full synthetic sequence on one GPU (default length 2048), or `--focus packing` for grouping and native kernels on one GPU. It measures matched random-weight training updates and checks first-step loss and gradients. CONFIRMED requires a second win with reversed run order. See the [verification guide in Traditional Chinese](../guides/verify.zh-TW.md).
 
+Use [LastKV](architecture-lab.md#lastkv) with `./kai verify cpt --focus lastkv --lastkv-chunk-size 256` to compare training speed, peak memory and evaluation KV storage separately. It checks gradients within each architecture. Loss parity across architectures is not expected.
+
 Run `./kai verify --focus gdn` for two isolated native GDN startup checks with Triton tuning and cache diagnostics. No training weights are allocated. Use `--focus packed-gdn` to compare segmented and native packed GDN training directly with layer checks and tuning diagnostics.
 
 Use `--gdn-kernels off` for a PyTorch-only GDN comparison or `--gdn-probe-seconds N` to adjust the probe budget.
@@ -45,6 +47,7 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--loop-layers N` | `8` with `--loop` | Set the fresh central width. N is a multiple of 4, at least 8, and leaves complete groups on both sides; the planner and emitted command use the same width. |
 | `--loop-lora` | Off | Requires `--loop`. Apply LoRA to DeltaNet or full attention and the MLP in every core layer on its second visit. Fresh runs also give this visit two independent RMSNorms per layer. |
 | `--loop-lora-rank R` | `8` when new | Requires `--loop-lora`. Omit to inherit the saved rank on resume or transfer. |
+| `--lastkv-chunk-size N` | off | Use LastKV with N decoder tokens per chunk. Changes attention history. Use the same N to resume or transfer. |
 | `--s0` | off | Train one zero-initialized recurrent state per Gated DeltaNet layer alongside the backbone. |
 | `--block-attnres` | off | Read earlier group updates at four-layer boundaries with a zero-initialized gate. |
 | `--esc` | off | Add the normalized input embedding before each layer’s first visit using a separate scalar initialized to zero. |
@@ -58,7 +61,7 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--parallelism MODE` | Unset (automatic) | Only consider `ddp`, `fsdp2`, `mp`, or `mp-pipeline` when explicitly chosen. |
 | `--max-length N` | Start at `2048` tokens | Try shorter windows only if no length was specified. |
 | `--loss-backend` / `--logit-chunk-size` | `auto` | `throughput` compares standard and chunked CE. Pin a backend or a chunk size to narrow the search. |
-| `--compare-fused` | Off | With `--goal throughput`, add Liger fused CE to the synthetic trials when its optional dependencies are installed. The recommended train command carries the measured winner. |
+| `--[no-]compare-fused` | Auto for CPT | Timed BF16/FP32 CPT plans include installed Liger automatically. An explicit CE or chunk size pins the choice unless you add `--compare-fused`. Use `--no-compare-fused` to disable the extra comparison. |
 | `--batch-size N` | Automatic | Pin examples per GPU. Throughput can test divisors of the global batch when omitted. |
 | `--packing {off,bucket,bfd}` | Automatic | Throughput can compare bucketing and packing on prepared lengths. Both `bucket` and `bfd` require `--token-budget`. [Grouping rules](variable-length.md) |
 | `--token-budget N` | Unset | Set decoder tokens per microbatch and choose its example count automatically. |
@@ -137,6 +140,7 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--ple` | Off | Enable N-gram gated injection; set reader sites with `--ple-groups`. |
 | `--loop-lora` | Off | Requires `--loop`. Apply LoRA to DeltaNet or full attention and the MLP in every core layer on its second visit. Fresh runs also give this visit two independent RMSNorms per layer. |
 | `--loop-lora-rank R` | `8` when new | Requires `--loop-lora`. Omit to inherit the saved rank on resume or transfer. |
+| `--lastkv-chunk-size N` | off | Use LastKV with N decoder tokens per chunk. Changes attention history. Use the same N to resume or transfer. |
 | `--s0` | off | Train one zero-initialized recurrent state per Gated DeltaNet layer alongside the backbone. |
 | `--block-attnres` | off | Read earlier group updates at four-layer boundaries with a zero-initialized gate. |
 | `--esc` | off | Add the normalized input embedding before each layer’s first visit using a separate scalar initialized to zero. |
@@ -161,7 +165,7 @@ Non-finite loss/gradient normally stops training and saves diagnostics and the l
 
 CPT, SFT, QAT and validation score the entire vocabulary. `standard` projects the full target batch in one pass. `chunked` skips right padding, splits supervised positions and retains the global primary token denominator. A single chunk runs directly for regular training. Multiple chunks and MTP training recompute projections during backward to reduce logits memory at extra compute cost. The automatic caps are fixed and do not require benchmarking.
 
-`fused` is experimental and opt-in. It needs CUDA with BF16 or FP32, [Liger Kernel](https://github.com/linkedin/Liger-Kernel) with `accum_dtype` support, and Triton. The kernel manages its own tiles. Incompatible dependencies raise an error. Planning reserves space for a full projection pending measurements on your GPU.
+`fused` requires CUDA BF16 or FP32, [Liger Kernel](https://github.com/linkedin/Liger-Kernel) with `accum_dtype` support, and Triton. Timed CPT searches estimate workspace using Liger’s default tiles plus input and weight gradients. Measured peaks must satisfy each GPU’s safety margin. Explicit fused estimates with `--no-benchmark` still allow for a full projection. A new training run launched directly with `auto` still uses PyTorch.
 
 Use Doctor to check the actual GPU before choosing a backend. `--check-ce` compares standard and chunked loss, hidden-state gradients and tied-head gradients against the same reference, and probes Liger when it is installed. Pass `--loss-backend fused` to make a Liger failure fatal; an optional installed kernel that fails is reported without rejecting native PyTorch CE.
 
@@ -171,7 +175,7 @@ Use Doctor to check the actual GPU before choosing a backend. `--check-ce` compa
 ./kai plan cpt --goal throughput --compare-fused --json
 ```
 
-The last command measures standard, chunked and fused CE across eligible layouts. Copy its `recommended_usage` to train with the selected backend and chunk size. Without `--compare-fused`, throughput planning keeps the native PyTorch comparison.
+The last command compares eligible CE and GPU layouts within the trial budget. Run `recommended_usage` to use the selected backend and chunk size. SFT still requires `--compare-fused` to add Liger as a challenger.
 
 `--resume` inherits the checkpoint policy and rejects changes to the backend, chunk size or recorded Liger version. Omit both flags to keep the original math when resuming older checkpoints.
 

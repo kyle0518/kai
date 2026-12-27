@@ -164,7 +164,7 @@ class LegacyVariableLengthResumeTests(unittest.TestCase):
                                 for name in ('train.py', 'update_stream.py', 'prefetch.py')})
         current_sources.update({k: v for k, v in data_cache_compat.ENGINE_SPLIT.items() if k != 'rl.py'})
         current_sources['engine/policy.py'] = data_cache_compat.LENGTH_BUCKETS['engine/policy.py'][1]
-        for changes in (data_cache_compat.NWAY_MP, data_cache_compat.FSDP_POLICIES):
+        for changes in (data_cache_compat.NWAY_MP, data_cache_compat.FSDP_POLICIES, data_cache_compat.LASTKV_OFF):
             for name in current_sources.keys() & changes.keys():
                 old, new = changes[name]
                 self.assertEqual(current_sources[name], old)

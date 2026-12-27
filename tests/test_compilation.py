@@ -74,7 +74,7 @@ def test_packed_source_pin():
     old, new = data_cache_compat.COMPILE_EXECUTION['execution.py']
     before, current = data_cache_compat.FSDP_POLICIES['execution.py']
     assert (new, before) == data_cache_compat.NWAY_MP['execution.py']
-    assert sha256(Path(execution.__file__).read_bytes()).hexdigest() == current
+    assert (current, sha256(Path(execution.__file__).read_bytes()).hexdigest()) == data_cache_compat.LASTKV_OFF['execution.py']
     sig = dict(stage='sft', packed_execution={'gated_delta_net': 'native-varlen'},
                source_sha256={'execution.py': new, 'train.py': data_cache_compat.ENGINE_SPLIT['train.py'],
                               'plan_storage.py': data_cache_compat.PLAN_STORAGE_SHA256})

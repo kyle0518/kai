@@ -98,6 +98,8 @@ def command(args, revision, layout, count, original_visibility):
         flags.append('--esc')
     if getattr(args, 's0', False):
         flags.append('--s0')
+    if size := getattr(args, 'lastkv_chunk_size', None):
+        flags.extend(('--lastkv-chunk-size', str(size)))
     if getattr(args, 'block_attnres', False):
         flags.append('--block-attnres')
     if getattr(args, 'mtp', False):

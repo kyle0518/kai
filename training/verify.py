@@ -223,7 +223,8 @@ def _run(args, torch, snapshot_path):
     from kai_model import ce
 
     focus = getattr(args, 'focus', 'all')
-    long_ce = focus == 'long-ce'
+    lastkv = focus == 'lastkv'
+    long_ce = focus in ('long-ce', 'lastkv')
     packed_gdn = focus == 'packed-gdn'
     cpu = args.device == 'cpu'
     count = 1 if cpu else torch.cuda.device_count()
@@ -288,8 +289,13 @@ def _run(args, torch, snapshot_path):
           f"1 warmup + {args.repeats} timed updates | no timing cache", flush=True)
     report.update(budget_seconds=args.budget_seconds, examples=len(rows),
                   max_length=args.max_length, chunk_size=args.chunk_size, optimizer=args.optimizer)
-    print(f"Budget {args.budget_seconds}s including setup | only matched, correct updates are compared",
-          flush=True)
+    if size := getattr(args, 'lastkv_chunk_size', None):
+        report['lastkv_chunk_size'] = size
+        print(f"LastKV | {size} tokens/chunk | CE chunk {args.chunk_size} | full activation checkpointing"
+              if lastkv else f"LastKV | {size} tokens/chunk")
+    purpose = ('different architectures, compare training costs only' if lastkv
+               else 'only matched, correct updates are compared')
+    print(f"Budget {args.budget_seconds}s including setup | {purpose}", flush=True)
     gdn_mode = getattr(args, 'gdn_kernels', 'auto')
     probe_seconds = getattr(args, 'gdn_probe_seconds', None)
     if packed_gdn:
@@ -395,6 +401,11 @@ def _run(args, torch, snapshot_path):
                            activation_offload_mib=args.activation_offload_mib)
         if args.optimizer == 'mix':
             payload['optimizer_mix'] = args.optimizer_mix
+        if getattr(args, 'lastkv_chunk_size', None) and (not lastkv or name == 'lastkv'):
+            payload['lastkv_chunk_size'] = args.lastkv_chunk_size
+            payload['verify_lastkv_gates'] = lastkv
+        if lastkv:
+            payload['eval_cache_tokens'] = args.max_length // args.lastkv_chunk_size * args.lastkv_chunk_size
         if packed_gdn:
             payload.update(require_gdn_kernels=True, trace_packed_gdn=gdn == 'auto')
         if snapshot_path:
@@ -467,6 +478,16 @@ def _run(args, torch, snapshot_path):
             if status == 'saved':
                 reuse_snapshot = True
         costs.append(cost(row))
+        if lastkv:
+            from .verify_lastkv import record
+
+            if error := record(row):
+                row.update(status='failed', error=error)
+                failures.append(name)
+                print('  FAILED | ' + error, flush=True)
+                return
+            results[name] = row
+            return row
         if not repeat:
             results[name] = row
             controls[name] = spec
@@ -523,6 +544,13 @@ def _run(args, torch, snapshot_path):
               f"| gradient sample rel-L2 {check['gradient_rel_l2']:.3g}", flush=True)
         return row
 
+    if lastkv:
+        from .verify_lastkv import finish
+
+        # Each arm must be runnable independently, including after a dense OOM.
+        trial('dense', None)
+        trial('lastkv', None)
+        return finish(report, results, failures, args.started, gdn_mode)
     if focus == 'fsdp2':
         from .fsdp2 import POLICIES
         for policy in POLICIES:
@@ -666,14 +694,18 @@ def main(argv=None):
     p.add_argument('--optimizer', choices=['adafactor', 'adamw', 'lion', 'muon', 'mix'], default='adafactor')
     optimizer_mix.add_option(p)
     p.add_argument('--compile', dest='compile_mode', choices=('block', 'mlp'), help='scope for --focus compile (block)')
-    p.add_argument('--focus', choices=('all', 'mp', 'fsdp2', 'execution', 'compile', 'ce', 'long-ce', 'packing', 'batching', 'gdn', 'packed-gdn'), default='all',
+    from .model_flags import add_lastkv_option, check_lastkv
+    add_lastkv_option(p)
+    p.add_argument('--focus', choices=('all', 'mp', 'fsdp2', 'execution', 'compile', 'ce', 'long-ce', 'lastkv',
+                                       'packing', 'batching', 'gdn', 'packed-gdn'), default='all',
                    help='mp compares serial and pipelined MP, execution checks recomputation and transfers, '
+                        'lastkv compares training cost and checks blending gradients, '
                         'ce includes DDP, long-ce uses one full sequence, packing prioritizes native kernels, '
                         'fsdp2 compares communication policies, batching compares grouping policies, gdn diagnoses startup, packed-gdn compares GDN training')
-    p.add_argument('--max-length', type=int, help='default 512, or 2048 for --focus long-ce')
-    p.add_argument('--examples', type=int, help='default 4, fixed at 1 for --focus long-ce')
+    p.add_argument('--max-length', type=int, help='default 512, or 2048 for --focus long-ce or lastkv')
+    p.add_argument('--examples', type=int, help='default 4, fixed at 1 for --focus long-ce or lastkv')
     p.add_argument('--token-budget', type=int)
-    p.add_argument('--chunk-size', type=int, default=256)
+    p.add_argument('--chunk-size', type=int, default=256, help='logit rows per CE chunk (default 256)')
     p.add_argument('--fused', action='store_true')
     p.add_argument('--budget-seconds', type=int, default=300, help='total verification budget (default 300)')
     p.add_argument('--timeout', type=int, help='worker limit in seconds (120, or 240 for GDN and compile)')
@@ -698,7 +730,7 @@ def main(argv=None):
         p.error(f'--focus {args.focus} needs CUDA and enabled GDN kernels')
     if args.focus == 'gdn' and (args.data or args.token_budget is not None):
         p.error('--focus gdn only probes kernels and does not run training updates')
-    long_ce = args.focus == 'long-ce'
+    long_ce = args.focus in ('long-ce', 'lastkv')
     if args.focus == 'mp':
         if args.device != 'cuda' or args.parallelism != 'auto' or args.token_budget is not None:
             p.error('--focus mp requires CUDA with no --parallelism or token budget')
@@ -715,16 +747,25 @@ def main(argv=None):
             p.error('--focus fsdp2 supports BF16 or FP32')
     if args.activation_offload_mib < 1:
         p.error('--activation-offload-mib must be positive')
-    if args.focus in ('mp', 'execution', 'compile', 'long-ce', 'packing', 'batching', 'gdn', 'packed-gdn'):
+    if args.focus in ('mp', 'execution', 'compile', 'long-ce', 'lastkv', 'packing', 'batching', 'gdn', 'packed-gdn'):
         if args.parallelism == 'ddp' or args.nproc is not None:
             p.error('DDP requires --focus all or --focus ce')
         args.parallelism = 'single'
     if long_ce and (args.data or args.examples not in (None, 1) or args.token_budget is not None):
-        p.error('--focus long-ce uses one synthetic sequence with --max-length')
-    if (args.focus in ('mp', 'fsdp2', 'execution', 'compile', 'packing', 'batching') or gdn_focus) and args.fused:
+        p.error(f'--focus {args.focus} uses one synthetic sequence with --max-length')
+    if (args.focus in ('mp', 'fsdp2', 'execution', 'compile', 'packing', 'batching', 'lastkv') or gdn_focus) and args.fused:
         p.error('--fused requires a CE comparison')
     if args.max_length is None:
         args.max_length = 2048 if long_ce else 512
+    if args.focus == 'lastkv' and args.lastkv_chunk_size is None:
+        args.lastkv_chunk_size = 256
+    if args.lastkv_chunk_size is not None and args.focus not in (
+            'lastkv', 'mp', 'fsdp2', 'execution', 'ce', 'long-ce', 'compile'):
+        p.error('Use --focus lastkv to measure LastKV training cost')
+    check_lastkv(p, args)
+    if args.focus == 'lastkv' and args.max_length - 1 <= 2 * args.lastkv_chunk_size:
+        p.error('LastKV comparison needs at least three chunks to exercise shared history. '
+                'Increase --max-length or decrease --lastkv-chunk-size')
     if args.examples is None and args.focus not in ('mp', 'fsdp2'):
         args.examples = 1 if long_ce else 4
     if (args.budget_seconds < 1 or args.max_length < 4 or (not long_ce and args.examples is not None and args.examples < 2)

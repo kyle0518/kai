@@ -2,6 +2,26 @@
 from kai_model.architecture_config import RECURRENT, public_architecture, validate_loop_layers, validate_loop_lora_rank
 
 
+def add_lastkv_option(parser):
+    parser.add_argument('--lastkv-chunk-size', type=int, metavar='N',
+                        help='opt into LastKV training with N decoder tokens per chunk and learned '
+                             'previous-chunk blending (changes the model, default off)')
+
+
+def check_lastkv(parser, args):
+    size = args.lastkv_chunk_size
+    if size is None:
+        return
+    if size < 2:
+        parser.error('--lastkv-chunk-size must be at least 2')
+    if args.max_length is not None and size >= args.max_length - 1:
+        parser.error('LastKV needs at least two chunks. Set --max-length above --lastkv-chunk-size + 1')
+    if args.stage not in ('cpt', 'sft') or getattr(args, 'device', None) == 'tpu':
+        parser.error('LastKV supports full CPT/SFT on CPU or CUDA')
+    if 'native' in (getattr(args, 'varlen_attention', None), getattr(args, 'varlen_gdn', None)):
+        parser.error('LastKV uses segmented packed samples. Omit native varlen overrides')
+
+
 def add_loop_option(parser, *, baseline=False, help=None):
     flag = '--baseline-loop' if baseline else '--loop'
     dest = 'baseline_architecture' if baseline else 'architecture'
@@ -81,6 +101,20 @@ def feature_switches(signature):
 
 
 def check_resume_switches(saved, requested):
+    size = (saved.get('architecture') or {}).get('lastkv_chunk_size')
+    if isinstance(requested, dict):
+        value = (requested.get('architecture') or {}).get('lastkv_chunk_size')
+    else:
+        # A private Hub resume reaches this check before argparse.
+        value = None
+        for i, arg in enumerate(requested):
+            if arg == '--lastkv-chunk-size' and i + 1 < len(requested):
+                value = int(requested[i + 1])
+            elif arg.startswith('--lastkv-chunk-size='):
+                value = int(arg.split('=', 1)[1])
+    if value != size:
+        flag = f'--lastkv-chunk-size {size}' if size is not None else 'omitting --lastkv-chunk-size'
+        raise ValueError(f'Resume requires the checkpoint architecture, including {flag}')
     expected = feature_switches(saved)
     actual = feature_switches(requested) if isinstance(requested, dict) else [
         flag for flag in ('--loop', '--loop-lora', '--ple', '--gated-residual', '--s0', '--block-attnres', '--esc', '--mtp')

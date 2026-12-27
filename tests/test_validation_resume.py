@@ -95,7 +95,8 @@ class ValidationResumeTests(unittest.TestCase):
 
     def test_validation_compatibility_pins_match_current_sources(self):
         from training import prepare_sft
-        from training.data_cache_compat import MULTI_DATASET_VALIDATION, ENGINE_SPLIT, PRE_EXECUTION, NWAY_MP, FSDP_POLICIES
+        from training.data_cache_compat import (
+            MULTI_DATASET_VALIDATION, ENGINE_SPLIT, PRE_EXECUTION, NWAY_MP, FSDP_POLICIES, LASTKV_OFF)
 
         root = Path(__file__).resolve().parents[1]
         for name, (_, current) in MULTI_DATASET_VALIDATION.items():
@@ -103,7 +104,7 @@ class ValidationResumeTests(unittest.TestCase):
                 if name in PRE_EXECUTION:
                     self.assertEqual(current, PRE_EXECUTION[name])
                     current = ENGINE_SPLIT[name]
-                for changes in (NWAY_MP, FSDP_POLICIES):
+                for changes in (NWAY_MP, FSDP_POLICIES, LASTKV_OFF):
                     if name in changes:
                         self.assertEqual(current, changes[name][0])
                         current = changes[name][1]

@@ -224,6 +224,67 @@ def test_ce_reserve_is_measured_only_when_needed(tmp_path, monkeypatch):
     assert all('reason' in c for c in doc['ce_candidates'] if c['screening'] == 'deferred')
 
 
+def test_narrow_projection_can_admit_ddp_without_retesting_feasible_modes(tmp_path, monkeypatch):
+    gib = 2**30
+    cards = [plan_training.GPU(i, 'fixture', int(14.46 * gib), int(14.56 * gib), False, True, False, 40, ())
+             for i in range(2)]
+    monkeypatch.setattr(plan_training, 'detect', lambda _: (cards, 2, True, []))
+    measured = []
+    ddp_oom = False
+
+    def worker(layout, visible, *, payload, **kwargs):
+        measured.append((layout.mode, payload['linear_ce']))
+        if ddp_oom and layout.mode == 'ddp':
+            return dict(status='oom')
+        return dict(status='passed', tokens_per_second=500 if layout.mode == 'ddp' else 400,
+                    measured_peak_bytes=[8 * gib] * len(layout.cards))
+
+    monkeypatch.setattr(plan_benchmark, 'worker_command', worker)
+    args = ['plan', 'cpt', '--model', 'Qwen/Qwen3.5-0.8B', '--json', '--max-length', '1024', '--batch-size', '1',
+            '--optimizer', 'mix', '--data', str(tmp_path), '--no-compare-fused']
+    result = cli.main(args)
+    small = dict(backend='chunked', chunk_size=64)
+    assert result['recommendation'] == 'ddp' and result['linear_ce'] == small
+    assert '--logit-chunk-size 64' in result['recommended_usage']
+    assert [('ddp', small)] == [(m, c) for m, c in measured if c.get('chunk_size', 128) < 128]
+    assert [(r['mode'], r['linear_ce']) for r in result['ce_candidates']
+            if r['linear_ce'].get('chunk_size', 128) < 128] == [('ddp', small)]
+    assert any(r['mode'] == 'ddp' and r['linear_ce'].get('chunk_size') == 128 and r['spare_bytes'] < 0
+               for r in result['ce_candidates'])
+    ddp_oom = True
+    measured.clear()
+    result = cli.main(args)
+    assert ('ddp', small) in measured
+    assert result['recommendation'] in ('fsdp2', 'single', 'split')
+    assert '--logit-chunk-size 64' not in result['recommended_usage']
+    assert all(r['status'] == 'passed' for r in result['benchmark']['runs'] if r.get('selected'))
+
+
+def test_small_projection_search_stops_at_first_fit_and_respects_pins():
+    from training import plan_search
+    from training.plan_memory import Peak
+    from .test_plan_training import card
+
+    defaults = dict(stage='cpt', goal='throughput', no_benchmark=False, logit_chunk_size=None)
+    gpu = card(0, 8)
+
+    def sizes(limit, **changes):
+        args = NS(**{**defaults, **changes})
+
+        def estimate(ce, *, modes=None):
+            assert modes == ({'single'} if ce['chunk_size'] < 128 else None)
+            requested = gpu.free + ce['chunk_size'] - limit
+            yield plan_training.Layout('single', (gpu,), (Peak(0, requested, 0),), linear_ce=ce)
+        return [p.linear_ce['chunk_size'] for p in
+                plan_search.ce_layouts(args, [dict(backend='chunked', chunk_size=128)], estimate)]
+
+    assert sizes(128) == [128]
+    assert sizes(75) == [128, 64]
+    assert sizes(40) == [128, 64, 32]
+    for changes in (dict(logit_chunk_size=128), dict(no_benchmark=True), dict(goal='fit'), dict(stage='sft')):
+        assert sizes(40, **changes) == [128]
+
+
 def test_recheck_can_promote_a_third_placement(tmp_path, monkeypatch):
     def speed(p):
         if p['mode'] == 'ddp':
@@ -253,6 +314,12 @@ def test_cross_order_peaks_keep_the_maximum_and_show_the_budget(tmp_path, monkey
     output = capsys.readouterr().out
     assert 'estimated' in output and 'shortlisted' in output and '/240s' in output
     assert 'Eager recheck' in output and 'FSDP2' in output
+    assert 'Single GPU baseline' in output and '+25.0% tok/s' in output
+    for row in doc['benchmark']['runs']:
+        if row['mode'] == 'single':
+            row['trial_supervised_tokens'] -= 1
+    plan_training.print_report(doc)
+    assert 'Single GPU baseline' not in capsys.readouterr().out
 
 
 def test_live_worker_failure_does_not_retain_a_faster_cached_result(tmp_path, monkeypatch):

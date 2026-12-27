@@ -299,6 +299,8 @@ def report(folder):
             gate += '＋Block AttnRes'
         if architecture.get('s0'):
             gate += '＋S0'
+        if architecture.get('lastkv_chunk_size'):
+            gate += f"＋LastKV({architecture['lastkv_chunk_size']})"
         if architecture.get('esc'):
             gate += '＋ESC'
         lines[2:2] = [f"原始 dense 文字主幹 vs. {public_architecture(architecture['architecture'])}{gate}＋{kind}。",
