@@ -46,6 +46,20 @@ def record_features(signature, args, model, hardware, *, device, batching_policy
     record(update_stream, prefetch)
     from .. import activations
     record(activations)
+    if hardware.get('decoder_kernels'):
+        from .. import kernels
+        signature['decoder_kernels'] = hardware['decoder_kernels']
+        record(kernels)
+    if hardware.get('float8'):
+        from .. import float8_training
+        signature['float8'] = {k: hardware['float8'][k] for k in ('recipe', 'torchao_version', 'pad_inner_dim')}
+        record(float8_training)
+    if hardware.get('context_parallel'):
+        from kai_model import context_parallel, cp_layers
+        signature['context_parallel'] = hardware['context_parallel']
+        record(context_parallel, cp_layers)
+    if hardware.get('ddp_batched_grad_copy'):
+        signature['ddp_batched_grad_copy'] = True
     if batching_policy is not None:
         from .. import plan_storage, token_batching as batching_module, variable
 
@@ -99,6 +113,9 @@ def record_features(signature, args, model, hardware, *, device, batching_policy
 
     if args.linear_ce:
         signature['linear_ce'] = args.linear_ce
+        if args.linear_ce['backend'] in ('streamed', 'cut'):
+            from kai_model import efficient_ce
+            record(efficient_ce)
     record(projection, loss_config)
     if hardware.get('muon_compute_dtype') == 'fp32':
         from .. import muon_precision

@@ -137,6 +137,7 @@ def report(args, revision, benchmark):
                 item = dict(mode=mode, mp_pipeline=trial['mp_pipeline'], gpus=trial['gpus'],
                             trial_status=trial['status'], linear_ce=trial.get('linear_ce'),
                             selected=trial.get('selected', False), batching=trial.get('batching'),
+                            screening_only=trial.get('screening_only', False),
                             gradient_accumulation=trial.get('gradient_accumulation', accumulation))
                 if trial['status'] == 'passed':
                     rate = trial['tokens_per_second']

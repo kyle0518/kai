@@ -1,4 +1,4 @@
-# Single-GPU, layer splitting, DDP, and FSDP2
+# Single GPU, layer splitting, DDP, FSDP2 and context parallelism
 
 [Home](../../README.md) · **English** · [繁體中文](multi-gpu.zh-TW.md)
 
@@ -12,6 +12,7 @@ KAI uses the first visible GPU by default. It does not split the model or turn o
 | The model fits on one GPU | Use the default single-GPU mode without a multi-GPU flag. |
 | A full model exceeds one GPU | Use `--parallelism mp` to place contiguous groups of layers on multiple GPUs. |
 | A full replica fits on each GPU and you want higher throughput | `--parallelism ddp` starts DDP; optionally add `--nproc N`. Each GPU keeps a separate full replica and processes a different part of the data before gradients are synchronized. DDP does not pool GPU memory. |
+| One long sequence dominates memory | Try `--parallelism cp` for dense CPT. Use `cp-fsdp2` to shard model state as well. |
 
 ```bash
 # Split one full model across two GPUs
@@ -55,6 +56,8 @@ Run `./kai plan cpt --data data/cpt --optimizer mix`. Plan honors a pinned optim
 2. **Screen.** Run one warmup and two timed updates per shortlisted placement. Calibrate the common sample size using the first worker. Re-run it if the sample grows. Probe larger batches, length buckets and BFD where useful. Failed trials cannot win.
 3. **Recheck.** When time allows, repeat the two leaders in reverse order using the same examples, CE and kernels, with three timed updates and no timing cache. A third result can advance if both drop. Test feasible checkpointing, FSDP2 communication, prefetch and compilation changes on finalists. Charge extra warmup against expected savings. A gap within 5% is a near tie with no automatic preference for any parallel mode.
 
+When two close CPT finalists share a larger training batch than the screening batch, Plan checks whether it can time both at the real accumulation depth. The slower trial must reach 85% of the leader's throughput, or 75% if a pipeline is involved. With sufficient budget, `Full update` measures two or three updates per finalist on matching examples. Full and short updates have separate statistics. An incomplete pair cannot establish a speedup. Use `--global-batch-size 16` to require the same 16 examples per update from the start.
+
 A single GPU can win when communication outweighs parallel work. Plan may time it as a baseline and reports the fastest measured multi-GPU rate relative to it for matched work. Under a tight budget, the recheck can take priority over this baseline.
 
 For timed CPT throughput searches with automatic chunk size, Plan checks 64 and then 32 rows if the regular CE options down to 128 cannot fit a placement. It stops at the first size that fits the safety margin. Only a successful training trial can recommend that size. Use `--logit-chunk-size N` to pin it.
@@ -92,6 +95,19 @@ The planner keeps any named optimizer fixed. With `--optimizer auto`, it prefers
 ```
 
 Omitting the flags on `train` keeps the old defaults for existing commands. Use the same effective precision and TF32 settings when resuming a run.
+
+## Long-context CPT
+
+With `cp`, all ranks on one host share one logical batch. Each rank holds part of the sequence. Attention and GDN exchange tokens for heads, process the full context for their heads, then reverse the exchange. Each rank projects its local targets for CE with a global supervised-token denominator. On two GPUs, `--batch-size 1 --gradient-accumulation 4` still processes four examples per optimizer step. `cp-fsdp2` also shards parameters, gradients and optimizer state.
+
+Use fixed batches of dense Qwen3.5 CPT with default RoPE, zero attention dropout and built-in validation. The worker count must divide the query, linear key and linear value head counts. Leave packing, PLE, MTP, LastKV, FP8 and compilation off. CP with FSDP2 requires FP32 or BF16 without CPU offload. Keep the parallel mode and worker count fixed on resume.
+
+```bash
+./kai plan cpt --model Qwen/Qwen3.5-0.8B --data data/cpt --optimizer mix --max-length 4096
+./kai verify cpt --focus cp-fsdp2 --nproc 2 --max-length 4096 --optimizer mix
+```
+
+Plan considers eligible context splits automatically from 4096 tokens. Pin the mode to evaluate shorter sequences. Each layer adds communication. Compare `--focus cp` against a single GPU or `--focus cp-fsdp2` against FSDP2 with equal total supervised work.
 
 ## FSDP2: shard weights, gradients and optimizer state
 

@@ -97,7 +97,8 @@ def test_fsdp_verification_uses_same_shards_and_rechecks_fastest(monkeypatch):
     monkeypatch.setattr(plan_benchmark, 'worker_command', worker)
     result = verify.run(args, fake)
     assert result['ok']
-    assert [p['fsdp_policy'] for p in calls] == [*fsdp2.POLICIES, 'keep-accumulate', 'full']
+    assert [p['fsdp_policy'] for p in calls] == [*fsdp2.POLICIES, 'full', 'keep-accumulate', 'full']
+    assert [p['fsdp_prefetch_depth'] for p in calls] == [0, 0, 0, 0, 2, 0, 0]
     assert all(p['workload'] == calls[0]['workload'] for p in calls)
     assert result['runs'][3]['comparison']['verdict'] == 'CONFIRMED'
     args.examples = 6

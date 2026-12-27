@@ -29,7 +29,7 @@ def check_token_batching_args(parser, args, *, prefix='', allow_missing_budget=F
         parser.error(f'--{prefix}token-budget-scope must be rank or global')
 
 
-def add_runtime(parser):
+def add_runtime(parser, *, context=False):
     from .precision import add_options as add_precision_options
     from .progress import add_options as add_log_options
     from .timebox import add_options
@@ -40,7 +40,7 @@ def add_runtime(parser):
     add_wandb_options(parser)
     add_precision_options(parser)
     add_model_split(parser)
-    add_parallelism_option(parser)
+    add_parallelism_option(parser, context=context)
     add_attention_options(parser)
     parser.add_argument('--output', type=Path,
                         help='output path; kai train reuses existing directories via run-NNNN or resume-NNNN children')
@@ -79,13 +79,16 @@ def add_model_split(parser):
     parser.add_argument('--split-model', action='store_true', help=argparse.SUPPRESS)
 
 
-PARALLELISMS = ('ddp', 'fsdp2', 'mp', 'mp-pipeline')
+CONTEXT_MODES = ('cp', 'cp-fsdp2')
+PROCESS_MODES = ('ddp', 'fsdp2', *CONTEXT_MODES)
+PARALLELISMS = ('ddp', 'fsdp2', 'mp', 'mp-pipeline', *CONTEXT_MODES)
 PARALLEL_LAYOUTS = {'ddp': ('ddp', False), 'fsdp2': ('fsdp2', False),
-                    'mp': ('split', False), 'mp-pipeline': ('split', True)}
+                    'mp': ('split', False), 'mp-pipeline': ('split', True),
+                    **{name: (name, False) for name in CONTEXT_MODES}}
 LAYOUT_PARALLELISMS = {layout: name for name, layout in PARALLEL_LAYOUTS.items()}
 
 
-def add_parallelism_option(parser, *, planner=False):
+def add_parallelism_option(parser, *, planner=False, context=False):
     from .mp_layout import parse_cuts
 
     parser.add_argument('--mp-size', type=int, metavar='N',
@@ -94,8 +97,10 @@ def add_parallelism_option(parser, *, planner=False):
         parser.add_argument('--mp-cuts', type=parse_cuts, metavar='I,J,...',
                             help='pin physical layer boundaries from Plan')
     default = 'omit to let plan choose' if planner else 'omit for single-device training'
-    parser.add_argument('--parallelism', choices=PARALLELISMS,
-                        help=f'data parallel, sharded, serial layer split, or pipelined layer split; {default}')
+    modes = PARALLELISMS if context or planner else tuple(m for m in PARALLELISMS if m not in CONTEXT_MODES)
+    extra = ' Context parallelism requires CPT.' if context or planner else ''
+    parser.add_argument('--parallelism', choices=modes,
+                        help=f'data parallel, sharded or serial/pipeline layer split.{extra} {default}')
 
 
 def apply_training_parallelism(parser, args, *, stage):
@@ -120,7 +125,8 @@ def apply_training_parallelism(parser, args, *, stage):
         args.split_model = True
         args.mp_pipeline = mode == 'mp-pipeline'
         return
-    if stage not in (('cpt', 'sft') if mode == 'fsdp2' else ('cpt', 'sft', 'qat')):
+    if (mode in CONTEXT_MODES and stage != 'cpt') or stage not in (
+            ('cpt', 'sft') if mode == 'fsdp2' else ('cpt', 'sft', 'qat')):
         parser.error(f'--parallelism {mode} is not supported for {stage.upper()}')
     if args.device not in ('cpu', 'cuda'):
         parser.error(f'--parallelism {mode} requires CUDA or CPU')
@@ -128,8 +134,9 @@ def apply_training_parallelism(parser, args, *, stage):
     if external and nproc is not None:
         parser.error('Do not pass --nproc inside torchrun')
     args.nproc = None if external else (nproc if nproc is not None else 2)
-    args.ddp = mode == 'ddp' and external
-    args.fsdp2 = mode == 'fsdp2'
+    args.context_parallel = mode in CONTEXT_MODES
+    args.ddp = mode in ('ddp', 'cp') and external
+    args.fsdp2 = mode in ('fsdp2', 'cp-fsdp2')
 
 
 def check_model_split(parser, args, *, full, ddp=False):
@@ -142,7 +149,8 @@ def check_model_split(parser, args, *, full, ddp=False):
 
 
 def add_attention_options(parser):
-    parser.add_argument('--attention-backend', choices=('auto', 'sdpa', 'eager'), default='auto',
+    from .kernels import ATTENTION
+    parser.add_argument('--attention-backend', choices=ATTENTION, default='auto',
                         help='full attention backend (auto: SDPA on CUDA, eager elsewhere)')
     add_gdn_options(parser)
 

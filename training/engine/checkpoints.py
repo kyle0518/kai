@@ -4,6 +4,7 @@ import math
 import os
 from pathlib import Path
 import sys
+from time import perf_counter
 
 from .. import data_cache, full, prepare_sft, wsd
 
@@ -323,8 +324,98 @@ def _restore_best_previous(path):
     _fsync_directory(path.parent)
 
 
+class CheckpointWriter:
+    """At most one frozen CPU snapshot. Only file I/O runs on the background thread."""
+
+    def __init__(self, limit_mib):
+        from concurrent.futures import ThreadPoolExecutor
+
+        if type(limit_mib) is not int or limit_mib < 1:
+            raise ValueError('Checkpoint staging requires a positive MiB limit')
+        self.limit = limit_mib << 20
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='kai-checkpoint')
+        self.pending = None
+        self.completed = self.fallbacks = self.peak = 0
+        self.writing = self.waiting = self.staging = 0.
+
+    def submit(self, path, payload, rotate):
+        """Return False without copying if the snapshot exceeds the host tensor budget."""
+        from copy import deepcopy
+        import torch
+
+        if self.pending is not None:
+            raise RuntimeError('Drain the previous checkpoint before staging a new one')
+        start = perf_counter()
+        tensors = {}
+        stack = [payload]
+        while stack:
+            value = stack.pop()
+            if torch.is_tensor(value):
+                tensors[id(value)] = value
+            elif isinstance(value, dict):
+                stack.extend(value.values())
+            elif isinstance(value, (list, tuple)):
+                stack.extend(value)
+        size = sum(t.numel() * t.element_size() for t in tensors.values())
+        if size > self.limit:
+            self.fallbacks += 1
+            if self.fallbacks == 1:
+                print(f'Checkpoint | {size / (1 << 20):.1f} MiB exceeds the staging limit. '
+                      'Saving synchronously.', flush=True)
+            return False
+        # CPU tensors must also be copied. Optimizer counters, moments and
+        # validation state are updated in place immediately after this returns.
+        memo = {key: t.detach().to('cpu', copy=True, memory_format=torch.contiguous_format)
+                for key, t in tensors.items()}
+        snapshot = deepcopy(payload, memo)
+        stage = perf_counter() - start
+        self.staging += stage
+        self.peak = max(self.peak, size)
+        extra = snapshot.get('extra') or {}
+        marker = snapshot['step'], extra.get('attempt'), extra.get('phase')
+        self.pending = (self.pool.submit(self._write, path, snapshot, rotate), marker, stage)
+        return True
+
+    @staticmethod
+    def _write(path, snapshot, rotate):
+        start = perf_counter()
+        try:
+            _publish_checkpoint(path, snapshot, rotate)
+        finally:
+            snapshot.clear()
+        return perf_counter() - start
+
+    def drain(self, *, wait=True):
+        if self.pending is None:
+            return
+        future, marker, stage = self.pending
+        if not wait and not future.done():
+            return
+        start = perf_counter()
+        try:
+            seconds = future.result()
+        finally:
+            self.pending = None
+        blocked = perf_counter() - start
+        self.completed += 1
+        self.waiting += blocked
+        self.writing += seconds
+        return marker, blocked, stage + seconds
+
+    def close(self):
+        try:
+            self.drain()
+        finally:
+            self.pool.shutdown(wait=True)
+
+    def report(self):
+        return dict(completed=self.completed, synchronous_fallbacks=self.fallbacks,
+                    peak_staged_tensor_bytes=self.peak, staging_seconds=self.staging,
+                    background_write_seconds=self.writing, wait_seconds=self.waiting)
+
+
 def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None, wandb=None, lead=True,
-               rotate=True):
+               rotate=True, writer=None):
     import torch
 
     if signature.get('distribution') == 'fsdp2':
@@ -335,19 +426,28 @@ def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None, w
         weights = {'full': weights}
     else:
         state = optimizer.state_dict()
-        state['state'] = {
-            key: {k: v.cpu() if torch.is_tensor(v) else v for k, v in values.items()}
-            for key, values in state['state'].items()}
         # Keep one copy of tied weights and repeated layers on disk.
         weights = {'full': {k: p.detach() for k, p in full.weights(model).items()}}
     ple = getattr(getattr(model, 'model', None), 'kai_ple', None)
     if (ple is None) != (signature.get('ple') is None):
         raise ValueError('KAI PLE checkpoint signature and module disagree')
-    tmp = path.with_suffix('.tmp')
     payload = dict(signature=signature, step=step, **weights,
                    optimizer=state, scaler=scaler.state_dict(), extra=extra,
                    **({'ple_index': ple.index} if ple is not None else {}),
                    **({'wandb': wandb} if wandb is not None else {}))
+    if writer and writer.submit(path, payload, rotate):
+        return True
+    if signature.get('distribution') != 'fsdp2':
+        state['state'] = {
+            key: {k: v.cpu() if torch.is_tensor(v) else v for k, v in values.items()}
+            for key, values in state['state'].items()}
+    _publish_checkpoint(path, payload, rotate)
+
+
+def _publish_checkpoint(path, payload, rotate):
+    import torch
+
+    tmp = path.with_suffix('.tmp')
     # Flush the new file before it replaces the old one: rename(2) is atomic, but the
     # data is only durable after fsync and a host crash otherwise leaves a truncated file.
     with tmp.open('wb') as handle:

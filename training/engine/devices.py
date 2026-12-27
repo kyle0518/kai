@@ -1,9 +1,24 @@
 """Runtime placement, accelerator dispatch and model creation."""
+from contextlib import nullcontext
 from importlib.metadata import version
 import os
 import sys
 
 from .. import full
+
+
+def optimizer_backend(optimizer, device):
+    """Keep PyTorch's BF16 fallback scoped to CPU Muon, including DCP's dummy step."""
+    if device.type == 'cpu' and any(g.get('kai_update') == 'muon' for g in optimizer.param_groups):
+        import torch
+
+        # A failed oneDNN BF16 addmm can disable it process-wide and change
+        # the next GDN convolution, even before the first resumed update.
+        caps = getattr(torch.cpu, 'get_capabilities', lambda: {})()
+        if torch.backends.mkldnn.enabled and caps and not any(
+                caps.get(flag) for flag in ('bf16', 'sve_bf16', 'avx512_bf16', 'amx_bf16')):
+            return torch.backends.mkldnn.flags(enabled=False, deterministic=None, allow_tf32=None, fp32_precision=None)
+    return nullcontext()
 
 
 def configure_device(name, *, local_rank=None):
@@ -43,6 +58,8 @@ def create_model(args, dtype, device, hardware):
 
         count = full.placement_count(device, getattr(args, 'split_model', False), mp_size=getattr(args, 'mp_size', None))
         devices = [torch.device('cuda', i if device.index is None else device.index) for i in range(count)]
+        from .. import kernels
+        kernels.require_attention(args, dtype, devices)
         mode = getattr(args, 'gdn_kernels', 'auto')
 
         def progress(detail):
@@ -61,8 +78,14 @@ def create_model(args, dtype, device, hardware):
             hardware['gdn_kernel_probe'] = 'passed'
         progress(f'Building model and placing weights on {", ".join(map(str, devices))}')
     policy = getattr(args, 'linear_ce', None)
-    if policy and policy['backend'] == 'fused' and dtype == torch.float16:
-        raise ValueError('Fused CE requires --mixed-precision bf16 or off')
+    if policy and policy['backend'] in ('fused', 'streamed') and dtype == torch.float16:
+        raise ValueError('Fused CE and streamed CE require --mixed-precision bf16 or off')
+    if policy and policy['backend'] == 'cut':
+        from kai_model import ce
+        if dtype != torch.bfloat16 or device.type != 'cuda' or torch.cuda.get_device_capability(device)[0] < 8:
+            raise ValueError('Cut CE requires CUDA SM80+ and BF16')
+        if reason := ce.cut_availability()['reason']:
+            raise ValueError(reason)
     model = full.create(args, dtype, device, hardware)
     if policy:
         from kai_model import projection

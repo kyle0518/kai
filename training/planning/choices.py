@@ -50,7 +50,7 @@ def pick(candidates, goal, preference):
     def rank(x):
         layout = x.layout
         dtype = {'bf16': 0, 'off': 1, 'fp16': 2}[layout.mixed_precision]
-        order = {'ddp': 0, 'single': 1, 'split': 2, 'fsdp2': 3}
+        order = {'ddp': 0, 'single': 1, 'split': 2, 'fsdp2': 3, 'cp': 4, 'cp-fsdp2': 5}
         count = -len(layout.cards) if layout.mode == 'ddp' else len(layout.cards)
         pipeline = (not layout.mp_pipeline) if goal == 'throughput' and layout.mode == 'split' else layout.mp_pipeline
         return (dtype, order[layout.mode], count, preference.index(x.optimizer), pipeline, -layout.spare)

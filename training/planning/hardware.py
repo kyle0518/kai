@@ -4,7 +4,7 @@ import gc
 from pathlib import Path
 
 from kai_model import loss_config, ple_config
-from .. import precision, qwen
+from .. import float8_training, precision, qwen
 from ..arguments import default_model_revision
 from ..plan_memory import Shape
 
@@ -20,6 +20,7 @@ class GPU:
     tf32: bool | None = None
     sms: int = 1
     peers: tuple = ()
+    float8: bool = False
 
     def __post_init__(self):
         if self.tf32 is None:
@@ -55,7 +56,8 @@ def detect(torch):
                 except (RuntimeError, AttributeError, OSError):
                     sms, peers = 1, ()
                 cards.append(GPU(index, torch.cuda.get_device_name(index), free, total,
-                                 caps.bf16, caps.fp16, caps.tf32, sms, peers))
+                                 caps.bf16, caps.fp16, caps.tf32, sms, peers,
+                                 caps.bf16 and float8_training.supported(torch, index)))
         except (RuntimeError, OSError) as error:
             errors.append(f'cuda:{index}: unable to measure memory: {error}')
     nccl = bool(count and torch.distributed.is_available() and torch.distributed.is_nccl_available())
@@ -129,6 +131,7 @@ def model_budget(args, torch):
         raise RuntimeError('Could not verify the input/output weight tie in the memory estimate')
     params = tuple(model.parameters())
     shape = Shape.from_model(model, config)
+    fp8 = float8_training.inventory(model, getattr(args, 'float8', None))
     shapes = tuple(tuple(p.shape) for p in params)
     choices = getattr(args, 'optimizer_candidates', (args.optimizer,))
     matrices = set()
@@ -161,7 +164,7 @@ def model_budget(args, torch):
                                   config=config.to_dict(), parameters=sum(p.numel() for p in params),
                                   context_limit=config.max_position_embeddings,
                                   architecture=settings, ple_groups=selected_groups,
-                                  linear_ce=linear_ce,
+                                  linear_ce=linear_ce, float8=fp8,
                                   mtp_depth=args.mtp_depth if getattr(args, 'mtp', False) else 0)
     return revision, dict(by_optimizer[choices[0]], by_optimizer=by_optimizer)
 

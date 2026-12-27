@@ -1,0 +1,118 @@
+"""Escalate a close CPT race to matched, training-size optimizer updates."""
+from statistics import median
+
+from .. import plan_benchmark
+from . import batch_search, workload
+from .compile_trials import training_tokens
+
+
+def _cost(row, examples, samples):
+    """Keep launch and compilation costs fixed. Scale only the work per step."""
+    step = median(row['step_seconds'])
+    scale = examples / row['trial_global_batch_size']
+    warmup = max(step, row.get('warmup_seconds', step))
+    once = row.get('initialization_seconds', 0.) if row.get('snapshot_status') == 'saved' else 0.
+    measured = 0 if row.get('cache') == 'hit' else sum(row['step_seconds'])
+    setup = max(0., row['worker_seconds'] - once - warmup - measured)
+    return setup + warmup - step + (samples + 1) * scale * step
+
+
+def _fits(p, count):
+    row = p.row
+    return (row['global_batch_size'] == count and not row.get('token_budget')
+            and row['trial_global_batch_size'] < count
+            and row['batch_size'] * row['gradient_accumulation'] * p.layout.replicas == count)
+
+
+class FullUpdate:
+    """The screening and full-update samples are never combined in one median."""
+
+    def __init__(self, args, rows, report):
+        self.args, self.rows, self.report = args, rows, report
+
+    @classmethod
+    def plan(cls, args, pair, comparison, prepared, clock):
+        if len(pair) != 2 or getattr(args, 'stage', None) != 'cpt':
+            return
+        count = pair[0].row['global_batch_size']
+        if not count or not all(_fits(p, count) for p in pair):
+            return
+        if not all(p.row.get('step_seconds') for p in pair):
+            return
+        # A different pipeline fill ratio can reverse a larger screening gap.
+        rates = [p.row['tokens_per_second'] for p in pair]
+        floor = .75 if any(p.layout.mp_pipeline for p in pair) else .85
+        if min(rates) < max(rates) * floor:
+            return
+        report = comparison['full_update'] = dict(examples=count, status='skipped')
+        if prepared and len(prepared[0]) < count:
+            report['reason'] = 'too few training rows'
+            return
+        for samples in (3, 2):
+            seconds = 1.10 * sum(_cost(p.row, count, samples) for p in pair)
+            report['estimated_seconds'] = seconds
+            if clock.can_start(clock.deadline, estimate=seconds):
+                break
+        else:
+            report['reason'] = 'insufficient time for both finalists'
+            return
+        rows = (batch_search.sample(prepared, count, getattr(args, 'seed', 42)) if prepared
+                else workload.synthetic_lengths(args, count))
+        report.update(status='pending', samples=samples, supervised_tokens=sum(rows[1]),
+                      min_length=min(rows[0]), max_length=max(rows[0]))
+        return cls(args, rows, report)
+
+    def prepare(self, p):
+        options = p.layout.batches.options(self.args) if p.layout.batches else self.args
+        steps = p.row['gradient_accumulation']
+        spec = workload.workload(options, world=p.layout.replicas, accumulation=steps, microbatches=steps,
+                                 prepared=self.rows, matched=True)
+        spec['kind'] = p.row['workload']
+        timeout = (getattr(self.args, 'benchmark_timeout', None)
+                   or plan_benchmark.TIMEOUT * max(1., steps / plan_benchmark.MICROBATCHES))
+        p.payload = dict(p.payload, workload=spec, samples=self.report['samples'], microbatches=steps,
+                         measurement_timeout=timeout)
+        p.full_update = True
+
+    def promote(self, p):
+        row, spec = p.row, p.payload['workload']
+        row.update(screening_only=False, screening_examples=row['trial_global_batch_size'],
+                   screening_tokens_per_second=row['tokens_per_second'],
+                   microbatches_per_step=p.payload['microbatches'], measurement_timeout=p.payload['measurement_timeout'],
+                   trial_global_batch_size=spec['examples'], trial_effective_tokens=spec['effective_tokens'],
+                   trial_supervised_tokens=spec['supervised_tokens'], sequences_per_batch=spec['sequences_per_batch'],
+                   padding_ratio=spec['padding_ratio'])
+        p.tokens = training_tokens(self.args, dict(row, supervised_tokens=spec['supervised_tokens']), p.payload)
+        p.report['estimated_training_tokens'] = p.tokens
+
+    def run(self, order, comparison, clock, progress):
+        original = [p.payload for p in order]
+        for p in order:
+            self.prepare(p)
+            p.repeat(clock, progress, clock.deadline)
+        if not all(p.control for p in order):
+            # A budget cutoff proves nothing. Preserve real OOM/failure
+            # invalidations from repeat(), and never rank a half pair.
+            self.report.update(status='incomplete', reason='no matched full-update pair')
+            for p, payload in zip(order, original, strict=True):
+                p.control, p.full_update, p.payload = None, False, payload
+                p.report.pop('repeat_tokens_per_second', None)
+            return False
+        self.report['status'] = 'measured'
+        for row in comparison['runs']:
+            row['screening_only'] = True
+        for p in order:
+            self.promote(p)
+        return True
+
+    def challenge(self, p, clock, progress):
+        count = self.report['examples']
+        if not _fits(p, count) or not p.row.get('step_seconds'):
+            return
+        cost = _cost(p.row, count, self.report['samples'])
+        if not clock.can_start(clock.deadline, estimate=cost):
+            return
+        self.prepare(p)
+        p.repeat(clock, progress, clock.deadline)
+        if p.control:
+            self.promote(p)

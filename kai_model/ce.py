@@ -7,7 +7,15 @@ from contextlib import nullcontext
 from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
 
-BACKENDS = ('standard', 'chunked', 'fused')
+from .loss_config import BACKENDS as ALL_BACKENDS
+
+BACKENDS = ALL_BACKENDS[1:]
+
+
+def family(policy):
+    """Standard and checkpointed CE compete for one placement. Other kernels need independent trials."""
+    backend = (policy or {}).get('backend', 'standard')
+    return 'standard' if backend == 'chunked' else backend
 
 
 def linear_ce(head, hidden, labels, policy, lengths=None, *, multiple_heads=False):
@@ -37,6 +45,31 @@ def fused_availability():
     return dict(backend='fused', installed=True, version=installed, reason=None)
 
 
+def cut_availability():
+    """Cheap package check. An actual trial must still validate the CUDA implementation."""
+    try:
+        installed = version('cut-cross-entropy')
+    except (PackageNotFoundError, ValueError):
+        return dict(backend='cut', installed=False, version=None, reason='cut-cross-entropy is not installed')
+    reason = None
+    if find_spec('triton') is None:
+        reason = 'Triton is not installed'
+    else:
+        try:
+            triton = version('triton')
+        except (PackageNotFoundError, ValueError):
+            # Some PyTorch builds supply the module via pytorch-triton.
+            try:
+                triton = version('pytorch-triton')
+            except (PackageNotFoundError, ValueError):
+                triton = None
+        if not triton:
+            reason = 'Cannot verify the installed Triton version'
+        elif triton.split('.')[:2] == ['3', '2']:
+            reason = 'Cut CE reports a gradient bug with Triton 3.2'
+    return dict(backend='cut', installed=reason is None, version=installed, reason=reason)
+
+
 def _tolerance(dtype, torch):
     if dtype in (getattr(torch, 'float16', None), getattr(torch, 'bfloat16', None)):
         return .03, .01
@@ -56,7 +89,7 @@ def numerical_check(torch, device, policy, *, dtype=None, vocab_size=320, hidden
     """Compare one backend with standard CE for loss, hidden grad and tied-head grad."""
     if policy['backend'] not in BACKENDS:
         raise ValueError(f'Unknown CE backend: {policy["backend"]}')
-    if policy['backend'] == 'chunked':
+    if policy['backend'] in ('chunked', 'streamed'):
         size = policy.get('chunk_size', chunk_size)
         if type(size) is not int or size < 1:
             raise ValueError('CE chunk size must be a positive integer')
@@ -119,6 +152,15 @@ def probe(torch, device, dtype=None, *, requested=None, chunk_size=3):
 
     check('standard', dict(backend='standard'))
     check('chunked', dict(backend='chunked', chunk_size=chunk_size))
+    if dtype == getattr(torch, 'float16', None):
+        rows['streamed'] = dict(status='unavailable', reason='Streamed CE requires FP32 or BF16')
+    else:
+        check('streamed', dict(backend='streamed', chunk_size=chunk_size))
+    cut = cut_availability()
+    if not cut['installed'] or device.type != 'cuda' or dtype != torch.bfloat16:
+        rows['cut'] = dict(status='unavailable', reason=cut['reason'] or 'Cut CE requires CUDA SM80+ and BF16')
+    else:
+        check('cut', dict(backend='cut', cce_version=cut['version']))
     fused = fused_availability()
     if not fused['installed']:
         rows['fused'] = dict(status='unavailable', policy=dict(backend='fused'), reason=fused['reason'])
@@ -130,7 +172,7 @@ def probe(torch, device, dtype=None, *, requested=None, chunk_size=3):
         if rows['fused']['status'] == 'failed':
             rows['fused']['reason'] = f'{fused["reason"] or "Liger probe failed"}: {rows["fused"]["reason"]}'
     required = ('standard', 'chunked', requested) if requested else ('standard', 'chunked')
-    return dict(device=str(device), dtype=str(dtype), liger=fused, backends=rows,
+    return dict(device=str(device), dtype=str(dtype), liger=fused, cce=cut, backends=rows,
                 ok=all(rows[name]['status'] == 'ok' for name in required if name))
 
 

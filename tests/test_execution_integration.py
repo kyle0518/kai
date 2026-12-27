@@ -122,6 +122,9 @@ def test_packed_checkpoint_source_changes_are_atomic():
         if name in c.LASTKV_OFF:
             assert expected == c.LASTKV_OFF[name][0]
             expected = c.LASTKV_OFF[name][1]
+        if name in c.CPT_EXECUTION:
+            assert expected == c.CPT_EXECUTION[name][0]
+            expected = c.CPT_EXECUTION[name][1]
         assert file_hash(path) == expected
 
 
@@ -282,7 +285,7 @@ def test_engine_extraction_requires_all_reviewed_sources(stage):
     sources = {Path(m.__file__).name: prepare_sft.file_hash(Path(m.__file__)) for m in modules}
     sources.update(engine_sources())
     if stage != 'rl':
-        sources['activations.py'] = data_cache_compat.NWAY_HELPERS['activations.py']
+        sources['activations.py'] = data_cache_compat.CPT_EXECUTION['activations.py'][1]
     current = dict(stage=stage, source_sha256=sources, optimizer='unchanged')
     old_sources = {'train.py': data_cache_compat.INTEGRATED_EXECUTION['train.py']}
     if stage == 'rl':

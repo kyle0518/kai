@@ -4,7 +4,7 @@ import shlex
 
 from kai_model import loss_config, mtp_config
 from .. import execution, plan_eta
-from ..arguments import LAYOUT_PARALLELISMS, default_model_revision
+from ..arguments import PROCESS_MODES, LAYOUT_PARALLELISMS, default_model_revision
 from ..model_flags import loop_flags
 from .hardware import selected_visibility
 
@@ -123,6 +123,6 @@ def command(args, revision, layout, count, original_visibility):
         flags.extend(('--mp-size', str(len(indices))))
         if layout.cuts:
             flags.extend(('--mp-cuts', ','.join(map(str, layout.cuts))))
-    if layout.mode in ('ddp', 'fsdp2'):
+    if layout.mode in PROCESS_MODES:
         flags.extend(('--nproc', str(len(indices))))
     return ('CUDA_VISIBLE_DEVICES=' + shlex.quote(visible) + ' ' if visible is not None else '') + shlex.join(flags)

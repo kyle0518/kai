@@ -29,9 +29,12 @@ def _fused(head, rows, targets):
 
 
 def _compact(hidden, labels, lengths):
-    # Packed batches carry one flat label per physical decoder position.
+    # The packed trainer already gathers the exact supervised rows. External
+    # callers may still supply flat labels containing ignored prompt positions.
     if labels.ndim == 1:
         rows = hidden.reshape(-1, hidden.size(-1))
+        if lengths is not None and sum(lengths) == labels.numel():
+            return rows, labels
         valid = labels.ne(-100)
         return rows[valid], labels[valid]
     # Trainer-supplied lengths are known on the host. Avoid a CUDA nonzero()
@@ -62,6 +65,12 @@ def linear_ce(head, hidden, labels, policy, lengths=None, *, multiple_heads=Fals
         return project(rows, targets)
     if policy['backend'] == 'fused':
         return _fused(head, rows, targets)
+    if policy['backend'] == 'streamed':
+        from .efficient_ce import streamed
+        return streamed(head, rows, targets, policy['chunk_size'])
+    if policy['backend'] == 'cut':
+        from .efficient_ce import cut
+        return cut(head, rows, targets)
     if policy['backend'] != 'chunked':
         raise ValueError('Unknown linear CE backend')
     size = policy['chunk_size']
@@ -92,10 +101,13 @@ def _forward(base, *args, kai_labels=None, kai_lengths=None, **kwargs):
 
 def attach(model, policy):
     """Keep DDP/FSDP hooks on the root and leave generation and state keys unchanged."""
-    if policy['backend'] not in ('standard', 'chunked', 'fused'):
+    if policy['backend'] not in ('standard', 'chunked', 'fused', 'streamed', 'cut'):
         raise ValueError('Unknown linear CE backend')
     if policy['backend'] == 'fused':
         liger_loss()
+    if policy['backend'] == 'cut':
+        from .efficient_ce import cut_kernel
+        cut_kernel()
     model._kai_linear_ce = policy
     if not hasattr(model, '_kai_original_forward'):
         model._kai_original_forward = model.forward

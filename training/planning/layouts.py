@@ -3,12 +3,14 @@ from dataclasses import dataclass, field, replace
 
 from .. import plan_search
 from .batch_search import Batches
-from ..arguments import LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS
+from ..arguments import CONTEXT_MODES, PROCESS_MODES, LAYOUT_PARALLELISMS, PARALLEL_LAYOUTS
 
 
 MODES = {
     'single': 'Single GPU',
     'ddp': 'DDP (full replica per GPU)',
+    'cp': 'Context parallel (one sequence split across GPUs)',
+    'cp-fsdp2': 'Context parallel with FSDP2 (sharded model state and sequence)',
     'split': 'Layer split',
     'fsdp2': 'FSDP2 (sharded weights, gradients and optimizer)',
 }
@@ -29,8 +31,11 @@ class Layout:
     activation_checkpointing: str = 'full'
     activation_options: tuple = ()
     fsdp_policy: str = 'full'
+    fsdp_prefetch_depth: int = 0
+    fsdp_prefetch_slot: int = 0
+    required_attention: str | None = None
 
-    def execution(self, activation, fsdp_policy, parameters):
+    def execution(self, activation, fsdp_policy, parameters, prefetch_depth=None):
         """Start from a measured base. Include both storage and communication costs."""
         peaks = self.peaks if activation == self.activation_checkpointing else dict(self.activation_options)[activation]
         if fsdp_policy != self.fsdp_policy:
@@ -38,7 +43,15 @@ class Layout:
             if self.mode != 'fsdp2' or self.fsdp_policy != 'full':
                 raise ValueError('Cannot override a fixed FSDP2 layout')
             peaks = fsdp_peaks(peaks, fsdp_policy, parameters, self.mixed_precision)
-        return replace(self, activation_checkpointing=activation, fsdp_policy=fsdp_policy, peaks=peaks)
+        if prefetch_depth is None:
+            prefetch_depth = self.fsdp_prefetch_depth
+        if prefetch_depth != self.fsdp_prefetch_depth:
+            from ..plan_memory import add_workspace
+            if not self.fsdp_prefetch_slot or self.fsdp_prefetch_depth:
+                raise ValueError('Cannot override a fixed FSDP2 prefetch depth')
+            peaks = add_workspace(peaks, prefetch_depth * self.fsdp_prefetch_slot)
+        return replace(self, activation_checkpointing=activation, fsdp_policy=fsdp_policy, peaks=peaks,
+                       fsdp_prefetch_depth=prefetch_depth)
 
     @property
     def replicas(self):
@@ -55,7 +68,7 @@ def choose(candidates, goal):
         ddp = [x for x in fits if x.mode == 'ddp']
         if ddp:
             return min(ddp, key=lambda x: (x.mixed_precision == 'fp16', -len(x.cards), -x.spare))
-    order = ('single', 'split', 'fsdp2')
+    order = ('single', 'split', 'fsdp2', *CONTEXT_MODES)
     return min((x for x in fits if x.mode != 'ddp'),
                key=lambda x: (x.mixed_precision == 'fp16', order.index(x.mode), len(x.cards),
                               (not x.mp_pipeline) if goal == 'throughput' and x.mode == 'split' else x.mp_pipeline,
@@ -66,6 +79,7 @@ def choose(candidates, goal):
 def layout_report(layout):
     muon_dtype = getattr(layout, 'muon_compute_dtype', None)
     return dict(mode=layout.mode, parallelism=LAYOUT_PARALLELISMS.get((layout.mode, layout.mp_pipeline)),
+                **(dict(required_attention=layout.required_attention) if layout.required_attention else {}),
                 **({'muon_compute_dtype': muon_dtype} if muon_dtype else {}),
                 **(dict(fsdp_policy=layout.fsdp_policy) if layout.mode == 'fsdp2' else {}),
                 selected_gpus=[g.index for g in layout.cards],
@@ -84,6 +98,9 @@ def layout_options(args, candidates, selected, comparison, *, nccl, cards):
     excluded = {(item['mode'], item['mp_pipeline']): item['reasons']
                 for item in search.get('excluded', [])}
     modes = [('ddp', False), ('split', True), ('split', False), ('fsdp2', False)]
+    for mode in CONTEXT_MODES:
+        if any(layout.mode == mode for layout in candidates) or getattr(args, 'parallelism', None) == mode:
+            modes.append((mode, False))
     if any(layout.mode == 'single' for layout in candidates) and args.goal == 'throughput':
         modes.append(('single', False))
     for mode, pipeline in modes:
@@ -96,6 +113,8 @@ def layout_options(args, candidates, selected, comparison, *, nccl, cards):
             if trial['status'] != 'passed':
                 row.update(status='trial_failed', trial_status=trial['status'], timeout_phase=trial.get('timeout_phase'),
                            reason=trial.get('error', trial['status']))
+            elif trial.get('screening_only'):
+                row.update(status='screening_only', reason='short update only')
             else:
                 winner = tested.get((selected.mode, selected.mp_pipeline)) if selected else None
                 if winner and plan_search.score(trial) >= .95 * plan_search.score(winner):
@@ -109,7 +128,7 @@ def layout_options(args, candidates, selected, comparison, *, nccl, cards):
             row.update(status='not_requested', reason='--mp-pipeline requires layer splitting')
         elif mode == 'ddp' and args.goal != 'throughput' and getattr(args, 'parallelism', None) != 'ddp':
             row.update(status='not_requested', reason='only considered for throughput')
-        elif mode in ('ddp', 'fsdp2') and not nccl:
+        elif mode in PROCESS_MODES and not nccl:
             row.update(status='unavailable', reason='NCCL unavailable')
         elif mode == 'fsdp2' and args.mixed_precision == 'fp16':
             row.update(status='unavailable', reason='FSDP2 does not use FP16')
@@ -155,4 +174,4 @@ def layout_options(args, candidates, selected, comparison, *, nccl, cards):
 
 def option_name(mode, pipeline=False):
     return ('MP pipeline' if pipeline else 'MP serial') if mode == 'split' else {
-        'ddp': 'DDP', 'fsdp2': 'FSDP2', 'single': 'Single GPU'}[mode]
+        'ddp': 'DDP', 'cp': 'CP', 'cp-fsdp2': 'CP + FSDP2', 'fsdp2': 'FSDP2', 'single': 'Single GPU'}[mode]

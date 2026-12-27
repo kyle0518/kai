@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, replace
 import random
 
+from kai_model import ce
 from .batch_search import placement
 
 
@@ -19,6 +20,8 @@ def _stage_work(shape, layout, supervision, batches):
     """Weight stages by decoder visits and the shared vocabulary projection."""
     cards = layout.cards
     speed = [max(1, g.sms) for g in cards]
+    if layout.mode in ('cp', 'cp-fsdp2'):
+        return 1 / (min(speed) * len(cards))
     if layout.mode != 'split':
         return 1 / (min(speed) * layout.replicas)
     if not shape or len(layout.cuts) + 1 != len(cards):
@@ -56,9 +59,12 @@ def _batch_work(rows, batches, seed):
     return 1 - sum(lengths) / slots, len(bins)
 
 
+_RECOMPUTATION = ('off', 'mixer', 'alternate', 'mlp', 'full', 'offload')
+
+
 def _storage(layout):
     options = {layout.activation_checkpointing, *(name for name, _ in layout.activation_options)}
-    return min(('off', 'alternate', 'full', 'offload').index(name) for name in options)
+    return min(_RECOMPUTATION.index(name) for name in options)
 
 
 def _ce(layout):
@@ -68,7 +74,7 @@ def _ce(layout):
 def _preference(layout):
     # A chunk is useful if it frees enough VRAM to change another decision.
     # Keep smaller chunks in reserve for a real allocation failure.
-    return (layout.activation_checkpointing == 'offload', _ce(layout) == 'chunked',
+    return (layout.activation_checkpointing == 'offload', _ce(layout) in ('chunked', 'streamed'),
             _storage(layout), -(layout.linear_ce or {}).get('chunk_size', 0))
 
 
@@ -109,10 +115,18 @@ class Shortlist:
             links = sum(b.index in a.peers for a, b in zip(p.cards, (*p.cards[1:], p.cards[0])))
             work = stage_work[devices] / (1 - padding)
             self.estimates[id(p)] = Estimate(work, links, padding, (bins + p.replicas - 1) // p.replicas)
-            # Keep a distinct Liger challenger even when standard CE also fits.
-            groups[placement(p), p.batches, _ce(p) == 'fused'].append(p)
+            groups[placement(p), p.batches, ce.family(p.linear_ce)].append(p)
 
         by_placement = defaultdict(list)
+        if not getattr(args, 'compare_streamed', False):
+            for place, batches, backend in tuple(groups):
+                if backend != 'streamed':
+                    continue
+                regular = groups.get((place, batches, 'standard'), ())
+                if any(_ce(p) == 'standard' and p.activation_checkpointing != 'offload' for p in regular):
+                    # A full projection fits. Keep streamed CE in reserve for
+                    # OOM or fewer recomputed layers, without an extra launch.
+                    regular.extend(groups.pop((place, batches, backend)))
         for group in groups.values():
             best, *others = sorted(group, key=_preference)
             by_placement[placement(best)].append(best)
@@ -130,7 +144,7 @@ class Shortlist:
                 return (0,)
             # Prefer direct links and fewer collective phases when compute
             # capacity ties. These preferences never select a training command.
-            return (est.work, -est.links / len(p.cards), p.mode == 'fsdp2',
+            return (est.work, -est.links / len(p.cards), p.mode in ('fsdp2', 'cp-fsdp2'),
                     _storage(p), _ce(p) == 'chunked', est.launches, -p.spare)
 
         leaders = {key: min(group, key=rank) for key, group in by_placement.items()}
@@ -147,7 +161,15 @@ class Shortlist:
             # at the baseline size. Extra capacity matters most on the
             # parallel strategies, where throughput can scale with it.
             baseline = [p for p in group if not p.batches or p.batches.size == 1] or group
-            if family == ('split', False) and single and all(
+            if key[0] in ('cp', 'cp-fsdp2') and replicated and all(
+                    any(len(d.cards) >= len(p.cards) and _ce(d) == _ce(p)
+                        and not (d.batches and d.batches.budget)
+                        and (d.batches.size if d.batches else 1) * d.replicas >= (p.batches.size if p.batches else 1)
+                        and _storage(d) <= _storage(p) and _preference(d)[:2] <= _preference(p)[:2]
+                        and self.estimates[id(d)].work <= self.estimates[id(p)].work
+                        for d in replicated) for p in group):
+                reason = 'DDP fits the same work without per-layer sequence transfers'
+            elif family == ('split', False) and single and all(
                     any(s.batches == p.batches and _preference(s)[:3] <= _preference(p)[:3]
                         and self.estimates[id(s)].work <= self.estimates[id(p)].work
                         for s in single) for p in baseline):
@@ -185,7 +207,7 @@ class Shortlist:
 
     def _batches(self, group):
         """Keep capacity limits, efficient intermediate sizes and variable-length options."""
-        fixed = [p for p in group if p.batches and not p.batches.budget and _ce(p) != 'fused']
+        fixed = [p for p in group if p.batches and not p.batches.budget and ce.family(p.linear_ce) == 'standard']
         if len(fixed) <= 3:
             return group
         fixed.sort(key=lambda p: p.batches.size)
@@ -248,7 +270,7 @@ class Shortlist:
             if other is None or not other.activation_options or id(other) in self.attempted:
                 continue
             choices = dict(other.activation_options)
-            mode = 'off' if 'off' in choices else 'alternate'
+            mode = min(choices, key=_RECOMPUTATION.index)
             trial = replace(other, activation_checkpointing=mode, peaks=choices[mode], activation_options=())
             challengers.append(trial)
             self.promoted[id(other)] = trial

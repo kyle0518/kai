@@ -21,10 +21,10 @@ from .engine.checkpoints import (
     BEST_CHECKPOINT_FORMAT, _checkpoint_identity, _copy_best_checkpoint, _fsync_directory,
     _read_best_metadata, _resolve_best_checkpoint, _restore_best_metadata, _restore_best_previous,
     _restore_best_weights, _rotate_best_metadata, _synchronize_rank_error, best_metadata_path,
-    checkpoint, previous_checkpoint, resolve_checkpoint, restore_best, resume, verify_best_checkpoint,
+    CheckpointWriter, checkpoint, previous_checkpoint, resolve_checkpoint, restore_best, resume, verify_best_checkpoint,
     write_json,
 )
-from .engine.devices import configure_device, create_model
+from .engine.devices import configure_device, create_model, optimizer_backend
 from .engine.examples import Example, batches, chat_parts, collate, encode, read_split, token_count, verify_inputs
 from .engine.options import LOCAL_MAX_LENGTH, TPU_MAX_LENGTH
 from .engine.policy import (
@@ -51,6 +51,9 @@ def loss_sum(model, batch, pad, device, *, track_components=False, mtp_depth=Non
     inputs, labels, lengths, packed = prepared.inputs, prepared.labels, prepared.lengths, prepared.packed
     with full.precision(model):
         base = getattr(model, 'module', model)
+        if getattr(base, '_kai_context_parallel', None) and base.training:
+            from kai_model import context_parallel
+            return context_parallel.loss_sum(model, prepared, pad)
         weight = getattr(base, '_kai_mtp_weight', None)
         model_inputs = {key: value for key, value in inputs.items()
                         if key not in ('loss_mask', 'sample_ids', 'document_ids')}
@@ -65,9 +68,7 @@ def loss_sum(model, batch, pad, device, *, track_components=False, mtp_depth=Non
             # projects supervised positions so answer-only SFT keeps its savings.
             # Full-logit validation deliberately projects every physical position.
             if selective_logits:
-                supervised = inputs['loss_mask'].nonzero(as_tuple=False).flatten()
-                model_inputs['logits_to_keep'] = supervised
-                projection_labels = labels[supervised]
+                model_inputs['logits_to_keep'], projection_labels, lengths = activations.packed_selection(prepared)
             else:
                 model_inputs['logits_to_keep'] = inputs['logits_to_keep']
                 projection_labels = labels
@@ -83,7 +84,9 @@ def loss_sum(model, batch, pad, device, *, track_components=False, mtp_depth=Non
             return cross_entropy_sum(model(**model_inputs).logits, projection_labels)
         from kai_model.mtp import packed_positions_and_labels, positions_and_labels
         depth = base._kai_mtp_depth if mtp_depth is None else mtp_depth
-        if packed:
+        if packed and selective_logits:
+            positions, targets = activations.packed_mtp(model_inputs['logits_to_keep'], projection_labels, lengths, depth)
+        elif packed:
             positions, targets = packed_positions_and_labels(inputs, labels, depth)
         else:
             positions, targets = positions_and_labels(inputs, labels, depth)
@@ -108,8 +111,16 @@ def validate(model, examples, batch_size, pad, device, budget=None, group=None):
         for rows in batches(examples, batch_size):
             if budget and budget.requested(group, device):
                 return None  # Caller checkpoints instead of publishing a partial validation loss.
-            value = loss_sum(model, rows, pad, device)
+            if group and getattr(model, '_kai_context_parallel', None):
+                from kai_model import context_parallel
+                from . import activations
+                with full.precision(model):
+                    value = context_parallel.loss_sum(model, activations.collate(rows, pad, device, True), pad)
+            else:
+                value = loss_sum(model, rows, pad, device)
             total += value.to(dtype=torch.float64) if accumulate_on_device else value.item()
+        if group and getattr(model, '_kai_context_parallel', None):
+            torch.distributed.all_reduce(total)
         value = total.item() if accumulate_on_device else total
     if not math.isfinite(value):
         raise FloatingPointError('Non-finite validation loss')
@@ -199,7 +210,8 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
         torch.nn.utils.clip_grads_with_norm_(parameters, 1., norm, foreach=False)
         old_scale = scaler.get_scale()
         with update_stream.span('optimizer', device):
-            scaler.step(optimizer)
+            with optimizer_backend(optimizer, device):
+                scaler.step(optimizer)
             scaler.update()
         if scaler.get_scale() >= old_scale:
             full.refreshed(model)
@@ -288,6 +300,14 @@ def train(args, stack):
                 raise ValueError('--best-loss-ema is only supported by legacy validation; '
                                  'multi-dataset selection uses the raw configured objective')
     args.linear_ce = loss_config.resolve(args, saved)
+    from . import float8_training, kernels
+    kernels.resolve(args, saved)
+    float8_training.resolve(args, saved)
+    context_parallel = getattr(args, 'context_parallel', False)
+    if saved and bool(saved.get('context_parallel')) != context_parallel:
+        raise ValueError('--parallelism cp must match the checkpoint')
+    if getattr(args, 'ddp_batched_grad_copy', None) is None:
+        args.ddp_batched_grad_copy = (saved or {}).get('ddp_batched_grad_copy', False)
     optimizer_mix.resolve_training(args, saved)
     if args.stage == 'qat' and not args.init_full:
         raise ValueError('QAT needs an SFT or RL --init-full')
@@ -306,6 +326,7 @@ def train(args, stack):
             raise ValueError('Use train.jsonl and validation.jsonl from one training.prepare_sft run')
     group = None
     sharded = getattr(args, 'fsdp2', False)
+    collective_validation = sharded or context_parallel
     if getattr(args, 'ddp', False) or sharded:
         from . import distributed
         if args.dry_run:
@@ -422,11 +443,12 @@ def train(args, stack):
     world = group.size if group else 1
     from . import token_batching
 
-    batching_policy = token_batching.policy_from_args(args, world)
-    plan_for_epoch = token_batching.EpochPlanCache(train, batching_policy, world=world)
+    replicas = 1 if context_parallel else world
+    batching_policy = token_batching.policy_from_args(args, replicas)
+    plan_for_epoch = token_batching.EpochPlanCache(train, batching_policy, world=replicas)
 
     if batching_policy is None:
-        group_size = world * args.batch_size * args.gradient_accumulation
+        group_size = replicas * args.batch_size * args.gradient_accumulation
         steps_per_epoch = math.ceil(len(train) / group_size)
     else:
         group_size = None
@@ -513,7 +535,7 @@ def train(args, stack):
                                         for g in optimizer.param_groups}
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
     pad = tokenizer.pad_token_id
-    distribution = 'fsdp2' if sharded else 'ddp'
+    distribution = 'fsdp2' if sharded else 'cp' if context_parallel else 'ddp'
     if group:
         hardware.update(distribution=distribution, backend=group.backend, world_size=world)
     # Local snapshots can be replaced without changing their path. Bind resumes to
@@ -545,7 +567,8 @@ def train(args, stack):
             not 0 <= start <= start_attempt or start_attempt > attempt_limit or
             type(start_streak) is not int or not 0 <= start_streak <= start_attempt - start):
         raise ValueError('Invalid checkpoint progress cursor')
-    wrapper = model if sharded else group.wrap(model, device) if group else None
+    bucket_options = dict(batched_grad_copy=True) if args.ddp_batched_grad_copy else {}
+    wrapper = model if sharded else group.wrap(model, device, **bucket_options) if group else None
     out = args.output
     validation_engine = None
     if args.validation_config_obj is not None:
@@ -634,6 +657,11 @@ def train(args, stack):
         info['hf_backup_repo'] = backup_repo
     if monitor.identity is not None:
         info['wandb'] = monitor.identity
+    staging_mib = getattr(args, 'async_checkpoint_mib', 0)
+    writer = CheckpointWriter(staging_mib) if lead and staging_mib else None
+    if writer:
+        stack.callback(writer.close)
+        info['async_checkpoint_mib'] = staging_mib
     if lead:
         write_json(out / 'run.json', info)
         print(json.dumps(hardware), flush=True)
@@ -658,10 +686,20 @@ def train(args, stack):
     def done():
         return attempt >= attempt_limit or step >= stop
 
-    def save_checkpoint(path, *, published=False):
+    def flush_checkpoint(*, wait=True):
+        nonlocal saved, checkpoint_seconds_estimate, checkpoint_seconds_total
+        if writer and (completed := writer.drain(wait=wait)):
+            saved, blocked, duration = completed
+            checkpoint_seconds_total += blocked
+            checkpoint_seconds_estimate = max(checkpoint_seconds_estimate, duration)
+            return blocked
+        return 0.
+
+    def save_checkpoint(path, *, published=False, background=False):
         nonlocal saved, checkpoint_seconds_estimate, checkpoint_seconds_total
         if not (lead or sharded):
             return 0.
+        waited = flush_checkpoint()
         source_phase = cursor.get('phase')
         eligible = step > start or (finalize_only and step > 0
                                     and source_phase in (None, 'finalize', 'publish'))
@@ -675,20 +713,22 @@ def train(args, stack):
             extra['validation'] = validation_engine.state_dict()
             extra['tokens_seen'] = validation_engine.tokens_seen
         started = perf_counter()
+        options = dict(writer=writer) if background and writer and phase == 'train' else {}
         try:
-            checkpoint(path, signature, step, model, optimizer, scaler,
-                       extra=extra, wandb=monitor.identity, lead=lead)
+            queued = checkpoint(path, signature, step, model, optimizer, scaler,
+                                extra=extra, wandb=monitor.identity, lead=lead, **options)
         finally:
             elapsed = perf_counter() - started
             if lead:
                 checkpoint_seconds_total += elapsed
                 checkpoint_seconds_estimate = max(checkpoint_seconds_estimate, elapsed)
-        saved = (step, attempt, phase)
-        return elapsed if lead else 0.
+        if not queued:
+            saved = (step, attempt, phase)
+        return waited + elapsed if lead else 0.
 
     def save_for_attempt(successful):
         if done() or (successful and step % args.save_every == 0):
-            return save_checkpoint(out / 'checkpoint.pt')
+            return save_checkpoint(out / 'checkpoint.pt', background=not done())
         return 0.
 
     # Legacy best state is local to each output run. The opt-in validation
@@ -850,7 +890,7 @@ def train(args, stack):
     def synchronize_validation(value, seconds):
         if not group:
             return value, seconds
-        # DDP validates only on rank 0; FSDP2 validates on every rank. Broadcast the
+        # DDP validates only on rank 0. CP and FSDP2 validate on every rank. Broadcast the
         # authoritative loss and slowest-rank duration so scheduling, calibration,
         # metrics, and best selection make the same decision on every worker.
         import torch.distributed as dist
@@ -859,7 +899,7 @@ def train(args, stack):
                                seconds if seconds is not None else 0.],
                               dtype=torch.float64, device=device)
         dist.broadcast(shared, src=0)
-        if sharded:
+        if collective_validation:
             duration = torch.tensor([seconds if seconds is not None else 0.],
                                     dtype=torch.float64, device=device)
             dist.all_reduce(duration, op=dist.ReduceOp.MAX)
@@ -903,8 +943,17 @@ def train(args, stack):
     def pause_if_due(estimate=0.):
         if done():
             return False  # Terminal no-update handlers must run; never upload them as paused work.
+        if writer and writer.pending:
+            estimate += checkpoint_seconds_estimate
         if not budget or not budget.requested(group, device, estimate=estimate):
             return False
+        if staging_mib:
+            error = None
+            try:
+                flush_checkpoint()
+            except Exception as failure:
+                error = failure
+            _synchronize_rank_error(group, device, error)
         if lead or sharded:
             # DDP can leave non-leads immediately because rank 0 owns a complete
             # replica. FSDP2 must gather its sharded state on every rank; Budget
@@ -975,8 +1024,8 @@ def train(args, stack):
         else:
             validation_started = perf_counter()
             before = validate(model, valid, args.batch_size, pad, device, budget=budget,
-                              group=group if sharded else None) if lead or sharded else None
-            validation_elapsed = perf_counter() - validation_started if lead or sharded else None
+                              group=group if collective_validation else None) if lead or collective_validation else None
+            validation_elapsed = perf_counter() - validation_started if lead or collective_validation else None
             before, initial_validation_seconds = synchronize_validation(before, validation_elapsed)
             if initial_validation_seconds is not None:
                 calibration_validation_seconds.append(initial_validation_seconds)
@@ -1023,6 +1072,8 @@ def train(args, stack):
             for index, indices, read in stream:
                 if done():
                     break
+                if writer:
+                    flush_checkpoint(wait=False)
                 if pause_if_due(longest_update):
                     return
                 t0 = perf_counter()
@@ -1034,7 +1085,12 @@ def train(args, stack):
                     examples, fallback = read()
                 if group:
                     with update_stream.span('communication', device):
-                        rank_tokens = group.numbers(sum(token_count(batch) for batch in examples), device)
+                        if context_parallel:
+                            from kai_model.context_parallel import local_token_count
+                            local_count = local_token_count(examples, group.rank, group.size)
+                        else:
+                            local_count = sum(token_count(batch) for batch in examples)
+                        rank_tokens = group.numbers(local_count, device)
                     n = sum(rank_tokens)
                     parallel = (group, wrapper, n, fallback)
                 else:
@@ -1066,6 +1122,7 @@ def train(args, stack):
                     seconds = perf_counter() - t0
                     longest_update = max(longest_update, seconds)
                     if stop_reason:
+                        flush_checkpoint()
                         failure.update(stop_reason=stop_reason, checkpoint_attempt=attempt,
                                        skipped_batches_total=attempt - step, bad_batch_policy=policy)
                         if lead:
@@ -1136,8 +1193,8 @@ def train(args, stack):
                         row['peak_allocated_per_gpu'] = group.numbers(row['peak_allocated_bytes'], device)
                     else:
                         row['peak_allocated_per_gpu'] = full.peaks(hardware)
-                # Keep the normal save schedule, but make a due save durable before
-                # optional validation can fail or hit the time budget.
+                # Stage the scheduled snapshot before validation changes the cursor.
+                # Validation, pause, finalization and publication all require durability.
                 with update_stream.span('checkpoint'):
                     checkpoint_elapsed = save_for_attempt(True)
                 if auto_eval_every:
@@ -1185,6 +1242,7 @@ def train(args, stack):
                     periodic_due = (not done() and isinstance(eval_every, int) and eval_every > 0
                                     and schedule_step % eval_every == 0)
                 if periodic_due:
+                    checkpoint_elapsed += flush_checkpoint()
                     validation_estimate = max(
                         [item.seconds for item in validation_engine.history] if validation_engine is not None
                         else calibration_validation_seconds or [0.])
@@ -1249,10 +1307,10 @@ def train(args, stack):
                         # Match the gradient-free initial/final validation path. Besides
                         # lowering peak memory, this keeps auto calibration comparable.
                         full.zero_grad(model, optimizer)
-                        if lead or sharded:
+                        if lead or collective_validation:
                             validation_started = perf_counter()
                             periodic_loss = validate(model, valid, args.batch_size, pad, device, budget=budget,
-                                                     group=group if sharded else None)
+                                                     group=group if collective_validation else None)
                             validation_elapsed = perf_counter() - validation_started
                             periodic_loss, periodic_seconds = synchronize_validation(
                                 periodic_loss, validation_elapsed)
@@ -1316,6 +1374,7 @@ def train(args, stack):
             if done():
                 break
     full.zero_grad(model, optimizer)
+    flush_checkpoint()
     if (step == start and not finalize_only) or (finalize_only and step == 0):
         # Preserve the data cursor for a later resume, but never publish a completed run with no real update.
         save_checkpoint(out / 'checkpoint.pt')
@@ -1361,8 +1420,9 @@ def train(args, stack):
                 best_checkpoint_deferred = True
     else:
         validation_started = perf_counter()
-        after = validate(model, valid, args.batch_size, pad, device) if lead or sharded else None
-        validation_elapsed = perf_counter() - validation_started if lead or sharded else None
+        after = validate(model, valid, args.batch_size, pad, device,
+                         group=group if context_parallel else None) if lead or collective_validation else None
+        validation_elapsed = perf_counter() - validation_started if lead or collective_validation else None
         after, final_validation_seconds = synchronize_validation(after, validation_elapsed)
         validation_seconds_total += final_validation_seconds or 0.
         final_score = record_validation_score(after)
@@ -1457,6 +1517,8 @@ def train(args, stack):
                        validation_seconds=list(calibration_validation_seconds),
                        resolved=calibration_resolved, recalibrated=calibration_recalibrated),
                    **({'best_loss_ema': getattr(args, 'best_loss_ema', 0.)} if args.save_best else {}))
+    if writer:
+        summary['async_checkpoint'] = writer.report()
     accounted_seconds = training_seconds_total + validation_seconds_total + checkpoint_seconds_total
     summary['validation_overhead_fraction'] = (
         validation_seconds_total / accounted_seconds if accounted_seconds > 0 else 0.)

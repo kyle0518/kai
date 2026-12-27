@@ -103,6 +103,8 @@ def print_training_time(report, *, details=False):
             name += ' ' + plan_search.label(row['linear_ce'])
         if details and row.get('batching'):
             name += ' ' + row['batching']
+        if row.get('screening_only'):
+            name += ' (screen only)'
         if 'estimated_training_seconds' not in row:
             print(f"  {name}: unavailable ({row['trial_status']})")
             continue
@@ -123,7 +125,7 @@ def print_scaling(benchmark):
     """Compare the fastest observed recipes only when they used the same work."""
     # Fixed batches draw the same seeded prefix. Regrouped rows need the
     # shared sample, since the same token count could describe other examples.
-    passed = [r for r in benchmark['runs'] if r['status'] == 'passed'
+    passed = [r for r in benchmark['runs'] if r['status'] == 'passed' and not r.get('screening_only')
               and (benchmark.get('sample') or not r.get('token_budget'))]
     single = max((r for r in passed if r['mode'] == 'single'), key=lambda r: r['tokens_per_second'], default=None)
     multi = max((r for r in passed if r['mode'] != 'single'), key=lambda r: r['tokens_per_second'], default=None)
@@ -162,6 +164,12 @@ def print_search(benchmark, details):
         print('  Time limited | some trials did not run to completion')
     if benchmark.get('sample_limited'):
         print('  Matched trials use a shorter update. Some large batches cannot be compared.')
+    if full := benchmark.get('full_update'):
+        if full['status'] == 'measured':
+            print(f"  Full update | {full['examples']} examples | {full['supervised_tokens']:,} supervised tokens | "
+                  f"{full['samples']} timed steps per finalist | shorter trials excluded from ranking")
+        else:
+            print(f"  Full update {full['status']} | {full['reason']} | speed projected from shorter trials")
     if reason := benchmark.get('recheck'):
         print('  Eager recheck | ' + reason.replace('_', ' '))
     if benchmark.get('winner_unrechecked'):
@@ -185,7 +193,11 @@ def print_tuning(benchmark, details):
             label = (f"checkpoint {row.get('activation_checkpointing', 'full')} | "
                      f"H2D {row.get('h2d_prefetch', 'off')} | compile {row['compile_mode']}")
             if row.get('fsdp_policy') and run and run['mode'] == 'fsdp2':
-                label += ' | FSDP2 ' + row['fsdp_policy']
+                label += ' | FSDP2 ' + row['fsdp_policy'] + f" | prefetch {row.get('fsdp_prefetch_depth', 0)}"
+            if row.get('ddp_batched_grad_copy'):
+                label += ' | batched gradient copies'
+            if row.get('attention_backend', 'auto') != 'auto' or row.get('fused_ops') == 'liger':
+                label += f" | {row.get('attention_backend', 'auto')} | {row.get('fused_ops', 'torch')}"
             if row['status'] != 'passed':
                 print(f"  {label} | {row['status']} | {row.get('error', '')}")
                 continue
@@ -216,6 +228,11 @@ def print_report(result, *, details=False, default_data=False):
                   f"{lastkv['full_attention_layers']} Full Attention layers | trained history blending")
         if 'activation_checkpointing' in result:
             print(f"Activation checkpointing {result['activation_checkpointing']} | H2D prefetch {result['h2d_prefetch']}")
+        if cp := result.get('context_parallel'):
+            print(f"Context parallel | {cp['world_size']} sequence shards | one data replica | "
+                  f"{cp['query_heads_per_rank']} attention heads per rank")
+        if recipe := result.get('float8'):
+            print(f"Float8 | {recipe['recipe']} | {recipe.get('modules', 0)} projections | FP32 master weights")
         if policy := result.get('linear_ce'):
             print(f'Linear CE: {loss_config.describe(policy)}.')
         if batching := result.get('batching'):
@@ -293,7 +310,9 @@ def print_report(result, *, details=False, default_data=False):
         kind = result['benchmark']['runs'][0].get('workload', 'fixed-synthetic')
         print(f'Synthetic trials (* recommended) | {kind} | random weights and token IDs')
         if sample := result['benchmark'].get('sample'):
-            print(f"Matched rows | {sample['examples']} examples | length {sample['min_length']}–{sample['max_length']} "
+            title = ('Screening rows' if result['benchmark'].get('full_update', {}).get('status') == 'measured'
+                     else 'Matched rows')
+            print(f"{title} | {sample['examples']} examples | length {sample['min_length']}–{sample['max_length']} "
                   f"| mean {sample['mean_length']:.1f} | {sample['supervised_tokens']:,} supervised tokens")
         print('  Layout         CE             GPUs  Trial rows  Tokens/s   Batching   Rows/µB     Pad   Attn/GDN')
         for trial in result['benchmark']['runs']:
@@ -303,6 +322,8 @@ def print_report(result, *, details=False, default_data=False):
             marker = '*' if trial.get('selected') else ' '
             paths = trial.get('varlen') or {}
             kernels = '/'.join(paths.get(k, {}).get('backend', '-') for k in ('attention', 'gdn'))
+            if trial.get('screening_only'):
+                kernels += ' (screen only)'
             print(f"{marker} {name:<14} {ce:<14} {len(trial['gpus']):>4}  {trial['trial_global_batch_size']:>10}  "
                   f"{rate:>8}   {trial.get('batching', '-'):<9} {trial.get('sequences_per_batch', 0):7.2f}  "
                   f"{trial.get('padding_ratio', 0):6.1%}   {kernels}")

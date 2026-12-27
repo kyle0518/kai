@@ -15,10 +15,17 @@ def worker_payload(args, layout, budget, spec, *, microbatches, startup_timeout,
                    measurement_timeout=measurement_timeout)
     if layout.mode == 'fsdp2':
         payload['fsdp_policy'] = layout.fsdp_policy
+        if layout.fsdp_prefetch_depth:
+            payload['fsdp_prefetch_depth'] = layout.fsdp_prefetch_depth
     if layout.mode == 'split':
         payload.update(mp_size=len(indices), mp_cuts=layout.cuts or None)
     payload['startup_peak'] = True
     payload['activation_checkpointing'] = layout.activation_checkpointing
+    payload['fused_ops'] = 'liger' if getattr(args, 'fused_ops', None) == 'liger' else 'torch'
+    if getattr(args, 'float8', None) not in (None, 'off'):
+        payload['float8'] = args.float8
+    if layout.mode in ('ddp', 'cp') and getattr(args, 'ddp_batched_grad_copy', False):
+        payload['ddp_batched_grad_copy'] = True
     payload['activation_offload_mib'] = getattr(args, 'activation_offload_mib', 1024)
     payload['h2d_prefetch'] = 'on' if getattr(args, 'h2d_prefetch', None) == 'on' else 'off'
     if snapshot_path:
@@ -63,7 +70,7 @@ def worker_payload(args, layout, budget, spec, *, microbatches, startup_timeout,
                    varlen_gdn=getattr(args, 'varlen_gdn', None),
                    gdn_kernels=getattr(args, 'gdn_kernels', 'auto'),
                    require_gdn_kernels=getattr(args, 'require_gdn_kernels', False),
-                   attention_backend=getattr(args, 'attention_backend', 'auto'))
+                   attention_backend=layout.required_attention or getattr(args, 'attention_backend', 'auto'))
     if directory := getattr(args, 'benchmark_cache', None):
         payload.update(benchmark_cache=str(directory.expanduser().resolve()),
                        selected_gpus=list(indices), free_bytes=[gpu.free for gpu in layout.cards],

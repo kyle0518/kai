@@ -2,14 +2,15 @@
 import argparse
 from copy import copy
 from dataclasses import asdict, replace
+from functools import lru_cache
 import gc
 import json
 import os
 from pathlib import Path
 
-from . import execution, mp_layout, mp_pipeline, plan_eta, plan_search, precision, qwen
+from . import execution, float8_training, kernels, mp_layout, mp_pipeline, plan_eta, plan_search, precision, qwen
 from kai_model import ce, loss_config, mtp_config, ple_config
-from .arguments import (PARALLEL_LAYOUTS, add_compile_workers, add_parallelism_option,
+from .arguments import (CONTEXT_MODES, PROCESS_MODES, PARALLEL_LAYOUTS, add_compile_workers, add_parallelism_option,
                         check_compile_workers)
 from kai_model.architecture_config import public_architecture
 from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
@@ -55,7 +56,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             stage='cpt', mixed_precision='auto', tf32='auto', pipeline=None, parallelism=None, nproc=None,
             token_batching=False, token_memory_shape=None, mp_size=None, accumulation=None,
             activation_checkpointing='full', activation_offload_mib=0, auto_activations=False, measure=True,
-            fsdp_policy=None, modes=None):
+            fsdp_policy=None, modes=None, context=False, flash=False, fsdp_prefetch_depth=None, flash_rescue=None):
     shape = budget['shape']
     requested = PARALLEL_LAYOUTS.get(parallelism)
     mtp_depth = budget.get('mtp_depth', 0)
@@ -63,6 +64,8 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
     uses_muon = budget.get('requires_muon', optimizer == 'muon')
 
     def make(mode, cards):
+        if budget.get('float8') and mode not in ('single', 'ddp'):
+            return
         if modes is not None and mode not in modes:
             return
         if (requested is not None and requested[0] != mode) or (pipeline is True and mode != 'split'):
@@ -80,7 +83,8 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             layout_batch_size, layout_max_length, *rows = token_memory_shape(mode, cards)
             if rows:
                 envelope['padded_rows'] = rows[0]
-        if mode == 'fsdp2':
+        sharded = mode in ('fsdp2', 'cp-fsdp2')
+        if sharded:
             state = fsdp_state(budget['shapes'], len(cards), optimizer, muon_masks=budget.get('muon_masks'),
                                optimizer_methods=budget.get('optimizer_methods'), muon_compute_dtype=muon_compute_dtype)
             states = (state,) * len(cards)
@@ -88,8 +92,11 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             states = profile['split']
         else:
             states = (profile['single'],) * len(cards)
-        for mixed in precision.plan_modes(caps, mixed_precision, stage, sharded=mode == 'fsdp2'):
-            if mixed == 'fp16' and (budget.get('linear_ce') or {}).get('backend') == 'fused':
+        for mixed in precision.plan_modes(caps, mixed_precision, stage, sharded=sharded):
+            if budget.get('float8') and mixed != 'bf16':
+                continue
+            backend = (budget.get('linear_ce') or {}).get('backend')
+            if (mixed == 'fp16' and backend in ('fused', 'streamed')) or (backend == 'cut' and mixed != 'bf16'):
                 continue
             split_variants = ((requested[1],) if requested is not None and mode == 'split' else
                               (False, True) if pipeline is None else (pipeline,))
@@ -97,6 +104,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                 if pipelined and (token_batching or mtp_depth or shape.ple_layers or shape.esc or shape.block_attnres):
                     continue
                 options = dict(batch_size=layout_batch_size, max_length=layout_max_length, mixed_precision=mixed,
+                               flash=flash and measure,
                                mp_pipeline=pipelined, mtp_depth=mtp_depth, linear_ce=budget.get('linear_ce'),
                                tiled_fused=measure and goal == 'throughput' and stage == 'cpt',
                                pipeline_window=(2 if shape.lastkv_chunk_size else
@@ -121,22 +129,46 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                         states = costs.layout(cuts)
                 sharding = (fsdp_policy or 'full') if mode == 'fsdp2' else 'full'
 
+                from .fsdp2 import workspace_bytes
+                depth = (fsdp_prefetch_depth or 0) if mode == 'fsdp2' else 0
+                prefetch_slot = (workspace_bytes(shape, 1, mixed) if mode == 'fsdp2' and
+                                 not shape.dual_cores and not shape.lastkv_chunk_size else 0)
+
                 def forecast(name):
                     values = estimate(shape, states, mode=mode, cut=cuts,
                                       **dict(options, activation_checkpointing=name))
+                    if budget.get('float8'):
+                        from .plan_memory import add_workspace
+                        scratch = float8_training.workspace_bytes(shape, layout_batch_size * layout_max_length)
+                        values = add_workspace(values, scratch)
+                    if depth:
+                        from .plan_memory import add_workspace
+                        values = add_workspace(values, depth * prefetch_slot)
                     if sharding == 'full':
                         return values
                     from .plan_memory import fsdp_peaks
                     return fsdp_peaks(values, sharding, budget['parameters'], mixed)
 
-                peaks = forecast(activation_checkpointing)
-                policy, alternatives = activation_checkpointing, ()
-                if auto_activations:
-                    def safe(estimates):
-                        return all(p.required <= g.free for p, g in zip(estimates, cards, strict=True))
+                def safe(estimates):
+                    return all(p.required <= g.free for p, g in zip(estimates, cards, strict=True))
 
+                peaks = forecast(activation_checkpointing)
+                policy, alternatives, required_attention = activation_checkpointing, (), None
+                if (not safe(peaks) and not flash and flash_rescue and measure and goal == 'throughput'
+                        and not shape.lastkv_chunk_size and mixed in ('bf16', 'fp16')):
+                    # Credit a linear attention workspace only for a pinned,
+                    # locally available implementation that must pass a live trial.
+                    choices = flash_rescue(mixed, tuple(g.index for g in cards))
+                    if choices:
+                        options['flash'] = True
+                        compact = forecast(activation_checkpointing)
+                        if safe(compact):
+                            peaks, required_attention = compact, choices[0]
+                        else:
+                            options['flash'] = False
+                if auto_activations:
                     if safe(peaks) and goal == 'throughput':
-                        alternatives = tuple((name, trial) for name in ('off', 'alternate')
+                        alternatives = tuple((name, trial) for name in ('off', 'mixer', 'alternate', 'mlp')
                                              if safe(trial := forecast(name)))
                     elif not safe(peaks) and mode != 'split':
                         # Only give host memory credit when a live trial can prove it fits.
@@ -145,9 +177,13 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                             policy, peaks = 'offload', host
                 yield Layout(mode, cards, peaks, mixed, enabled, pipelined, muon_compute_dtype,
                              budget.get('linear_ce'), cuts=cuts, activation_checkpointing=policy,
-                             activation_options=alternatives, fsdp_policy=sharding)
+                             activation_options=alternatives, fsdp_policy=sharding,
+                             fsdp_prefetch_depth=depth, fsdp_prefetch_slot=prefetch_slot,
+                             required_attention=required_attention)
 
     def usable(card):
+        if budget.get('float8') and not card.float8:
+            return False
         return ((mixed_precision != 'bf16' or card.bf16)
                 and (mixed_precision != 'fp16' or card.fp16)
                 and (tf32 != 'on' or card.tf32))
@@ -160,6 +196,21 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
     groups = ((tuple(g for g in cards if g.bf16), tuple(g for g in cards if not g.bf16))
               if mixed_precision == 'auto' else (cards,))
     for compatible in groups:
+        # CP shards a single logical batch over ranks, independent of its
+        # divisibility. Avoid all-to-all on short contexts in auto mode.
+        if (nccl and stage == 'cpt' and not token_batching and not mtp_depth
+                and (parallelism in CONTEXT_MODES or (not requested and context and max_length >= 4096))):
+            from kai_model.context_parallel import validate_config
+            counts = (nproc,) if nproc else range(2, len(compatible) + 1)
+            for count in counts:
+                if count > len(compatible) or (parallelism not in CONTEXT_MODES and max_length < 512 * count):
+                    continue
+                try:
+                    validate_config(budget.get('config', {}), count)
+                except ValueError:
+                    continue
+                yield from make('cp', compatible[:count])
+                yield from make('cp-fsdp2', compatible[:count])
         if nccl and (goal == 'throughput' or parallelism == 'ddp') and len(compatible) >= (nproc or 2):
             replicas = compatible[:nproc] if nproc is not None else compatible
             for template in make('ddp', replicas):
@@ -293,6 +344,8 @@ def report(args, torch, *, progress=None):
                   notes=list(errors), recommendation=None)
     args = copy(args)
     if plan_search.compare_fused(args):
+        if args.mixed_precision in ('auto', 'bf16') and any(g.bf16 for g in cards):
+            args._cut_ce = result['cut_ce'] = ce.cut_availability()
         availability = ce.fused_availability()
         args._fused_ce = result['fused_ce'] = availability
         if not availability['installed']:
@@ -313,6 +366,19 @@ def report(args, torch, *, progress=None):
         if torch_version and cuda_build is None:
             result['notes'].append('This PyTorch build has no CUDA support. Use the README GPU environment setup.')
         return result
+    if getattr(args, 'float8', None) not in (None, 'off'):
+        if not any(g.float8 for g in cards):
+            result['reason'] = 'Float8 requires an NVIDIA SM90+ GPU with BF16 support.'
+            return result
+        result['float8'] = float8_training.resolve(args)
+    if getattr(args, 'attention_backend', 'auto') in kernels.FLASH:
+        if not any(args.attention_backend in kernels.choices(
+                'bf16' if g.bf16 else 'fp16', [g.index]) for g in cards):
+            result['reason'] = f'{args.attention_backend} requires a compatible local CUDA package and BF16 or FP16.'
+            return result
+    if getattr(args, 'fused_ops', None) == 'liger' and not kernels.installed('liger-kernel'):
+        result['reason'] = 'Install compatible liger-kernel to use --fused-ops liger.'
+        return result
     args._global_units = plan_search.global_units(args, cards)
     args._kai_batching_lengths_cache = {}
     args._kai_cpt_offsets = {}
@@ -322,14 +388,14 @@ def report(args, torch, *, progress=None):
         if len(cards) < required:
             result['reason'] = f'--parallelism {args.parallelism} needs {required} readable CUDA GPUs; found {len(cards)}.'
             return result
-        if args.parallelism in ('ddp', 'fsdp2') and not nccl:
+        if args.parallelism in PROCESS_MODES and not nccl:
             result['reason'] = f'--parallelism {args.parallelism} requires NCCL for CUDA.'
             return result
         if (args.parallelism in ('ddp', 'fsdp2') and args._global_units
                 and not any(args._global_units % n == 0 for n in range(2, len(cards) + 1))):
             result['reason'] = 'No available replica count divides --global-batch-size / --batch-size evenly.'
             return result
-        if args.parallelism == 'fsdp2' and args.mixed_precision == 'fp16':
+        if args.parallelism in ('fsdp2', 'cp-fsdp2') and args.mixed_precision == 'fp16':
             result['reason'] = precision.FSDP_FP16
             return result
     from .optimizer_mix import requires_muon
@@ -361,6 +427,22 @@ def report(args, torch, *, progress=None):
     if progress is not None:
         progress.stage(2, 'Model shape', 'Reading configuration (no model weights)')
     revision, metadata = model_budget(model_args, torch)
+    if result.get('float8') and metadata.get('float8'):
+        result['float8'].update(metadata['float8'])
+    if args.parallelism in CONTEXT_MODES:
+        from kai_model.context_parallel import validate_config
+        # A smaller world can be valid even if the largest one is not.
+        # An explicitly fixed world must pass with its actual head counts.
+        counts = (args.nproc,) if args.nproc else range(2, len(cards) + 1)
+        for count in counts:
+            try:
+                validate_config(metadata.get('config', {}), count)
+                break
+            except ValueError as error:
+                reason = str(error)
+        else:
+            result['reason'] = reason
+            return result
     args._trial_revision = revision
     if progress is not None:
         progress.finish('Model dimensions ready.')
@@ -369,6 +451,10 @@ def report(args, torch, *, progress=None):
 
     planning_goal = 'throughput' if args.parallelism == 'ddp' else args.goal
     memory_shapes = {}
+
+    @lru_cache(maxsize=None)
+    def local_flash(mixed, indices):
+        return kernels.for_model(metadata.get('config') or {}, mixed, indices)
 
     def candidates_at(length, batch=None):
         choices = batch_search.strategies(args, length, revision) if batch is None else ()
@@ -380,6 +466,10 @@ def report(args, torch, *, progress=None):
                 yield item
 
     def for_strategy(args, length, batch):
+        if args.parallelism in CONTEXT_MODES and not execution.supports_context(args):
+            return
+        if getattr(args, 'attention_backend', 'auto') in kernels.FLASH and args.packing == 'bfd':
+            return
         token_batching = args.packing == 'bfd' or args.token_budget is not None
 
         def token_shape(mode, layout_cards):
@@ -420,11 +510,20 @@ def report(args, torch, *, progress=None):
                                       accumulation=units or args.gradient_accumulation,
                                       activation_checkpointing=args.activation_checkpointing,
                                       auto_activations=args._auto_activations and not args.no_benchmark,
+                                      context=execution.supports_context(args),
+                                      flash=getattr(args, 'attention_backend', 'auto') in kernels.FLASH,
+                                      flash_rescue=(local_flash if getattr(args, 'attention_backend', 'auto') == 'auto'
+                                                    and args.packing != 'bfd' and profile.get('linear_ce') else None),
+                                      fsdp_prefetch_depth=getattr(args, 'fsdp_prefetch_depth', None),
                                       measure=not args.no_benchmark, fsdp_policy=args.fsdp_policy,
                                       activation_offload_mib=args.activation_offload_mib,
                                       token_memory_shape=token_shape if token_batching else None):
                     if units and units % layout.replicas:
                         continue
+                    if getattr(args, 'attention_backend', 'auto') in kernels.FLASH:
+                        if args.attention_backend not in local_flash(
+                                layout.mixed_precision, tuple(card.index for card in layout.cards)):
+                            continue
                     if layout.mp_pipeline and (units == 1 or getattr(args, 'gradient_accumulation', None) == 1):
                         continue
                     yield layout
@@ -547,7 +646,8 @@ def report(args, torch, *, progress=None):
                 result['varlen'] = chosen['varlen']
                 for kind, row in chosen['varlen'].items():
                     setattr(args, 'varlen_' + kind, row['backend'])
-            if len({run['trial_global_batch_size'] for run in comparison['runs']}) > 1:
+            if len({run['trial_global_batch_size'] for run in comparison['runs']
+                    if not run.get('screening_only')}) > 1:
                 result['batch_warning'] = ('Fixed per-rank accumulation gives different global batches. '
                                            'Use --global-batch-size for equal work per update.')
             if layout is None:
@@ -558,7 +658,18 @@ def report(args, torch, *, progress=None):
     args.h2d_prefetch = result['h2d_prefetch'] = chosen.get('h2d_prefetch', 'on' if args.h2d_prefetch == 'on' else 'off')
     if layout is not None and layout.mode == 'fsdp2':
         args.fsdp_policy = result['fsdp_policy'] = layout.fsdp_policy
+        args.fsdp_prefetch_depth = result['fsdp_prefetch_depth'] = layout.fsdp_prefetch_depth
     args.compile_mode = result['compile_mode'] = chosen.get('compile_mode', 'off')
+    args.attention_backend = result['attention_backend'] = chosen.get(
+        'attention_backend', (layout and layout.required_attention) or getattr(args, 'attention_backend', 'auto'))
+    fused_ops = getattr(args, 'fused_ops', 'auto')
+    args.fused_ops = result['fused_ops'] = chosen.get('fused_ops', 'torch' if fused_ops == 'auto' else fused_ops)
+    if layout is not None and layout.mode in ('cp', 'ddp'):
+        args.ddp_batched_grad_copy = result['ddp_batched_grad_copy'] = bool(
+            chosen.get('ddp_batched_grad_copy', getattr(args, 'ddp_batched_grad_copy', False)))
+    if layout is not None and layout.mode in CONTEXT_MODES:
+        from kai_model.context_parallel import validate_config
+        result['context_parallel'] = validate_config(budget['config'], len(layout.cards))
     if layout is not None and layout.batches:
         args = layout.batches.options(args)
         result['batch_size'] = args.batch_size
@@ -627,6 +738,8 @@ def report(args, torch, *, progress=None):
     reasons = {
         'single': 'One GPU clears the estimated peak with safety margin; no multi-GPU communication is needed.',
         'ddp': 'Throughput requested, and every selected GPU clears the estimated peak with safety margin.',
+        'cp': 'Split sequences across GPUs with one replicated model and optimizer per GPU.',
+        'cp-fsdp2': 'Shard both sequence activations and model training state over the selected GPUs.',
         'split': f'Split one model across {len(layout.cards)} GPUs with VRAM headroom on every stage.',
         'fsdp2': 'Shard optimizer state, weights and gradients; every rank clears the estimated peak with safety margin.',
     }
@@ -674,7 +787,7 @@ def main(argv=None):
     add_residual_options(parser)
     ple_config.add_options(parser)
     parser.add_argument('--nproc', type=int, metavar='N',
-                        help='fix the number of GPUs for --parallelism ddp or fsdp2')
+                        help='fix the number of GPUs for --parallelism ddp, cp, cp-fsdp2 or fsdp2')
     parser.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B (Instruct)')
     parser.add_argument('--revision', metavar='REF',
                         help='Hub commit, tag or branch; omitted: pinned built-ins, latest for other Hub models, '
@@ -691,8 +804,10 @@ def main(argv=None):
                              'Fit favors fewer GPUs. Throughput compares eligible CE backends '
                              'across eligible GPU layouts by aggregate tokens/s')
     parser.add_argument('--compare-fused', action=argparse.BooleanOptionalAction, default=None,
-                        help='include installed Liger fused CE in throughput trials '
+                        help='include installed Liger fused CE and BF16 Cut CE in throughput trials '
                              '(default: automatic for unpinned CPT with BF16 or FP32)')
+    parser.add_argument('--compare-streamed', action=argparse.BooleanOptionalAction, default=None,
+                        help='time single-pass PyTorch CE when it changes the memory tradeoff (auto for CPT)')
     parser.add_argument('--max-length', type=int, metavar='N',
                         help='fixed context length; omit to try 2048 and shorter windows as needed')
     parser.add_argument('--batch-size', type=int, metavar='N',
@@ -703,7 +818,7 @@ def main(argv=None):
                         help='reuse matching timings after a successful live warmup and VRAM check')
     parser.add_argument('--gdn-kernels', choices=('auto', 'off'), default='auto')
     parser.add_argument('--require-gdn-kernels', action='store_true')
-    parser.add_argument('--attention-backend', choices=('auto', 'sdpa', 'eager'), default='auto')
+    parser.add_argument('--attention-backend', choices=kernels.ATTENTION, default='auto')
     parser.add_argument('--data', metavar='DIR',
                         help='prepared directory for trainee command and time estimate (default: data/<stage>)')
     parser.add_argument('--epochs', type=int, default=1, metavar='N', help='full passes in the estimate (default: 1)')
@@ -770,6 +885,10 @@ def main(argv=None):
     mp_layout.check(parser, args)
     if args.compare_fused and args.goal != 'throughput':
         parser.error('--compare-fused requires --goal throughput')
+    if args.compare_streamed and (args.goal != 'throughput' or args.no_benchmark or args.mixed_precision == 'fp16'
+                                  or args.loss_backend not in (None, 'auto')
+                                  or args.logit_chunk_size not in (None, 'auto')):
+        parser.error('--compare-streamed requires timed throughput, FP32 or BF16 and automatic CE')
     if args.compare_fused and args.no_benchmark:
         parser.error('--compare-fused requires synthetic trials; omit --no-benchmark')
     if args.compare_fused and args.mixed_precision == 'fp16':
@@ -801,15 +920,15 @@ def main(argv=None):
         parser.error('MTP can use serial MP, DDP or FSDP2, not --parallelism mp-pipeline')
     if args.parallelism is not None and args.mp_pipeline is not None:
         parser.error('--parallelism cannot be combined with the old --[no-]mp-pipeline flags')
-    if args.nproc is not None and (args.parallelism not in ('ddp', 'fsdp2') or args.nproc < 2):
-        parser.error('--nproc needs --parallelism ddp or fsdp2 and a value of at least 2')
+    if args.nproc is not None and (args.parallelism not in PROCESS_MODES or args.nproc < 2):
+        parser.error('--nproc needs --parallelism ddp, cp, cp-fsdp2 or fsdp2 and a value of at least 2')
     if (args.max_length is not None and args.max_length < 2) or args.batch_size < 1:
         parser.error('--max-length must be at least 2 and --batch-size must be positive')
     if args.global_batch_size is not None:
         if args.global_batch_size < 1 or args.global_batch_size % args.batch_size:
             parser.error('--global-batch-size must be a positive multiple of --batch-size')
         units = args.global_batch_size // args.batch_size
-        if args.nproc and units % args.nproc:
+        if args.nproc and args.parallelism not in CONTEXT_MODES and units % args.nproc:
             parser.error('--global-batch-size must be divisible by --batch-size times --nproc')
         if units == 1 and (args.parallelism in ('ddp', 'fsdp2', 'mp-pipeline') or args.mp_pipeline):
             parser.error('the requested parallelism needs at least two batches per global update')

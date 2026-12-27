@@ -226,7 +226,8 @@ class EntryTests(unittest.TestCase):
         for stage in cli.STAGES:
             with self.subTest(stage=stage):
                 help_text = self.command('train', stage, '--help').stdout
-                self.assertIn('--parallelism {ddp,fsdp2,mp,mp-pipeline}', help_text)
+                options = 'ddp,fsdp2,mp,mp-pipeline' + (',cp,cp-fsdp2' if stage == 'cpt' else '')
+                self.assertIn('--parallelism {' + options + '}', help_text)
                 self.assertNotIn('--split-model', help_text)
                 stage_opts = (['--init-full', 'parent'] if stage in ('qat', 'rl')
                               else ['--model', 'Qwen/Qwen3.5-2B'])

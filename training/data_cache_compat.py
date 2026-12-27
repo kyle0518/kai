@@ -1200,6 +1200,59 @@ LASTKV_OFF = {
 }
 
 
+CPT_EXECUTION = {
+    'train.py': ('57a8c989cc438ce73ed020f1db268caec912ab566940462304bab8ef901b50b8',
+                 '1aee51373c5ac591ac0c1d813086dfd9ab577687d943624a3b74cc74a3be8c58'),
+    'engine/devices.py': ('71a2adcfe06e7e4ae27f3f87b488e752cc2cbc2d5544a5856301186d32cc5d81',
+                          'f12226d30b0ae8bf5b8fbca631c3fd7e53e3e0fb817c680d50ce591258aaf63d'),
+    'engine/options.py': ('97d63433a8a4442ef3e2c2e80e4686b1d18e182a1a6b1430635571e909d4f032',
+                          '23d7edd8a5e29e0fed1bd4a5725669e62499372ed9f9b229e8986d29ac5c1e14'),
+    'engine/signature.py': ('fd7a94dfb327a9361cde70cb26ef65f94bbba4bc93c77c4fa3fbe511953130c4',
+                            'eb12e71911a63384e07a2aec37c53f0704f16cf3bdf6646c08bfa1fc5a9bbcd2'),
+    'engine/checkpoints.py': ('7fbee7dee7d1b8fbaafafbb715f422fa8a6405cc98e129e3c0eaad0429bab49a',
+                              '4ebfa2480ec123edb91f43386f5bdfc2f8e614562bf56cb69034abc3ffc87b41'),
+    'distributed.py': ('0e1557175fb85b0c302c82aace2462db7c3ece0b3f7699c9569891b066b117b7',
+                       'b49dd640036dd78fab8329c71263bc300726ea2e605a8b0ffb17b42ea30382b8'),
+    'fsdp2.py': ('1a49e4e44c3e334a86c0e89b80bb20c9c0a9cb41752d7dafaeac291ba34281de',
+                 '8a8dcafacd70ca18d05bbe1fa5be23b1c13397a477f24ada896d69e470389f8b'),
+    'execution.py': ('1b96f54ad97ace8c73698259b27f5a95f5a2ef95cc4a2f753d7a19405f027396',
+                     '2e6d25594d71286568d2f93e295016076ecdfd023d56dbe5625a2bdddc418d5b'),
+    'activations.py': ('d7b57d509bd41eceb81c7c967ecc4649d4c328d7df40b7e03504c0c8c575d62b',
+                       'ab373322c3fb0e6bf9f0b3fa4b91e6f985e7f8546cd0a5e50b92c46c0556adbb'),
+    'update_stream.py': ('7619cb6ff6dbdd438b410a74624ef3a814c14d1b884f3fe5bf7ccc14e1d9d3f2',
+                         '697e926331d0100ca65dc19fa3739a1e1b87c4400bbd1a5eff34550ac99c1c58'),
+    'projection.py': ('363bd5f5878e047c4c23432f022cde0b1187f7a46012b3361712c1e6b9a05597',
+                      '8bcf44297e278ae0da480676e085f1305c85a1d76053813af7f8d78490ad4a41'),
+    'loss_config.py': ('82503c73a3134c964c4f6edfa4ef1b2c932baa6719714cc76ac70ba449e2c88c',
+                       'f9f52024412510041f381b6abb833f21e1b581a37f329e9e88d141275db333ca'),
+}
+
+
+def before_cpt_execution(current):
+    """Undo this release only for the reviewed legacy execution paths."""
+    if current.get('stage') not in ('cpt', 'sft', 'qat', 'rl'):
+        return None
+    sources = current.get('source_sha256', {})
+    if (current.keys() & {'decoder_kernels', 'float8', 'context_parallel', 'ddp_batched_grad_copy'}
+            or current.get('distribution') == 'cp'
+            or (current.get('linear_ce') or {}).get('backend') in ('streamed', 'cut')
+            or sources.keys() & {'efficient_ce.py', 'kernels.py', 'float8_training.py',
+                                'context_parallel.py', 'cp_layers.py'}):
+        return None
+    required = {'train.py', 'engine/options.py', 'engine/devices.py', 'engine/signature.py'}
+    if current.get('stage') != 'rl':
+        required.add('activations.py')
+    if current.get('distribution') in ('ddp', 'fsdp2'):
+        required.add('distributed.py')
+    if current.get('distribution') == 'fsdp2':
+        required.add('fsdp2.py')
+    if 'packed_execution' in current:
+        required.add('execution.py')
+    if not required <= sources.keys():
+        return None
+    return _before_source_change(current, CPT_EXECUTION)
+
+
 def before_lastkv(current):
     """Only unchanged non-LastKV runs have a predecessor before chunked attention."""
     sources = current.get('source_sha256', {})
@@ -1265,6 +1318,9 @@ def pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    if current.get('source_sha256', {}).get('engine/signature.py') == CPT_EXECUTION['engine/signature.py'][1]:
+        prior = before_cpt_execution(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if current.get('source_sha256', {}).get('engine/signature.py') == LASTKV_OFF['engine/signature.py'][1]:
         prior = before_lastkv(current)
         return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
