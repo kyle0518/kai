@@ -305,3 +305,24 @@ def assert_trace_continues(reference, resumed, split, *, device='cpu'):
     b_metrics = [r for r in resumed['metrics'] if r.get('step', 0) > split]
     same_tree(a_metrics, b_metrics)
     return maxima
+
+
+def validation_at_buckets(signature):
+    """Build the last source manifest before reverting length buckets for resume tests."""
+    from training import data_cache_compat as compat
+
+    for bridge in (compat.before_cpt_execution, compat.before_lastkv, compat.before_fsdp_policies,
+                   compat.before_nway_mp):
+        signature = bridge(signature)
+        if signature is None:
+            raise AssertionError(f'Validation fixture no longer matches {bridge.__name__}')
+    return signature
+
+
+def validation_before_engine(signature):
+    from training import data_cache_compat as compat
+
+    prior = compat._before_source_change(signature, compat.LENGTH_BUCKETS, anchor='engine/policy.py')
+    if prior is None:
+        raise AssertionError('Validation fixture no longer matches the length-bucket release')
+    return prior

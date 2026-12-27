@@ -4,6 +4,7 @@ from copy import copy
 from dataclasses import dataclass
 import random
 
+from kai_model import ce
 from .. import plan_eta
 from .batching import batching_lengths
 
@@ -161,7 +162,7 @@ class TrialSample:
 
 
 def placement(layout):
-    return layout.mode, layout.mp_pipeline, len(layout.cards) if layout.mode == 'split' else layout.replicas
+    return layout.mode, layout.mp_pipeline, len(layout.cards) if layout.mode in ('split', 'cp', 'cp-fsdp2') else layout.replicas
 
 
 def interleave(profiles, group):
@@ -181,7 +182,7 @@ def screen(profiles):
     first, later, seen = [], [], set()
     baseline = 'fixed/1' if any(p.batches.label == 'fixed/1' for p in profiles) else 'bucket'
     for layout in profiles:
-        key = placement(layout), (layout.linear_ce or {}).get('backend') == 'fused'
+        key = placement(layout), ce.family(layout.linear_ce)
         if layout.batches.label == baseline and key not in seen:
             first.append(layout)
             seen.add(key)

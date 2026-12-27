@@ -18,11 +18,29 @@
 
 `fsdp2` 預設選剩餘顯存最多的兩張 CUDA 卡，亦可指定 `--nproc N`。每卡至少四筆樣本，固定分片、輸入和 CE。以 `full` 為基準，依序比較 `keep`、`accumulate` 和 `keep-accumulate`，檢查 loss、全域梯度範數和各 rank 的梯度抽樣。若有明顯加速且預算足夠，反向再測一次。只支援 BF16 或 FP32。
 
-`execution` 以單卡完整重算為基準，逐一測試隔層重算、停用解碼層重算、預取下一個微批和卸載到 CPU。CPU 測試只涵蓋前三種重算設定。
+`execution` 以單卡完整重算為基準，逐一測試隔層重算、只重算注意力或 GDN（`mixer`）、只重算前饋層（`mlp`）與關閉重算。CUDA 另測預取下一個微批和卸載到 CPU。
 
 `mp` 用相同的分層、初始權重和樣本比較串行與流水線。預設使用可切分的可見卡數，每張卡對應兩個樣本，每個微批兩個樣本。可沿用 Plan 的 `CUDA_VISIBLE_DEVICES`、`--mp-size` 和 `--mp-cuts`。顯存預檢按各卡分到的層計算。此測試使用 Dense 合成模型，無法替代正式模型的端到端驗收。
 
 `doctor` 負責環境與核心檢查，`verify` 做跨配置數值對照，`plan` 負責測速與顯存選型。換硬體、精度、套件版本或執行路徑後，重跑受影響的測試即可。
+
+## 每次只驗證一個瓶頸
+
+每列是獨立實驗。先用 `plan` 找出接近的候選，再跑需要的那一列。下列範例沿用預設模型。若改用自己的模型，請在各組帶相同的 `--model`、`--optimizer` 與精度。每組預算包含啟動與暖機，超時或缺少對照時無法判定收益。
+
+| 想確認的問題 | 命令 |
+|---|---|
+| CE 分塊時，預先算梯度值得嗎？ | `./kai verify cpt --focus long-ce --streamed --optimizer mix --max-length 2048 --repeats 3` |
+| 有支援的本機套件時，融合 CE 能省多少？ | `./kai verify cpt --focus long-ce --fused --cut --max-length 2048` |
+| 解碼層用 FlashAttention 或 Liger 有效嗎？ | `./kai verify cpt --focus kernels --max-length 2048` |
+| DDP 合併複製梯度能省時間嗎？ | `./kai verify cpt --focus ddp --nproc 2 --optimizer mix` |
+| 單一長序列跨卡後的吞吐和顯存有何變化？ | `./kai verify cpt --focus cp --nproc 2 --max-length 2048` |
+| 已經分片模型權重時，切序列還有用嗎？ | `./kai verify cpt --focus cp-fsdp2 --nproc 2 --max-length 2048` |
+| BF16 投影改成 FP8 的效能和數值偏差？ | `./kai verify cpt --focus float8 --float8 tensorwise --max-length 2048` |
+
+`cp` 跟單卡比較同一條序列。`cp-fsdp2` 跟 FSDP2 比較，每個對照 rank 各有一筆完整序列，兩組的總樣本與監督 token 相同。`fsdp2` 另測向前預取兩層，LastKV 除外。原始對照放不下時，可記錄候選能否運行，不能計算相對加速。
+
+`--streamed` 可用 FP32 或 BF16。`--cut` 需要相容的 Cut Cross-Entropy 與 CUDA BF16。`kernels` 固定 SDPA 對照，分別替換一個元件。缺少相容核心會列出跳過原因。FP8 僅在支援的 NVIDIA SM90 以上裝置搭配 BF16、torchao 時另行驗證。速度和首步偏差無法推論收斂品質，還要用相同資料比較驗證 loss。
 
 ## LastKV
 

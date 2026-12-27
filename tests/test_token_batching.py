@@ -164,12 +164,13 @@ class LegacyVariableLengthResumeTests(unittest.TestCase):
                                 for name in ('train.py', 'update_stream.py', 'prefetch.py')})
         current_sources.update({k: v for k, v in data_cache_compat.ENGINE_SPLIT.items() if k != 'rl.py'})
         current_sources['engine/policy.py'] = data_cache_compat.LENGTH_BUCKETS['engine/policy.py'][1]
-        for changes in (data_cache_compat.NWAY_MP, data_cache_compat.FSDP_POLICIES, data_cache_compat.LASTKV_OFF):
+        current_sources['activations.py'] = data_cache_compat.NWAY_HELPERS['activations.py']
+        for changes in (data_cache_compat.NWAY_MP, data_cache_compat.FSDP_POLICIES,
+                        data_cache_compat.LASTKV_OFF, data_cache_compat.CPT_EXECUTION):
             for name in current_sources.keys() & changes.keys():
                 old, new = changes[name]
                 self.assertEqual(current_sources[name], old)
                 current_sources[name] = new
-        current_sources['activations.py'] = data_cache_compat.NWAY_HELPERS['activations.py']
         for name, current_hash in current_sources.items():
             directory = 'kai_model' if name in ('forward.py', 'projection.py', 'mtp.py') else 'training'
             self.assertEqual(sha256((root / directory / name).read_bytes()).hexdigest(), current_hash, name)
@@ -334,8 +335,16 @@ class TokenBatchingResumeTests(unittest.TestCase):
                 self.assertEqual(first['batching'].get('grouping'), 'length-v1' if mode == 'bucket' else None)
                 if mode == 'off':
                     state = torch.load(checkpoint, map_location='cpu', weights_only=True)
-                    state['signature']['source_sha256'].update(
-                        {k: pair[0] for k, pair in compat.LENGTH_BUCKETS.items()})
+                    # Recreate the complete pre-bucketing source set (f73deb1).
+                    # Replacing only the batching files mixes two releases.
+                    sources = state['signature']['source_sha256']
+                    for changes in (compat.CPT_EXECUTION, compat.LASTKV_OFF, compat.FSDP_POLICIES,
+                                    compat.NWAY_MP, compat.LENGTH_BUCKETS):
+                        for name in changes.keys() & sources.keys():
+                            old, new = changes[name]
+                            self.assertEqual(sources[name], new)
+                            sources[name] = old
+                    self.assertEqual(sources.pop('activations.py'), compat.NWAY_HELPERS['activations.py'])
                     torch.save(state, checkpoint)
                 resumed = sft.main([*argv, '--resume', str(checkpoint), '--max-steps', '2',
                                     '--output', str(self.work / (mode + '-resumed'))])

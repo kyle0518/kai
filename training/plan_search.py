@@ -33,29 +33,40 @@ def _fused_policy(args):
 def policies(args, baseline, length, batch):
     """Respect explicit CE choices and optionally add measured Liger competition."""
     backend = getattr(args, 'loss_backend', None)
-    if backend == 'fused':
+    if backend in ('fused', 'cut'):
         return [baseline]
     fused = _fused_policy(args) if compare_fused(args) else None
+    cut = getattr(args, '_cut_ce', None)
     if (args.goal != 'throughput' or baseline is None
             or (not fused and (backend == 'standard'
                 or getattr(args, 'logit_chunk_size', None) not in (None, 'auto')))):
         return [baseline]
-    choices = [] if backend == 'chunked' else [dict(backend='standard')]
+    tiled = backend in ('chunked', 'streamed')
+    choices = [] if tiled else [dict(backend='standard')]
     targets = batch * (length - 1)
     # A single chunk normally projects all positions exactly like standard CE.
     # MTP still checkpoints each head, even if all positions fit in a chunk.
     # Explicit chunked mode excludes standard, so its full-projection chunk is
     # not redundant and must remain a candidate whenever it fits in one chunk.
-    if targets <= max(CHUNKS) and (getattr(args, 'mtp', False) or backend == 'chunked'):
+    if targets <= max(CHUNKS) and (getattr(args, 'mtp', False) or tiled):
         size = min(n for n in CHUNKS if n >= targets)
         choices.append(dict(backend='chunked', chunk_size=size))
     choices.extend(dict(backend='chunked', chunk_size=n) for n in CHUNKS if n < targets)
+    compare_streamed = getattr(args, 'compare_streamed', None)
+    if backend == 'streamed':
+        choices = [dict(c, backend='streamed') for c in choices]
+    elif (backend in (None, 'auto') and not getattr(args, 'no_benchmark', False)
+          and getattr(args, 'mixed_precision', None) != 'fp16' and
+          (compare_streamed or (compare_streamed is None and getattr(args, 'stage', None) == 'cpt'))):
+        choices.extend(dict(backend='streamed', chunk_size=n) for n in CHUNKS if n < targets)
     if backend == 'standard':
         choices = [baseline]
     elif getattr(args, 'logit_chunk_size', None) not in (None, 'auto'):
         choices = [baseline]
     if fused is not None and fused not in choices:
         choices.append(fused)
+    if cut and cut['installed'] and backend in (None, 'auto'):
+        choices.append(dict(backend='cut', cce_version=cut['version']))
     return choices
 
 
@@ -67,14 +78,15 @@ def label(policy):
 
 def ce_layouts(args, choices, estimate):
     """Try narrow projections only to admit a previously infeasible placement."""
+    backends = {p['backend'] for p in choices if p and p.get('chunk_size') == min(CHUNKS)}
     backoff = (args.stage == 'cpt' and args.goal == 'throughput' and not args.no_benchmark
                and getattr(args, 'logit_chunk_size', None) in (None, 'auto')
-               and dict(backend='chunked', chunk_size=min(CHUNKS)) in choices)
+               and backends)
 
     def key(layout):
         # DDP can enlarge its replica group once the projection shrinks.
         width = None if layout.mode == 'ddp' else len(layout.cards)
-        return layout.mode, layout.mp_pipeline, width, layout.mixed_precision, layout.tf32
+        return layout.mode, layout.mp_pipeline, width, layout.mixed_precision, layout.tf32, ce.family(layout.linear_ce)
 
     blocked, fits = set(), set()
     for choice in choices:
@@ -90,12 +102,15 @@ def ce_layouts(args, choices, estimate):
         if not missing:
             break
         # Avoid repartitioning MP or rebuilding FSDP state to retry just DDP.
-        modes = {mode for mode, *_ in missing}
-        for layout in estimate(dict(backend='chunked', chunk_size=size), modes=modes):
-            if key(layout) in missing:
-                if layout.spare >= 0:
-                    fits.add(key(layout))
-                yield layout
+        for backend in sorted(backends):
+            family = ce.family(dict(backend=backend))
+            modes = {k[0] for k in missing if k[-1] == family}
+            if modes:
+                for layout in estimate(dict(backend=backend, chunk_size=size), modes=modes):
+                    if key(layout) in missing:
+                        if layout.spare >= 0:
+                            fits.add(key(layout))
+                        yield layout
         missing.difference_update(fits)
 
 
@@ -159,7 +174,7 @@ def best_runs(rows):
     def score(row):
         if row.get('status', row.get('trial_status')) != 'passed':
             return 0, 0
-        return 2 if row.get('selected') else 1, row['tokens_per_second']
+        return 3 if row.get('selected') else 1 if row.get('screening_only') else 2, row['tokens_per_second']
 
     best = {}
     for row in rows:
@@ -179,7 +194,7 @@ def select_trial(profiles, reports):
     passing = []
     for layout, row in zip(profiles, reports, strict=True):
         row.pop('selected', None)
-        if row['status'] == 'passed':
+        if row['status'] == 'passed' and not row.get('screening_only'):
             passing.append((layout, row))
     if not passing:
         return None, 'failed'

@@ -8,7 +8,7 @@ from training import cli, plan_benchmark, plan_eta, plan_training
 from training.planning import budget, compile_trials, timing, tournament, trials
 
 
-def plan(tmp_path, monkeypatch, speed, *flags, devices=2, lengths=None, seconds=0, prepared=True):
+def plan(tmp_path, monkeypatch, speed, *flags, devices=2, lengths=None, seconds=0, prepared=True, config=None):
     from .test_plan_training import PlanTests, card
 
     if prepared:
@@ -18,7 +18,7 @@ def plan(tmp_path, monkeypatch, speed, *flags, devices=2, lengths=None, seconds=
     monkeypatch.setattr(plan_eta, 'prepared_targets', lambda *_: nullcontext(data))
     cards = [card(i, 64) for i in range(devices)]
     monkeypatch.setattr(plan_training, 'detect', lambda _: (cards, len(cards), True, []))
-    model = dict(PlanTests.budget, parameters=790000000, config={}, linear_ce=dict(backend='standard'))
+    model = dict(PlanTests.budget, parameters=790000000, config=config or {}, linear_ce=dict(backend='standard'))
     monkeypatch.setattr(plan_training, 'model_budget', lambda *_: ('rev', model))
     now = [100.]
     for module in (budget, trials, tournament, compile_trials):
@@ -206,15 +206,16 @@ def test_auto_probe_cannot_consume_all_measurements_or_change_native_requirement
     assert all(p['require_gdn_kernels'] and not p.get('probe_seconds') for p in calls)
 
 
-def test_ce_reserve_is_measured_only_when_needed(tmp_path, monkeypatch):
+@pytest.mark.parametrize('extra,expected', [((), 'streamed'), (('--no-compare-streamed',), 'chunked')])
+def test_ce_reserve_is_measured_only_when_needed(tmp_path, monkeypatch, extra, expected):
     def speed(p):
         if p['linear_ce']['backend'] == 'standard':
             return dict(status='oom')
         return 120
 
-    flags = ('--loss-backend', 'auto', '--batch-size', '1', '--max-length', '1024')
+    flags = ('--loss-backend', 'auto', '--batch-size', '1', '--max-length', '1024', *extra)
     doc, calls = plan(tmp_path, monkeypatch, speed, *flags, devices=1)
-    assert len(calls) == 2 and calls[1]['linear_ce']['backend'] == 'chunked'
+    assert len(calls) == 2 and calls[1]['linear_ce']['backend'] == expected
     assert doc['linear_ce'] == calls[1]['linear_ce']
     assert doc['benchmark']['search']['rescued'] == 1
     assert any(c['screening'] == 'rescue' for c in doc['ce_candidates'])
@@ -236,13 +237,15 @@ def test_narrow_projection_can_admit_ddp_without_retesting_feasible_modes(tmp_pa
         measured.append((layout.mode, payload['linear_ce']))
         if ddp_oom and layout.mode == 'ddp':
             return dict(status='oom')
+        if payload['linear_ce']['backend'] == 'streamed' and layout.mode != 'ddp':
+            assert payload['activation_checkpointing'] != 'full'
         return dict(status='passed', tokens_per_second=500 if layout.mode == 'ddp' else 400,
                     measured_peak_bytes=[8 * gib] * len(layout.cards))
 
     monkeypatch.setattr(plan_benchmark, 'worker_command', worker)
     args = ['plan', 'cpt', '--model', 'Qwen/Qwen3.5-0.8B', '--json', '--max-length', '1024', '--batch-size', '1',
             '--optimizer', 'mix', '--data', str(tmp_path), '--no-compare-fused']
-    result = cli.main(args)
+    result = cli.main([*args, '--no-compare-streamed'])
     small = dict(backend='chunked', chunk_size=64)
     assert result['recommendation'] == 'ddp' and result['linear_ce'] == small
     assert '--logit-chunk-size 64' in result['recommended_usage']
@@ -251,6 +254,11 @@ def test_narrow_projection_can_admit_ddp_without_retesting_feasible_modes(tmp_pa
             if r['linear_ce'].get('chunk_size', 128) < 128] == [('ddp', small)]
     assert any(r['mode'] == 'ddp' and r['linear_ce'].get('chunk_size') == 128 and r['spare_bytes'] < 0
                for r in result['ce_candidates'])
+    measured.clear()
+    enabled = cli.main(args)
+    streamed = dict(backend='streamed', chunk_size=128)
+    assert ('ddp', small) in measured and ('ddp', streamed) in measured
+    assert enabled['linear_ce'] in (small, streamed)
     ddp_oom = True
     measured.clear()
     result = cli.main(args)

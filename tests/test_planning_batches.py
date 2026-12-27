@@ -10,6 +10,36 @@ from training.planning import batch_search
 from training.verify import padded_positions, spec_for
 
 
+@pytest.mark.parametrize('prepared', [False, True])
+def test_cpt_context_search_reads_documents_once_and_preserves_eod(tmp_path, monkeypatch, prepared):
+    from array import array
+    from unittest.mock import Mock
+    from training import cpt_tokens, prepare_stage, qwen
+    from training.planning.batching import batching_lengths
+
+    (tmp_path / 'train.jsonl').write_text('{"text":"1234567"}\n{"text":"12345678"}\n')
+    tokenizer = NS(model_max_length=17, encode=Mock(side_effect=lambda text, **_: [1] * len(text)))
+    load = Mock(return_value=tokenizer)
+    index = NS(offsets=array('Q', [0, 7, 15]))
+    lookup = Mock(return_value=(None, index, None) if prepared else None)
+    monkeypatch.setattr(qwen, 'load_tokenizer', load)
+    monkeypatch.setattr(cpt_tokens, 'load', lookup)
+    monkeypatch.setattr(cpt_tokens, '_eod', lambda _: 0)
+    monkeypatch.setattr(prepare_stage, 'verify', lambda *_: None)
+    args = NS(stage='cpt', model='fixture', data=tmp_path, _kai_cpt_offsets={})
+    for size, expected in [(17, [8, 9]), (9, [8, 8, 1]), (5, [4, 4, 4, 4, 1])]:
+        lengths, targets = batching_lengths(args, 'v1', max_length=size)
+        assert list(targets) == expected and sum(targets) == 17
+        assert list(lengths) == [n + 1 for n in expected]
+    with pytest.raises(ValueError, match='tokenizer limit'):
+        batching_lengths(args, 'v1', max_length=18)
+    assert load.call_count == lookup.call_count == 1
+    assert tokenizer.encode.call_count == (0 if prepared else 2)
+    batching_lengths(args, 'v2', max_length=5)
+    assert load.call_count == lookup.call_count == 2
+    assert list(tmp_path.iterdir()) == [tmp_path / 'train.jsonl']
+
+
 def test_length_buckets_bound_physical_work_and_preserve_long_rows():
     lengths = [129, 80, 80, 32, 32, 16, 8, 8, 8, 8, 1, 1]
     rows = [[i, n + 1, n] for i, n in enumerate(lengths)]

@@ -28,7 +28,9 @@ def requests(prepared, *, start, epoch, plan, rank, world, batch_size, max_lengt
 
 
 def updates(prepared, dataset, *, args, epoch, start, plan, group, device):
-    rank, world = (group.rank, group.size) if group else (0, 1)
+    # Context-parallel ranks exchange pieces of the same microbatch.
+    # Keep the real group for coordinated errors, including CPU prefetch.
+    rank, world = (group.rank, group.size) if group and not getattr(args, 'context_parallel', False) else (0, 1)
     depth = getattr(args, 'prefetch_depth', 0)
 
     if not depth:

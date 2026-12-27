@@ -16,7 +16,7 @@ def setup(args, torch, count, revision, model):
         inventory.append(dict(index=i, free_bytes=free, total_bytes=total))
     selected = sorted(inventory, key=lambda r: -r['free_bytes'])[:world]
     indices = [r['index'] for r in selected]
-    native = all(torch.cuda.get_device_capability(i)[0] >= 8 for i in indices)
+    native = all(precision.capable(torch, i).bf16 for i in indices)
     if not native and args.mixed_precision == 'bf16':
         raise ValueError(precision.BF16_WARNING)
     required = sum(fsdp_state(model['shapes'], world, args.optimizer, muon_masks=model.get('muon_masks'),

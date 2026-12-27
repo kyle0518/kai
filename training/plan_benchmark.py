@@ -17,6 +17,7 @@ import traceback
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from .arguments import CONTEXT_MODES, PROCESS_MODES
 from .planning.workload import synthetic_targets
 
 MARKER = 'KAI_PLAN_BENCHMARK '
@@ -266,10 +267,30 @@ def worker_command(layout, visible, *, payload, timeout=None, startup_timeout=No
         return _launch(layout, visible, payload, '@' + file.name, **options)
 
 
+def _unconfirmed(payload, result, ranks):
+    """Optional kernels and collectives must positively identify the path they exercised."""
+    decoder = result.get('decoder_kernels') or {}
+    attention = payload.get('attention_backend') or ''
+    if attention.startswith('flash_attention_') and decoder.get('attention') != attention:
+        return attention
+    if payload.get('fused_ops') == 'liger' and (decoder.get('fused_ops') != 'liger'
+                                                or not decoder.get('rms_norm') or not decoder.get('swiglu')):
+        return 'Liger decoder'
+    if payload.get('float8') not in (None, 'off'):
+        fp8 = result.get('float8') or {}
+        if fp8.get('recipe') != payload['float8'] or not fp8.get('modules'):
+            return 'FP8'
+    if payload.get('mode') in CONTEXT_MODES and (result.get('context_parallel') or {}).get('world_size') != ranks:
+        return 'context parallelism'
+    for setting in ('ddp_batched_grad_copy', 'fsdp_prefetch_depth'):
+        if payload.get(setting) and result.get(setting) != payload[setting]:
+            return setting
+
+
 def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_progress):
     timeout = payload.get('measurement_timeout', TIMEOUT) if timeout is None else timeout
     startup_timeout = payload.get('startup_timeout', STARTUP_TIMEOUT) if startup_timeout is None else startup_timeout
-    ranks = len(layout.cards) if layout.mode in ('ddp', 'fsdp2') else 1
+    ranks = len(layout.cards) if layout.mode in PROCESS_MODES else 1
     # The planner has already gated this layout on VRAM. Linux free-page counts
     # omit reclaimable memory and are not a reliable reason to skip a CUDA trial.
     env = dict(os.environ)
@@ -354,8 +375,12 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
                     continue
                 if payload.get('probe_kind') and result.get('status') == 'fallback':
                     return result
-                if (payload.get('linear_ce') or {}).get('backend') == 'fused' and not result.get('measured_peak_bytes'):
-                    return failed_trial('failed', 'Fused CE trial returned no measured VRAM peak.', output)
+                if missing := _unconfirmed(payload, result, ranks):
+                    return failed_trial('failed', f'Training worker did not confirm {missing}.', output)
+                ce_backend = (payload.get('linear_ce') or {}).get('backend')
+                if (ce_backend in ('fused', 'cut', 'streamed') and not result.get('measured_peak_bytes')
+                        and payload.get('device', 'cuda') != 'cpu'):
+                    return failed_trial('failed', f'{ce_backend.capitalize()} CE trial returned no measured VRAM peak.', output)
                 if all(math.isfinite(t) and t > 0 for t in result['step_seconds']) and len(result['step_seconds']) == payload.get('samples', SAMPLES):
                     rate = result['tokens_per_step'] / statistics.median(result['step_seconds'])
                     if rate > 0 and math.isfinite(rate):
@@ -414,7 +439,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     target = payload.get('device', 'cuda')
     samples = payload.get('samples', SAMPLES)
     checks = {}
-    is_fsdp = mode == 'fsdp2'
+    is_fsdp = mode in ('fsdp2', 'cp-fsdp2')
     microbatches = payload.get('microbatches', MICROBATCHES)
     saved_architecture = payload.get('architecture_config')
     if saved_architecture is not None:
@@ -483,16 +508,21 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     args.optimizer_mix = payload.get('optimizer_mix')
     args.linear_ce = payload.get('linear_ce')
     args.fsdp_policy = payload.get('fsdp_policy')
+    args.fsdp_prefetch_depth = payload.get('fsdp_prefetch_depth')
     args.mp_size = payload.get('mp_size')
     args.mp_cuts = payload.get('mp_cuts')
     args.activation_checkpointing = payload.get('activation_checkpointing', 'full')
+    args.fused_ops = payload.get('fused_ops', 'torch')
+    args.float8 = payload.get('float8', 'off')
+    args.context_parallel = mode in CONTEXT_MODES
+    args.ddp_batched_grad_copy = payload.get('ddp_batched_grad_copy', False)
     args.activation_offload_mib = payload.get('activation_offload_mib', 1024)
     args.h2d_prefetch = payload.get('h2d_prefetch', 'off')
     args.compile_mode = payload.get('compile_mode', 'off')
     args.gdn_compile_workers = payload.get('gdn_compile_workers')
     with ExitStack() as stack:
         phase('Starting ' + target)
-        group = distributed.Group.open('cuda', stack) if mode in ('ddp', 'fsdp2') else None
+        group = distributed.Group.open(target, stack) if mode in PROCESS_MODES else None
         device, _, hw = train.configure_device(target, local_rank=group.local if group else None)
         dtype = precision.runtime(torch, args, device, hw, group=group)
         if payload.get('gdn_diagnostic'):
@@ -505,24 +535,30 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         length = payload['max_length']
         world = group.size if group else 1
         rank = group.rank if group else 0
-        total = count * microbatches * world
+        replicas = 1 if args.context_parallel else world
+        replica = 0 if args.context_parallel else rank
+        total = count * microbatches * replicas
 
         def example(index):
             return train.Example([1], synthetic_targets(index, length, config.vocab_size))
 
         if spec:
-            if len(spec['ranks']) != world:
+            if len(spec['ranks']) != replicas:
                 raise ValueError('Trial rank count mismatch')
             examples, fallback, lookup = trial_workload.materialize(
-                spec, rank, config.vocab_size, ple=bool(requested_ple))
+                spec, replica, config.vocab_size, ple=bool(requested_ple))
             tokens = spec['supervised_tokens']
-            local_tokens = sum(train.token_count(batch) for batch in examples)
+            if args.context_parallel:
+                from kai_model.context_parallel import local_token_count
+                local_tokens = local_token_count(examples, rank, world)
+            else:
+                local_tokens = sum(train.token_count(batch) for batch in examples)
             actual = sum(group.numbers(local_tokens, device)) if group else local_tokens
             if actual != tokens:
                 raise ValueError('Materialized trial supervision differs from the planned token count')
         else:
             lookup = [example(i) for i in range(total)] if requested_ple else None
-            examples = [example(i) for i in range(rank, total, world)]
+            examples = [example(i) for i in range(replica, total, replicas)]
             fallback = examples[:count]
             tokens = total * (length - 1)
         if requested_ple:
@@ -550,6 +586,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             else:
                 phase('Checking packed execution backends')
             execution.configure(model, args, dtype, device, hw, group=group)
+        for feature in ('decoder_kernels', 'float8', 'context_parallel', 'ddp_batched_grad_copy', 'fsdp_prefetch_depth'):
+            if feature in hw:
+                checks[feature] = hw[feature]
         if kind and hw['varlen'][kind]['backend'] != 'native':
             if not rank:
                 print(MARKER + json.dumps(dict(status='fallback', varlen=hw['varlen'],
@@ -564,7 +603,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 fsdp2.wrap(model, device, group, dtype, False)
                 wrapper = model
             else:
-                wrapper = group.wrap(model, device)
+                options = dict(batched_grad_copy=True) if args.ddp_batched_grad_copy else {}
+                wrapper = group.wrap(model, device, **options)
             parallel = (group, wrapper, tokens, fallback)
         lr = full.default_lr(args.stage, args.optimizer)
         mix = dict(mix_config=args.optimizer_mix, stage=args.stage) if args.optimizer == 'mix' else {}
@@ -586,8 +626,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 phase('Compiling ' + args.compile_mode + ' and warming up' if 'compile' in hw
                       else 'Warming up (may compile kernels)', completed=step)
             if group:
-                torch.cuda.synchronize(device)
-                torch.distributed.barrier(device_ids=[group.local])
+                if device.type == 'cuda':
+                    torch.cuda.synchronize(device)
+                torch.distributed.barrier(device_ids=[group.local] if device.type == 'cuda' else None)
             else:
                 for local_device in local_devices:
                     torch.cuda.synchronize(local_device)
@@ -630,7 +671,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                     checks['history_grad_norms'] = history.finish()
                     checks.update(gate_gradients(model))
             if group:
-                torch.cuda.synchronize(device)
+                if device.type == 'cuda':
+                    torch.cuda.synchronize(device)
                 elapsed = max(group.numbers(round((perf_counter() - start) * 1e6), device)) / 1e6
             else:
                 for local_device in local_devices:

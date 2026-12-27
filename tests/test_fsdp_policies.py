@@ -75,7 +75,8 @@ def test_fsdp_verification_uses_same_shards_and_rechecks_fastest(monkeypatch):
     monkeypatch.setattr(plan_training, 'model_budget', lambda *_: ('rev', budget))
     monkeypatch.setattr(verify_weights, 'snapshot', lambda: nullcontext(None))
     fake = NS(cuda=NS(device_count=lambda: 3, mem_get_info=lambda i: ((4, 9, 7)[i] << 30, 10 << 30),
-                      get_device_capability=lambda i: (7, 5), get_device_name=lambda _: 'test'),
+                      device=nullcontext, get_device_capability=lambda: (8, 0),
+                      is_bf16_supported=lambda **k: False, get_device_name=lambda _: 'test'),
               __version__='test', version=NS(cuda='test'))
     args = NS(device='cuda', model='mock', revision=None, stage='cpt', started=verify.perf_counter(),
               budget_seconds=60, parallelism='auto', nproc=2, mixed_precision='auto', max_length=32,
@@ -97,7 +98,8 @@ def test_fsdp_verification_uses_same_shards_and_rechecks_fastest(monkeypatch):
     monkeypatch.setattr(plan_benchmark, 'worker_command', worker)
     result = verify.run(args, fake)
     assert result['ok']
-    assert [p['fsdp_policy'] for p in calls] == [*fsdp2.POLICIES, 'keep-accumulate', 'full']
+    assert [p['fsdp_policy'] for p in calls] == [*fsdp2.POLICIES, 'full', 'keep-accumulate', 'full']
+    assert [p['fsdp_prefetch_depth'] for p in calls] == [0, 0, 0, 0, 2, 0, 0]
     assert all(p['workload'] == calls[0]['workload'] for p in calls)
     assert result['runs'][3]['comparison']['verdict'] == 'CONFIRMED'
     args.examples = 6

@@ -4,6 +4,7 @@ from time import perf_counter
 from .. import plan_search
 from .batch_search import placement
 from .compile_trials import Finalist
+from .full_update import FullUpdate
 from .timing import compare_speed
 
 
@@ -61,7 +62,7 @@ def _tune(pair, clock, progress):
         pending = again
 
 
-def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot):
+def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot, prepared=None):
     rows = comparison['runs']
     indices = _shortlist(profiles, rows)
     pair = [Finalist(args, i, profiles[i], rows[i], recipes[id(profiles[i])], reuse_snapshot=reuse_snapshot)
@@ -72,8 +73,12 @@ def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot):
     order = sorted(pair, key=lambda p: -p.index)
     comparison['recheck_order'] = [p.index for p in order]
     comparison['finalists'] = [p.report for p in pair]
-    for p in order:
-        p.repeat(clock, progress, clock.deadline)
+    full = FullUpdate.plan(args, pair, comparison, prepared, clock)
+    if not full or not full.run(order, comparison, clock, progress):
+        full = None
+        for p in order:
+            if p.row['status'] == 'passed':
+                p.repeat(clock, progress, clock.deadline)
     comparison['recheck'] = _diagnosis(pair)
     # A noisy initial leader can fall behind a third result. Give that
     # challenger one fresh run before spending time on optional variants.
@@ -87,7 +92,10 @@ def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot):
         challenger = Finalist(args, third, profiles[third], rows[third], recipes[id(profiles[third])],
                               reuse_snapshot=reuse_snapshot)
         comparison['finalists'].append(challenger.report)
-        challenger.repeat(clock, progress, clock.deadline)
+        if full:
+            full.challenge(challenger, clock, progress)
+        else:
+            challenger.repeat(clock, progress, clock.deadline)
         challenger.commit()
         pair.append(challenger)
     active = sorted((p for p in pair if p.control), key=lambda p: -plan_search.score(p.row))

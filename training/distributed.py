@@ -25,7 +25,7 @@ def timeout_minutes():
     return value
 
 
-def launch(stage, argv, count, device, *, fsdp2=False):
+def launch(stage, argv, count, device, *, fsdp2=False, context_parallel=False):
     import torch
     if count < 2:
         raise ValueError('--nproc requires at least two processes; omit it for ordinary training')
@@ -36,13 +36,22 @@ def launch(stage, argv, count, device, *, fsdp2=False):
     if device == 'cuda' and count > torch.cuda.device_count():
         raise ValueError(f'Requested {count} DDP ranks but only {torch.cuda.device_count()} GPUs are visible')
     entry = Path(__file__).resolve().parents[1] / 'kai'
-    flag = '--fsdp2' if fsdp2 else '--ddp'
-    layout = ('FSDP2: parameters, gradients and optimizer state are sharded'
-              if fsdp2 else 'DDP: each rank needs a complete model and optimizer')
+    if context_parallel:
+        if stage != 'cpt':
+            raise ValueError('Context parallelism requires CPT')
+        flags = ('--parallelism', 'cp-fsdp2' if fsdp2 else 'cp')
+        layout = ('CP + FSDP2: sequence, model and optimizer sharded across ranks' if fsdp2 else
+                  'CP: sequence split across ranks, model and optimizer replicated on each rank')
+    elif fsdp2:
+        flags = ('--fsdp2',)
+        layout = 'FSDP2: parameters, gradients and optimizer state are sharded'
+    else:
+        flags = ('--ddp',)
+        layout = 'DDP: each rank needs a complete model and optimizer'
     print(f'KAI | {count} ranks | {layout}', file=sys.stderr, flush=True)
     cmd = [sys.executable, '-m', 'torch.distributed.run', '--standalone',
            '--nnodes=1', '--local-addr=127.0.0.1', f'--nproc-per-node={count}',
-           str(entry), 'train', stage, flag, *argv]
+           str(entry), 'train', stage, *flags, *argv]
     from .progress import option
     from .progress_style import notebook_events, notebook_view, relay_notebook
 
@@ -90,10 +99,21 @@ class Group:
         stack.callback(close)
         return cls(dist.get_rank(), dist.get_world_size(), local, backend)
 
-    def wrap(self, model, device):
+    def wrap(self, model, device, *, batched_grad_copy=False):
         from torch.nn.parallel import DistributedDataParallel
+
+        options = {}
+        if batched_grad_copy:
+            from inspect import signature
+
+            if 'batched_grad_copy' not in signature(DistributedDataParallel).parameters:
+                raise RuntimeError('Batched DDP gradient copies require a PyTorch build with '
+                                   'DistributedDataParallel(batched_grad_copy=...), such as torch 2.12')
+            # zero_grad(set_to_none=True) releases the previous bucket views.
+            # Coalesce the next copies while keeping DDP's usual all-reduce.
+            options['batched_grad_copy'] = True
         wrapper = DistributedDataParallel(model, device_ids=[self.local] if device.type == 'cuda' else None,
-                                          broadcast_buffers=False, gradient_as_bucket_view=True)
+                                          broadcast_buffers=False, gradient_as_bucket_view=True, **options)
         # loss_sum chooses autocast from the training model, including when wrapped by DDP.
         wrapper._kai_amp = getattr(model, '_kai_amp', None)
         return wrapper

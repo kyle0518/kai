@@ -127,14 +127,16 @@ def _defaults(path, stage, argv):
         validation = sig.get('validation') or {}
         if isinstance(validation, dict) and validation.get('eval_batch_size') is not None:
             set_if_omitted('--eval-batch-size', validation['eval_batch_size'])
-    if sig.get('distribution') == 'fsdp2':
-        if not (_has(argv, '--fsdp2') or _has(argv, '--parallelism')):
-            extra.extend(('--parallelism', 'fsdp2'))
+    distribution = sig.get('distribution')
+    if distribution in ('fsdp2', 'cp', 'ddp'):
+        mode = 'cp-fsdp2' if distribution == 'fsdp2' and sig.get('context_parallel') else distribution
+        if not any(_has(argv, flag) for flag in ('--fsdp2', '--ddp', '--parallelism')):
+            extra.extend(('--parallelism', mode))
         if sig.get('fsdp_cpu_offload') and not _has(argv, '--fsdp-cpu-offload'):
             extra.append('--fsdp-cpu-offload')
         # An external torchrun must not recursively start more worker processes.
         import os
-        if 'LOCAL_RANK' not in os.environ:
+        if 'LOCAL_RANK' not in os.environ and not _has(argv, '--ddp'):
             set_if_omitted('--nproc', sig.get('world_size'))
     if sig.get('parent') and not _has(argv, '--init-full'):
         raise ValueError('This checkpoint inherited a previous stage. Supply the same '

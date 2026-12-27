@@ -34,60 +34,69 @@ def _array_targets(counts):
     return Targets(len(counts), sum(counts), counts.__getitem__)
 
 
-def _read_cpt_counts(folder, tokenizer, window):
+def _read_cpt_offsets(folder, tokenizer):
     from . import cpt_tokens, prepare_stage
 
     prepare_stage.verify(folder, 'cpt')
-    if window > getattr(tokenizer, 'model_max_length', window):
-        raise ValueError('CPT context exceeds the tokenizer limit')
     eod = cpt_tokens._eod(tokenizer)
-    counts = array('I')
-    stride = window - 1              # same one-token overlap as cpt.windows()
+    offsets = array('Q', [0])
     with (folder / 'train.jsonl').open(encoding='utf-8') as rows:
         for raw in rows:
             ids = tokenizer.encode(json.loads(raw)['text'], add_special_tokens=False,
                                    truncation=False, verbose=False)
             if not ids or eod in ids:
                 raise ValueError('Empty document or unexpected document separator')
-            full, tail = divmod(len(ids) + 1, stride)  # first content token and EOD are targets
-            counts.extend(repeat(stride, full))
-            if tail:
-                counts.append(tail)
+            offsets.append(offsets[-1] + len(ids))
+    return offsets
+
+
+def _cpt_targets(args, revision, folder):
+    """Share only document boundaries across the context lengths of one plan."""
+    from . import cpt_tokens, qwen
+
+    cache = getattr(args, '_kai_cpt_offsets', {})
+    key = folder, args.model, revision
+    if key not in cache:
+        tokenizer = qwen.load_tokenizer(args.model, revision)
+        limit = getattr(tokenizer, 'model_max_length', None)
+        if limit is not None and args.max_length > limit:
+            raise ValueError('CPT context exceeds the tokenizer limit')
+        with ExitStack() as stack:
+            cached = cpt_tokens.load(SimpleNamespace(max_length=args.max_length), stack, folder, tokenizer)
+            # Windows owns a standalone array of offsets. The mmap and the
+            # tokenizer can be released before we evaluate any placements.
+            offsets = cached[1].offsets if cached is not None else _read_cpt_offsets(folder, tokenizer)
+        cache[key] = offsets, limit
+    offsets, limit = cache[key]
+    if limit is not None and args.max_length > limit:
+        raise ValueError('CPT context exceeds the tokenizer limit')
+    stride = args.max_length - 1
+    counts = array('I')
+    for left, right in zip(offsets, islice(offsets, 1, None)):
+        # One-token overlap, including supervision of the document separator.
+        full, tail = divmod(right - left + 1, stride)
+        counts.extend(repeat(stride, full))
+        if tail:
+            counts.append(tail)
     return _array_targets(counts)
 
 
 @contextmanager
 def prepared_targets(args, revision):
     """Read token counts with the training tokenizer; never create dataset caches."""
-    from . import cpt_tokens, qwen, train
-
     folder = folder_for(args)
-    tokenizer = qwen.load_tokenizer(args.model, revision)
-    with ExitStack() as stack:
-        if args.stage == 'cpt':
-            options = SimpleNamespace(max_length=args.max_length)
-            cached = cpt_tokens.load(options, stack, folder, tokenizer)
-            if cached is not None:
-                _, rows, _ = cached
-                # Derive supervision directly from the document offsets. Avoid
-                # reading the mapped token payload for every training window.
-                stride = rows.limit - 1
-                counts = array('I')
-                for left, right in zip(rows.offsets, islice(rows.offsets, 1, None)):
-                    full, tail = divmod(right - left + 1, stride)
-                    counts.extend(repeat(stride, full))
-                    if tail:
-                        counts.append(tail)
-                targets = _array_targets(counts)
-            else:
-                targets = _read_cpt_counts(folder, tokenizer, args.max_length)
-        else:
-            train.verify_inputs(folder / 'train.jsonl', folder / 'validation.jsonl')
-            examples = train.read_split(folder / 'train.jsonl', tokenizer, args.max_length)
-            targets = _array_targets(array('I', (len(e.target) for e in examples)))
-        if targets.examples <= 0 or targets.supervised <= 0:
-            raise ValueError('The training split has no supervised tokens')
-        yield targets
+    if args.stage == 'cpt':
+        targets = _cpt_targets(args, revision, folder)
+    else:
+        from . import qwen, train
+
+        tokenizer = qwen.load_tokenizer(args.model, revision)
+        train.verify_inputs(folder / 'train.jsonl', folder / 'validation.jsonl')
+        examples = train.read_split(folder / 'train.jsonl', tokenizer, args.max_length)
+        targets = _array_targets(array('I', (len(e.target) for e in examples)))
+    if targets.examples <= 0 or targets.supervised <= 0:
+        raise ValueError('The training split has no supervised tokens')
+    yield targets
 
 
 def update_budget(targets, *, epochs, step_cap, group_size, seed):
@@ -128,6 +137,7 @@ def report(args, revision, benchmark):
                 item = dict(mode=mode, mp_pipeline=trial['mp_pipeline'], gpus=trial['gpus'],
                             trial_status=trial['status'], linear_ce=trial.get('linear_ce'),
                             selected=trial.get('selected', False), batching=trial.get('batching'),
+                            screening_only=trial.get('screening_only', False),
                             gradient_accumulation=trial.get('gradient_accumulation', accumulation))
                 if trial['status'] == 'passed':
                     rate = trial['tokens_per_second']

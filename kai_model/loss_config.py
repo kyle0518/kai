@@ -1,13 +1,13 @@
 """Serializable linear CE policy shared by training, planning and synthetic trials."""
 from importlib.metadata import PackageNotFoundError, version
 
-BACKENDS = ('auto', 'standard', 'chunked', 'fused')
+BACKENDS = ('auto', 'standard', 'chunked', 'fused', 'streamed', 'cut')
 
 
 def add_options(parser, *, baseline=False):
     prefix = '--baseline-' if baseline else '--'
     parser.add_argument(prefix + 'loss-backend', choices=BACKENDS,
-                        help='linear CE implementation (auto uses PyTorch only, fused requires CUDA and Liger)')
+                        help='linear CE (streamed uses PyTorch, fused uses Liger, cut uses BF16 Apple CCE)')
     parser.add_argument(prefix + 'logit-chunk-size', metavar='N|auto',
                         help='maximum projected positions per PyTorch chunk (auto: 256, MTP: 128)')
 
@@ -18,25 +18,28 @@ def check_args(parser, args, *, baseline=False):
     size = getattr(args, name)
     backend = getattr(args, prefix + 'loss_backend')
     if size is not None:
-        if backend in ('standard', 'fused'):
-            parser.error('--logit-chunk-size requires --loss-backend auto or chunked')
+        if backend in ('standard', 'fused', 'cut'):
+            parser.error('--logit-chunk-size requires --loss-backend auto, chunked or streamed')
         if size != 'auto':
             if len(size) > 10 or not size.isascii() or not size.isdecimal() or not 1 <= int(size) <= 2**31 - 1:
                 parser.error('--logit-chunk-size must be auto or a positive 32-bit integer')
             setattr(args, name, int(size))
     if getattr(args, 'device', None) == 'tpu' and (backend not in (None, 'standard', 'auto') or size is not None):
         parser.error('TPU requires standard CE')
-    if backend == 'fused':
-        if getattr(args, 'device', 'cuda') != 'cuda':
-            parser.error('--loss-backend fused requires CUDA')
-        if getattr(args, 'mixed_precision', None) == 'fp16':
-            parser.error('Fused CE requires BF16 or FP32 because Liger computes gradients before loss scaling')
+    if backend in ('cut', 'fused') and getattr(args, 'device', 'cuda') != 'cuda':
+        parser.error(f'--loss-backend {backend} requires CUDA')
+    if backend == 'cut' and getattr(args, 'mixed_precision', None) not in (None, 'auto', 'bf16'):
+        parser.error('Cut CE requires BF16')
+    if backend in ('streamed', 'fused') and getattr(args, 'mixed_precision', None) == 'fp16':
+        parser.error('Fused CE and streamed CE require BF16 or FP32 because they compute gradients before loss scaling')
 
 
 def describe(policy):
     name = policy['backend']
-    if name == 'chunked':
-        return f"chunked (up to {policy['chunk_size']} targets per projection)"
+    if name in ('chunked', 'streamed'):
+        return f"{name} (up to {policy['chunk_size']} targets per projection)"
+    if name == 'cut':
+        return f"cut (CCE {policy['cce_version']}, FP32 accumulation, no gradient filtering)"
     if name == 'fused':
         return f"fused (Liger {policy['liger_version']})"
     return name
@@ -72,7 +75,7 @@ def resolve(args, saved=None):
         else:
             request = 'chunked'
     policy = dict(backend=request)
-    if request == 'chunked':
+    if request in ('chunked', 'streamed'):
         if size in (None, 'auto'):
             size = prior.get('chunk_size') if prior else (128 if getattr(args, 'mtp', False) else 256)
         if type(size) is not int or not 1 <= size <= 2**31 - 1:
@@ -87,6 +90,13 @@ def resolve(args, saved=None):
             policy['liger_version'] = version('liger-kernel')
         except PackageNotFoundError as error:
             raise ValueError('Install optional liger-kernel for --loss-backend fused or use chunked') from error
+    if request == 'cut':
+        if getattr(args, 'device', 'cuda') != 'cuda':
+            raise ValueError('Cut CE requires CUDA')
+        try:
+            policy['cce_version'] = version('cut-cross-entropy')
+        except PackageNotFoundError as error:
+            raise ValueError('Install optional cut-cross-entropy for --loss-backend cut') from error
     if saved is not None and prior != policy:
-        raise ValueError('Resume mismatch: linear CE backend, chunk size or Liger version changed')
+        raise ValueError('Resume mismatch: linear CE backend, chunk size or kernel version changed')
     return policy

@@ -490,11 +490,16 @@ class PeriodicValidationTests(unittest.TestCase):
         self.train('source', '--eval-every', '0', '--validation-windows', '128',
                    '--loss-backend', 'standard', max_steps=1)
         state = torch.load(self.root / 'source/checkpoint.pt', weights_only=True, map_location='cpu')
-        state['signature'] = before_engine_split(state['signature'])
+        from .resume_helpers import validation_at_buckets, validation_before_engine
+
+        state['signature'] = validation_at_buckets(state['signature'])
+        state['signature'] = before_engine_split(validation_before_engine(state['signature']))
         state['signature']['data']['validation'].pop('sampling')
         state['signature']['source_sha256'].pop('validation_sampling.py')
         state['signature'].pop('linear_ce')
         sources = state['signature']['source_sha256']
+        sources.pop('prefetch.py')
+        sources.pop('update_stream.py')
         sources.pop('projection.py')
         sources.pop('loss_config.py')
         sources.update({name: ESC_OFF[name][0] for name in sources.keys() & ESC_OFF.keys()})

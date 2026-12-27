@@ -37,7 +37,7 @@ def launch(argv, *, stage, prog, run):
     p.add_argument('--eval-batch-size', type=parse_eval_batch_size, default=None, metavar='N|auto',
                    help='validation batch size independent of training; auto probes a safe value (default: YAML setting)')
     add_split(p, directory_only=stage is not None)
-    add_runtime(p)
+    add_runtime(p, context=stage in (None, 'cpt'))
     from .. import mp_pipeline
     mp_pipeline.add_option(p, argparse)
     data_cache.add_options(p)
@@ -47,7 +47,7 @@ def launch(argv, *, stage, prog, run):
     p.add_argument('--fsdp-cpu-offload', action='store_true',
                    help='with --parallelism fsdp2 on CUDA and AdamW, keep shards on host CPU')
     p.add_argument('--nproc', type=int, metavar='N',
-                   help='local workers with --parallelism ddp or fsdp2 (default: 2)')
+                   help='local workers for a multi-process layout (default: 2)')
     from ..model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
     from ..model_flags import add_lastkv_option, check_lastkv
 
@@ -242,7 +242,8 @@ def launch(argv, *, stage, prog, run):
         normalized.extend(('--model', model))
         if revision is not None:
             normalized.extend(('--revision', revision))
-        return launch(args.stage, normalized, args.nproc, args.device, fsdp2=args.fsdp2)
+        settings = dict(context_parallel=True) if getattr(args, 'context_parallel', False) else {}
+        return launch(args.stage, normalized, args.nproc, args.device, fsdp2=args.fsdp2, **settings)
     if args.learning_rate is None:
         args.learning_rate = full.default_lr(args.stage, args.optimizer)
     if args.max_length < 2:
@@ -251,7 +252,8 @@ def launch(argv, *, stage, prog, run):
         p.error('--output is required unless --dry-run')
     if any(value <= 0 or not math.isfinite(value) for key, value in vars(args).items()
            if type(value) in (int, float) and key not in (
-                'seed', 'warmup_steps', 'eval_every', 'best_loss_ema', 'prefetch_depth')):
+                'seed', 'warmup_steps', 'eval_every', 'best_loss_ema', 'prefetch_depth', 'fsdp_prefetch_depth',
+                'async_checkpoint_mib')):
         p.error('Training sizes and learning rate must be positive and finite')
     try:
         args.architecture_config = architecture_settings(

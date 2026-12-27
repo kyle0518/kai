@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 def run(args, torch):
     from . import plan_benchmark, plan_training, qwen
-    from .verify import setup_budget
+    from .verify import default_precision, setup_budget
 
     deadline = args.started + args.budget_seconds
     with setup_budget(deadline):
@@ -22,7 +22,7 @@ def run(args, torch):
         visible = plan_training.selected_visibility((index,), count, os.environ.get('CUDA_VISIBLE_DEVICES'))
         precision = args.mixed_precision
         if precision == 'auto':
-            precision = 'bf16' if torch.cuda.get_device_capability(index)[0] >= 8 else 'off'
+            precision = default_precision(torch, [index])
         revision = plan_training.model_revision(args.model, args.revision)
         config = qwen.config_for_model(args.model, revision).to_dict()
     print(f'KAI verify | GDN diagnostic | {args.model} | cuda:{index} {torch.cuda.get_device_name(index)} '

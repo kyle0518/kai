@@ -138,13 +138,17 @@ class Peak:
         return self.estimated + self.margin
 
 
+def add_workspace(peaks, extra):
+    return tuple(Peak(p.floor, p.backward + extra, p.margin + (extra + 7) // 8) for p in peaks)
+
+
 def fsdp_peaks(peaks, policy, parameters, mixed_precision):
     """Conservatively add all retained decoder weights and FP32 gradients."""
     from .fsdp2 import delay_sync, keep_weights
 
     per_weight = (4 if mixed_precision == 'off' else 2) if keep_weights(policy) else 0
     extra = parameters * (per_weight + (4 if delay_sync(policy) else 0))
-    return tuple(Peak(p.floor, p.backward + extra, p.margin + (extra + 7) // 8) for p in peaks)
+    return add_workspace(peaks, extra)
 
 
 def liger_tile_rows(tokens, hidden, vocab):
@@ -156,11 +160,14 @@ def liger_tile_rows(tokens, hidden, vocab):
 
 def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_pipeline=False,
                     mtp_depth=0, linear_ce=None, tiled_fused=False, padded_rows=None, pipeline_window=2,
-                    activation_checkpointing='full', activation_offload_mib=0):
+                    activation_checkpointing='full', activation_offload_mib=0, context_size=1, flash=False):
     """One allowance per position in the trainer's placement, in CUDA bytes."""
     # Bound both the padded input length and supervised positions by max_length.
     # CPT usually scores almost every token. SFT only gathers targets, but without
     # reading the prepared data it is unsafe to assume targets are short.
+    if context_size > 1:
+        # The input is shifted once before right-padding to equal sequence shards.
+        max_length = (max_length - 1 + context_size - 1) // context_size
     n = batch_size * max_length
     tokens_squared = n * max_length
     hidden = n * shape.hidden
@@ -171,7 +178,7 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
     # buffers. This is concentrated on cuda:0 in a layer split (tied LM head).
     if linear_ce is None:  # Legacy MTP bounded training logits only.
         logit_rows = min(n, LOGIT_CHUNK) if mtp_depth else n
-    elif linear_ce['backend'] == 'chunked':
+    elif linear_ce['backend'] in ('chunked', 'streamed'):
         logit_rows = min(n, linear_ce['chunk_size'])
     elif linear_ce['backend'] == 'standard':
         logit_rows = n * (1 + mtp_depth)
@@ -179,6 +186,9 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
         # For timed CPT only. Allow the same per-row scratch as PyTorch
         # even though Liger can overwrite the logits with their gradients.
         logit_rows = liger_tile_rows(n, shape.hidden, shape.vocab)
+    elif linear_ce['backend'] == 'cut' and tiled_fused:
+        # The projection and LSE reduction are tiled on chip.
+        logit_rows = 0
     else:
         # Estimates without a training trial retain the full projection.
         logit_rows = n
@@ -186,7 +196,18 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
     # Allow the tied weight's autocast copy and the low-precision GEMM
     # gradient as the loss is backpropagated through the projection.
     head_backward = ce + (2 * precision * shape.head_elements if precision < 4 and mode != 'fsdp2' else 0)
-    if linear_ce and linear_ce['backend'] == 'fused':
+    if linear_ce and linear_ce['backend'] == 'streamed':
+        # A logit and a log-softmax tile (reused as dLogits), FP32 dW
+        # retained for each head, and the output of gradient scaling.
+        cast = 2 * precision * shape.head_elements if precision < 4 else 0
+        head_backward = (8 * logit_rows * shape.vocab + cast
+                         + (1 + mtp_depth) * 4 * (shape.head_elements + hidden))
+    elif linear_ce and linear_ce['backend'] == 'cut':
+        # FP32 gradient accumulators, low precision operands, LSE and targets.
+        head_backward += 4 * (shape.head_elements + hidden + 8 * n)
+        if mode == 'fsdp2':
+            head_backward += precision * shape.head_elements
+    elif linear_ce and linear_ce['backend'] == 'fused':
         # Liger computes and saves a weight gradient per objective during forward.
         head_backward += (1 + mtp_depth) * 4 * shape.head_elements
         if tiled_fused:
@@ -215,31 +236,55 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
     if shape.gated_residual:
         base_per_token += 12 * 4 * shape.hidden
     delta_per_tile = 4 * shape.delta_heads * (dk * dv + 8 * 64**2 + 4 * 64 * (3 * dk + dv))
-    score_bytes = 3 * 4 * shape.attention_heads
+    # CP exchanges local T, all heads for global T, local heads. Math
+    # attention thus requires T_global² / world scores, not T_local².
+    score_bytes = 0 if flash else 3 * 4 * shape.attention_heads * context_size
     qkv_bytes = precision * shape.attention_heads * shape.attention_head_dim
+    exchange = 0
+    if context_size > 1:
+        # Bound simultaneously live send, receive, transpose and autograd
+        # buffers. Include KV replication up to the number of query heads.
+        packet = max(3 * shape.attention_heads * shape.attention_head_dim,
+                     2 * (shape.delta_key_heads or shape.delta_heads) * dk + shape.delta_heads * (dv + 2))
+        exchange = 4 * 4 * packet * n
 
     def workspace(tokens, area, tiles, kv_tokens):
         # A replay sees only one chunk of queries, but potentially the entire
         # prefix of K/V. Account for GQA expansion on the math SDPA path.
         attn = score_bytes * area + qkv_bytes * (4 * tokens + 2 * kv_tokens)
-        return tuple(base_per_token * tokens + (attn if kind == 'full_attention' else tiles * delta_per_tile)
+        if flash:
+            attn += 4 * tokens * shape.attention_heads * 4  # per-row LSE and reductions
+        return tuple(base_per_token * tokens + exchange + (attn if kind == 'full_attention' else tiles * delta_per_tile)
                      + (precision * params if precision < 4 and mode != 'fsdp2' else 0)
                      for kind, params in zip(shape.layer_types, shape.layer_elements, strict=True))
 
     active = batch_size * width
     layer_work = workspace(active, rectangle, (active + 63 * rows) // 64, n)
     retained = layer_work
-    if seams and activation_checkpointing in ('alternate', 'off'):
+    if seams and activation_checkpointing in ('alternate', 'off', 'mlp'):
         # Uncheckpointed layers retain every chunk's concatenated prefix.
         # Sum C + 2C + ... + (chunks - 1)C + T, including a partial tail.
         kv_tokens = n + batch_size * size * seams * (seams + 1) // 2
         tiles = (n + 63 * (rows + batch_size * seams)) // 64
         retained = workspace(n, tokens_squared, tiles, kv_tokens)
+    if activation_checkpointing == 'mlp':
+        # Keep every mixer save and all AMP weight casts. Only the MLP's
+        # gate, SiLU, up projection and product are inside the checkpoint.
+        retained = tuple(size - 4 * 4 * n * shape.intermediate for size in retained)
+    elif activation_checkpointing == 'mixer':
+        # Both norms, both residuals and the MLP remain live for all tokens.
+        # LastKV constructs each local attention mask outside the mixer. Allow
+        # for the materialized, padded fallback across every chunk and visit.
+        retained = tuple(base_per_token * n
+                         + (precision * params if precision < 4 and mode != 'fsdp2' else 0)
+                         + (4 * tokens_squared if shape.lastkv_chunk_size and kind == 'full_attention' else 0)
+                         for kind, params in zip(shape.layer_types, shape.layer_elements, strict=True))
 
     def stage(part, start, end, state):
         static, largest_update = state
         groups = tuple(g for g in shape.checkpoint_groups if start <= g[0] < end)
-        stash = boundary * len(groups) + 4 * rectangle  # causal mask
+        mask = 0 if flash else 4 * rectangle * context_size ** 2
+        stash = boundary * len(groups) + mask
         if seams:
             # Differentiable state at every seam. Never divide all training
             # activations by layer count as one might for a decoding KV cache.
@@ -254,6 +299,12 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
         if activation_checkpointing in ('alternate', 'off'):
             # Live non-checkpointed layers keep their forward saves across the decoder.
             stash += sum(retained[g[0]] for g in groups if activation_checkpointing == 'off' or g[0] % 2)
+        elif activation_checkpointing in ('mixer', 'mlp'):
+            stash += sum(retained[g[0]] for g in groups)
+            # Reserve the full adapter allowance for a second visit even
+            # though some of its projections are inside the checkpoint.
+            stash += 4 * n * shape.loop_lora_workspace * sum(
+                start <= i < end for i in shape.loop_lora_layers)
         elif activation_checkpointing == 'offload':
             # Only the residual input to each checkpoint moves to the host.
             # Leave one in transit and one being restored. Bound by the rank budget.
@@ -302,11 +353,11 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
             # All live flights retain boundaries, but only one head runs CE.
             backward += (pipeline_window - 1) * stash + max(layer_work[start:end], default=0) + GIB // 4
         comms = 0
-        if mode == 'ddp':
+        if mode in ('ddp', 'cp'):
             # Before gradient_as_bucket_view aliases are established, a gradient
             # and its all-reduce bucket can both be live. Reserve NCCL workspace.
             backward += 4 * (shape.shared_elements + sum(shape.layer_elements))
-            comms = GIB // 4
+            comms = GIB // 2 if mode == 'cp' else GIB // 4
         if mode == 'fsdp2':
             # Root contains the tied embedding/head and shared parameters. A decoder
             # unit can be gathered/prefetched while root owns its full weights.
@@ -325,6 +376,10 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
 def estimate(shape, states, *, mode, cut, **options):
     from .mp_layout import intervals
 
+    if mode in ('cp', 'cp-fsdp2'):
+        options['context_size'] = len(states)
+        if mode == 'cp-fsdp2':
+            mode = 'fsdp2'
     stage = stage_estimator(shape, mode=mode, **options)
     depth = len(shape.layer_types)
     ranges = (intervals(depth, (cut,) if isinstance(cut, int) else cut)

@@ -11,6 +11,19 @@ import signal
 from time import perf_counter
 from types import SimpleNamespace
 
+from .arguments import CONTEXT_MODES
+
+
+SINGLE_SEQUENCE = ('long-ce', 'lastkv', 'kernels', 'float8', 'cp')
+GROUP_FOCUS = ('fsdp2', 'ddp', *CONTEXT_MODES)
+
+
+def default_precision(torch, indices):
+    """Match Plan's native BF16 check on every participating GPU."""
+    from .precision import capable
+
+    return 'bf16' if all(capable(torch, index).bf16 for index in indices) else 'off'
+
 
 def sample_gradients(model, *, allow_empty=False):
     """Sample post-clipping gradients on warmup only. Report full pre-clip norm separately."""
@@ -111,7 +124,7 @@ def shapes(args, revision):
     return result
 
 
-def spec_for(rows, world, packed, budget, prepared, *, grouped=False, bucket=False):
+def spec_for(rows, world, packed, budget, prepared, *, grouped=False, bucket=False, batch_size=2):
     from .token_batching import length_buckets
     from .variable import pack_indices
 
@@ -119,7 +132,7 @@ def spec_for(rows, world, packed, budget, prepared, *, grouped=False, bucket=Fal
         group = length_buckets if bucket else pack_indices
         groups = group([n - 1 for _, n, _ in rows], budget)
     else:
-        groups = [list(range(i, min(i+2, len(rows)))) for i in range(0, len(rows), 2)]
+        groups = [list(range(i, min(i+batch_size, len(rows)))) for i in range(0, len(rows), batch_size)]
     batches = [[rows[i] for i in batch] for batch in groups]
     return dict(kind='prepared-lengths' if prepared else 'ragged-synthetic',
                 packing='bfd' if packed else 'off', token_budget=budget if packed or grouped or bucket else None,
@@ -165,7 +178,7 @@ def cuda_setup(args, torch, count):
     print('Checking per-GPU memory before allocating synthetic weights', flush=True)
     options = SimpleNamespace(**{**vars(args), 'architecture': 'dense'})
     revision, model = plan_training.model_budget(options, torch)
-    if getattr(args, 'focus', None) == 'fsdp2':
+    if getattr(args, 'focus', None) in ('fsdp2', 'cp-fsdp2'):
         from .verify_fsdp import setup
         return setup(args, torch, count, revision, model)
     if getattr(args, 'focus', None) == 'mp':
@@ -189,6 +202,11 @@ def cuda_setup(args, torch, count):
             reason += f' | FP32 Muon needs > {required / 2**30:.2f} GiB'
         print(f'  cuda:{index} {free / 2**30:.2f}/{total / 2**30:.2f} GiB free{reason}', flush=True)
     eligible = sorted((r for r in inventory if r['eligible']), key=lambda r: -r['free_bytes'])
+    if getattr(args, 'focus', None) == 'float8':
+        from . import float8_training
+        eligible = [r for r in eligible if float8_training.supported(torch, r['index'])]
+        if not eligible:
+            raise ValueError('Float8 requires free memory on a compatible NVIDIA SM90+ GPU')
     requested = 1 if args.parallelism == 'single' else min(args.nproc or 2, count)
     explicit = args.parallelism == 'ddp' or args.nproc is not None
     # Every rank in a heterogeneous group uses the same Muon precision.
@@ -224,10 +242,11 @@ def _run(args, torch, snapshot_path):
 
     focus = getattr(args, 'focus', 'all')
     lastkv = focus == 'lastkv'
-    long_ce = focus in ('long-ce', 'lastkv')
+    long_ce = focus in SINGLE_SEQUENCE
+    single_row = long_ce or focus == 'cp-fsdp2'
     packed_gdn = focus == 'packed-gdn'
     cpu = args.device == 'cpu'
-    count = 1 if cpu else torch.cuda.device_count()
+    count = ((args.nproc or 2) if focus in GROUP_FOCUS else 1) if cpu else torch.cuda.device_count()
     if not count:
         raise ValueError('No CUDA GPUs visible. Run kai doctor on the GPU host.')
     if args.parallelism == 'ddp' and count < 2:
@@ -239,27 +258,32 @@ def _run(args, torch, snapshot_path):
         if cpu:
             revision = plan_training.model_revision(args.model, args.revision)
             config = qwen.config_for_model(args.model, revision).to_dict()
-            indices, inventory, minimum = [0], [], 0
+            indices, inventory, minimum = list(range(count)), [], 0
         else:
             revision, config, indices, inventory, minimum = cuda_setup(args, torch, count)
         if args.max_length > config['max_position_embeddings']:
             raise ValueError('Requested length exceeds the model context')
-        if focus == 'fsdp2' and args.examples is None:
+        if focus in GROUP_FOCUS and len(indices) < 2:
+            raise ValueError('Distributed verification requires at least two participating ranks')
+        if focus in CONTEXT_MODES:
+            from kai_model.context_parallel import validate_config
+            validate_config(config, len(indices))
+        if focus in ('fsdp2', 'ddp') and args.examples is None:
             args.examples = 4 * len(indices)
         if focus == 'mp' and args.examples is None:
             args.examples = 2 * len(indices)
-        rows = shapes(args, revision)
-        if focus == 'fsdp2' and len(rows) < 4 * len(indices):
-            raise ValueError('FSDP2 needs two full microbatches per rank. Supply at least four examples per GPU.')
+        rows = ([[i, args.max_length, args.max_length - 1] for i in indices] if focus == 'cp-fsdp2'
+                else shapes(args, revision))
+        if focus in ('fsdp2', 'ddp') and len(rows) < 4 * len(indices):
+            raise ValueError('Supply at least four examples per GPU for two full microbatches per rank.')
         if focus in ('mp', 'execution') and len(rows) < 3:
             raise ValueError('This comparison requires at least two microbatches (3 or more examples)')
         if long_ce:
             rows = rows[:1]  # First synthetic example uses the full context.
-    worlds = [1, len(indices)] if len(indices) > 1 and focus not in ('mp', 'fsdp2') else [1]
+    worlds = [1, len(indices)] if len(indices) > 1 and focus in ('all', 'ce') else [1]
     precision = args.mixed_precision
     if precision == 'auto':
-        precision = ('bf16' if not cpu and all(torch.cuda.get_device_capability(i)[0] >= 8
-                                                for i in indices) else 'off')
+        precision = 'off' if cpu else default_precision(torch, indices)
     if cpu and precision != 'off':
         raise ValueError('CPU verification requires FP32')
     budget = args.token_budget or args.max_length * 5 // 4
@@ -269,9 +293,10 @@ def _run(args, torch, snapshot_path):
         raise ValueError('Increase --token-budget to cover the longest decoder input')
     report = dict(model=args.model, revision=revision, stage=args.stage, precision=precision,
                   torch=str(torch.__version__), cuda=torch.version.cuda,
-                  devices=['cpu'] if cpu else [torch.cuda.get_device_name(i) for i in indices],
+                  devices=['cpu'] * len(indices) if cpu else [torch.cuda.get_device_name(i) for i in indices],
                   cuda_indices=[] if cpu else indices, gpu_memory=inventory, minimum_replica_bytes=minimum,
-                  focus=focus, shapes=('single full-length sequence' if long_ce else
+                  focus=focus, shapes=('one full sequence per FSDP2 rank' if focus == 'cp-fsdp2' else
+                                       'single full-length sequence' if long_ce else
                                        'sampled prepared lengths' if args.data else 'synthetic mixed lengths'), seed=319,
                   samples=args.repeats, warmup=1, runs=[])
     if args.optimizer == 'mix':
@@ -282,6 +307,11 @@ def _run(args, torch, snapshot_path):
         print(f'MP serial vs pipeline | {args.mp_size} GPUs | cuts {args.mp_cuts}', flush=True)
     elif focus == 'fsdp2':
         print(f'FSDP2 | GPUs {indices} | fixed shards, full sharding vs communication policies')
+    elif focus in CONTEXT_MODES:
+        print(f"Context parallel | {len(indices)} ranks | input split once | "
+              + ('sharded model state' if focus == 'cp-fsdp2' else 'replicated model state'))
+    elif focus == 'ddp':
+        print(f'DDP | {len(indices)} ranks | ordinary vs batched gradient copies')
     elif not cpu:
         print('Selected ' + ', '.join(f'cuda:{i}' for i in indices) + f' | single-GPU control on cuda:{indices[0]}')
     print(f"{report['shapes']} | max length {args.max_length} | random weights & token IDs | "
@@ -294,6 +324,7 @@ def _run(args, torch, snapshot_path):
         print(f"LastKV | {size} tokens/chunk | CE chunk {args.chunk_size} | full activation checkpointing"
               if lastkv else f"LastKV | {size} tokens/chunk")
     purpose = ('different architectures, compare training costs only' if lastkv
+               else 'compare BF16 and FP8 cost and numerical drift, no equivalence claim' if focus == 'float8'
                else 'only matched, correct updates are compared')
     print(f"Budget {args.budget_seconds}s including setup | {purpose}", flush=True)
     gdn_mode = getattr(args, 'gdn_kernels', 'auto')
@@ -308,6 +339,8 @@ def _run(args, torch, snapshot_path):
     baseline_name = 'chunked' if focus in ('packing', 'batching') else 'standard'
     if focus == 'compile':
         baseline_name = 'eager'
+    if focus == 'kernels':
+        baseline_name = 'sdpa'
     baseline_key = 'vs_' + baseline_name
     results = {}
     costs = []
@@ -343,7 +376,8 @@ def _run(args, torch, snapshot_path):
 
     def trial(name, control, *, policy=chunk, world=1, grouped=False, packed=False, bucket=False,
               attention='segmented', gdn='segmented', compile_mode='off', repeat=False,
-              pipeline=False, checkpointing='full', h2d='off', fsdp_policy='full'):
+              pipeline=False, checkpointing='full', h2d='off', fsdp_policy='full',
+              dense_attention='auto', fused_ops='torch', context=False, batched_copy=False, fsdp_depth=0, fp8='off'):
         nonlocal gdn_mode, reuse_snapshot
         if control and control not in results:
             return skip(name, 'no completed control')
@@ -358,13 +392,17 @@ def _run(args, torch, snapshot_path):
                 reason += ' | try --focus packed-gdn'
             return skip(name, reason)
         mode = 'split' if focus == 'mp' else 'single' if world == 1 else 'ddp'
-        if focus == 'fsdp2':
+        if context:
+            mode = focus
+        elif focus in ('fsdp2', 'cp-fsdp2'):
             mode = 'fsdp2'
         devices = indices if focus == 'mp' else indices[:world]
         layout = SimpleNamespace(mode=mode, cards=devices)
         visible = '' if cpu else plan_training.selected_visibility(
             tuple(devices), count, os.environ.get('CUDA_VISIBLE_DEVICES'))
-        spec = spec_for(rows, world, packed, budget, bool(args.data), grouped=grouped, bucket=bucket)
+        size = 1 if single_row else 2
+        spec = spec_for(rows, 1 if context else world, packed, budget, bool(args.data),
+                        grouped=grouped, bucket=bucket, batch_size=size)
         # A reverse trial intentionally has the same groups as its first run.
         # Reuse identical groups only across distinct first-pass policies.
         if (grouped or bucket) and not packed and not repeat:
@@ -383,17 +421,24 @@ def _run(args, torch, snapshot_path):
         if not repeat:
             recipes[name] = dict(policy=policy, world=world, grouped=grouped, packed=packed, bucket=bucket,
                                  attention=attention, gdn=gdn, compile_mode=compile_mode, pipeline=pipeline,
-                                 checkpointing=checkpointing, h2d=h2d, fsdp_policy=fsdp_policy)
+                                 checkpointing=checkpointing, h2d=h2d, fsdp_policy=fsdp_policy,
+                                 dense_attention=dense_attention, fused_ops=fused_ops, context=context,
+                                 batched_copy=batched_copy, fsdp_depth=fsdp_depth, fp8=fp8)
         payload = dict(stage=args.stage, model=args.model, revision=revision, config=config, architecture='dense',
                        optimizer=args.optimizer, mode=mode, device=args.device, mixed_precision=precision,
-                       tf32=False, batch_size=1 if long_ce else 2, max_length=args.max_length, linear_ce=policy,
+                       tf32=False, batch_size=size, max_length=args.max_length, linear_ce=policy,
                        microbatches=max(map(len, spec['ranks'])), samples=args.repeats,
                        varlen_attention=attention, varlen_gdn=gdn, workload=spec, verify=True,
+                       attention_backend=dense_attention, fused_ops=fused_ops,
                        end_by=deadline, gdn_kernels=gdn_mode, compile_mode=compile_mode,
                        gdn_compile_workers=getattr(args, 'gdn_compile_workers', None),
                        probe_seconds=probe_seconds if not cpu and gdn_mode == 'auto' else None)
-        if focus == 'fsdp2':
-            payload.update(fsdp_policy=fsdp_policy)
+        if focus in ('fsdp2', 'cp-fsdp2'):
+            payload.update(fsdp_policy=fsdp_policy, fsdp_prefetch_depth=fsdp_depth)
+        elif focus == 'float8':
+            payload['float8'] = fp8
+        elif focus == 'ddp':
+            payload['ddp_batched_grad_copy'] = batched_copy
         elif focus == 'mp':
             payload.update(mp_size=args.mp_size, mp_cuts=args.mp_cuts, mp_pipeline=pipeline)
         elif focus == 'execution':
@@ -478,6 +523,9 @@ def _run(args, torch, snapshot_path):
             if status == 'saved':
                 reuse_snapshot = True
         costs.append(cost(row))
+        if focus == 'float8':
+            results[name] = row
+            return row
         if lastkv:
             from .verify_lastkv import record
 
@@ -536,6 +584,8 @@ def _run(args, torch, snapshot_path):
                 row[baseline_key] = baseline['speed_delta']
         if packed:
             print('  ' + execution.describe(row['varlen']), flush=True)
+        if row.get('decoder_kernels'):
+            print('  Decoder | ' + str(row['decoder_kernels']), flush=True)
         peaks = ', '.join(f'{b / 2**30:.2f}' for b in row['measured_peak_bytes']) or 'n/a'
         memory = '' if check['peak_saving'] is None else f" saved {check['peak_saving']:+.1%}"
         print(f"  {check['verdict']} | {row['tokens_per_second']:,.1f} supervised tok/s "
@@ -551,20 +601,52 @@ def _run(args, torch, snapshot_path):
         trial('dense', None)
         trial('lastkv', None)
         return finish(report, results, failures, args.started, gdn_mode)
-    if focus == 'fsdp2':
+    if focus == 'float8':
+        from .verify_float8 import finish
+        trial('bf16', None)
+        trial('float8', 'bf16', fp8=args.float8)
+        return finish(dict(report, failed=failures, elapsed_seconds=perf_counter() - args.started,
+                           gdn_kernels=gdn_mode, float8=args.float8), results.get('bf16'), results.get('float8'))
+    if focus in CONTEXT_MODES:
+        base = 'fsdp2' if focus == 'cp-fsdp2' else 'single'
+        trial(base, None, world=len(indices) if base == 'fsdp2' else 1)
+        trial(focus, base if base in results else None, context=True, world=len(indices))
+    elif focus == 'ddp':
+        trial('ddp', None, world=len(indices))
+        trial('batched-copy', 'ddp', world=len(indices), batched_copy=True)
+    elif focus == 'fsdp2':
         from .fsdp2 import POLICIES
         for policy in POLICIES:
             trial(policy, None if policy == 'full' else 'full', world=len(indices), fsdp_policy=policy)
+        if not getattr(args, 'lastkv_chunk_size', None):
+            trial('prefetch-2', 'full', world=len(indices), fsdp_depth=2)
     elif focus == 'mp':
         trial('mp', None)
         trial('mp-pipeline', 'mp', pipeline=True)
     elif focus == 'execution':
         trial('full', None)
         trial('alternate', 'full', checkpointing='alternate')
+        trial('mixer', 'full', checkpointing='mixer')
+        trial('mlp', 'full', checkpointing='mlp')
         trial('no-recompute', 'full', checkpointing='off')
         if not cpu:
             trial('h2d-prefetch', 'full', h2d='on')
             trial('offload', 'full', checkpointing='offload')
+    elif focus == 'kernels':
+        from . import kernels
+        available = kernels.choices(precision, indices[:1])
+        liger = kernels.installed('liger-kernel')
+        if available or liger:
+            trial('sdpa', None, dense_attention='sdpa')
+        for attention in kernels.FLASH:
+            if attention in available:
+                trial(attention, 'sdpa', dense_attention=attention)
+            else:
+                skip(attention, 'requires local compatible FlashAttention and BF16/FP16')
+        if liger:
+            trial('liger-ops', 'sdpa', dense_attention='sdpa', fused_ops='liger')
+        else:
+            skip('liger-ops', 'liger-kernel is not installed')
     elif focus == 'compile':
         trial('eager', None)
         trial(args.compile_mode, 'eager', compile_mode=args.compile_mode)
@@ -575,6 +657,19 @@ def _run(args, torch, snapshot_path):
         if focus not in ('packing', 'batching'):
             trial('standard', None, policy=standard)
         trial('chunked', 'standard' if 'standard' in results else None)
+        if getattr(args, 'streamed', False):
+            if precision == 'fp16':
+                skip('streamed', 'Streamed CE requires FP32 or BF16')
+            else:
+                trial('streamed', 'standard' if 'standard' in results else 'chunked',
+                      policy=dict(backend='streamed', chunk_size=args.chunk_size))
+        if getattr(args, 'cut', False):
+            inventory = ce.cut_availability()
+            if not inventory['installed'] or cpu or precision != 'bf16':
+                skip('cut', inventory['reason'] or 'Cut CE requires CUDA SM80+ and BF16')
+            else:
+                trial('cut', 'standard' if 'standard' in results else 'chunked',
+                      policy=dict(backend='cut', cce_version=inventory['version']))
     if len(worlds) > 1:
         if len(rows) < 2 * max(worlds):
             for name in ('ddp-standard', 'ddp'):
@@ -582,7 +677,7 @@ def _run(args, torch, snapshot_path):
         else:
             trial('ddp-standard', 'standard', policy=standard, world=max(worlds))
             trial('ddp', 'chunked', world=max(worlds))
-    elif args.parallelism == 'auto' and count > 1 and focus != 'fsdp2':
+    elif args.parallelism == 'auto' and count > 1 and focus in ('ce', 'all'):
         for name in ('ddp-standard', 'ddp'):
             skip(name, 'not enough free memory on a second GPU for a full replica')
     if args.fused:
@@ -639,7 +734,7 @@ def _run(args, torch, snapshot_path):
                     else:
                         winner['comparison']['verdict'] = ('CONFIRMED' if second['verdict'] == 'FASTER'
                                                            else 'INCONCLUSIVE')
-    hide_baseline = packed_gdn or focus in ('compile', 'fsdp2')
+    hide_baseline = packed_gdn or focus in ('compile', 'kernels', *GROUP_FOCUS)
     baseline_header = '' if hide_baseline else f'vs {baseline_name:<8}   '
     print(f'\nAblation             CE         Control             tok/s   vs ctrl   {baseline_header}Peak saved    Result')
     for row in report['runs']:
@@ -674,7 +769,7 @@ def _run(args, torch, snapshot_path):
 
 def main(argv=None):
     from .arguments import add_compile_workers, check_compile_workers
-    from . import optimizer_mix
+    from . import float8_training, optimizer_mix
 
     started = perf_counter()
     p = argparse.ArgumentParser(prog='kai verify', description=__doc__)
@@ -693,20 +788,25 @@ def main(argv=None):
     p.add_argument('--mixed-precision', choices=['auto', 'off', 'bf16', 'fp16'], default='auto')
     p.add_argument('--optimizer', choices=['adafactor', 'adamw', 'lion', 'muon', 'mix'], default='adafactor')
     optimizer_mix.add_option(p)
+    float8_training.add_options(p)
     p.add_argument('--compile', dest='compile_mode', choices=('block', 'mlp'), help='scope for --focus compile (block)')
     from .model_flags import add_lastkv_option, check_lastkv
     add_lastkv_option(p)
     p.add_argument('--focus', choices=('all', 'mp', 'fsdp2', 'execution', 'compile', 'ce', 'long-ce', 'lastkv',
-                                       'packing', 'batching', 'gdn', 'packed-gdn'), default='all',
+                                       'packing', 'batching', 'gdn', 'packed-gdn', 'kernels', 'float8', 'ddp',
+                                       *CONTEXT_MODES), default='all',
                    help='mp compares serial and pipelined MP, execution checks recomputation and transfers, '
-                        'lastkv compares training cost and checks blending gradients, '
-                        'ce includes DDP, long-ce uses one full sequence, packing prioritizes native kernels, '
+                        'lastkv compares training cost and checks blending gradients, kernels compares decoder kernels, '
+                        'cp and cp-fsdp2 split full sequences, ddp compares gradient copies, '
+                        'float8 measures speed and drift against BF16, long-ce uses one full sequence, '
                         'fsdp2 compares communication policies, batching compares grouping policies, gdn diagnoses startup, packed-gdn compares GDN training')
     p.add_argument('--max-length', type=int, help='default 512, or 2048 for --focus long-ce or lastkv')
     p.add_argument('--examples', type=int, help='default 4, fixed at 1 for --focus long-ce or lastkv')
     p.add_argument('--token-budget', type=int)
     p.add_argument('--chunk-size', type=int, default=256, help='logit rows per CE chunk (default 256)')
     p.add_argument('--fused', action='store_true')
+    p.add_argument('--streamed', action='store_true', help='compare PyTorch CE with gradients computed per tile')
+    p.add_argument('--cut', action='store_true', help='compare unfiltered Cut CE on CUDA BF16')
     p.add_argument('--budget-seconds', type=int, default=300, help='total verification budget (default 300)')
     p.add_argument('--timeout', type=int, help='worker limit in seconds (120, or 240 for GDN and compile)')
     add_compile_workers(p)
@@ -730,7 +830,17 @@ def main(argv=None):
         p.error(f'--focus {args.focus} needs CUDA and enabled GDN kernels')
     if args.focus == 'gdn' and (args.data or args.token_budget is not None):
         p.error('--focus gdn only probes kernels and does not run training updates')
-    long_ce = args.focus in ('long-ce', 'lastkv')
+    long_ce = args.focus in SINGLE_SEQUENCE
+    if args.focus == 'float8':
+        if args.float8 == 'off':
+            p.error('Select a float8 recipe to compare with BF16')
+        args.float8 = args.float8 or 'tensorwise'
+        float8_training.check(p, args)
+        args.mixed_precision = 'bf16'
+    elif args.float8 is not None:
+        p.error('--float8 requires --focus float8')
+    if args.focus == 'kernels' and args.device != 'cuda':
+        p.error('--focus kernels requires CUDA')
     if args.focus == 'mp':
         if args.device != 'cuda' or args.parallelism != 'auto' or args.token_budget is not None:
             p.error('--focus mp requires CUDA with no --parallelism or token budget')
@@ -740,23 +850,27 @@ def main(argv=None):
             args.mp_size = len(args.mp_cuts) + 1
     elif args.mp_size is not None or args.mp_cuts:
         p.error('MP options require --focus mp')
-    if args.focus == 'fsdp2':
-        if args.device != 'cuda' or args.parallelism != 'auto' or args.token_budget is not None:
-            p.error('--focus fsdp2 requires CUDA with no --parallelism or token budget')
-        if args.mixed_precision == 'fp16':
-            p.error('--focus fsdp2 supports BF16 or FP32')
+    if args.focus in GROUP_FOCUS:
+        if args.parallelism != 'auto' or args.token_budget is not None:
+            p.error(f'--focus {args.focus} sets the parallel mode and requires a fixed batch')
+        if args.focus in ('fsdp2', 'cp-fsdp2') and args.mixed_precision == 'fp16':
+            p.error('FSDP2 supports BF16 or FP32')
+        if args.focus in CONTEXT_MODES and (args.stage != 'cpt' or args.data or args.examples is not None):
+            p.error(f'--focus {args.focus} uses synthetic fixed-length CPT only')
     if args.activation_offload_mib < 1:
         p.error('--activation-offload-mib must be positive')
-    if args.focus in ('mp', 'execution', 'compile', 'long-ce', 'lastkv', 'packing', 'batching', 'gdn', 'packed-gdn'):
+    if args.focus in ('mp', 'execution', 'compile', 'long-ce', 'lastkv', 'packing', 'batching', 'gdn', 'packed-gdn', 'kernels', 'float8'):
         if args.parallelism == 'ddp' or args.nproc is not None:
             p.error('DDP requires --focus all or --focus ce')
         args.parallelism = 'single'
     if long_ce and (args.data or args.examples not in (None, 1) or args.token_budget is not None):
         p.error(f'--focus {args.focus} uses one synthetic sequence with --max-length')
-    if (args.focus in ('mp', 'fsdp2', 'execution', 'compile', 'packing', 'batching', 'lastkv') or gdn_focus) and args.fused:
+    if args.fused and args.focus not in ('ce', 'long-ce', 'all'):
         p.error('--fused requires a CE comparison')
+    if (args.streamed or args.cut) and args.focus not in ('ce', 'long-ce', 'all'):
+        p.error('--streamed and --cut require --focus ce, long-ce or all')
     if args.max_length is None:
-        args.max_length = 2048 if long_ce else 512
+        args.max_length = 2048 if long_ce or args.focus == 'cp-fsdp2' else 512
     if args.focus == 'lastkv' and args.lastkv_chunk_size is None:
         args.lastkv_chunk_size = 256
     if args.lastkv_chunk_size is not None and args.focus not in (
@@ -766,8 +880,10 @@ def main(argv=None):
     if args.focus == 'lastkv' and args.max_length - 1 <= 2 * args.lastkv_chunk_size:
         p.error('LastKV comparison needs at least three chunks to exercise shared history. '
                 'Increase --max-length or decrease --lastkv-chunk-size')
-    if args.examples is None and args.focus not in ('mp', 'fsdp2'):
+    if args.examples is None and args.focus not in ('mp', *GROUP_FOCUS):
         args.examples = 1 if long_ce else 4
+    if args.focus == 'cp':
+        args.examples = 1
     if (args.budget_seconds < 1 or args.max_length < 4 or (not long_ce and args.examples is not None and args.examples < 2)
             or args.repeats < 3 or args.timeout < 1
             or args.gdn_probe_seconds is not None and args.gdn_probe_seconds < 1

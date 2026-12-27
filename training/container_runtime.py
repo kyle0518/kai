@@ -53,7 +53,7 @@ def setup(argv):
 
 
 def doctor(argv):
-    from . import qwen
+    from . import precision, qwen
     from .arguments import add_gdn_options, check_compile_workers
     from .arguments import add_token_batching_options, check_token_batching_args
     from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
@@ -66,8 +66,10 @@ def doctor(argv):
     from . import execution
     execution.add_options(p)
     loss_config.add_options(p)
+    p.add_argument('--mixed-precision', choices=precision.MIXED, default='auto',
+                   help='GPU probes use native BF16 when available, otherwise FP32. Use fp16 to test FP16 explicitly')
     p.add_argument('--check-ce', action='store_true',
-                   help='check standard/chunked CE numerical parity and probe Liger fused CE when available')
+                   help='check standard and chunked CE, then probe streamed, Liger and Cut CE when supported')
     add_loop_option(p, help='also probe the Loop gate and its configured schedule')
     add_loop_layers_option(p, allow_lora=False)
     p.add_argument('--model', default=qwen.MODEL_ID,
@@ -89,6 +91,16 @@ def doctor(argv):
             check_environment(args, progress)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         p.exit(1, f'{error}\n')
+
+
+def probe_dtype(torch, index, request):
+    """Use the first CPT planning preference for each GPU. FP16 needs an explicit request."""
+    from . import precision
+
+    options = precision.plan_modes(precision.capable(torch, index), request, 'cpt', sharded=False)
+    if not options:
+        raise ValueError(f'cuda:{index} cannot run --mixed-precision {request}. Use auto or off.')
+    return {'off': torch.float32, 'bf16': torch.bfloat16, 'fp16': torch.float16}[options[0]]
 
 
 def check_environment(args, progress):
@@ -136,8 +148,10 @@ def check_environment(args, progress):
         except (RuntimeError, OSError, ValueError) as error:
             fail(f'{label} failed the basic GPU check.', f'{label}: backward check failed: {error}')
         device = torch.device('cuda', i)
-        dtype = torch.bfloat16 if torch.cuda.get_device_capability(i)[0] >= 8 else torch.float16
         try:
+            dtype = probe_dtype(torch, i, args.mixed_precision)
+            if args.loss_backend == 'cut' and dtype != torch.bfloat16:
+                raise ValueError('Cut CE requires native CUDA BF16')
             progress.update(f'{label}: Testing attention gradients (SDPA)', count=running, tty_only=True)
             qkv = torch.ones((1, 2, 16, 64), device=device, dtype=dtype, requires_grad=True)
             torch.nn.functional.scaled_dot_product_attention(qkv, qkv, qkv, is_causal=True).float().mean().backward()
@@ -158,7 +172,7 @@ def check_environment(args, progress):
             fail(f'{label} failed the attention or kernel check.', f'{label}: attention check failed: {error}')
         progress.clear()
         print(f'{label}: {torch.cuda.get_device_name(i)}, {free/2**30:.1f}/{total/2**30:.1f} GiB free, '
-              'SDPA backward OK', flush=True)
+              f'SDPA backward OK | probe dtype {dtype}', flush=True)
         if compile_report.prepared:
             print(f'{label}: prepared {compile_report.prepared} Triton autotune candidates '
                   f'with up to {compile_report.workers} CPU workers.', flush=True)

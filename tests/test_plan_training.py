@@ -1181,6 +1181,7 @@ class RealModelPlan(unittest.TestCase):
     def dual_t4_plan(self, length, measure, *flags):
         cards = [plan.GPU(i, 'Tesla T4', int(14.46*GIB), int(14.56*GIB), False) for i in range(2)]
         with (patch.object(plan, 'detect', return_value=(cards, 2, True, [])),
+              patch.object(plan.plan_eta, 'has_training_file', return_value=False),
               patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0,1'}),
               patch.object(plan_benchmark, 'worker_command', side_effect=measure),
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
@@ -1198,11 +1199,12 @@ class RealModelPlan(unittest.TestCase):
                 return dict(status='passed', tokens_per_second={512: 620, 256: 610, 128: 550}[size])
             return dict(status='passed', tokens_per_second=380)
 
-        doc = self.dual_t4_plan(4096, measure, '--batch-size', '1')
+        doc = self.dual_t4_plan(4096, measure, '--batch-size', '1', '--no-compare-streamed')
         runs = doc['benchmark']['runs']
         self.assertLess(len(runs), len(doc['ce_candidates']))
         self.assertEqual({(r['mode'], r['mp_pipeline']) for r in doc['ce_candidates']},
-                         {('ddp', False), ('single', False), ('split', False), ('split', True), ('fsdp2', False)})
+                         {('ddp', False), ('single', False), ('split', False), ('split', True), ('fsdp2', False),
+                          ('cp', False), ('cp-fsdp2', False)})
         self.assertEqual({r['global_batch_size'] for r in runs}, {16})
         self.assertEqual({r['trial_global_batch_size'] for r in runs}, {4})
         self.assertEqual({r['linear_ce']['chunk_size'] for r in runs if r['mode'] == 'ddp'}, {512})

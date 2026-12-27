@@ -35,11 +35,11 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
         return selected, None
     estimates = list(plan_search.representatives(candidates, selected, goal))
     profiles = [layout for layout in estimates if layout.spare >= 0]
-    if not profiles or (len(profiles) < 2 and selected.mode != 'ddp' and not eta and
+    if not profiles or (len(profiles) < 2 and selected.mode not in ('ddp', 'cp', 'cp-fsdp2') and not eta and
                         selected.activation_checkpointing != 'offload' and
                         (args.goal != 'throughput' or not selected.linear_ce)):
         return selected, None
-    order = {'ddp': 0, 'single': 1, 'split': 2, 'fsdp2': 3}
+    order = {'ddp': 0, 'single': 1, 'split': 2, 'fsdp2': 3, 'cp': 4, 'cp-fsdp2': 5}
     if eta:
         order.update(fsdp2=2, split=3)
     reuse_snapshot = False
@@ -79,8 +79,15 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     overrides = {}
     recipes = {}
     clock = TrialBudget(getattr(args, 'budget_seconds', DEFAULT_SECONDS))
+    reserved = None
     while pending:
         deadline = clock.screen_deadline() if goal == 'throughput' else clock.deadline
+        if shortlist and not overrides and len(reports) >= 2:
+            from .full_update import reserve_for_finalists
+            reserved = reserve_for_finalists(args, profiles, reports, pending, prepared, clock)
+            if reserved:
+                clock.skipped += len(pending) + len(later)
+                break
         if reports and not clock.can_start(deadline):
             clock.skipped += len(pending) + len(later)
             break
@@ -227,11 +234,16 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     if selected_run and args.goal == 'throughput' and selected_run.get('step_seconds'):
         from . import tournament
 
-        winner, decision = tournament.run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot)
+        winner, decision = tournament.run(args, profiles, comparison, recipes, clock, progress,
+                                          reuse_snapshot, prepared)
         selected_run = next((r for r in reports if r.get('selected')), None)
     if selected_run:
         comparison['microbatches_per_step'] = selected_run['microbatches_per_step']
+        measurement_timeout = max(r['measurement_timeout'] for r in reports)
+        comparison.update(measurement_timeout=measurement_timeout, per_layout_timeout=startup_timeout + measurement_timeout)
     if shortlist:
+        if reserved:
+            comparison['reserved_full_update_seconds'] = reserved
         comparison['screening'] = [shortlist.explain(p) for p in estimates]
         comparison['search'] = dict(shortlist.report(), estimated=len(estimates), initial_trials=len(first),
                                     measured=len(reports), completed=sum(r['status'] == 'passed' for r in reports))

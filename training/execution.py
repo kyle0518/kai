@@ -1,4 +1,5 @@
 """Resolve packed kernels once per run, before wrapping the model for distributed training."""
+import argparse
 
 
 def add_options(parser, *, runtime=False, planner=False):
@@ -6,8 +7,16 @@ def add_options(parser, *, runtime=False, planner=False):
         parser.add_argument('--varlen-' + kind, choices=('auto', 'native', 'segmented'),
                             help='packed ' + kind + ' backend, default auto. Native requires a successful probe')
     if runtime:
-        from . import activations, fsdp2
+        from . import activations, float8_training, fsdp2
+        float8_training.add_options(parser, planner=planner)
+        parser.add_argument('--ddp-batched-grad-copy', action=argparse.BooleanOptionalAction,
+                            default=None, help='group gradient copies into DDP reduction buckets')
+        parser.add_argument('--fsdp-prefetch-depth', type=int, choices=(0, 1, 2),
+                            help='explicit FSDP2 layer lookahead, 0 keeps PyTorch defaults')
         activations.add_options(parser, planner=planner)
+        parser.add_argument('--fused-ops', choices=(('auto',) if planner else ()) + ('torch', 'liger'),
+                            default='auto' if planner else None,
+                            help='Qwen3.5 decoder RMSNorm and SwiGLU kernels')
         parser.add_argument('--fsdp-policy', choices=fsdp2.POLICIES,
                             help='FSDP2 communication: keep weights through backward and/or accumulate gradients '
                                  'before synchronizing' + (' (default: benchmark when eligible)' if planner
@@ -19,14 +28,37 @@ def add_options(parser, *, runtime=False, planner=False):
         parser.add_argument('--prefetch-depth', type=int, default=0, choices=range(0, 9),
                             help='ordered CPU updates to prepare ahead (0 disables the worker)')
         parser.add_argument('--prefetch-mib', type=int, default=256, help='CPU queue budget in MiB')
+        parser.add_argument('--async-checkpoint-mib', type=int, default=0, metavar='N',
+                            help='host tensor budget for one background periodic checkpoint (0 disables)')
         parser.add_argument('--profile', choices=('off', 'summary', 'trace'), default='off',
                             help='sample training phases and print a bounded terminal summary')
         parser.add_argument('--profile-interval', type=int, default=10, help='sample every N attempts')
 
 
 def check(parser, args):
-    from . import activations
+    from . import activations, float8_training, kernels
     activations.check(parser, args)
+    kernels.check(parser, args)
+    float8_training.check(parser, args)
+    from .arguments import CONTEXT_MODES
+    if getattr(args, 'parallelism', None) in CONTEXT_MODES:
+        if args.parallelism == 'cp-fsdp2' and (getattr(args, 'fsdp_cpu_offload', False) or
+                                               getattr(args, 'mixed_precision', None) == 'fp16'):
+            parser.error('cp-fsdp2 requires FP32 or BF16 training without CPU offload')
+        if not supports_context(args):
+            parser.error('Context parallelism needs dense CPT, fixed batches, compile off or auto, '
+                         'no PLE, MTP or LastKV, and built-in validation')
+    if getattr(args, 'ddp_batched_grad_copy', None) and not (
+            getattr(args, 'parallelism', None) in ('ddp', 'cp') or getattr(args, 'ddp', False)
+            or (getattr(args, 'parallelism', None) is None and getattr(args, 'nproc', None)
+                and not getattr(args, 'fsdp2', False))):
+        parser.error('--ddp-batched-grad-copy requires --parallelism ddp or cp')
+    if getattr(args, 'fsdp_prefetch_depth', None):
+        if getattr(args, 'parallelism', None) != 'fsdp2' and not getattr(args, 'fsdp2', False):
+            parser.error('--fsdp-prefetch-depth requires --parallelism fsdp2')
+        if (getattr(args, 'architecture', None) not in (None, 'dense') or getattr(args, 'lastkv_chunk_size', None)
+                or getattr(args, 'fsdp_cpu_offload', False)):
+            parser.error('--fsdp-prefetch-depth requires a single decoder pass without CPU offload')
     if getattr(args, 'fsdp_policy', None):
         if getattr(args, 'parallelism', None) != 'fsdp2' and not getattr(args, 'fsdp2', False):
             parser.error('--fsdp-policy requires --parallelism fsdp2')
@@ -37,20 +69,44 @@ def check(parser, args):
     for key in ('prefetch_mib', 'profile_interval'):
         if getattr(args, key, 1) < 1:
             parser.error('--' + key.replace('_', '-') + ' must be positive')
+    staging = getattr(args, 'async_checkpoint_mib', 0)
+    if staging < 0 or (staging and getattr(args, 'device', None) == 'tpu'):
+        parser.error('--async-checkpoint-mib requires a non-negative budget on CPU or CUDA')
     if getattr(args, 'varlen_gdn', None) == 'native' and getattr(args, 'gdn_kernels', None) == 'off':
         parser.error('--varlen-gdn native conflicts with --gdn-kernels off')
 
 
+def supports_context(args):
+    settings = getattr(args, 'architecture_config', None) or {}
+    return (getattr(args, 'stage', None) == 'cpt'
+            and (getattr(args, 'architecture', None) or 'dense') == 'dense'
+            and settings.get('architecture', 'dense') == 'dense'
+            and getattr(args, 'packing', None) in (None, 'off')
+            and getattr(args, 'compile_mode', 'off') in ('off', 'auto')
+            and getattr(args, 'float8', None) in (None, 'off')
+            and not settings.get('lastkv_chunk_size')
+            and not any(getattr(args, k, None) for k in (
+                'mtp', 'ple', 'lastkv_chunk_size', 'token_budget', 'validation_config', 'validation_config_obj')))
+
+
 def flags(args):
-    from . import activations
+    from . import activations, float8_training
     yield from activations.flags(args)
+    yield from float8_training.flags(args)
+    if getattr(args, 'ddp_batched_grad_copy', None):
+        yield '--ddp-batched-grad-copy'
+    if getattr(args, 'fused_ops', None) == 'liger':
+        yield from ('--fused-ops', 'liger')
     if getattr(args, 'fsdp_policy', None) not in (None, 'full'):
         yield from ('--fsdp-policy', args.fsdp_policy)
+    if getattr(args, 'fsdp_prefetch_depth', None):
+        yield from ('--fsdp-prefetch-depth', str(args.fsdp_prefetch_depth))
     if getattr(args, 'compile_mode', None) in ('mlp', 'block'):
         yield '--compile'
         yield args.compile_mode
     for key, default in [('varlen_attention', None), ('varlen_gdn', None), ('profile', 'off'),
-                         ('profile_interval', 10), ('prefetch_depth', 0), ('prefetch_mib', 256)]:
+                         ('profile_interval', 10), ('prefetch_depth', 0), ('prefetch_mib', 256),
+                         ('async_checkpoint_mib', 0)]:
         value = getattr(args, key, default)
         if value != default:
             yield '--' + key.replace('_', '-')
@@ -73,7 +129,18 @@ def _decision(mode, reports, group, device):
 def configure(model, args, dtype, device, hardware, *, group=None, saved=None, doctor=False):
     result = _packed(model, args, dtype, device, hardware, group, saved, doctor)
     if not doctor:
-        from . import activations
+        from . import activations, float8_training, kernels
+        kernels.configure(model, args, device, hardware)
+        float8_training.configure(model, args, device, hardware, group=group)
+        if getattr(args, 'context_parallel', False):
+            from kai_model import context_parallel
+            if not group or not supports_context(args):
+                raise ValueError('Context parallelism requires distributed dense CPT with fixed batches')
+            hardware['context_parallel'] = context_parallel.attach(model)
+        if getattr(args, 'ddp_batched_grad_copy', False):
+            if not group or getattr(args, 'fsdp2', False):
+                raise ValueError('Batched gradient copies require DDP buckets')
+            hardware['ddp_batched_grad_copy'] = True
         activations.configure(model, args, hardware)
         if getattr(args, 'fsdp2', False):
             from . import fsdp2

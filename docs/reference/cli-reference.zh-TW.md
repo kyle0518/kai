@@ -25,10 +25,10 @@ CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`�
 
 ### 工具分工與記憶體設定
 
-- `doctor` 檢查裝置、套件與核心可用性，`doctor --check-ce` 可檢查 CE 的數值。
+- `doctor` 逐卡檢查裝置、套件與核心。`--mixed-precision auto` 在原生支援時選 BF16，否則選 FP32。檢查指定的訓練配置時，沿用 Plan 建議的 `--mixed-precision`。
 - `verify --focus execution` 比較重算、預取與 CPU 卸載，`verify --focus mp` 比較相同切點的串行與流水線 MP。變更硬體、精度、核心版本或程式路徑後，可針對該項重新驗證。
 - `plan` 實際執行訓練更新，量測吞吐、每卡顯存與暖機成本。保留訓練本身的非有限值防護和必要的核心探測。跨配置的 loss 與梯度抽樣對照由 `verify` 執行。
-- `train` 預設 `--activation-checkpointing full`。選 `alternate` 每隔一層重算，`off` 關閉解碼層重算，`offload` 將部分重算輸入移到 CPU。`--activation-offload-mib` 預設每個程序最多保留 1024 MiB 的有效卸載資料。`--h2d-prefetch on` 用獨立 CUDA stream 預先搬移下一個微批，MP 流水線自行處理輸入。續跑時要保留這些設定，請再傳入旗標。
+- `train` 預設 `--activation-checkpointing full`。選 `alternate` 每隔一層重算，`mixer` 只重算注意力或 GDN，`mlp` 只重算前饋層，`off` 關閉解碼層重算，`offload` 將部分重算輸入移到 CPU。`--activation-offload-mib` 預設每個程序最多保留 1024 MiB 的有效卸載資料。`--h2d-prefetch on` 用獨立 CUDA stream 預先搬移下一個微批，MP 流水線自行處理輸入。續跑時要保留這些設定，請再傳入旗標。
 - Plan 會估算可行的重算設定，多個微批才試預取。單卡、DDP 或 FSDP2 顯存不足時才會自動嘗試 CPU 卸載。可用上述旗標固定選項。
 
 <a id="plan"></a>
@@ -58,9 +58,10 @@ CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`�
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | 有原生 BF16 優先使用。沒有就先估 FP32；CPT 只有在較穩健的配置都放不下時才建議 FP16 並警告。SFT 要手動選 FP16。 |
 | `--tf32 {auto,on,off}` | `auto` | 選用的顯卡支援時，預設允許適用的 FP32 運算用 TF32；與混合精度獨立。 |
 | `--goal {auto,fit,throughput}` | `auto` | 預設測吞吐，停用測速時選 fit。`fit` 優先少用 GPU。`throughput` 先估算，再短測有競爭力的配置並複測決選組。 |
-| `--parallelism MODE` | 不設定則自動選擇 | 指定後只評估 `ddp`、`fsdp2`、`mp` 或 `mp-pipeline` 中選的那個。 |
+| `--parallelism MODE` | 不設定則自動選擇 | 指定後只評估該模式。一般有 `ddp`、`fsdp2`、`mp`、`mp-pipeline`。Dense CPT 另有 `cp`、`cp-fsdp2`。 |
 | `--max-length N` | 先試 `2048` tokens | 只有沒指定時才會嘗試縮短。 |
-| `--loss-backend` / `--logit-chunk-size` | `auto` | `throughput` 比較 standard 和 chunked。可指定後端或分塊大小來限縮範圍。 |
+| `--loss-backend` / `--logit-chunk-size` | `auto` | 有測速的 CPT 依精度、套件與顯存篩選可用的 CE。可指定後端或分塊大小。 |
+| `--[no-]compare-streamed` | CPT 自動 | 自動選 CE 時，允許在多塊投影的 FP32 或 BF16 吞吐量搜尋中加入 streamed。 |
 | `--[no-]compare-fused` | CPT 自動 | 有測速的 CPT 在 BF16／FP32 下自動納入已安裝的 Liger。指定 CE 或固定分塊大小會限制候選，可另加 `--compare-fused` 比較。用 `--no-compare-fused` 關閉額外比較。 |
 | `--batch-size N` | 自動 | 固定每卡微批大小。省略時，throughput 可在符合全域批次的因數中挑選。 |
 | `--packing {off,bucket,bfd}` | 自動 | 有準備好的資料時，throughput 可實測分桶和無 padding 打包。`bucket` 與 `bfd` 需搭配 `--token-budget`。[分組規則](variable-length.zh-TW.md) |
@@ -106,9 +107,12 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |
 | `--max-steps` | 不設定，沒有步數上限 | `--max-steps 2000` 最多累計更新 2,000 次；輪數先跑完就先停。 |
 | `--max-length` | `2048` tokens | `--max-length 1024` 可縮短視窗。[SFT／QAT](../guides/training-stages.zh-TW.md#sft) 的上限包含對話歷史和最後回答。 |
-| `--loss-backend {auto,standard,chunked,fused}` | `auto` | CPU 和 CUDA 預設使用 PyTorch 分塊計算。TPU 只支援 `standard`。 |
-| `--logit-chunk-size N` | `auto` | 每次投影最多 256 個受監督位置，啟用 MTP 時為 128。只適用於 `auto` 或 `chunked`。 |
-| `--attention-backend` | `auto`（CUDA 用 SDPA） | 用 `--attention-backend eager` 切回一般實作；DeltaNet 會檢查[CUDA 核心](../attention.zh-TW.md#delta-net)是否可用。 |
+| `--loss-backend {auto,standard,chunked,fused,streamed,cut}` | `auto` | CPU 和 CUDA 預設使用 PyTorch 分塊計算。TPU 只支援 `standard`。 |
+| `--logit-chunk-size N` | `auto` | 每次投影最多 256 個受監督位置，啟用 MTP 時為 128。只適用於 `auto`、`chunked` 或 `streamed`。 |
+| `--attention-backend` | `auto`（CUDA 用 SDPA） | 可指定 `eager`、`sdpa` 或本機相容的 `flash_attention_2`、`flash_attention_3`、`flash_attention_4`。打包時用 `--varlen-attention`。 |
+| `--fused-ops {torch,liger}` | `torch` | CUDA CPT／SFT 的 Qwen3.5 RMSNorm 與 SwiGLU。可與 CE 後端分開選，Plan 亦接受 `auto`。 |
+| `--float8 {off,tensorwise,rowwise}` | `off` | 只在支援的 NVIDIA SM90 以上、BF16、單卡或 DDP 的 Dense CPT 明確啟用。需相容的 torchao，僅轉換通過檢查的大型投影，保留 FP32 主權重。 |
+| `--async-checkpoint-mib N` | `0` | 定期存檔時額外 CPU 快照張量上限。超額改同步存檔。Plan 轉交參數，測速不包含寫檔。 |
 | `--batch-size` | 每卡 `1` 筆 | `--batch-size 2` 每卡一次處理兩筆。 |
 | `--packing {off,bucket,bfd}` | 自動 | 新訓練只給 token 預算時採用分桶。`bucket` 與 `bfd` 需搭配 `--token-budget`。[分組規則](variable-length.zh-TW.md) |
 | `--token-budget N` | 不設定 | 依 decoder token 長度決定每個微批的樣本數；未開 `bfd` 時使用帶 padding 的 token 批次。 |
@@ -151,8 +155,10 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--mtp-max-depth` | `2` | 隨機抽取的額外預測步數上限；範圍可設在 1–3。 |
 | `--mtp-depth N` | 不設定 | 手動固定深度，不可和上下限一起用。 |
 | `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。 |
-| `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | 不指定，用單張卡 | 選 DDP、FSDP2、串行 MP 或流水線 MP。見[多卡指南](../guides/multi-gpu.zh-TW.md)。 |
-| `--nproc N` | DDP／FSDP2 預設 2 | 指定 DDP 或 FSDP2 的本機程序數量。MP 以單一程序使用至少兩張卡，可用 `--mp-size N` 限定卡數。 |
+| `--parallelism {ddp,fsdp2,mp,mp-pipeline,cp,cp-fsdp2}` | 不指定，用單張卡 | 長序列 CPT 可另選 `cp` 或 `cp-fsdp2`。見[多卡指南](../guides/multi-gpu.zh-TW.md)。 |
+| `--ddp-batched-grad-copy` | 關閉 | DDP 或 CP 合併每個梯度桶的複製操作。 |
+| `--fsdp-prefetch-depth {0,1,2}` | `0` | 0 沿用 PyTorch 預設，1 或 2 在一般 Dense FSDP2 額外預取指定層數，會多占顯存。 |
+| `--nproc N` | 多程序預設 2 | 指定 DDP、FSDP2 或 CP 的本機程序數量。MP 以單一程序使用至少兩張卡，可用 `--mp-size N` 限定卡數。 |
 | `--hf-repo` | 用 `HF_CHECKPOINT_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
 | `--wandb-project PROJECT` | 新訓練用 `WANDB_PROJECT`；未設定則不監控 | `--wandb-project kai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
 | `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `HF_CHECKPOINT_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](../guides/time-limits.zh-TW.md)。 |
@@ -168,10 +174,13 @@ CPT、SFT、QAT 和驗證都使用完整詞表。`standard` 一次投影整批�
 
 `fused` 需要 CUDA BF16 或 FP32，以及支援 `accum_dtype` 的 [Liger Kernel](https://github.com/linkedin/Liger-Kernel) 與 Triton。Liger 自行分塊。CPT 吞吐量搜尋依預設分塊估計暫存空間，另計輸入與權重梯度，實測峰值必須通過各卡的安全餘裕檢查。`--no-benchmark` 下明確指定 fused 仍按完整投影保守估算。直接開始新訓練時，`auto` 仍使用 PyTorch。
 
-選擇後端前，可先用 Doctor 檢查實際 GPU。`--check-ce` 會以同一組參考值比較 standard 與 chunked 的 loss、hidden-state 梯度及 tied-head 梯度，並在安裝 Liger 時一併探測。若加上 `--loss-backend fused`，Liger 失敗會讓檢查失敗；未明確要求時，已安裝但不相容的選用核心只會回報狀態，不會否定原生 PyTorch CE。
+用 `./kai verify cpt --focus long-ce --streamed --fused --cut` 比較單條長序列。`streamed` 以 PyTorch 逐塊算好輸入與輸出頭的一階梯度，省去反向重算投影，但完整權重梯度仍占顯存。僅支援 BF16 或 FP32。`cut` 使用 [Cut Cross-Entropy](https://github.com/apple-aiml-research/ml-cross-entropy) 融合投影與 CE，要求相容的 CUDA SM80 以上與 BF16。關閉梯度過濾，採用 FP32 累加。可用 `--focus kernels` 獨立驗證解碼層核心。各項需求見[驗證指南](../guides/verify.zh-TW.md)。
+
+`doctor --check-ce` 比較 loss、隱藏狀態梯度與共享輸出頭梯度，並列出 standard、chunked、streamed、fused 和 cut 的狀態。standard、chunked 與明確指定的後端必須通過。其他核心如無法運行，會顯示原因。
 
 ```sh
 ./kai doctor --check-ce
+./kai doctor --check-ce --loss-backend streamed --mixed-precision off
 ./kai doctor --check-ce --loss-backend fused
 ./kai plan cpt --goal throughput --compare-fused --json
 ```
@@ -210,6 +219,8 @@ python -m unittest -v tests.test_linear_ce
 `kai doctor` 也接受相同的 batching 旗標，會在探測 GPU 前檢查組合是否合法。
 
 ## 訓練記錄與續跑
+
+`--async-checkpoint-mib` 只讓一份已固定的 CPU 快照在背景寫入。複製到 CPU 和 FSDP2 集合仍在前景。預算只限制額外快照的張量，主機還需要容納原有狀態、Python 物件和檔案快取。下一次存檔、需要讀取該檔案的操作及結束前會等候完成。從 `summary.json` 的 `async_checkpoint` 檢查複製時間、等待時間、快照峰值與同步回退次數。背景寫入時間可能和訓練重疊。
 
 - 每個更新的指標在輸出資料夾的 `metrics.jsonl`，結束時的驗證比較在 `summary.json`。驗證列會記錄監督 token 數、tokens／秒、經過時間、checkpoint 時間、wall time 與額外開銷；可延後的選用工作會標成 `periodic_deferred` 或 `best_checkpoint_deferred`。`summary.json` 總計驗證／checkpoint 時間，並記錄校準輸入、延後次數與最佳分數。若腳本需要機器可讀的主控台輸出，用 `--log-format json` 或 `KAI_LOG_FORMAT=json`。
 - 若 CPT 設為 2,048 tokens、每卡 1 筆、累積 16 批，視窗填滿時每張卡約處理 32K tokens／更新；以 `metrics.jsonl` 的實際數量為準。

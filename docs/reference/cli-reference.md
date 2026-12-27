@@ -25,10 +25,10 @@ With `plan --goal throughput`, the default `--compile auto` tests compilation on
 
 ### Command roles and memory options
 
-- `doctor` checks devices, packages and kernel availability. Use `doctor --check-ce` to check CE numerics.
+- `doctor` checks each GPU and its kernels. `--mixed-precision auto` uses native BF16 where supported and FP32 elsewhere. Pass the same `--mixed-precision` as the planned run to check an explicit configuration.
 - `verify --focus execution` compares recomputation, prefetch and CPU offload. `verify --focus mp` compares serial and pipelined MP at identical cuts. Recheck affected paths after hardware, precision, kernel or code changes.
 - `plan` times training updates, checks per-device memory and estimates warmup payback. Runtime kernel probes and nonfinite guards remain active. Cross-configuration loss and sampled gradient comparisons belong to `verify`.
-- `train` defaults to `--activation-checkpointing full`. Use `alternate` for every other layer, `off` to disable decoder recomputation, or `offload` to save checkpoint inputs on CPU. `--activation-offload-mib` defaults to 1024 MiB of live offloaded data per process. `--h2d-prefetch on` stages the next microbatch on a CUDA stream. MP pipelines manage their own input transfers. Repeat these options on resume to retain them.
+- `train` defaults to `--activation-checkpointing full`. Use `alternate` for every other layer, `mixer` for attention or GDN only, `mlp` for feed-forward blocks only, `off` to disable decoder recomputation, or `offload` to save checkpoint inputs on CPU. `--activation-offload-mib` defaults to 1024 MiB of live offloaded data per process. `--h2d-prefetch on` stages the next microbatch on a CUDA stream. MP pipelines manage their own input transfers. Repeat these options on resume to retain them.
 - Throughput planning considers feasible recomputation policies and tests prefetch for multiple microbatches. Automatic CPU offload is reserved for memory pressure on single GPU, DDP and FSDP2. Pin the settings above to opt out.
 
 <a id="plan"></a>
@@ -58,9 +58,10 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | Use native BF16 when available. Otherwise prefer FP32; CPT can fall back to FP16 with a warning if needed to fit. For SFT, FP16 is opt-in. |
 | `--tf32 {auto,on,off}` | `auto` | Independently allow TF32 for eligible FP32 CUDA operations when the selected GPUs support it. |
 | `--goal {auto,fit,throughput}` | `auto` | Defaults to throughput with benchmarks and fit otherwise. Fit favors fewer GPUs. Throughput estimates first, screens promising configurations, then rechecks finalists. |
-| `--parallelism MODE` | Unset (automatic) | Only consider `ddp`, `fsdp2`, `mp`, or `mp-pipeline` when explicitly chosen. |
+| `--parallelism MODE` | Unset (automatic) | Pin `ddp`, `fsdp2`, `mp` or `mp-pipeline`. Dense CPT also supports `cp` and `cp-fsdp2`. |
 | `--max-length N` | Start at `2048` tokens | Try shorter windows only if no length was specified. |
-| `--loss-backend` / `--logit-chunk-size` | `auto` | `throughput` compares standard and chunked CE. Pin a backend or a chunk size to narrow the search. |
+| `--loss-backend` / `--logit-chunk-size` | `auto` | Timed CPT searches filter CE candidates by precision, installed packages and memory. Pin a backend or a chunk size to narrow the search. |
+| `--[no-]compare-streamed` | Automatic for CPT | Allow tiled PyTorch gradient precomputation in timed multi-chunk FP32 or BF16 searches with automatic CE. |
 | `--[no-]compare-fused` | Auto for CPT | Timed BF16/FP32 CPT plans include installed Liger automatically. An explicit CE or chunk size pins the choice unless you add `--compare-fused`. Use `--no-compare-fused` to disable the extra comparison. |
 | `--batch-size N` | Automatic | Pin examples per GPU. Throughput can test divisors of the global batch when omitted. |
 | `--packing {off,bucket,bfd}` | Automatic | Throughput can compare bucketing and packing on prepared lengths. Both `bucket` and `bfd` require `--token-budget`. [Grouping rules](variable-length.md) |
@@ -105,9 +106,12 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--epochs` | `1` full pass | `--epochs 2` runs two passes. |
 | `--max-steps` | Unset (no step cap) | `--max-steps 2000` stops at 2,000 total optimizer updates or the epoch limit, whichever comes first. |
 | `--max-length` | `2048` tokens | `--max-length 1024` uses shorter windows. For [SFT/QAT](../guides/training-stages.md#sft), the limit includes the dialogue history and final answer. |
-| `--loss-backend {auto,standard,chunked,fused}` | `auto` | CPU and CUDA default to PyTorch chunks. TPU supports only `standard`. |
-| `--logit-chunk-size N` | `auto` | Up to 256 supervised positions per projection, or 128 with MTP. Available with `auto` and `chunked`. |
-| `--attention-backend` | `auto` (SDPA on CUDA) | `--attention-backend eager` uses the reference full-attention path. See [CUDA training kernels](../attention.md) for DeltaNet kernel checks. |
+| `--loss-backend {auto,standard,chunked,fused,streamed,cut}` | `auto` | CPU and CUDA default to PyTorch chunks. TPU supports only `standard`. |
+| `--logit-chunk-size N` | `auto` | Up to 256 supervised positions per projection, or 128 with MTP. Available with `auto`, `chunked` and `streamed`. |
+| `--attention-backend` | `auto` (SDPA on CUDA) | Pin `eager`, `sdpa` or a compatible local `flash_attention_2`, `flash_attention_3` or `flash_attention_4`. For packing use `--varlen-attention`. |
+| `--fused-ops {torch,liger}` | `torch` | Select Qwen3.5 RMSNorm and SwiGLU for CUDA CPT/SFT independently of CE. Plan also accepts `auto`. |
+| `--float8 {off,tensorwise,rowwise}` | `off` | Opt in on supported SM90+ NVIDIA GPUs with BF16, compatible torchao and single-GPU or DDP dense CPT. Converts eligible large projections and keeps FP32 master weights. |
+| `--async-checkpoint-mib N` | `0` | Limit extra host snapshot tensors for periodic saves. Oversized saves run synchronously. Plan forwards the flag and excludes writes from timing. |
 | `--batch-size` | `1` per GPU | `--batch-size 2` processes two windows at a time per GPU. |
 | `--packing {off,bucket,bfd}` | Automatic | New runs with only a budget use buckets. Both `bucket` and `bfd` require `--token-budget`. [Grouping rules](variable-length.md) |
 | `--token-budget N` | Unset | Choose each microbatch's example count from decoder-token lengths. Without `bfd`, use padded token-budget batches. |
@@ -150,8 +154,10 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--mtp-max-depth` | `2` | Upper bound of the sampled extra prediction steps; the supported range is 1–3. |
 | `--mtp-depth N` | Unset | Fix the depth instead of sampling. Do not combine with the bounds. |
 | `--mtp-weight` | `0.3` when MTP is on | `--mtp --mtp-weight 0.1` reduces the auxiliary loss weight. |
-| `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | Unset (one device) | Choose replicated DDP, sharded FSDP2, serial MP, or pipelined MP. See [multi-GPU options](../guides/multi-gpu.md). |
-| `--nproc N` | 2 with DDP/FSDP2 | Set local worker count for DDP or FSDP2. MP uses one process with at least two GPUs. Limit the width with `--mp-size N`. |
+| `--parallelism {ddp,fsdp2,mp,mp-pipeline,cp,cp-fsdp2}` | Unset (one device) | Long-context CPT also supports `cp` and `cp-fsdp2`. See [multi-GPU options](../guides/multi-gpu.md). |
+| `--ddp-batched-grad-copy` | Off | Batch gradient copies within reduction buckets in DDP or CP. |
+| `--fsdp-prefetch-depth {0,1,2}` | `0` | Keep PyTorch defaults at 0 or prefetch 1 or 2 layers in dense FSDP2 at additional memory cost. |
+| `--nproc N` | 2 with multiple processes | Set local worker count for DDP, FSDP2 or CP. MP uses one process with at least two GPUs. Limit the width with `--mp-size N`. |
 | `--hf-repo` | `HF_CHECKPOINT_REPO` if set; otherwise no uploads | `--hf-repo OWNER/PRIVATE_MODEL_REPO` enables the final backup and overrides the shell setting. |
 | `--wandb-project PROJECT` | `WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project kai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
 | `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `HF_CHECKPOINT_REPO` or `--hf-repo`. See [timed runs](../guides/time-limits.md). |
@@ -167,10 +173,13 @@ CPT, SFT, QAT and validation score the entire vocabulary. `standard` projects th
 
 `fused` requires CUDA BF16 or FP32, [Liger Kernel](https://github.com/linkedin/Liger-Kernel) with `accum_dtype` support, and Triton. Timed CPT searches estimate workspace using Liger’s default tiles plus input and weight gradients. Measured peaks must satisfy each GPU’s safety margin. Explicit fused estimates with `--no-benchmark` still allow for a full projection. A new training run launched directly with `auto` still uses PyTorch.
 
-Use Doctor to check the actual GPU before choosing a backend. `--check-ce` compares standard and chunked loss, hidden-state gradients and tied-head gradients against the same reference, and probes Liger when it is installed. Pass `--loss-backend fused` to make a Liger failure fatal; an optional installed kernel that fails is reported without rejecting native PyTorch CE.
+Run `./kai verify cpt --focus long-ce --streamed --fused --cut` on a single long sequence. `streamed` uses PyTorch to compute first-order input and head gradients per tile for FP32 or BF16. It avoids rematerializing projections in backward and retains the full weight gradient. `cut` uses [Cut Cross-Entropy](https://github.com/apple-aiml-research/ml-cross-entropy) on compatible SM80+ CUDA GPUs with BF16, FP32 accumulation and gradient filtering disabled. Use `--focus kernels` to check decoder kernels separately. For opt-in FP8, `--focus float8` reports speed and drift relative to BF16. Check validation quality separately.
+
+`doctor --check-ce` compares loss, hidden-state gradients and tied-head gradients. It lists the status of standard, chunked, streamed, fused and cut. Standard, chunked and the explicitly requested backend must pass. Other unavailable kernels are reported separately.
 
 ```sh
 ./kai doctor --check-ce
+./kai doctor --check-ce --loss-backend streamed --mixed-precision off
 ./kai doctor --check-ce --loss-backend fused
 ./kai plan cpt --goal throughput --compare-fused --json
 ```
@@ -209,6 +218,8 @@ On two GPUs, this sweep uses pinned Qwen3.5-0.8B, FP32, serial MP, Adafactor and
 `kai doctor` accepts the same batching flags to validate their combinations before probing GPUs.
 
 ## Training records and resumption
+
+`--async-checkpoint-mib` allows one frozen CPU snapshot to be written in the background. Transfers and FSDP2 collection remain synchronous. Budget host memory separately for the original state, Python objects and page cache. The next save, consumers of the file and shutdown wait for pending work. The `async_checkpoint` section of `summary.json` records staging and wait times, peak staged tensor bytes and synchronous fallbacks. Background write time can overlap training.
 
 - The output directory contains per-update `metrics.jsonl` and final validation results in `summary.json`. Validation rows report supervised tokens, tokens/second, elapsed time, checkpoint time, wall time and overhead; deferred optional work is marked `periodic_deferred` or `best_checkpoint_deferred`. `summary.json` totals validation/checkpoint time and records calibration inputs, deferrals and the best score. For machine-readable console output, use `--log-format json` or `KAI_LOG_FORMAT=json`.
 - With full 2,048-token CPT windows, batch size 1, and 16 accumulated batches, each GPU processes about 32K tokens per update. Check `metrics.jsonl` for the actual counts.
