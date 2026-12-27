@@ -79,8 +79,15 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     overrides = {}
     recipes = {}
     clock = TrialBudget(getattr(args, 'budget_seconds', DEFAULT_SECONDS))
+    reserved = None
     while pending:
         deadline = clock.screen_deadline() if goal == 'throughput' else clock.deadline
+        if shortlist and not overrides and len(reports) >= 2:
+            from .full_update import reserve_before_baselines
+            reserved = reserve_before_baselines(args, profiles, reports, pending, prepared, clock)
+            if reserved:
+                clock.skipped += len(pending) + len(later)
+                break
         if reports and not clock.can_start(deadline):
             clock.skipped += len(pending) + len(later)
             break
@@ -235,6 +242,8 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
         measurement_timeout = max(r['measurement_timeout'] for r in reports)
         comparison.update(measurement_timeout=measurement_timeout, per_layout_timeout=startup_timeout + measurement_timeout)
     if shortlist:
+        if reserved:
+            comparison['reserved_full_update_seconds'] = reserved
         comparison['screening'] = [shortlist.explain(p) for p in estimates]
         comparison['search'] = dict(shortlist.report(), estimated=len(estimates), initial_trials=len(first),
                                     measured=len(reports), completed=sum(r['status'] == 'passed' for r in reports))

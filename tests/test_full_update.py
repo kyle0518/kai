@@ -47,11 +47,62 @@ def test_explicit_global_batch_already_timed(tmp_path, monkeypatch):
     assert 'full_update' not in doc['benchmark']
 
 
-def test_no_partial_promotion_when_budget_is_too_small(tmp_path, monkeypatch):
+def test_no_partial_promotion_when_budget_is_too_small(tmp_path, monkeypatch, capsys):
     doc, calls = plan(tmp_path, monkeypatch, race, '--batch-size', '1', '--budget-seconds', '60', seconds=6)
     assert doc['benchmark']['full_update']['status'] == 'skipped'
     assert all(p['workload']['examples'] == 4 and p['end_by'] <= 160 for p in calls)
     assert doc['trial_global_batch_size'] == 4 and doc['global_batch_size'] == 16
+    assert 'reserved_full_update_seconds' not in doc['benchmark']
+    capsys.readouterr()
+    plan_training.print_report(doc)
+    assert 's needed,' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('budget,reserved', [(67, True), (150, False)])
+def test_single_gpu_control_cannot_spend_the_last_slot_for_a_full_pair(
+        tmp_path, monkeypatch, budget, reserved, capsys):
+    from training.planning import batch_search
+
+    # Model the parallel-first order of the real hardware shortlist. The tiny
+    # fixture has no layer costs, so its equal work estimates are unordered.
+    original = batch_search.screen
+
+    def parallel_first(layouts):
+        first, later = original(layouts)
+        first.sort(key=lambda p: (p.mode not in ('ddp', 'fsdp2'), p.mode != 'ddp'))
+        return first, later
+
+    monkeypatch.setattr(batch_search, 'screen', parallel_first)
+    doc, calls = plan(tmp_path, monkeypatch, race, '--batch-size', '1', '--budget-seconds', str(budget), seconds=6)
+    report = doc['benchmark']
+    assert ('reserved_full_update_seconds' in report) is reserved
+    assert any(p['mode'] == 'single' for p in calls) is not reserved
+    assert report['full_update']['status'] == 'measured'
+    assert report['full_update']['samples'] == (2 if reserved else 3)
+    assert doc['parallelism'] == 'fsdp2' and doc['trial_global_batch_size'] == 16
+    assert report['elapsed_seconds'] <= budget
+    capsys.readouterr()
+    plan_training.print_report(doc)
+    assert ('Deferred screening' in capsys.readouterr().out) is reserved
+
+
+def test_promoted_single_microbatch_reopens_delayed_sync_and_prefetch(tmp_path):
+    from types import SimpleNamespace as NS
+    from training.planning.compile_trials import Finalist
+    from training.planning.full_update import FullUpdate
+
+    args = NS(h2d_prefetch='auto', stage='cpt', max_steps=5, data=tmp_path)
+    layout = NS(mode='fsdp2', mp_pipeline=False, activation_options=(), fsdp_prefetch_slot=0)
+    row = dict(gradient_accumulation=4, tokens_per_second=100., supervised_tokens=30,
+               microbatches_per_step=1, trial_global_batch_size=2)
+    contender = Finalist(args, 0, layout, row, ('0,1', dict(microbatches=1)), reuse_snapshot=False)
+    assert not contender.prefetch and contender.sharding == ['keep']
+    contender.payload.update(microbatches=4, measurement_timeout=60,
+                             workload=dict(examples=8, effective_tokens=120, supervised_tokens=120,
+                                           sequences_per_batch=1., padding_ratio=0.))
+    FullUpdate(args, None, {}).promote(contender)
+    assert contender.prefetch and 'accumulate' in contender.sharding
+    assert contender.tokens == 600
 
 
 @pytest.mark.parametrize('failure', ['oom', 'unmatched', 'timeout'])

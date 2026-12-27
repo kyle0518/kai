@@ -17,11 +17,54 @@ def _cost(row, examples, samples):
     return setup + warmup - step + (samples + 1) * scale * step
 
 
-def _fits(p, count):
-    row = p.row
+def _fits(layout, row, count):
     return (row['global_batch_size'] == count and not row.get('token_budget')
             and row['trial_global_batch_size'] < count
-            and row['batch_size'] * row['gradient_accumulation'] * p.layout.replicas == count)
+            and row['batch_size'] * row['gradient_accumulation'] * layout.replicas == count)
+
+
+def _target(pair):
+    """Return the shared training batch for a close, short-update comparison."""
+    count = pair[0][1]['global_batch_size']
+    if not count or not all(row.get('step_seconds') and _fits(layout, row, count) for layout, row in pair):
+        return
+    # The pipeline fill ratio can reverse a larger screening gap.
+    rates = [row['tokens_per_second'] for _, row in pair]
+    floor = .75 if any(layout.mp_pipeline for layout, _ in pair) else .85
+    if min(rates) >= max(rates) * floor:
+        return count
+
+
+def _seconds(pair, count, samples):
+    return 1.10 * sum(_cost(row, count, samples) for _, row in pair)
+
+
+def reserve_before_baselines(args, profiles, reports, pending, prepared, clock):
+    """Keep a final pair affordable when only single GPU and serial MP remain."""
+    if (getattr(args, 'stage', None) != 'cpt' or getattr(args, 'parallelism', None)
+            or getattr(args, 'compare_fused', False) or getattr(args, 'compare_streamed', False)
+            or len(reports) < 2 or not clock.typical):
+        return
+    if any(p.mp_pipeline or p.mode not in ('single', 'split') for p in pending):
+        return
+    passing = [(p, r) for p, r in zip(profiles, reports, strict=True) if r['status'] == 'passed']
+    passing.sort(key=lambda item: -item[1]['tokens_per_second'])
+    if len(passing) < 2:
+        return
+    best = passing[0]
+    leader = batch_search.placement(best[0])
+    runner = next((item for item in passing if batch_search.placement(item[0]) != leader), None)
+    if runner is None:
+        return
+    pair = best, runner
+    count = _target(pair)
+    if not count or (prepared and len(prepared[0]) < count):
+        return
+    # Defer one more worker only if that would let both full trials finish.
+    cost = _seconds(pair, count, 2)
+    remaining = clock.remaining
+    if cost <= remaining < cost + clock.typical:
+        return cost
 
 
 class FullUpdate:
@@ -34,22 +77,16 @@ class FullUpdate:
     def plan(cls, args, pair, comparison, prepared, clock):
         if len(pair) != 2 or getattr(args, 'stage', None) != 'cpt':
             return
-        count = pair[0].row['global_batch_size']
-        if not count or not all(_fits(p, count) for p in pair):
+        contenders = [(p.layout, p.row) for p in pair]
+        count = _target(contenders)
+        if not count:
             return
-        if not all(p.row.get('step_seconds') for p in pair):
-            return
-        # A different pipeline fill ratio can reverse a larger screening gap.
-        rates = [p.row['tokens_per_second'] for p in pair]
-        floor = .75 if any(p.layout.mp_pipeline for p in pair) else .85
-        if min(rates) < max(rates) * floor:
-            return
-        report = comparison['full_update'] = dict(examples=count, status='skipped')
+        report = comparison['full_update'] = dict(examples=count, status='skipped', available_seconds=clock.remaining)
         if prepared and len(prepared[0]) < count:
             report['reason'] = 'too few training rows'
             return
         for samples in (3, 2):
-            seconds = 1.10 * sum(_cost(p.row, count, samples) for p in pair)
+            seconds = _seconds(contenders, count, samples)
             report['estimated_seconds'] = seconds
             if clock.can_start(clock.deadline, estimate=seconds):
                 break
@@ -83,6 +120,7 @@ class FullUpdate:
                    trial_supervised_tokens=spec['supervised_tokens'], sequences_per_batch=spec['sequences_per_batch'],
                    padding_ratio=spec['padding_ratio'])
         p.tokens = training_tokens(self.args, dict(row, supervised_tokens=spec['supervised_tokens']), p.payload)
+        p.accumulation_options(self.args)
         p.report['estimated_training_tokens'] = p.tokens
 
     def run(self, order, comparison, clock, progress):
@@ -107,7 +145,7 @@ class FullUpdate:
 
     def challenge(self, p, clock, progress):
         count = self.report['examples']
-        if not _fits(p, count) or not p.row.get('step_seconds'):
+        if not _fits(p.layout, p.row, count) or not p.row.get('step_seconds'):
             return
         cost = _cost(p.row, count, self.report['samples'])
         if not clock.can_start(clock.deadline, estimate=cost):

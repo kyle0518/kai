@@ -73,15 +73,11 @@ class Finalist:
         self.liger = (getattr(args, 'fused_ops', None) == 'auto' and base.get('stage') in ('cpt', 'sft')
                       and (base.get('config') or {}).get('model_type') == 'qwen3_5_text'
                       and kernels.installed('liger-kernel'))
-        accumulates = min(base['microbatches'], row['gradient_accumulation']) > 1
-        self.prefetch = getattr(args, 'h2d_prefetch', None) == 'auto' and not layout.mp_pipeline and accumulates
-        self.sharding = []
         self.lookahead = (layout.fsdp_prefetch_slot > 0 and getattr(args, 'fsdp_prefetch_depth', None) is None
                           and 'fsdp_prefetch_depth' in vars(args))
         self.batched_copy = (layout.mode in ('ddp', 'cp') and getattr(args, 'ddp_batched_grad_copy', None) is None
                              and 'ddp_batched_grad_copy' in vars(args))
-        if layout.mode == 'fsdp2' and not getattr(args, 'fsdp_policy', None):
-            self.sharding = [p for p in fsdp2.POLICIES[1:] if accumulates or not fsdp2.delay_sync(p)]
+        self.accumulation_options(args)
         mode = getattr(args, 'compile_mode', 'off')
         self.scopes = ['mlp', 'block'] if mode == 'auto' else [mode] if mode != 'off' else []
         if layout.mode in ('cp', 'cp-fsdp2'):
@@ -92,6 +88,14 @@ class Finalist:
             self.scopes = []
             if mode != 'off':
                 self.report['compile_skip'] = 'supply prepared data or --max-steps to estimate compile payback'
+
+    def accumulation_options(self, args):
+        """Re-evaluate choices when a one-microbatch screen becomes a full update."""
+        accumulates = min(self.payload['microbatches'], self.row['gradient_accumulation']) > 1
+        self.prefetch = getattr(args, 'h2d_prefetch', None) == 'auto' and not self.layout.mp_pipeline and accumulates
+        self.sharding = []
+        if self.layout.mode == 'fsdp2' and not getattr(args, 'fsdp_policy', None):
+            self.sharding = [p for p in fsdp2.POLICIES[1:] if accumulates or not fsdp2.delay_sync(p)]
 
     @property
     def has_variants(self):

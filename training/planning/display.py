@@ -163,13 +163,21 @@ def print_search(benchmark, details):
     if benchmark.get('budget_limited'):
         print('  Time limited | some trials did not run to completion')
     if benchmark.get('sample_limited'):
-        print('  Matched trials use a shorter update. Some large batches cannot be compared.')
+        if benchmark.get('full_update', {}).get('status') == 'measured':
+            print('  Shorter screening updates limited the range of microbatch sizes tested.')
+        else:
+            print('  Matched trials use a shorter update. Some large batches cannot be compared.')
+    if reserve := benchmark.get('reserved_full_update_seconds'):
+        print(f'  Deferred screening to reserve {reserve:.0f}s for both training-size trials')
     if full := benchmark.get('full_update'):
         if full['status'] == 'measured':
             print(f"  Full update | {full['examples']} examples | {full['supervised_tokens']:,} supervised tokens | "
                   f"{full['samples']} timed steps per finalist | shorter trials excluded from ranking")
         else:
-            print(f"  Full update {full['status']} | {full['reason']} | speed projected from shorter trials")
+            reason = full['reason']
+            if full['status'] == 'skipped' and 'estimated_seconds' in full:
+                reason += f" (about {full['estimated_seconds']:.0f}s needed, {full['available_seconds']:.0f}s left)"
+            print(f"  Full update {full['status']} | {reason} | speed projected from shorter trials")
     if reason := benchmark.get('recheck'):
         print('  Eager recheck | ' + reason.replace('_', ' '))
     if benchmark.get('winner_unrechecked'):
