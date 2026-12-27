@@ -43,7 +43,7 @@ The base architectures are Dense and Loop. The options are separate changes: fir
 
 ## LastKV
 
-`--lastkv-chunk-size 256` divides each sample into chunks of 256 decoder input tokens. This changes the model’s access to past tokens. The default is off. Plan only estimates and benchmarks this architecture on request. Specify the same chunk size on resume and transfer from CPT to SFT.
+LastKV is part of the full `--kai` architecture in CPT and SFT planning, verification and training. It uses 256 decoder input tokens per chunk. Use `--lastkv-chunk-size N` to override the size or study LastKV on its own. Omitting all architecture flags keeps the Dense baseline. Use the same chunk size on resume and transfer from CPT to SFT.
 
 KAI implements the [LastKV authors’ reusekv variant](https://zefancai.com/en/blog/lastkv/). Each layer uses its own causal attention within the current chunk. For the previous complete chunk, a learned gate per receiving layer and KV head blends local and final-layer KV, initially in equal proportions. Older chunks use the last layer’s post-RoPE keys and corresponding values directly. Gated DeltaNet keeps its convolution tail and recurrent state per logical visit. Gradients cross chunk boundaries. Packed samples have independent histories and use segmented execution. Leave native VarLen overrides unset.
 

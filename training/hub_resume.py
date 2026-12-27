@@ -74,7 +74,8 @@ def _defaults(path, stage, argv):
         raise ValueError(f'Downloaded checkpoint is not a KAI {stage} checkpoint')
     if sig.get('method') != 'full':
         raise ValueError('Expected a full-parameter KAI checkpoint')
-    check_resume_switches(sig, argv)
+    from .model_preset import resume_flags
+    check_resume_switches(sig, resume_flags(argv) if stage in ('cpt', 'sft') else argv)
     extra = []
 
     def set_if_omitted(flag, value):

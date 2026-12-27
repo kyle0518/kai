@@ -2,11 +2,53 @@
 
 在目標 GPU 執行下列命令。預設把初始化、編譯、暖機、測量和複測合計限制在 300 秒內。程序結束與釋放資源可能再花幾秒。終端直接列出每組結果，選填 `--json 新檔名` 可保存逐步時間。
 
+每個一般 CUDA 程序預設須在啟動後 120 秒內進入暖機。若已進入暖機，啟動至暖機完成可以使用本次可用時間的 70%，最多延長至 240 秒。例如啟動時有 294 秒可用，上限為 205 秒。GDN 專項與編譯專項預設 240 秒。一般 GDN 探測另有較短的獨立上限。手動指定 `--timeout N` 會分別固定啟動含暖機、正式計時的上限，所有階段都受整場預算限制。暖機時會標出執行階段和所選的 CE、運算核心與編譯設定，便於區分第一次編譯和更新本身的成本。
+
 ```bash
 ./.venv/bin/python kai verify
 ```
 
 預設為 CPT、Qwen3.5-0.8B、Adafactor、最長 512、每次更新 4 個混合長度樣本。自動模式會在所選卡都支援時用 BF16，其他情況用 FP32。關閉 TF32。有兩張以上可容納完整副本的 GPU 時會比較單卡與雙卡 DDP。用 `--parallelism single` 限制為單卡，用 `--nproc N` 指定 DDP 卡數並設定 `--examples` 至少為卡數的兩倍。
+
+## 整套設定逐項消融
+
+`--kai` 在 `plan`、`verify`、`train` 的 CPT 和 SFT 入口啟用相同的模型架構。包含 Loop、第二輪 LoRA 與獨立 RMSNorm、S₀、Block AttnRes、ESC、Gated Residual、PLE、MTP 和 LastKV。LastKV 預設每塊 256 個解碼器輸入 token，可用 `--lastkv-chunk-size N` 覆寫。一般消融的每一組都保留這些模組，包含 `all-off`。省略全部架構旗標時沿用原本的 Dense 模型。
+
+在終端看 `Architecture` 和 `LastKV` 可確認實際配置。單卡等長合成樣本跨越區塊時，`combo` 也會在暖機後檢查每層 LastKV 混合閘門的梯度。至少要有三個區塊才會讀到較早的共用歷史。預設 `--kai` 在一般驗證用 1024 token。若需續訓，把原本的區塊大小和其他架構設定一起帶入。
+
+`--focus combo` 量測各項最佳化放在一起時的實際貢獻。先跑 `combined`，再每次只換回一項基準設定。至少開兩項時，最後再測一次全部改回基準的 `all-off`。預設單卡、每個微批一筆、四筆等長合成樣本、chunked CE、隔層重算，關閉編譯。下列命令各自有 300 秒預算。
+
+```bash
+./kai verify cpt --focus combo --optimizer mix --max-length 512 --repeats 3
+./kai verify cpt --kai --focus combo --optimizer mix --max-length 1024 --examples 2 --repeats 3
+```
+
+要重現 Plan 選出的執行方式，帶入相同的模型、架構、精度、CE、重算、分卡和批次參數。下例沿用某次雙卡 Plan 的第 6 層切點，其他模型應代入自己的切點。用 `--examples` 指定一次更新的全域樣本數。以四筆短測時，流水線填充比例可能和正式十六筆更新不同。
+
+```bash
+./kai verify cpt --focus combo --model Qwen/Qwen3.5-0.8B --optimizer mix \
+  --parallelism mp-pipeline --mp-size 2 --mp-cuts 6 --batch-size 1 --examples 4 \
+  --loss-backend standard --activation-checkpointing alternate --max-length 1024 \
+  --repeats 3 --budget-seconds 300
+```
+
+| 功能 | 啟用範例 | 移除後的對照 |
+|---|---|---|
+| `ce` | `--loss-backend streamed`，也可用 chunked、fused、cut | standard CE |
+| `checkpoint` | `--activation-checkpointing alternate`、mixer、mlp、off 或 offload | full 全層重算 |
+| `compile` | `--compile mlp` 或 block | eager |
+| `packing` | `--packing bfd --token-budget 640` | 相同分組，改回補齊。變長核心固定使用 segmented |
+| `h2d` | `--h2d-prefetch on` | 關閉 GPU 輸入預取 |
+| `attention`、`fused-ops` | `--attention-backend flash_attention_2 --fused-ops liger` | 分別換回 SDPA、PyTorch |
+| `pipeline` | `--parallelism mp-pipeline` | 固定 GPU 與切點，改跑串行 MP |
+| `grad-copy` | `--parallelism ddp --ddp-batched-grad-copy` | 一般 DDP |
+| `fsdp-keep`、`fsdp-accumulate`、`fsdp-prefetch` | `--parallelism fsdp2 --fsdp-policy keep-accumulate --fsdp-prefetch-depth 2` | 分別停用權重保留、延後同步、顯式預取 |
+
+時間有限可加 `--ablate checkpoint ce`，按列出的順序只測這兩個移除項，略過額外的整體基準。啟用編譯時另報暖機和估計回本更新數。使用 `--data DIR` 會抽樣實際長度和監督量。權重及 token 仍為合成資料。
+
+- `Speed` 是整套吞吐量除以移除該項的吞吐量後減一。`Peak saved` 是啟用該項節省的最大單卡峰值顯存比例。兩欄正數都表示有利。`overall` 是整套相對全部基準，單項效果不能相加。
+- `Coverage` 列出有效對照數。超時、OOM 與跳過皆無速度結論。數值不符會判定失敗。時間足夠時，針對一組明顯差異反序複測，兩次都加速標為 `CONFIRMED`，兩次都降速標為 `HARMFUL`。
+- `Architecture` 顯示固定的模型架構。預設 Dense，可選 `--loop --loop-lora`、`--s0`、`--esc`、`--block-attnres`、`--gated-residual`、`--ple`、`--mtp`、`--lastkv-chunk-size N` 等訓練開關。架構在整組中保持不變。模型品質需另用訓練和評估確認。
 
 ## 驗證訓練執行方式
 
@@ -20,7 +62,7 @@
 
 `execution` 以單卡完整重算為基準，逐一測試隔層重算、只重算注意力或 GDN（`mixer`）、只重算前饋層（`mlp`）與關閉重算。CUDA 另測預取下一個微批和卸載到 CPU。
 
-`mp` 用相同的分層、初始權重和樣本比較串行與流水線。預設使用可切分的可見卡數，每張卡對應兩個樣本，每個微批兩個樣本。可沿用 Plan 的 `CUDA_VISIBLE_DEVICES`、`--mp-size` 和 `--mp-cuts`。顯存預檢按各卡分到的層計算。此測試使用 Dense 合成模型，無法替代正式模型的端到端驗收。
+`mp` 用相同的分層、初始權重和樣本比較串行與流水線。預設使用可切分的可見卡數，每張卡對應兩個樣本，每個微批兩個樣本。可沿用 Plan 的 `CUDA_VISIBLE_DEVICES`、`--mp-size` 和 `--mp-cuts`。顯存預檢按各卡分到的層計算。此測試預設使用 Dense 合成模型，亦可指定 Loop，仍須另做正式訓練的端到端驗收。
 
 `doctor` 負責環境與核心檢查，`verify` 做跨配置數值對照，`plan` 負責測速與顯存選型。換硬體、精度、套件版本或執行路徑後，重跑受影響的測試即可。
 
@@ -45,21 +87,21 @@
 ## LastKV
 
 ```bash
-./.venv/bin/python kai verify cpt --focus lastkv --model Qwen/Qwen3.5-0.8B \
-  --optimizer mix --max-length 1024 --lastkv-chunk-size 256 --repeats 3 --budget-seconds 300
+./.venv/bin/python kai verify cpt --kai --focus lastkv --model Qwen/Qwen3.5-0.8B \
+  --optimizer mix --max-length 1024 --repeats 3 --budget-seconds 300
 ```
 
 單卡各測一次原架構和 [LastKV](../reference/architecture-lab.zh-TW.md#lastkv)，使用相同的合成序列、全層啟用重算與分塊 CE。每組先暖機一次，再計時三次更新。`--lastkv-chunk-size` 控制歷史區塊，`--chunk-size` 控制 CE 分塊，兩者獨立。請讓 `--max-length - 1` 大於兩個歷史區塊，才能測到更早的共用歷史。
 
 - `First boundary gradients` 會檢查第一個區塊傳往後續區塊的 KV 和 GDN 狀態是否收到梯度，另檢查每層混合閘門。兩種架構的 loss 和梯度可以不同。
-- `LastKV vs dense` 顯示訓練吞吐量和訓練峰值顯存的差異。只有工作量、CE、裝置和 GDN 後端一致且兩組都完成才會比較。
+- `--kai --focus lastkv` 的 `without-lastkv` 對照組只關掉 LastKV，其他模型模組全部保留。若未指定其他架構模組，對照組會標為 `dense`。只有工作量、CE、裝置和 GDN 後端一致且兩組都完成才會比較。
 - `Eval Full Attention KV saved` 單獨量測推論時，最後一個完整區塊邊界上的 KV 儲存量。它不含 GDN、權重和訓練中間張量。若推論沒有完成，請看 `Eval cache unavailable`。
 
-要進一步比較 LastKV 在同一架構下的執行方式，可保留 `--lastkv-chunk-size 256 --max-length 1024`，將焦點改為 `--focus mp` 或 `--focus fsdp2`。要為實際資料選擇執行方式，可用下列命令。
+可用 `--kai --focus fsdp2` 比較分片策略，或 `--kai --focus combo --parallelism mp` 測試串行模型平行。現有流水線無法同時傳遞 ESC、Block AttnRes、PLE 和 MTP 所需的跨層資訊，完整架構會排除 `mp-pipeline`。要為實際資料選擇執行方式，可用下列命令。
 
 ```bash
-./.venv/bin/python kai plan cpt --model Qwen/Qwen3.5-0.8B --data data/cpt \
-  --optimizer mix --max-length 1024 --lastkv-chunk-size 256 --budget-seconds 360
+./.venv/bin/python kai plan cpt --kai --model Qwen/Qwen3.5-0.8B --data data/cpt \
+  --optimizer mix --max-length 1024 --budget-seconds 600
 ```
 
 ## 比較 torch.compile

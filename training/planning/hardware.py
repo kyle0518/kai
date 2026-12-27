@@ -87,10 +87,22 @@ def model_revision(model, requested):
     return commit.lower()
 
 
+def architecture_for(args, depth):
+    from kai_model.architecture_config import architecture_settings
+
+    return architecture_settings(getattr(args, 'architecture', 'dense'), depth=depth,
+                                 block_attnres=getattr(args, 'block_attnres', False),
+                                 s0=getattr(args, 's0', False),
+                                 lastkv_chunk_size=getattr(args, 'lastkv_chunk_size', None),
+                                 esc=getattr(args, 'esc', False), gated_residual=getattr(args, 'gated_residual', False),
+                                 loop_lora=getattr(args, 'loop_lora', False),
+                                 loop_lora_rank=getattr(args, 'loop_lora_rank', None),
+                                 loop_layers=getattr(args, 'loop_layers', None))
+
+
 def model_budget(args, torch):
     from .. import full, optimizer_mix
     from kai_model.architecture import compose_model
-    from kai_model.architecture_config import architecture_settings
 
     revision = model_revision(args.model, args.revision)
     linear_ce = loss_config.resolve(args)
@@ -98,14 +110,7 @@ def model_budget(args, torch):
     _, causal_lm = qwen.text_classes(config.model_type)
     if args.max_length is not None and args.max_length > config.max_position_embeddings:
         raise ValueError(f'--max-length exceeds the model context ({config.max_position_embeddings:,})')
-    settings = architecture_settings(args.architecture, depth=config.num_hidden_layers,
-                                     block_attnres=getattr(args, 'block_attnres', False),
-                                     s0=getattr(args, 's0', False),
-                                     lastkv_chunk_size=getattr(args, 'lastkv_chunk_size', None),
-                                     esc=getattr(args, 'esc', False), gated_residual=getattr(args, 'gated_residual', False),
-                                     loop_lora=getattr(args, 'loop_lora', False),
-                                     loop_lora_rank=getattr(args, 'loop_lora_rank', None),
-                                     loop_layers=getattr(args, 'loop_layers', None))
+    settings = architecture_for(args, config.num_hidden_layers)
     selected_groups = None
     # Meta tensors provide shapes only. Never read safetensors or allocate model weights.
     with torch.device('meta'):

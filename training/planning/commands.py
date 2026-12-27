@@ -3,7 +3,7 @@ from pathlib import Path
 import shlex
 
 from kai_model import loss_config, mtp_config
-from .. import execution, plan_eta
+from .. import execution, model_preset, plan_eta
 from ..arguments import PROCESS_MODES, LAYOUT_PARALLELISMS, default_model_revision
 from ..model_flags import loop_flags
 from .hardware import selected_visibility
@@ -46,13 +46,28 @@ def unused_output(requested, stage):
     raise ValueError(f'No unused training output name near {base}')
 
 
+def model_flags(args):
+    flags = loop_flags(args.architecture, getattr(args, 'loop_layers', None),
+                       loop_lora=getattr(args, 'loop_lora', False),
+                       loop_lora_rank=getattr(args, 'loop_lora_rank', None))
+    for key in ('gated_residual', 'esc', 's0', 'block_attnres'):
+        if getattr(args, key, False):
+            flags.append('--' + key.replace('_', '-'))
+    if size := getattr(args, 'lastkv_chunk_size', None):
+        flags.extend(('--lastkv-chunk-size', str(size)))
+    if getattr(args, 'mtp', False):
+        flags.extend(mtp_config.flags(args))
+    if getattr(args, 'ple', False):
+        flags.append('--ple')
+        if args.ple_groups is not None:
+            flags.extend(('--ple-groups', args.ple_groups))
+    return model_preset.command_flags(args, flags)
+
+
 def command(args, revision, layout, count, original_visibility):
     indices = tuple(g.index for g in layout.cards)
     visible = selected_visibility(indices, count, original_visibility)
-    flags = ['./kai', 'train', args.stage, '--device', 'cuda',
-             *loop_flags(args.architecture, getattr(args, 'loop_layers', None),
-                         loop_lora=getattr(args, 'loop_lora', False),
-                         loop_lora_rank=getattr(args, 'loop_lora_rank', None)),
+    flags = ['./kai', 'train', args.stage, '--device', 'cuda', *model_flags(args),
              '--model', args.model, '--optimizer', args.optimizer,
              '--mixed-precision', layout.mixed_precision, '--tf32', 'on' if layout.tf32 else 'off',
              '--max-length', str(args.max_length),
@@ -92,28 +107,12 @@ def command(args, revision, layout, count, original_visibility):
         flags.append('--warmup')
     elif warmup := getattr(args, 'warmup_steps', None):
         flags.extend(('--warmup-steps', str(warmup)))
-    if getattr(args, 'gated_residual', False):
-        flags.append('--gated-residual')
-    if getattr(args, 'esc', False):
-        flags.append('--esc')
-    if getattr(args, 's0', False):
-        flags.append('--s0')
-    if size := getattr(args, 'lastkv_chunk_size', None):
-        flags.extend(('--lastkv-chunk-size', str(size)))
-    if getattr(args, 'block_attnres', False):
-        flags.append('--block-attnres')
-    if getattr(args, 'mtp', False):
-        flags.extend(mtp_config.flags(args))
     if getattr(args, 'goal', None) == 'throughput' and layout.linear_ce:
         flags.extend(('--loss-backend', layout.linear_ce['backend']))
         if 'chunk_size' in layout.linear_ce:
             flags.extend(('--logit-chunk-size', str(layout.linear_ce['chunk_size'])))
     else:
         flags.extend(loss_config.flags(args))
-    if getattr(args, 'ple', False):
-        flags.append('--ple')
-        if args.ple_groups is not None:
-            flags.extend(('--ple-groups', args.ple_groups))
     if revision and (args.revision or revision != default_model_revision(args.model)):
         flags.extend(('--revision', revision))
     mode = LAYOUT_PARALLELISMS.get((layout.mode, layout.mp_pipeline))

@@ -143,11 +143,14 @@ def run_distributed_worker(request_path, trace_path, *, timeout=300):
     return traces
 
 
-def prepare_fixture(folder, *, cpt=True):
+def prepare_fixture(folder, *, cpt=True, layer_types=None):
     from training import prepare_sft, prepare_stage
 
     folder.mkdir(parents=True, exist_ok=True)
-    tiny_model(folder / 'tiny')
+    if layer_types is None:
+        tiny_model(folder / 'tiny')
+    else:
+        tiny_model(folder / 'tiny', layer_types)
     # Keep the safety-screened SFT fixture while providing a one-token Han answer:
     # its target is then exactly one content token plus EOS, so MTP depth 2 has
     # no auxiliary positions for that sample.

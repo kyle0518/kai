@@ -218,6 +218,17 @@ def print_tuning(benchmark, details):
                       f"estimated net saving {row['net_seconds_saved']:+.1f}s")
 
 
+def architecture_label(settings):
+    from kai_model.architecture_config import public_architecture
+
+    name = public_architecture(settings.get('architecture', 'dense'))
+    features = [label for key, label in (
+        ('loop_lora', 'Loop LoRA'), ('s0', 'S0'), ('block_attnres', 'Block AttnRes'),
+        ('esc', 'ESC'), ('gated_residual', 'Gated Residual'), ('ple', 'PLE'), ('mtp', 'MTP'),
+        ('lastkv', 'LastKV')) if settings.get(key)]
+    return ' + '.join([name.capitalize(), *features]) if features or name == 'loop' else 'Dense (no KAI architecture extensions)'
+
+
 def print_report(result, *, details=False, default_data=False):
     mode = result['recommendation']
     gpus = {g['index']: g for g in result['gpus']}
@@ -227,6 +238,7 @@ def print_report(result, *, details=False, default_data=False):
         label = MODES[mode] + (' with pipeline' if result.get('mp_pipeline') else '')
         print(f'\n{label}: {gib(result["spare_bytes"])} spare on the tightest GPU '
               'after the estimated peak and safety margin.')
+        print('Architecture | ' + architecture_label(result))
         if result.get('mp_size'):
             print(f"MP | {result['mp_size']} GPUs {result['selected_gpus']} | layer cuts {result['mp_cuts']}")
         if result.get('fsdp_policy'):

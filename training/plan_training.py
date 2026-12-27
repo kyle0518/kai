@@ -783,6 +783,8 @@ def main(argv=None):
     from kai_model.architecture_config import add_residual_options
     from .model_flags import add_lastkv_option, check_lastkv
 
+    from . import model_preset
+    model_preset.add_option(parser)
     add_lastkv_option(parser)
     add_residual_options(parser)
     ple_config.add_options(parser)
