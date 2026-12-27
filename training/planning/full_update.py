@@ -39,14 +39,21 @@ def _seconds(pair, count, samples):
     return 1.10 * sum(_cost(row, count, samples) for _, row in pair)
 
 
-def reserve_before_baselines(args, profiles, reports, pending, prepared, clock):
-    """Keep a final pair affordable when only single GPU and serial MP remain."""
+def reserve_for_finalists(args, profiles, reports, pending, prepared, clock):
+    """Defer optional controls or further batch expansion to afford both full trials."""
     if (getattr(args, 'stage', None) != 'cpt' or getattr(args, 'parallelism', None)
             or getattr(args, 'compare_fused', False) or getattr(args, 'compare_streamed', False)
             or len(reports) < 2 or not clock.typical):
         return
-    if any(p.mp_pipeline or p.mode not in ('single', 'split') for p in pending):
-        return
+    seen = {batch_search.placement(p) for p in profiles}
+    for p in pending:
+        if p.mode in ('single', 'split') and not p.mp_pipeline:
+            continue
+        # Keep each new parallel strategy, its batch-one CE alternatives
+        # (including OOM retries) and any change of packing policy in the race.
+        if (batch_search.placement(p) not in seen or not p.batches
+                or p.batches.budget or p.batches.size <= 1):
+            return
     passing = [(p, r) for p, r in zip(profiles, reports, strict=True) if r['status'] == 'passed']
     passing.sort(key=lambda item: -item[1]['tokens_per_second'])
     if len(passing) < 2:

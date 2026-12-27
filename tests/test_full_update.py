@@ -86,6 +86,32 @@ def test_single_gpu_control_cannot_spend_the_last_slot_for_a_full_pair(
     assert ('Deferred screening' in capsys.readouterr().out) is reserved
 
 
+def test_only_secondary_batch_sweeps_can_yield_the_last_full_pair_slot():
+    from dataclasses import replace
+    from types import SimpleNamespace as NS
+    from training.planning.batch_search import Batches
+    from training.planning.full_update import reserve_for_finalists
+
+    args = NS(stage='cpt')
+    clock = NS(typical=45., remaining=340.)
+    fsdp = plan_training.Layout('fsdp2', (0, 1), (), batches=Batches(1))
+    pipeline = replace(fsdp, mode='split', mp_pipeline=True)
+    rows = [dict(status='passed', batch_size=1, gradient_accumulation=n, global_batch_size=16,
+                 trial_global_batch_size=4, tokens_per_second=409.2, worker_seconds=45.,
+                 step_seconds=[10., 10.], warmup_seconds=10.) for n in (8, 16)]
+
+    def reserve(*pending):
+        return reserve_for_finalists(args, [fsdp, pipeline], rows, pending, None, clock)
+
+    bigger = replace(fsdp, batches=Batches(2))
+    assert reserve(bigger, replace(pipeline, batches=Batches(2))) == pytest.approx(297.)
+    assert reserve(bigger, replace(bigger, mode='ddp')) is None
+    assert reserve(bigger, replace(fsdp, linear_ce=dict(backend='chunked', chunk_size=64))) is None
+    assert reserve(replace(bigger, batches=Batches(2, 'bfd', 4096))) is None
+    args.compare_streamed = True
+    assert reserve(bigger) is None
+
+
 def test_promoted_single_microbatch_reopens_delayed_sync_and_prefetch(tmp_path):
     from types import SimpleNamespace as NS
     from training.planning.compile_trials import Finalist
