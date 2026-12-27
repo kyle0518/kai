@@ -97,7 +97,11 @@ def test_auto_gdn_requires_measured_win_or_falls_back(tmp_path, monkeypatch, spe
     assert '--packing bfd --token-budget 63' in doc['recommended_usage']
     assert 'global_batch_size' not in doc
     assert doc['batching']['gradient_accumulation'] == doc['gradient_accumulation']
-    assert {r['batching'] for r in doc['benchmark']['runs']} == {'fixed/1', 'fixed/2', 'bucket', 'bfd'}
+    measured = {r['batching'] for r in doc['benchmark']['runs']}
+    assert {'fixed/1', 'fixed/2', 'bucket', 'bfd'} <= measured
+    assert any(r['batch_size'] > 2 for r in doc['benchmark']['runs'])
+    assert measured < {r['batching'] for r in doc['ce_candidates']}
+    assert doc['benchmark']['search']['pruned']
     assert doc['benchmark']['sample']['examples'] == 16
     assert doc['batching_metrics']['sequences_per_batch'] > 1
 

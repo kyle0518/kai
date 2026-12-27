@@ -40,7 +40,7 @@ def context(torch, payload, hw, warmup, samples):
     policy = payload.get('linear_ce') or dict(backend='standard')
     flags = {k: v for k, v in payload.items() if k not in
              ('benchmark_cache', 'free_bytes', 'estimated_bytes', 'measurement_timeout', 'startup_timeout',
-              'snapshot_path', 'reuse_snapshot')}
+              'snapshot_path', 'reuse_snapshot', 'end_by', 'probe_seconds')}
     selected = hw.get('varlen', {})
     return dict(
         hardware=dict(gpu_name=props[0].name, architecture=f'sm{props[0].major}{props[0].minor}',

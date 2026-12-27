@@ -122,38 +122,38 @@ def best_runs(rows):
     return best
 
 
-def select_trial(profiles, reports, choose):
-    """Apply the existing layout tie break only after selecting each mode's fastest CE."""
-    passing = [(layout, report) for layout, report in zip(profiles, reports, strict=True)
-               if report['status'] == 'passed']
+def score(row):
+    """Prefer useful training time including measured compile warm-up, when known."""
+    return row.get('amortized_tokens_per_second', row['tokens_per_second'])
+
+
+def select_trial(profiles, reports):
+    """Rank completed measurements. Never substitute a placement preference for a timing."""
+    passing = []
+    for layout, row in zip(profiles, reports, strict=True):
+        row.pop('selected', None)
+        if row['status'] == 'passed':
+            passing.append((layout, row))
     if not passing:
         return None, 'failed'
-    passing.sort(key=lambda pair: -pair[1]['tokens_per_second'])
-    fastest, top = passing[0]
-    close = {}
-    for layout, row in passing:
-        if row['tokens_per_second'] < 0.95 * top['tokens_per_second']:
-            break
-        close.setdefault((layout.mode, layout.mp_pipeline), layout)
-    winner = fastest
+    passing.sort(key=lambda pair: -score(pair[1]))
+    winner, selected = passing[0]
+    threshold = .95 * score(selected)
     decision = 'only_completed' if len(passing) == 1 else 'faster'
-    if len(close) > 1:
-        winner = close.get(('ddp', False)) or choose(close.values(), 'fit')
+    if len(passing) > 1 and score(passing[1][1]) >= threshold:
         decision = 'near_tie'
-    # A small apparent gain is insufficient evidence to pin a required
-    # native kernel. Only simplify an otherwise identical measured setup.
-    selected = next(row for layout, row in passing if layout is winner)
 
+    # A marginal gain does not justify pinning a required native kernel.
+    # Only simplify an otherwise identical measured setup.
     def native(row):
         return {kind for kind, value in (row.get('varlen') or {}).items() if value['backend'] == 'native'}
 
     for layout, row in passing:
-        if row['tokens_per_second'] < .95 * top['tokens_per_second']:
+        if score(row) < threshold:
             break
-        if layout == winner and native(row) < native(selected):
+        if (layout == winner and native(row) < native(selected)
+                and all(row.get(k, default) == selected.get(k, default)
+                        for k, default in [('compile_mode', 'off'), ('h2d_prefetch', 'off')])):
             winner, selected, decision = layout, row, 'near_tie'
-    for layout, row in passing:
-        if layout is winner:
-            row['selected'] = True
-            break
+    selected['selected'] = True
     return winner, decision

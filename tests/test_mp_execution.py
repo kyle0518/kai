@@ -129,7 +129,10 @@ def test_plan_pins_measured_mp_cuts_without_verification(monkeypatch, tmp_path):
     args = ['plan', 'cpt', '--json', '--goal', 'throughput', '--loss-backend', 'standard',
             '--max-length', '64', '--optimizer', 'adafactor', '--data', str(tmp_path)]
     result = cli.main(args)
-    assert set(trials) == {(n, p) for n in range(2, 5) for p in (True, False)}
+    estimated = {(len(r['gpus']), r['mp_pipeline']) for r in result['ce_candidates'] if r['mode'] == 'split'}
+    assert estimated == {(n, p) for n in range(2, 5) for p in (True, False)}
+    assert (3, True) in trials and set(trials) < estimated
+    assert all(pipeline for _, pipeline in trials)  # single already fits
     assert result['parallelism'] == 'mp-pipeline'
     assert result['mp_size'] == 3
     cuts = ','.join(map(str, result['mp_cuts']))

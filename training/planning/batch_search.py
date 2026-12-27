@@ -26,28 +26,40 @@ class Batches:
         return self.packing if self.budget else f'fixed/{self.size}'
 
 
+def batch_sizes(total, available):
+    """Legal divisors, including non-power-of-two boundaries."""
+    from math import isqrt
+
+    limit = min(total, available)
+    divisors = set()
+    for n in range(1, min(isqrt(total), limit) + 1):
+        if total % n == 0:
+            divisors.add(n)
+            if total // n <= limit:
+                divisors.add(total // n)
+    return sorted(divisors)
+
+
 def strategies(args, length, revision):
-    """Only vary unspecified settings, and only when real lengths are available."""
+    """Only vary settings the user left open. Packing needs real lengths."""
     if (args.goal != 'throughput' or args.no_benchmark or args.packing is not None
-            or args.global_batch_size or args.mp_pipeline or args.parallelism == 'mp-pipeline'
             or (args.token_budget is None and (args.gradient_accumulation or args._fixed_batch
-                or args.token_budget_scope or args.packing_shuffle is not None))
-            or not plan_eta.has_training_file(args)):
+                or args.token_budget_scope or args.packing_shuffle is not None))):
         return ()
-    try:
-        lengths, _ = batching_lengths(args, revision, max_length=length)
-    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError):
-        return ()
-    if not lengths:
-        return ()
+    lengths = None
+    if plan_eta.has_training_file(args):
+        try:
+            lengths, _ = batching_lengths(args, revision, max_length=length)
+        except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+            pass
     result = []
     if args.token_budget is None:
-        result.append(Batches(1))
-        if args._global_units % 2 == 0 and len(lengths) >= 2:
-            result.append(Batches(2))
-    # Keep automatic packing within the original single-row token envelope.
-    budget = args.token_budget or length - 1
-    if args.token_budget is not None or (len(lengths) > 1 and min(lengths) != max(lengths)):
+        limit = len(lengths) if lengths else args._global_units
+        result.extend(Batches(n) for n in batch_sizes(args._global_units, limit))
+    # A fixed example count cannot be reproduced by variable-size token bins.
+    variable = not (args.global_batch_size or args.mp_pipeline or args.parallelism == 'mp-pipeline')
+    if variable and lengths and (args.token_budget is not None or min(lengths) != max(lengths)):
+        budget = args.token_budget or length - 1
         result.append(Batches(args.batch_size, 'bucket', budget))
         result.append(Batches(args.batch_size, 'bfd', budget))
     return tuple(result) if len(result) > 1 else ()
@@ -77,9 +89,15 @@ def sample(prepared, count, seed):
 
 
 def matched_rows(args, profiles, prepared, trial_units, minimum):
-    if prepared is None or args.goal != 'throughput' or not prepared[0]:
+    if args.goal != 'throughput':
         return None
-    if not any(p.batches for p in profiles) and not getattr(args, 'token_budget', None):
+    searching = any(p.batches for p in profiles)
+    if not prepared or not prepared[0]:
+        if not searching:
+            return None
+        from .workload import synthetic_lengths
+        return synthetic_lengths(args, args._global_units)
+    if not searching and not getattr(args, 'token_budget', None):
         return None
     units = trial_units or (getattr(args, 'gradient_accumulation', None) or minimum) * max(
         layout.replicas for layout in profiles)
@@ -91,71 +109,141 @@ def matched_rows(args, profiles, prepared, trial_units, minimum):
         rows = round(units * budget * len(lengths) / (sum(lengths) - len(lengths)))
         count = max(units, rows)
     else:
-        # Include at least two fixed/2 microbatches for the normal short trial.
+        # Never time a large microbatch using a smaller partial batch. One
+        # common sample also fixes the number of supervised tokens per trial.
         lengths = prepared[0]
         mean = (sum(lengths) - len(lengths)) / len(lengths)
-        count = min(args._global_units, units * max(2, round((args.max_length - 1) / mean)))
+        largest = max(p.batches.size * p.replicas * (2 if p.mp_pipeline else 1) for p in profiles)
+        count = min(args._global_units, max(largest, units * max(2, round((args.max_length - 1) / mean))))
     return sample(prepared, count, getattr(args, 'seed', 42))
+
+
+class TrialSample:
+    """Calibrate the common sample once, before comparing any two recipes."""
+    def __init__(self, args, rows, units):
+        self.full = self.rows = rows
+        self.seed = getattr(args, 'seed', 42)
+        self.pending = False
+        if not rows or not units or getattr(args, 'global_batch_size', None) or getattr(args, 'token_budget', None):
+            return
+        # Begin with at least two microbatches per rank. A short sequence
+        # can already fill the entire update at this point.
+        mean = sum(rows[0]) / len(rows[0]) - 1
+        start = units * max(1, int(2048 / (units * mean)))
+        if start < len(rows[0]):
+            self.rows = sample(rows, start, self.seed)
+            self.pending = True
+
+    def expand(self, row, remaining, placements):
+        if not self.pending:
+            return False
+        self.pending = False
+        if not row.get('step_seconds') or row['status'] != 'passed':
+            return False
+        from statistics import median
+
+        steps = median(row['step_seconds']) * (len(row['step_seconds']) + 1)
+        setup = max(0., row['worker_seconds'] - steps - row.get('initialization_seconds', 0.))
+        # Aim to fit the distinct placements, two challengers per leader
+        # and a reverse pair. Keep the pilot if a larger workload is too slow.
+        allowance = remaining / (placements + 6)
+        maximum = len(self.full[0])
+        start = count = len(self.rows[0])
+        while count < maximum:
+            larger = min(maximum, count * 2)
+            if setup + steps * larger / start > allowance:
+                break
+            count = larger
+        if count == start:
+            return False
+        self.rows = self.full if count == maximum else sample(self.full, count, self.seed)
+        return True
 
 
 def placement(layout):
     return layout.mode, layout.mp_pipeline, len(layout.cards) if layout.mode == 'split' else layout.replicas
 
 
+def interleave(profiles, group):
+    """Give each strategy a first trial before expanding the expensive ones."""
+    from itertools import zip_longest
+
+    queues = {}
+    for layout in profiles:
+        queues.setdefault(group(layout), []).append(layout)
+    return [layout for wave in zip_longest(*queues.values()) for layout in wave if layout is not None]
+
+
 def screen(profiles):
-    """One fitting size per CE family and placement for the baseline."""
+    """Screen one fitting size per CE family. Leave room for larger batches."""
     if not any(p.batches for p in profiles):
-        if len(profiles) <= 24:
-            return profiles, []
-        # Keep every viable device count. For a large search, time only
-        # the largest fitting chunk at each placement alongside other CE families.
-        families = {}
-        for layout in profiles:
-            key = placement(layout), (layout.linear_ce or {}).get('backend')
-            families.setdefault(key, layout)
-        return list(families.values()), []
+        return interleave(profiles, placement), []
     first, later, seen = [], [], set()
     baseline = 'fixed/1' if any(p.batches.label == 'fixed/1' for p in profiles) else 'bucket'
     for layout in profiles:
-        policy = (layout.linear_ce or {}).get('backend')
-        key = placement(layout), policy
-        if layout.batches.label == baseline:
-            # CE candidates arrive from largest to smallest chunk size.
-            if key not in seen:
-                first.append(layout)
-                seen.add(key)
+        key = placement(layout), (layout.linear_ce or {}).get('backend') == 'fused'
+        if layout.batches.label == baseline and key not in seen:
+            first.append(layout)
+            seen.add(key)
         else:
             later.append(layout)
-    return (first, later) if first else (later, [])
+    if not first:
+        return interleave(later, placement), []
+    return interleave(first, lambda p: (p.mode, p.mp_pipeline)), later
 
 
 def finalists(later, profiles, reports, prepared):
-    """Challenge up to two leading placements using each one's measured CE."""
+    """Explore each placement's capacity, then refine the two leaders."""
     winners = {}
-    for layout, row in sorted(zip(profiles, reports), key=lambda x: -x[1].get('tokens_per_second', 0)):
-        if row['status'] == 'passed' and not layout.mp_pipeline:
+    rates = {}
+    for layout, row in sorted(zip(profiles, reports, strict=True), key=lambda x: -x[1].get('tokens_per_second', 0)):
+        if row['status'] == 'passed':
             winners.setdefault(placement(layout), layout.linear_ce)
+            rates.setdefault(placement(layout), row['tokens_per_second'])
     available = dict.fromkeys(placement(layout) for layout in later)
-    leaders = list(dict.fromkeys([*winners, *available]))[:2]
-    choices = {}
-    # Avoid compiling packed kernels for a sample that cannot contain
-    # even one multi-sequence microbatch. Keep a rescue trial if the
-    # baseline failed or only the packed layout fits.
+    leaders = [key for key in dict.fromkeys([*winners, *available]) if key in available][:2]
     lengths = sorted(n - 1 for n in prepared[0])
+    groups = {}
     for layout in later:
         key = placement(layout)
-        if key not in leaders:
-            continue
         batches = layout.batches
-        if key in winners and batches.budget:
+        if batches.budget and key in winners:
+            # Skip kernels that cannot combine even two rows in this sample.
             if len(lengths) < 2 or lengths[0] + lengths[1] > batches.budget:
                 continue
             if batches.packing == 'bucket' and not any(
                     2 * high <= batches.budget and 2 * low >= high
                     for low, high in zip(lengths, lengths[1:])):
                 continue
-        group = key, batches
-        current = choices.get(group)
-        if current is None or layout.linear_ce == winners.get(key):
-            choices[group] = layout
-    return list(choices.values())
+        if not batches.budget and len(lengths) < batches.size * layout.replicas * (2 if layout.mp_pipeline else 1):
+            continue
+        groups.setdefault(key, {}).setdefault(batches, []).append(layout)
+
+    def preferred(options, key):
+        winner = winners.get(key)
+        # Chunk sizes arrive largest first. Prefer the measured CE, then
+        # its largest fitting chunk, then a different fitting backend.
+        return min(options, key=lambda p: (p.linear_ce != winner,
+                    (p.linear_ce or {}).get('backend') != (winner or {}).get('backend')))
+
+    result = []
+    for key in dict.fromkeys([*leaders, *groups]):
+        options = groups.get(key, {})
+        if not options:
+            continue
+        fixed = sorted((b for b in options if not b.budget), key=lambda b: -b.size)
+        packed = [b for b in options if b.budget]
+        # Probe a high-capacity configuration even if batch 1 lost. E.g.
+        # sharding can leave room for a larger batch than replication.
+        order = fixed[:1] + packed + fixed[1:]
+        if key not in leaders:
+            # Give a slower placement one more chance only if it might
+            # gain enough from a larger microbatch or reduced padding.
+            if key in rates and rates[key] < .75 * max(rates.values()):
+                if not packed:
+                    continue
+                order = [next((b for b in packed if b.packing == 'bfd'), packed[0])]
+            else:
+                order = order[:1]
+        result.extend(preferred(options[b], key) for b in order)
+    return interleave(result, placement)

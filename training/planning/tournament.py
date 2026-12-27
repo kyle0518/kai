@@ -1,0 +1,104 @@
+"""Shortlist distinct placements, recheck in reverse order and tune them fairly."""
+from time import perf_counter
+
+from .. import plan_search
+from .batch_search import placement
+from .compile_trials import Finalist
+from .timing import compare_speed
+
+
+def _shortlist(profiles, rows):
+    passing = sorted((i for i, row in enumerate(rows) if row['status'] == 'passed'),
+                     key=lambda i: -rows[i]['tokens_per_second'])
+    if not passing:
+        return []
+    first = next(i for i in passing if rows[i].get('selected'))
+    # Give another strategy a chance to overtake. On a single placement
+    # compare distinct batch / CE choices, never a redundant backend tie.
+    alternatives = [i for i in passing if profiles[i] != profiles[first]
+                    and (rows[i]['tokens_per_second'] >= .6 * rows[first]['tokens_per_second']
+                         or rows[first].get('cache') == 'hit')]
+    different = [i for i in alternatives if placement(profiles[i]) != placement(profiles[first])]
+    return [first, *(different or alternatives)[:1]]
+
+
+def _diagnosis(pair):
+    if len(pair) < 2:
+        return 'single_finalist'
+    a, b = pair
+    if not a.control or not b.control:
+        return 'incomplete'
+    if any(a.control[k] != b.control[k] for k in ('effective_tokens', 'supervised_tokens')):
+        return 'unequal_work'
+    if any(p.row.get('cache') == 'hit' for p in pair):
+        return 'fresh_after_cache'
+    if a.control['tokens_per_second'] < b.control['tokens_per_second']:
+        return 'order_reversed'
+    return compare_speed(b.control, a.control)['verdict'].lower()
+
+
+def _tune(pair, clock, progress):
+    # Interleave inexpensive changes on both finalists before allowing a
+    # compiler to consume the remaining budget. Each iterator sees its own
+    # latest best settings when it advances to a new dimension.
+    active = [(p, p.variants()) for p in pair if p.control]
+    pending = [(p, it, next(it, None)) for p, it in active]
+    while pending:
+        pending = [(p, it, s) for p, it, s in pending if s is not None]
+        if not pending:
+            break
+        eager = any(s['compile_mode'] == 'off' for _, _, s in pending)
+        again = []
+        for j, (p, it, settings) in enumerate(pending):
+            if eager and settings['compile_mode'] != 'off':
+                again.append((p, it, settings))
+                continue
+            # Reserve a fair turn for the next compiler. A slow cold start
+            # cannot claim both finalists' entire remaining allowance.
+            deadline = clock.deadline if eager else perf_counter() + clock.remaining / (len(pending) - j)
+            p.attempt(settings, clock, progress, deadline)
+            again.append((p, it, next(it, None)))
+        pending = again
+
+
+def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot):
+    rows = comparison['runs']
+    indices = _shortlist(profiles, rows)
+    pair = [Finalist(args, i, profiles[i], rows[i], recipes[id(profiles[i])], reuse_snapshot=reuse_snapshot)
+            for i in indices]
+    if len(pair) == 1 and not pair[0].has_variants and pair[0].row.get('cache') != 'hit':
+        comparison['recheck'] = 'single_finalist'
+        return plan_search.select_trial(profiles, rows)
+    order = sorted(pair, key=lambda p: -p.index)
+    comparison['recheck_order'] = [p.index for p in order]
+    comparison['finalists'] = [p.report for p in pair]
+    for p in order:
+        p.repeat(clock, progress, clock.deadline)
+    comparison['recheck'] = _diagnosis(pair)
+    # A noisy initial leader can fall behind a third result. Give that
+    # challenger one fresh run before spending time on optional variants.
+    for p in pair:
+        p.commit()
+    best = max((plan_search.score(p.row) for p in pair if p.row['status'] == 'passed'), default=0.)
+    third = max((i for i, r in enumerate(rows)
+                 if i not in indices and r['status'] == 'passed' and plan_search.score(r) > best),
+                key=lambda i: plan_search.score(rows[i]), default=None)
+    if third is not None:
+        challenger = Finalist(args, third, profiles[third], rows[third], recipes[id(profiles[third])],
+                              reuse_snapshot=reuse_snapshot)
+        comparison['finalists'].append(challenger.report)
+        challenger.repeat(clock, progress, clock.deadline)
+        challenger.commit()
+        pair.append(challenger)
+    active = sorted((p for p in pair if p.control), key=lambda p: -plan_search.score(p.row))
+    _tune(active[:2], clock, progress)
+    for p in active[:2]:
+        if p.best:
+            profiles[p.index] = p.commit()
+    winner, decision = plan_search.select_trial(profiles, rows)
+    chosen = next((p for p in pair if p.row.get('selected')), None)
+    if chosen:
+        comparison['compilation'] = chosen.report
+    if winner and not (chosen and chosen.control):
+        comparison['winner_unrechecked'] = True
+    return winner, decision

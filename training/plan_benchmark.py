@@ -242,6 +242,7 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
                 if name:
                     message += f' Last reported stage: {name}.'
                 return None, dict(failed_trial('timeout', message, output),
+                                  budget_exhausted=not cold and deadline == end_by,
                                   timeout_phase='gdn_probe' if cold else 'measurement' if measuring else 'startup',
                                   last_stage=name)
             progress(now)
@@ -387,6 +388,16 @@ def random_model(config, dtype, attention_backend):
     return model
 
 
+def memory_snapshot(cuda, devices, group, device):
+    """Collect whole-layout VRAM counters outside the timed update."""
+    def gather(values):
+        return group.numbers(values[0], device) if group else values
+
+    return dict(peak_bytes=gather([cuda.max_memory_allocated(d) for d in devices]),
+                reserved_peak_bytes=gather([cuda.max_memory_reserved(d) for d in devices]),
+                available_bytes=gather([cuda.mem_get_info(d)[0] + cuda.memory_reserved(d) for d in devices]))
+
+
 def train_trial(payload, *, phase=lambda _name, **_state: None):
     started = perf_counter()
     phase('Importing training packages')
@@ -442,7 +453,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             from .verify_weights import initialize
             loading = perf_counter()
             model, checks['snapshot_status'] = initialize(
-                torch, lambda: random_model(config, dtype, attention_backend), payload, phase)
+                torch, lambda: random_model(config, dtype, attention_backend), payload, phase, rank=rank)
             checks['initialization_seconds'] = perf_counter() - loading
         else:
             phase('Initializing synthetic weights on CPU')
@@ -467,6 +478,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     args.require_gdn_kernels = payload.get('require_gdn_kernels', False)
     args.optimizer_mix = payload.get('optimizer_mix')
     args.linear_ce = payload.get('linear_ce')
+    args.fsdp_policy = payload.get('fsdp_policy')
     args.mp_size = payload.get('mp_size')
     args.mp_cuts = payload.get('mp_cuts')
     args.activation_checkpointing = payload.get('activation_checkpointing', 'full')
@@ -574,6 +586,12 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             else:
                 for local_device in local_devices:
                     torch.cuda.synchronize(local_device)
+            if step == WARMUP and device.type == 'cuda':
+                if payload.get('startup_peak') or payload.get('verify'):
+                    startup = memory_snapshot(torch.cuda, local_devices, group, device)
+                    checks.update({'startup_' + key: value for key, value in startup.items()})
+                for local_device in local_devices:
+                    torch.cuda.reset_peak_memory_stats(local_device)
             if step == WARMUP and payload.get('benchmark_cache') and spec and 'compile' not in hw:
                 if not rank:
                     handle, hit, cache_status = trial_cache.lookup(torch, payload, hw, WARMUP, SAMPLES)
@@ -583,12 +601,6 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 graphs = hw['compile'].get('graphs', 0)
                 if not (group.all_finite(graphs > 0, device) if group else graphs):
                     raise RuntimeError('torch.compile did not compile any training graphs on at least one rank')
-            if step == WARMUP and device.type == 'cuda':
-                if payload.get('startup_peak') or payload.get('verify'):
-                    startup = [torch.cuda.max_memory_allocated(d) for d in local_devices]
-                    checks['startup_peak_bytes'] = group.numbers(startup[0], device) if group else startup
-                for local_device in local_devices:
-                    torch.cuda.reset_peak_memory_stats(local_device)
             if step >= WARMUP:
                 phase('Measuring', completed=step, timing=step == WARMUP)
             start = perf_counter()
@@ -600,7 +612,12 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                                       parallel=parallel, mtp_depth=depth)
             if not step and payload.get('verify'):
                 from .verify import sample_gradients
-                checks.update(first_loss=loss, first_grad_norm=norm, gradients=sample_gradients(model))
+                if is_fsdp:
+                    from .verify_fsdp import collect_gradients
+                    gradients = collect_gradients(sample_gradients(model, allow_empty=True), group, device)
+                else:
+                    gradients = sample_gradients(model)
+                checks.update(first_loss=loss, first_grad_norm=norm, gradients=gradients)
             if group:
                 torch.cuda.synchronize(device)
                 elapsed = max(group.numbers(round((perf_counter() - start) * 1e6), device)) / 1e6
@@ -625,9 +642,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 raise RuntimeError('Offload did not move any activation checkpoints')
         peaks = []
         if device.type == 'cuda':
-            peaks = [torch.cuda.max_memory_allocated(d) for d in local_devices]
-            if group:
-                peaks = group.numbers(peaks[0], device)
+            memory = memory_snapshot(torch.cuda, local_devices, group, device)
+            peaks = memory.pop('peak_bytes')
+            checks.update(memory)
         if group is None or group.rank == 0:
             if payload.get('verify') and sys.platform == 'linux':
                 import resource

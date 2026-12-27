@@ -13,7 +13,10 @@
 ```bash
 ./.venv/bin/python kai verify --focus execution --optimizer mix
 ./.venv/bin/python kai verify --focus mp --optimizer mix
+./.venv/bin/python kai verify cpt --focus fsdp2 --optimizer mix --nproc 2
 ```
+
+`fsdp2` 預設選剩餘顯存最多的兩張 CUDA 卡，亦可指定 `--nproc N`。每卡至少四筆樣本，固定分片、輸入和 CE。以 `full` 為基準，依序比較 `keep`、`accumulate` 和 `keep-accumulate`，檢查 loss、全域梯度範數和各 rank 的梯度抽樣。若有明顯加速且預算足夠，反向再測一次。只支援 BF16 或 FP32。
 
 `execution` 以單卡完整重算為基準，逐一測試隔層重算、停用解碼層重算、預取下一個微批和卸載到 CPU。CPU 測試只涵蓋前三種重算設定。
 
@@ -34,7 +37,7 @@
 
 先看數值檢查與編譯圖數。若零張圖或計時中又產生新圖，該次測量失敗。暖機包含第一個完整更新。額外暖機時間除以每步省下的時間即為估計回本步數，編譯快取可能縮短後續暖機。Linux 顯示訓練程序的峰值 RSS，包含模型載入，不含子程序。GPU 顯存分開報告啟動與穩態的 PyTorch 峰值配置量。用 `--data DIR` 可取準備好的資料長度，權重和 token 仍是合成的。
 
-`kai plan cpt --goal throughput --optimizer mix --data DIR` 只對已選出的配置做額外比較。未編譯對照組、重算、預取與編譯候選共用一份額外時間預算，等於一次配置的啟動加測量上限。每組重新測三步，沿用相同的 CE、分組、多卡和變長核心，忽略舊測速快取。以預計監督 token 數估算節省的秒數，另扣暖機差額。一般訓練 ETA 仍只列穩態更新時間。沒有訓練量估計時，手動指定範圍可以測速，推薦指令會維持關閉。
+`kai plan cpt --optimizer mix --data DIR` 先估算再短測，對決選配置反向複測，再比較重算、FSDP2 通訊、預取與編譯。這些程序共用 `--budget-seconds`，預設 600 秒。決選每組計時三步，固定 CE、分組、多卡與變長核心，忽略舊測速快取。沒有訓練量估計時會略過編譯，提供資料或 `--max-steps` 可估算暖機回本時間。一般訓練 ETA 列穩態更新時間。
 
 ## 依問題分配時間
 

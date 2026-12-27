@@ -19,7 +19,7 @@ Plan 與訓練支援 `--varlen-attention`、`--varlen-gdn`，可選 `auto`、`na
 
 CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`，預設關閉。續跑時要繼續編譯就再帶一次旗標。不同模式可互讀權重與優化器狀態，浮點結果可能有微小差異。
 
-`plan --goal throughput` 的 `--compile auto` 會在有資料或指定 `--max-steps` 可估算訓練量時，對入選配置測試兩種編譯範圍。重算、預取和編譯的比較共用一份額外測速預算。推薦需有足夠顯存、穩定加速，且節省的時間要能抵銷暖機成本。
+`plan --goal throughput` 預設用 `--compile auto`。有資料或指定 `--max-steps` 可估算訓練量時，才對決選配置測試編譯。重算、預取、FSDP2 通訊和編譯共用整體測速預算。推薦新設定需保留逐卡顯存餘裕，且穩定加速能抵銷額外暖機時間。
 
 ### 工具分工與記憶體設定
 
@@ -27,7 +27,7 @@ CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`�
 - `verify --focus execution` 比較重算、預取與 CPU 卸載，`verify --focus mp` 比較相同切點的串行與流水線 MP。變更硬體、精度、核心版本或程式路徑後，可針對該項重新驗證。
 - `plan` 實際執行訓練更新，量測吞吐、每卡顯存與暖機成本。保留訓練本身的非有限值防護和必要的核心探測。跨配置的 loss 與梯度抽樣對照由 `verify` 執行。
 - `train` 預設 `--activation-checkpointing full`。選 `alternate` 每隔一層重算，`off` 關閉解碼層重算，`offload` 將部分重算輸入移到 CPU。`--activation-offload-mib` 預設每個程序最多保留 1024 MiB 的有效卸載資料。`--h2d-prefetch on` 用獨立 CUDA stream 預先搬移下一個微批，MP 流水線自行處理輸入。續跑時要保留這些設定，請再傳入旗標。
-- 在準備好資料的 throughput 模式，Plan 預設自動比較有餘裕的重算設定，且只在有多個微批時試預取。單卡、DDP 或 FSDP2 顯存不足時才會自動嘗試 CPU 卸載。可指定上述旗標固定選項。
+- Plan 會估算可行的重算設定，多個微批才試預取。單卡、DDP 或 FSDP2 顯存不足時才會自動嘗試 CPU 卸載。可用上述旗標固定選項。
 
 <a id="plan"></a>
 ## 規劃：`./kai plan`
@@ -54,12 +54,12 @@ CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`�
 | `--optimizer-config JSON` | 內建預設配置 | 搭配 `--optimizer mix` 自訂每組優化器、weight decay、學習率。 |
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | 有原生 BF16 優先使用。沒有就先估 FP32；CPT 只有在較穩健的配置都放不下時才建議 FP16 並警告。SFT 要手動選 FP16。 |
 | `--tf32 {auto,on,off}` | `auto` | 選用的顯卡支援時，預設允許適用的 FP32 運算用 TF32；與混合精度獨立。 |
-| `--goal {auto,fit,throughput}` | `auto` | 有訓練資料並啟用測速時選 throughput，其餘選 fit。`fit` 優先少用 GPU。`throughput` 依顯存篩選 CE 和 GPU 配置，再用相同精度短測單卡、DDP、串行 MP、流水線 MP 和 FSDP2，比較所有卡合計的監督 token/s。 |
+| `--goal {auto,fit,throughput}` | `auto` | 預設測吞吐，停用測速時選 fit。`fit` 優先少用 GPU。`throughput` 先估算，再短測有競爭力的配置並複測決選組。 |
 | `--parallelism MODE` | 不設定則自動選擇 | 指定後只評估 `ddp`、`fsdp2`、`mp` 或 `mp-pipeline` 中選的那個。 |
 | `--max-length N` | 先試 `2048` tokens | 只有沒指定時才會嘗試縮短。 |
 | `--loss-backend` / `--logit-chunk-size` | `auto` | `throughput` 比較 standard 和 chunked。可指定後端或分塊大小來限縮範圍。 |
 | `--compare-fused` | 關閉 | 搭配 `--goal throughput`，在已安裝選用相依套件時把 Liger fused CE 加入合成短測；建議的訓練指令會帶入實測勝出的設定。 |
-| `--batch-size N` | 每卡 `1` 筆 | 每張卡每批處理的樣本數。 |
+| `--batch-size N` | 自動 | 固定每卡微批大小。省略時，throughput 可在符合全域批次的因數中挑選。 |
 | `--packing {off,bucket,bfd}` | 自動 | 有準備好的資料時，throughput 可實測分桶和無 padding 打包。`bucket` 與 `bfd` 需搭配 `--token-budget`。[分組規則](variable-length.zh-TW.md) |
 | `--token-budget N` | 不設定 | 設定每個微批的 decoder token 預算，自動決定樣本數。 |
 | `--token-budget-scope {rank,global}` | `rank` | `global` 會把預算除以資料平行 rank 數與梯度累積數。 |
@@ -71,6 +71,8 @@ CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`�
 | `--warmup` | 關閉 | 建議訓練指令會帶上自動學習率 warmup，不會改變測速暖身。 |
 | `--wsd` | 關閉 | 在建議訓練指令帶上自動 WSD 排程。 |
 | `--seed N` | `42` | 有步數上限而只跑部分 epoch 時，按此種子模擬正式訓練的資料順序。 |
+| `--budget-seconds N` | `600` | 全部測速程序的總秒數上限，含啟動、暖身、重試、複測和編譯。 |
+| `--fsdp-policy` | 自動 | 指定 `--parallelism fsdp2` 可固定為 `full`、`keep`、`accumulate` 或 `keep-accumulate`。 |
 | `--no-benchmark` | 關閉 | 只估顯存，略過所有合成短測。 |
 | `--details` | 關閉 | 顯示顯存估算、各候選配置與測試診斷。 |
 | `--json` | 關閉 | 輸出機器可讀的 JSON，而非一般文字。 |
@@ -167,7 +169,7 @@ CPT、SFT、QAT 和驗證都使用完整詞表。`standard` 一次投影整批�
 ```sh
 ./kai doctor --check-ce
 ./kai doctor --check-ce --loss-backend fused
-./kai plan cpt --goal throughput --compare-fused --json plan.json
+./kai plan cpt --goal throughput --compare-fused --json
 ```
 
 最後一個指令會在符合條件的 GPU 配置上實測 standard、chunked 與 fused CE。直接執行輸出中的 `recommended_usage`，訓練就會採用實測選出的後端與分塊大小。未加 `--compare-fused` 時，throughput 規劃只比較原生 PyTorch 路徑。

@@ -6,15 +6,20 @@ import random
 from .. import token_batching
 
 
+def synthetic_lengths(args, count):
+    length = args.max_length
+    targets = length - (max(1, length // 2) if args.stage == 'sft' else 1)
+    return (length,) * count, (targets,) * count
+
+
 def workload(args, *, world, accumulation, microbatches, prepared=None, matched=False):
     policy = token_batching.policy_from_args(
         SimpleNamespace(**{**vars(args), 'gradient_accumulation': accumulation}), world)
     length = args.max_length
     cap = world * microbatches
     if prepared is None:
-        targets = length - (max(1, length // 2) if args.stage == 'sft' else 1)
         count = (max(1, policy.token_budget // (length - 1)) if policy else args.batch_size) * cap
-        lengths, supervised = (length,) * count, (targets,) * count
+        lengths, supervised = synthetic_lengths(args, count)
     else:
         lengths, supervised = prepared
     if not lengths:

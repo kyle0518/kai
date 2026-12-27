@@ -22,3 +22,24 @@ def compare_speed(reference, candidate):
                'FASTER' if faster else 'SLOWER' if slower else
                'INCONCLUSIVE' if abs(speed) > .05 else 'SIMILAR')
     return dict(verdict=verdict, speed_delta=speed, peak_saving=saving, relative_mad=noise)
+
+
+def enough_memory(layout, row):
+    """Apply the same per-device headroom gate to warm-up, cached and live runs."""
+    count = len(layout.cards)
+    fields = ('measured_peak_bytes', 'startup_peak_bytes', 'reserved_peak_bytes',
+              'startup_reserved_peak_bytes', 'available_bytes', 'startup_available_bytes')
+    if not any(key in row for key in fields[:2]):
+        return False
+    if any(key in row and (not isinstance(row[key], (list, tuple)) or len(row[key]) != count
+                           or not all(isinstance(n, int) and n >= 0 for n in row[key])) for key in fields):
+        return False
+    for i, (card, peak) in enumerate(zip(layout.cards, layout.peaks, strict=True)):
+        allocated = max(row[key][i] for key in fields[:2] if key in row)
+        reserved = max((row[key][i] for key in fields[2:4] if key in row), default=0)
+        available = min([card.free] + [row[key][i] for key in fields[4:] if key in row])
+        # The caching allocator can reuse its own unused blocks. Charging
+        # the safety margin again on top of reserved bytes double-counts them.
+        if max(allocated + peak.margin, reserved) > available:
+            return False
+    return True

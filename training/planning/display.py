@@ -65,6 +65,10 @@ def print_details(result, planned, gpus):
                 ce += ' ' + item['batching']
             needs = ', '.join(f'cuda:{i} {gib(need)}' for i, need in zip(item['gpus'], item['required_bytes']))
             status = 'fits' if item['status'] == 'eligible' else 'skipped, insufficient VRAM'
+            if item.get('screening') and item['status'] == 'eligible':
+                status = item['screening']
+                if item.get('reason'):
+                    status += ' | ' + item['reason']
             print(f'    {name} {ce} ({precision.LABELS[item["mixed_precision"]]}): {needs} ({status})')
     for trial in result.get('benchmark', {}).get('runs', []):
         policy = plan_search.label(trial.get('linear_ce'))
@@ -115,6 +119,66 @@ def print_training_time(report, *, details=False):
               'Training time is projected from supervised tokens/s.')
 
 
+def print_search(benchmark, details):
+    if not (search := benchmark.get('search')):
+        return
+    print(f"Search | {search['estimated']} estimated | {search['eligible']} fit VRAM | "
+          f"{search['shortlisted']} shortlisted | {search['rescued']} fallback | "
+          f"{search['completed']}/{search['measured']} initial and batch trials passed")
+    print(f"Trial workers | {benchmark['workers_launched']} launches in "
+          f"{benchmark['elapsed_seconds']:.1f}/{benchmark['budget_seconds']}s including setup and rechecks")
+    if details:
+        if extra := search.get('lower_recompute'):
+            print(f"  {extra} extra trials used smaller CE projections to reduce recomputation")
+        for reason, count in search['pruned'].items():
+            print(f"  Deferred {count} | {reason}")
+        for reason, count in search.get('after_initial', {}).items():
+            print(f"  After initial trials | {count} deferred | {reason}")
+        if pilot := benchmark.get('calibration'):
+            print(f"  Calibration | {pilot['examples']} examples in {pilot['worker_seconds']:.1f}s | "
+                  "excluded from ranking")
+    if probe := benchmark.get('gdn_fallback'):
+        print(f"  GDN probe timed out after {probe['worker_seconds']:.1f}s including setup | PyTorch GDN only")
+    if benchmark.get('budget_limited'):
+        print('  Time limited | some trials did not run to completion')
+    if benchmark.get('sample_limited'):
+        print('  Matched trials use a shorter update. Some large batches cannot be compared.')
+    if reason := benchmark.get('recheck'):
+        print('  Eager recheck | ' + reason.replace('_', ' '))
+    if benchmark.get('winner_unrechecked'):
+        print('  Provisional | the selected recipe did not complete a fresh recheck')
+
+
+def print_tuning(benchmark, details):
+    selected = benchmark.get('compilation')
+    if selected:
+        print('torch.compile | selected ' + selected.get('selected', 'off'))
+    reports = benchmark.get('finalists') if details else None
+    for report in reports or ([selected] if selected else []):
+        run = benchmark['runs'][report['run_index']] if 'run_index' in report else None
+        if run:
+            print(f"  {option_name(run['mode'], run['mp_pipeline'])} | {run['batching']} | "
+                  f"initial {report['initial_tokens_per_second']:,.1f} tok/s")
+        for key in ('reason', 'compile_skip'):
+            if reason := report.get(key):
+                print('  ' + reason)
+        for row in report.get('runs', []):
+            label = (f"checkpoint {row.get('activation_checkpointing', 'full')} | "
+                     f"H2D {row.get('h2d_prefetch', 'off')} | compile {row['compile_mode']}")
+            if row.get('fsdp_policy') and run and run['mode'] == 'fsdp2':
+                label += ' | FSDP2 ' + row['fsdp_policy']
+            if row['status'] != 'passed':
+                print(f"  {label} | {row['status']} | {row.get('error', '')}")
+                continue
+            peaks = ', '.join(gib(value) for value in row['measured_peak_bytes'])
+            print(f"  {label} | {row['tokens_per_second']:,.1f} tok/s | peak {peaks} | "
+                  f"warmup {row['warmup_seconds']:.2f}s | {row.get('compile', {}).get('graphs', 0)} graphs | "
+                  f"{row.get('decision', 'control')}")
+            if 'net_seconds_saved' in row:
+                print(f"    break-even {row['break_even_updates']} trial updates | "
+                      f"estimated net saving {row['net_seconds_saved']:+.1f}s")
+
+
 def print_report(result, *, details=False, default_data=False):
     mode = result['recommendation']
     gpus = {g['index']: g for g in result['gpus']}
@@ -126,6 +190,8 @@ def print_report(result, *, details=False, default_data=False):
               'after the estimated peak and safety margin.')
         if result.get('mp_size'):
             print(f"MP | {result['mp_size']} GPUs {result['selected_gpus']} | layer cuts {result['mp_cuts']}")
+        if result.get('fsdp_policy'):
+            print('FSDP2 communication | ' + result['fsdp_policy'])
         if 'activation_checkpointing' in result:
             print(f"Activation checkpointing {result['activation_checkpointing']} | H2D prefetch {result['h2d_prefetch']}")
         if policy := result.get('linear_ce'):
@@ -199,6 +265,7 @@ def print_report(result, *, details=False, default_data=False):
             print('Warning: ' + warning)
         if warning := result['benchmark'].get('workload_warning'):
             print('Warning: ' + warning)
+        print_search(result['benchmark'], details)
         kind = result['benchmark']['runs'][0].get('workload', 'fixed-synthetic')
         print(f'Synthetic trials (* recommended) | {kind} | random weights and token IDs')
         if sample := result['benchmark'].get('sample'):
@@ -219,23 +286,7 @@ def print_report(result, *, details=False, default_data=False):
                 peaks = ', '.join(gib(value) for value in trial['measured_peak_bytes'])
                 print(f"  valid {trial['trial_effective_tokens']:,} | supervised "
                       f"{trial['trial_supervised_tokens']:,} | peak {peaks} | cache {trial.get('cache', 'off')}")
-        if compilation := result['benchmark'].get('compilation'):
-            print('torch.compile | selected ' + compilation.get('selected', 'off'))
-            if reason := compilation.get('reason'):
-                print('  ' + reason)
-            for row in compilation.get('runs', []):
-                label = (f"checkpoint {row.get('activation_checkpointing', 'full')} | "
-                         f"H2D {row.get('h2d_prefetch', 'off')} | compile {row['compile_mode']}")
-                if row['status'] != 'passed':
-                    print(f"  {label} | {row['status']} | {row.get('error', '')}")
-                    continue
-                peaks = ', '.join(gib(value) for value in row['measured_peak_bytes'])
-                print(f"  {label} | {row['tokens_per_second']:,.1f} tok/s | peak {peaks} | "
-                      f"warmup {row['warmup_seconds']:.2f}s | {row.get('compile', {}).get('graphs', 0)} graphs | "
-                      f"{row.get('decision', 'control')}")
-                if 'net_seconds_saved' in row:
-                    print(f"    break-even {row['break_even_updates']} trial updates | "
-                          f"estimated net saving {row['net_seconds_saved']:+.1f}s")
+        print_tuning(result['benchmark'], details)
     if result.get('varlen'):
         print('Packed ' + execution.describe(result['varlen']))
     print_other_options(result)

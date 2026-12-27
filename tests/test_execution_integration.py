@@ -116,6 +116,9 @@ def test_packed_checkpoint_source_changes_are_atomic():
         if name in c.NWAY_MP:
             assert expected == c.NWAY_MP[name][0]
             expected = c.NWAY_MP[name][1]
+        if name in c.FSDP_POLICIES:
+            assert expected == c.FSDP_POLICIES[name][0]
+            expected = c.FSDP_POLICIES[name][1]
         assert file_hash(path) == expected
 
 

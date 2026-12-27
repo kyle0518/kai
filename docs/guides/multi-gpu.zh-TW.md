@@ -45,24 +45,28 @@ CUDA_VISIBLE_DEVICES=0,1 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 <a id="plan-before-training"></a>
 ## 開訓前先用工具看建議
 
-新開全量訓練可先跑 `./kai plan cpt --data data/cpt`。選哪個目標，取決於你想少用 GPU，還是想縮短訓練時間：
+先執行 `./kai plan cpt --data data/cpt --optimizer mix`。指定的最佳化器、視窗和手動設定會固定。準備好資料時，Plan 會從實際長度抽樣，訓練測速使用隨機權重和 token ID。沒有資料時用固定長度的合成樣本。
 
-- **`--goal auto`（預設）** 偵測到準備好的 `train.jsonl` 且啟用測速就使用 throughput，其餘使用 fit。
+- **`--goal auto`（預設）** 啟用測速時選 throughput，加上 `--no-benchmark` 則選 fit。
 - **`--goal fit`** 不確定目前設定放不放得下，或想把其他 GPU 留給別的工作，先用這個。同一精度下，有餘裕就用一張，否則考慮分層或 FSDP2。
-- **`--goal throughput`** 會分別估算單卡、DDP、串行 MP、流水線 MP 和 FSDP2 在 standard CE 與分塊 CE 下的顯存。預設嘗試 128、256、512、1024、2048 個目標位置，略過不需分塊的重複測試。完整投影放不下的 DDP 仍可用分塊 CE 參加。指定 `--logit-chunk-size 512` 可只測該大小；加上 `--compare-fused` 會在已安裝選用相依套件時，把實驗性 Liger fused CE 加入相同的合成短測。
+- **`--goal throughput`** 以所有卡合計的每秒監督 token 數比較實測組合。終端用星號標出推薦項。
 
-搜尋範圍大時，Plan 先為各配置挑出可容納的最大 CE 分塊，保留每個可行的卡數。入選組合在相同精度與最佳化器下用合成資料暖身一次、計時兩次，依所有卡合計的監督 token/s 排序。每種配置先挑最快的 CE。配置之間若與最快結果相差 5% 以內，優先選 DDP，再偏好較簡單的配置。終端表格以星號標出建議組合。短測失敗的組合不會被推薦。
+1. **估算**。先算單卡、DDP、FSDP2、MP 和流水線 MP 的逐卡顯存與安全餘裕。依層的計算分布、流水線成本、GPU 間直接存取、padding 和可容納的微批縮小範圍。standard CE 放不下時，優先試可行的大分塊，保留小分塊應付實際 OOM。可用 `--compare-fused` 加入 Liger。
+2. **短測**。先在每種入選配置暖身一次、計時兩次。依首輪耗時決定共同樣本量。若擴大樣本，重新測第一組。再針對有機會的配置測較大微批、分桶或 BFD。失敗組合不會勝出。
+3. **複測**。有時間時反向重跑前兩名，固定樣本、CE 與核心，每組計時三次，不讀測速快取。若兩者都落後，可補測第三名。最後只對入選者測可行的重算、FSDP2 通訊、預取和編譯設定，納入暖機成本。5% 內標示接近，不預設哪一種平行模式較快。
 
-以雙卡、每卡 batch 1 且 DDP 可用為例，預設短測每次更新共 4 筆，正式訓練共 16 筆。雙卡 DDP 正式訓練每張卡累積 8 次，單卡或 MP 則累積 16 次。一般情況下，正式訓練的全域 batch 從每卡 batch 的 16 倍起算，向上調至可由指定或可見卡數均分。想讓短測與正式訓練每次都處理相同的總樣本數，可指定 `--global-batch-size 16`。手動指定 `--gradient-accumulation` 則固定每個 rank 的累積次數，各配置的全域 batch 可能不同。
+每次更新的預設全域筆數從 16 乘上起始微批大小開始，將 16 向上調整為卡數的倍數。短測可用較少筆數。指定 `--global-batch-size 16` 可讓測速和正式訓練都以 16 筆為目標。指定 `--gradient-accumulation` 會鎖定每卡微批數，各配置的全域筆數可能不同。
 
-讀取**當下剩餘**顯存前，工具會執行 Python 垃圾回收，並釋出本程序未使用的 PyTorch CUDA 快取。它不會清除仍在用的張量或其他程序的快取。未指定視窗從 2048 tokens 開始估，必要時再縮短。你指定的 `--max-length` 和每卡 `--batch-size` 都不會改。工具估算各卡的顯存峰值，納入重算時的中間張量、所選 CE 的 logits 與反向傳播、最佳化器更新和多卡通訊開銷，並要求每張選用的卡都留有安全餘裕。顯存估算與合成試跑都不保證正式訓練一定成功。試跑不讀你的語料、不下載模型權重、不寫 checkpoint，每個配置分開計時：初始化與暖身預設上限 300 秒，暖身完成後的計時上限從 120 秒起，依微批數調整。可用 `--benchmark-startup-timeout 秒數` 或 `--benchmark-timeout 秒數` 調整。短測會即時顯示階段，進度條只計算完成的更新，不猜編譯進度。要互相比較的配置通過顯存估算就開始短測，不另設主機 RAM 門檻；若實跑回報系統記憶體配置失敗，會與 CUDA 顯存不足分開呈現。加 `--no-benchmark` 可只用顯存估算和規則，不做短測。若指定設定未通過，工具會列出最接近的配置，並在可行時建議縮短視窗或減小 batch 後重新估算；不會自行更改設定，也不會給出未通過估算的訓練指令。直接複製最上方 **Recommended usage** 的指令。加 `--details` 可查看各卡顯存與估算依據；若短測失敗，也會顯示原始錯誤摘要及 Python／Transformers 環境；程式則可讀 `--json` 的 `recommended_usage`。檢查訓練環境用 `./kai doctor`。
+`--budget-seconds 600` 限制所有測速程序，含啟動、暖身、重試、複測和編譯。前置的模型設定讀取、資料長度統計和結束清理另計。每組啟動與暖身上限預設 300 秒，測量上限從 120 秒起，依微批數調整。可用 `--benchmark-startup-timeout` 和 `--benchmark-timeout` 指定單組上限。自動 GDN 首次探測最多使用總預算的三分之一。若逾時，Plan 會明示改用 PyTorch GDN 並固定在建議指令。指定 `--require-gdn-kernels` 會禁止此備援。
+
+`--details` 會顯示排除原因、每張卡的顯存需求和複測結果。`--json` 可讀取 `ce_candidates`、`benchmark.search`、`benchmark.finalists` 和 `recommended_usage`。建議只代表本機、此工作負載和時間預算內的測量。實際訓練仍可能受資料讀取、同機工作或更長樣本影響。
 
 用已備好的訓練資料估算每個實測配置的時間：
 
 ```bash
 ./kai plan cpt --data data/cpt --goal throughput --epochs 2 --details
 ./kai doctor --check-ce --loss-backend fused
-./kai plan cpt --data data/cpt --goal throughput --compare-fused --json plan.json
+./kai plan cpt --data data/cpt --goal throughput --compare-fused --json
 ```
 
 `doctor --check-ce` 會驗證原生 CE 的 loss／梯度一致性，並回報 Liger 是否能在每張可見 GPU 上執行。`--compare-fused` 會把選用核心加入規劃器的真實合成更新；失敗的 fused 短測不會獲選，建議指令也會帶入實測選出的 CE 參數。
@@ -86,6 +90,8 @@ CUDA_VISIBLE_DEVICES=0,1 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 直接執行 `train` 時，不帶新旗標會沿用原有預設；接訓應保留相同的混合精度與 TF32 設定。
 
 ## FSDP2：拆權重、梯度和優化器狀態
+
+`--fsdp-policy full` 是直接訓練的預設。選 `keep` 會保留前向收集的完整權重供反傳使用，選 `accumulate` 會把梯度同步延到最後一個微批。`keep-accumulate` 同時啟用兩者。後三種會增加顯存需求。CPU offload 只支援 `full`。續跑會繼承原設定，舊檔視為 `full`。Plan 只對入選的 FSDP2 配置測可行變體，指定策略時就固定。
 
 [PyTorch FSDP2](https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html) 會在需要某一層時才聚合該層權重，反傳後把梯度還原成各卡的分片。平時每張卡只保留自己的分片，換來較低的常駐顯存；逐層通訊有成本，不一定比 DDP 或雙卡分層快。
 
