@@ -91,6 +91,41 @@ def batching_update_budget(args, revision, policy, *, world):
     return updates, tokens
 
 
+def batching_memory_shape(length, budget, *, packing, args=None, revision=None, lengths_reader=None):
+    """Return a physical-token envelope for a planned microbatch.
+
+    Packed rows contain at most ``budget`` decoder tokens (or one complete
+    over-budget sample). Padded rows can be much wider than their token sum:
+    ``[2048, 1]`` under a 2049-token budget occupies 4096 physical tokens.
+    Use the prepared lengths when available; otherwise bound every possible
+    positive-length bin rather than assuming a fixed padding multiplier.
+    """
+    if packing:
+        return 1, max(length, budget)
+    if lengths_reader is None:
+        lengths_reader = batching_lengths
+    physical = None
+    if args is not None and plan_eta.has_training_file(args):
+        try:
+            lengths, _ = lengths_reader(args, revision, max_length=length)
+            decoder = tuple(value - 1 for value in lengths)
+            from ..variable import pack_indices
+
+            bins = pack_indices(decoder, budget, seed=getattr(args, 'seed', 42), shuffle=False)
+            physical = max((len(bin_) * max(decoder[index] for index in bin_) for bin_ in bins),
+                           default=0)
+        except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+            physical = None
+    if physical is None:
+        # For n rows with maximum decoder length M, the smallest feasible token
+        # sum is M + n - 1. Maximizing n * min(length, budget - n + 1) over
+        # integer n gives an exact worst-case bound without iterating a huge budget.
+        candidates = {1, budget, (budget + 1) // 2, (budget + 2) // 2, budget - length + 1}
+        physical = max(n * min(length, budget - n + 1)
+                       for n in candidates if 1 <= n <= budget)
+    return 1, max(length, physical)
+
+
 def batching_metrics(args, revision, policy, *, world, accumulation):
     """Plan epoch 0 from prepared lengths, without materializing training batches."""
     if policy is None or not plan_eta.has_training_file(args):

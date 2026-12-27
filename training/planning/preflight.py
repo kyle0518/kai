@@ -1,4 +1,6 @@
 """Report the target environment and rule out unsupported Plan requests before model loading."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict
 
 from kai_model import ce
@@ -7,6 +9,19 @@ from .. import float8_training, kernels, plan_search, precision
 from ..arguments import CONTEXT_MODES, PROCESS_MODES
 from . import choices as plan_choices
 from .commands import unused_output
+
+
+_output_checker = ContextVar('plan_output_checker', default=None)
+
+
+@contextmanager
+def output_checker_scope(checker):
+    """Supply the facade's patchable output checker without changing hook arguments."""
+    token = _output_checker.set(checker)
+    try:
+        yield
+    finally:
+        _output_checker.reset(token)
 
 
 def inventory(args, torch, cards, errors):
@@ -23,6 +38,9 @@ def inventory(args, torch, cards, errors):
 
 def eligible_optimizers(args, torch, cards, nccl, result):
     """Annotate a private copy of the search options. A rejection populates result.reason."""
+    output_checker = _output_checker.get()
+    if output_checker is None:
+        output_checker = unused_output
     if plan_search.compare_fused(args):
         if args.mixed_precision in ('auto', 'bf16') and any(g.bf16 for g in cards):
             args._cut_ce = result['cut_ce'] = ce.cut_availability()
@@ -33,7 +51,7 @@ def eligible_optimizers(args, torch, cards, nccl, result):
             result['notes'].append(f'Liger fused CE {action}: {availability["reason"]}.')
     if args.output is not None:
         try:
-            planned_output = unused_output(args.output, args.stage)
+            planned_output = output_checker(args.output, args.stage)
         except ValueError as error:
             result['reason'] = str(error)
             return

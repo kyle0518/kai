@@ -9,6 +9,39 @@ from . import batch_search, choices as plan_choices
 from .batching import batching_policy, bucket_row_limit
 
 
+def smaller_settings(args, cards, budget, nccl, *, candidates_at=None, recommend_fn=None):
+    if recommend_fn is None:
+        from .layouts import recommend as recommend_fn
+
+    def fits(length, batch):
+        if candidates_at is not None:
+            return any(x.layout.spare >= 0 for x in candidates_at(length, batch))
+        return recommend_fn(cards, budget, goal=args.goal, optimizer=args.optimizer,
+                            max_length=length, batch_size=batch, nccl=nccl,
+                            stage=getattr(args, 'stage', 'cpt'), mixed_precision=getattr(args, 'mixed_precision', 'auto'),
+                            tf32=getattr(args, 'tf32', 'auto'), pipeline=getattr(args, 'mp_pipeline', None),
+                            parallelism=getattr(args, 'parallelism', None), nproc=getattr(args, 'nproc', None)) is not None
+
+    # Preserve sequence length first; a smaller microbatch often needs only
+    # one flag change. Try a single-parameter length change before changing both.
+    batch = args.batch_size
+    while batch > 1:
+        batch //= 2
+        if fits(args.max_length, batch):
+            return dict(max_length=args.max_length, batch_size=batch)
+
+    # Prefer a conventional smaller window rather than the highest number this
+    # heuristic barely clears. Never emit training commands for altered settings.
+    first = 1 << max(0, (args.max_length - 1).bit_length() - 1)
+    for batch in dict.fromkeys((args.batch_size, 1)):
+        length = first
+        while length >= 64 and length > (getattr(args, 'lastkv_chunk_size', None) or 0) + 1:
+            if fits(length, batch):
+                return dict(max_length=length, batch_size=batch)
+            length //= 2
+    return None
+
+
 @dataclass
 class SearchSpace:
     args: object
@@ -19,6 +52,8 @@ class SearchSpace:
     allowed: tuple
     layouts: Callable
     memory_shape: Callable
+    batching_policy_fn: Callable | None = None
+    bucket_row_limit_fn: Callable | None = None
     memory_shapes: dict = field(default_factory=dict, init=False)
 
     def __post_init__(self):
@@ -45,10 +80,12 @@ class SearchSpace:
         replicas = len(layout_cards) if mode in ('ddp', 'fsdp2') else 1
         accumulation = (max(1, args._global_units // replicas) if args._global_units else
                         args.gradient_accumulation or plan_eta.TRAIN_ACCUMULATION)
-        policy = batching_policy(args, world=replicas, accumulation=accumulation)
+        policy_fn = batching_policy if self.batching_policy_fn is None else self.batching_policy_fn
+        policy = policy_fn(args, world=replicas, accumulation=accumulation)
         key = (length, policy.token_budget, policy.packing, policy.bucket)
         if policy.bucket and key not in memory_shapes:
-            rows = bucket_row_limit(args, revision, length, policy.token_budget)
+            row_limit_fn = bucket_row_limit if self.bucket_row_limit_fn is None else self.bucket_row_limit_fn
+            rows = row_limit_fn(args, revision, length, policy.token_budget)
             memory_shapes[key] = (1, max(length, policy.token_budget), rows)
         if key not in memory_shapes:
             memory_shapes[key] = self.memory_shape(

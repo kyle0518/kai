@@ -76,6 +76,20 @@ def choose(candidates, goal):
                default=None)
 
 
+def recommend(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
+              stage='cpt', mixed_precision='auto', tf32='auto', pipeline=None, parallelism=None, nproc=None,
+              layout_factory=None, choose_fn=None):
+    if layout_factory is None:
+        from .candidates import layouts as layout_factory
+    if choose_fn is None:
+        choose_fn = choose
+
+    goal = 'throughput' if parallelism == 'ddp' else goal
+    return choose_fn(layout_factory(cards, budget, goal=goal, optimizer=optimizer, batch_size=batch_size,
+                                    max_length=max_length, nccl=nccl, stage=stage, mixed_precision=mixed_precision,
+                                    tf32=tf32, pipeline=pipeline, parallelism=parallelism, nproc=nproc), goal)
+
+
 def layout_report(layout):
     muon_dtype = getattr(layout, 'muon_compute_dtype', None)
     return dict(mode=layout.mode, parallelism=LAYOUT_PARALLELISMS.get((layout.mode, layout.mp_pipeline)),

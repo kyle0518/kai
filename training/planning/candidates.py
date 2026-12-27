@@ -33,9 +33,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             token_batching=False, token_memory_shape=None, mp_size=None, accumulation=None,
             activation_checkpointing='full', activation_offload_mib=0, auto_activations=False, measure=True,
             fsdp_policy=None, modes=None, context=False, flash=False, fsdp_prefetch_depth=None, flash_rescue=None,
-            forecast_memory=None):
-    if forecast_memory is None:
-        forecast_memory = estimate
+            forecast_memory=None, fsdp_state_fn=None, stage_estimator_fn=None, mp_groups_fn=None):
     shape = budget['shape']
     requested = PARALLEL_LAYOUTS.get(parallelism)
     mtp_depth = budget.get('mtp_depth', 0)
@@ -64,8 +62,9 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                 envelope['padded_rows'] = rows[0]
         sharded = mode in ('fsdp2', 'cp-fsdp2')
         if sharded:
-            state = fsdp_state(budget['shapes'], len(cards), optimizer, muon_masks=budget.get('muon_masks'),
-                               optimizer_methods=budget.get('optimizer_methods'), muon_compute_dtype=muon_compute_dtype)
+            state = (fsdp_state if fsdp_state_fn is None else fsdp_state_fn)(
+                budget['shapes'], len(cards), optimizer, muon_masks=budget.get('muon_masks'),
+                optimizer_methods=budget.get('optimizer_methods'), muon_compute_dtype=muon_compute_dtype)
             states = (state,) * len(cards)
         elif mode == 'split':
             states = profile['split']
@@ -96,7 +95,8 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                     if costs is None or (len(cards) == 2 and not measure):
                         cuts = (profile['cut'],)
                     else:
-                        peak_for = stage_estimator(shape, mode=mode, **options)
+                        peak_for = (stage_estimator if stage_estimator_fn is None else stage_estimator_fn)(
+                            shape, mode=mode, **options)
 
                         def fits(i, start, end):
                             return peak_for(i, start, end, costs.memory(start, end)).required <= cards[i].free
@@ -114,8 +114,8 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                                  not shape.dual_cores and not shape.lastkv_chunk_size else 0)
 
                 def forecast(name):
-                    values = forecast_memory(shape, states, mode=mode, cut=cuts,
-                                      **dict(options, activation_checkpointing=name))
+                    values = (estimate if forecast_memory is None else forecast_memory)(
+                        shape, states, mode=mode, cut=cuts, **dict(options, activation_checkpointing=name))
                     if budget.get('float8'):
                         from ..plan_memory import add_workspace
                         scratch = float8_training.workspace_bytes(shape, layout_batch_size * layout_max_length)
@@ -223,7 +223,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             for width in widths:
                 if width > maximum:
                     continue
-                for group in mp_groups(compatible, width):
+                for group in (mp_groups if mp_groups_fn is None else mp_groups_fn)(compatible, width):
                     yield from make('split', group)
         if nccl and mixed_precision != 'fp16':
             counts = (nproc,) if nproc is not None else range(2, len(compatible) + 1)
