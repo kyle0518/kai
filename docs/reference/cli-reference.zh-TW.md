@@ -31,6 +31,7 @@ CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`�
 
 - `doctor` 逐卡檢查裝置、套件與核心。`--mixed-precision auto` 在原生支援時選 BF16，否則選 FP32。檢查指定的訓練配置時，沿用 Plan 建議的 `--mixed-precision`。
 - `doctor --gpu-smoke` 是可攜帶的訓練驗收入口：完成預檢後，在每張可見 GPU 上用本地小型 Qwen3.5 執行 optimizer update，並檢查 checkpoint 儲存／載入／resume 一致性。只做基本 update 可用 `--gpu-smoke tiny`；加 `--check-ce` 可一併檢查 CE backend；`--output FILE`（或 `--json FILE`）會原子式寫入 JSON 報告。不需要資料集、模型下載、憑證、網路或分散式 worker。`--device cpu --gpu-smoke` 可在 CPU 上自測同一驗收路徑。
+- `doctor --gpu-tests` 在獨立程序執行實體 GPU 回歸，預設共用 300 秒，終端直接列出每個結果。可按順序選 `transfer`（非同步搬移）、`ce`（梯度與峰值）、`parallel`（雙卡 DDP 和管線）、`attention`、`resume`（原生 BF16 續跑）和 `gdn`。各組使用小型本地模型和合成資料。缺少硬體或選用套件會列為跳過。發生錯誤、逾時或完全沒有結果時回傳非零。需要留存結果時加 `--json FILE`。此模式與 `--gpu-smoke` 分開執行。
 - `verify --focus execution` 比較重算、預取與 CPU 卸載，`verify --focus mp` 比較相同切點的串行與流水線 MP。變更硬體、精度、核心版本或程式路徑後，可針對該項重新驗證。
 - `plan` 實際執行訓練更新，量測吞吐、每卡顯存與暖機成本。保留訓練本身的非有限值防護和必要的核心探測。跨配置的 loss 與梯度抽樣對照由 `verify` 執行。
 - `train` 預設 `--activation-checkpointing full`。選 `alternate` 每隔一層重算，`mixer` 只重算注意力或 GDN，`mlp` 只重算前饋層，`off` 關閉解碼層重算，`offload` 將部分重算輸入移到 CPU。`--activation-offload-mib` 預設每個程序最多保留 1024 MiB 的有效卸載資料。`--h2d-prefetch on` 用獨立 CUDA stream 預先搬移下一個微批，MP 流水線自行處理輸入。續跑時要保留這些設定，請再傳入旗標。
@@ -214,6 +215,8 @@ CPT、SFT、QAT 和驗證都使用完整詞表。`standard` 一次投影整批�
 `doctor --check-ce` 比較 loss、隱藏狀態梯度與共享輸出頭梯度，並列出 standard、chunked、streamed、fused 和 cut 的狀態。standard、chunked 與明確指定的後端必須通過。其他核心如無法運行，會顯示原因。
 
 ```sh
+./kai doctor --gpu-tests --budget-seconds 300
+./kai doctor --gpu-tests transfer ce parallel --budget-seconds 180
 ./kai doctor --gpu-smoke --output gpu-smoke.json
 ./kai doctor --gpu-smoke --check-ce --output gpu-smoke-ce.json
 ./kai doctor --device cpu --gpu-smoke --output cpu-smoke.json

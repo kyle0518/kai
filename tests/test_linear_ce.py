@@ -1,5 +1,5 @@
 """Numerical and integration gates for full-vocabulary projection backends."""
-from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from importlib.util import find_spec
 import argparse
 import io
@@ -11,11 +11,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from kai_model import ce, loss_config
-from .test_sft import tiny_model
-
-
-STANDARD = dict(backend='standard')
-CHUNKED = dict(backend='chunked', chunk_size=2)
+from .fixtures.projection import CHUNKED, STANDARD, ProjectionParity
+from .fixtures.qwen import tiny_model
 
 
 class PolicyTests(unittest.TestCase):
@@ -138,39 +135,7 @@ class CEProbeTests(unittest.TestCase):
 
 
 @unittest.skipUnless(find_spec('torch'), 'install training dependencies')
-class ProjectionTests(unittest.TestCase):
-    def compare(self, device, dtype, backend):
-        import torch
-        from kai_model.projection import linear_ce
-
-        torch.manual_seed(30)
-        embed = torch.nn.Embedding(320, 32, device=device)
-        head = torch.nn.Linear(32, 320, bias=False, device=device)
-        head.weight = embed.weight
-        ids = torch.tensor([[1, 2, 3, 4], [3, 4, 1, 1]], device=device)
-        labels = torch.tensor([[2, 3, 4, 5], [4, -100, -100, -100]], device=device)
-
-        def run(policy):
-            head.zero_grad(set_to_none=True)
-            hidden = embed(ids) * .125
-            hidden.retain_grad()
-            calls = []
-            hook = head.register_forward_pre_hook(lambda _, args: calls.append(len(args[0])))
-            with torch.autocast(device, dtype=dtype, cache_enabled=False) if dtype else nullcontext():
-                value = linear_ce(head, hidden, labels, policy, (4, 1))
-            if policy == CHUNKED:
-                self.assertEqual(calls, [2, 2, 1])
-            (value / 5).backward()
-            hook.remove()
-            if policy == CHUNKED:
-                self.assertEqual(calls[3:], [1, 2, 2])
-            return value.detach(), hidden.grad, head.weight.grad
-
-        expected = run(STANDARD)
-        actual = run(backend)
-        for x, y in zip(actual, expected, strict=True):
-            torch.testing.assert_close(x, y, rtol=.02 if dtype else 2e-5, atol=.002 if dtype else 2e-6)
-
+class ProjectionTests(ProjectionParity, unittest.TestCase):
     def test_ragged_tied_weight_and_recompute(self):
         import torch
         self.compare('cpu', None, CHUNKED)
@@ -190,36 +155,6 @@ class ProjectionTests(unittest.TestCase):
         y[0, ::2] = 2
         with torch.no_grad(), patch('kai_model.projection.checkpoint', side_effect=AssertionError):
             torch.testing.assert_close(linear_ce(head, h, y, CHUNKED), linear_ce(head, h, y, STANDARD))
-
-    def test_cuda_parity_and_peak(self):
-        import torch
-        from kai_model.projection import linear_ce
-        if not torch.cuda.is_available():
-            self.skipTest('requires CUDA')
-        for dtype in [None, torch.float16] + ([torch.bfloat16] if torch.cuda.is_bf16_supported() else []):
-            self.compare('cuda', dtype, CHUNKED)
-        head = torch.nn.Linear(256, 16384, bias=False, device='cuda')
-        h = torch.randn(1, 1024, 256, requires_grad=True, device='cuda')
-        y = torch.zeros((1, 1024), dtype=torch.long, device='cuda')
-
-        def peak(policy):
-            h.grad = None
-            head.zero_grad(set_to_none=True)
-            torch.cuda.synchronize()
-            torch.cuda.reset_peak_memory_stats()
-            linear_ce(head, h, y, policy, (1024,)).backward()
-            torch.cuda.synchronize()
-            return torch.cuda.max_memory_allocated()
-        self.assertLess(peak(dict(backend='chunked', chunk_size=64)), peak(STANDARD))
-
-    def test_cuda_liger(self):
-        import torch
-        if not torch.cuda.is_available() or not find_spec('liger_kernel'):
-            self.skipTest('requires CUDA and liger-kernel')
-        self.compare('cuda', None, dict(backend='fused'))
-        if torch.cuda.is_bf16_supported():
-            self.compare('cuda', torch.bfloat16, dict(backend='fused'))
-
 
 @unittest.skipUnless(find_spec('torch') and find_spec('transformers'), 'install training dependencies')
 class TinyModelTests(unittest.TestCase):

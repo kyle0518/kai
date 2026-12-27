@@ -53,6 +53,11 @@ def setup(argv):
 
 
 def doctor(argv):
+    from .diagnostics import gpu_suite
+    if any(flag == '--gpu-tests' or flag.startswith('--gpu-tests=') for flag in argv):
+        check_python(argparse.ArgumentParser(prog='kai doctor'))
+        return gpu_suite.main(argv)
+
     from . import acceptance, precision, qwen
     from .arguments import add_gdn_options, check_compile_workers
     from .arguments import add_token_batching_options, check_token_batching_args
@@ -61,6 +66,7 @@ def doctor(argv):
     from kai_model import loss_config
 
     p = argparse.ArgumentParser(prog='kai doctor', description='Check the actual training Python and visible GPUs.')
+    gpu_suite.add_option(p)
     add_gdn_options(p)
     add_token_batching_options(p)
     from . import execution

@@ -115,33 +115,6 @@ class ResumeMatrixTests(unittest.TestCase):
             self.assertEqual(reference['labels'], resumed['labels'])
         return reference, first, resumed
 
-    @unittest.skipUnless(torch.cuda.is_available() and os.getenv('KAI_TEST_GPU') == '1',
-                         'set KAI_TEST_GPU=1 on a CUDA host for GPU resume cases')
-    def test_gpu_bfd_amp_checkpoint_tolerance(self):
-        outputs = self.root / 'gpu'
-        outputs.mkdir()
-        flags = ['--epochs', '2', '--packing', 'bfd', '--token-budget', '24',
-                 '--mixed-precision', 'bf16']
-        def run(name, steps=3, *extra):
-            argv = sft_argv(self.root, outputs / name, *flags, '--max-steps', str(steps), device='cuda')
-            argv += list(extra)
-            return run_worker(self.request('gpu-' + name, argv), outputs / f'{name}.trace.json', timeout=300)
-        a = run('a')
-        run('b', 1)
-        c = run('c', 3, '--resume', str(outputs / 'b/checkpoint.pt'))
-        maxima = assert_trace_continues(a, c, 1, device='cuda')
-        expected = torch.load(outputs / 'a/checkpoint.pt', weights_only=True, map_location='cpu')
-        actual = torch.load(outputs / 'c/checkpoint.pt', weights_only=True, map_location='cpu')
-        self.assertEqual(expected['signature'], actual['signature'])
-        self.assertEqual(expected['step'], actual['step'])
-        for field in ('attempt', 'consecutive_bad_batches', 'phase'):
-            self.assertEqual(expected['extra'][field], actual['extra'][field], field)
-        for key in ('full', 'optimizer', 'scaler'):
-            for section, maximum in assert_checkpoint_equal(
-                    {key: expected[key]}, {key: actual[key]}, device='cuda').items():
-                maxima[f'checkpoint.{section}'] = maximum
-        print('GPU resume maximum absolute deviations:', json.dumps(maxima, sort_keys=True))
-
     def test_cpt_bfd_chunked_ce_mid_epoch_and_cross_epoch(self):
         for name, split in (('mid', 1), ('cross', 3)):
             with self.subTest(case=name):

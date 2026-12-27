@@ -18,11 +18,11 @@ to one as well. Each A/B/C run is a fresh Python process. Workers have a
 180 s timeout (GPU: 300 s; two-rank `torchrun`: 300 s). Data and weights stay in
 `TemporaryDirectory`.
 
-Opt-in GPU case:
+Run the native BF16 case from the GPU checkout. Doctor supervises all three
+runs under one deadline and preserves completed cases in the optional report.
 
 ```sh
-KAI_TEST_GPU=1 .venv/bin/python -m unittest \
-  tests.test_resume_matrix.ResumeMatrixTests.test_gpu_bfd_amp_checkpoint_tolerance -v
+./.venv/bin/python kai doctor --gpu-tests resume --budget-seconds 300
 ```
 
 Opt-in two-rank CPU/Gloo cases (DDP and FSDP2):

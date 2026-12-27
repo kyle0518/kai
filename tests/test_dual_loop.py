@@ -343,31 +343,3 @@ class DualLoopTests(unittest.TestCase):
         self.assertTrue(pre_cpt_tokens_match(old, current))
         self.assertFalse(pre_cpt_tokens_match(old, dict(current, batch_size=2)))
         self.assertFalse(pre_cpt_tokens_match(old, dict(current, architecture=architecture_settings('dualloop'))))
-
-    def test_two_cuda_gpu_pipeline_parity(self):
-        import torch
-        from training import mp_pipeline, precision
-
-        if torch.cuda.device_count() < 2:
-            self.skipTest('requires two physical CUDA GPUs')
-        device = torch.device('cuda')
-        state = SimpleNamespace(architecture_config=architecture_settings('dualloop'), method='full',
-                                split_model=True, stage='cpt', device='cuda', model=str(self.source), revision=None,
-                                optimizer='adafactor', gdn_kernels='off', mixed_precision='off',
-                                batch_size=1, max_length=16, gradient_accumulation=3, mp_pipeline=True)
-        a, b = [], []
-        for pipeline in (False, True):
-            _, _, hw = train.configure_device('cuda')
-            dtype = precision.runtime(torch, state, device, hw)
-            model = train.create_model(state, dtype, device, hw)
-            if pipeline:
-                mp_pipeline.configure(model, state, hw)
-                self.assertEqual(hw['mp_pipeline'], 'dualloop-two-slot-stage-v1')
-            a.append(model)
-            b.append(full.optimizer(model,.0003))
-        rows = [train.Example([1], [2,3,4,5]), train.Example([1,2], [3,4]), train.Example([3], [4,5])]
-        out = [train.update(m,o,torch.amp.GradScaler('cuda', enabled=False),rows,1,0,device)
-               for m,o in zip(a,b,strict=True)]
-        torch.testing.assert_close(torch.tensor(out[0]),torch.tensor(out[1]),rtol=1e-4,atol=1e-5)
-        for x,y in zip(a[0].parameters(), a[1].parameters(), strict=True):
-            torch.testing.assert_close(x,y,rtol=1e-4,atol=1e-6)

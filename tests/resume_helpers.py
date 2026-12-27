@@ -17,7 +17,7 @@ import torch
 from training import qwen, train
 from training.variable import VariableLengthBatch
 from .process_utils import run_command
-from .test_sft import tiny_model
+from .fixtures.qwen import tiny_model
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = Path(__file__).with_name('resume_matrix_worker.py')
@@ -65,7 +65,7 @@ def state_digest(value):
 def rng_digest():
     import numpy as np
 
-    cuda = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []
+    cuda = torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else []
     return state_digest(dict(python=random.getstate(), numpy=np.random.get_state(),
                              torch=torch.get_rng_state(), cuda=cuda))
 

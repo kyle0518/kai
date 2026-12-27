@@ -31,6 +31,7 @@ With `plan --goal throughput`, the default `--compile auto` tests compilation on
 
 - `doctor` checks each GPU and its kernels. `--mixed-precision auto` uses native BF16 where supported and FP32 elsewhere. Pass the same `--mixed-precision` as the planned run to check an explicit configuration.
 - `doctor --gpu-smoke` is the portable training acceptance gate: it runs the preflight, a tiny local Qwen3.5 optimizer update, and checkpoint save/load/resume parity on each visible GPU. Use `--gpu-smoke tiny` to skip resume, `--check-ce` to add CE backend parity, and `--output FILE` (or `--json FILE`) for an atomic JSON report. It needs no dataset, model download, credentials, network, or distributed workers. `--device cpu --gpu-smoke` self-tests the same acceptance path on CPU.
+- `doctor --gpu-tests` runs hardware regressions in an isolated process with a shared 300-second budget. Select groups in order with `transfer` (async copies), `ce` (gradient and peak memory), `parallel` (two-GPU DDP and pipeline), `attention`, `resume` (native BF16) and `gdn`. Local fixtures need no dataset or weight downloads. Missing optional capabilities appear as skips. Errors, timeouts and a suite with no completed checks return a nonzero exit code. Use `--json FILE` for a report. Run this mode separately from `--gpu-smoke`.
 - `verify --focus execution` compares recomputation, prefetch and CPU offload. `verify --focus mp` compares serial and pipelined MP at identical cuts. Recheck affected paths after hardware, precision, kernel or code changes.
 - `plan` times training updates, checks per-device memory and estimates warmup payback. Runtime kernel probes and nonfinite guards remain active. Cross-configuration loss and sampled gradient comparisons belong to `verify`.
 - `train` defaults to `--activation-checkpointing full`. Use `alternate` for every other layer, `mixer` for attention or GDN only, `mlp` for feed-forward blocks only, `off` to disable decoder recomputation, or `offload` to save checkpoint inputs on CPU. `--activation-offload-mib` defaults to 1024 MiB of live offloaded data per process. `--h2d-prefetch on` stages the next microbatch on a CUDA stream. MP pipelines manage their own input transfers. Repeat these options on resume to retain them.
@@ -213,6 +214,8 @@ Run `./kai verify cpt --focus long-ce --streamed --fused --cut` on a single long
 `doctor --check-ce` compares loss, hidden-state gradients and tied-head gradients. It lists the status of standard, chunked, streamed, fused and cut. Standard, chunked and the explicitly requested backend must pass. Other unavailable kernels are reported separately.
 
 ```sh
+./kai doctor --gpu-tests --budget-seconds 300
+./kai doctor --gpu-tests transfer ce parallel --budget-seconds 180
 ./kai doctor --gpu-smoke --output gpu-smoke.json
 ./kai doctor --gpu-smoke --check-ce --output gpu-smoke-ce.json
 ./kai doctor --device cpu --gpu-smoke --output cpu-smoke.json

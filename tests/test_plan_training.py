@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from training import cli, mp_pipeline, plan_benchmark, plan_training as plan, precision, progress_style, qwen
 from training.plan_memory import Peak, Shape, fsdp_state
+from .fixtures.qwen import ddp_trial_payload
 
 ENTRY = Path(__file__).resolve().parents[1] / 'kai'
 GIB = plan.GIB
@@ -1413,27 +1414,11 @@ class RealModelPlan(unittest.TestCase):
                 self.assertNotIn('Traceback', stderr.getvalue())
             read_config.assert_not_called()
 
-    @staticmethod
-    def ddp_trial_payload():
-        from transformers import Qwen3_5TextConfig
-
-        config = Qwen3_5TextConfig(vocab_size=128, hidden_size=32, intermediate_size=64,
-                                   num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1,
-                                   head_dim=16, linear_key_head_dim=8, linear_value_head_dim=8,
-                                   linear_num_key_heads=2, linear_num_value_heads=2,
-                                   layer_types=['linear_attention', 'full_attention'],
-                                   tie_word_embeddings=True, eos_token_id=0,
-                                   rope_parameters=dict(rope_type='default', rope_theta=10000000,
-                                                        mrope_section=[1, 1, 0], partial_rotary_factor=.25))
-        return dict(mode='ddp', optimizer='adafactor', batch_size=1, max_length=16,
-                    model='fixture/tiny', architecture='dense', stage='cpt', tf32=False,
-                    mixed_precision='off', config=config.to_dict())
-
     def test_ddp_trial_runs_real_optimizer_with_ddp_backward_contract(self):
         import torch
         from training import distributed, fsdp2, full, train
 
-        payload = self.ddp_trial_payload()
+        payload = ddp_trial_payload()
         seen, initial = [], []
         cpu = torch.device('cpu')
         original_optimizer = full.optimizer
@@ -1477,20 +1462,6 @@ class RealModelPlan(unittest.TestCase):
         self.assertEqual(len(row['step_seconds']), plan_benchmark.SAMPLES)
         self.assertEqual(seen, ['wrap'] + ['no_sync'] * (plan_benchmark.WARMUP + plan_benchmark.SAMPLES))
         self.assertFalse(torch.equal(*initial))
-
-    def test_two_cuda_devices_run_ddp_trial(self):
-        import torch
-
-        count = torch.cuda.device_count()
-        if count < 2 or not torch.distributed.is_nccl_available():
-            self.skipTest('requires two physical CUDA GPUs and NCCL')
-        payload = self.ddp_trial_payload()
-        layout = plan.Layout('ddp', (card(0, 16), card(1, 16)), ())
-        devices = plan.selected_visibility((0, 1), count, os.environ.get('CUDA_VISIBLE_DEVICES'))
-        measured = plan_benchmark.worker_command(layout, devices, payload=payload)
-        self.assertEqual(measured['status'], 'passed', measured)
-        self.assertEqual(measured['tokens_per_step'], 2 * (16 - 1) * plan_benchmark.MICROBATCHES)
-        self.assertGreater(measured['tokens_per_second'], 0)
 
     def test_cpt_training_time_uses_real_windows_and_each_layout_workload(self):
         import random
@@ -1664,49 +1635,6 @@ class RealModelPlan(unittest.TestCase):
             p.backward()
             for x, y in zip(a.parameters(), b.parameters(), strict=True):
                 torch.testing.assert_close(x.grad, y.grad, atol=1e-6, rtol=1e-5)
-
-    def test_two_cuda_devices_pipeline_matches_serial_updates(self):
-        import torch
-        from training import full, train
-        from kai_model.architecture_config import architecture_settings
-        from transformers import Qwen3_5TextConfig
-
-        if torch.cuda.device_count() < 2:
-            self.skipTest('requires two physical CUDA GPUs')
-        cfg = Qwen3_5TextConfig(vocab_size=128, hidden_size=32, intermediate_size=64,
-                               num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1,
-                               head_dim=16, linear_key_head_dim=8, linear_value_head_dim=8,
-                               linear_num_key_heads=2, linear_num_value_heads=2,
-                               layer_types=['linear_attention','full_attention'] * 2,
-                               tie_word_embeddings=True,
-                               rope_parameters=dict(rope_type='default', rope_theta=10000000,
-                                                    mrope_section=[1, 1, 0], partial_rotary_factor=.25))
-        device = torch.device('cuda')
-        torch.cuda.set_device(0)
-        args = SimpleNamespace(method='full', stage='cpt', device='cuda', split_model=True, mp_pipeline=True,
-                               model='unused', revision=None, optimizer='adafactor', max_length=16, batch_size=1,
-                               architecture_config=architecture_settings('dense'), attention_backend='sdpa',
-                               gdn_kernels='off', gradient_accumulation=4)
-        def build():
-            torch.manual_seed(1)
-            hw = dict(mixed_precision='off')
-            with patch.object(qwen, 'load_model', side_effect=lambda *a, dtype, attention_backend:
-                              plan_benchmark.random_model(cfg, dtype, attention_backend)):
-                model = train.create_model(args, torch.float32, device, hw)
-            return model, hw
-        a, _ = build()
-        b, hw = build()
-        mp_pipeline.configure(b, args, hw)
-        self.assertEqual(hw['mp_pipeline'], mp_pipeline.VERSION)
-        aopt, bopt = (full.optimizer(m, 3e-4) for m in (a,b))
-        rows = [train.Example([1], [2,3,4,5]), train.Example([1,3], [3,4]),
-                train.Example([1,2], [4,5,6]), train.Example([1], [5,6,7])]
-        for _ in range(2):
-            x = train.update(a, aopt, torch.amp.GradScaler('cuda', enabled=False), rows, 1, 0, device)
-            y = train.update(b, bopt, torch.amp.GradScaler('cuda', enabled=False), rows, 1, 0, device)
-            torch.testing.assert_close(torch.tensor(x), torch.tensor(y), rtol=1e-4, atol=1e-5)
-            for p, q in zip(a.parameters(), b.parameters(), strict=True):
-                torch.testing.assert_close(p, q, rtol=1e-4, atol=1e-6)
 
     def test_public_plan_builds_a_real_model_config_for_the_trials(self):
         cards = [plan.GPU(i, 'Tesla T4', int(14.46*GIB), int(14.56*GIB), False) for i in range(2)]
