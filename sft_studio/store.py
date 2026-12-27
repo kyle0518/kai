@@ -34,12 +34,18 @@ def _usage_values(usage):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, *, read_only=False):
         self.path = Path(path) if str(path) == ':memory:' else Path(path).expanduser().resolve()
         self.lock = threading.RLock()
         self.secrets = {}
         self._key_locks_guard = threading.Lock()
         self._key_locks = {}
+        self.read_only = read_only
+        if read_only:
+            self.connection = sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True, timeout=30)
+            self.connection.row_factory = sqlite3.Row
+            self.connection.execute('BEGIN')
+            return
         if str(path) != ':memory:':
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.connection = sqlite3.connect(
@@ -48,7 +54,9 @@ class Store:
         if str(path) != ':memory:':
             self.path.chmod(0o600)
         self.connection.row_factory = sqlite3.Row
-        with self.lock:
+        # Serialize the first WAL transition as well as schema upgrades. Concurrent
+        # PRAGMA journal_mode changes can fail immediately despite busy_timeout.
+        with self.lock, self._interprocess_lock('sft-studio-schema', namespace='schema'):
             self.connection.execute('PRAGMA foreign_keys=ON')
             self.connection.execute('PRAGMA journal_mode=WAL')
             self.connection.execute('PRAGMA synchronous=FULL')
@@ -129,32 +137,32 @@ class Store:
                     reset_at TEXT NOT NULL
                 );
             """)
-            with self._interprocess_lock('sft-studio-schema', namespace='schema'):
-                session_columns = {row['name'] for row in self.connection.execute('PRAGMA table_info(sessions)')}
-                if 'reviewer' not in session_columns:
-                    self.connection.execute(
-                        "ALTER TABLE sessions ADD COLUMN reviewer TEXT NOT NULL DEFAULT ''")
-                if 'run_id' not in session_columns:
-                    self.connection.execute(
-                        "ALTER TABLE sessions ADD COLUMN run_id TEXT NOT NULL DEFAULT ''")
-                if 'root_run_key' not in session_columns:
-                    self.connection.execute(
-                        "ALTER TABLE sessions ADD COLUMN root_run_key TEXT NOT NULL DEFAULT ''")
-                    self.connection.execute(
-                        "UPDATE sessions SET root_run_key=run_key WHERE root_run_key=''")
-                call_columns = {row['name'] for row in self.connection.execute('PRAGMA table_info(calls)')}
-                if 'run_id' not in call_columns:
-                    self.connection.execute(
-                        "ALTER TABLE calls ADD COLUMN run_id TEXT NOT NULL DEFAULT ''")
-                if 'reasoning_text' not in call_columns:
-                    self.connection.execute(
-                        "ALTER TABLE calls ADD COLUMN reasoning_text TEXT NOT NULL DEFAULT ''")
-                if 'reasoning_tokens' not in call_columns:
-                    self.connection.execute('ALTER TABLE calls ADD COLUMN reasoning_tokens INTEGER')
+            session_columns = {row['name'] for row in self.connection.execute('PRAGMA table_info(sessions)')}
+            if 'reviewer' not in session_columns:
                 self.connection.execute(
-                    'CREATE INDEX IF NOT EXISTS sessions_run ON sessions(run_id, created_at)')
+                    "ALTER TABLE sessions ADD COLUMN reviewer TEXT NOT NULL DEFAULT ''")
+            if 'run_id' not in session_columns:
                 self.connection.execute(
-                    'CREATE INDEX IF NOT EXISTS sessions_root ON sessions(root_run_key, created_at, id)')
+                    "ALTER TABLE sessions ADD COLUMN run_id TEXT NOT NULL DEFAULT ''")
+            if 'root_run_key' not in session_columns:
+                self.connection.execute(
+                    "ALTER TABLE sessions ADD COLUMN root_run_key TEXT NOT NULL DEFAULT ''")
+                self.connection.execute(
+                    "UPDATE sessions SET root_run_key=run_key WHERE root_run_key=''")
+            call_columns = {row['name'] for row in self.connection.execute('PRAGMA table_info(calls)')}
+            if 'run_id' not in call_columns:
+                self.connection.execute(
+                    "ALTER TABLE calls ADD COLUMN run_id TEXT NOT NULL DEFAULT ''")
+            if 'reasoning_text' not in call_columns:
+                self.connection.execute(
+                    "ALTER TABLE calls ADD COLUMN reasoning_text TEXT NOT NULL DEFAULT ''")
+            if 'reasoning_tokens' not in call_columns:
+                self.connection.execute('ALTER TABLE calls ADD COLUMN reasoning_tokens INTEGER')
+            self.connection.execute(
+                'CREATE INDEX IF NOT EXISTS sessions_run ON sessions(run_id, created_at)')
+            self.connection.execute('CREATE INDEX IF NOT EXISTS calls_run ON calls(run_id)')
+            self.connection.execute(
+                'CREATE INDEX IF NOT EXISTS sessions_root ON sessions(root_run_key, created_at, id)')
             self.connection.commit()
 
     def set_secrets(self, secrets):
@@ -435,6 +443,8 @@ class Store:
     def quota_status(self, limits):
         if set(limits) != set(OPENAI_QUOTA_LIMITS):
             raise ValueError('OpenAI quota limits must define astra_sol and terra_luna')
+        if self.read_only:
+            return {group: self._quota_group_status(group, limit) for group, limit in limits.items()}
         with self._interprocess_lock('openai-quota', namespace='quota'):
             with self.lock:
                 return {group: self._quota_group_status(group, limits[group])
@@ -617,6 +627,18 @@ class Store:
                     f'Session {session_id} status changed from {expected_status} to {row["status"]}; '
                     'reload before reviewing')
         return self.get_session(session_id)
+
+    def run_usage(self, run_id):
+        """Count retries and rejected work, excluding local cache replays."""
+        with self.lock:
+            rows = self.connection.execute(
+                """SELECT role, provider, model, COUNT(*) AS requests,
+                          SUM(prompt_tokens) AS input_tokens, SUM(completion_tokens) AS output_tokens,
+                          SUM(CASE WHEN total_tokens != prompt_tokens + completion_tokens
+                                   OR total_tokens <= 0 THEN 1 ELSE 0 END) AS unknown_usage
+                   FROM calls WHERE run_id=? AND cached=0
+                   GROUP BY role, provider, model ORDER BY role, provider, model""", (run_id,))
+            return [dict(row) for row in rows]
 
     def stats(self, *, run_id=None):
         if run_id is not None and (not isinstance(run_id, str) or not run_id):

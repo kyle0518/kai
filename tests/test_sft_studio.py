@@ -174,6 +174,21 @@ class ConfigTests(unittest.TestCase):
 
 
 class PromptBoundaryTests(unittest.TestCase):
+    def test_dialogue_pack_keeps_goals_private_and_avoids_evaluation_prompts(self):
+        from sft_studio.scenarios import dialogue_pack
+        from training.prepare_sft import Holdout, key
+        pack = dialogue_pack()
+        self.assertEqual(len(pack), 12)
+        self.assertEqual(len({s['family_id'] for s in pack}), len(pack))
+        self.assertEqual(len({s['id'] for s in pack}), len(pack))
+        holdout = Holdout()
+        for item in pack:
+            public = build_generator_input(item)
+            self.assertNotIn('user_goal', json.loads(public))
+            self.assertNotIn(item['user_goal'], public)
+            self.assertIn(item['user_goal'], _simulator_input(item, [], False))
+            self.assertFalse(holdout.overlaps([key(public), key(item['opening'])]))
+
     def test_untrusted_data_stays_out_of_system_and_delimiters_are_escaped(self):
         config = config_module.parse_config(deepcopy(config_module.DEFAULT_CONFIG))
         item = scenario()
@@ -429,7 +444,7 @@ class QuotaTests(unittest.TestCase):
             def worker():
                 with Store(database) as store:
                     budget = OpenAIQuotaBudget(limits, store)
-                    barrier.wait()
+                    barrier.wait(timeout=10)
                     try:
                         budget.reserve(60, provider='openai', model='gpt-6.3-astra')
                         return 'reserved'
@@ -878,6 +893,52 @@ class PipelineTests(unittest.TestCase):
         store.finish_run(run_id, 'completed', {})
         return run_id
 
+    def test_plan_skips_prior_generation_and_retries_only_requested_failures(self):
+        from sft_studio import cli
+        path = self.root / 'sft-studio.db'
+        scenario_a, scenario_b = config_module.DEFAULT_SCENARIOS
+        with Store(path) as store:
+            session = self.generate(store, scenario_a)['session']
+            self.assertNotIn(scenario_a['user_goal'], json.dumps(session['messages'], ensure_ascii=False))
+            run_key = cli.scenario_run_key(self.config, character(), scenario_b)
+            store.save_session(dict(session, run_key=run_key, root_run_key=run_key,
+                                    id='failed', status='failed', scenario_id=scenario_b['id']))
+        before = path.read_bytes()
+        args = cli.build_parser().parse_args(['estimate', '--workspace', str(self.root)])
+        selected, plan = cli._make_plan(args, self.config, character(), [scenario_a, scenario_b])
+        self.assertEqual((selected, plan['reserve_tokens'], plan['skipped']), ([], 0, 2))
+        args.retry_failed = True
+        selected, plan = cli._make_plan(args, self.config, character(), [scenario_a, scenario_b])
+        self.assertEqual(selected, [scenario_b])
+        self.assertEqual(plan['pending_families'], 1)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_token_preview_keeps_statuses_separate_and_counts_the_final_target(self):
+        from sft_studio.token_report import token_report
+
+        class Tokenizer:
+            eos_token, eos_token_id = '<eos>', 0
+
+            def encode(self, text, **kwargs):
+                return list(text)
+
+            def apply_chat_template(self, turns, *, add_generation_prompt, **kwargs):
+                return ''.join(t['content'] for t in turns) + ('' if add_generation_prompt else '<eos>')
+
+        messages = [dict(role=role, content=text) for role, text in
+                    [('user', '早安'), ('assistant', '早上好'), ('user', '還記得嗎'), ('assistant', '記得')]]
+        approved = dict(id='one', status='approved', messages=messages)
+        rows = [approved, dict(approved, id='two'), dict(approved, id='three', status='pending'),
+                dict(approved, id='four', status='pending', messages=messages[:1] + [
+                    dict(role='assistant', content='換個話題' * 20)])]
+        report = token_report(rows, Tokenizer(), 12, .85, 30)
+        self.assertEqual(report['approved']['duplicates'], 1)
+        self.assertEqual(report['approved']['supervised_tokens'], 3)
+        self.assertEqual(report['pending']['within_limit'], 1)
+        self.assertEqual(report['pending']['over_length'], 1)
+        self.assertEqual(report['api_tokens_per_1000_approved_target_tokens'], 10000)
+        self.assertIsNone(token_report([], Tokenizer(), 12, .85, 30)['api_tokens_per_1000_approved_target_tokens'])
+
     def test_pipeline_passes_role_reasoning_effort(self):
         raw = deepcopy(self.config.raw)
         raw['generation'].update(min_turns=1, max_turns=2, retries=0)
@@ -1102,6 +1163,19 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(result['rows'], 1)
             self.assertEqual(result['duplicates'], 2)
             self.assertEqual(result['near_duplicates'], 0)
+
+    def test_export_drops_card_only_variation_even_when_near_matches_allowed(self):
+        variant = dict(scenario(), id='another-01', family_id='another',
+                       setting='老書店休息前五分鐘。', character_card='在巷口整理舊書的人。')
+        with Store(':memory:') as store:
+            run_id = self.completed_run(store)
+            for item in (scenario(), variant):
+                result = self.generate(store, item, run_id=run_id)
+                store.set_review(result['session']['id'], 'approved', '測試核准')
+            result = export_approved(
+                store, self.root / 'variants.jsonl', config=self.config, character=character(),
+                repo_root=self.repo, include_near_duplicates=True)
+            self.assertEqual((result['rows'], result['duplicates']), (1, 1))
 
     def test_include_near_duplicates_still_skips_exact_variants(self):
         with Store(':memory:') as store:
@@ -1455,7 +1529,7 @@ class PipelineTests(unittest.TestCase):
                                             transport=transport)
                 simulator = create_provider(self.config.user_simulator, self.config, FAKE_SECRETS,
                                             transport=transport)
-                barrier.wait()
+                barrier.wait(timeout=10)
                 return generate_session(self.config, character(), scenario(), generator=generator,
                                         simulator=simulator, store=store, secrets=FAKE_SECRETS)
 

@@ -13,6 +13,8 @@ import math
 import statistics
 import unicodedata
 
+from .dialogue import opening_text
+
 
 __all__ = [
     'analyze',
@@ -205,9 +207,10 @@ def _prepare_entries(sessions):
         content_characters = 0
         if valid:
             parts = []
-            for message in _visible_messages(messages):
+            for index, message in enumerate(_visible_messages(messages)):
                 role = _normalize(message['role'])
-                content = _normalize(message['content'])
+                raw = message['content']
+                content = _normalize(opening_text(raw) if index == 0 and role == 'user' else raw)
                 parts.append(f'{role}: {content}')
                 content_characters += len(_compact(content))
             key = '\n'.join(parts)
@@ -469,6 +472,14 @@ def _validation_category(text, *, warning=False):
         ('no_han_answer', 'no_han_answer'),
         ('must end with an assistant', 'must_end_with_assistant'),
         ('repeated assistant turn', 'repeated_assistant_turn'),
+        ('print_price_mismatch', 'print_price_mismatch'),
+        ('print_price_unverified', 'print_price_unverified'),
+        ('slang_copied', 'slang_copied'),
+        ('slang_usage', 'slang_usage'),
+        ('slang_avoid', 'slang_avoid'),
+        ('order_format', 'order_format'),
+        ('order_total', 'order_total'),
+        ('order_person', 'order_person'),
     )
     for needle, category in categories:
         if needle in lowered:

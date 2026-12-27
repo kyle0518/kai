@@ -13,6 +13,9 @@ from tempfile import TemporaryDirectory
 import unicodedata
 
 from evaluation.benchmarks.sft import reserved_turns
+from sft_studio.dialogue import opening_text
+from sft_studio.print_cost import check_print_price
+from sft_studio.tasks import order_error
 from . import prep_workers, prepared_output
 from .data_progress import DataProgress, add_progress_option
 from .data_preview import add_preview_option, show_split_preview
@@ -171,6 +174,12 @@ def messages(row):
         raise ValueError('bad_roles')
     if not any(HAN.search(t['content']) for t in result if t['role'] == 'assistant'):
         raise ValueError('no_han_answer')
+    issue = order_error(result)
+    if issue:
+        raise ValueError(issue)
+    error, _ = check_print_price(result)
+    if error:
+        raise ValueError('print_price_mismatch')
     return result
 
 
@@ -404,6 +413,17 @@ def raw_size(item):
     return len(raw) if isinstance(raw, bytes) else 1024
 
 
+def _prompt_checks(reserved, turns):
+    # Compare the same opening across raw chat and Studio wrappers. Still scan
+    # the full JSON for copied benchmark material in the card or setting.
+    users = [t['content'] for t in turns if t['role'] == 'user']
+    opening = opening_text(users[0])
+    prompts = [key(text) for text in users]
+    if opening != users[0]:
+        prompts.insert(0, key(opening))
+    return prompts[0], reserved.overlaps(prompts)
+
+
 def screen_dialogue(reserved, item):
     line, raw = item
     try:
@@ -417,13 +437,13 @@ def screen_dialogue(reserved, item):
         return line, 'invalid_json', None
     except ValueError as exc:
         return line, str(exc), None
-    prompts = [key(t['content']) for t in turns if t['role'] == 'user']
+    first, blocked = _prompt_checks(reserved, turns)
     origin = None
     if (isinstance(row.get('id'), str) and re.fullmatch('[a-f0-9]{64}', row['id'])
             and isinstance(row.get('source'), int) and isinstance(row.get('row'), int)):
         origin = {k: row[k] for k in ('id', 'source', 'row')}
-    return line, None, (turns, label, digest(['prompt', prompts[0]]),
-                        reserved.overlaps(prompts), digest(turns), origin, studio)
+    return line, None, (turns, label, digest(['prompt', first]),
+                        blocked, digest(turns), origin, studio)
 
 
 def checked_lengths(results, length_batch):
@@ -545,10 +565,10 @@ def verify_dialogue(reserved, line):
     if studio is not None and row.get('studio_sha256') != digest(studio):
         raise ValueError('Studio lineage checksum mismatch')
     uid = digest(turns)
-    prompts = [key(t['content']) for t in turns if t['role'] == 'user']
-    if uid != row['id'] or reserved.overlaps(prompts):
+    first, blocked = _prompt_checks(reserved, turns)
+    if uid != row['id'] or blocked:
         raise ValueError('Invalid, duplicate or held-out example')
-    return uid, row['family_id'], prompts[0]
+    return uid, row['family_id'], first
 
 
 def verify(folder, *, jobs=None, progress=False):

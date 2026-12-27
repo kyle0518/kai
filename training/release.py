@@ -116,8 +116,9 @@ def verify_canary_export(path):
     manifest = _read_json(manifest_path, 'Studio export manifest')
     if not isinstance(manifest, dict) or manifest.get('schema') != EXPORT_SCHEMA:
         raise ValueError('Expected a kai_sft_export_v3 manifest')
-    if manifest.get('pipeline_version') != 3 or manifest.get('prompt_version') != 3:
-        raise ValueError('Canary export must use pipeline and prompt version 3')
+    prompt_version = manifest.get('prompt_version')
+    if manifest.get('pipeline_version') != 3 or type(prompt_version) is not int or prompt_version not in (3, 4):
+        raise ValueError('Canary export must use pipeline 3 and a supported prompt version')
     if manifest.get('mixed_provenance') is not False:
         raise ValueError('Canary export must have strict, unmixed provenance')
     fingerprint = manifest.get('config_fingerprint')
@@ -188,7 +189,7 @@ def verify_canary_export(path):
         if any(metadata.get(name) in (None, '', {}, []) for name in prep.STUDIO_REQUIRED_V3):
             raise ValueError('Canary row has incomplete Studio lineage')
         if type(metadata.get('pipeline_version')) is not int or metadata['pipeline_version'] != 3 \
-                or type(metadata.get('prompt_version')) is not int or metadata['prompt_version'] != 3:
+                or type(metadata.get('prompt_version')) is not int or metadata['prompt_version'] != prompt_version:
             raise ValueError('Canary row has inconsistent pipeline or prompt version')
         if metadata.get('config_fingerprint') != fingerprint:
             raise ValueError('Canary row configuration provenance does not match manifest')
@@ -224,7 +225,7 @@ def verify_canary_export(path):
             raise ValueError('Canary run provenance does not match exported rows')
         seen_runs.add(run_id)
         if run.get('status') != 'completed' or run.get('pipeline_version') != 3 \
-                or run.get('prompt_version') != 3 \
+                or type(run.get('prompt_version')) is not int or run.get('prompt_version') != prompt_version \
                 or run.get('config_fingerprint') != fingerprint:
             raise ValueError('Canary run provenance is incomplete or incompatible')
         code_sha256 = run.get('code_sha256')
@@ -290,6 +291,15 @@ def public_prepared_info(info):
     return {key: info[key] for key in ('manifest_sha256', 'studio', 'studio_exports')}
 
 
+def _matches_training_lineage(lineage, prepared):
+    """Accept the trainer's key and the original public spelling, never both."""
+    public = public_prepared_info(prepared)
+    if lineage == public:
+        return True
+    public['prepared_manifest_sha256'] = public.pop('manifest_sha256')
+    return lineage == public
+
+
 def verify_prepared_data(full_run, prepared_data):
     """Bind an evaluation to the exact prepared manifest recorded by training."""
     info = prepared_info(prepared_data)
@@ -299,7 +309,7 @@ def verify_prepared_data(full_run, prepared_data):
     lineage = run['signature'].get('data_lineage')
     if run['signature'].get('method') != 'full' or run['signature'].get('stage') != 'sft':
         raise ValueError('Expected a full SFT training run')
-    if lineage != public_prepared_info(info):
+    if not _matches_training_lineage(lineage, info):
         raise ValueError('Prepared data does not match the training run lineage')
     return info
 
@@ -335,7 +345,7 @@ def verify_training(folder, prepared):
     if not isinstance(signature, dict) or signature.get('method') != 'full' \
             or signature.get('stage') != 'sft':
         raise ValueError('Expected a completed full SFT run')
-    if signature.get('data_lineage') != public_prepared_info(prepared):
+    if not _matches_training_lineage(signature.get('data_lineage'), prepared):
         raise ValueError('Training lineage does not match prepared data')
     if summary.get('format') != 'kai-full-text-v1' or summary.get('training_complete') is not True \
             or type(summary.get('step')) is not int or summary['step'] <= 0:

@@ -17,7 +17,7 @@ from sft_studio.quality import analyze, quality_gate
 from sft_studio.store import Store
 from tests.test_sft_eval import Engine, MockTorch
 from tests.test_sft_studio import (
-    FAKE_SECRETS, character, gemini_raw, openai_raw, test_config,
+    FAKE_SECRETS, character, gemini_raw, openai_raw, test_config as studio_config,
 )
 from training import prepare_sft as prep
 from training import release
@@ -178,10 +178,31 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(chain['prepared']['studio']['rows'], 2)
         self.assertEqual(chain['evaluation']['reviewed_rows'], self.reviewed_rows)
 
+    def test_actual_trainer_manifest_key_is_bound_to_one_hash(self):
+        path = self.training / 'run.json'
+        run = json.loads(path.read_text())
+        lineage = run['signature']['data_lineage']
+        lineage['prepared_manifest_sha256'] = lineage.pop('manifest_sha256')
+        path.write_text(json.dumps(run))
+        config_path = self.evaluation / 'config.json'
+        config = json.loads(config_path.read_text())
+        config['engine']['full_checkpoint']['data_lineage'] = lineage
+        config_path.write_text(json.dumps(config))
+        self.assertEqual(release.verify_prepared_data(self.training, self.prepared), self.prepared_info)
+        self.chain()
+        for changes in (dict(prepared_manifest_sha256='0' * 64),
+                        dict(manifest_sha256=lineage['prepared_manifest_sha256'])):
+            run['signature']['data_lineage'] = dict(lineage, **changes)
+            path.write_text(json.dumps(run))
+            with self.assertRaisesRegex(ValueError, 'lineage'):
+                release.verify_prepared_data(self.training, self.prepared)
+            with self.assertRaisesRegex(ValueError, 'lineage'):
+                self.chain()
+
     def test_real_studio_export_manifest_is_accepted(self):
         from sft_studio.config import DEFAULT_SCENARIOS
 
-        config = test_config()
+        config = studio_config()
 
         def transport(url, headers, payload, timeout):
             if 'openai.test' in url:

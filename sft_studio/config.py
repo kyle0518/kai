@@ -267,6 +267,7 @@ class Config:
     generator_extra_rules: tuple
     user_simulator_extra_rules: tuple
     raw: dict
+    allow_slang: bool = False
 
     def base_url(self, provider):
         settings = self.providers.get(provider, {})
@@ -545,6 +546,16 @@ def _read_scenarios(path):
     return scenarios
 
 
+def checked_scenarios(scenarios):
+    checked = [_scenario(row, index) for index, row in enumerate(scenarios)]
+    if not checked:
+        raise ValueError('scenarios.jsonl must contain at least one scenario')
+    ids = [row['id'] for row in checked]
+    if len(ids) != len(set(ids)):
+        raise ValueError('Scenario IDs must be unique')
+    return checked
+
+
 def load_workspace(workspace):
     root = external_path(workspace, 'Workspace')
     try:
@@ -567,12 +578,7 @@ def load_workspace(workspace):
     except ValueError as error:
         raise ValueError(f'Invalid character.json: {error}') from error
     try:
-        checked = [_scenario(row, index) for index, row in enumerate(scenarios)]
-        if not checked:
-            raise ValueError('scenarios.jsonl must contain at least one scenario')
-        ids = [row['id'] for row in checked]
-        if len(ids) != len(set(ids)):
-            raise ValueError('Scenario IDs must be unique')
+        checked = checked_scenarios(scenarios)
     except ValueError as error:
         raise ValueError(f'Invalid scenarios.jsonl: {error}') from error
     return config, character, checked
