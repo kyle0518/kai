@@ -658,7 +658,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             depth = (mtp_config.depth_at(payload.get('seed', 42), step, payload.get('mtp_min_depth', high), high)
                      if high else None)
             if not step and payload.get('verify_lastkv_gates'):
-                from .verify_lastkv import HistoryGradients, gate_gradients
+                from .verify_lastkv import HistoryGradients
                 history = HistoryGradients(model)
             loss, norm = train.update(model, optimizer, scaler, rows, count, 0, device,
                                       parallel=parallel, mtp_depth=depth)
@@ -672,6 +672,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 checks.update(first_loss=loss, first_grad_norm=norm, gradients=gradients)
                 if payload.get('verify_lastkv_gates'):
                     checks['history_grad_norms'] = history.finish()
+                if payload.get('verify_lastkv_gates') or payload.get('verify_lastkv_blend'):
+                    from .verify_lastkv import gate_gradients
                     checks.update(gate_gradients(model))
             if group:
                 if device.type == 'cuda':
@@ -726,6 +728,13 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 measured_peak_bytes=peaks, cache=cache_status, setup_seconds=setup_elapsed,
                 gdn_dispatch=[r['backend'] for r in hw.get('gdn_kernel_dispatch', ())],
                 warmup_seconds=warmup_elapsed, varlen=hw.get('varlen'), **checks)), flush=True)
+        if group and target == 'cpu':
+            # DDP keeps its own process-group reference. Drop it while all peers
+            # and the default Gloo group are still alive, outside measurements.
+            import gc
+            del parallel, wrapper
+            gc.collect()
+            torch.distributed.barrier()
 
 
 def worker_main(raw):

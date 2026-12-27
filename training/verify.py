@@ -289,8 +289,7 @@ def _run(args, torch, snapshot_path):
             rows = [[i, args.max_length, rows[0][2]] for i in range(args.examples)]
         if long_ce:
             rows = rows[:1]  # First synthetic example uses the full context.
-        # LastKV changes only the treatment arm of its architecture-specific test.
-        model_options = {} if lastkv else verify_combo.model_options(args, config)
+        model_options = verify_combo.model_options(args, config)
     worlds = [1, len(indices)] if len(indices) > 1 and focus in ('all', 'ce') else [1]
     precision = args.mixed_precision
     if precision == 'auto':
@@ -346,8 +345,13 @@ def _run(args, torch, snapshot_path):
                   max_length=args.max_length, chunk_size=args.chunk_size, optimizer=args.optimizer)
     if size := getattr(args, 'lastkv_chunk_size', None):
         report['lastkv_chunk_size'] = size
-        print(f"LastKV | {size} tokens/chunk | CE chunk {args.chunk_size} | full activation checkpointing"
-              if lastkv else f"LastKV | {size} tokens/chunk")
+        chunks = max((n - 2) // size + 1 for _, n, _ in rows)
+        report['max_sample_chunks'] = chunks
+        print(f"LastKV | {size} tokens/chunk | up to {chunks} chunks per sample"
+              + (f" | CE chunk {args.chunk_size} | full activation checkpointing" if lastkv else ''))
+        if chunks < 3:
+            print('Short sample | older shared KV requires at least three chunks. '
+                  'Increase --max-length or use longer examples.')
     purpose = ('different architectures, compare training costs only' if lastkv
                else 'compare BF16 and FP8 cost and numerical drift, no equivalence claim' if focus == 'float8'
                else 'only matched, correct updates are compared')
@@ -472,11 +476,17 @@ def _run(args, torch, snapshot_path):
         if focus == 'execution' or combo:
             payload.update(activation_checkpointing=checkpointing, h2d_prefetch=h2d,
                            activation_offload_mib=args.activation_offload_mib)
-        if lastkv and args.optimizer == 'mix':
-            payload['optimizer_mix'] = args.optimizer_mix
+        if lastkv and name != 'lastkv':
+            base = dict(model_options['architecture_config'])
+            base.pop('lastkv_chunk_size', None)
+            payload['architecture_config'] = base
         if getattr(args, 'lastkv_chunk_size', None) and (not lastkv or name == 'lastkv'):
             payload['lastkv_chunk_size'] = args.lastkv_chunk_size
             payload['verify_lastkv_gates'] = lastkv
+            if combo and mode == 'single' and fixed and report['max_sample_chunks'] >= 2:
+                # The full synthetic sequence crosses a boundary in every arm.
+                # Check the gradients without adding hooks to compiled graphs.
+                payload['verify_lastkv_blend'] = True
         if lastkv:
             payload['eval_cache_tokens'] = args.max_length // args.lastkv_chunk_size * args.lastkv_chunk_size
         if packed_gdn:
@@ -547,6 +557,9 @@ def _run(args, torch, snapshot_path):
             return
         if row.get('gdn_dispatch'):
             print('  GDN | ' + ', '.join(row['gdn_dispatch']), flush=True)
+        if payload.get('verify_lastkv_blend') and row.get('gated_layers'):
+            print(f"  LastKV | {row['gated_layers']} blend layers | warmup gate grad norm "
+                  f"{row['gate_grad_norm']:.3g}", flush=True)
         if status := row.get('snapshot_status'):
             print(f"  Initial weights | {status} in {row['initialization_seconds']:.2f}s", flush=True)
             if status == 'saved':
@@ -637,7 +650,8 @@ def _run(args, torch, snapshot_path):
         from .verify_lastkv import finish
 
         # Each arm must be runnable independently, including after a dense OOM.
-        trial('dense', None)
+        report['lastkv_control'] = 'without-lastkv' if verify_combo.modified_backbone(args) else 'dense'
+        trial(report['lastkv_control'], None)
         trial('lastkv', None)
         return finish(report, results, failures, args.started, gdn_mode)
     if focus == 'float8':
@@ -673,7 +687,7 @@ def _run(args, torch, snapshot_path):
             trial('offload', 'full', checkpointing='offload')
     elif focus == 'kernels':
         from . import kernels
-        available = kernels.choices(precision, indices[:1])
+        available = kernels.for_model(config, precision, indices[:1], lastkv=bool(getattr(args, 'lastkv_chunk_size', None)))
         liger = kernels.installed('liger-kernel')
         if available or liger:
             trial('sdpa', None, dense_attention='sdpa')
@@ -735,11 +749,15 @@ def _run(args, torch, snapshot_path):
         trial('padding-free', 'bfd-padded', packed=True)
         # The native probes run before each worker loads timed updates. A
         # capability miss is never evidence for a kernel speedup.
-        if cpu or precision == 'off':
+        if getattr(args, 'lastkv_chunk_size', None):
+            skip('attention', 'LastKV uses segmented packed attention')
+        elif cpu or precision == 'off':
             skip('attention', 'FlashAttention requires CUDA FP16/BF16')
         else:
             trial('attention', 'padding-free', packed=True, attention='auto')
-        if cpu:
+        if getattr(args, 'lastkv_chunk_size', None):
+            skip('gdn', 'LastKV uses segmented packed GDN')
+        elif cpu:
             skip('gdn', 'native packed GDN requires CUDA')
         elif gdn_mode == 'off':
             skip('gdn', 'using PyTorch GDN for this comparison')
@@ -830,6 +848,8 @@ def main(argv=None):
     float8_training.add_options(p)
     p.add_argument('--compile', dest='compile_mode', choices=('off', 'block', 'mlp'), help='scope for compile (block) or combo (off)')
     from .model_flags import add_lastkv_option, check_lastkv
+    from . import model_preset
+    model_preset.add_option(p)
     add_lastkv_option(p)
     verify_combo.add_options(p)
     verify_combo.add_model_options(p)
@@ -841,7 +861,7 @@ def main(argv=None):
                         'cp and cp-fsdp2 split full sequences, ddp compares gradient copies, '
                         'float8 measures speed and drift against BF16, long-ce uses one full sequence, '
                         'fsdp2 compares communication policies, batching compares grouping policies, gdn diagnoses startup, packed-gdn compares GDN training')
-    p.add_argument('--max-length', type=int, help='default 512, or 2048 for --focus long-ce or lastkv')
+    p.add_argument('--max-length', type=int, help='default 512, 1024 with --kai, 2048 for long-ce, lastkv or cp-fsdp2')
     p.add_argument('--examples', type=int, help='default 4, fixed at 1 for --focus long-ce or lastkv')
     p.add_argument('--token-budget', type=int)
     p.add_argument('--chunk-size', type=int, help='logit rows per CE chunk (default 256)')
@@ -916,11 +936,12 @@ def main(argv=None):
     if (args.streamed or args.cut) and args.focus not in ('ce', 'long-ce', 'all', 'combo'):
         p.error('--streamed and --cut require --focus ce, long-ce or all')
     if args.max_length is None:
-        args.max_length = 2048 if long_ce or args.focus == 'cp-fsdp2' else 512
+        args.max_length = 2048 if long_ce or args.focus == 'cp-fsdp2' else 1024 if args.kai else 512
     if args.focus == 'lastkv' and args.lastkv_chunk_size is None:
-        args.lastkv_chunk_size = 256
+        args.lastkv_chunk_size = model_preset.LASTKV_CHUNK_SIZE
     if args.lastkv_chunk_size is not None and args.focus not in (
-            'lastkv', 'mp', 'fsdp2', 'execution', 'ce', 'long-ce', 'compile', 'combo'):
+            'lastkv', 'mp', 'fsdp2', 'execution', 'ce', 'long-ce', 'compile', 'combo', 'ddp',
+            'all', 'packing', 'batching', 'kernels'):
         p.error('Use --focus lastkv to measure LastKV training cost')
     check_lastkv(p, args)
     verify_combo.check_model(p, args)

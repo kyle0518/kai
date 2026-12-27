@@ -90,6 +90,32 @@ def test_combo_frozen_packing_groups_and_per_component_filter(simulate):
     assert calls[1]['activation_checkpointing'] == calls[0]['activation_checkpointing']
 
 
+def test_kai_even_all_off_keeps_the_architecture(simulate):
+    result, calls = simulate('--kai', '--lastkv-chunk-size', '8')
+    assert result['max_sample_chunks'] == 4 and result['runs'][-1]['name'] == 'all-off'
+    assert len(calls) == 4
+    for p in calls:
+        assert p['architecture_config'] == result['architecture']
+        assert p['lastkv_chunk_size'] == p['architecture_config']['lastkv_chunk_size'] == 8
+        assert p['ple_groups'] and p['mtp_depth'] == 2 and p['verify_lastkv_blend']
+        assert p['optimizer_mix'] == result['optimizer_mix']
+
+
+def test_lastkv_control_only_changes_lastkv_on_kai(simulate, capsys):
+    result, calls = simulate('--focus', 'lastkv', '--kai', '--lastkv-chunk-size=8',
+                             changes={1: dict(gate_grad_norm=.1, gated_layers=5,
+                                              history_grad_norms=dict(key=.1, value=.2))})
+    control, treatment = calls
+    assert result['lastkv_control'] == 'without-lastkv'
+    assert 'LastKV vs without-lastkv' in capsys.readouterr().out
+    assert 'lastkv_chunk_size' not in control
+    assert dict(control['architecture_config'], lastkv_chunk_size=8) == treatment['architecture_config']
+    assert control['architecture_config']['architecture'] == 'dualloop'
+    assert control['ple_groups'] and control['mtp_depth'] == 2
+    assert {k for k in treatment if treatment[k] != control.get(k)} == {
+        'architecture_config', 'lastkv_chunk_size', 'verify_lastkv_gates'}
+
+
 @pytest.mark.parametrize('rate,verdict', [(100., 'HARMFUL'), (125., 'INCONCLUSIVE')])
 def test_detect_reverse_regression_and_noise(simulate, rate, verdict):
     result, calls = simulate('--ablate', 'ce', rates=(100., 125., 125., rate))
@@ -176,3 +202,8 @@ def test_combined_worker_must_execute_the_selected_features():
         verify_combo.audit_worker(payload, model, dict(activation_checkpointing='full'))
     with pytest.raises(RuntimeError, match='pipeline'):
         verify_combo.audit_worker(dict(payload, mp_pipeline=True), model, dict(activation_checkpointing='mixer'))
+    with pytest.raises(RuntimeError, match='LastKV'):
+        verify_combo.audit_worker(dict(payload, architecture_config=dict(lastkv_chunk_size=8)), model, {})
+    model.model = NS(kai_lastkv_chunk_size=8)
+    verify_combo.audit_worker(dict(payload, architecture_config=dict(lastkv_chunk_size=8)),
+                              model, dict(activation_checkpointing='mixer'))

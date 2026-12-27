@@ -9,6 +9,8 @@ These tables cover commonly used options. Use `./kai --help`, `./kai plan --help
 
 Run `./kai verify` for a five-minute budget including worker setup and warmup. Add `--budget-seconds N` or `--json FILE` as needed. Use `--focus ce` for standard and chunked CE on single GPU and eligible DDP layouts, `--focus long-ce` for one full synthetic sequence on one GPU (default length 2048), or `--focus packing` for grouping and native kernels on one GPU. It measures matched random-weight training updates and checks first-step loss and gradients. CONFIRMED requires a second win with reversed run order. See the [verification guide in Traditional Chinese](../guides/verify.zh-TW.md).
 
+Use `--kai` with CPT or SFT in Plan, Verify and Train. For example, `./kai verify cpt --kai --focus combo --optimizer mix --examples 2 --repeats 3` keeps the entire model including LastKV fixed across execution trials. Only `--kai --focus lastkv` removes LastKV in the control.
+
 Use `./kai verify cpt --focus combo --optimizer mix --repeats 3` for a leave-one-out ablation. The default recipe enables chunked CE and alternate checkpointing on one GPU. Pass the training flags for your layout and architecture, for example `--loop --loop-lora --compile mlp`. Each control removes one optimization from the same recipe, keeping weights, tokens and device placement fixed. Positive speed and peak savings favor enabling the feature. The overall result compares the combination with all controls disabled. Individual effects need not add up. Use `--ablate checkpoint ce` to run only those removals. Check coverage for OOM or timeouts before interpreting results.
 
 Use [LastKV](architecture-lab.md#lastkv) with `./kai verify cpt --focus lastkv --lastkv-chunk-size 256` to compare training speed, peak memory and evaluation KV storage separately. It checks gradients within each architecture. Loss parity across architectures is not expected.
@@ -45,11 +47,12 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--output DIR` | `runs/cpt-01` or `runs/sft-01` | If omitted, suggests the first free numbered directory. If supplied and free, uses that exact path; if it already exists, plans the `run-NNNN` child that `kai train` would claim. |
 | `--model MODEL` | Pinned `Qwen/Qwen3.5-2B` (Instruct) | Specify `Qwen/Qwen3.5-2B-Base` for the base model, another compatible Qwen3.5 Hub model, or a local snapshot. |
 | `--revision REF` | Built-ins stay pinned; other Hub models use their latest default-branch commit | A Hub commit, tag, or branch can override this. The planner prints the resolved SHA for training. Omit for local snapshots. |
+| `--kai` | Off | Enable Loop, Loop LoRA, S₀, Block AttnRes, ESC, gated residual, PLE, MTP and LastKV together. LastKV defaults to 256 tokens per chunk. |
 | `--loop` | Off (Dense) | Enable the two repeated central cores for the plan and suggested command. |
 | `--loop-layers N` | `8` with `--loop` | Set the fresh central width. N is a multiple of 4, at least 8, and leaves complete groups on both sides; the planner and emitted command use the same width. |
 | `--loop-lora` | Off | Requires `--loop`. Apply LoRA to DeltaNet or full attention and the MLP in every core layer on its second visit. Fresh runs also give this visit two independent RMSNorms per layer. |
 | `--loop-lora-rank R` | `8` when new | Requires `--loop-lora`. Omit to inherit the saved rank on resume or transfer. |
-| `--lastkv-chunk-size N` | off | Use LastKV with N decoder tokens per chunk. Changes attention history. Use the same N to resume or transfer. |
+| `--lastkv-chunk-size N` | `256` with `--kai`, otherwise off | Use LastKV with N decoder tokens per chunk. Changes attention history. Use the same N to resume or transfer. |
 | `--s0` | off | Train one zero-initialized recurrent state per Gated DeltaNet layer alongside the backbone. |
 | `--block-attnres` | off | Read earlier group updates at four-layer boundaries with a zero-initialized gate. |
 | `--esc` | off | Add the normalized input embedding before each layer’s first visit using a separate scalar initialized to zero. |
@@ -141,12 +144,13 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--best-loss-ema ALPHA` | `0` | With `--save-best`, select by an EMA of validation loss. `0` uses raw loss and `1` is equivalent to raw loss; values between smooth selection only. Raw best loss and step remain authoritative. Requires `--save-best`. Legacy-only; multi-dataset selection uses the raw configured objective. |
 | `--keep-best-previous` | Off | With `--save-best`, rotate the replaced best checkpoint and sidecar to `checkpoint.best.prev.pt` / `.json`. A corrupt primary can then fall back to the previous verified best. |
 | `--restore-best PATH` | Unset | Start from the best weights with a fresh optimizer, scaler and data cursor. For PLE, use `--ple` with the original model and architecture. Omit `--ple-groups` to inherit the saved groups. The trainer verifies and reuses the original n-gram index. The mixed optimizer uses trained PLE rates. `run.json` records the loaded path, SHA-256 and step. Incompatible with `--resume`, `--init-full` and `--dry-run`. |
+| `--kai` | Off | Enable Loop, Loop LoRA, S₀, Block AttnRes, ESC, gated residual, PLE, MTP and LastKV together. LastKV defaults to 256 tokens per chunk. |
 | `--loop` | Off (Dense) | Enable Loop Transformer. |
 | `--loop-layers N` | `8` for a fresh Loop; inherited on resume | Adjust the central width (multiple of 4, minimum 8). Resume and same-type transfer omit it to keep the exact saved interval; an explicit conflicting width is rejected. |
 | `--ple` | Off | Enable N-gram gated injection; set reader sites with `--ple-groups`. |
 | `--loop-lora` | Off | Requires `--loop`. Apply LoRA to DeltaNet or full attention and the MLP in every core layer on its second visit. Fresh runs also give this visit two independent RMSNorms per layer. |
 | `--loop-lora-rank R` | `8` when new | Requires `--loop-lora`. Omit to inherit the saved rank on resume or transfer. |
-| `--lastkv-chunk-size N` | off | Use LastKV with N decoder tokens per chunk. Changes attention history. Use the same N to resume or transfer. |
+| `--lastkv-chunk-size N` | `256` with `--kai`, otherwise off | Use LastKV with N decoder tokens per chunk. Changes attention history. Use the same N to resume or transfer. |
 | `--s0` | off | Train one zero-initialized recurrent state per Gated DeltaNet layer alongside the backbone. |
 | `--block-attnres` | off | Read earlier group updates at four-layer boundaries with a zero-initialized gate. |
 | `--esc` | off | Add the normalized input embedding before each layer’s first visit using a separate scalar initialized to zero. |

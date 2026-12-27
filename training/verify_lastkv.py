@@ -126,7 +126,8 @@ def record(row):
 def finish(report, results, failures, started, gdn_mode):
     from .planning.timing import compare_speed
 
-    control, candidate = results.get('dense'), results.get('lastkv')
+    control_name = report.get('lastkv_control', 'dense')
+    control, candidate = results.get(control_name), results.get('lastkv')
     reason = None
     if not control or not candidate:
         reason = 'incomplete pair'
@@ -143,7 +144,7 @@ def finish(report, results, failures, started, gdn_mode):
         timing = report['cost_comparison'] = compare_speed(control, candidate)
         saving = timing['peak_saving']
         memory = f'{saving:+.1%}' if saving is not None else 'n/a'
-        print(f"LastKV vs dense | speed {timing['speed_delta']:+.1%} ({timing['verdict']}) | "
+        print(f"LastKV vs {control_name} | speed {timing['speed_delta']:+.1%} ({timing['verdict']}) | "
               f"training peak saved {memory} | {candidate['supervised_tokens']:,} supervised tokens/update")
         base_kv, new_kv = control.get('eval_cache'), candidate.get('eval_cache')
         if base_kv and new_kv and base_kv['tokens'] == new_kv['tokens']:

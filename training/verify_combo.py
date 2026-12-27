@@ -149,6 +149,11 @@ def add_model_options(parser):
     mtp_config.add_options(group)
 
 
+def modified_backbone(args):
+    return (args.architecture != 'dense' or args.block_attnres or args.gated_residual or args.esc
+            or args.s0 or args.ple or args.mtp)
+
+
 def check_model(parser, args):
     from kai_model import mtp_config, ple_config
     from . import model_flags
@@ -162,9 +167,7 @@ def check_model(parser, args):
             args.ple_groups = ple_config.groups(args.ple_groups)
         except ValueError as error:
             parser.error(str(error))
-    modified = (args.architecture != 'dense' or args.block_attnres or args.gated_residual or args.esc
-                or args.s0 or args.ple or args.mtp)
-    if modified and args.focus in ('gdn', 'lastkv', 'float8', 'cp', 'cp-fsdp2'):
+    if modified_backbone(args) and args.focus in ('gdn', 'float8', 'cp', 'cp-fsdp2'):
         parser.error(f'--focus {args.focus} uses the original Dense backbone')
     if ((args.focus == 'mp' or args.parallelism == 'mp-pipeline')
             and (args.esc or args.block_attnres or args.ple or args.mtp)):
@@ -180,6 +183,9 @@ def model_options(args, config):
 
 def audit_worker(payload, model, hw):
     """Check actual paths on every participating rank, outside the timed region."""
+    if (payload.get('architecture_config') or {}).get('lastkv_chunk_size') != getattr(
+            getattr(model, 'model', None), 'kai_lastkv_chunk_size', None):
+        raise RuntimeError('Combined trial did not install the selected LastKV architecture')
     if getattr(model, '_kai_linear_ce', None) != payload['linear_ce']:
         raise RuntimeError('Combined trial did not install the requested CE policy')
     if hw.get('activation_checkpointing') != payload['activation_checkpointing']:

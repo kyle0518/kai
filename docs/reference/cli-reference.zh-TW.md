@@ -9,6 +9,8 @@
 
 預設總預算五分鐘，含程序啟動、編譯與暖機。可加 `--budget-seconds N` 或 `--json FILE`。用 `--focus ce` 測單卡與 DDP 的一般及分塊 CE，`--focus long-ce` 測單卡一條完整合成序列（預設 2048），`--focus packing` 測單卡分組與原生核心。各組比較相同工作量的訓練更新，並核對首步 loss 與梯度。詳見[限時消融實驗](../guides/verify.zh-TW.md)。
 
+CPT 和 SFT 的計畫、驗證與訓練都能使用 `--kai`。例如 `./kai verify cpt --kai --focus combo --optimizer mix --examples 2 --repeats 3` 會保留完整架構和 LastKV，逐項驗證執行設定。只有 `--kai --focus lastkv` 會關閉對照組的 LastKV。
+
 用 `./kai verify cpt --focus combo --optimizer mix --repeats 3` 做[整套設定逐項消融](../guides/verify.zh-TW.md#整套設定逐項消融)。預設單卡、chunked CE、隔層重算，可沿用訓練旗標指定架構與分卡。需要只測部分項目時，加上 `--ablate checkpoint ce`。速度與顯存欄的正數都代表啟用該項有利。
 
 用 `./kai verify cpt --focus lastkv --lastkv-chunk-size 256` 分別比較 [LastKV](architecture-lab.zh-TW.md#lastkv) 的訓練速度、峰值顯存和評估時的 KV 用量。兩種架構各自檢查梯度，允許 loss 不同。
@@ -45,11 +47,12 @@ CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`�
 | `--output DIR` | `runs/cpt-01` 或 `runs/sft-01` | 未指定時依序找未使用的編號。有指定且尚未存在就保留該路徑；已存在時，規劃 `kai train` 會使用的 `run-NNNN` 子目錄。 |
 | `--model MODEL` | 固定版 `Qwen/Qwen3.5-2B`（指令版） | 要從 Base 起跑可指定 `Qwen/Qwen3.5-2B-Base`，也可選其他相容的 Qwen3.5 Hub 模型或本機權重。 |
 | `--revision REF` | 內建模型沿用固定版本；其他 Hub 模型用預設分支最新 commit | 可用 Hub commit、標籤或分支覆寫；建議指令會帶入解析後的 SHA。本機權重不用填。 |
+| `--kai` | 關閉 | 整套 KAI 架構包含 Loop、Loop LoRA、S₀、Block AttnRes、ESC、Gated Residual、PLE、MTP 和 LastKV。LastKV 預設每塊 256 個 token。 |
 | `--loop` | 關閉（Dense） | 規劃並產生採用 Loop 中間雙核心的訓練指令。 |
 | `--loop-layers N` | 搭配 `--loop` 時為 `8` | 設定全新中央寬度。N 需為 4 的倍數且至少 8，並前後保留完整組；規劃與產生的指令使用相同寬度。 |
 | `--loop-lora` | 關閉 | 需搭配 `--loop`。兩個核心的每一層都在第二輪對 DeltaNet 或全注意力投影，以及 MLP 投影加入 LoRA。新建時第二輪獨立訓練兩組 RMSNorm。 |
 | `--loop-lora-rank R` | 新建為 `8` | 需搭配 `--loop-lora`。續訓與沿用既有 LoRA 時省略即可繼承原值。 |
-| `--lastkv-chunk-size N` | 關閉 | 使用 LastKV，每區塊 N 個解碼器輸入 token。會改變注意力歷史，續訓或轉階段時須沿用 N。 |
+| `--lastkv-chunk-size N` | `--kai` 時為 `256`，其餘關閉 | 使用 LastKV，每區塊 N 個解碼器輸入 token。會改變注意力歷史，續訓或轉階段時須沿用 N。 |
 | `--s0` | 關閉 | 每個 Gated DeltaNet 層各有一份可訓練的初始記憶，從零開始，與主幹一起更新。 |
 | `--block-attnres` | 關閉 | 每四層讀取前面各組的更新，以零初始化閘門加回殘差。 |
 | `--esc` | 關閉 | 各層首次執行前，用獨立的零初始化係數加回正規化後的輸入 embedding。 |
@@ -142,12 +145,13 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--best-loss-ema ALPHA` | `0` | 搭配 `--save-best`，以驗證 loss 的 EMA 選 checkpoint。`0` 使用原始 loss，`1` 等同原始 loss；中間值只平滑挑選分數。最佳原始 loss 與步數仍以實際值為準。須搭配 `--save-best`。只適用舊版；多資料集挑選使用 YAML 設定的原始目標分數。 |
 | `--keep-best-previous` | 關閉 | 搭配 `--save-best`，把被替換的最佳 checkpoint 與旁檔輪轉為 `checkpoint.best.prev.pt`／`.json`。主檔損壞時可回退到前一份已核對的最佳結果。 |
 | `--restore-best PATH` | 未設定 | 從最佳權重開始新訓練，重設優化器、scaler 和資料游標。PLE 模型需加 `--ple` 並沿用原模型與架構。省略 `--ple-groups` 即沿用原群組。訓練器會還原並核對原始詞組索引，混合優化器使用已訓練 PLE 的學習率。實際載入的檔案、SHA-256 和步數記在 `run.json`。不可與 `--resume`、`--init-full` 或 `--dry-run` 同用。 |
+| `--kai` | 關閉 | 整套 KAI 架構包含 Loop、Loop LoRA、S₀、Block AttnRes、ESC、Gated Residual、PLE、MTP 和 LastKV。LastKV 預設每塊 256 個 token。 |
 | `--loop` | 關閉（Dense） | 開啟 Loop Transformer。 |
 | `--loop-layers N` | 全新 Loop 為 `8`；續跑時繼承舊值 | 調整中央寬度（4 的倍數、至少 8）。resume 與同類型轉移省略它就保留確切的舊區間；明確指定衝突寬度會被拒絕。 |
 | `--ple` | 關閉 | 注入 N-gram 查表特徵；用 `--ple-groups` 控制注入位置。 |
 | `--loop-lora` | 關閉 | 需搭配 `--loop`。兩個核心的每一層都在第二輪對 DeltaNet 或全注意力投影，以及 MLP 投影加入 LoRA。新建時第二輪獨立訓練兩組 RMSNorm。 |
 | `--loop-lora-rank R` | 新建為 `8` | 需搭配 `--loop-lora`。續訓與沿用既有 LoRA 時省略即可繼承原值。 |
-| `--lastkv-chunk-size N` | 關閉 | 使用 LastKV，每區塊 N 個解碼器輸入 token。會改變注意力歷史，續訓或轉階段時須沿用 N。 |
+| `--lastkv-chunk-size N` | `--kai` 時為 `256`，其餘關閉 | 使用 LastKV，每區塊 N 個解碼器輸入 token。會改變注意力歷史，續訓或轉階段時須沿用 N。 |
 | `--s0` | 關閉 | 每個 Gated DeltaNet 層各有一份可訓練的初始記憶，從零開始，與主幹一起更新。 |
 | `--block-attnres` | 關閉 | 每四層讀取前面各組的更新，以零初始化閘門加回殘差。 |
 | `--esc` | 關閉 | 各層首次執行前，用獨立的零初始化係數加回正規化後的輸入 embedding。 |

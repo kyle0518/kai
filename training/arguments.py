@@ -41,6 +41,9 @@ def add_runtime(parser, *, context=False):
     add_precision_options(parser)
     add_model_split(parser)
     add_parallelism_option(parser, context=context)
+    if parser.get_default('stage') in ('cpt', 'sft'):
+        from . import model_preset
+        model_preset.add_option(parser)
     add_attention_options(parser)
     parser.add_argument('--output', type=Path,
                         help='output path; kai train reuses existing directories via run-NNNN or resume-NNNN children')

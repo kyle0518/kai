@@ -10,11 +10,15 @@
 
 ## 整套設定逐項消融
 
+`--kai` 在 `plan`、`verify`、`train` 的 CPT 和 SFT 入口啟用相同的模型架構。包含 Loop、第二輪 LoRA 與獨立 RMSNorm、S₀、Block AttnRes、ESC、Gated Residual、PLE、MTP 和 LastKV。LastKV 預設每塊 256 個解碼器輸入 token，可用 `--lastkv-chunk-size N` 覆寫。一般消融的每一組都保留這些模組，包含 `all-off`。省略全部架構旗標時沿用原本的 Dense 模型。
+
+在終端看 `Architecture` 和 `LastKV` 可確認實際配置。單卡等長合成樣本跨越區塊時，`combo` 也會在暖機後檢查每層 LastKV 混合閘門的梯度。至少要有三個區塊才會讀到較早的共用歷史。預設 `--kai` 在一般驗證用 1024 token。若需續訓，把原本的區塊大小和其他架構設定一起帶入。
+
 `--focus combo` 量測各項最佳化放在一起時的實際貢獻。先跑 `combined`，再每次只換回一項基準設定。至少開兩項時，最後再測一次全部改回基準的 `all-off`。預設單卡、每個微批一筆、四筆等長合成樣本、chunked CE、隔層重算，關閉編譯。下列命令各自有 300 秒預算。
 
 ```bash
 ./kai verify cpt --focus combo --optimizer mix --max-length 512 --repeats 3
-./kai verify cpt --focus combo --optimizer mix --loop --loop-lora --max-length 512 --repeats 3
+./kai verify cpt --kai --focus combo --optimizer mix --max-length 1024 --examples 2 --repeats 3
 ```
 
 要重現 Plan 選出的執行方式，帶入相同的模型、架構、精度、CE、重算、分卡和批次參數。下例沿用某次雙卡 Plan 的第 6 層切點，其他模型應代入自己的切點。用 `--examples` 指定一次更新的全域樣本數。以四筆短測時，流水線填充比例可能和正式十六筆更新不同。
@@ -81,21 +85,21 @@
 ## LastKV
 
 ```bash
-./.venv/bin/python kai verify cpt --focus lastkv --model Qwen/Qwen3.5-0.8B \
-  --optimizer mix --max-length 1024 --lastkv-chunk-size 256 --repeats 3 --budget-seconds 300
+./.venv/bin/python kai verify cpt --kai --focus lastkv --model Qwen/Qwen3.5-0.8B \
+  --optimizer mix --max-length 1024 --repeats 3 --budget-seconds 300
 ```
 
 單卡各測一次原架構和 [LastKV](../reference/architecture-lab.zh-TW.md#lastkv)，使用相同的合成序列、全層啟用重算與分塊 CE。每組先暖機一次，再計時三次更新。`--lastkv-chunk-size` 控制歷史區塊，`--chunk-size` 控制 CE 分塊，兩者獨立。請讓 `--max-length - 1` 大於兩個歷史區塊，才能測到更早的共用歷史。
 
 - `First boundary gradients` 會檢查第一個區塊傳往後續區塊的 KV 和 GDN 狀態是否收到梯度，另檢查每層混合閘門。兩種架構的 loss 和梯度可以不同。
-- `LastKV vs dense` 顯示訓練吞吐量和訓練峰值顯存的差異。只有工作量、CE、裝置和 GDN 後端一致且兩組都完成才會比較。
+- `--kai --focus lastkv` 的 `without-lastkv` 對照組只關掉 LastKV，其他模型模組全部保留。若未指定其他架構模組，對照組會標為 `dense`。只有工作量、CE、裝置和 GDN 後端一致且兩組都完成才會比較。
 - `Eval Full Attention KV saved` 單獨量測推論時，最後一個完整區塊邊界上的 KV 儲存量。它不含 GDN、權重和訓練中間張量。若推論沒有完成，請看 `Eval cache unavailable`。
 
-要進一步比較 LastKV 在同一架構下的執行方式，可保留 `--lastkv-chunk-size 256 --max-length 1024`，將焦點改為 `--focus mp` 或 `--focus fsdp2`。要為實際資料選擇執行方式，可用下列命令。
+可用 `--kai --focus fsdp2` 比較分片策略，或 `--kai --focus combo --parallelism mp` 測試串行模型平行。現有流水線無法同時傳遞 ESC、Block AttnRes、PLE 和 MTP 所需的跨層資訊，完整架構會排除 `mp-pipeline`。要為實際資料選擇執行方式，可用下列命令。
 
 ```bash
-./.venv/bin/python kai plan cpt --model Qwen/Qwen3.5-0.8B --data data/cpt \
-  --optimizer mix --max-length 1024 --lastkv-chunk-size 256 --budget-seconds 360
+./.venv/bin/python kai plan cpt --kai --model Qwen/Qwen3.5-0.8B --data data/cpt \
+  --optimizer mix --max-length 1024 --budget-seconds 600
 ```
 
 ## 比較 torch.compile
