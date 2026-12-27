@@ -152,6 +152,11 @@ class TerminalProgress:
         if 'train_prompts' in row:
             self.section('Data', f'Train {number(row.get("train_prompts"))} prompts  |  '
                                   f'Validation {number(row.get("validation_prompts"))} prompts')
+            if 'max_sampled_tokens' in row:
+                self.section('Rollout', f'{clean(row.get("verifier"))}  |  {number(row.get("group_size"))} answers '
+                             f'per prompt, batch {number(row.get("rollout_batch_size"))}  |  '
+                             f'up to {number(row.get("max_groups"))} groups, {number(row["max_sampled_tokens"])} '
+                             f'generated tokens, {number(row.get("max_optimizer_steps"))} updates')
             return
         cells = []
         for name, title in (('train', 'Train'), ('validation', 'Validation')):
@@ -239,6 +244,16 @@ class TerminalProgress:
         if self.notebook_live:
             self.phase('Training', step)
 
+    def rollout_summary(self, row):
+        stats = row['rollouts']
+        label = {'probe': 'Probe', 'no_signal': 'No signal'}.get(row.get('status'), 'Rollout')
+        self.section(label, f'{number(stats.get("mixed"))}/{number(stats.get("groups"))} mixed groups  |  '
+                     f'{number(stats.get("all_correct"))} all correct  |  {number(stats.get("all_wrong"))} all wrong  |  '
+                     f'{number(stats.get("equal_reward_tokens"))}/{number(stats.get("sampled_tokens"))} '
+                     'tokens in equal-reward groups')
+        if stats.get('outcomes'):
+            self.section('Answers', '  |  '.join(f'{clean(k)} {number(v)}' for k, v in stats['outcomes'].items()))
+
     def summary(self, row, step):
         if self.notebook_live and self.last_progress is not None:
             old = self.separator + 'saving and validating'
@@ -277,6 +292,8 @@ class TerminalProgress:
                 cells.append(f'{row["attempt"]:,} attempts total')
             if row.get('stop_reason') == 'epoch_limit' and self.bounds() and step < self.bounds():
                 cells.append('data exhausted before planned successful updates')
+        if isinstance(row.get('rollouts'), dict) and row['rollouts'].get('groups'):
+            self.rollout_summary(row)
         self.section('Complete', '  |  '.join(cells))
         if self.output:
             self.section('Files', f'{clean(self.output)}/  (metrics.jsonl, summary.json, checkpoint.pt)')
@@ -315,6 +332,13 @@ class TerminalProgress:
             elif isinstance(warmup := row.get('warmup'), dict):
                 self.section('Warmup', f'Auto LR warmup {number(warmup["steps"])}/'
                              f'{number(warmup["planned_updates"])} updates ({number(warmup["ratio"], ".1%")})')
+        elif row.get('status') in ('probe', 'no_signal') and isinstance(row.get('rollouts'), dict):
+            self.rollout_summary(row)
+            if self.output:
+                self.section('Files', f'{clean(self.output)}/  (metrics.jsonl, summary.json)')
+        elif type(row.get('probe_group')) is int:
+            self.section('Probe', f'Group {number(row["probe_group"])}  |  {clean(row.get("outcome"))}  |  '
+                         f'correct {number(row.get("exact"), ".1%")}  |  {number(row.get("sampled_tokens"))} tokens')
         elif isinstance(row.get('files'), dict) and isinstance(row.get('counts'), dict) and (
                 all(isinstance(row['files'].get(k), dict) for k in ('train', 'validation'))):
             train = number(row['files']['train'].get('rows'))
@@ -398,6 +422,8 @@ class TerminalProgress:
                 extras.append(f'val {row["validation_seconds"]:.2f}s')
             if numeric(row.get('validation_overhead_fraction')):
                 extras.append(f'val overhead {row["validation_overhead_fraction"]:.1%}')
+        elif row.get('validation_kind') == 'periodic' and numeric(row.get('validation_exact')):
+            extras.append(f'val exact {row["validation_exact"]:.1%}')
         elif row.get('validation_kind') == 'periodic_incomplete':
             extras.append('val incomplete')
         elif row.get('validation_kind') == 'periodic_deferred':

@@ -16,6 +16,7 @@ COMMANDS = {
     'clean': 'clean your TXT folder: clean --input TXT_DIR --output JSONL',
     'prepare': 'prepare or verify a split: prepare {cpt,sft,rl,qat} [options]',
     'sft-data': 'generate and review multi-turn SFT dialogues with external API credentials',
+    'rl-data': 'generate or check offline zh-TW code-update tasks for RLVR',
     'smoke': 'run one full SFT update using synthetic examples',
     'train': 'train a stage: train {cpt,sft,rl,qat} --data DIR --output NEW_DIR [options]',
     'eval': 'compare a completed run against the base model',
@@ -153,6 +154,8 @@ def main(argv=None, *, started=None):
     if command == 'sft-data':
         from sft_studio.cli import main as sft_data_main
         return sft_data_main(tail)
+    if command == 'rl-data':
+        return import_module('training.rl_tasks').main(tail)
     if command == 'smoke':
         from .progress import training_display
         with training_display('sft', tail):
@@ -173,7 +176,10 @@ def main(argv=None, *, started=None):
         with ExitStack() as contexts:
             try:
                 flags = contexts.enter_context(training_output(flags))
-                flags = prepare_cli(stage, flags)
+                # Frozen RL probes reject --resume. Let the RL parser do so
+                # before a repo-style resume could download a full checkpoint.
+                if stage != 'rl' or not any(f.split('=', 1)[0] == '--probe-groups' for f in flags):
+                    flags = prepare_cli(stage, flags)
             except (ValueError, OSError) as error:
                 stage_parser.error(str(error))
             contexts.enter_context(training_display(stage, flags))

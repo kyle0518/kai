@@ -84,6 +84,18 @@ CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`�
 
 啟用 token batching 且 `--data` 下有備好的 `train.jsonl` 時，JSON 規劃也會包含 `batching`（解析後的政策）與 `batching_metrics`（第 0 輪的 `packed_batches`、`valid_tokens`、`padding_ratio`、`packing_utilization`）。建議指令會保留原始預算、範圍與 shuffle 設定。Token batching 不支援 MP pipeline，請用單卡、DDP、FSDP2 或串行 MP；隔離與驗證細節見[變長序列打包](variable-length.zh-TW.md)。
 
+<a id="rl-data"></a>
+## RL 任務資料：`./kai rl-data`
+
+離線產生或檢查繁體中文代號更新題，不連網、不呼叫模型。每列包含 `family_id`、`prompt` 與嚴格 JSON 物件 `answer`；相關事件序列會留在同一家族。
+
+| 指令 | 用途 |
+| --- | --- |
+| `./kai rl-data generate --output PATH --families 40 --variants 2 [--seed 42]` | 寫入新的 `.jsonl`。可使用 2–64 個獨立家族，每家族 1–8 個變體；不會覆蓋既有輸出。 |
+| `./kai rl-data check --input PATH` | 用與產生器獨立的反向重播檢查可見事件，拒絕非法家族、重複 prompt 或錯誤答案。 |
+
+產生的答案供 `./kai train rl --verifier json` 使用。來源 JSONL 應放在 Git checkout 外，再用 `./kai prepare rl` 建立訓練／驗證切分。
+
 <a id="train"></a>
 ## 訓練：`./kai train`
 
@@ -163,6 +175,22 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--wandb-project PROJECT` | 新訓練用 `WANDB_PROJECT`；未設定則不監控 | `--wandb-project kai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
 | `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `HF_CHECKPOINT_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](../guides/time-limits.zh-TW.md)。 |
 | `--upload-buffer` | 有設限時時，取 `15m` 和總時間 `20%` 中較短者 | `--upload-buffer 20m` 會預留最後 20 分鐘存檔與上傳。 |
+
+### RL 專用參數
+
+`./kai train rl` 預設使用 `--max-steps 100`、`--max-length 512`、`--max-new-tokens 32`、`--group-size 4`、`--save-every 10`、`--validation-prompts 32` 與 `--eval-every 0`。開始與結束仍會做貪婪驗證。
+
+| 參數 | 預設值 | 怎麼改 |
+| --- | --- | --- |
+| `--verifier {exact,json}` | `exact` | `exact` 去除首尾空白後比對文字；`json` 要求兩邊都是只有唯一鍵的嚴格 JSON 物件，並比較欄位與 JSON 型別。 |
+| `--probe-groups N` | 不設定 | 從冷凍的 SFT 權重取樣最多 N 個不同訓練題，不更新優化器、不上傳、不設限時、不用 W&B。不可與 `--dry-run`、`--resume` 或 `--finalize-only` 同用。`--output` 可省略；指定後會寫入 `metrics.jsonl` 與 `summary.json`。 |
+| `--rollout-batch-size N` | `1` | CPU／CUDA 上可在同一群組內同時取樣最多 N 個回答。須介於 1 與 `--group-size` 之間；TPU 必須設 1。 |
+| `--max-new-tokens N` | `32` | 每個回答的生成上限，包含停止 token；須滿足 `2 <= N < --max-length`。 |
+| `--group-size N` | `4` | 每個訓練題的獨立樣本數，最小 2。獎勵相同的群組會跳過，消耗一次嘗試但不消耗 optimizer 更新。 |
+| `--validation-prompts N` | `32` | 貪婪驗證題數上限，最小 1。 |
+| `--eval-every N` | `0` | 每 N 次成功 optimizer 更新做一次貪婪驗證；0 表示只做開始與結束驗證。RL 不支援監督訓練的 `auto`。 |
+
+RL dry-run 會列出判定器、群組與 rollout batch 大小、最多群組數、`max_sampled_tokens` 與預計 optimizer 更新數。Probe 與訓練摘要只彙總 rollout 結果和 token 數，不保存 prompt 或生成文字。
 
 例如計畫更新 100 次，`--warmup` 會用前 10 次；計畫更新 1,000 次，會用前 55 次。訓練越長，暖身占比越低，上限是 1,000 步。只更新一次就用原本的學習率。可加 `--warmup --dry-run` 預覽；`--resume` 就算延長訓練，也會沿用啟動時選好的步數。
 

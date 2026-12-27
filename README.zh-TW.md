@@ -161,6 +161,8 @@ mkdir -p "$D/data" "$D/runs"
 - `--overwrite`：明確覆蓋既有產物。
 - `--check`：只驗證既有產物。
 
+單冊和合集混在同一個資料夾時，可用 `clean --containment-mode auto` 排除高度重複的版本，保留原始 TXT。擴充語料時，用 `prepare cpt --keep-validation` 指定舊切分目錄。搭配 `--tokenizer`、`--validation-families` 和 `--validation-tokens` 可按實際正文 token 數平衡驗證家族。詳見[自動去重與驗證集擴充](docs/data-formats.zh-TW.md#自動去重與驗證集擴充)。
+
 CPT 預設每段 2,048 tokens；長文會切成接續視窗，不跨視窗保留上下文。
 
 ### 1.2 預檢
@@ -250,6 +252,8 @@ checkpoint.pt
 ### 2.3 資料路線 B：用 SFT Studio 產生對話
 
 生成 SFT 資料時，記得設計[多輪記憶題](docs/sft-studio.zh-TW.md#多輪對話記憶)，考模型能否隔幾輪仍記得前文、排除干擾，並分辨已生效的變更和撤回的提議。
+
+用 `./kai sft-data design --pack mixed --limit 2` 可預覽社交任務與訂單題。[Studio 指南](docs/sft-studio.zh-TW.md) 收錄本機自我對話、Magpie、評審排序和逐輪重複比對指令。
 
 SFT Studio 可搭配 OpenAI、Mistral 或 Gemini，以 KAI 人設及選用的 SillyTavern V2／V3 角色卡產生多輪對話。密鑰與工作區預設放在 Git checkout 外：
 
@@ -381,13 +385,13 @@ Studio canary 要先封存 protocol，並綁定實際的 prepared 資料：
 
 ### 3.1 準備可驗證任務
 
-每行包含 `prompt`、精確 `answer` 與 `family_id`：
+每行包含 `prompt`、`answer` 與 `family_id`：
 
 ```json
 {"family_id":"arithmetic-01","prompt":"只回覆 19 加 24 的阿拉伯數字結果。","answer":"43"}
 ```
 
-相關變體共用家族，評估題不得混入訓練。模型回答會在去除首尾空白後與 `answer` 完全比對計分，因此要先測試判定器的正例、反例與格式邊界。
+相關變體共用家族，評估題不得混入訓練。預設 `--verifier exact` 會去除模型回答的首尾空白後與 `answer` 完全比對。結構化答案可加 `--verifier json`：兩邊都必須是只有唯一鍵的嚴格 JSON 物件，並逐欄位檢查 JSON 型別（`true`、`1` 與 `1.0` 視為不同）。先測試判定器的正例、反例與格式邊界。
 
 ### 3.2 切分、檢查與預檢
 
@@ -403,16 +407,33 @@ RL 沒有 `plan` 子命令；`--init-full` 必須指向完成的全參數 Dense 
   --init-full "$D/runs/sft-direct" --no-hf-upload
 ```
 
+需要離線繁體中文代號更新題時，可先產生 JSON 答案並用反向重播檢查，再切分：
+
+```bash
+./kai rl-data generate --output "$D/private/rl-code.jsonl" \
+  --families 40 --variants 2
+./kai rl-data check --input "$D/private/rl-code.jsonl"
+./kai prepare rl --input "$D/private/rl-code.jsonl" --output "$D/data/rl-code"
+
+./kai train rl --dry-run --data "$D/data/rl-code" \
+  --init-full "$D/runs/sft-direct" --verifier json \
+  --max-length 512 --max-new-tokens 32 --group-size 4 \
+  --rollout-batch-size 4 --no-hf-upload
+```
+
+`--probe-groups N` 會從冷凍的 SFT 權重取樣不同的訓練題，不更新權重、不上傳，也不強制指定輸出目錄。它會報告混合、全對、全錯群組數，以及截斷、獨特樣本與 token 總量，方便先確認題目是否有可用訊號。
+
 ### 3.3 小步驟試跑
 
 ```bash
 ./kai train rl --data "$D/data/rl" \
   --init-full "$D/runs/sft-direct" \
   --output "$D/runs/rl" \
-  --max-steps 20 --group-size 4
+  --max-steps 20 --group-size 4 \
+  --rollout-batch-size 4 --eval-every 5
 ```
 
-這個範例最多更新 20 次，每題取 4 個樣本。全對或全錯的抽樣組不會更新，`no_signal` 不算完成訓練。
+這個範例最多更新 20 次，每題取 4 個樣本。`--rollout-batch-size` 在 CPU／CUDA 上可同時取樣同組的多個回答；TPU 必須設 1。全對或全錯的抽樣組不會更新，`no_signal` 不算完成訓練。`--eval-every N` 每 N 次成功更新做一次貪婪驗證；RL 預設為 0，開始與結束仍會驗證。
 
 ### 3.4 評估與退回條件
 

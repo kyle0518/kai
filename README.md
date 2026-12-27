@@ -161,6 +161,8 @@ Use one UTF-8 TXT file per book or article, with unique filenames and at least t
 - `--overwrite`: explicitly replace existing outputs.
 - `--check`: verify existing outputs without rebuilding.
 
+For books mixed with anthologies, `clean --containment-mode auto` excludes high-confidence duplicates while preserving raw TXT files. When expanding a corpus, pass the earlier split directory to `prepare cpt --keep-validation`. Combine `--tokenizer`, `--validation-families` and `--validation-tokens` to balance validation families by actual body token count. See [automatic deduplication and validation expansion](docs/data-formats.md#automatic-deduplication-and-validation-expansion).
+
 CPT defaults to 2,048-token windows. Long documents are split into consecutive windows, and context does not carry across windows.
 
 ### 1.2 Preflight
@@ -250,6 +252,8 @@ Notes:
 ### 2.3 Data route B: generate conversations with SFT Studio
 
 When generating SFT data, include [multi-turn memory questions](docs/sft-studio.zh-TW.md#多輪對話記憶) that test recall after several turns, resistance to distractions, and the distinction between confirmed changes and withdrawn proposals.
+
+Use `./kai sft-data design --pack mixed --limit 2` to preview social tasks and scripted orders. The [Studio guide](docs/sft-studio.zh-TW.md) covers local self-play, Magpie, review ranking, and turn-level overlap checks.
 
 SFT Studio generates multi-turn conversations with OpenAI, Mistral, or Gemini, using KAI's character and an optional SillyTavern V2/V3 card. Credentials and the workspace stay outside the Git checkout by default:
 
@@ -381,13 +385,13 @@ If the problem is unnatural dialogue or an unstable persona, return to SFT data 
 
 ### 3.1 Prepare verifiable tasks
 
-Each line contains `prompt`, an exact `answer`, and `family_id`:
+Each line contains `prompt`, an `answer`, and `family_id`:
 
 ```json
 {"family_id":"arithmetic-01","prompt":"只回覆 19 加 24 的阿拉伯數字結果。","answer":"43"}
 ```
 
-Related variants share a family, and evaluation questions must not enter training. Answers are scored by exact comparison after trimming surrounding whitespace, so test the verifier with positive, negative, and formatting edge cases first.
+Related variants share a family, and evaluation questions must not enter training. The default `--verifier exact` compares the decoded answer with `answer` after trimming surrounding whitespace. For structured answers, use `--verifier json`: both sides must be one strict JSON object with unique keys, and comparison checks fields and JSON types (`true`, `1`, and `1.0` are different). Test positive, negative, and formatting edge cases first.
 
 ### 3.2 Split, check, and preflight
 
@@ -403,16 +407,33 @@ RL has no `plan` subcommand. `--init-full` must point to a completed full-parame
   --init-full "$D/runs/sft-direct" --no-hf-upload
 ```
 
+For offline zh-TW code-update tasks with JSON answers, generate and replay-audit the source before splitting:
+
+```bash
+./kai rl-data generate --output "$D/private/rl-code.jsonl" \
+  --families 40 --variants 2
+./kai rl-data check --input "$D/private/rl-code.jsonl"
+./kai prepare rl --input "$D/private/rl-code.jsonl" --output "$D/data/rl-code"
+
+./kai train rl --dry-run --data "$D/data/rl-code" \
+  --init-full "$D/runs/sft-direct" --verifier json \
+  --max-length 512 --max-new-tokens 32 --group-size 4 \
+  --rollout-batch-size 4 --no-hf-upload
+```
+
+Use `--probe-groups N` to sample distinct training prompts from frozen SFT weights without updates, uploads, or a required output directory. It reports mixed/all-correct/all-wrong group counts, truncation, unique samples, and token totals so you can check whether the task has useful signal before a paid run.
+
 ### 3.3 Start with a small run
 
 ```bash
 ./kai train rl --data "$D/data/rl" \
   --init-full "$D/runs/sft-direct" \
   --output "$D/runs/rl" \
-  --max-steps 20 --group-size 4
+  --max-steps 20 --group-size 4 \
+  --rollout-batch-size 4 --eval-every 5
 ```
 
-This example caps updates at 20 and samples four answers per prompt. Groups whose samples are all correct or all incorrect produce no update, and `no_signal` is not completed training.
+This example caps updates at 20 and samples four answers per prompt. `--rollout-batch-size` draws up to that many answers concurrently within a group on CPU/CUDA; TPU requires 1. Groups whose samples are all correct or all incorrect produce no update, and `no_signal` is not completed training. `--eval-every N` runs greedy validation every N successful updates; RL defaults to 0, with initial and final validation still enabled.
 
 ### 3.4 Evaluate and know when to roll back
 

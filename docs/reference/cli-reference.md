@@ -83,6 +83,18 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 
 With token batching enabled and a prepared `train.jsonl` under `--data`, the JSON plan also includes `batching` (the resolved policy) and `batching_metrics` (`packed_batches`, `valid_tokens`, `padding_ratio`, and `packing_utilization` for epoch 0). The suggested command keeps the requested budget, scope, and shuffle setting. Token batching excludes MP pipeline; use one GPU, DDP, FSDP2, or serial MP. See [variable-length packing](variable-length.md) for isolation and validation details.
 
+<a id="rl-data"></a>
+## RL task data: `./kai rl-data`
+
+Generate or audit offline zh-TW code-update tasks without network access or model calls. Each row contains `family_id`, `prompt`, and a strict JSON-object `answer`; related event sequences stay in the same family.
+
+| Command | Purpose |
+| --- | --- |
+| `./kai rl-data generate --output PATH --families 40 --variants 2 [--seed 42]` | Write a new `.jsonl` file. Use 2–64 independent families and 1–8 variants per family. Existing outputs are not replaced. |
+| `./kai rl-data check --input PATH` | Replay the visible events backwards, independently of the generator, and reject invalid families, duplicate prompts, or wrong answers. |
+
+The generated answers are intended for `./kai train rl --verifier json`. Keep the source JSONL outside the Git checkout, then use `./kai prepare rl` to create the train/validation split.
+
 <a id="train"></a>
 ## Train: `./kai train`
 
@@ -162,6 +174,22 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--wandb-project PROJECT` | `WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project kai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
 | `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `HF_CHECKPOINT_REPO` or `--hf-repo`. See [timed runs](../guides/time-limits.md). |
 | `--upload-buffer` | With a timer, the smaller of 15 minutes and 20% of the time limit | `--upload-buffer 20m` reserves 20 minutes for saving and uploading. |
+
+### RL-only options
+
+`./kai train rl` uses `--max-steps 100`, `--max-length 512`, `--max-new-tokens 32`, `--group-size 4`, `--save-every 10`, `--validation-prompts 32`, and `--eval-every 0` by default. Initial and final greedy validation still run.
+
+| Option | Default | How to change it |
+| --- | --- | --- |
+| `--verifier {exact,json}` | `exact` | `exact` trims surrounding whitespace and compares text. `json` requires one strict JSON object with unique keys on both sides and compares fields and JSON types. |
+| `--probe-groups N` | Unset | Sample up to N distinct training prompts from frozen SFT weights, with no optimizer updates, uploads, time limit, or W&B. Cannot be combined with `--dry-run`, `--resume`, or `--finalize-only`. `--output` is optional; when supplied, `metrics.jsonl` and `summary.json` are written. |
+| `--rollout-batch-size N` | `1` | Draw up to N answers concurrently within one group on CPU/CUDA. Must be between 1 and `--group-size`; TPU requires 1. |
+| `--max-new-tokens N` | `32` | Per-answer generation budget including the stop token. Must satisfy `2 <= N < --max-length`. |
+| `--group-size N` | `4` | Independent samples per training prompt; minimum 2. Equal-reward groups are skipped and consume an attempt but not an optimizer update. |
+| `--validation-prompts N` | `32` | Maximum number of greedy validation prompts; minimum 1. |
+| `--eval-every N` | `0` | Greedy validation every N successful optimizer updates. Use 0 for initial/final validation only. Unlike supervised training, RL does not support `auto`. |
+
+RL dry-run output includes the verifier, group and rollout batch sizes, maximum groups, `max_sampled_tokens`, and planned optimizer updates. Probe and training summaries aggregate rollout outcomes and token counts without storing prompts or generated text.
 
 With `--warmup`, 100 planned updates use 10 warmup updates, and 1,000 use 55. The fraction tapers as the plan gets longer, with a cap of 1,000 warmup updates. A one-update run uses its normal learning rate. Use `--warmup --dry-run` to preview the choice; `--resume` keeps the original warmup even if you extend the run.
 

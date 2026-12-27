@@ -1321,6 +1321,27 @@ def before_nway_mp(current):
     return old
 
 
+# The original single-answer-at-a-time RLOO sampler and exact reward remain
+# the defaults. Only that policy has a predecessor without rl_rewards.py.
+RL_ROLLOUT = {
+    'rl.py': '6009456a5250dbc22bb360724c9b64977594e342729141def6f370a5d4193c37',
+    'rl_rewards.py': '3fec27d59627b8bc975630d77591808510adb18b993ee558800621382ee84394',
+}
+
+
+def before_rl_rollout(current):
+    if (current.get('stage') != 'rl' or current.get('objective') != 'rloo-exact-v1'
+            or 'verifier' in current or 'rollout_batch_size' in current):
+        return None
+    sources = current.get('source_sha256', {})
+    if any(sources.get(key) != value for key, value in RL_ROLLOUT.items()):
+        return None
+    prior = dict(sources)
+    del prior['rl_rewards.py']
+    prior['rl.py'] = ENGINE_SPLIT['rl.py']
+    return dict(current, source_sha256=prior)
+
+
 def pre_cpt_tokens_match(previous, current):
     """Match resume signatures without accepting a missing execution pin."""
     if not isinstance(current, dict) or not _plan_storage_pin_matches(current):
@@ -1333,6 +1354,11 @@ def _pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    if (current.get('stage') == 'rl'
+            and current.get('source_sha256', {}).get('rl.py') == RL_ROLLOUT['rl.py']
+            and previous.get('source_sha256', {}).get('rl.py') != RL_ROLLOUT['rl.py']):
+        prior = before_rl_rollout(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if current.get('source_sha256', {}).get('engine/signature.py') == CPT_EXECUTION['engine/signature.py'][1]:
         prior = before_cpt_execution(current)
         return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))

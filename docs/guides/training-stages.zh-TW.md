@@ -54,12 +54,14 @@ D="$PWD/work"
 <a id="rl"></a>
 ## 03 · RL：只獎勵可以驗證的答案
 
-每行使用 `prompt`、`answer`，相關題型共用 `family_id`。從已完成的 SFT 權重開始：
+每行使用 `prompt`、`answer`，相關題型共用 `family_id`。預設判定器比對去除首尾空白後的文字；若兩邊都是只有唯一鍵的嚴格 JSON 物件，可用 `--verifier json`，欄位與 JSON 型別必須相符。從已完成的 SFT 權重開始：
 
 ```bash
 ./kai prepare rl --input "$D/private/rl.jsonl" --output "$D/data/rl"
 ./kai train rl --data "$D/data/rl" --init-full "$D/runs/sft" --output "$D/runs/rl" --max-steps 20
 ```
+
+離線代號更新題可用 `./kai rl-data generate` 產生 JSON 答案家族，再用 `./kai rl-data check` 獨立重播檢查。訓練前加 `--probe-groups 8` 可從冷凍的 SFT 權重取樣，不更新、不上傳，並查看群組是否有混合獎勵。`--rollout-batch-size N` 可在 CPU／CUDA 上批次取樣同組回答，`--eval-every N` 則可加入週期性貪婪驗證。
 
 一組抽樣全對或全錯不會更新；`no_signal` 不算完成訓練。看未見題是否優於 SFT，而不是只看訓練獎勵。
 

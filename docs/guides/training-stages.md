@@ -55,12 +55,14 @@ Validation is bounded by `--validation-windows` (default 128). New runs select a
 <a id="rl"></a>
 ## 03 · Reinforcement learning (RL): reward verifiable answers
 
-Use `prompt` and `answer` on each line, and group related questions by `family_id`. Start from a finished SFT run:
+Use `prompt` and `answer` on each line, and group related questions by `family_id`. The default verifier compares trimmed text exactly. Use `--verifier json` when both sides are strict JSON objects with unique keys; fields and JSON types must match. Start from a finished SFT run:
 
 ```bash
 ./kai prepare rl --input "$D/private/rl.jsonl" --output "$D/data/rl"
 ./kai train rl --data "$D/data/rl" --init-full "$D/runs/sft" --output "$D/runs/rl" --max-steps 20
 ```
+
+For offline code-update tasks, `./kai rl-data generate` creates JSON-answer families and `./kai rl-data check` independently replays them. Before training, `--probe-groups 8` samples frozen SFT weights without updates or uploads and reports whether groups have mixed rewards. `--rollout-batch-size N` batches samples within a group on CPU/CUDA, and `--eval-every N` adds periodic greedy validation.
 
 A sampling group with all correct or all incorrect answers does not produce an update. A `no_signal` run is not completed training. Judge gains on unseen questions compared with SFT, not by training reward alone.
 

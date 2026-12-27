@@ -54,7 +54,7 @@ class ArchitectureSettingsTests(unittest.TestCase):
 class PackageCompatibilityTests(unittest.TestCase):
     def test_current_source_fingerprints(self):
         # Keep current source pins separate from historical resume fixtures.
-        from training.data_cache_compat import ENGINE_SPLIT, NWAY_MP, NWAY_HELPERS
+        from training.data_cache_compat import ENGINE_SPLIT, NWAY_MP, NWAY_HELPERS, RL_ROLLOUT
         from training.prepare_sft import file_hash
 
         root = Path(__file__).resolve().parents[1]
@@ -62,7 +62,7 @@ class PackageCompatibilityTests(unittest.TestCase):
             'training/train.py': ENGINE_SPLIT['train.py'],
             'training/data_cache.py': '1f027baeab25aa5fbf57a5a3eac08fdb74dd0bb00105c8876bd0505cde1ebd84',
             'training/validation_sampling.py': '4ad7133a684ae561ab86a6defc3538f8c5a9fdb2acb2c717b6fff6b8afa9ab1d',
-            'training/rl.py': ENGINE_SPLIT['rl.py'],
+            **{'training/' + key: value for key, value in RL_ROLLOUT.items()},
             'training/lr_schedule.py': 'd4a53930da32859b408f1f345d8df27521df30892025087bb37c7a45bb93c33d',
             'training/distributed.py': '91266c10453767910d603c88729621f79666af8757376c5ddcf1543d5ea3f4f1',
             'kai_model/mtp.py': '6f26156e6d5fb7657953081b17bd34e91e4c8cac88b3cd5b25b10b6724d515ef',

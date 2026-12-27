@@ -278,10 +278,10 @@ def test_layout_summary_rejects_a_fast_trial_without_memory_headroom():
 
 @pytest.mark.parametrize('stage', ['cpt', 'sft', 'qat', 'rl'])
 def test_engine_extraction_requires_all_reviewed_sources(stage):
-    from training import prepare_sft, rl, train
+    from training import prepare_sft, rl, rl_rewards, train
     from training.engine.signature import engine_sources
 
-    modules = [train, rl] if stage == 'rl' else [train]
+    modules = [train, rl, rl_rewards] if stage == 'rl' else [train]
     sources = {Path(m.__file__).name: prepare_sft.file_hash(Path(m.__file__)) for m in modules}
     sources.update(engine_sources())
     if stage != 'rl':
@@ -289,6 +289,7 @@ def test_engine_extraction_requires_all_reviewed_sources(stage):
     current = dict(stage=stage, source_sha256=sources, optimizer='unchanged')
     old_sources = {'train.py': data_cache_compat.INTEGRATED_EXECUTION['train.py']}
     if stage == 'rl':
+        current['objective'] = 'rloo-exact-v1'
         old_sources['rl.py'] = '012bc554cf0775d4ea67041230fd604454bba253cbcd32df351e29cd2a66ff70'
     previous = dict(current, source_sha256=old_sources)
     match = data_cache_compat.pre_cpt_tokens_match
