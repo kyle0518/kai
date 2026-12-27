@@ -19,7 +19,15 @@ Plan 與訓練支援 `--varlen-attention`、`--varlen-gdn`，可選 `auto`、`na
 
 CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`，預設關閉。續跑時要繼續編譯就再帶一次旗標。不同模式可互讀權重與優化器狀態，浮點結果可能有微小差異。
 
-`plan --goal throughput` 預設使用 `--compile auto`。有準備好的資料或 `--max-steps` 可估算訓練量時，會針對勝出的配置測試兩種編譯範圍。可用 `off` 跳過，或指定一種範圍作比較。只有數值、顯存餘裕、加速穩定性與暖機回本檢查都通過，推薦的訓練指令才會啟用編譯。
+`plan --goal throughput` 的 `--compile auto` 會在有資料或指定 `--max-steps` 可估算訓練量時，對入選配置測試兩種編譯範圍。重算、預取和編譯的比較共用一份額外測速預算。推薦需有足夠顯存、穩定加速，且節省的時間要能抵銷暖機成本。
+
+### 工具分工與記憶體設定
+
+- `doctor` 檢查裝置、套件與核心可用性，`doctor --check-ce` 可檢查 CE 的數值。
+- `verify --focus execution` 比較重算、預取與 CPU 卸載，`verify --focus mp` 比較相同切點的串行與流水線 MP。變更硬體、精度、核心版本或程式路徑後，可針對該項重新驗證。
+- `plan` 實際執行訓練更新，量測吞吐、每卡顯存與暖機成本。保留訓練本身的非有限值防護和必要的核心探測。跨配置的 loss 與梯度抽樣對照由 `verify` 執行。
+- `train` 預設 `--activation-checkpointing full`。選 `alternate` 每隔一層重算，`off` 關閉解碼層重算，`offload` 將部分重算輸入移到 CPU。`--activation-offload-mib` 預設每個程序最多保留 1024 MiB 的有效卸載資料。`--h2d-prefetch on` 用獨立 CUDA stream 預先搬移下一個微批，MP 流水線自行處理輸入。續跑時要保留這些設定，請再傳入旗標。
+- 在準備好資料的 throughput 模式，Plan 預設自動比較有餘裕的重算設定，且只在有多個微批時試預取。單卡、DDP 或 FSDP2 顯存不足時才會自動嘗試 CPU 卸載。可指定上述旗標固定選項。
 
 <a id="plan"></a>
 ## 規劃：`./kai plan`
@@ -46,7 +54,7 @@ CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`�
 | `--optimizer-config JSON` | 內建預設配置 | 搭配 `--optimizer mix` 自訂每組優化器、weight decay、學習率。 |
 | `--mixed-precision {auto,bf16,fp16,off}` | `auto` | 有原生 BF16 優先使用。沒有就先估 FP32；CPT 只有在較穩健的配置都放不下時才建議 FP16 並警告。SFT 要手動選 FP16。 |
 | `--tf32 {auto,on,off}` | `auto` | 選用的顯卡支援時，預設允許適用的 FP32 運算用 TF32；與混合精度獨立。 |
-| `--goal {fit,throughput}` | `fit` | `fit` 優先少用 GPU。`throughput` 依顯存篩選 CE 和 GPU 配置，再用相同精度短測單卡、DDP、串行 MP、流水線 MP 和 FSDP2，比較所有卡合計的監督 token/s。 |
+| `--goal {auto,fit,throughput}` | `auto` | 有訓練資料並啟用測速時選 throughput，其餘選 fit。`fit` 優先少用 GPU。`throughput` 依顯存篩選 CE 和 GPU 配置，再用相同精度短測單卡、DDP、串行 MP、流水線 MP 和 FSDP2，比較所有卡合計的監督 token/s。 |
 | `--parallelism MODE` | 不設定則自動選擇 | 指定後只評估 `ddp`、`fsdp2`、`mp` 或 `mp-pipeline` 中選的那個。 |
 | `--max-length N` | 先試 `2048` tokens | 只有沒指定時才會嘗試縮短。 |
 | `--loss-backend` / `--logit-chunk-size` | `auto` | `throughput` 比較 standard 和 chunked。可指定後端或分塊大小來限縮範圍。 |
@@ -138,7 +146,7 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--mtp-depth N` | 不設定 | 手動固定深度，不可和上下限一起用。 |
 | `--mtp-weight` | 開啟 MTP 時為 `0.3` | `--mtp --mtp-weight 0.1` 可降低輔助損失的權重。 |
 | `--parallelism {ddp,fsdp2,mp,mp-pipeline}` | 不指定，用單張卡 | 選 DDP、FSDP2、串行 MP 或流水線 MP。見[多卡指南](../guides/multi-gpu.zh-TW.md)。 |
-| `--nproc N` | DDP／FSDP2 預設 2 | 指定 DDP 或 FSDP2 的本機程序數量。MP 以一個程序用兩張卡。 |
+| `--nproc N` | DDP／FSDP2 預設 2 | 指定 DDP 或 FSDP2 的本機程序數量。MP 以單一程序使用至少兩張卡，可用 `--mp-size N` 限定卡數。 |
 | `--hf-repo` | 用 `HF_CHECKPOINT_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
 | `--wandb-project PROJECT` | 新訓練用 `WANDB_PROJECT`；未設定則不監控 | `--wandb-project kai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
 | `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `HF_CHECKPOINT_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](../guides/time-limits.zh-TW.md)。 |

@@ -12,7 +12,9 @@ from .layouts import choose, option_name
 
 def compare_layouts(args, selected, candidates, budget, count, *, progress=None):
     """Time eligible CE and layout combinations with real optimizer updates."""
-    if selected is not None and selected.batches:
+    shared = (getattr(args, 'goal', None) == 'throughput' and not getattr(args, 'no_benchmark', False)
+              and hasattr(args, 'data') and plan_eta.has_training_file(args))
+    if selected is not None and (selected.batches or shared):
         from ..verify_weights import snapshot
         with snapshot() as path:
             return _compare(args, selected, candidates, budget, count, progress, path)
@@ -23,11 +25,13 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     eta = plan_eta.has_training_file(args) if hasattr(args, 'data') else False
     goal = 'throughput' if getattr(args, 'parallelism', None) == 'ddp' else args.goal
     if (getattr(args, 'no_benchmark', False) or selected is None
-            or (goal != 'throughput' and selected.mode == 'single' and not eta)):
+            or (goal != 'throughput' and selected.mode == 'single' and not eta
+                and selected.activation_checkpointing != 'offload')):
         return selected, None
     profiles = [layout for layout in plan_search.representatives(candidates, selected, goal)
                 if layout.spare >= 0]
     if not profiles or (len(profiles) < 2 and selected.mode != 'ddp' and not eta and
+                        selected.activation_checkpointing != 'offload' and
                         (args.goal != 'throughput' or not selected.linear_ce)):
         return selected, None
     order = {'ddp': 0, 'single': 1, 'split': 2, 'fsdp2': 3}
@@ -84,6 +88,8 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
         indices = tuple(g.index for g in layout.cards)
         visible = selected_visibility(indices, count, os.environ.get('CUDA_VISIBLE_DEVICES'))
         name = option_name(layout.mode, layout.mp_pipeline)
+        if layout.mode == 'split':
+            name += f' x{len(indices)}'
         if policy and args.goal == 'throughput':
             name += f' {plan_search.label(policy)}'
         if matched:
@@ -101,6 +107,12 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                        tf32=layout.tf32, mp_pipeline=layout.mp_pipeline, microbatches=microbatches,
                        startup_timeout=startup_timeout,
                        measurement_timeout=measurement_timeout)
+        if layout.mode == 'split':
+            payload.update(mp_size=len(indices), mp_cuts=layout.cuts or None)
+        payload['startup_peak'] = True
+        payload['activation_checkpointing'] = layout.activation_checkpointing
+        payload['activation_offload_mib'] = getattr(args, 'activation_offload_mib', 1024)
+        payload['h2d_prefetch'] = 'on' if getattr(args, 'h2d_prefetch', None) == 'on' else 'off'
         if snapshot_path and (reuse_snapshot or layout.mode == 'single'):
             payload.update(snapshot_path=snapshot_path, reuse_snapshot=reuse_snapshot)
         if budget.get('architecture') is not None:
@@ -169,6 +181,8 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
             reuse_snapshot = True
         if timing['status'] == 'passed' and timing.get('measured_peak_bytes'):
             peaks = timing['measured_peak_bytes']
+            if startup := timing.get('startup_peak_bytes'):
+                peaks = [max(a, b) for a, b in zip(startup, peaks)]
             if len(peaks) != len(layout.cards) or any(
                     peak + estimate.margin > gpu.free
                     for peak, estimate, gpu in zip(peaks, layout.peaks, layout.cards)):
@@ -191,6 +205,8 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                 profiles.append(challenger)
         reports.append(dict(mode=layout.mode, mixed_precision=layout.mixed_precision, tf32=layout.tf32,
                             gpus=list(indices), mp_pipeline=layout.mp_pipeline, linear_ce=policy,
+                            mp_cuts=list(layout.cuts), activation_checkpointing=layout.activation_checkpointing,
+                            h2d_prefetch=payload['h2d_prefetch'],
                             microbatches_per_step=microbatches, measurement_timeout=measurement_timeout,
                             trial_global_batch_size=spec['examples'], workload=spec['kind'],
                             trial_effective_tokens=spec['effective_tokens'],
@@ -211,13 +227,21 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     comparison = dict(runs=reports, warmup_steps=plan_benchmark.WARMUP, timed_steps=plan_benchmark.SAMPLES,
                       microbatches_per_step=max(r['microbatches_per_step'] for r in reports), startup_timeout=startup_timeout,
                       measurement_timeout=measurement_timeout, per_layout_timeout=startup_timeout + measurement_timeout)
-    if selected_run and args.goal == 'throughput' and getattr(args, 'compile_mode', 'off') != 'off':
+    if selected_run and args.goal == 'throughput' and (
+            getattr(args, 'compile_mode', 'off') != 'off' or
+            eta and (winner.activation_options or getattr(args, 'h2d_prefetch', None) == 'auto')):
         from .compile_trials import challenge
 
         visible, payload = recipes[id(winner)]
         if reuse_snapshot and payload.get('snapshot_path'):
             payload = dict(payload, reuse_snapshot=True)
         comparison['compilation'] = challenge(args, winner, selected_run, visible, payload, progress)
+        if selected_run['activation_checkpointing'] != winner.activation_checkpointing:
+            from dataclasses import replace
+
+            peaks = dict(winner.activation_options)[selected_run['activation_checkpointing']]
+            winner = replace(winner, activation_checkpointing=selected_run['activation_checkpointing'], peaks=peaks)
+            selected_run['required_bytes'] = [peak.required for peak in peaks]
     if selected_run:
         comparison['microbatches_per_step'] = selected_run['microbatches_per_step']
     if matched:

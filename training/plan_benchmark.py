@@ -279,8 +279,7 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
         env['CUDA_VISIBLE_DEVICES'] = visible
     env.update(HF_HUB_OFFLINE='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1')
     if payload.get('device', 'cuda') == 'cuda':
-        # Share Triton's kernel tuning across isolated trials. Update times
-        # and numerical checks are always measured again.
+        # Share Triton's kernel tuning across isolated trials.
         env.setdefault('TRITON_CACHE_AUTOTUNING', '1')
     child = [sys.executable]
     if ranks > 1:
@@ -468,6 +467,11 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     args.require_gdn_kernels = payload.get('require_gdn_kernels', False)
     args.optimizer_mix = payload.get('optimizer_mix')
     args.linear_ce = payload.get('linear_ce')
+    args.mp_size = payload.get('mp_size')
+    args.mp_cuts = payload.get('mp_cuts')
+    args.activation_checkpointing = payload.get('activation_checkpointing', 'full')
+    args.activation_offload_mib = payload.get('activation_offload_mib', 1024)
+    args.h2d_prefetch = payload.get('h2d_prefetch', 'off')
     args.compile_mode = payload.get('compile_mode', 'off')
     args.gdn_compile_workers = payload.get('gdn_compile_workers')
     with ExitStack() as stack:
@@ -550,7 +554,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         optimizer = full.optimizer(model, lr, args.optimizer, **mix)
         scaler = torch.amp.GradScaler('cuda', enabled=(dtype == torch.float16))
         times = []
-        local_devices = (0, 1) if mode == 'split' else (device,)
+        local_devices = tuple(range(len(hw['partitions']))) if mode == 'split' else (device,)
+        if mode == 'split':
+            checks['stage_ends'] = [p['end_layer'] for p in hw['partitions']]
         if target == 'cpu':
             torch.set_num_threads(1)
             local_devices = ()
@@ -578,7 +584,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 if not (group.all_finite(graphs > 0, device) if group else graphs):
                     raise RuntimeError('torch.compile did not compile any training graphs on at least one rank')
             if step == WARMUP and device.type == 'cuda':
-                if payload.get('check_numerics') or payload.get('verify'):
+                if payload.get('startup_peak') or payload.get('verify'):
                     startup = [torch.cuda.max_memory_allocated(d) for d in local_devices]
                     checks['startup_peak_bytes'] = group.numbers(startup[0], device) if group else startup
                 for local_device in local_devices:
@@ -592,7 +598,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                      if high else None)
             loss, norm = train.update(model, optimizer, scaler, rows, count, 0, device,
                                       parallel=parallel, mtp_depth=depth)
-            if not step and (payload.get('verify') or payload.get('check_numerics')):
+            if not step and payload.get('verify'):
                 from .verify import sample_gradients
                 checks.update(first_loss=loss, first_grad_norm=norm, gradients=sample_gradients(model))
             if group:
@@ -611,6 +617,12 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             stable = hw['compile']['graphs'] == graphs
             if not (group.all_finite(stable, device) if group else stable):
                 raise RuntimeError('Unstable torch.compile graph count during timing')
+        if hasattr(model, '_kai_offload'):
+            local_peak = model._kai_offload.peak
+            host_peaks = group.numbers(local_peak, device) if group else [local_peak]
+            checks['offloaded_bytes'] = max(host_peaks)
+            if not checks['offloaded_bytes']:
+                raise RuntimeError('Offload did not move any activation checkpoints')
         peaks = []
         if device.type == 'cuda':
             peaks = [torch.cuda.max_memory_allocated(d) for d in local_devices]

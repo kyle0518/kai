@@ -34,6 +34,7 @@ def parser():
     p.add_argument('--baseline-gated-residual', action='store_true', help='also gate the baseline writebacks')
     p.add_argument('--parallelism', choices=('single', 'mp', 'mp-pipeline'),
                    help='default: single, or mp for CUDA CE sweeps')
+    p.add_argument('--mp-size', type=positive, help='visible GPU count to use for MP layouts')
     p.add_argument('--baseline-parallelism', choices=('single', 'mp', 'mp-pipeline'),
                    help='omit to use --parallelism for the baseline too')
     p.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
@@ -118,7 +119,7 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
 
     split = parallelism != 'single'
     if split and args.device != 'cuda':
-        raise ValueError('MP benchmark requires CUDA and two visible GPUs')
+        raise ValueError('MP benchmark requires CUDA and at least two visible GPUs')
     if parallelism == 'mp-pipeline' and args.gradient_accumulation < 2:
         raise ValueError('MP pipeline needs at least two microbatches in an update')
     options = SimpleNamespace(**vars(args))
@@ -128,6 +129,7 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     options._kai_ple_index = ple_index
     options.mtp = mtp
     options.linear_ce = loss_config.resolve(options)
+    options.parallelism = parallelism
     options.split_model = split
     options.mp_pipeline = parallelism == 'mp-pipeline'
     options.loop_layers = loop_layers
@@ -225,6 +227,9 @@ def measure_candidate(torch, args, revision, ple_index):
 def run(args):
     import torch
 
+    if getattr(args, 'mp_size', None) is not None and (args.mp_size < 2 or
+            (args.parallelism == 'single' and args.baseline_parallelism in (None, 'single'))):
+        raise ValueError('--mp-size needs an MP layout and at least two GPUs')
     if args.max_length < 2:
         raise ValueError('--max-length must be at least two')
     if args.cpu_threads:

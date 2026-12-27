@@ -1,44 +1,36 @@
-"""DualLoop's split pipeline: independently schedule prefix, suffix and tied head.
+"""Explicit pipeline stages for Loop and N-way dense decoders.
 
-Each core and its two-pass gate stay on one CUDA device. Only the normal split
-activations and gradients cross the link; the Dense pipeline is
-unchanged. The two-flight window never retains a second vocabulary loss graph.
+A single compute stream per device orders parameter gradient writes. Copies
+use per-link streams. The tied embedding, last norm and CE live on stage 0.
 """
 from collections import deque
 from dataclasses import dataclass
 from .mp_pipeline import projection_loss
+from .mp_layout import intervals
 
 VERSION = 'dualloop-two-slot-stage-v1'
+MULTI_VERSION = 'multi-stage-tied-head-v1'
+
 
 @dataclass
 class Forward:
-    output: object
+    outputs: list
+    inputs: list
     head_inputs: tuple
-    middle_input: object = None
-    middle_output: object = None
-    to_head: object = None
-    to_middle_grad: object = None
-    to_front_grad: object = None
+    to_head: object
 
 
-def schedule_stages(groups, forward, head_backward, middle_backward, front_backward):
-    """GPU0: front + tied head; GPU1: middle. At most two live graphs per stage.
-
-    After scheduling the first head/backward, issue the next head before
-    waiting for the first front-backward. Refill a slot after scheduling its
-    front-backward rather than draining the entire window before issuing work.
-    CUDA events carry producer dependencies; each GPU's own compute stream
-    serializes writes to its parameter gradients.
-    """
+def schedule_stages(groups, forward, head_backward, decoder_backward, front_backward, window=2):
+    """Keep a bounded set of flights. Drain each stage in microbatch order."""
     remaining = iter(groups)
     live = deque()
-    for _ in range(2):
+    for _ in range(window):
         if (group := next(remaining, None)) is not None:
             live.append(forward(group))
     while live:
         for flight in live:
             head_backward(flight)
-            middle_backward(flight)
+            decoder_backward(flight)
         for _ in range(len(live)):
             flight = live.popleft()
             front_backward(flight)
@@ -59,32 +51,43 @@ def backward_stages(torch, runtime, cut, model, groups, pad, count, scaler):
     from . import full
 
     backbone = model.model
-    end = len(backbone.layers)
+    from kai_model.forward import LayerVisits
+
+    ranges = intervals(len(backbone.layers), (cut,) if isinstance(cut, int) else cut)
+    last = len(ranges) - 1
     total = 0.
 
+    def stage(x, i, state):
+        start, end = ranges[i]
+        if hasattr(backbone, 'pipeline_stage'):
+            return backbone.pipeline_stage(x, start, end, state)
+        return LayerVisits(backbone, state, {}, None, x)(x, start, end, None)
+
     def forward(rows):
-        with torch.profiler.record_function('KAI Loop MP: prefix F'), runtime.compute_on(0), full.precision(model):
+        outputs, inputs = [], []
+        with runtime.compute_on(0), full.precision(model):
             ids, mask, positions, labels = runtime.inputs(rows, pad)
             x, rotary, masks, text_pos = backbone.prepare_decoder(ids, mask)
-            state = rotary, masks, text_pos
-            x = backbone.pipeline_stage(x, 0, cut, state)
-            # Transfer only the compact batch padding mask, never a dense
-            # [B, 1, L, L] causal mask. Build each device's masks locally.
-            left = runtime.send(0, 1, (x, *rotary, mask, text_pos))
-            flight = Forward(x, (positions, labels, tuple(len(row.target) for row in rows)))
-        with torch.profiler.record_function('KAI Loop MP: suffix F'), runtime.compute_on(1), full.precision(model):
-            x, cos, sin, mask, ids = runtime.receive(1, left)
-            flight.middle_input = x.requires_grad_()
-            state = (cos, sin), backbone.decoder_masks(x, mask, ids), ids
-            flight.middle_output = backbone.pipeline_stage(x, cut, end, state)
-            flight.to_head = runtime.send(1, 0, (flight.middle_output,))
-        return flight
+            x = stage(x, 0, (rotary, masks, text_pos))
+            outputs.append(x)
+            message = runtime.send(0, 1, (x, *rotary, mask, text_pos))
+        for i in range(1, last + 1):
+            with runtime.compute_on(i), full.precision(model):
+                x, cos, sin, mask, ids = runtime.receive(i, message)
+                inputs.append(x.requires_grad_())
+                # Send compact padding only. Build causal masks locally.
+                x = stage(x, i, ((cos, sin), backbone.decoder_masks(x, mask, ids), ids))
+                outputs.append(x)
+                if i != last:
+                    message = runtime.send(i, i + 1, (x, cos, sin, mask, ids))
+                else:
+                    message = runtime.send(i, 0, (x,))
+        return Forward(outputs, inputs, (positions, labels, tuple(len(r.target) for r in rows)), message)
 
     def head_backward(flight):
         nonlocal total
-        with torch.profiler.record_function('KAI Loop MP: tied head F+B'), runtime.compute_on(0):
+        with runtime.compute_on(0):
             (tail,) = runtime.receive(0, flight.to_head)
-            flight.to_head = None
             tail.requires_grad_()
             with full.precision(model):
                 hidden = backbone.norm(tail)
@@ -92,39 +95,43 @@ def backward_stages(torch, runtime, cut, model, groups, pad, count, scaler):
             ce = projection_loss(model, (hidden, positions, labels), lengths) / count
             scaler.scale(ce).backward()
             total = total + ce.detach()
-            flight.to_middle_grad = runtime.send(0, 1, (tail.grad,))
+            flight.head_inputs = ()
+            flight.to_head = runtime.send(0, last, (tail.grad,))
 
-    def middle_backward(flight):
-        with torch.profiler.record_function('KAI Loop MP: suffix B'), runtime.compute_on(1):
-            (dy,) = runtime.receive(1, flight.to_middle_grad)
-            torch.autograd.backward(flight.middle_output, dy)
-            grad = flight.middle_input.grad
-            if grad is None:
-                raise RuntimeError('MP pipeline disconnected a CUDA stage input')
-            flight.middle_output = flight.middle_input = flight.to_middle_grad = None
-            flight.to_front_grad = runtime.send(1, 0, (grad,))
+    def decoder_backward(flight):
+        for i in range(last, 0, -1):
+            with runtime.compute_on(i):
+                (dy,) = runtime.receive(i, flight.to_head)
+                torch.autograd.backward(flight.outputs.pop(), dy)
+                grad = flight.inputs.pop().grad
+                if grad is None:
+                    raise RuntimeError('MP pipeline disconnected a stage input')
+                flight.to_head = runtime.send(i, i - 1, (grad,))
 
     def front_backward(flight):
-        with torch.profiler.record_function('KAI Loop MP: prefix B'), runtime.compute_on(0):
-            (grad,) = runtime.receive(0, flight.to_front_grad)
-            torch.autograd.backward(flight.output, grad)
-            flight.output = flight.to_front_grad = None
-            flight.head_inputs = ()
+        with runtime.compute_on(0):
+            (grad,) = runtime.receive(0, flight.to_head)
+            torch.autograd.backward(flight.outputs.pop(), grad)
+            flight.to_head = None
 
-    schedule_stages(groups, forward, head_backward, middle_backward, front_backward)
+    window = getattr(runtime, 'window', len(ranges))
+    schedule_stages(groups, forward, head_backward, decoder_backward, front_backward, window)
     return total
 
 
 class Pipeline:
-    def __init__(self, torch, cut):
+    def __init__(self, torch, cut, window=2):
         self.torch = torch
         self.cut = cut
-        self.devices = (torch.device('cuda:0'), torch.device('cuda:1'))
+        self.window = window
+        size = 2 if isinstance(cut, int) else len(cut) + 1
+        self.devices = tuple(torch.device('cuda', i) for i in range(size))
         self.compute = tuple(torch.cuda.Stream(device=d) for d in self.devices)
         self.input_stream = torch.cuda.Stream(device=self.devices[0])
-        # One source/destination stream per direction. torch.to() puts events
-        # on both current streams; keep those events off the compute streams.
-        self.transfer = tuple(tuple(torch.cuda.Stream(device=d) for d in self.devices) for _ in range(2))
+        # Allocate O(N) streams on the ring, never an N x N matrix.
+        edges = {(i, (i + direction) % size) for i in range(size) for direction in (-1, 1)}
+        self.transfer = {(i, j): (torch.cuda.Stream(device=self.devices[i]), torch.cuda.Stream(device=self.devices[j]))
+                         for i, j in edges}
 
     def compute_on(self, device):
         return self.torch.cuda.stream(self.compute[device])
@@ -140,7 +147,7 @@ class Pipeline:
 
     def send(self, source, dest, tensors):
         torch = self.torch
-        left, right = self.transfer[source][source], self.transfer[source][dest]
+        left, right = self.transfer[source, dest]
         left.wait_stream(self.compute[source])
         with torch.cuda.stream(left), torch.cuda.stream(right):
             copies = tuple(t.detach().to(self.devices[dest], non_blocking=True)
@@ -169,8 +176,9 @@ class Pipeline:
             # Preserve the optimizer/clip/validation contract, including errors.
             for i, main in enumerate(caller):
                 main.wait_stream(self.compute[i])
-                for direction in self.transfer:
-                    main.wait_stream(direction[i])
+            for (source, dest), (left, right) in self.transfer.items():
+                caller[source].wait_stream(left)
+                caller[dest].wait_stream(right)
             caller[0].wait_stream(self.input_stream)
         if self.torch.is_tensor(total):
             total.record_stream(caller[0])

@@ -7,7 +7,7 @@ from contextlib import nullcontext
 import json
 from pathlib import Path
 
-from . import lineage, optimizer_mix, prepare_sft, qwen
+from . import lineage, mp_layout, optimizer_mix, prepare_sft, qwen
 from kai_model.architecture_config import DEFAULT_LOOP_LAYERS, RECURRENT, architecture_settings, stored_lora_version
 
 # torch.optim.Adafactor uses a *relative* step size, not AdamW's absolute LR.
@@ -47,7 +47,7 @@ def cost(p):
     return 8 * p.numel() + 4 * factors
 
 
-def plan(model, devices, settings, optimizer_kind='adafactor', *, mix_config=None, muon_compute_dtype='bf16'):
+def layer_costs(model, optimizer_kind='adafactor', *, mix_config=None, muon_compute_dtype='bf16'):
     """Pick a contiguous split, counting tied input/output only once.
 
     Leave room for the largest single-tensor optimizer update on each device.
@@ -66,13 +66,6 @@ def plan(model, devices, settings, optimizer_kind='adafactor', *, mix_config=Non
             blocks[int(index)].extend(reader.parameters())
     inside = {id(p) for group in blocks for p in group}
     shared = [p for p in model.parameters() if id(p) not in inside]
-    if devices not in (1, 2) or len(layers) < devices:
-        raise ValueError('Use one or two devices with at least one decoder layer each')
-    candidates = [len(layers)] if devices == 1 else range(1, len(layers))
-    selected = settings['layers']
-    if devices == 2 and cores:
-        candidates = [i for i in candidates if not any(core[0] < i <= core[-1] for core in cores)]
-
     muon_weights = set()
     if optimizer_kind == 'muon':
         from .optimizers import hidden_matrices
@@ -99,41 +92,65 @@ def plan(model, devices, settings, optimizer_kind='adafactor', *, mix_config=Non
         estimates = [optimizer_bytes(p) for p in params]
         return sum(static for static, _ in estimates), max(tmp for _, tmp in estimates)
 
-    def layout(split):
-        groups = [shared + [p for layer in blocks[:split] for p in layer]]
-        if devices == 2:
-            groups.append([p for layer in blocks[split:] for p in layer])
-        return [footprint(group) for group in groups]
-
-    def score(split):
-        traffic = bool(selected and selected[0] < split <= selected[-1])
-        return max(sum(pair) for pair in layout(split)), traffic
-
-    split = min(candidates, key=score)
-    if devices == 2 and cores:
-        # Memory is the first constraint. Among cuts near the minimum static
-        # peak, balance repeated decoder visits AND the GPU0 vocabulary head.
-        # Tensor elements are a workload proxy, not measured throughput.
-        ceiling = score(split)[0] * 1.08
-        visits = tuple(sum(p.numel() for p in blocks[i]) for i in model.model.schedule)
-        head = model.lm_head.weight.numel()
-        def balance(cut):
-            left = sum(n for i, n in zip(model.model.schedule, visits, strict=True) if i < cut)
-            return max(left + head, sum(visits) - left), score(cut)[0], cut
-        split = min((cut for cut in candidates if score(cut)[0] <= ceiling), key=balance)
-    return split, layout(split)
+    visits = [1] * len(layers)
+    for core in cores:
+        for i in core:
+            visits[i] += 1
+    work = tuple(sum(p.numel() for p in layer) * visits[i] for i, layer in enumerate(blocks))
+    return mp_layout.Costs(footprint(shared), tuple(map(footprint, blocks)), work,
+                           model.lm_head.weight.numel(), tuple(cores))
 
 
-def placement_count(device, split_model=False):
-    """Select one device unless a two-GPU layer split was explicitly requested."""
+def plan(model, devices, settings, optimizer_kind='adafactor', *, mix_config=None, muon_compute_dtype='bf16',
+         cuts=None):
+    costs = layer_costs(model, optimizer_kind, mix_config=mix_config, muon_compute_dtype=muon_compute_dtype)
+    cuts = costs.partition(devices) if cuts is None else tuple(cuts)
+    if len(cuts) + 1 != devices:
+        raise ValueError('MP device count and cuts disagree')
+    boundary = len(costs.layers) if devices == 1 else cuts[0] if devices == 2 else cuts
+    return boundary, list(costs.layout(cuts))
+
+
+def placement_count(device, split_model=False, *, mp_size=None):
+    """Legacy --split-model uses two cards. Public MP resolves its width before probing."""
     if not split_model:
         return 1
     if device.type != 'cuda' or device.index is not None:
         raise ValueError('--split-model requires a single CUDA process, not a DDP rank')
     import torch
-    if torch.cuda.device_count() < 2:
-        raise ValueError('--split-model requires at least two visible CUDA GPUs')
-    return 2
+    count = 2 if mp_size is None else mp_size
+    if not 2 <= count <= torch.cuda.device_count():
+        raise ValueError(f'MP requires at least two visible CUDA GPUs and {count} for this layout')
+    return count
+
+
+def _place_split(model, parts):
+    """Move each decoder block directly to its owning GPU, then place the shared head."""
+    backbone = model.model
+    layers = backbone.layers
+    owner = [part['device'] for part in parts for _ in range(part['first_layer'], part['end_layer'])]
+    for i, layer in enumerate(layers):
+        layer.to(owner[i])
+    for core, gate in zip(getattr(backbone, 'cores', ()), getattr(backbone, 'loop_gates', ()), strict=True):
+        gate.to(owner[core[-1]])
+    memory = getattr(backbone, 'kai_ple', None)
+    if memory is not None:
+        for index, reader in memory.readers.items():
+            reader.to(owner[int(index)])
+    # Do not stage any of the distributed modules on GPU 0, even temporarily.
+    separate = [(backbone, 'layers')]
+    if hasattr(backbone, 'loop_gates'):
+        separate.append((backbone, 'loop_gates'))
+    if memory is not None:
+        separate.append((memory, 'readers'))
+    removed = [(parent, key, getattr(parent, key)) for parent, key in separate]
+    try:
+        for parent, key, _ in removed:
+            setattr(parent, key, None)
+        model.to(owner[0])
+    finally:
+        for parent, key, value in removed:
+            setattr(parent, key, value)
 
 
 def resolve_architecture(args, depth):
@@ -172,7 +189,7 @@ def create(args, dtype, device, hardware):
     from kai_model.forward import CachelessBackbone
 
     sharded = getattr(args, 'fsdp2', False)
-    count = placement_count(device, getattr(args, 'split_model', False))
+    count = placement_count(device, getattr(args, 'split_model', False), mp_size=getattr(args, 'mp_size', None))
     model = qwen.load_model(args.model, args.revision, dtype=torch.float32,
                             attention_backend=getattr(args, 'attention_backend', 'eager'))
     from kai_model.mtp_config import DEFAULT_DEPTH
@@ -192,11 +209,14 @@ def create(args, dtype, device, hardware):
     mix_config = getattr(args, 'optimizer_mix', None)
     muon_compute_dtype = hardware.get('muon_compute_dtype', 'bf16')
     split, memory = plan(model, count, settings, optimizer_kind, mix_config=mix_config,
-                         muon_compute_dtype=muon_compute_dtype)
+                         muon_compute_dtype=muon_compute_dtype, cuts=getattr(args, 'mp_cuts', None))
+    cuts = () if count == 1 else (split,) if count == 2 else split
+    if count > 2:
+        args.mp_cuts = cuts
+    ranges = mp_layout.intervals(len(model.model.layers), cuts)
     parts = []
     for i, (static, temporary) in enumerate(memory):
-        part = dict(first_layer=0 if not i else split,
-                    end_layer=split if not i else len(model.model.layers),
+        part = dict(first_layer=ranges[i][0], end_layer=ranges[i][1],
                     parameters_gradients_state_bytes=static, largest_update_bytes=temporary)
         if device.type == 'cuda' and not sharded:
             gpu = device.index if device.index is not None else i
@@ -207,35 +227,23 @@ def create(args, dtype, device, hardware):
                 advice = (
                     'DDP puts a full copy on each GPU; replace --nproc/--ddp with --split-model '
                     'to divide one model, or use a larger GPU.' if device.index is not None
-                    else 'Reduce other GPU usage or use a larger GPU.' if count == 2
-                    else 'Use a larger GPU or explicitly choose --split-model on two GPUs.')
+                    else 'Reduce other GPU usage or use a larger GPU.' if count > 1
+                    else 'Use a larger GPU or choose --parallelism mp to split across GPUs.')
                 raise RuntimeError(
                     f'cuda:{gpu}: {free / 2**30:.2f} GiB free, need at least '
                     f'{(static + temporary) / 2**30:.2f} GiB for the FP32 full-training state and '
                     f'largest {optimizer_kind} update, before activations. {advice}')
         parts.append(part)
-    if count == 2 and not isinstance(model.model, CachelessBackbone):
+    if count > 1 and not isinstance(model.model, CachelessBackbone):
         model.model = CachelessBackbone(model.model)
     model.config.use_cache = False
-    model._kai_no_cache = count == 2 or ple_index is not None or settings['architecture'] in RECURRENT
+    model._kai_no_cache = count > 1 or ple_index is not None or settings['architecture'] in RECURRENT
     model._kai_full = True
     model._kai_muon_compute_dtype = muon_compute_dtype
     model._kai_amp = dtype if device.type == 'cuda' and dtype != torch.float32 else None
     model.activation_checkpointing_enable(activation_checkpointing_kwargs={'use_reentrant': False})
-    if count == 2:
-        # Do not first move the whole model to a single device.
-        layers = model.model.layers
-        model.model.layers = torch.nn.ModuleList()
-        model.to('cuda:0')
-        for i, layer in enumerate(layers):
-            layer.to('cuda:0' if i < split else 'cuda:1')
-        model.model.layers = layers
-        if settings['architecture'] == 'dualloop':
-            for core, gate in zip(model.model.cores, model.model.loop_gates, strict=True):
-                gate.to('cuda:0' if core[-1] < split else 'cuda:1')
-        if ple_index is not None:
-            for index, reader in model.model.kai_ple.readers.items():
-                reader.to('cuda:0' if int(index) < split else 'cuda:1')
+    if count > 1:
+        _place_split(model, parts)
         torch.cuda.empty_cache()
     elif sharded:
         # FSDP2 moves per-unit shards to the rank device after any phase transfer.
@@ -373,7 +381,7 @@ def signature(args):
                 **({'optimizer_mix': args.optimizer_mix, 'optimizer_mix_ple_pretrained': args.pretrained_ple}
                    if kind == 'mix' else {}),
                 **({'placement': 'bf16-replica-fp32-host-v1'} if args.device == 'tpu' else {}),
-                **({'placement': 'cuda-two-gpu-layer-split-v1'} if getattr(args, 'split_model', False) else {}),
+                **mp_layout.signature(args),
                 **({'mtp': mtp_config.from_args(args)} if getattr(args, 'mtp', False) else {}),
                 **({'ple': ple_config.metadata(ple)} if ple is not None else {}),
                 loop_init=None, targets=['all_text_parameters'])

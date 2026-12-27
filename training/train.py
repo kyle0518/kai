@@ -45,15 +45,10 @@ def cross_entropy_sum(logits, labels):
 
 
 def loss_sum(model, batch, pad, device, *, track_components=False, mtp_depth=None, selective_logits=True):
-    packed = isinstance(batch, VariableLengthBatch)
-    if packed:
-        from .variable import packed_collate
+    from . import activations
 
-        inputs, labels = packed_collate(batch, pad, device)
-        lengths = None
-    else:
-        inputs, labels = collate(batch, pad, device, selective_logits=selective_logits)
-        lengths = tuple(len(row.target) for row in batch) if selective_logits else None
+    prepared = batch if isinstance(batch, activations.Prepared) else activations.collate(batch, pad, device, selective_logits)
+    inputs, labels, lengths, packed = prepared.inputs, prepared.labels, prepared.lengths, prepared.packed
     with full.precision(model):
         base = getattr(model, 'module', model)
         weight = getattr(base, '_kai_mtp_weight', None)
@@ -150,6 +145,9 @@ def update(model, optimizer, scaler, examples, batch_size, pad, device, *, paral
             total = model._kai_mp_pipeline.backward(model, microbatches, pad, count, scaler)
         else:
             microbatches = examples if planned else batches(examples, batch_size)
+            if hasattr(model, '_kai_copy_stream'):
+                from .activations import prefetch
+                microbatches = prefetch(model, microbatches, pad)
             for batch in microbatches:
                 with update_stream.span('forward_loss', device):
                     value = loss_sum(model, batch, pad, device, track_components=track_components, mtp_depth=mtp_depth)
@@ -247,6 +245,8 @@ def train(args, stack):
             if requested_width is not None and requested_width != saved_width:
                 raise ValueError('Cannot change Loop width on resume; omit --loop-layers to inherit the checkpoint')
         mtp_config.inherit_resume_depth(args, saved)
+        from . import mp_layout
+        mp_layout.restore(args, saved)
         full.restore_lion(args, saved)
         saved_validation_config = ((saved.get('validation') or {}).get('config'))
         if saved_validation_config:
@@ -312,6 +312,7 @@ def train(args, stack):
     if lead and backup_repo:
         from .timebox import private_api
         private_api(backup_repo)
+    args.model, args.revision = lineage.training_model(args, args.stage)
     if not args.dry_run:
         if args.output.exists() or args.output.is_symlink():
             raise FileExistsError('Use a new output directory; never overwrite previous runs')
@@ -320,7 +321,6 @@ def train(args, stack):
 
         device, _, hardware = configure_device(args.device, local_rank=group.local if group else None)
         dtype = precision.runtime(torch, args, device, hardware, group=group)
-    args.model, args.revision = lineage.training_model(args, args.stage)
     tokenizer = qwen.load_tokenizer(args.model, args.revision)
     local_files = lineage.snapshot(args.model) if args.init_full or not args.dry_run else {}
     if args.architecture_config['architecture'] in RECURRENT or getattr(args, 'ple', False):

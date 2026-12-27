@@ -10,7 +10,7 @@ KAI uses the first visible GPU by default. It does not split the model or turn o
 | Situation | Mode |
 |---|---|
 | The model fits on one GPU | Use the default single-GPU mode without a multi-GPU flag. |
-| The model only fits across two GPUs | `--parallelism mp` splits the layers of one full model across the first two visible GPUs, reducing memory required per GPU. |
+| A full model exceeds one GPU | Use `--parallelism mp` to place contiguous groups of layers on multiple GPUs. |
 | A full replica fits on each GPU and you want higher throughput | `--parallelism ddp` starts DDP; optionally add `--nproc N`. Each GPU keeps a separate full replica and processes a different part of the data before gradients are synchronized. DDP does not pool GPU memory. |
 
 ```bash
@@ -18,9 +18,17 @@ KAI uses the first visible GPU by default. It does not split the model or turn o
 CUDA_VISIBLE_DEVICES=0,1 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-split \
   --parallelism mp
 
-### Pipeline a two-GPU layer split
+```
 
-On full CUDA CPT/SFT, `--parallelism mp-pipeline` queues at most one additional decoder microbatch on separate streams, then uses one tied LM head and accumulates gradients in the original order. A single microbatch still uses the serial path. Keep `--gradient-accumulation` at two or more, and allow memory for the additional decoder work. The planner accounts for that extra memory and may recommend serial MP instead; control the split candidates with `--parallelism mp-pipeline` or `--parallelism mp`.
+### Multi-GPU layer splits and pipelines
+
+Full CUDA CPT and SFT support `--parallelism mp-pipeline`. Each GPU owns a contiguous layer range. GPU 0 also owns the embeddings, final norm and vocabulary projection. The pipeline keeps at most the smaller of the GPU count and gradient accumulation count in flight. Use at least two accumulation steps. Use serial MP with token batching, MTP, PLE, ESC or Block AttnRes.
+
+Direct MP training uses visible GPUs up to the number of independent layer groups. Set `--mp-size N` to limit the width. Plan uses available VRAM, SM count and GPU peer access to select placements for throughput trials. Keep the emitted `CUDA_VISIBLE_DEVICES` order and `--mp-cuts`. For example, `--mp-cuts 6,14` starts the second and third stages at zero-based layer indices 6 and 14.
+
+```bash
+./kai plan cpt --data data/cpt --optimizer mix --goal throughput
+./kai verify cpt --focus mp --optimizer mix --mp-size 3 --mp-cuts 6,14
 
 # Use two replicas for higher throughput
 CUDA_VISIBLE_DEVICES=0,1 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt-ddp \
@@ -29,20 +37,21 @@ CUDA_VISIBLE_DEVICES=0,1 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 
 - Layer splitting and DDP are mutually exclusive. Each repeated variable-length core in Loop stays on one GPU; split only outside those cores. For a custom launcher use `torchrun --standalone --nproc-per-node=2 ./kai train cpt --parallelism ddp …` without `--nproc`. Use an exact commit SHA for a custom Hub revision under torchrun.
 - The DDP batch per update is GPUs × per-GPU batch × accumulation steps. The example uses two GPUs with eight accumulation steps each to match one GPU with 16.
-- In `run.json`, layer splitting records `signature.placement=cuda-two-gpu-layer-split-v1`. DDP records `hardware.backend=nccl` and `signature.world_size`; `metrics.jsonl` also reports per-GPU peaks. Only rank 0 saves checkpoints. For an exact resume, keep the same mode and number of GPUs.
+- In `run.json`, pinned splits record `cuda-layer-split-v2`, the width and the cuts. Resume restores the layout and accepts legacy two-GPU v1 checkpoints. DDP records `hardware.backend=nccl` and `signature.world_size`; `metrics.jsonl` also reports per-GPU peaks. Only rank 0 saves checkpoints. For an exact resume, keep the same mode and number of GPUs.
 
 
-`train` uses one device if you omit `--parallelism`. Choose `ddp`, `fsdp2`, `mp` (serial) or `mp-pipeline` (pipelined). DDP and FSDP2 use two local workers by default; change that with `--nproc N` or use your own `torchrun`. MP always uses two GPUs in one process. Older scripts keep working, but `plan` only emits the new syntax. Use `./kai plan --parallelism fsdp2 --nproc 2` to check one specific strategy without switching it.
+`train` uses one device if you omit `--parallelism`. Choose `ddp`, `fsdp2`, `mp` (serial) or `mp-pipeline` (pipelined). DDP and FSDP2 use two local workers by default; change that with `--nproc N` or use your own `torchrun`. MP uses one process with at least two GPUs. Older scripts keep working, but `plan` only emits the new syntax. Use `./kai plan --parallelism fsdp2 --nproc 2` to check one specific strategy without switching it.
 
 <a id="plan-before-training"></a>
 ## Plan before training
 
 Run `./kai plan cpt --data data/cpt` for a fresh full-weight run. Choose the goal based on whether you want to use fewer GPUs or finish sooner:
 
-- **`--goal fit` (default):** Start here if you’re not sure the run fits or you want to keep other GPUs free. Within the same precision, it tries one GPU first, then layer splitting or FSDP2.
+- **`--goal auto` (default)** selects throughput when a prepared `train.jsonl` is present and benchmarking is enabled. Otherwise it selects fit.
+- **`--goal fit`** Start here if you’re not sure the run fits or you want to keep other GPUs free. Within the same precision, it tries one GPU first, then layer splitting or FSDP2.
 - **`--goal throughput`** estimates VRAM separately for single GPU, DDP, serial MP, pipelined MP and FSDP2 with standard and chunked CE. The search tries 128, 256, 512, 1024 and 2048 targets per chunk, skipping redundant full projections. DDP can qualify with chunked CE even when standard CE exceeds the memory budget. Set `--logit-chunk-size 512` to test only that size. Add `--compare-fused` to include experimental Liger fused CE in the same synthetic trials when its optional dependencies are installed.
 
-At the chosen precision and optimizer, each qualifying combination runs one warm-up and two timed synthetic updates. The planner picks the fastest CE for each layout by aggregate supervised tokens/s. Among layouts within 5% of the fastest, it prefers DDP, then simpler layouts. The terminal marks the recommendation with an asterisk. Failed trials cannot win.
+For large searches, Plan shortlists the largest fitting CE chunk per placement and keeps each viable GPU count. At the chosen precision and optimizer, each shortlisted combination runs one warm-up and two timed synthetic updates. The planner picks the fastest CE for each layout by aggregate supervised tokens/s. Among layouts within 5% of the fastest, it prefers DDP, then simpler layouts. The terminal marks the recommendation with an asterisk. Failed trials cannot win.
 
 On two GPUs with batch size 1 and eligible DDP, trials use 4 examples per update and training uses 16. The training command accumulates 8 microbatches per rank for DDP or 16 for single GPU and MP. In general the global training batch starts at 16 times the per-device batch, rounding the multiplier up to a multiple of the requested or visible GPU count. Set `--global-batch-size 16` to use the same total for trials and training. Explicit `--gradient-accumulation` fixes microbatches per rank, so global batches may differ.
 

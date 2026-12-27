@@ -67,7 +67,7 @@ def initialize(torch, build, payload, phase):
             torch.manual_seed(319)
     phase('Initializing synthetic weights on CPU')
     model = build()
-    if path and not payload.get('reuse_snapshot') and payload['mode'] == 'single':
+    if path and not payload.get('reuse_snapshot') and payload['mode'] in ('single', 'split'):
         phase('Saving initial weights for this run')
         try:
             if _save(torch, model, path):

@@ -86,6 +86,13 @@ LAYOUT_PARALLELISMS = {layout: name for name, layout in PARALLEL_LAYOUTS.items()
 
 
 def add_parallelism_option(parser, *, planner=False):
+    from .mp_layout import parse_cuts
+
+    parser.add_argument('--mp-size', type=int, metavar='N',
+                        help='number of GPUs for one MP process (default: Plan chooses, train uses visible GPUs)')
+    if not planner:
+        parser.add_argument('--mp-cuts', type=parse_cuts, metavar='I,J,...',
+                            help='pin physical layer boundaries from Plan')
     default = 'omit to let plan choose' if planner else 'omit for single-device training'
     parser.add_argument('--parallelism', choices=PARALLELISMS,
                         help=f'data parallel, sharded, serial layer split, or pipelined layer split; {default}')
@@ -93,6 +100,8 @@ def add_parallelism_option(parser, *, planner=False):
 
 def apply_training_parallelism(parser, args, *, stage):
     """Translate the public mode into the established launcher and model settings."""
+    from .mp_layout import check
+    check(parser, args)
     mode = args.parallelism
     if mode is None:
         return  # Legacy flags still mean exactly what they used to.
@@ -103,7 +112,7 @@ def apply_training_parallelism(parser, args, *, stage):
     nproc = getattr(args, 'nproc', None)
     if mode in ('mp', 'mp-pipeline'):
         if nproc is not None or 'LOCAL_RANK' in os.environ:
-            parser.error('MP uses one process and two GPUs; do not use --nproc or torchrun')
+            parser.error('MP uses one process and two GPUs or more. Use --mp-size, not --nproc or torchrun')
         if args.device != 'cuda':
             parser.error(f'--parallelism {mode} requires CUDA')
         if mode == 'mp-pipeline' and stage not in ('cpt', 'sft'):

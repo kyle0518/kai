@@ -3,18 +3,17 @@ import argparse
 from copy import copy
 from dataclasses import asdict, replace
 import gc
-from itertools import permutations
 import json
 import os
 from pathlib import Path
 
-from . import execution, mp_pipeline, plan_eta, plan_search, precision, qwen
+from . import execution, mp_layout, mp_pipeline, plan_eta, plan_search, precision, qwen
 from kai_model import ce, loss_config, mtp_config, ple_config
 from .arguments import (PARALLEL_LAYOUTS, add_compile_workers, add_parallelism_option,
                         check_compile_workers)
 from kai_model.architecture_config import public_architecture
 from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
-from .plan_memory import GIB, Shape, estimate, fsdp_state
+from .plan_memory import GIB, Shape, estimate, fsdp_state, stage_estimator
 from .progress_style import CommandProgress
 from .planning import batch_search, choices as plan_choices
 from .planning.batching import (
@@ -29,9 +28,33 @@ from .planning.layouts import MODES, Layout, choose, layout_options, layout_repo
 from .planning.trials import compare_layouts
 
 
+def mp_groups(cards, width):
+    """Shortlist capacity-first and P2P-friendly orders without factorial search."""
+    if width == 2 and len(cards) <= 4:
+        from itertools import permutations
+        yield from permutations(cards, 2)
+        return
+    ordered = tuple(cards[:width])
+    yield ordered
+    if width == 2:
+        yield ordered[::-1]
+    if not any(card.peers for card in cards):
+        return
+    # Include a peer-connected path even if it uses a lower-capacity card.
+    path = [cards[0]]
+    while len(path) < width:
+        choices = (g for g in cards if g not in path)
+        path.append(max(choices, key=lambda g: (g.index in path[-1].peers,
+                                               path[0].index in g.peers if len(path) == width - 1 else False,
+                                               g.free)))
+    if tuple(path) != ordered:
+        yield tuple(path)
+
+
 def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             stage='cpt', mixed_precision='auto', tf32='auto', pipeline=None, parallelism=None, nproc=None,
-            token_batching=False, token_memory_shape=None):
+            token_batching=False, token_memory_shape=None, mp_size=None, accumulation=None,
+            activation_checkpointing='full', activation_offload_mib=0, auto_activations=False, measure=True):
     shape = budget['shape']
     requested = PARALLEL_LAYOUTS.get(parallelism)
     mtp_depth = budget.get('mtp_depth', 0)
@@ -70,11 +93,48 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             for pipelined in (split_variants if mode == 'split' else (False,)):
                 if pipelined and (token_batching or mtp_depth or shape.ple_layers or shape.esc or shape.block_attnres):
                     continue
-                yield Layout(mode, cards, estimate(shape, states, mode=mode, cut=profile['cut'],
-                                                   batch_size=layout_batch_size, max_length=layout_max_length,
-                                                   mixed_precision=mixed, mp_pipeline=pipelined, mtp_depth=mtp_depth,
-                                                   linear_ce=budget.get('linear_ce'), **envelope),
-                             mixed, enabled, pipelined, muon_compute_dtype, budget.get('linear_ce'))
+                options = dict(batch_size=layout_batch_size, max_length=layout_max_length, mixed_precision=mixed,
+                               mp_pipeline=pipelined, mtp_depth=mtp_depth, linear_ce=budget.get('linear_ce'),
+                               pipeline_window=min(len(cards), accumulation or len(cards)),
+                               activation_checkpointing=activation_checkpointing,
+                               activation_offload_mib=activation_offload_mib, **envelope)
+                cuts = ()
+                if mode == 'split':
+                    costs = profile.get('mp_costs')
+                    if costs is None or (len(cards) == 2 and not measure):
+                        cuts = (profile['cut'],)
+                    else:
+                        peak_for = stage_estimator(shape, mode=mode, **options)
+
+                        def fits(i, start, end):
+                            return peak_for(i, start, end, costs.memory(start, end)).required <= cards[i].free
+
+                        # A P2P path and SM count guide the shortlist. Timings decide.
+                        cuts = costs.partition(len(cards), fits=fits, speeds=[g.sms for g in cards])
+                        if cuts is None:
+                            cuts = costs.partition(len(cards))
+                        states = costs.layout(cuts)
+                peaks = estimate(shape, states, mode=mode, cut=cuts, **options)
+                policy, alternatives = activation_checkpointing, ()
+                if auto_activations:
+                    def safe(estimates):
+                        return all(p.required <= g.free for p, g in zip(estimates, cards, strict=True))
+
+                    def forecast(name):
+                        return estimate(shape, states, mode=mode, cut=cuts,
+                                        **dict(options, activation_checkpointing=name))
+
+                    if safe(peaks) and goal == 'throughput':
+                        alternatives = tuple((name, trial) for name in ('off', 'alternate')
+                                             if safe(trial := forecast(name)))
+                    elif not safe(peaks) and mode != 'split':
+                        # Only give host memory credit when a live trial can prove it fits.
+                        host = forecast('offload')
+                        if safe(host):
+                            policy, peaks = 'offload', host
+                yield Layout(mode, cards, peaks, mixed, enabled, pipelined, muon_compute_dtype,
+                             budget.get('linear_ce'), cuts=cuts, activation_checkpointing=policy,
+                             activation_options=alternatives)
 
     def usable(card):
         return ((mixed_precision != 'bf16' or card.bf16)
@@ -106,9 +166,24 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                 else:
                     yield from (layout for layout in make('ddp', selected)
                                 if layout.mixed_precision == template.mixed_precision)
-        if len(budget['split']) == 2 and all(budget['split']):
-            for pair in permutations(compatible, 2):
-                yield from make('split', pair)
+                if units and nproc is None and len(selected) >= 4:
+                    # A slower link or straggler can make fewer replicas faster.
+                    # Only compare groups with exactly the same global work.
+                    width = 2
+                    while width < len(selected):
+                        if units % width == 0:
+                            yield from (layout for layout in make('ddp', selected[:width])
+                                        if layout.mixed_precision == template.mixed_precision)
+                        width *= 2
+        if budget.get('split') and (not requested or requested[0] == 'split'):
+            costs = budget.get('mp_costs')
+            maximum = min(len(compatible), len(costs.boundaries) - 1 if costs else 2)
+            widths = (mp_size,) if mp_size else range(2, maximum + 1)
+            for width in widths:
+                if width > maximum:
+                    continue
+                for group in mp_groups(compatible, width):
+                    yield from make('split', group)
         if nccl and mixed_precision != 'fp16':
             counts = (nproc,) if nproc is not None else range(2, len(compatible) + 1)
             for count in counts:
@@ -203,7 +278,7 @@ def report(args, torch, *, progress=None):
                   stage=args.stage, model=args.model, architecture=public_architecture(args.architecture), optimizer=args.optimizer,
                   requested_optimizer=args.optimizer, requested_max_length=args.max_length,
                   requested_parallelism=args.parallelism, requested_nproc=args.nproc,
-                  max_length=args.max_length, batch_size=args.batch_size, goal=args.goal, gpus=[asdict(g) for g in cards],
+                  max_length=args.max_length, batch_size=args.batch_size, goal=args.goal, gpus=[dict(asdict(g), peers=list(g.peers)) for g in cards],
                   notes=list(errors), recommendation=None)
     if getattr(args, 'compare_fused', False):
         availability = ce.fused_availability()
@@ -231,7 +306,7 @@ def report(args, torch, *, progress=None):
     args._kai_batching_lengths_cache = {}
     args._kai_bin_counts = {}
     if args.parallelism is not None:
-        required = args.nproc or 2
+        required = args.nproc or args.mp_size or 2
         if len(cards) < required:
             result['reason'] = f'--parallelism {args.parallelism} needs {required} readable CUDA GPUs; found {len(cards)}.'
             return result
@@ -328,7 +403,12 @@ def report(args, torch, *, progress=None):
                                       max_length=length, nccl=nccl, stage=args.stage,
                                       mixed_precision=args.mixed_precision, tf32=args.tf32, pipeline=args.mp_pipeline,
                                       parallelism=args.parallelism, nproc=args.nproc,
-                                      token_batching=token_batching,
+                                      token_batching=token_batching, mp_size=args.mp_size,
+                                      accumulation=units or args.gradient_accumulation,
+                                      activation_checkpointing=args.activation_checkpointing,
+                                      auto_activations=args._auto_activations and not args.no_benchmark,
+                                      measure=not args.no_benchmark,
+                                      activation_offload_mib=args.activation_offload_mib,
                                       token_memory_shape=token_shape if token_batching else None):
                     if units and units % layout.replicas:
                         continue
@@ -371,8 +451,8 @@ def report(args, torch, *, progress=None):
         result['notes'].append('Block AttnRes reads once per four-layer boundary and uses serial MP for split models.')
     if getattr(args, 's0', False):
         shape = budget['shape']
-        count = len(shape.s0_layers)
-        result['s0'] = dict(layers=count, parameters=count * shape.delta_heads * shape.delta_key_dim * shape.delta_value_dim)
+        layer_count = len(shape.s0_layers)
+        result['s0'] = dict(layers=layer_count, parameters=layer_count * shape.delta_heads * shape.delta_key_dim * shape.delta_value_dim)
         result['notes'].append('S0 trains one initial state per physical Gated DeltaNet layer, shared across Loop visits.')
     if getattr(args, 'gated_residual', False):
         shape = budget['shape']
@@ -403,12 +483,6 @@ def report(args, torch, *, progress=None):
                                        parameters=shape.loop_lora_parameters)
             result['loop_rmsnorm'] = dict(modules=shape.loop_rmsnorm_parameters // shape.hidden,
                                            parameters=shape.loop_rmsnorm_parameters)
-        if display_profile.get('cut') is not None and counts:
-            left = sum(g[0] < display_profile['cut'] for g in counts)
-            result['architecture_work']['split_layer_visits'] = [left, len(counts) - left]
-            result['architecture_work']['split_before_layer'] = display_profile['cut']
-            result['notes'].append('Loop keeps each core and gate on one device. '
-                                   'Use bench-train to compare serial MP vs MP pipeline with the actual accumulation.')
     if best and requested_optimizer == 'auto':
         result['optimizer_reason'] = plan_choices.OPTIMIZER_REASONS[args.optimizer]
     if best and requested_length is None and args.max_length != plan_choices.CONTEXT_TARGET:
@@ -443,6 +517,9 @@ def report(args, torch, *, progress=None):
             if layout is None:
                 result.pop('linear_ce', None)
                 result['reason'] = 'None of the tested layouts completed the synthetic training trial.'
+    args.activation_checkpointing = result['activation_checkpointing'] = chosen.get(
+        'activation_checkpointing', layout.activation_checkpointing if layout else args.activation_checkpointing)
+    args.h2d_prefetch = result['h2d_prefetch'] = chosen.get('h2d_prefetch', 'on' if args.h2d_prefetch == 'on' else 'off')
     args.compile_mode = result['compile_mode'] = chosen.get('compile_mode', 'off')
     if layout is not None and layout.batches:
         args = layout.batches.options(args)
@@ -512,12 +589,16 @@ def report(args, torch, *, progress=None):
     reasons = {
         'single': 'One GPU clears the estimated peak with safety margin; no multi-GPU communication is needed.',
         'ddp': 'Throughput requested, and every selected GPU clears the estimated peak with safety margin.',
-        'split': 'Split one full model across two GPUs; both clear the estimated peak with safety margin.',
+        'split': f'Split one model across {len(layout.cards)} GPUs with VRAM headroom on every stage.',
         'fsdp2': 'Shard optimizer state, weights and gradients; every rank clears the estimated peak with safety margin.',
     }
     result.update(layout_report(layout), recommendation=layout.mode, reason=reasons[layout.mode],
                   reserve_bytes=max(p.margin for p in layout.peaks), roomy=True,
                   recommended_usage=command(args, revision, layout, count, os.environ.get('CUDA_VISIBLE_DEVICES')))
+    if layout.mode == 'split' and layout.cuts and 'architecture_work' in result:
+        ranges = mp_layout.intervals(len(shape.layer_types), layout.cuts)
+        result['architecture_work']['split_layer_visits'] = [sum(a <= g[0] < b for g in counts) for a, b in ranges]
+        result['architecture_work']['split_before_layer'] = layout.cuts[0] if len(layout.cuts) == 1 else list(layout.cuts)
     if layout.mixed_precision == 'fp16':
         result['precision_warnings'].append(precision.FP16_WARNING)
     elif not all(g.bf16 for g in layout.cards) and all(g.fp16 for g in layout.cards):
@@ -565,8 +646,9 @@ def main(argv=None):
     from . import optimizer_mix
 
     optimizer_mix.add_option(parser)
-    parser.add_argument('--goal', choices=('fit', 'throughput'), default='fit',
-                        help='fit favors fewer GPUs (default: fit). Throughput compares standard and chunked CE '
+    parser.add_argument('--goal', choices=('auto', 'fit', 'throughput'), default='auto',
+                        help='auto uses throughput with prepared data and benchmarks, otherwise fit. '
+                             'Fit favors fewer GPUs. Throughput compares standard and chunked CE '
                              'across eligible GPU layouts by aggregate tokens/s')
     parser.add_argument('--compare-fused', action='store_true',
                         help='include Liger fused CE in throughput trials when Doctor-compatible dependencies are installed')
@@ -614,6 +696,13 @@ def main(argv=None):
     display.add_argument('--details', action='store_true', help='show per-GPU estimates and notes after the summary')
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')
     args = parser.parse_args(argv)
+    if args.goal == 'auto':
+        args.goal = 'throughput' if not args.no_benchmark and plan_eta.has_training_file(args) else 'fit'
+    args._auto_activations = args.activation_checkpointing == 'auto'
+    if args._auto_activations:
+        args.activation_checkpointing = 'full'
+    if args.h2d_prefetch == 'on' and args.parallelism is None and args.mp_pipeline is None:
+        args.mp_pipeline = False
     args._fixed_batch = args.batch_size is not None
     if not args._fixed_batch:
         args.batch_size = 1
@@ -633,6 +722,7 @@ def main(argv=None):
     loss_config.check_args(parser, args)
     if args.compile_mode in ('block', 'mlp') and (args.goal != 'throughput' or args.no_benchmark):
         parser.error('Compile comparisons require --goal throughput with benchmarks enabled')
+    mp_layout.check(parser, args)
     if args.compare_fused and args.goal != 'throughput':
         parser.error('--compare-fused requires --goal throughput')
     if args.compare_fused and args.no_benchmark:

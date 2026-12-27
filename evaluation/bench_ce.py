@@ -22,7 +22,10 @@ def worker(args):
     if args.cpu_threads:
         torch.set_num_threads(args.cpu_threads)
     args._gdn_probe_cache = _PROBES
-    devices = range(1 if args.parallelism == 'single' else 2) if args.device == 'cuda' else ()
+    devices = ()
+    if args.device == 'cuda':
+        width = 1 if args.parallelism == 'single' else getattr(args, 'mp_size', None) or torch.cuda.device_count()
+        devices = range(width)
     try:
         before = [torch.cuda.memory_allocated(i) for i in devices]
         index = candidate_ple_index(args, args.revision) if args.ple else None

@@ -60,6 +60,8 @@ def smoke(argv):
     mtp_config.check_args(p, args)
     loss_config.check_args(p, args)
     optimizer_mix.check_args(p, args)
+    from . import mp_layout
+    mp_layout.check(p, args)
     check_model_split(p, args, full=True, ddp=args.nproc is not None)
     if args.parallelism is not None and args.split_model:
         p.error('--parallelism cannot be combined with --split-model')
@@ -95,6 +97,8 @@ def smoke(argv):
                            *(['--ple-groups', args.ple_groups] if args.ple_groups else []),
                            *(['--no-hf-upload'] if args.no_hf_upload or args.hf_repo is None else []),
                            *(['--parallelism', args.parallelism] if args.parallelism else []),
+                           *(['--mp-size', str(args.mp_size)] if args.mp_size else []),
+                           *(['--mp-cuts', ','.join(map(str, args.mp_cuts))] if args.mp_cuts else []),
                            *(['--split-model'] if args.split_model else []),
                            *(['--log-format', args.log_format] if args.log_format else []),
                            *(['--nproc', str(args.nproc)] if args.nproc is not None else []),

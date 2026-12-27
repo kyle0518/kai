@@ -124,6 +124,10 @@ def print_report(result, *, details=False, default_data=False):
         label = MODES[mode] + (' with pipeline' if result.get('mp_pipeline') else '')
         print(f'\n{label}: {gib(result["spare_bytes"])} spare on the tightest GPU '
               'after the estimated peak and safety margin.')
+        if result.get('mp_size'):
+            print(f"MP | {result['mp_size']} GPUs {result['selected_gpus']} | layer cuts {result['mp_cuts']}")
+        if 'activation_checkpointing' in result:
+            print(f"Activation checkpointing {result['activation_checkpointing']} | H2D prefetch {result['h2d_prefetch']}")
         if policy := result.get('linear_ce'):
             print(f'Linear CE: {loss_config.describe(policy)}.')
         if batching := result.get('batching'):
@@ -220,11 +224,13 @@ def print_report(result, *, details=False, default_data=False):
             if reason := compilation.get('reason'):
                 print('  ' + reason)
             for row in compilation.get('runs', []):
+                label = (f"checkpoint {row.get('activation_checkpointing', 'full')} | "
+                         f"H2D {row.get('h2d_prefetch', 'off')} | compile {row['compile_mode']}")
                 if row['status'] != 'passed':
-                    print(f"  {row['compile_mode']} | {row['status']} | {row.get('error', '')}")
+                    print(f"  {label} | {row['status']} | {row.get('error', '')}")
                     continue
                 peaks = ', '.join(gib(value) for value in row['measured_peak_bytes'])
-                print(f"  {row['compile_mode']} | {row['tokens_per_second']:,.1f} tok/s | peak {peaks} | "
+                print(f"  {label} | {row['tokens_per_second']:,.1f} tok/s | peak {peaks} | "
                       f"warmup {row['warmup_seconds']:.2f}s | {row.get('compile', {}).get('graphs', 0)} graphs | "
                       f"{row.get('decision', 'control')}")
                 if 'net_seconds_saved' in row:

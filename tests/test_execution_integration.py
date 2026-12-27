@@ -113,6 +113,9 @@ def test_packed_checkpoint_source_changes_are_atomic():
     from training.prepare_sft import file_hash
     for name, expected in sources.items():
         path = root / ('kai_model' if name.startswith('varlen') else 'training') / name
+        if name in c.NWAY_MP:
+            assert expected == c.NWAY_MP[name][0]
+            expected = c.NWAY_MP[name][1]
         assert file_hash(path) == expected
 
 
@@ -272,6 +275,8 @@ def test_engine_extraction_requires_all_reviewed_sources(stage):
     modules = [train, rl] if stage == 'rl' else [train]
     sources = {Path(m.__file__).name: prepare_sft.file_hash(Path(m.__file__)) for m in modules}
     sources.update(engine_sources())
+    if stage != 'rl':
+        sources['activations.py'] = data_cache_compat.NWAY_HELPERS['activations.py']
     current = dict(stage=stage, source_sha256=sources, optimizer='unchanged')
     old_sources = {'train.py': data_cache_compat.INTEGRATED_EXECUTION['train.py']}
     if stage == 'rl':

@@ -1590,7 +1590,7 @@ class RealModelPlan(unittest.TestCase):
               patch.object(plan_benchmark, 'worker_command',
                            return_value=dict(status='passed', tokens_per_second=250)) as worker,
               redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO())):
-            doc = cli.main(['plan','sft','--json',*flags])
+            doc = cli.main(['plan','sft','--goal','fit','--json',*flags])
             estimate_only = cli.main(['plan','sft','--json','--no-benchmark',*flags])
         self.assertEqual(estimate_only['training_time']['status'], 'unavailable')
         worker.assert_called_once()

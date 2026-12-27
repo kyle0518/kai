@@ -72,7 +72,7 @@ def test_dynamic_training_replay_and_eager_restore(scope, monkeypatch):
 
 def test_packed_source_pin():
     old, new = data_cache_compat.COMPILE_EXECUTION['execution.py']
-    assert new == sha256(Path(execution.__file__).read_bytes()).hexdigest()
+    assert (new, sha256(Path(execution.__file__).read_bytes()).hexdigest()) == data_cache_compat.NWAY_MP['execution.py']
     sig = dict(stage='sft', packed_execution={'gated_delta_net': 'native-varlen'},
                source_sha256={'execution.py': new, 'train.py': data_cache_compat.ENGINE_SPLIT['train.py'],
                               'plan_storage.py': data_cache_compat.PLAN_STORAGE_SHA256})
@@ -90,9 +90,7 @@ def timing(seconds=1., **overrides):
 
 
 @pytest.mark.parametrize('change, decision', [
-    (dict(first_loss=3.), 'numerical mismatch'),
-    (dict(gradients=[-1., 2.]), 'numerical mismatch'),
-    (dict(supervised_tokens=99), 'numerical mismatch'),
+    (dict(supervised_tokens=99), 'workload mismatch'),
     (dict(compile=dict(graphs=0)), 'unmatched backend'),
     (dict(gdn_dispatch=['fla']), 'unmatched backend'),
     (dict(measured_peak_bytes=[199]), 'insufficient VRAM headroom'),
@@ -108,6 +106,12 @@ def test_recommendation_gates(change, decision):
     assert compile_trials.assess(layout, timing(), row, 10000) == decision
 
 
+@pytest.mark.parametrize('change', [dict(first_loss=3.), dict(gradients=[-1., 2.])])
+def test_only_verify_runs_numerical_comparisons(change):
+    from training import verify
+    assert verify.compare(timing(), timing(**change), 'off')['verdict'] == 'MISMATCH'
+
+
 def test_plan_challenges_only_winner_and_renders_measured_mode(tmp_path, monkeypatch):
     from .test_plan_training import PlanTests, card
 
@@ -121,14 +125,17 @@ def test_plan_challenges_only_winner_and_renders_measured_mode(tmp_path, monkeyp
             return timing()
         calls.append(payload)
         scope = payload['compile_mode']
-        return timing({'off': 1., 'mlp': .75, 'block': .5}[scope], first_loss=3. if scope == 'block' else 2.)
+        row = timing({'off': 1., 'mlp': .75, 'block': .5}[scope], effective_tokens=99 if scope == 'block' else 100)
+        for field in ('first_loss', 'first_grad_norm', 'gradients'):
+            del row[field]
+        return row
 
     monkeypatch.setattr(plan_benchmark, 'worker_command', worker)
     args = ['plan', 'cpt', '--goal', 'throughput', '--json', '--max-steps', '100',
             '--max-length', '64', '--optimizer', 'adafactor', '--data', str(tmp_path)]
     result = cli.main(args)
     assert [p['compile_mode'] for p in calls] == ['off', 'mlp', 'block']
-    assert all(p['workload'] == calls[0]['workload'] and p['check_numerics'] for p in calls)
+    assert all(p['workload'] == calls[0]['workload'] and not p.get('check_numerics') and not p.get('verify') for p in calls)
     assert '--compile mlp' in result['recommended_usage']
     assert result['tokens_per_second'] == 100 / .75
     assert all('gradients' not in r for r in result['benchmark']['compilation']['runs'])

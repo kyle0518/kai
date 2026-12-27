@@ -95,7 +95,7 @@ class ValidationResumeTests(unittest.TestCase):
 
     def test_validation_compatibility_pins_match_current_sources(self):
         from training import prepare_sft
-        from training.data_cache_compat import MULTI_DATASET_VALIDATION, ENGINE_SPLIT, PRE_EXECUTION
+        from training.data_cache_compat import MULTI_DATASET_VALIDATION, ENGINE_SPLIT, PRE_EXECUTION, NWAY_MP
 
         root = Path(__file__).resolve().parents[1]
         for name, (_, current) in MULTI_DATASET_VALIDATION.items():
@@ -103,6 +103,9 @@ class ValidationResumeTests(unittest.TestCase):
                 if name in PRE_EXECUTION:
                     self.assertEqual(current, PRE_EXECUTION[name])
                     current = ENGINE_SPLIT[name]
+                if name in NWAY_MP:
+                    self.assertEqual(current, NWAY_MP[name][0])
+                    current = NWAY_MP[name][1]
                 path = root / ("kai_model" if name == "projection.py" else "training") / name
                 self.assertEqual(prepare_sft.file_hash(path), current)
 
