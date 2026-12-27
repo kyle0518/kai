@@ -96,6 +96,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                     continue
                 options = dict(batch_size=layout_batch_size, max_length=layout_max_length, mixed_precision=mixed,
                                mp_pipeline=pipelined, mtp_depth=mtp_depth, linear_ce=budget.get('linear_ce'),
+                               tiled_fused=measure and goal == 'throughput' and stage == 'cpt',
                                pipeline_window=min(len(cards), accumulation or len(cards)),
                                activation_checkpointing=activation_checkpointing,
                                activation_offload_mib=activation_offload_mib, **envelope)
@@ -287,9 +288,10 @@ def report(args, torch, *, progress=None):
                   requested_parallelism=args.parallelism, requested_nproc=args.nproc,
                   max_length=args.max_length, batch_size=args.batch_size, goal=args.goal, gpus=[dict(asdict(g), peers=list(g.peers)) for g in cards],
                   notes=list(errors), recommendation=None)
-    if getattr(args, 'compare_fused', False):
+    args = copy(args)
+    if plan_search.compare_fused(args):
         availability = ce.fused_availability()
-        result['fused_ce'] = availability
+        args._fused_ce = result['fused_ce'] = availability
         if not availability['installed']:
             action = 'is unavailable' if args.loss_backend == 'fused' else 'was not benchmarked'
             result['notes'].append(f'Liger fused CE {action}: {availability["reason"]}.')
@@ -308,7 +310,6 @@ def report(args, torch, *, progress=None):
         if torch_version and cuda_build is None:
             result['notes'].append('This PyTorch build has no CUDA support. Use the README GPU environment setup.')
         return result
-    args = copy(args)
     args._global_units = plan_search.global_units(args, cards)
     args._kai_batching_lengths_cache = {}
     args._kai_bin_counts = {}
@@ -435,7 +436,8 @@ def report(args, torch, *, progress=None):
     budget = budgets[args.optimizer]
     if budget.get('linear_ce'):
         result['linear_ce'] = (winner_or_closest.layout.linear_ce if winner_or_closest else None) or budget['linear_ce']
-        if budget['linear_ce']['backend'] == 'fused':
+        if budget['linear_ce']['backend'] == 'fused' and (
+                args.no_benchmark or planning_goal != 'throughput' or args.stage != 'cpt'):
             result['notes'].append('Experimental Liger CE uses a conservative full projection allowance.')
     candidates = [item.layout for item in decision.candidates if item.optimizer == args.optimizer]
     layout = best.layout if best else None
@@ -664,10 +666,11 @@ def main(argv=None):
     optimizer_mix.add_option(parser)
     parser.add_argument('--goal', choices=('auto', 'fit', 'throughput'), default='auto',
                         help='auto uses throughput with benchmarks, otherwise fit. '
-                             'Fit favors fewer GPUs. Throughput compares standard and chunked CE '
+                             'Fit favors fewer GPUs. Throughput compares eligible CE backends '
                              'across eligible GPU layouts by aggregate tokens/s')
-    parser.add_argument('--compare-fused', action='store_true',
-                        help='include Liger fused CE in throughput trials when Doctor-compatible dependencies are installed')
+    parser.add_argument('--compare-fused', action=argparse.BooleanOptionalAction, default=None,
+                        help='include installed Liger fused CE in throughput trials '
+                             '(default: automatic for unpinned CPT with BF16 or FP32)')
     parser.add_argument('--max-length', type=int, metavar='N',
                         help='fixed context length; omit to try 2048 and shorter windows as needed')
     parser.add_argument('--batch-size', type=int, metavar='N',

@@ -109,7 +109,7 @@ class Shortlist:
             links = sum(b.index in a.peers for a, b in zip(p.cards, (*p.cards[1:], p.cards[0])))
             work = stage_work[devices] / (1 - padding)
             self.estimates[id(p)] = Estimate(work, links, padding, (bins + p.replicas - 1) // p.replicas)
-            # Fused CE is explicit experimental competition. Never merge it into standard CE.
+            # Keep a distinct Liger challenger even when standard CE also fits.
             groups[placement(p), p.batches, _ce(p) == 'fused'].append(p)
 
         by_placement = defaultdict(list)

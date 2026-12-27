@@ -9,8 +9,21 @@ from . import plan_eta
 CHUNKS = (2048, 1024, 512, 256, 128)
 
 
-def _fused_policy():
-    availability = ce.fused_availability()
+def compare_fused(args):
+    """Default to a Liger challenger only for unpinned, timed CPT searches."""
+    if (args.goal != 'throughput' or getattr(args, 'no_benchmark', False)
+            or getattr(args, 'mixed_precision', None) == 'fp16'):
+        return False
+    explicit = getattr(args, 'compare_fused', None)
+    if explicit is not None:
+        return explicit
+    return (getattr(args, 'stage', None) == 'cpt' and getattr(args, 'loss_backend', None) in (None, 'auto')
+            and getattr(args, 'logit_chunk_size', None) in (None, 'auto'))
+
+
+def _fused_policy(args):
+    # Reuse the package inventory across lengths, batch sizes and optimizers.
+    availability = getattr(args, '_fused_ce', None) or ce.fused_availability()
     if not availability['installed']:
         return None
     return dict(backend='fused', liger_version=availability['version'])
@@ -21,10 +34,9 @@ def policies(args, baseline, length, batch):
     backend = getattr(args, 'loss_backend', None)
     if backend == 'fused':
         return [baseline]
-    compare_fused = getattr(args, 'compare_fused', False) and args.goal == 'throughput'
-    fused = _fused_policy() if compare_fused else None
+    fused = _fused_policy(args) if compare_fused(args) else None
     if (args.goal != 'throughput' or baseline is None
-            or (not compare_fused and (backend == 'standard'
+            or (not fused and (backend == 'standard'
                 or getattr(args, 'logit_chunk_size', None) not in (None, 'auto')))):
         return [baseline]
     choices = [] if backend == 'chunked' else [dict(backend='standard')]

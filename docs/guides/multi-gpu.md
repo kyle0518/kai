@@ -51,7 +51,7 @@ Run `./kai plan cpt --data data/cpt --optimizer mix`. Plan honors a pinned optim
 - **`--goal fit`** Start here if you’re not sure the run fits or you want to keep other GPUs free. Within the same precision, it tries one GPU first, then layer splitting or FSDP2.
 - **`--goal throughput`** compares aggregate supervised tokens per second. An asterisk marks the recommended run.
 
-1. **Estimate.** Check VRAM and headroom on every GPU for single, DDP, FSDP2, serial MP and pipelined MP. Use layer work, pipeline fill, peer access, padding and microbatch capacity to narrow the field. If standard CE cannot fit, start with a large fitting chunk and keep a smaller one in reserve for OOM. Use `--compare-fused` to include Liger.
+1. **Estimate.** Check VRAM and headroom on every GPU for single, DDP, FSDP2, serial MP and pipelined MP. Use layer work, pipeline fill, peer access, padding and microbatch capacity to narrow the field. If standard CE cannot fit, start with a large fitting chunk and keep a smaller one in reserve for OOM. Unpinned BF16/FP32 CPT trials include installed Liger automatically.
 2. **Screen.** Run one warmup and two timed updates per shortlisted placement. Calibrate the common sample size using the first worker. Re-run it if the sample grows. Probe larger batches, length buckets and BFD where useful. Failed trials cannot win.
 3. **Recheck.** When time allows, repeat the two leaders in reverse order using the same examples, CE and kernels, with three timed updates and no timing cache. A third result can advance if both drop. Test feasible checkpointing, FSDP2 communication, prefetch and compilation changes on finalists. Charge extra warmup against expected savings. A gap within 5% is a near tie with no automatic preference for any parallel mode.
 
@@ -69,7 +69,7 @@ To estimate how long each measured layout takes with prepared data:
 ./kai plan cpt --data data/cpt --goal throughput --compare-fused --json
 ```
 
-`doctor --check-ce` verifies native CE loss/gradient parity and reports whether Liger can run on each visible GPU. `--compare-fused` adds the optional kernel to the planner's real synthetic updates; failed fused trials cannot win, and the recommended command contains the measured CE flags.
+`doctor --check-ce` verifies native CE loss/gradient parity and reports whether Liger can run on each visible GPU. Use `--no-compare-fused` to disable the comparison. Failed fused trials cannot win, and the recommended command contains the measured CE flags.
 
 The estimate divides the real supervised tokens by each layout's measured synthetic-trial speed. CPT counts each next token once (including document endings); SFT counts the answer and its terminator, not the prompt. With `--max-steps`, the estimate follows training's seeded order and per-layout global batch size, so identical update limits may cover different numbers of tokens. No completed trial means no estimate for that layout. These are approximate **optimizer-update times**, excluding setup, validation, checkpoints, and uploads. With `fit`, each rank defaults to two microbatches per trial update and 16 during training. The actual corpus is used only to count tokens, not to run the training trial.
 

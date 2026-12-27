@@ -58,7 +58,7 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--parallelism MODE` | Unset (automatic) | Only consider `ddp`, `fsdp2`, `mp`, or `mp-pipeline` when explicitly chosen. |
 | `--max-length N` | Start at `2048` tokens | Try shorter windows only if no length was specified. |
 | `--loss-backend` / `--logit-chunk-size` | `auto` | `throughput` compares standard and chunked CE. Pin a backend or a chunk size to narrow the search. |
-| `--compare-fused` | Off | With `--goal throughput`, add Liger fused CE to the synthetic trials when its optional dependencies are installed. The recommended train command carries the measured winner. |
+| `--[no-]compare-fused` | Auto for CPT | Timed BF16/FP32 CPT plans include installed Liger automatically. An explicit CE or chunk size pins the choice unless you add `--compare-fused`. Use `--no-compare-fused` to disable the extra comparison. |
 | `--batch-size N` | Automatic | Pin examples per GPU. Throughput can test divisors of the global batch when omitted. |
 | `--packing {off,bucket,bfd}` | Automatic | Throughput can compare bucketing and packing on prepared lengths. Both `bucket` and `bfd` require `--token-budget`. [Grouping rules](variable-length.md) |
 | `--token-budget N` | Unset | Set decoder tokens per microbatch and choose its example count automatically. |
@@ -161,7 +161,7 @@ Non-finite loss/gradient normally stops training and saves diagnostics and the l
 
 CPT, SFT, QAT and validation score the entire vocabulary. `standard` projects the full target batch in one pass. `chunked` skips right padding, splits supervised positions and retains the global primary token denominator. A single chunk runs directly for regular training. Multiple chunks and MTP training recompute projections during backward to reduce logits memory at extra compute cost. The automatic caps are fixed and do not require benchmarking.
 
-`fused` is experimental and opt-in. It needs CUDA with BF16 or FP32, [Liger Kernel](https://github.com/linkedin/Liger-Kernel) with `accum_dtype` support, and Triton. The kernel manages its own tiles. Incompatible dependencies raise an error. Planning reserves space for a full projection pending measurements on your GPU.
+`fused` requires CUDA BF16 or FP32, [Liger Kernel](https://github.com/linkedin/Liger-Kernel) with `accum_dtype` support, and Triton. Timed CPT searches estimate workspace using Liger’s default tiles plus input and weight gradients. Measured peaks must satisfy each GPU’s safety margin. Explicit fused estimates with `--no-benchmark` still allow for a full projection. A new training run launched directly with `auto` still uses PyTorch.
 
 Use Doctor to check the actual GPU before choosing a backend. `--check-ce` compares standard and chunked loss, hidden-state gradients and tied-head gradients against the same reference, and probes Liger when it is installed. Pass `--loss-backend fused` to make a Liger failure fatal; an optional installed kernel that fails is reported without rejecting native PyTorch CE.
 
@@ -171,7 +171,7 @@ Use Doctor to check the actual GPU before choosing a backend. `--check-ce` compa
 ./kai plan cpt --goal throughput --compare-fused --json
 ```
 
-The last command measures standard, chunked and fused CE across eligible layouts. Copy its `recommended_usage` to train with the selected backend and chunk size. Without `--compare-fused`, throughput planning keeps the native PyTorch comparison.
+The last command compares eligible CE and GPU layouts within the trial budget. Run `recommended_usage` to use the selected backend and chunk size. SFT still requires `--compare-fused` to add Liger as a challenger.
 
 `--resume` inherits the checkpoint policy and rejects changes to the backend, chunk size or recorded Liger version. Omit both flags to keep the original math when resuming older checkpoints.
 

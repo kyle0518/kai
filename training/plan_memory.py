@@ -140,8 +140,15 @@ def fsdp_peaks(peaks, policy, parameters, mixed_precision):
     return tuple(Peak(p.floor, p.backward + extra, p.margin + (extra + 7) // 8) for p in peaks)
 
 
+def liger_tile_rows(tokens, hidden, vocab):
+    """Liger fused_linear_cross_entropy_forward, default chunk memory factor of one."""
+    factor = (vocab + hidden - 1) // hidden
+    rows = (tokens + factor - 1) // factor
+    return min(tokens, 1 << (rows - 1).bit_length())
+
+
 def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_pipeline=False,
-                    mtp_depth=0, linear_ce=None, padded_rows=None, pipeline_window=2,
+                    mtp_depth=0, linear_ce=None, tiled_fused=False, padded_rows=None, pipeline_window=2,
                     activation_checkpointing='full', activation_offload_mib=0):
     """One allowance per position in the trainer's placement, in CUDA bytes."""
     # Bound both the padded input length and supervised positions by max_length.
@@ -161,8 +168,12 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
         logit_rows = min(n, linear_ce['chunk_size'])
     elif linear_ce['backend'] == 'standard':
         logit_rows = n * (1 + mtp_depth)
+    elif linear_ce['backend'] == 'fused' and tiled_fused:
+        # For timed CPT only. Allow the same per-row scratch as PyTorch
+        # even though Liger can overwrite the logits with their gradients.
+        logit_rows = liger_tile_rows(n, shape.hidden, shape.vocab)
     else:
-        # No measured Liger workspace budget yet. Keep a full projection allowance.
+        # Estimates without a training trial retain the full projection.
         logit_rows = n
     ce = (3 * 4 + precision) * logit_rows * shape.vocab
     # Allow the tied weight's autocast copy and the low-precision GEMM
@@ -171,6 +182,13 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
     if linear_ce and linear_ce['backend'] == 'fused':
         # Liger computes and saves a weight gradient per objective during forward.
         head_backward += (1 + mtp_depth) * 4 * shape.head_elements
+        if tiled_fused:
+            # In addition to the FP32 accumulators, allow a temporary FP32
+            # weight product (mm + cast on older kernels), one input gradient
+            # and per-row loss per objective. The GEMM scratch is reused.
+            head_backward += 4 * shape.head_elements + (1 + mtp_depth) * 4 * (hidden + n)
+            if precision < 4 and mode == 'fsdp2':
+                head_backward += precision * shape.head_elements
     elif linear_ce and linear_ce['backend'] == 'chunked' and (n > logit_rows or mtp_depth):
         # A chunk's weight gradient may coexist with the partially accumulated gradient.
         head_backward += 4 * shape.head_elements

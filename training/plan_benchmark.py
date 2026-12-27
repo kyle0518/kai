@@ -354,6 +354,8 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
                     continue
                 if payload.get('probe_kind') and result.get('status') == 'fallback':
                     return result
+                if (payload.get('linear_ce') or {}).get('backend') == 'fused' and not result.get('measured_peak_bytes'):
+                    return failed_trial('failed', 'Fused CE trial returned no measured VRAM peak.', output)
                 if all(math.isfinite(t) and t > 0 for t in result['step_seconds']) and len(result['step_seconds']) == payload.get('samples', SAMPLES):
                     rate = result['tokens_per_step'] / statistics.median(result['step_seconds'])
                     if rate > 0 and math.isfinite(rate):

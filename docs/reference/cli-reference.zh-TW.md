@@ -58,7 +58,7 @@ CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`�
 | `--parallelism MODE` | 不設定則自動選擇 | 指定後只評估 `ddp`、`fsdp2`、`mp` 或 `mp-pipeline` 中選的那個。 |
 | `--max-length N` | 先試 `2048` tokens | 只有沒指定時才會嘗試縮短。 |
 | `--loss-backend` / `--logit-chunk-size` | `auto` | `throughput` 比較 standard 和 chunked。可指定後端或分塊大小來限縮範圍。 |
-| `--compare-fused` | 關閉 | 搭配 `--goal throughput`，在已安裝選用相依套件時把 Liger fused CE 加入合成短測；建議的訓練指令會帶入實測勝出的設定。 |
+| `--[no-]compare-fused` | CPT 自動 | 有測速的 CPT 在 BF16／FP32 下自動納入已安裝的 Liger。指定 CE 或固定分塊大小會限制候選，可另加 `--compare-fused` 比較。用 `--no-compare-fused` 關閉額外比較。 |
 | `--batch-size N` | 自動 | 固定每卡微批大小。省略時，throughput 可在符合全域批次的因數中挑選。 |
 | `--packing {off,bucket,bfd}` | 自動 | 有準備好的資料時，throughput 可實測分桶和無 padding 打包。`bucket` 與 `bfd` 需搭配 `--token-budget`。[分組規則](variable-length.zh-TW.md) |
 | `--token-budget N` | 不設定 | 設定每個微批的 decoder token 預算，自動決定樣本數。 |
@@ -162,7 +162,7 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 
 CPT、SFT、QAT 和驗證都使用完整詞表。`standard` 一次投影整批目標。`chunked` 先略過右側 padding，再依位置分塊，最後按全域主目標 token 數正規化。一般訓練若只需一塊，就直接計算。多塊或 MTP 訓練會在反向傳播時重算投影，以額外運算換取較低的 logits 記憶體用量。分塊大小是固定上限，沒有自動測速調參。
 
-`fused` 是需手動啟用的實驗選項。要在 CUDA 使用 BF16 或 FP32，另裝支援 `accum_dtype` 的 [Liger Kernel](https://github.com/linkedin/Liger-Kernel) 與 Triton。核心自行分塊，無法指定塊大小。相依套件不符時會報錯。規劃器保守預留完整投影空間，實際峰值和速度請在目標 GPU 上量測。
+`fused` 需要 CUDA BF16 或 FP32，以及支援 `accum_dtype` 的 [Liger Kernel](https://github.com/linkedin/Liger-Kernel) 與 Triton。Liger 自行分塊。CPT 吞吐量搜尋依預設分塊估計暫存空間，另計輸入與權重梯度，實測峰值必須通過各卡的安全餘裕檢查。`--no-benchmark` 下明確指定 fused 仍按完整投影保守估算。直接開始新訓練時，`auto` 仍使用 PyTorch。
 
 選擇後端前，可先用 Doctor 檢查實際 GPU。`--check-ce` 會以同一組參考值比較 standard 與 chunked 的 loss、hidden-state 梯度及 tied-head 梯度，並在安裝 Liger 時一併探測。若加上 `--loss-backend fused`，Liger 失敗會讓檢查失敗；未明確要求時，已安裝但不相容的選用核心只會回報狀態，不會否定原生 PyTorch CE。
 
@@ -172,7 +172,7 @@ CPT、SFT、QAT 和驗證都使用完整詞表。`standard` 一次投影整批�
 ./kai plan cpt --goal throughput --compare-fused --json
 ```
 
-最後一個指令會在符合條件的 GPU 配置上實測 standard、chunked 與 fused CE。直接執行輸出中的 `recommended_usage`，訓練就會採用實測選出的後端與分塊大小。未加 `--compare-fused` 時，throughput 規劃只比較原生 PyTorch 路徑。
+最後一個指令會在預算內比較符合條件的 CE 與 GPU 配置。直接執行 `recommended_usage` 即可套用勝出的後端與分塊大小。SFT 仍須加 `--compare-fused` 才會主動比較 Liger。
 
 `--resume` 會沿用 checkpoint 的設定。更換後端、塊大小或已記錄的 Liger 版本會中止續跑。舊版 checkpoint 請省略這兩個旗標，以沿用原本的算法。
 

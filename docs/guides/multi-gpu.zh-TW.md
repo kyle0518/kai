@@ -51,7 +51,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 - **`--goal fit`** 不確定目前設定放不放得下，或想把其他 GPU 留給別的工作，先用這個。同一精度下，有餘裕就用一張，否則考慮分層或 FSDP2。
 - **`--goal throughput`** 以所有卡合計的每秒監督 token 數比較實測組合。終端用星號標出推薦項。
 
-1. **估算**。先算單卡、DDP、FSDP2、MP 和流水線 MP 的逐卡顯存與安全餘裕。依層的計算分布、流水線成本、GPU 間直接存取、padding 和可容納的微批縮小範圍。standard CE 放不下時，優先試可行的大分塊，保留小分塊應付實際 OOM。可用 `--compare-fused` 加入 Liger。
+1. **估算**。先算單卡、DDP、FSDP2、MP 和流水線 MP 的逐卡顯存與安全餘裕。依層的計算分布、流水線成本、GPU 間直接存取、padding 和可容納的微批縮小範圍。standard CE 放不下時，優先試可行的大分塊，保留小分塊應付實際 OOM。未固定 CE 時，CPT 會自動納入已安裝的 Liger，限 BF16／FP32。
 2. **短測**。先在每種入選配置暖身一次、計時兩次。依首輪耗時決定共同樣本量。若擴大樣本，重新測第一組。再針對有機會的配置測較大微批、分桶或 BFD。失敗組合不會勝出。
 3. **複測**。有時間時反向重跑前兩名，固定樣本、CE 與核心，每組計時三次，不讀測速快取。若兩者都落後，可補測第三名。最後只對入選者測可行的重算、FSDP2 通訊、預取和編譯設定，納入暖機成本。5% 內標示接近，不預設哪一種平行模式較快。
 
@@ -69,7 +69,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt
 ./kai plan cpt --data data/cpt --goal throughput --compare-fused --json
 ```
 
-`doctor --check-ce` 會驗證原生 CE 的 loss／梯度一致性，並回報 Liger 是否能在每張可見 GPU 上執行。`--compare-fused` 會把選用核心加入規劃器的真實合成更新；失敗的 fused 短測不會獲選，建議指令也會帶入實測選出的 CE 參數。
+`doctor --check-ce` 會驗證原生 CE 的 loss／梯度一致性，並回報 Liger 是否能在每張可見 GPU 上執行。可用 `--no-compare-fused` 關閉額外比較。失敗的 fused 短測不會獲選，建議指令也會帶入實測選出的 CE 參數。
 
 工具用實際監督 token 數除以各配置合成短測的每秒 token。CPT 每個下一 token 只計一次（含文件結尾）；SFT 只算答案和結束符，不算提示。若設定 `--max-steps`，會依正式訓練的種子與各配置的全域 batch 計算，所以同樣的更新上限可能處理不同 token 數。沒完成短測的配置不會估時。這是**權重更新時間**的粗估，不含準備、驗證、存檔及上傳。使用 `fit` 時，每個 rank 預設短測累積 2 次，正式訓練累積 16 次。真實語料只用於計數，不會拿來跑短測。
 

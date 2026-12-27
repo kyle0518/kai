@@ -260,6 +260,8 @@ def print_report(result, *, details=False, default_data=False):
                       'compatible model with --model and omit --loop, then re-run plan.')
         else:
             print(result['reason'])
+    if (fused := result.get('fused_ce')) and not fused['installed'] and not details:
+        print(f"Liger fused CE skipped | {fused['reason']}")
     if result.get('goal') == 'throughput' and result.get('benchmark'):
         if warning := result.get('batch_warning'):
             print('Warning: ' + warning)
