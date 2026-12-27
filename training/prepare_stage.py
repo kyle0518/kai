@@ -6,17 +6,23 @@ from collections import Counter
 from functools import partial
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 import unicodedata
 
 from . import prepare_sft as audit, prep_workers, prepared_output
+from . import containment
 from .data_progress import DataProgress, add_progress_option
 from .data_preview import add_preview_option, show_split_preview
 from .zh_tw import HAN, SIMPLIFIED
 
 SCHEMA = {'cpt': 'kai-cpt-v1', 'rl': 'kai-rlvr-v1'}
-# The trainer scores at most --validation-windows blocks, so holding out more is waste.
+# Backward-compatible budget when the caller does not set a target.
 DEFAULT_VALIDATION_TOKENS = 100000
+# Explicit volume suffixes only. Do not conflate unrelated titles containing numbers.
+VOLUME = re.compile(r'(.{2,}?)(?:[.。_ ]+|[(【\[]\s*)'
+                    r'(?:[上中下](?:冊|卷)?|\d{1,3}|第[一二三四五六七八九十百零〇\d]+[冊卷部])'
+                    r'[)】\]]?(?:[,、].*)?')
 # Smoke data only. No web scrape, answer model, hidden instruction or external API.
 SEEDS = {
     'cpt': [
@@ -108,11 +114,25 @@ def screen(stage, reserved, item):
     return line, None, (payload, doc, label, uid, blocked, weight)
 
 
-def spool(stage, inputs, tmp, reserved, jobs=None, *, progress=False):
+def prior_training(path, index):
+    """Include old books absent from today's corpus when testing new validation candidates."""
+    ids = set()
+    if path is not None:
+        with path.open(encoding='utf-8') as src:
+            for row in map(json.loads, src):
+                uid = row['id']
+                ids.add(uid)
+                if uid not in index.documents:
+                    index.add(uid, containment.text_signature(row['text']))
+    return ids
+
+
+def spool(stage, inputs, tmp, reserved, jobs=None, *, progress=False, previous_train=None):
     # Keep text on disk. Linked documents, aliases, duplicate prompts and declared
     # near-duplicate families cannot bridge the two splits.
     groups, seen, blocked = audit.Families(), {}, set()
     counts, sources, row_weights = Counter(), [], {}
+    overlaps = containment.ContainmentIndex() if stage == 'cpt' else None
     paths = inputs or [None]
     with tmp.open('w', encoding='utf-8') as dest:
         for index, path in enumerate(paths):
@@ -132,6 +152,9 @@ def spool(stage, inputs, tmp, reserved, jobs=None, *, progress=False):
                 payload, doc, label, uid, is_blocked, weight = result
                 if stage == 'cpt':
                     groups.link(uid, audit.digest(['doc_id', doc]))
+                    volume = VOLUME.fullmatch(unicodedata.normalize('NFKC', doc))
+                    if volume:
+                        groups.link(uid, audit.digest(['volume_series', volume[1].strip()]))
                 if label:
                     groups.link(uid, audit.digest(['family_id', label]))
                 if is_blocked:
@@ -144,9 +167,19 @@ def spool(stage, inputs, tmp, reserved, jobs=None, *, progress=False):
                     counts['duplicate'] += 1
                     continue
                 seen[uid] = payload.get('answer')
+                if overlaps is not None:
+                    overlaps.add(uid, containment.text_signature(payload['text']))
                 row_weights[uid] = weight
                 record = dict(id=uid, source=index, row=line, **payload)
                 dest.write(json.dumps(record, ensure_ascii=False) + '\n')
+    links = []
+    previous = set()
+    if overlaps is not None:
+        previous = prior_training(previous_train, overlaps)
+        for match in overlaps.matches:
+            if containment.related(match):
+                groups.link(match['shorter'], match['longer'])
+                links.append(match)
     excluded = {groups.root(uid) for uid in blocked}
     kept = {uid: groups.root(uid) for uid in seen if groups.root(uid) not in excluded}
     # Later duplicate rows can connect two families after their weights were counted.
@@ -155,7 +188,11 @@ def spool(stage, inputs, tmp, reserved, jobs=None, *, progress=False):
     for uid, group in kept.items():
         weight[group] += row_weights[uid]
     counts.update(accepted=len(kept), held_out_family=len(seen) - len(kept))
-    return kept, weight, dict(counts=dict(counts), sources=sources)
+    manifest = dict(counts=dict(counts), sources=sources)
+    if overlaps is not None:
+        manifest.update(overlap_links=links, containment_sha256=audit.file_hash(Path(containment.__file__)),
+                        previous_train_sha256=audit.file_hash(previous_train) if previous_train else None)
+    return kept, weight, manifest, {groups.root(uid) for uid in previous}
 
 
 def verify_row(stage, reserved, line):
@@ -166,16 +203,18 @@ def verify_row(stage, reserved, line):
             or not payload.items() <= row.items() or uid != row['id']
             or reserved.overlaps([audit.key(t) for t in payload.values()])):
         raise ValueError('Unexpected fields, duplicate or held-out example')
-    return uid, row['family_id']
+    return uid, row['family_id'], containment.text_signature(payload['text']) if stage == 'cpt' else None
 
 
-def verify(folder, stage, *, previous_ids=(), jobs=None, progress=False):
+def verify(folder, stage, *, previous_ids=(), previous_train=None, jobs=None, progress=False):
     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
     reserved = audit.Holdout()
     if (manifest.get('schema') != SCHEMA[stage] or manifest.get('review_required') is not False
             or manifest.get('held_out_sha256') != reserved.sha256):
         raise ValueError('Wrong stage, unreviewed examples or changed holdout')
     ids, groups = set(), set()
+    overlaps = containment.ContainmentIndex() if stage == 'cpt' else None
+    validation = set()
     missing = set(previous_ids)
     for split in ['train', 'validation']:
         file = folder / f'{split}.jsonl'
@@ -190,12 +229,15 @@ def verify(folder, stage, *, previous_ids=(), jobs=None, progress=False):
             work = partial(verify_row, stage, reserved)
             results = prep_workers.ordered(work, stream, prep_workers.select(jobs, file.stat().st_size),
                                            size_of=len)
-            for n, (uid, family) in enumerate(meter.steps(results), 1):
+            for n, (uid, family, keys) in enumerate(meter.steps(results), 1):
                 if uid in ids:
                     raise ValueError('Unexpected fields, duplicate or held-out example')
                 families.add(family)
                 ids.add(uid)
+                if overlaps is not None:
+                    overlaps.add(uid, keys)
                 if split == 'validation':
+                    validation.add(uid)
                     missing.discard(uid)
         if groups & families or n != metadata['rows'] or not n:
             raise ValueError('Train/validation leakage, empty split or wrong row count')
@@ -204,18 +246,26 @@ def verify(folder, stage, *, previous_ids=(), jobs=None, progress=False):
         raise ValueError('Wrong total count')
     if missing:
         raise ValueError(f'{len(missing)} previous validation rows are not in validation')
+    if overlaps is not None:
+        previous = prior_training(previous_train, overlaps)
+        if previous & validation:
+            raise ValueError('Previous training rows in validation')
+        for match in overlaps.matches:
+            a, b = match['shorter'], match['longer']
+            if (a in validation) != (b in validation) and containment.related(match):
+                raise ValueError(f'Cross-split document overlap: {a} and {b}')
     return manifest
 
 
-def previous_validation(folder, stage):
+def previous_validation(folder, stage, *, jobs=None, progress=False):
     """Verified old row IDs and their old families, not unstable union-find roots alone."""
     folder = Path(folder)
-    verify(folder, stage)
+    verify(folder, stage, jobs=jobs, progress=progress)
     with (folder / 'validation.jsonl').open(encoding='utf-8') as stream:
         return {row['id']: row['family_id'] for row in map(json.loads, stream)}
 
 
-def hold_out(groups, weight, *, fraction=None, budget=None, keep=None):
+def hold_out(groups, weight, *, fraction=None, budget=None, keep=None, excluded=()):
     """Whole families for validation, never more than the trainer will actually score."""
     pinned = set(keep or ())
     chosen = [g for g in groups if g in pinned]
@@ -226,7 +276,7 @@ def hold_out(groups, weight, *, fraction=None, budget=None, keep=None):
     # Never put more than half the corpus out of reach, however small the budget is.
     limit = max(1, len(groups) // 2)
     for group in groups:
-        if group in chosen:
+        if group in chosen or group in excluded:
             continue
         if size is not None and len(chosen) >= size:
             break
@@ -240,13 +290,61 @@ def hold_out(groups, weight, *, fraction=None, budget=None, keep=None):
     if not chosen:
         # A single book bigger than the budget would be scored only in part, so take the
         # smallest one that still fits; fall back to the smallest of all if none does.
-        pool = [g for g in groups if weight.get(g, 0) <= budget] or groups
+        pool = [g for g in groups if g not in excluded]
+        if not pool:
+            raise ValueError('No validation candidates outside previous training')
         chosen = [min(pool, key=lambda g: weight.get(g, 0))]
     return chosen, sum(weight.get(g, 0) for g in chosen)
 
 
+def balanced_holdout(groups, weight, target, budget, pinned):
+    """Choose whole families near an equal token share, reserving space for later picks."""
+    chosen = [g for g in groups if g in pinned]
+    candidates = [g for g in groups if g not in pinned]
+    remaining = budget - sum(weight[g] for g in chosen)
+    slots = target - len(chosen)
+    if not 0 <= slots <= len(candidates) or sum(sorted(weight[g] for g in candidates)[:slots]) > remaining:
+        raise ValueError('Cannot fit requested validation families within budget with prior rows pinned')
+    # Any of the smallest 'slots' families fits. For every larger pick,
+    # leave room for the smallest 'slots - 1'. Seeded order breaks size ties.
+    candidates.sort(key=weight.get)
+    while slots:
+        target_size = remaining / slots
+        reserve = sum(weight[g] for g in candidates[:slots-1])
+        feasible = [g for i, g in enumerate(candidates)
+                    if i < slots or weight[g] + reserve <= remaining]
+        pick = min(feasible, key=lambda g: abs(weight[g] - target_size))
+        candidates.remove(pick)
+        remaining -= weight[pick]
+        chosen.append(pick)
+        slots -= 1
+    return chosen, budget - remaining
+
+
+def exact_weights(tmp, kept, model, revision, progress):
+    from . import data_cache, qwen
+
+    data_cache.fast_threads()
+    tok = qwen.load_tokenizer(model, revision)
+    weights = Counter()
+    with (tmp.open(encoding='utf-8') as rows,
+          DataProgress('CPT | Counting tokens', len(kept), enabled=progress) as meter):
+        for batch in prep_workers.chunked(rows, len, max_rows=64):
+            documents = [row for row in map(json.loads, batch) if row['id'] in kept]
+            if not documents:
+                continue
+            encoded = data_cache.ids(tok, [row['text'] for row in documents])
+            for row, ids in zip(documents, encoded, strict=True):
+                weights[kept[row['id']]] += len(ids)
+                meter.advance()
+    return weights
+
+
 def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, budget=None, jobs=None,
-            tokenizer=None, revision=None, progress=False, overwrite=False):
+            tokenizer=None, revision=None, progress=False, overwrite=False, validation_families=None,
+            previous_train=None):
+    if validation_families is not None and (stage != 'cpt' or fraction is not None or validation_families < 1):
+        raise ValueError('Use a positive --validation-families with CPT token budgets only')
     if (tokenizer is not None and stage != 'cpt') or (revision is not None and tokenizer is None):
         raise ValueError('CPT --tokenizer is required to prepare token IDs or use --revision')
     if fraction is not None and not 0 < fraction < 1:
@@ -274,7 +372,8 @@ def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, bu
     with TemporaryDirectory(dir=output.parent, prefix='.kai-split-') as td:
         tmp, folder = Path(td) / 'rows', Path(td) / 'ready'
         folder.mkdir()
-        kept, weight, manifest = spool(stage, inputs, tmp, reserved, jobs, progress=progress)
+        kept, weight, manifest, excluded = spool(stage, inputs, tmp, reserved, jobs, progress=progress,
+                                                previous_train=previous_train)
         groups = sorted(set(kept.values()), key=lambda g: audit.digest([seed, g]))
         if len(groups) < 2:
             raise ValueError('Need at least two usable independent families: ' + str(manifest['counts']))
@@ -286,8 +385,26 @@ def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, bu
             raise ValueError(f'{len(missing)} previous validation rows are missing from usable input; '
                              'provide the prior rows or start a separately tracked split')
         pinned = {kept[uid] for uid in previous_ids}
-        order, held_tokens = hold_out(groups, weight, fraction=fraction, budget=budget, keep=pinned)
+        if pinned & excluded:
+            raise ValueError('Previous training and validation now overlap in one family')
+        eligible = [g for g in groups if g not in excluded]
+        if tokenizer is not None:
+            from . import qwen
+            revision = qwen.training_revision(tokenizer, revision)
+            weight = exact_weights(tmp, kept, tokenizer, revision, progress)
+        if validation_families is not None:
+            if validation_families >= len(groups):
+                raise ValueError('Validation families must leave a training family')
+            order, held_tokens = balanced_holdout(eligible, weight, validation_families, budget, pinned)
+        else:
+            order, held_tokens = hold_out(groups, weight, fraction=fraction, budget=budget, keep=pinned,
+                                          excluded=excluded)
         held = set(order)
+        if stage == 'cpt':
+            manifest.update(token_count_method='tokenizer' if tokenizer else 'estimated_han',
+                            train_tokens=sum(weight.values()) - held_tokens,
+                            validation_families=len(held), train_families=len(groups) - len(held),
+                            validation_family_tokens={g: weight[g] for g in order})
         manifest.update(schema=SCHEMA[stage], seed=seed, validation_fraction=fraction,
                         validation_budget=budget, validation_tokens=held_tokens,
                         kept_from_previous=len(pinned), kept_from_previous_rows=len(previous_ids),
@@ -311,11 +428,13 @@ def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, bu
             manifest['files'][name] = dict(rows=counts[name], sha256=audit.file_hash(folder / f'{name}.jsonl'))
         (folder / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n',
                                                encoding='utf-8')
-        verify(folder, stage, previous_ids=previous_ids, jobs=jobs, progress=progress)
+        verify(folder, stage, previous_ids=previous_ids, previous_train=previous_train, jobs=jobs, progress=progress)
         if tokenizer is not None:
             from . import cpt_tokens
 
-            cpt_tokens.build(folder, tokenizer, revision, verified=manifest, progress=progress)
+            meta = cpt_tokens.build(folder, tokenizer, revision, verified=manifest, progress=progress)
+            if any(meta['splits'][s]['tokens'] != manifest[s + '_tokens'] for s in ('train', 'validation')):
+                raise ValueError('CPT token count changed between splitting and encoding')
         prepared_output.publish_split(folder, output, overwrite, SCHEMA[stage], files, nested)
     return manifest
 
@@ -337,15 +456,19 @@ def main(argv=None):
     p.add_argument('--validation-fraction', type=float,
                    help='hold out this share of families instead of a token budget')
     p.add_argument('--validation-tokens', type=int, default=DEFAULT_VALIDATION_TOKENS,
-                   help='estimated token budget for whole families; prior validation can exceed it '
+                   help='token budget for whole families (estimated without --tokenizer); prior validation can exceed it '
                         '(default 100000)')
+    p.add_argument('--validation-families', type=int,
+                   help='CPT: balance this many whole families within --validation-tokens')
     p.add_argument('--keep-validation', type=Path,
-                   help='verified earlier split whose rows must remain in validation (also with --check)')
+                   help='retain previous validation rows and keep old CPT training content out of validation')
     prep_workers.job_count(p)
     add_progress_option(p)
     add_preview_option(p, what='show split sizes and the first N samples in each split')
     args = p.parse_args(argv)
     prep_workers.check_jobs(p, args.jobs)
+    if args.validation_families is not None and (args.check or args.tokenize_existing):
+        p.error('--validation-families is only for creating a split')
     if args.overwrite and (args.check or args.tokenize_existing):
         p.error('--overwrite is for rebuilding, not --check or --tokenize-existing')
     if args.stage != 'cpt' and (args.tokenizer or args.revision or args.tokenize_existing):
@@ -355,17 +478,21 @@ def main(argv=None):
     if args.check and args.tokenizer:
         p.error('--check validates the saved tokenizer identity without loading a tokenizer')
     budget = None if args.validation_fraction else args.validation_tokens
-    prior = previous_validation(args.keep_validation, args.stage) if args.keep_validation else {}
+    previous_train = args.keep_validation / 'train.jsonl' if args.keep_validation and args.stage == 'cpt' else None
     tokenization = None
     progress = not args.no_progress
     try:
+        prior = previous_validation(args.keep_validation, args.stage, jobs=args.jobs,
+                                    progress=progress) if args.keep_validation else {}
         if args.tokenize_existing:
             from . import cpt_tokens
 
-            manifest = verify(args.output, 'cpt', previous_ids=prior, jobs=args.jobs, progress=progress)
+            manifest = verify(args.output, 'cpt', previous_ids=prior, previous_train=previous_train,
+                              jobs=args.jobs, progress=progress)
             tokenization = cpt_tokens.build(args.output, args.tokenizer, args.revision, verified=manifest, progress=progress)
         elif args.check:
-            manifest = verify(args.output, args.stage, previous_ids=prior, jobs=args.jobs, progress=progress)
+            manifest = verify(args.output, args.stage, previous_ids=prior, previous_train=previous_train,
+                              jobs=args.jobs, progress=progress)
             if args.stage == 'cpt':
                 from . import cpt_tokens
 
@@ -375,7 +502,8 @@ def main(argv=None):
             manifest = prepare(args.stage, args.output, args.input, fraction=args.validation_fraction,
                                seed=args.seed, keep=prior, budget=budget, jobs=args.jobs,
                                tokenizer=args.tokenizer, revision=args.revision, progress=progress,
-                               overwrite=args.overwrite)
+                               overwrite=args.overwrite, validation_families=args.validation_families,
+                               previous_train=previous_train)
             if args.tokenizer:
                 from . import cpt_tokens
 
@@ -383,6 +511,10 @@ def main(argv=None):
     except (ValueError, OSError) as exc:
         p.error(str(exc))
     result = {k: manifest[k] for k in ('schema', 'counts', 'files')}
+    if 'validation_family_tokens' in manifest:
+        result['validation'] = dict(families=manifest['validation_families'],
+                                    tokens=manifest['validation_tokens'], method=manifest['token_count_method'],
+                                    largest_family_tokens=max(manifest['validation_family_tokens'].values()))
     if tokenization is not None:
         result['tokenization'] = {k: tokenization[k] for k in ('model', 'revision', 'splits')}
     print(json.dumps(result, ensure_ascii=False))

@@ -10,10 +10,12 @@ import json
 import os
 from pathlib import Path
 import re
-from tempfile import NamedTemporaryFile
+from shutil import copyfileobj
+from tempfile import NamedTemporaryFile, TemporaryFile
 import unicodedata
 
 from . import prep_workers, prepared_output
+from .containment import ContainmentIndex, exclusions, fingerprint, signature, text_signature
 from .data_progress import DataProgress, add_progress_option
 from .data_preview import add_preview_option, show_clean_preview
 from .prepare_sft import CONTROL, PRIVATE, digest, file_hash
@@ -94,10 +96,6 @@ def clean_line(raw, min_ratio=0.3, rules=()):
     return line, 'accepted'
 
 
-def fingerprint(line):
-    return re.sub(r'[\W_]+', '', unicodedata.normalize('NFKC', line).casefold())
-
-
 def document(path, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3, rules=(), hits=None):
     """Read one file into a single document, reporting every paragraph it dropped."""
     return clean_document(path.read_text(encoding='utf-8', errors='replace'), min_ratio=min_ratio,
@@ -171,7 +169,9 @@ def clean_source(path, *, cache=None, policy=None, **kwargs):
 
 def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
           rules=(), rule_files=(), jobs=None, cache=None, progress=False,
-          overwrite=False, manifest=None, on_kept=None):
+          overwrite=False, manifest=None, on_kept=None, containment=True, auto_threshold=None):
+    if auto_threshold is not None and (not containment or not .90 <= auto_threshold <= 1):
+        raise ValueError('Automatic containment threshold must be between 0.90 and 1')
     input_dir, output = Path(input_dir), Path(output)
     if not input_dir.is_dir():
         raise FileNotFoundError(f'No such input directory: {input_dir}')
@@ -199,11 +199,14 @@ def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
         lines.append('Rename the conflicting files or move unwanted copies outside --input.')
         raise ValueError('\n'.join(lines))
     totals, rows, dropped = Counter(), Counter(), []
+    index = ContainmentIndex() if containment else None
+    metadata, previews = {}, {}
     chars = tokens = 0
     policy = None
     if cache is not None:
         cache.mkdir(parents=True, exist_ok=True, mode=0o700)
         policy = digest([file_hash(Path(__file__)), file_hash(Path(__file__).with_name('zh_tw.py')),
+                         file_hash(Path(__file__).with_name('containment.py')),
                          CONTROL.pattern, CONTROL.flags, PRIVATE.pattern, PRIVATE.flags,
                          [[mode, short, regex.pattern, regex.flags] for _, _, mode, short, regex, _ in rules],
                          min_ratio, dedup_min, min_paragraphs, unicodedata.unidata_version])
@@ -217,27 +220,58 @@ def build(input_dir, output, *, min_ratio=0.3, dedup_min=45, min_paragraphs=3,
               DataProgress('Clean | TXT files', len(sources), unit='files', enabled=progress) as meter):
             for path, text, counters, verdict in meter.steps(results):
                 totals.update(counters)
-                totals[verdict] += 1
                 if verdict != 'accepted':
+                    totals[verdict] += 1
                     dropped.append(dict(file=path.name, reason=verdict, **dict(counters)))
                     continue
-                # One source file is one family, so the validation split cannot share it with train.
+                if index is not None:
+                    index.add(path.stem, text_signature(text))
+                if auto_threshold is not None:
+                    # Cleaning removes damaged lines, so measure corruption on the original.
+                    raw = path.read_bytes()
+                    metadata[path.stem] = dict(file=path.name, sha256=sha256(raw).hexdigest(),
+                                               replacement_chars=raw.decode('utf-8', errors='replace').count('\ufffd'))
                 row = dict(doc_id=path.stem, family_id=path.stem,
                            source=str(path.relative_to(input_dir)),
                            paragraphs=text.count('\n') + 1, chars=len(text),
                            tokens=estimate_tokens(text), text=text)
                 dest.write(json.dumps(row, ensure_ascii=False) + '\n')
                 if on_kept is not None:
-                    on_kept(counters)
+                    previews[path.stem] = counters
                 rows[verdict] += 1
                 chars += row['chars']
                 tokens += row['tokens']
+        removed = exclusions(index, metadata, auto_threshold) if auto_threshold is not None else {}
+        if removed:
+            # Decide after the last file so a later anthology can replace an earlier volume.
+            with TemporaryFile(dir=part.parent) as filtered:
+                with part.open('rb') as source:
+                    for line in source:
+                        row = json.loads(line)
+                        if row['doc_id'] not in removed:
+                            filtered.write(line)
+                            continue
+                        item = removed[row['doc_id']]
+                        dropped.append(item)
+                        totals[item['reason']] += 1
+                        totals['accepted'] -= row['paragraphs']
+                        rows['accepted'] -= 1
+                        chars -= row['chars']
+                        tokens -= row['tokens']
+                filtered.seek(0)
+                with part.open('wb') as dest:
+                    copyfileobj(filtered, dest)
+        for doc, counters in previews.items():
+            if doc not in removed:
+                on_kept(counters)
         report = dict(input=str(input_dir), output=str(output), files=len(sources),
                       documents=rows['accepted'], dropped=dropped,
                       reasons={k: v for k, v in sorted(totals.items())},
                       rules=[dict(file=Path(f).name, path=str(Path(f).resolve()), sha256=file_hash(Path(f)))
                              for f in rule_files],
-                      chars=chars, tokens=tokens,
+                      chars=chars, tokens=tokens, token_count_method='estimated_han',
+                      auto_threshold=auto_threshold,
+                      containment=index.report() if index is not None else None,
                       output_sha256=file_hash(part))
     if manifest is not None:
         with prepared_output.staged_file(manifest, overwrite) as part:
@@ -261,37 +295,41 @@ def recorded_rules(manifest):
     return paths
 
 
-def verify_row(min_ratio, rules, raw):
+def verify_row(min_ratio, rules, raw, *, containment=True):
     row = json.loads(raw)
     if set(row) != {'doc_id', 'family_id', 'source', 'paragraphs', 'chars', 'tokens', 'text'}:
         raise ValueError('Unexpected JSONL fields')
     if row['doc_id'] != row['family_id']:
         raise ValueError(f'Duplicate or unbound document: {row["doc_id"]}')
-    paragraphs = 0
-    for text in row['text'].splitlines():
+    paragraphs = row['text'].splitlines()
+    for text in paragraphs:
         cleaned, reason = clean_line(text, min_ratio, rules)
         if cleaned != text:
             raise ValueError(f'Dirty paragraph survived in {row["doc_id"]}: {reason}')
-        paragraphs += 1
     if not row['text'].strip() or row['tokens'] <= 0:
         raise ValueError(f'Empty document: {row["doc_id"]}')
-    return row['doc_id'], paragraphs
+    keys = signature(map(fingerprint, paragraphs)) if containment else None
+    return row['doc_id'], len(paragraphs), keys
 
 
-def verify(path, *, min_ratio=0.3, rules=(), jobs=None, progress=False):
+def verify(path, *, min_ratio=0.3, rules=(), jobs=None, progress=False, containment=True):
     """Re-check a produced file: no template noise may survive and no document may be empty."""
     path, seen, paragraphs = Path(path), set(), 0
-    work = partial(verify_row, min_ratio, rules)
+    index = ContainmentIndex() if containment else None
+    work = partial(verify_row, min_ratio, rules, containment=containment)
     with (path.open(encoding='utf-8') as stream,
           DataProgress('Clean | Verifying JSONL', enabled=progress) as meter):
         results = prep_workers.ordered(work, stream, prep_workers.select(jobs, path.stat().st_size),
                                        size_of=len)
-        for doc, count in meter.steps(results):
+        for doc, count, keys in meter.steps(results):
             if doc in seen:
                 raise ValueError(f'Duplicate or unbound document: {doc}')
             seen.add(doc)
+            if index is not None:
+                index.add(doc, keys)
             paragraphs += count
-    return dict(documents=len(seen), paragraphs=paragraphs)
+    return dict(documents=len(seen), paragraphs=paragraphs,
+                containment=index.report() if index is not None else None)
 
 
 def rule_paths(args):
@@ -314,6 +352,11 @@ def main(argv=None):
                    help='drop a paragraph when fewer than this share of its characters are Han')
     p.add_argument('--dedup-min', type=int, default=45,
                    help='drop exact repeats of paragraphs at least this long')
+    policy = p.add_mutually_exclusive_group()
+    policy.add_argument('--containment-mode', choices=('report', 'auto', 'off'), default='report',
+                        help='report overlap (default), exclude high-confidence matches, or skip')
+    policy.add_argument('--no-containment', dest='containment_mode', action='store_const', const='off')
+    p.add_argument('--containment-threshold', type=float, help='auto mode only, 0.90 to 1 (default 0.90)')
     p.add_argument('--min-paragraphs', type=int, default=3)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--check', action='store_true', help='verify an existing output instead of building')
@@ -326,6 +369,12 @@ def main(argv=None):
     add_preview_option(p, what='show filtering and cleaned paragraphs for the first N documents')
     args = p.parse_args(argv)
     prep_workers.check_jobs(p, args.jobs)
+    auto = args.containment_mode == 'auto'
+    if args.containment_threshold is not None and not auto:
+        p.error('--containment-threshold requires --containment-mode auto')
+    if args.check and auto:
+        p.error('--check is read-only; omit --containment-mode auto')
+    threshold = .90 if args.containment_threshold is None else args.containment_threshold
     if not args.check and args.input is None:
         p.error('--input is required when cleaning; specify the folder containing your .txt files')
     sample_stats = []
@@ -345,7 +394,9 @@ def main(argv=None):
             if not args.output:
                 p.error('--check needs --output')
             result = verify(args.output, min_ratio=args.min_han_ratio, rules=rules,
-                            jobs=args.jobs, progress=not args.no_progress)
+                            jobs=args.jobs, progress=not args.no_progress, containment=args.containment_mode != 'off')
+            if args.manifest and file_hash(args.output) != json.loads(args.manifest.read_text())['output_sha256']:
+                raise ValueError('Cleaning manifest checksum mismatch')
             print(json.dumps(result, ensure_ascii=False))
             show_clean_preview(args.output, args.preview)
             return result
@@ -357,10 +408,11 @@ def main(argv=None):
                        rules=rules, rule_files=files, jobs=args.jobs,
                        cache=cache / 'clean-v1' if cache is not None else None,
                        progress=not args.no_progress, overwrite=args.overwrite, manifest=args.manifest,
-                       on_kept=track_sample if args.preview else None)
+                       on_kept=track_sample if args.preview else None, containment=args.containment_mode != 'off',
+                       auto_threshold=threshold if auto else None)
     except (ValueError, OSError) as exc:
         p.error(str(exc))
-    print(json.dumps({k: report[k] for k in ('files', 'documents', 'chars', 'tokens', 'reasons')},
+    print(json.dumps({k: report[k] for k in ('files', 'documents', 'chars', 'tokens', 'reasons', 'containment')},
                      ensure_ascii=False))
     if report['dropped']:
         print(f"dropped {len(report['dropped'])} files:")

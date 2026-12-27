@@ -162,6 +162,87 @@ class BuildTests(unittest.TestCase):
         self.doc('丙.txt', ['「好。」', '「好。」', '「好。」', '第四段正文，長度足夠且內容獨立。'])
         self.assertEqual(self.build()['reasons'].get('duplicate_paragraph', 0), 0)
 
+    def test_containment_reports_a_book_in_an_anthology_without_modifying_either(self):
+        shared = ['清晨有霧。', '河畔有風。', '小船出港。']
+        self.doc('A合集.txt', ['卷首題記。', '昨晚下雨。', *shared, '船已歸來。'])
+        self.doc('B單冊.txt', ['新版序言。', '清晨，有霧！', *shared[1:]])
+        target, manifest = self.root / 'out.jsonl', self.root / 'manifest.json'
+        report = self.build(manifest=manifest, jobs=1, cache=self.root / 'cache')
+        saved = target.read_bytes()
+        self.assertEqual(report['documents'], 2)
+        self.assertEqual(report['containment']['pairs'], 1)
+        match, = report['containment']['matches']
+        self.assertEqual((match['shorter'], match['longer']), ('B單冊', 'A合集'))
+        self.assertFalse(match['identical'])
+        self.assertEqual((match['shared_chars'], match['shared_paragraphs']), (12, 3))
+        self.assertEqual((match['shorter_coverage'], match['longer_coverage']), (.75, .5))
+        self.assertEqual(match['longest_run'], dict(paragraphs=3, shorter_start=2, longer_start=3))
+        self.assertNotIn('清晨', manifest.read_text())
+        self.assertEqual(json.loads(manifest.read_text())['containment'], report['containment'])
+        check = clean_text.main(['--check', '--output', str(target), '--manifest', str(manifest),
+                                 '--jobs', '2', '--no-progress'])
+        self.assertEqual(check['containment'], report['containment'])
+        self.assertEqual(target.read_bytes(), saved)
+        cached = self.build(overwrite=True, jobs=2, cache=self.root / 'cache')
+        self.assertEqual(cached['containment'], report['containment'])
+        disabled = self.build(overwrite=True, containment=False)
+        self.assertIsNone(disabled['containment'])
+        self.assertEqual(target.read_bytes(), saved)
+
+    def test_containment_counts_occurrences_once_and_separates_runs(self):
+        self.doc('短篇.txt', ['甲乙', '甲乙', '丙丁', '戊己'])
+        self.doc('長篇.txt', ['甲乙', '丙丁', '旅途漫長', '戊己'])
+        match, = self.build()['containment']['matches']
+        self.assertEqual(match['shared_paragraphs'], 3)
+        self.assertEqual(match['shorter_coverage'], .75)
+        self.assertEqual(match['longest_run']['paragraphs'], 2)
+
+    def test_auto_excludes_only_direct_matches_and_keeps_raw_files(self):
+        story = ['清晨有霧' * 12, '河畔有風' * 12, '小船出港' * 12]
+        self.doc('A單冊.txt', ['序言', *story])
+        self.doc('B合集.txt', [*story, '風浪平靜' * 20])
+        self.doc('C複本.txt', [*story, '風浪平靜' * 20])
+        self.doc('D異序.txt', [*reversed(story), '序言'])
+        before = {p: p.read_bytes() for p in self.raw.iterdir()}
+        result = self.build(auto_threshold=.90, jobs=1)
+        rows = [json.loads(line) for line in (self.root / 'out.jsonl').read_text().splitlines()]
+        self.assertEqual([r['doc_id'] for r in rows], ['B合集', 'D異序'])
+        self.assertEqual({d['reason'] for d in result['dropped']}, {'contained', 'identical'})
+        self.assertTrue(all(d['kept'] == 'B合集' for d in result['dropped']))
+        self.assertEqual(result['chars'], sum(r['chars'] for r in rows))
+        self.assertEqual(result['reasons']['accepted'], sum(r['paragraphs'] for r in rows))
+        self.assertEqual(before, {p: p.read_bytes() for p in self.raw.iterdir()})
+        with self.assertRaisesRegex(ValueError, 'threshold'):
+            self.build(auto_threshold=.20, overwrite=True)
+
+    def test_auto_near_editions_preserve_cleaner_text(self):
+        shared = ['清晨有霧' * 12, '河畔有風' * 12, '小船出港' * 12]
+        self.doc('短篇.txt', ['他望著窗外。', *shared])
+        self.doc('新版.txt', ['她等著小船回來。', '受損句子\ufffd', *shared])
+        result = self.build(auto_threshold=.90)
+        removed, = result['dropped']
+        self.assertEqual((removed['reason'], removed['kept']), ('edition', '短篇'))
+        self.assertEqual(result['documents'], 1)
+
+    def test_containment_ignores_isolated_refrains_and_low_coverage(self):
+        self.doc('甲.txt', ['「好。」'] * 25 + ['潮水漲了。'])
+        self.doc('乙.txt', ['「好。」'] * 25 + ['潮水退了。'])
+        for name in ('雪', '雨'):
+            self.doc(name + '.txt', ['甲乙', '丙丁', '戊己', name * 30])
+        self.assertEqual(self.build()['containment']['pairs'], 0)
+
+    def test_identical_normalized_documents_and_ties_are_order_independent(self):
+        self.doc('A.txt', ['「好。」', '晚安。', '「好。」'])
+        self.doc('B.txt', ['好！好！', '晚安。', '「好。」'])
+        self.doc('C.txt', ['「好！」', '晚安！', '「好。」'])
+        report = self.build()['containment']
+        match, = report['matches']
+        self.assertTrue(match['identical'])
+        self.assertEqual((match['shorter'], match['longer']), ('A', 'C'))
+        target = self.root / 'out.jsonl'
+        target.write_bytes(b''.join(reversed(target.read_bytes().splitlines(keepends=True))))
+        self.assertEqual(clean_text.verify(target)['containment'], report)
+
     def test_a_file_with_almost_no_prose_is_reported_not_written(self):
         self.doc('丁.txt', ['閱讀方向', '章節 1', '0.00%', '1.00'])
         report = self.build()

@@ -101,6 +101,21 @@ class DocumentTokenTests(unittest.TestCase):
             self.assertEqual(len(valid), len(expected))
             self.assertEqual(valid[:], expected[:])
 
+    def test_balancing_uses_encoded_lengths_before_selecting_whole_books(self):
+        tok = qwen.load_tokenizer(str(self.model))
+        lengths = sorted(len(tok.encode(row['text'], add_special_tokens=False))
+                         for row in map(json.loads, self.src.read_text().splitlines()))
+        smallest_two = sum(lengths[:2])
+        with self.assertRaisesRegex(ValueError, 'Cannot fit'):
+            prepare_stage.prepare('cpt', self.data, [self.src], tokenizer=str(self.model),
+                                  validation_families=2, budget=smallest_two - 1)
+        self.assertFalse(self.data.exists())
+        meta = prepare_stage.prepare('cpt', self.data, [self.src], tokenizer=str(self.model),
+                                     validation_families=2, budget=smallest_two)
+        self.assertEqual(meta['validation_tokens'], smallest_two)
+        self.assertEqual(meta['train_tokens'], sum(lengths[2:]))
+        self.assertEqual(sorted(meta['validation_family_tokens'].values()), lengths[:2])
+
     def test_overwriting_cpt_rebuilds_or_removes_the_previous_token_artifact(self):
         self.create()
         before = cpt_tokens.inspect(self.data)[1]['split_manifest_sha256']

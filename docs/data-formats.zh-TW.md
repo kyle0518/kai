@@ -20,8 +20,38 @@ KAI 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、
 
 ```bash
 ./kai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
+./kai clean --check --output data/books.jsonl --manifest data/books-clean.json
 ./kai prepare cpt --input data/books.jsonl --output data/cpt
 ```
+
+#### 跨文件包含偵測
+
+`clean` 預設在終端機的 JSON 摘要和清理 manifest 中列出 `containment.matches`，保留所有通過單篇清理的文件。已有清理後的 JSONL 可用 `clean --check --output data/books.jsonl` 唯讀複查，附上原本的 `--manifest` 可重用規則並核對輸出雜湊。
+
+工具逐段做 NFKC 正規化、忽略大小寫、標點與空白，再比對段落指紋。相同段落按兩份文件中較少的出現次數計算。至少有 3 種相同段落且重疊字元占較短文件的 20% 以上就會列出。正規化段落序列完全相同，或連續相同段落達 1,500 個正規化字元也會列出。改寫或重新分段的內容可能漏掉，共用序言或出版資訊也可能命中。
+
+- `shorter` 和 `longer` 是按正規化字元數排序的文件 ID。`shorter_coverage` 和 `longer_coverage` 分別表示重疊字元占各自全文的比例。
+- `shared_paragraphs` 是相同段落總數。`longest_run` 列出最長連續相同的段落數和兩份文件各自的起始段號，從清理後的第 1 段算起。
+- 指紋索引使用的記憶體隨段落數增加。需要略過偵測時可加 `--no-containment`，此時 `containment` 為 `null`。
+
+#### 自動去重與驗證集擴充
+
+`--containment-mode auto` 只從新 JSONL 排除重複版本，原始 TXT 保持不變。除了正規化段落序列相同的文件，候選還須達到 `--containment-threshold`（預設 0.90，可設 0.90 至 1），且連續重疊達 100 字元和短文的半數。雙向都達門檻時優先保留原文替代字元較少、正文較長的版本，最後用文件 ID 決定順序。只有單向達標時，較長文件的替代字元數不多於短文才排除短文。每筆排除須直接匹配保留文件。核對清理 manifest 的 `dropped` 可查原因、保留版本與兩份原檔的 SHA-256。
+
+`prepare cpt` 會合併有明確分冊標記（例如「書名. 上」「書名. 下」「書名. 2」）的家族。偵測到重疊占短文至少一半，或連續相同段落達 1,500 字元，也會綁在同一家族。`--check` 會重新比對跨集合重疊。系列名稱不同或正文改寫時，仍建議在輸入 JSONL 明確指定相同的 `family_id`。
+
+以下範例保留舊驗證列，並避免舊訓練文件和偵測到的相關版本進入新驗證集。首次切分可省略 `--keep-validation`。
+
+```bash
+./kai clean --input data/zh-tw/raw --containment-mode auto \
+  --output data/zh-tw/prepared/books-v2.jsonl --manifest data/zh-tw/prepared/books-v2.manifest.json
+./kai prepare cpt --input data/zh-tw/prepared/books-v2.jsonl --output data/cpt-v2 \
+  --tokenizer Qwen/Qwen3.5-2B --keep-validation data/cpt \
+  --validation-families 10 --validation-tokens 550000
+./kai prepare cpt --check --output data/cpt-v2 --keep-validation data/cpt
+```
+
+指定 `--tokenizer` 時，切分前先計算實際正文 tokens，寫入分詞檔後核對兩側總數。未指定時依漢字數估算。`--validation-families` 在預算內挑選接近平均長度的完整家族，保留舊驗證列後無法達標就停止。這只平衡長度，無法保證文體均衡。切分 manifest 的 `validation_family_tokens` 記錄各家族用量。訓練時另行指定 `--data data/cpt-v2`，續跑舊 checkpoint 時沿用舊切分。
 
 ### SFT：對話
 

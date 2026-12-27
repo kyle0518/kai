@@ -144,6 +144,67 @@ class PrepareStageTests(unittest.TestCase):
             stage.prepare('cpt', self.root / 'v1', [self.source], fraction=.5, keep={'nope': 'family'})
         self.assertFalse((self.root / 'v1').exists())
 
+    def test_related_content_links_families_and_cross_split_check_is_independent(self):
+        shared = '清晨的海風吹過市場。\n晚上的街燈照著行人。\n大家在河岸邊散步。'
+        a = dict(doc_id='甲', text=shared + '\n天色漸暗。')
+        b = dict(doc_id='乙', text='沿河走去。\n' + shared)
+        self.write([a, b, *stage.SEEDS['cpt'][:3]])
+        meta = stage.prepare('cpt', self.output, [self.source], fraction=.4)
+        self.assertEqual(len(meta['overlap_links']), 1)
+        # Rebuild a split with distinct IDs and checksums that would otherwise pass.
+        rows = [json.loads(line) for name in ('train', 'validation')
+                for line in (self.output / f'{name}.jsonl').read_text().splitlines()]
+        pair = [row for row in rows if row['text'] in (a['text'], b['text'])]
+        self.assertEqual(pair[0]['family_id'], pair[1]['family_id'])
+        pair[0]['family_id'] = 'different'
+        for name, contents in [('validation', [pair[0]]), ('train', [r for r in rows if r != pair[0]])]:
+            file = self.output / f'{name}.jsonl'
+            file.write_text(''.join(json.dumps(r) + '\n' for r in contents))
+            meta['files'][name] = dict(rows=len(contents), sha256=stage.audit.file_hash(file))
+        (self.output / 'manifest.json').write_text(json.dumps(meta))
+        with self.assertRaisesRegex(ValueError, 'Cross-split document overlap'):
+            stage.verify(self.output, 'cpt')
+
+    def test_long_excerpt_joins_large_documents_below_report_threshold(self):
+        excerpt = '森林中的小屋' * 300
+        self.write([dict(doc_id='甲', text='東' * 10000 + '\n' + excerpt),
+                    dict(doc_id='乙', text='西' * 10000 + '\n' + excerpt), stage.SEEDS['cpt'][0]])
+        meta = stage.prepare('cpt', self.output, [self.source])
+        self.assertEqual(meta['train_families'] + meta['validation_families'], 2)
+        self.assertLess(meta['overlap_links'][0]['shorter_coverage'], .2)
+
+    def test_separate_volumes_stay_together_without_text_overlap(self):
+        names = ['小說. 上', '小說. 下', '另一部. 1', '另一部. ２', '一九八四', '一九八五']
+        self.write([dict(row, doc_id=name) for name, row in zip(names, stage.SEEDS['cpt'])])
+        meta = stage.prepare('cpt', self.output, [self.source], fraction=.5)
+        self.assertEqual(meta['train_families'] + meta['validation_families'], 4)
+        groups = {r['row']: r['family_id'] for path in self.output.glob('*.jsonl')
+                  for r in map(json.loads, path.read_text().splitlines())}
+        self.assertEqual(groups[1], groups[2])
+        self.assertEqual(groups[3], groups[4])
+        self.assertNotEqual(groups[5], groups[6])
+
+    def test_balanced_budget_and_previous_train_exclusion(self):
+        weights = {'a': 31, 'b': 41, 'c': 18, 'd': 5, 'e': 22}
+        chosen, used = stage.balanced_holdout(list(weights), weights, 3, 72, {'a'})
+        self.assertEqual(set(chosen), {'a', 'c', 'e'})
+        self.assertEqual(used, 71)
+        with self.assertRaisesRegex(ValueError, 'Cannot fit'):
+            stage.balanced_holdout(list(weights), weights, 3, 50, {'a'})
+        first = self.root / 'old'
+        self.write(stage.SEEDS['cpt'][:4])
+        stage.prepare('cpt', first, [self.source], fraction=.25)
+        held = stage.previous_validation(first, 'cpt')
+        self.write(stage.SEEDS['cpt'])
+        with redirect_stdout(io.StringIO()):
+            stage.main(['cpt', '--input', str(self.source), '--output', str(self.output),
+                        '--validation-families', '3', '--keep-validation', str(first), '--no-progress'])
+        expected = set(held) | {stage.identity('cpt', row) for row in stage.SEEDS['cpt'][4:]}
+        self.assertEqual(set(stage.previous_validation(self.output, 'cpt')), expected)
+        with self.assertRaisesRegex(ValueError, 'Cannot fit'):
+            stage.prepare('cpt', self.root / 'impossible', [self.source], keep=held, validation_families=4,
+                          previous_train=first / 'train.jsonl')
+
     def test_budget_holds_out_whole_books_up_to_the_trainer_limit(self):
         seeds = [row['text'] for row in stage.SEEDS['cpt']]
         self.write([dict(doc_id=f'doc{i}', text=t) for i, t in enumerate(seeds)])

@@ -20,8 +20,38 @@ KAI scans subfolders recursively, skipping directories named `.git`, `.hg`, `.sv
 
 ```bash
 ./kai clean --input "/path/to/your/txt-folder" --output data/books.jsonl --manifest data/books-clean.json
+./kai clean --check --output data/books.jsonl --manifest data/books-clean.json
 ./kai prepare cpt --input data/books.jsonl --output data/cpt
 ```
+
+#### Cross-document containment
+
+`clean` reports `containment.matches` in the JSON summary and cleaning manifest. It keeps all individually accepted documents by default. Run `clean --check --output data/books.jsonl` to rescan existing cleaned JSONL without writing files. Supply the original `--manifest` to replay custom rules and check the output hash.
+
+KAI compares paragraph fingerprints after NFKC normalization, case folding and removal of punctuation and whitespace. Repeated paragraphs count up to the smaller occurrence count across the pair. A pair qualifies when at least three distinct paragraphs match and cover at least 20% of the shorter document's normalized characters. Identical normalized paragraph sequences and continuous matches of at least 1,500 normalized characters also qualify. Rewriting or changing paragraph breaks can hide matches. Shared prefaces or publisher notices can produce matches.
+
+- `shorter` and `longer` identify documents by normalized character count. Each coverage field gives the fraction of that document's characters matched by the other.
+- `shared_paragraphs` counts all matched paragraphs. `longest_run` gives the longest consecutive match and its starting paragraph in each cleaned document, counting from 1.
+- The in-memory fingerprint index grows with paragraph count. Pass `--no-containment` to skip it and return `null` for `containment`.
+
+#### Automatic deduplication and validation expansion
+
+`--containment-mode auto` excludes duplicates from the new JSONL and preserves the raw TXT files. Besides identical normalized paragraph sequences, candidates must meet `--containment-threshold` (default 0.90, range 0.90 to 1) and share a continuous run covering at least 100 characters and half the shorter document. If both directions qualify, prefer fewer replacement characters in the original, then more normalized text, then the lower document ID. For one-way containment, keep the longer document and exclude the shorter only if the longer has no more replacement characters. Each excluded file must match a retained file directly. Check `dropped` for the decision, retained ID and both input hashes.
+
+`prepare cpt` groups explicit volume suffixes such as `書名. 上`, `書名. 下`, and `書名. 2`. It also groups detected pairs with at least 50% shorter-document coverage or a continuous match of 1,500 normalized characters. The split check recomputes cross-split matches. Assign the same `family_id` to related works with different titles or rewritten content that these rules may miss.
+
+This example pins prior validation rows and keeps old training documents and detected related versions out of validation. Omit `--keep-validation` on the first split.
+
+```bash
+./kai clean --input data/zh-tw/raw --containment-mode auto \
+  --output data/zh-tw/prepared/books-v2.jsonl --manifest data/zh-tw/prepared/books-v2.manifest.json
+./kai prepare cpt --input data/zh-tw/prepared/books-v2.jsonl --output data/cpt-v2 \
+  --tokenizer Qwen/Qwen3.5-2B --keep-validation data/cpt \
+  --validation-families 10 --validation-tokens 550000
+./kai prepare cpt --check --output data/cpt-v2 --keep-validation data/cpt
+```
+
+With `--tokenizer`, preparation counts body tokens before splitting and checks both totals against the encoded files. Otherwise it estimates lengths from Han characters. `--validation-families` selects whole families near an equal share of the token budget and fails if the requested count cannot fit with existing validation rows pinned. This balances lengths only. Check `validation_family_tokens` in the split manifest. Use `--data data/cpt-v2` for new training runs and keep the old split for existing checkpoints.
 
 ### SFT: conversations
 
