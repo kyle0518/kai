@@ -75,6 +75,20 @@ source .venv/bin/activate
 ./kai doctor --require-gdn-kernels
 ```
 
+到其他 GPU 機器上做可攜帶的訓練驗收時，執行：
+
+```bash
+./kai doctor --gpu-smoke --output gpu-smoke.json
+```
+
+這個指令除了環境預檢，還會在每張可見 GPU 上用本機構建的小型 Qwen3.5 執行 forward／backward／optimizer update，以及 checkpoint 儲存／載入／resume 一致性檢查。不會下載模型權重、讀取資料集、使用 API key 或存取網路。加 `--check-ce` 可一併檢查 CE backend；只做基本 update 可用 `--gpu-smoke tiny`。失敗時會以非零狀態結束，並把包含失敗項目的 JSON 報告以原子方式寫入指定檔案。
+
+本機也可以用 CPU 驗證這個工具本身：
+
+```bash
+./kai doctor --device cpu --gpu-smoke --output cpu-smoke.json
+```
+
 #### 選用：備份與訓練指標
 
 ```bash

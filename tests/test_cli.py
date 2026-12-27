@@ -484,6 +484,14 @@ class EntryTests(unittest.TestCase):
         self.assertIn('all available CPUs', ' '.join(help_text.split()))
         self.assertIn('--check-ce', help_text)
         self.assertIn('--mixed-precision', help_text)
+        self.assertIn('--gpu-smoke', help_text)
+        self.assertIn('--output', help_text)
+        self.assertIn('--json', help_text)
+        self.assertIn('--device', help_text)
+        result = self.command('doctor', '--device', 'cpu', success=False)
+        self.assertIn('--device cpu requires --gpu-smoke', result.stderr)
+        result = self.command('doctor', '--device', 'cpu', '--gpu-smoke', '--mixed-precision', 'bf16', success=False)
+        self.assertIn('--device cpu requires --mixed-precision off or auto', result.stderr)
         result = self.command('doctor', '--check-ce', '--loss-backend', 'streamed',
                               '--mixed-precision', 'fp16', success=False)
         self.assertIn('require BF16 or FP32', result.stderr)
@@ -496,6 +504,31 @@ class EntryTests(unittest.TestCase):
         result = self.command('doctor', '--check-ce', '--loss-backend', 'standard',
                               '--logit-chunk-size', '4', success=False)
         self.assertIn('--logit-chunk-size requires', result.stderr)
+
+    @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers')), 'requires training stack')
+    def test_doctor_cpu_acceptance_writes_portable_report(self):
+        output = self.work / 'reports' / 'doctor.json'
+        result = self.command('doctor', '--device', 'cpu', '--gpu-smoke', 'tiny', '--output', output)
+        report = json.loads(output.read_text(encoding='utf-8'))
+        self.assertEqual(report['schema'], 'kai-doctor-acceptance-v1')
+        self.assertEqual(report['status'], 'passed')
+        self.assertEqual(report['options']['device'], 'cpu')
+        self.assertEqual(report['options']['gpu_smoke'], 'tiny')
+        self.assertEqual([row['name'] for row in report['checks']], ['environment', 'cpu.tiny_update'])
+        self.assertGreater(report['checks'][-1]['changed_parameters'], 0)
+        self.assertIn('Doctor report:', result.stdout)
+        self.assertIn('tiny update OK', result.stdout)
+
+    def test_doctor_failure_still_writes_portable_report(self):
+        output = self.work / 'reports' / 'failed-doctor.json'
+        result = self.command('doctor', '--device', 'cpu', '--gpu-smoke', 'tiny',
+                              '--output', output, success=False, env={'WORLD_SIZE': '2'})
+        report = json.loads(output.read_text(encoding='utf-8'))
+        self.assertEqual(report['status'], 'failed')
+        self.assertEqual(report['checks'][-1]['status'], 'failed')
+        self.assertIn('Run doctor once before launching DDP workers', report['error']['message'])
+        self.assertIn('Multiple worker processes detected', result.stderr)
+        self.assertIn('Doctor report:', result.stdout)
 
     def test_gdn_compile_workers_shared_by_gpu_commands(self):
         for flags in (('bench-train', '--model', 'tiny'), ('train', 'cpt', '--model', 'tiny',

@@ -75,6 +75,20 @@ Continue after `GPU environment checks passed`. To require working Gated DeltaNe
 ./kai doctor --require-gdn-kernels
 ```
 
+For a portable training acceptance check on another GPU machine, run:
+
+```bash
+./kai doctor --gpu-smoke --output gpu-smoke.json
+```
+
+This runs the environment preflight plus a tiny locally constructed Qwen3.5 forward/backward/optimizer update and checkpoint save/load/resume parity on every visible GPU. It does not download model weights, read datasets, use API keys, or access the network. Add `--check-ce` to include CE backend parity, or use `--gpu-smoke tiny` to skip the resume check. The command exits nonzero on failure and atomically writes the JSON report, including failed checks.
+
+The acceptance tool itself can be self-tested on CPU:
+
+```bash
+./kai doctor --device cpu --gpu-smoke --output cpu-smoke.json
+```
+
 #### Optional: backups and metrics
 
 ```bash

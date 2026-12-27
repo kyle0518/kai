@@ -10,7 +10,7 @@ from .arguments import add_token_batching_options, check_token_batching_args
 STAGES = ('cpt', 'sft', 'rl', 'qat')
 COMMANDS = {
     'setup': 'install pinned training dependencies without replacing the installed PyTorch',
-    'doctor': 'check imports, CUDA visibility, memory, backward and optional CE parity',
+    'doctor': 'check imports, CUDA visibility, memory, backward, acceptance and optional CE parity',
     'verify': 'compare loss, gradients, GPU memory and throughput on matched training updates',
     'plan': 'recommend a GPU layout before starting full CPT or SFT',
     'clean': 'clean your TXT folder: clean --input TXT_DIR --output JSONL',

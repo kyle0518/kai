@@ -53,7 +53,7 @@ def setup(argv):
 
 
 def doctor(argv):
-    from . import precision, qwen
+    from . import acceptance, precision, qwen
     from .arguments import add_gdn_options, check_compile_workers
     from .arguments import add_token_batching_options, check_token_batching_args
     from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
@@ -70,6 +70,12 @@ def doctor(argv):
                    help='GPU probes use native BF16 when available, otherwise FP32. Use fp16 to test FP16 explicitly')
     p.add_argument('--check-ce', action='store_true',
                    help='check standard and chunked CE, then probe streamed, Liger and Cut CE when supported')
+    p.add_argument('--device', choices=('cuda', 'cpu'), default='cuda',
+                   help='acceptance device (default: cuda); cpu is only for --gpu-smoke self-tests')
+    p.add_argument('--gpu-smoke', nargs='?', const='resume', choices=('tiny', 'resume'),
+                   help='run an offline tiny-model update; resume also checks checkpoint save/load/continue parity')
+    p.add_argument('--output', '--json', dest='output', type=Path, metavar='FILE',
+                   help='atomically write a portable JSON report, including failures')
     add_loop_option(p, help='also probe the Loop gate and its configured schedule')
     add_loop_layers_option(p, allow_lora=False)
     p.add_argument('--model', default=qwen.MODEL_ID,
@@ -86,10 +92,38 @@ def doctor(argv):
         p.error('--loss-backend and --logit-chunk-size require --check-ce')
     if args.require_gdn_kernels and args.gdn_kernels == 'off':
         p.error('--require-gdn-kernels cannot be combined with --gdn-kernels off')
+    if args.device == 'cpu':
+        if args.gpu_smoke is None:
+            p.error('--device cpu requires --gpu-smoke')
+        if args.mixed_precision in ('bf16', 'fp16'):
+            p.error('--device cpu requires --mixed-precision off or auto')
+        if args.require_gdn_kernels:
+            p.error('--require-gdn-kernels requires CUDA')
+
+    report = acceptance.new_report(args, argv) if args.output or args.gpu_smoke else None
     try:
-        with CommandProgress('Doctor', 4) as progress:
-            check_environment(args, progress)
-    except (ImportError, OSError, RuntimeError, ValueError) as error:
+        with CommandProgress('Doctor', 5 if args.gpu_smoke else 4) as progress:
+            environment = check_environment(args, progress, report=report)
+            if report is not None:
+                acceptance.environment_passed(report)
+            if args.gpu_smoke:
+                progress.stage(5, 'Training acceptance', 'Running offline tiny-model checks')
+                acceptance.run(args, environment, progress, report)
+        if report is not None:
+            acceptance.finish(report, 'passed')
+            if args.output:
+                acceptance.write_report(args.output, report)
+                print(f'Doctor report: {args.output}', flush=True)
+    except Exception as error:
+        if report is not None:
+            acceptance.record_failure(report, error)
+            acceptance.finish(report, 'failed')
+            if args.output:
+                try:
+                    acceptance.write_report(args.output, report)
+                    print(f'Doctor report: {args.output}', flush=True)
+                except OSError as write_error:
+                    p.exit(1, f'{error}\nCould not write doctor report: {write_error}\n')
         p.exit(1, f'{error}\n')
 
 
@@ -103,27 +137,136 @@ def probe_dtype(torch, index, request):
     return {'off': torch.float32, 'bf16': torch.bfloat16, 'fp16': torch.float16}[options[0]]
 
 
-def check_environment(args, progress):
+def _environment_report(device):
+    return {
+        'device': device,
+        'python': {'version': sys.version.split()[0], 'executable': sys.executable},
+        'torch': {},
+        'gpus': [],
+        'packages': {},
+        'training_imports': {},
+    }
+
+
+def _record_torch(environment, torch):
+    cudnn = getattr(getattr(torch, 'backends', None), 'cudnn', None)
+    environment['torch'] = {
+        'version': getattr(torch, '__version__', 'unknown'),
+        'cuda': getattr(getattr(torch, 'version', None), 'cuda', None),
+        'hip': getattr(getattr(torch, 'version', None), 'hip', None),
+        'cudnn': cudnn.version() if hasattr(cudnn, 'version') else None,
+    }
+
+
+def _check_packages(progress, environment):
+    progress.stage(3, 'Package versions', 'Checking the pinned versions')
+    requirements = [line.strip() for line in REQ.read_text(encoding='utf-8').splitlines()
+                    if line.strip() and not line.lstrip().startswith('#')]
+    for i, requirement in enumerate(requirements):
+        name, expected = requirement.split('==')
+        progress.update(f'Checking {name}', count=(i, len(requirements), 'packages'), tty_only=True)
+        try:
+            found = version(name)
+        except PackageNotFoundError:
+            found = 'missing'
+        environment['packages'][name] = {'expected': expected, 'found': found}
+        if found != expected:
+            progress.finish(f'{name} does not match the pinned version.', status='FAIL')
+            raise RuntimeError(f'{name}: expected {expected}, got {found}. {UV_SETUP_HINT}')
+    progress.finish('All pinned versions match.', count=(len(requirements), len(requirements), 'packages'))
+
+
+def _check_training_imports(progress, environment):
+    progress.stage(4, 'Training imports', 'Loading Qwen and optimizers')
+    try:
+        import transformers
+        from transformers import Qwen3_5ForCausalLM
+        from torch.optim import Adafactor
+    except (ImportError, OSError, RuntimeError) as error:
+        progress.finish('Training import failed.', status='FAIL')
+        raise RuntimeError(f'Training import failed: {error}. {UV_SETUP_HINT}') from error
+    import torch
+
+    environment['training_imports'] = {
+        'transformers': getattr(transformers, '__version__', 'unknown'),
+        'qwen3_5_causal_lm': Qwen3_5ForCausalLM is not None,
+        'adafactor': Adafactor is not None,
+        'muon': hasattr(torch.optim, 'Muon'),
+    }
+    progress.finish('Training packages imported.')
+
+
+def check_environment(args, progress, *, report=None):
     from . import acceleration, gpu_kernels, triton_warmup
     from .arguments import PARALLELISMS
+
+    requested_device = getattr(args, 'device', 'cuda')
+    environment = _environment_report(requested_device)
+    if report is not None:
+        report['environment'] = environment
 
     def fail(message, detail):
         progress.finish(message, status='FAIL')
         raise RuntimeError(detail)
 
     print(f'Python: {sys.version.split()[0]} ({sys.executable})', flush=True)
-    progress.stage(1, 'Python & CUDA', 'Importing PyTorch')
+    progress.stage(1, 'Python & CUDA' if requested_device == 'cuda' else 'Python & CPU', 'Importing PyTorch')
     try:
         import torch
     except (ImportError, OSError) as error:
         fail('PyTorch import failed.', f'Cannot import PyTorch: {error}. {UV_SETUP_HINT}')
+    _record_torch(environment, torch)
     progress.clear()
     print(f'PyTorch: {torch.__version__}; CUDA build: {torch.version.cuda}', flush=True)
     if int(os.environ.get('WORLD_SIZE', '1')) != 1:
         fail('Multiple worker processes detected.', 'Run doctor once before launching DDP workers.')
+
+    if requested_device == 'cpu':
+        progress.finish('CPU selected for acceptance self-test.')
+        progress.stage(2, 'CPU checks', 'Testing CPU tensors and attention gradients')
+        device = torch.device('cpu')
+        dtype = torch.float32
+        try:
+            x = torch.ones((16, 16), device=device, requires_grad=True)
+            (x @ x).mean().backward()
+            if not torch.isfinite(x.grad).all().item() or x.grad.abs().sum().item() == 0:
+                raise RuntimeError('missing, zero or non-finite tensor gradient')
+            qkv = torch.ones((1, 2, 16, 64), device=device, dtype=dtype, requires_grad=True)
+            torch.nn.functional.scaled_dot_product_attention(qkv, qkv, qkv, is_causal=True).float().mean().backward()
+            if qkv.grad is None or not torch.isfinite(qkv.grad).all().item() or not qkv.grad.abs().sum().item():
+                raise RuntimeError('SDPA produced a missing, zero or non-finite gradient')
+        except (RuntimeError, OSError, ValueError) as error:
+            fail('CPU failed the basic training check.', f'cpu: backward check failed: {error}')
+        environment['gpus'].append({
+            'index': None,
+            'name': 'CPU',
+            'dtype': str(dtype).removeprefix('torch.'),
+            'basic_backward': True,
+            'sdpa_backward': True,
+        })
+        if getattr(args, 'check_ce', False):
+            from kai_model import ce
+
+            progress.update('cpu: Testing CE backends and gradients', tty_only=True)
+            chunk = args.logit_chunk_size if type(args.logit_chunk_size) is int else 256
+            ce_report = ce.probe(torch, device, dtype, requested=args.loss_backend, chunk_size=chunk)
+            environment['gpus'][0]['ce'] = ce_report
+            progress.clear()
+            print(f'cpu: CE {ce.format_probe(ce_report)}', flush=True)
+            if not ce_report['ok']:
+                failed = ', '.join(f"{name}: {row.get('reason', row['status'])}"
+                                   for name, row in ce_report['backends'].items() if row['status'] != 'ok')
+                fail('cpu failed the CE check.', f'cpu: CE check failed ({failed})')
+        progress.finish('CPU probes finished.')
+        _check_packages(progress, environment)
+        _check_training_imports(progress, environment)
+        print('CPU environment checks passed. No model or data was downloaded.')
+        return environment
+
     progress.update('Looking for CUDA GPUs')
     if not torch.cuda.is_available() or not (count := torch.cuda.device_count()):
         fail('No visible CUDA GPUs.', 'CUDA unavailable. Check the NVIDIA driver, PyTorch CUDA build and device visibility.')
+    environment['gpu_count'] = count
     progress.finish(f'{count} CUDA GPU{"s" if count != 1 else ""} visible.')
 
     progress.stage(2, 'GPU checks', 'Checking Gated DeltaNet packages')
@@ -141,6 +284,9 @@ def check_environment(args, progress):
         progress.update(f'{label}: Testing memory and gradients', count=running)
         try:
             free, total = torch.cuda.mem_get_info(i)
+            name = torch.cuda.get_device_name(i)
+            with torch.cuda.device(i):
+                capability = torch.cuda.get_device_capability()
             x = torch.ones((16, 16), device=label, requires_grad=True)
             (x @ x).mean().backward()
             if not torch.isfinite(x.grad).all().item() or x.grad.abs().sum().item() == 0:
@@ -148,8 +294,18 @@ def check_environment(args, progress):
         except (RuntimeError, OSError, ValueError) as error:
             fail(f'{label} failed the basic GPU check.', f'{label}: backward check failed: {error}')
         device = torch.device('cuda', i)
+        gpu = {
+            'index': i,
+            'name': name,
+            'capability': list(capability),
+            'free_bytes': free,
+            'total_bytes': total,
+            'basic_backward': True,
+        }
+        environment['gpus'].append(gpu)
         try:
             dtype = probe_dtype(torch, i, args.mixed_precision)
+            gpu['dtype'] = str(dtype).removeprefix('torch.')
             if args.loss_backend == 'cut' and dtype != torch.bfloat16:
                 raise ValueError('Cut CE requires native CUDA BF16')
             progress.update(f'{label}: Testing attention gradients (SDPA)', count=running, tty_only=True)
@@ -157,6 +313,7 @@ def check_environment(args, progress):
             torch.nn.functional.scaled_dot_product_attention(qkv, qkv, qkv, is_causal=True).float().mean().backward()
             if qkv.grad is None or not torch.isfinite(qkv.grad).all().item() or not qkv.grad.abs().sum().item():
                 raise RuntimeError('SDPA produced a missing, zero or non-finite gradient')
+            gpu['sdpa_backward'] = True
             if getattr(args, 'architecture', 'dense') in ('loop', 'dualloop'):
                 from kai_model.dual_loop import PassGate
 
@@ -168,10 +325,15 @@ def check_environment(args, progress):
                     raise RuntimeError('Loop gate lost zero-init identity or gradient')
             _, dispatch, compile_report = triton_warmup.probe(
                 torch, [device], dtype, args, lambda detail: progress.update(detail, count=running))
+            gpu['gdn'] = dispatch
+            gpu['triton'] = {
+                'prepared': compile_report.prepared,
+                'workers': compile_report.workers,
+            }
         except (RuntimeError, OSError, ValueError) as error:
             fail(f'{label} failed the attention or kernel check.', f'{label}: attention check failed: {error}')
         progress.clear()
-        print(f'{label}: {torch.cuda.get_device_name(i)}, {free/2**30:.1f}/{total/2**30:.1f} GiB free, '
+        print(f'{label}: {name}, {free/2**30:.1f}/{total/2**30:.1f} GiB free, '
               f'SDPA backward OK | probe dtype {dtype}', flush=True)
         if compile_report.prepared:
             print(f'{label}: prepared {compile_report.prepared} Triton autotune candidates '
@@ -180,13 +342,16 @@ def check_environment(args, progress):
         if getattr(args, 'packing', None) == 'bfd' or any(
                 getattr(args, name, None) for name in ('varlen_gdn', 'varlen_attention')):
             from . import execution
-            print(f'{label}: packed {execution.describe(execution.doctor_probe(args, device, dtype))}', flush=True)
+            packed = execution.describe(execution.doctor_probe(args, device, dtype))
+            gpu['packed'] = packed
+            print(f'{label}: packed {packed}', flush=True)
         if getattr(args, 'check_ce', False):
             from kai_model import ce
 
             progress.update(f'{label}: Testing CE backends and gradients', count=running, tty_only=True)
             chunk = args.logit_chunk_size if type(args.logit_chunk_size) is int else 256
             ce_report = ce.probe(torch, device, dtype, requested=args.loss_backend, chunk_size=chunk)
+            gpu['ce'] = ce_report
             progress.clear()
             print(f'{label}: CE {ce.format_probe(ce_report)}', flush=True)
             if not ce_report['ok']:
@@ -195,27 +360,8 @@ def check_environment(args, progress):
                 fail(f'{label} failed the CE check.', f'{label}: CE check failed ({failed})')
     progress.finish('All GPU probes finished.', count=(count, count, 'GPUs'))
 
-    progress.stage(3, 'Package versions', 'Checking the pinned versions')
-    requirements = [line.strip() for line in REQ.read_text(encoding='utf-8').splitlines()
-                    if line.strip() and not line.lstrip().startswith('#')]
-    for i, requirement in enumerate(requirements):
-        name, expected = requirement.split('==')
-        progress.update(f'Checking {name}', count=(i, len(requirements), 'packages'), tty_only=True)
-        try:
-            found = version(name)
-        except PackageNotFoundError:
-            found = 'missing'
-        if found != expected:
-            fail(f'{name} does not match the pinned version.', f'{name}: expected {expected}, got {found}. {UV_SETUP_HINT}')
-    progress.finish('All pinned versions match.', count=(len(requirements), len(requirements), 'packages'))
-
-    progress.stage(4, 'Training imports', 'Loading Qwen and optimizers')
-    try:
-        from transformers import Qwen3_5ForCausalLM
-        from torch.optim import Adafactor
-    except (ImportError, OSError, RuntimeError) as error:
-        fail('Training import failed.', f'Training import failed: {error}. {UV_SETUP_HINT}')
-    progress.finish('Training packages imported.')
+    _check_packages(progress, environment)
+    _check_training_imports(progress, environment)
     if getattr(args, 'architecture', 'dense') in ('loop', 'dualloop'):
         print('Loop gate backward OK. Two central groups run twice.')
     if not hasattr(torch.optim, 'Muon'):
@@ -224,3 +370,4 @@ def check_environment(args, progress):
           'No model or data was downloaded.')
     if getattr(args, 'check_ce', False):
         print('CE checks passed: native PyTorch standard/chunked parity; optional Liger status is shown above.')
+    return environment
