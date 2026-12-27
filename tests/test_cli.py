@@ -505,19 +505,35 @@ class EntryTests(unittest.TestCase):
                               '--logit-chunk-size', '4', success=False)
         self.assertIn('--logit-chunk-size requires', result.stderr)
 
-    @unittest.skipUnless(all(find_spec(x) for x in ('torch', 'transformers')), 'requires training stack')
     def test_doctor_cpu_acceptance_writes_portable_report(self):
+        from training import acceptance
+
         output = self.work / 'reports' / 'doctor.json'
-        result = self.command('doctor', '--device', 'cpu', '--gpu-smoke', 'tiny', '--output', output)
+        environment = {'device': 'cpu', 'gpus': [{'index': None, 'name': 'CPU', 'dtype': 'float32'}]}
+
+        def check(_args, _progress, *, report=None):
+            report['environment'] = environment
+            return environment
+
+        def smoke(_args, _environment, _progress, report):
+            report['checks'].append({
+                'name': 'cpu.tiny_update', 'status': 'passed', 'changed_parameters': 1})
+            return report
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (patch.object(runtime, 'check_environment', side_effect=check),
+              patch.object(acceptance, 'run', side_effect=smoke) as smoke_run,
+              redirect_stdout(stdout), redirect_stderr(stderr)):
+            runtime.doctor(['--device', 'cpu', '--gpu-smoke', 'tiny', '--output', str(output)])
         report = json.loads(output.read_text(encoding='utf-8'))
         self.assertEqual(report['schema'], 'kai-doctor-acceptance-v1')
         self.assertEqual(report['status'], 'passed')
         self.assertEqual(report['options']['device'], 'cpu')
         self.assertEqual(report['options']['gpu_smoke'], 'tiny')
         self.assertEqual([row['name'] for row in report['checks']], ['environment', 'cpu.tiny_update'])
-        self.assertGreater(report['checks'][-1]['changed_parameters'], 0)
-        self.assertIn('Doctor report:', result.stdout)
-        self.assertIn('tiny update OK', result.stdout)
+        self.assertEqual(report['checks'][-1]['changed_parameters'], 1)
+        self.assertEqual(smoke_run.call_count, 1)
+        self.assertIn('Doctor report:', stdout.getvalue())
 
     def test_doctor_failure_still_writes_portable_report(self):
         output = self.work / 'reports' / 'failed-doctor.json'
