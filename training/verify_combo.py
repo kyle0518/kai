@@ -38,7 +38,8 @@ def check(parser, args):
             parser.error('Combined recipe options require --focus combo')
         return
 
-    if args.parallelism == 'auto':
+    args._combo_auto = args.parallelism == 'auto'
+    if args._combo_auto:
         args.parallelism = 'single'
     if args.parallelism in MP and args.device != 'cuda':
         parser.error('MP requires CUDA')
@@ -61,7 +62,7 @@ def check(parser, args):
     if args.chunk_size is not None:
         args.logit_chunk_size = str(args.chunk_size)
     loss_config.check_args(parser, args)
-    args.chunk_size = args.logit_chunk_size if type(args.logit_chunk_size) is int else 256
+    args.chunk_size = args.logit_chunk_size if type(args.logit_chunk_size) is int else (128 if args.mtp else 256)
     args.batch_size = args.batch_size or 1
     args.activation_checkpointing = args.activation_checkpointing or 'alternate'
     args.compile_mode = args.compile_mode or 'off'
@@ -252,9 +253,10 @@ def _print_summary(report):
 def measure(report, recipe, controls, trial, skip, compare, failures, cost, remaining):
     """Run the combined configuration once, then change only the named feature."""
     from .compilation import break_even
+    from .plan_search import label
 
     report.update(recipe=recipe, controls=controls, effects=[])
-    print(f"Combined | CE {recipe['policy']['backend']} | checkpoint {recipe['checkpointing']} | "
+    print(f"Combined | CE {label(recipe['policy'])} | checkpoint {recipe['checkpointing']} | "
           f"compile {recipe['compile_mode']} | H2D {recipe['h2d']} | attention {recipe['dense_attention']} | "
           f"ops {recipe['fused_ops']} | tests {', '.join(controls)}", flush=True)
     precision = report['precision']
@@ -280,11 +282,16 @@ def measure(report, recipe, controls, trial, skip, compare, failures, cost, rema
             return
         peak = ', '.join(f'{v / 2**30:.2f}' for v in row['measured_peak_bytes']) or 'n/a'
         extra = f" | {info['graphs']} graphs" if info else ''
+        if allocated := row.get('post_warmup_allocated_bytes'):
+            extra += ' | after warmup incl. grads GiB [' + ', '.join(f'{n / 2**30:.2f}' for n in allocated) + ']'
         print(f"  {row['tokens_per_second']:.1f} supervised tok/s | peak GiB [{peak}] "
               f"| warmup {row['warmup_seconds']:.2f}s{extra}", flush=True)
         return row
 
     full = run('combined', recipe)
+    if not full and report['runs'][-1].get('status') == 'oom':
+        print('  Combined run needs more VRAM. For fixed synthetic tests, omit --parallelism and '
+              '--max-length to size the entire comparison, or use shorter inputs.', flush=True)
     repeatable = []
     for feature, options in controls.items():
         name = 'all-off' if feature == 'overall' else 'without-' + feature

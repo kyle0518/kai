@@ -14,14 +14,18 @@
 
 `--kai` 在 `plan`、`verify`、`train` 的 CPT 和 SFT 入口啟用相同的模型架構。包含 Loop、第二輪 LoRA 與獨立 RMSNorm、S₀、Block AttnRes、ESC、Gated Residual、PLE、MTP 和 LastKV。LastKV 預設每塊 256 個解碼器輸入 token，可用 `--lastkv-chunk-size N` 覆寫。一般消融的每一組都保留這些模組，包含 `all-off`。省略全部架構旗標時沿用原本的 Dense 模型。
 
-在終端看 `Architecture` 和 `LastKV` 可確認實際配置。單卡等長合成樣本跨越區塊時，`combo` 也會在暖機後檢查每層 LastKV 混合閘門的梯度。至少要有三個區塊才會讀到較早的共用歷史。預設 `--kai` 在一般驗證用 1024 token。若需續訓，把原本的區塊大小和其他架構設定一起帶入。
+在終端看 `Architecture` 和 `LastKV` 可確認實際配置。單卡或串行 MP 的等長合成樣本跨越區塊時，`combo` 也會在暖機後檢查每層 LastKV 混合閘門的梯度。至少要有三個區塊才會讀到較早的共用歷史。若需續訓，把原本的區塊大小和其他架構設定一起帶入。
 
-`--focus combo` 量測各項最佳化放在一起時的實際貢獻。先跑 `combined`，再每次只換回一項基準設定。至少開兩項時，最後再測一次全部改回基準的 `all-off`。預設單卡、每個微批一筆、四筆等長合成樣本、chunked CE、隔層重算，關閉編譯。下列命令各自有 300 秒預算。
+`--focus combo` 先跑 `combined`，再每次只換回一項基準設定。至少開兩項時，最後再測一次全部改回基準的 `all-off`。預設每個微批一筆、chunked CE、隔層重算、關閉編譯。下列命令各自有 300 秒預算。
 
 ```bash
 ./kai verify cpt --focus combo --optimizer mix --max-length 512 --repeats 3
-./kai verify cpt --kai --focus combo --optimizer mix --max-length 1024 --examples 2 --repeats 3
+./kai verify cpt --kai --focus combo --optimizer mix --repeats 3
 ```
+
+等長合成樣本在 CUDA 上先估算全部對照組的顯存，包括 MTP、重算、CE 和安全餘量。自動模式優先使用能容納整組的單卡，其次考慮 FSDP2 與串行 MP，整場固定切點和樣本。KAI 從長度 1024 起，每個資料副本預設一個微批，H2D 預取需要兩個。未指定長度和分卡時，若預估容納不下整組，才會統一縮短合成樣本，並為 LastKV 保留至少三個區塊。其他組合預設至少四筆。指定 `--max-length` 會鎖定長度，指定 `--parallelism` 會鎖定分卡方式。資料集和 BFD 使用指定的工作量。
+
+預估值無法保證實際配置能放入顯存。`OOM risk` 表示估算超過可用空間。暖機第一次更新會建立 optimizer 狀態，後續反向傳播還需要梯度與暫存張量。若第一個正式更新 OOM，檢查 `warmup peak`、`after warmup including gradients` 與 MTP 深度。縮小 CE chunk 可以減少同時存在的 logits，完整詞表權重梯度的大小仍由詞表和隱藏維度決定。
 
 要重現 Plan 選出的執行方式，帶入相同的模型、架構、精度、CE、重算、分卡和批次參數。下例沿用某次雙卡 Plan 的第 6 層切點，其他模型應代入自己的切點。用 `--examples` 指定一次更新的全域樣本數。以四筆短測時，流水線填充比例可能和正式十六筆更新不同。
 

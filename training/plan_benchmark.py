@@ -81,6 +81,8 @@ def exception_diagnostic(error, phase):
         location = f'{source}:{frame.lineno} ({frame.name})'
     headline = ' '.join(bounded_detail(str(error)).splitlines()[:2])
     detail = [f'{phase}: {type(error).__name__}: {headline}']
+    if note := getattr(error, '_kai_trial_memory', None):
+        detail.append(note)
     if location:
         detail.append(f'At {location}')
     if cause := error.__cause__:
@@ -647,6 +649,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 if payload.get('startup_peak') or payload.get('verify'):
                     startup = memory_snapshot(torch.cuda, local_devices, group, device)
                     checks.update({'startup_' + key: value for key, value in startup.items()})
+                if payload.get('verify'):
+                    resident = [torch.cuda.memory_allocated(d) for d in local_devices]
+                    checks['post_warmup_allocated_bytes'] = group.numbers(resident[0], device) if group else resident
                 for local_device in local_devices:
                     torch.cuda.reset_peak_memory_stats(local_device)
             if step == WARMUP and payload.get('benchmark_cache') and spec and 'compile' not in hw:
@@ -673,9 +678,15 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 warmup = progress(phase, payload, hw)
             else:
                 warmup = nullcontext()
-            with warmup:
-                loss, norm = train.update(model, optimizer, scaler, rows, count, 0, device,
-                                          parallel=parallel, mtp_depth=depth)
+            try:
+                with warmup:
+                    loss, norm = train.update(model, optimizer, scaler, rows, count, 0, device,
+                                              parallel=parallel, mtp_depth=depth)
+            except torch.cuda.OutOfMemoryError as error:
+                if step >= WARMUP and 'post_warmup_allocated_bytes' in checks:
+                    from .verify_fit import oom_note
+                    error._kai_trial_memory = oom_note(config, checks, step - WARMUP + 1, depth)
+                raise
             if not step and payload.get('verify'):
                 phase('Warmup | sampling gradients', completed=0)
                 from .verify import sample_gradients

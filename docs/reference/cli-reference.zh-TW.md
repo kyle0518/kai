@@ -9,9 +9,9 @@
 
 預設總預算五分鐘，含程序啟動、編譯與暖機。可加 `--budget-seconds N` 或 `--json FILE`。用 `--focus ce` 測單卡與 DDP 的一般及分塊 CE，`--focus long-ce` 測單卡一條完整合成序列（預設 2048），`--focus packing` 測單卡分組與原生核心。各組比較相同工作量的訓練更新，並核對首步 loss 與梯度。詳見[限時消融實驗](../guides/verify.zh-TW.md)。
 
-CPT 和 SFT 的計畫、驗證與訓練都能使用 `--kai`。例如 `./kai verify cpt --kai --focus combo --optimizer mix --examples 2 --repeats 3` 會保留完整架構和 LastKV，逐項驗證執行設定。只有 `--kai --focus lastkv` 會關閉對照組的 LastKV。
+CPT 和 SFT 的計畫、驗證與訓練都能使用 `--kai`。例如 `./kai verify cpt --kai --focus combo --optimizer mix --repeats 3` 會保留完整架構和 LastKV，逐項驗證執行設定。只有 `--kai --focus lastkv` 會關閉對照組的 LastKV。
 
-用 `./kai verify cpt --focus combo --optimizer mix --repeats 3` 做[整套設定逐項消融](../guides/verify.zh-TW.md#整套設定逐項消融)。預設單卡、chunked CE、隔層重算，可沿用訓練旗標指定架構與分卡。需要只測部分項目時，加上 `--ablate checkpoint ce`。速度與顯存欄的正數都代表啟用該項有利。
+用 `--focus combo` 做[整套設定逐項消融](../guides/verify.zh-TW.md#整套設定逐項消融)。預設啟用 chunked CE 和隔層重算。等長合成樣本在 CUDA 上會先估算每組需要的顯存，整場固定分卡與長度。指定 `--parallelism` 可鎖定分卡方式。只有未指定分卡和 `--max-length` 時才會自動縮短合成樣本。需要只測部分項目時，加上 `--ablate checkpoint ce`。速度與顯存欄的正數都代表啟用該項有利。
 
 用 `./kai verify cpt --focus lastkv --lastkv-chunk-size 256` 分別比較 [LastKV](architecture-lab.zh-TW.md#lastkv) 的訓練速度、峰值顯存和評估時的 KV 用量。兩種架構各自檢查梯度，允許 loss 不同。
 

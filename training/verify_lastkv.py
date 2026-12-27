@@ -87,7 +87,12 @@ def gate_gradients(model):
     gates = [p for name, p in model.named_parameters() if name.endswith('.kai_lastkv_gate')]
     if not gates or any(p.grad is None for p in gates):
         raise ValueError('LastKV blending gates are missing or disconnected')
-    norms = torch.stack([g.grad.detach().float().norm() for g in gates])
+    # Serial MP can place blending layers on several GPUs. Transfer one
+    # short vector per device outside of timed updates.
+    per_device = {}
+    for g in gates:
+        per_device.setdefault(g.grad.device, []).append(g.grad.detach().float().norm())
+    norms = torch.cat([torch.stack(values).cpu() for values in per_device.values()])
     if not bool((torch.isfinite(norms) & (norms > 0)).all()):
         raise ValueError('LastKV needs finite, nonzero blending gradients on every gated layer')
     return dict(gated_layers=len(gates), gate_grad_norm=norms.norm().item())

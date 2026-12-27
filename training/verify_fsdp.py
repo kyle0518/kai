@@ -14,7 +14,8 @@ def setup(args, torch, count, revision, model):
     for i in range(count):
         free, total = torch.cuda.mem_get_info(i)
         inventory.append(dict(index=i, free_bytes=free, total_bytes=total))
-    selected = sorted(inventory, key=lambda r: -r['free_bytes'])[:world]
+    selected = ([inventory[i] for i in args._combo_indices] if getattr(args, '_combo_indices', None)
+                else sorted(inventory, key=lambda r: -r['free_bytes'])[:world])
     indices = [r['index'] for r in selected]
     native = all(precision.capable(torch, i).bf16 for i in indices)
     if not native and args.mixed_precision == 'bf16':

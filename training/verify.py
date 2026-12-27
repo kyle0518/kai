@@ -152,7 +152,7 @@ def mp_setup(args, torch, count, revision, model):
     width = args.mp_size or min(count, len(model['mp_costs'].boundaries) - 1)
     if not 2 <= width <= count:
         raise ValueError('MP verification needs the requested number of visible CUDA GPUs (at least two)')
-    indices = list(range(width))
+    indices = list(getattr(args, '_combo_indices', range(width)))
     profile = model
     if model.get('fp32_muon') and not all(precision.capable(torch, i).bf16 for i in indices):
         profile = model['fp32_muon']
@@ -160,7 +160,7 @@ def mp_setup(args, torch, count, revision, model):
     cuts = args.mp_cuts or costs.partition(width)
     states = costs.layout(cuts)
     inventory = []
-    for i, state in enumerate(states):
+    for i, state in zip(indices, states, strict=True):
         free, total = torch.cuda.mem_get_info(i)
         required = sum(state)
         print(f'  cuda:{i} {free / 2**30:.2f}/{total / 2**30:.2f} GiB free | '
@@ -179,6 +179,10 @@ def cuda_setup(args, torch, count):
     print('Checking per-GPU memory before allocating synthetic weights', flush=True)
     options = SimpleNamespace(**{'architecture': 'dense', **vars(args)})
     revision, model = plan_training.model_budget(options, torch)
+    if getattr(args, 'focus', None) == 'combo':
+        from . import verify_fit
+        if fit := verify_fit.choose(args, torch, count, model):
+            verify_fit.apply(args, fit)
     if verify_combo.layout(args) in ('fsdp2', 'cp-fsdp2'):
         from .verify_fsdp import setup
         return setup(args, torch, count, revision, model)
@@ -203,6 +207,9 @@ def cuda_setup(args, torch, count):
             reason += f' | FP32 Muon needs > {required / 2**30:.2f} GiB'
         print(f'  cuda:{index} {free / 2**30:.2f}/{total / 2**30:.2f} GiB free{reason}', flush=True)
     eligible = sorted((r for r in inventory if r['eligible']), key=lambda r: -r['free_bytes'])
+    if requested_devices := getattr(args, '_combo_indices', None):
+        by_index = {r['index']: r for r in eligible}
+        eligible = [by_index[i] for i in requested_devices if i in by_index]
     if getattr(args, 'focus', None) == 'float8':
         from . import float8_training
         eligible = [r for r in eligible if float8_training.supported(torch, r['index'])]
@@ -264,6 +271,7 @@ def _run(args, torch, snapshot_path):
             indices, inventory, minimum = list(range(count)), [], 0
         else:
             revision, config, indices, inventory, minimum = cuda_setup(args, torch, count)
+            layout_kind = verify_combo.layout(args)
         if args.max_length > config['max_position_embeddings']:
             raise ValueError('Requested length exceeds the model context')
         if layout_kind in GROUP_FOCUS and len(indices) < 2:
@@ -273,7 +281,10 @@ def _run(args, torch, snapshot_path):
             validate_config(config, len(indices))
         if combo and args.examples is None:
             ranks = len(indices) if layout_kind in ('ddp', 'fsdp2') else 1
-            args.examples = max(4, 2 * args.batch_size * ranks)
+            if args.kai and args._combo_auto and not args.data and args.packing != 'bfd':
+                args.examples = args.batch_size * ranks * (2 if args.h2d_prefetch == 'on' else 1)
+            else:
+                args.examples = max(4, 2 * args.batch_size * ranks)
         if focus in ('fsdp2', 'ddp') and args.examples is None:
             args.examples = 4 * len(indices)
         if focus == 'mp' and args.examples is None:
@@ -312,6 +323,8 @@ def _run(args, torch, snapshot_path):
                   samples=args.repeats, warmup=1, runs=[])
     if args.optimizer == 'mix':
         report['optimizer_mix'] = args.optimizer_mix
+    if fit := getattr(args, '_memory_fit', None):
+        report['memory_fit'] = fit
     print(f"KAI verify | {args.model} | {args.stage} | {precision} | {args.optimizer} | {report['devices']}")
     if model_options:
         from .planning.display import architecture_label
@@ -483,7 +496,7 @@ def _run(args, torch, snapshot_path):
         if getattr(args, 'lastkv_chunk_size', None) and (not lastkv or name == 'lastkv'):
             payload['lastkv_chunk_size'] = args.lastkv_chunk_size
             payload['verify_lastkv_gates'] = lastkv
-            if combo and mode == 'single' and fixed and report['max_sample_chunks'] >= 2:
+            if combo and mode in ('single', 'split') and fixed and report['max_sample_chunks'] >= 2:
                 # The full synthetic sequence crosses a boundary in every arm.
                 # Check the gradients without adding hooks to compiled graphs.
                 payload['verify_lastkv_blend'] = True
@@ -646,6 +659,12 @@ def _run(args, torch, snapshot_path):
         spec = spec_for(rows, recipe['world'], recipe['packed'], budget, bool(args.data), batch_size=args.batch_size)
         verify_combo.validate_batches(recipe, spec)
         report.update(parallelism=args.parallelism, batch_size=args.batch_size, workload=spec)
+        if model_options.get('mtp_depth'):
+            high = model_options['mtp_depth']
+            depths = [mtp_config.depth_at(model_options['seed'], step, model_options['mtp_min_depth'], high)
+                      for step in range(1 + args.repeats)]
+            report['mtp_depths'] = depths
+            print(f'MTP | warmup depth {depths[0]} | timed depths {depths[1:]}', flush=True)
         verify_combo.measure(report, recipe, controls_combo, trial, skip, compare, failures,
                              cost, lambda: end_by - perf_counter())
         report.update(elapsed_seconds=perf_counter() - args.started, gdn_kernels=gdn_mode)
@@ -841,7 +860,7 @@ def main(argv=None):
     p.add_argument('--data', help='prepared KAI data directory for real length and supervision shapes')
     p.add_argument('--device', choices=['cuda', 'cpu'], default='cuda')
     p.add_argument('--parallelism', choices=['auto', 'single', 'ddp', 'fsdp2', *verify_combo.MP], default='auto',
-                   help='auto compares single and two-rank DDP when available')
+                   help='auto compares single and DDP, or fits one layout across all fixed combo arms')
     from .mp_layout import parse_cuts
     p.add_argument('--nproc', type=int)
     p.add_argument('--mp-size', type=int, help='number of visible stages for --focus mp')
@@ -943,6 +962,7 @@ def main(argv=None):
         p.error('--fused requires a CE comparison')
     if (args.streamed or args.cut) and args.focus not in ('ce', 'long-ce', 'all', 'combo'):
         p.error('--streamed and --cut require --focus ce, long-ce or all')
+    args._auto_length = args.max_length is None
     if args.max_length is None:
         args.max_length = 2048 if long_ce or args.focus == 'cp-fsdp2' else 1024 if args.kai else 512
     if args.focus == 'lastkv' and args.lastkv_chunk_size is None:
