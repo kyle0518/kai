@@ -187,13 +187,18 @@ def print_search(benchmark, details):
 def print_tuning(benchmark, details):
     selected = benchmark.get('compilation')
     if selected:
-        print('torch.compile | selected ' + selected.get('selected', 'off'))
+        attempts = [r for r in selected.get('runs', ()) if r.get('compile_mode', 'off') != 'off']
+        status = '' if attempts else ' | no compiled trial for this layout'
+        print('torch.compile | selected ' + selected.get('selected', 'off') + status)
     reports = benchmark.get('finalists') if details else None
     for report in reports or ([selected] if selected else []):
         run = benchmark['runs'][report['run_index']] if 'run_index' in report else None
         if run:
             print(f"  {option_name(run['mode'], run['mp_pipeline'])} | {run['batching']} | "
                   f"initial {report['initial_tokens_per_second']:,.1f} tok/s")
+            if steps := report.get('pooled_steps'):
+                print(f"  Ranked at {run['tokens_per_second']:,.1f} tok/s using median step time "
+                      f"over {steps[0]} initial + {steps[1]} recheck updates")
         for key in ('reason', 'compile_skip'):
             if reason := report.get(key):
                 print('  ' + reason)

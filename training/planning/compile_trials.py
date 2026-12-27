@@ -240,6 +240,7 @@ class Finalist:
         if not self.full_update and not self.best and original.get('cache') != 'hit':
             # A median over both orders removes one-off spikes from screening.
             times = original['step_seconds'] + measured['step_seconds']
+            self.report['pooled_steps'] = [len(original['step_seconds']), len(measured['step_seconds'])]
             measured = dict(measured, step_seconds=times,
                             tokens_per_second=measured['supervised_tokens'] / median(times),
                             effective_tokens_per_second=measured['effective_tokens'] / median(times))
@@ -248,6 +249,8 @@ class Finalist:
                 if key in measured and key in original:
                     reduce = min if 'available' in key else max
                     measured[key] = [reduce(a, b) for a, b in zip(original[key], measured[key], strict=True)]
+        else:
+            self.report.pop('pooled_steps', None)
         original.update(measured, timed_steps=len(measured['step_seconds']))
         if self.layout.mode != 'fsdp2':
             original.pop('fsdp_policy', None)

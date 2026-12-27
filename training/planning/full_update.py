@@ -6,6 +6,29 @@ from . import batch_search, workload
 from .compile_trials import training_tokens
 
 
+def _optional(layout, seen):
+    if layout.mode in ('single', 'split') and not layout.mp_pipeline:
+        return True
+    return (batch_search.placement(layout) in seen and layout.batches is not None
+            and not layout.batches.budget and layout.batches.size > 1)
+
+
+def prioritize_retries(pending, profiles, reports):
+    """Do not strand a parallel strategy's memory retry behind optional controls."""
+    seen = {batch_search.placement(p) for p in profiles}
+    if not _optional(pending[0], seen):
+        return
+    failed = {batch_search.placement(p) for p, r in zip(profiles, reports, strict=True)
+              if r['status'] in ('oom', 'insufficient_vram')}
+    failed.difference_update(batch_search.placement(p) for p, r in zip(profiles, reports, strict=True)
+                             if r['status'] == 'passed')
+    for i, p in enumerate(pending):
+        if batch_search.placement(p) in failed and not _optional(p, seen):
+            del pending[i]
+            pending.appendleft(p)
+            return
+
+
 def _cost(row, examples, samples):
     """Keep launch and compilation costs fixed. Scale only the work per step."""
     step = median(row['step_seconds'])
@@ -40,19 +63,16 @@ def _seconds(pair, count, samples):
 
 
 def reserve_for_finalists(args, profiles, reports, pending, prepared, clock):
-    """Defer optional controls or further batch expansion to afford both full trials."""
+    """Bound optional screening by the time needed for both full trials."""
     if (getattr(args, 'stage', None) != 'cpt' or getattr(args, 'parallelism', None)
             or getattr(args, 'compare_fused', False) or getattr(args, 'compare_streamed', False)
             or len(reports) < 2 or not clock.typical):
         return
     seen = {batch_search.placement(p) for p in profiles}
     for p in pending:
-        if p.mode in ('single', 'split') and not p.mp_pipeline:
-            continue
         # Keep each new parallel strategy, its batch-one CE alternatives
         # (including OOM retries) and any change of packing policy in the race.
-        if (batch_search.placement(p) not in seen or not p.batches
-                or p.batches.budget or p.batches.size <= 1):
+        if not _optional(p, seen):
             return
     passing = [(p, r) for p, r in zip(profiles, reports, strict=True) if r['status'] == 'passed']
     passing.sort(key=lambda item: -item[1]['tokens_per_second'])
@@ -67,10 +87,10 @@ def reserve_for_finalists(args, profiles, reports, pending, prepared, clock):
     count = _target(pair)
     if not count or (prepared and len(prepared[0]) < count):
         return
-    # Defer one more worker only if that would let both full trials finish.
+    # A slow control must not consume the full comparison's time even when
+    # its expected cost would fit. The caller clamps the worker's deadline.
     cost = _seconds(pair, count, 2)
-    remaining = clock.remaining
-    if cost <= remaining < cost + clock.typical:
+    if cost <= clock.remaining:
         return cost
 
 

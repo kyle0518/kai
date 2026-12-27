@@ -83,11 +83,14 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     while pending:
         deadline = clock.screen_deadline() if goal == 'throughput' else clock.deadline
         if shortlist and not overrides and len(reports) >= 2:
-            from .full_update import reserve_for_finalists
-            reserved = reserve_for_finalists(args, profiles, reports, pending, prepared, clock)
-            if reserved:
-                clock.skipped += len(pending) + len(later)
-                break
+            from .full_update import prioritize_retries, reserve_for_finalists
+            if getattr(args, 'stage', None) == 'cpt' and not getattr(args, 'parallelism', None):
+                prioritize_retries(pending, profiles, reports)
+            reserve = reserve_for_finalists(args, profiles, reports, pending, prepared, clock)
+            if reserve and clock.deadline - reserve < deadline:
+                deadline = clock.deadline - reserve
+                if not clock.can_start(deadline):
+                    reserved = reserve
         if reports and not clock.can_start(deadline):
             clock.skipped += len(pending) + len(later)
             break

@@ -5,6 +5,54 @@ from training import plan_training
 from .test_plan_autotune import plan
 
 
+def test_memory_retry_does_not_strand_close_finalists_behind_secondary_controls():
+    from collections import deque
+    from dataclasses import replace
+    from types import SimpleNamespace as NS
+    from training.planning.batch_search import Batches
+    from training.planning.full_update import prioritize_retries, reserve_for_finalists
+
+    args = NS(stage='cpt')
+    clock = NS(typical=56., remaining=378.)
+    ddp = plan_training.Layout('ddp', (0, 1), (), batches=Batches(1))
+    retry = replace(ddp, linear_ce=dict(backend='chunked', chunk_size=64))
+    fsdp = replace(ddp, mode='fsdp2')
+    pipeline = replace(ddp, mode='split', mp_pipeline=True)
+    serial = replace(pipeline, mp_pipeline=False)
+    single = replace(ddp, mode='single', cards=(0,))
+    pending = deque([serial, single, retry])
+    profiles = [ddp, fsdp, pipeline]
+    reports = [dict(status='oom')]
+    for rate, duration, accumulation in [(452.8, 62., 8), (392., 50., 16)]:
+        reports.append(dict(status='passed', tokens_per_second=rate, step_seconds=[4092 / rate] * 2,
+                            worker_seconds=duration, batch_size=1, trial_global_batch_size=4,
+                            global_batch_size=16, gradient_accumulation=accumulation))
+    prioritize_retries(pending, profiles, reports)
+    assert pending.popleft() == retry
+    clock.remaining -= 25.
+    reserved = reserve_for_finalists(args, [*profiles, retry], [*reports, dict(status='oom')], pending, None, clock)
+    assert round(reserved) == 316 and clock.remaining - reserved < clock.typical
+    assert list(pending) == [serial, single]
+
+
+def test_slow_optional_control_cannot_invade_the_reserved_update_window(tmp_path, monkeypatch):
+    from training.planning import batch_search
+    original = batch_search.screen
+
+    def order(layouts):
+        first, later = original(layouts)
+        first.sort(key=lambda p: (p.mode not in ('ddp', 'fsdp2'), p.mode != 'ddp'))
+        return first, later
+
+    monkeypatch.setattr(batch_search, 'screen', order)
+    doc, calls = plan(tmp_path, monkeypatch, race, '--batch-size', '1', '--budget-seconds', '82', seconds=6)
+    report = doc['benchmark']
+    assert report['full_update']['status'] == 'measured'
+    single = next(p for p in calls if p['mode'] == 'single')
+    assert single['end_by'] < 182 - 4 * 6
+    assert report['full_update']['available_seconds'] >= report['full_update']['estimated_seconds']
+
+
 def race(p):
     if p['mode'] == 'ddp':
         return 130 if p['workload']['examples'] < 16 else 112
