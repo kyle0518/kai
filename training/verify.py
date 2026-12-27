@@ -11,7 +11,7 @@ import signal
 from time import perf_counter
 from types import SimpleNamespace
 
-from . import verify_combo
+from . import verify_combo, verify_warmup
 from .arguments import CONTEXT_MODES
 
 
@@ -497,6 +497,9 @@ def _run(args, torch, snapshot_path):
             payload['probe_kind'] = 'attention' if attention == 'auto' else 'gdn'
         reserved = f' | {end_by-deadline:.0f}s reserved for recheck' if deadline < end_by else ''
         label = f'{name:<20}' if combo else f'{name:<20} vs {control or "base":<16}'
+        if limit := verify_warmup.limit(args, remaining):
+            payload['warmup_limit'] = limit
+            reserved += f' | startup {args.timeout}s, up to {limit}s including warmup'
         print(f'{label} | {remaining:.0f}s available{reserved}', flush=True)
         batches = sum(map(len, spec['ranks']))
         physical = spec['effective_tokens'] if packed else padded_positions(spec)
@@ -518,6 +521,8 @@ def _run(args, torch, snapshot_path):
 
         row = plan_benchmark.worker_command(layout, visible, payload=payload, timeout=args.timeout,
                                             startup_timeout=args.timeout, show_progress=progress)
+        if 'warmup_limit' in payload:
+            row['warmup_limit'] = payload['warmup_limit']
         if layout_kind == 'fsdp2':
             row['fsdp_policy'] = fsdp_policy
         if events:
@@ -869,7 +874,9 @@ def main(argv=None):
     p.add_argument('--streamed', action='store_true', help='compare PyTorch CE with gradients computed per tile')
     p.add_argument('--cut', action='store_true', help='compare unfiltered Cut CE on CUDA BF16')
     p.add_argument('--budget-seconds', type=int, default=300, help='total verification budget (default 300)')
-    p.add_argument('--timeout', type=int, help='worker limit in seconds (120, or 240 for GDN and compile)')
+    p.add_argument('--timeout', type=int,
+                   help='explicit seconds per startup including warmup and per measurement. '
+                        'Default 120, adaptive CUDA warmup up to 240, GDN and compile 240')
     add_compile_workers(p)
     p.add_argument('--gdn-kernels', choices=('auto', 'off'), default='auto',
                    help='use off to compare with PyTorch GDN without the local CUDA probe')
@@ -889,7 +896,8 @@ def main(argv=None):
         if args.chunk_size is None:
             args.chunk_size = 256
     gdn_focus = args.focus in ('gdn', 'packed-gdn')
-    if args.timeout is None:
+    args._auto_timeout = args.timeout is None
+    if args._auto_timeout:
         compiling = args.focus == 'compile' or args.focus == 'combo' and args.compile_mode != 'off'
         args.timeout = 240 if gdn_focus or compiling else 120
     if gdn_focus and (args.device != 'cuda' or args.gdn_kernels == 'off'):

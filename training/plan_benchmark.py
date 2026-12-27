@@ -1,5 +1,5 @@
 """Bounded, isolated synthetic full-training timings for the planner."""
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from importlib.metadata import PackageNotFoundError, version
 import errno
 import json
@@ -160,7 +160,7 @@ def worker_phases(output):
 
 
 def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, show_progress=None,
-                   samples=SAMPLES, end_by=None, trace=None):
+                   samples=SAMPLES, end_by=None, trace=None, warmup_limit=None):
     # Popen.communicate can be retried after TimeoutExpired without losing the
     # captured output. The worker and parent share the system monotonic clock.
     end_by = math.inf if end_by is None else end_by
@@ -215,6 +215,13 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
             for item in phases(error.output):
                 current = item
                 stamp = item.get('at')
+                # The allowance is anchored at process launch. Only a timely
+                # warmup marker can extend it, never a stalled import or probe.
+                if (not measuring and warmup_limit and warmup_limit > startup_timeout
+                        and type(item.get('completed')) is int and 0 <= item['completed'] < WARMUP
+                        and type(stamp) in (int, float) and started <= stamp <= min(now, startup_deadline)):
+                    startup_timeout = warmup_limit
+                    deadline = startup_deadline = min(started + startup_timeout, end_by)
                 if (not measuring and item.get('timing') is True and type(stamp) in (int, float)
                         and started <= stamp <= min(now, startup_deadline)):
                     measuring = True
@@ -317,7 +324,7 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
         guard = Path(__file__).with_name('trial_guard.py')
         # The CLI owns the precise phase timers. Bound the entire trial even
         # if a notebook output callback blocks the CLI's polling loop.
-        limit = started + startup_timeout + timeout
+        limit = started + max(startup_timeout, payload.get('warmup_limit', 0)) + timeout
         if payload.get('end_by') is not None:
             limit = min(limit, payload['end_by'])
         child = [sys.executable, str(guard), str(os.getpid()), str(limit + 2), *child]
@@ -354,6 +361,7 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
         output, failure = wait_for_trial(worker, stop_worker, started=started, startup_timeout=startup_timeout,
                                          timeout=timeout, show_progress=None if stream_phases else show_progress,
                                          trace=show_progress if stream_phases else None,
+                                         warmup_limit=payload.get('warmup_limit'),
                                          samples=payload.get('samples', SAMPLES), end_by=payload.get('end_by'))
     finally:
         # Also covers signals and progress callbacks inside timeout handling.
@@ -660,9 +668,16 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             if not step and payload.get('verify_lastkv_gates'):
                 from .verify_lastkv import HistoryGradients
                 history = HistoryGradients(model)
-            loss, norm = train.update(model, optimizer, scaler, rows, count, 0, device,
-                                      parallel=parallel, mtp_depth=depth)
+            if not step and payload.get('verify') and not rank:
+                from .verify_warmup import progress
+                warmup = progress(phase, payload, hw)
+            else:
+                warmup = nullcontext()
+            with warmup:
+                loss, norm = train.update(model, optimizer, scaler, rows, count, 0, device,
+                                          parallel=parallel, mtp_depth=depth)
             if not step and payload.get('verify'):
+                phase('Warmup | sampling gradients', completed=0)
                 from .verify import sample_gradients
                 if is_fsdp:
                     from .verify_fsdp import collect_gradients
