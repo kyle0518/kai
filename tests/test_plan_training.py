@@ -1181,6 +1181,7 @@ class RealModelPlan(unittest.TestCase):
     def dual_t4_plan(self, length, measure, *flags):
         cards = [plan.GPU(i, 'Tesla T4', int(14.46*GIB), int(14.56*GIB), False) for i in range(2)]
         with (patch.object(plan, 'detect', return_value=(cards, 2, True, [])),
+              patch.object(plan.plan_eta, 'has_training_file', return_value=False),
               patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0,1'}),
               patch.object(plan_benchmark, 'worker_command', side_effect=measure),
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):

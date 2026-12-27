@@ -334,8 +334,15 @@ class TokenBatchingResumeTests(unittest.TestCase):
                 self.assertEqual(first['batching'].get('grouping'), 'length-v1' if mode == 'bucket' else None)
                 if mode == 'off':
                     state = torch.load(checkpoint, map_location='cpu', weights_only=True)
-                    state['signature']['source_sha256'].update(
-                        {k: pair[0] for k, pair in compat.LENGTH_BUCKETS.items()})
+                    # Recreate the complete pre-bucketing source set (f73deb1).
+                    # Replacing only the batching files mixes two releases.
+                    sources = state['signature']['source_sha256']
+                    for changes in (compat.LASTKV_OFF, compat.FSDP_POLICIES, compat.NWAY_MP, compat.LENGTH_BUCKETS):
+                        for name in changes.keys() & sources.keys():
+                            old, new = changes[name]
+                            self.assertEqual(sources[name], new)
+                            sources[name] = old
+                    self.assertEqual(sources.pop('activations.py'), compat.NWAY_HELPERS['activations.py'])
                     torch.save(state, checkpoint)
                 resumed = sft.main([*argv, '--resume', str(checkpoint), '--max-steps', '2',
                                     '--output', str(self.work / (mode + '-resumed'))])

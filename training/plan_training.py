@@ -315,6 +315,7 @@ def report(args, torch, *, progress=None):
         return result
     args._global_units = plan_search.global_units(args, cards)
     args._kai_batching_lengths_cache = {}
+    args._kai_cpt_offsets = {}
     args._kai_bin_counts = {}
     if args.parallelism is not None:
         required = args.nproc or args.mp_size or 2
