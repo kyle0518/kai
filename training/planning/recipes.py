@@ -3,39 +3,13 @@ from kai_model import ple_config
 from .. import plan_eta
 
 
-def worker_payload(args, layout, budget, spec, *, microbatches, startup_timeout, measurement_timeout,
-                   snapshot_path, reuse_snapshot):
-    policy = layout.linear_ce or budget.get('linear_ce')
-    indices = tuple(g.index for g in layout.cards)
-    payload = dict(stage=args.stage, model=args.model, config=budget['config'], parameters=budget['parameters'],
-                   architecture=args.architecture, optimizer=args.optimizer, max_length=args.max_length,
-                   batch_size=args.batch_size, mode=layout.mode, mixed_precision=layout.mixed_precision,
-                   tf32=layout.tf32, mp_pipeline=layout.mp_pipeline, microbatches=microbatches,
-                   startup_timeout=startup_timeout,
-                   measurement_timeout=measurement_timeout)
-    if layout.mode == 'fsdp2':
-        payload['fsdp_policy'] = layout.fsdp_policy
-        if layout.fsdp_prefetch_depth:
-            payload['fsdp_prefetch_depth'] = layout.fsdp_prefetch_depth
-    if layout.mode == 'split':
-        payload.update(mp_size=len(indices), mp_cuts=layout.cuts or None)
-    payload['startup_peak'] = True
-    payload['activation_checkpointing'] = layout.activation_checkpointing
-    payload['fused_ops'] = 'liger' if getattr(args, 'fused_ops', None) == 'liger' else 'torch'
-    if getattr(args, 'float8', None) not in (None, 'off'):
-        payload['float8'] = args.float8
-    if layout.mode in ('ddp', 'cp') and getattr(args, 'ddp_batched_grad_copy', False):
-        payload['ddp_batched_grad_copy'] = True
-    payload['activation_offload_mib'] = getattr(args, 'activation_offload_mib', 1024)
-    payload['h2d_prefetch'] = 'on' if getattr(args, 'h2d_prefetch', None) == 'on' else 'off'
-    if snapshot_path:
-        payload.update(snapshot_path=snapshot_path, reuse_snapshot=reuse_snapshot)
+def model_options(args, budget):
+    """Serialize the exact backbone, auxiliary heads and optimizer for Plan and Verify."""
+    payload = dict(architecture=getattr(args, 'architecture', 'dense'))
     if budget.get('architecture') is not None:
         payload['architecture_config'] = budget['architecture']
     if getattr(args, 'gdn_compile_workers', None):
         payload['gdn_compile_workers'] = args.gdn_compile_workers
-    if policy:
-        payload['linear_ce'] = policy
     width = getattr(args, 'loop_layers', None)
     if width is None and (budget.get('architecture') or {}).get('architecture') == 'dualloop':
         width = len(budget['architecture']['layers'])
@@ -65,6 +39,39 @@ def worker_payload(args, layout, budget, spec, *, microbatches, startup_timeout,
             config['num_hidden_layers'], config.get('model_type'), width or 8,
             architecture.get('layers') if architecture.get('architecture') == 'dualloop' else None)
         payload['ple_groups'] = budget.get('ple_groups') or ple_config.groups(args.ple_groups or default)
+    return payload
+
+
+def worker_payload(args, layout, budget, spec, *, microbatches, startup_timeout, measurement_timeout,
+                   snapshot_path, reuse_snapshot):
+    policy = layout.linear_ce or budget.get('linear_ce')
+    indices = tuple(g.index for g in layout.cards)
+    payload = dict(stage=args.stage, model=args.model, config=budget['config'], parameters=budget['parameters'],
+                   optimizer=args.optimizer, max_length=args.max_length,
+                   batch_size=args.batch_size, mode=layout.mode, mixed_precision=layout.mixed_precision,
+                   tf32=layout.tf32, mp_pipeline=layout.mp_pipeline, microbatches=microbatches,
+                   startup_timeout=startup_timeout,
+                   measurement_timeout=measurement_timeout)
+    if layout.mode == 'fsdp2':
+        payload['fsdp_policy'] = layout.fsdp_policy
+        if layout.fsdp_prefetch_depth:
+            payload['fsdp_prefetch_depth'] = layout.fsdp_prefetch_depth
+    if layout.mode == 'split':
+        payload.update(mp_size=len(indices), mp_cuts=layout.cuts or None)
+    payload['startup_peak'] = True
+    payload['activation_checkpointing'] = layout.activation_checkpointing
+    payload['fused_ops'] = 'liger' if getattr(args, 'fused_ops', None) == 'liger' else 'torch'
+    if getattr(args, 'float8', None) not in (None, 'off'):
+        payload['float8'] = args.float8
+    if layout.mode in ('ddp', 'cp') and getattr(args, 'ddp_batched_grad_copy', False):
+        payload['ddp_batched_grad_copy'] = True
+    payload['activation_offload_mib'] = getattr(args, 'activation_offload_mib', 1024)
+    payload['h2d_prefetch'] = 'on' if getattr(args, 'h2d_prefetch', None) == 'on' else 'off'
+    if snapshot_path:
+        payload.update(snapshot_path=snapshot_path, reuse_snapshot=reuse_snapshot)
+    if policy:
+        payload['linear_ce'] = policy
+    payload.update(model_options(args, budget))
     payload.update(workload=spec, revision=getattr(args, '_trial_revision', None),
                    varlen_attention=getattr(args, 'varlen_attention', None),
                    varlen_gdn=getattr(args, 'varlen_gdn', None),

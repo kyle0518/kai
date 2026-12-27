@@ -597,6 +597,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         phase('Setting up the optimizer and GPU layout')
         args.mtp = bool(payload.get('mtp_depth'))
         mp_pipeline.configure(model, args, hw)
+        if payload.get('verify_combo'):
+            from .verify_combo import audit_worker
+            audit_worker(payload, model, hw)
         parallel = None
         if group:
             if is_fsdp:

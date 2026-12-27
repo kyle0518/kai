@@ -9,6 +9,8 @@
 
 預設總預算五分鐘，含程序啟動、編譯與暖機。可加 `--budget-seconds N` 或 `--json FILE`。用 `--focus ce` 測單卡與 DDP 的一般及分塊 CE，`--focus long-ce` 測單卡一條完整合成序列（預設 2048），`--focus packing` 測單卡分組與原生核心。各組比較相同工作量的訓練更新，並核對首步 loss 與梯度。詳見[限時消融實驗](../guides/verify.zh-TW.md)。
 
+用 `./kai verify cpt --focus combo --optimizer mix --repeats 3` 做[整套設定逐項消融](../guides/verify.zh-TW.md#整套設定逐項消融)。預設單卡、chunked CE、隔層重算，可沿用訓練旗標指定架構與分卡。需要只測部分項目時，加上 `--ablate checkpoint ce`。速度與顯存欄的正數都代表啟用該項有利。
+
 用 `./kai verify cpt --focus lastkv --lastkv-chunk-size 256` 分別比較 [LastKV](architecture-lab.zh-TW.md#lastkv) 的訓練速度、峰值顯存和評估時的 KV 用量。兩種架構各自檢查梯度，允許 loss 不同。
 
 執行 `./kai verify --focus gdn` 可用兩個獨立程序診斷原生 GDN 啟動、Triton 調校與快取，無須建立訓練權重。 用 `--focus packed-gdn` 直接比較分段與原生變長 GDN 訓練，並查看逐層檢查與調校進度。

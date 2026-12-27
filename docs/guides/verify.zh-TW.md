@@ -8,6 +8,42 @@
 
 預設為 CPT、Qwen3.5-0.8B、Adafactor、最長 512、每次更新 4 個混合長度樣本。自動模式會在所選卡都支援時用 BF16，其他情況用 FP32。關閉 TF32。有兩張以上可容納完整副本的 GPU 時會比較單卡與雙卡 DDP。用 `--parallelism single` 限制為單卡，用 `--nproc N` 指定 DDP 卡數並設定 `--examples` 至少為卡數的兩倍。
 
+## 整套設定逐項消融
+
+`--focus combo` 量測各項最佳化放在一起時的實際貢獻。先跑 `combined`，再每次只換回一項基準設定。至少開兩項時，最後再測一次全部改回基準的 `all-off`。預設單卡、每個微批一筆、四筆等長合成樣本、chunked CE、隔層重算，關閉編譯。下列命令各自有 300 秒預算。
+
+```bash
+./kai verify cpt --focus combo --optimizer mix --max-length 512 --repeats 3
+./kai verify cpt --focus combo --optimizer mix --loop --loop-lora --max-length 512 --repeats 3
+```
+
+要重現 Plan 選出的執行方式，帶入相同的模型、架構、精度、CE、重算、分卡和批次參數。下例沿用某次雙卡 Plan 的第 6 層切點，其他模型應代入自己的切點。用 `--examples` 指定一次更新的全域樣本數。以四筆短測時，流水線填充比例可能和正式十六筆更新不同。
+
+```bash
+./kai verify cpt --focus combo --model Qwen/Qwen3.5-0.8B --optimizer mix \
+  --parallelism mp-pipeline --mp-size 2 --mp-cuts 6 --batch-size 1 --examples 4 \
+  --loss-backend standard --activation-checkpointing alternate --max-length 1024 \
+  --repeats 3 --budget-seconds 300
+```
+
+| 功能 | 啟用範例 | 移除後的對照 |
+|---|---|---|
+| `ce` | `--loss-backend streamed`，也可用 chunked、fused、cut | standard CE |
+| `checkpoint` | `--activation-checkpointing alternate`、mixer、mlp、off 或 offload | full 全層重算 |
+| `compile` | `--compile mlp` 或 block | eager |
+| `packing` | `--packing bfd --token-budget 640` | 相同分組，改回補齊。變長核心固定使用 segmented |
+| `h2d` | `--h2d-prefetch on` | 關閉 GPU 輸入預取 |
+| `attention`、`fused-ops` | `--attention-backend flash_attention_2 --fused-ops liger` | 分別換回 SDPA、PyTorch |
+| `pipeline` | `--parallelism mp-pipeline` | 固定 GPU 與切點，改跑串行 MP |
+| `grad-copy` | `--parallelism ddp --ddp-batched-grad-copy` | 一般 DDP |
+| `fsdp-keep`、`fsdp-accumulate`、`fsdp-prefetch` | `--parallelism fsdp2 --fsdp-policy keep-accumulate --fsdp-prefetch-depth 2` | 分別停用權重保留、延後同步、顯式預取 |
+
+時間有限可加 `--ablate checkpoint ce`，按列出的順序只測這兩個移除項，略過額外的整體基準。啟用編譯時另報暖機和估計回本更新數。使用 `--data DIR` 會抽樣實際長度和監督量。權重及 token 仍為合成資料。
+
+- `Speed` 是整套吞吐量除以移除該項的吞吐量後減一。`Peak saved` 是啟用該項節省的最大單卡峰值顯存比例。兩欄正數都表示有利。`overall` 是整套相對全部基準，單項效果不能相加。
+- `Coverage` 列出有效對照數。超時、OOM 與跳過皆無速度結論。數值不符會判定失敗。時間足夠時，針對一組明顯差異反序複測，兩次都加速標為 `CONFIRMED`，兩次都降速標為 `HARMFUL`。
+- `Architecture` 顯示固定的模型架構。預設 Dense，可選 `--loop --loop-lora`、`--s0`、`--esc`、`--block-attnres`、`--gated-residual`、`--ple`、`--mtp`、`--lastkv-chunk-size N` 等訓練開關。架構在整組中保持不變。模型品質需另用訓練和評估確認。
+
 ## 驗證訓練執行方式
 
 ```bash
@@ -20,7 +56,7 @@
 
 `execution` 以單卡完整重算為基準，逐一測試隔層重算、只重算注意力或 GDN（`mixer`）、只重算前饋層（`mlp`）與關閉重算。CUDA 另測預取下一個微批和卸載到 CPU。
 
-`mp` 用相同的分層、初始權重和樣本比較串行與流水線。預設使用可切分的可見卡數，每張卡對應兩個樣本，每個微批兩個樣本。可沿用 Plan 的 `CUDA_VISIBLE_DEVICES`、`--mp-size` 和 `--mp-cuts`。顯存預檢按各卡分到的層計算。此測試使用 Dense 合成模型，無法替代正式模型的端到端驗收。
+`mp` 用相同的分層、初始權重和樣本比較串行與流水線。預設使用可切分的可見卡數，每張卡對應兩個樣本，每個微批兩個樣本。可沿用 Plan 的 `CUDA_VISIBLE_DEVICES`、`--mp-size` 和 `--mp-cuts`。顯存預檢按各卡分到的層計算。此測試預設使用 Dense 合成模型，亦可指定 Loop，仍須另做正式訓練的端到端驗收。
 
 `doctor` 負責環境與核心檢查，`verify` 做跨配置數值對照，`plan` 負責測速與顯存選型。換硬體、精度、套件版本或執行路徑後，重跑受影響的測試即可。
 
