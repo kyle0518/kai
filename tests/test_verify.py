@@ -8,7 +8,9 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
-from training import plan_benchmark, plan_training, verify, verify_weights
+from training import plan_benchmark, verify
+from training.benchmarking import weights as verify_weights
+from training.planning import hardware
 
 
 class VerifyTests(unittest.TestCase):
@@ -57,7 +59,7 @@ class VerifyTests(unittest.TestCase):
             return {**row, **(responses[index] if index < len(responses) else {})}
 
         with (patch.object(verify, 'perf_counter', side_effect=lambda: now[0]),
-              patch.object(plan_training, 'model_budget', return_value=(None, budget)),
+              patch.object(hardware, 'model_budget', return_value=(None, budget)),
               patch.object(plan_benchmark, 'worker_command', side_effect=worker),
               redirect_stdout(io.StringIO())):
             return verify.run(args, fake), calls
@@ -349,7 +351,8 @@ class GdnDiagnosticTests(unittest.TestCase):
     def test_probe_instruments_real_call_boundaries_and_restores_hooks(self):
         import sys
         import torch
-        from training import qwen, triton_warmup, verify_gdn
+        from training import qwen, triton_warmup
+        from training.benchmarking import gdn as verify_gdn
 
         class Tuner:
             def _bench(self):
@@ -398,7 +401,7 @@ class GdnDiagnosticTests(unittest.TestCase):
     def test_packed_trace_preserves_per_layer_checks_and_restores_hooks(self):
         import sys
         from kai_model import varlen_gdn
-        from training import verify_gdn
+        from training.benchmarking import gdn as verify_gdn
 
         class Tuner:
             def check_disk_cache(self, key, configs, bench_fn):

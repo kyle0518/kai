@@ -49,7 +49,7 @@ def test_kai_real_cpt_resume_and_eval(tmp_path):
 ])
 def test_kai_plan_command_and_verify_have_same_settings(monkeypatch, options, size):
     from .test_plan_training import card
-    from training import verify_combo
+    from training.verification import recipe
     from training.planning import hardware
 
     monkeypatch.setattr(plan_training, 'detect', lambda *_: ([card(0, 48)], 1, False, []))
@@ -63,7 +63,7 @@ def test_kai_plan_command_and_verify_have_same_settings(monkeypatch, options, si
 
     def check(args, _torch):
         config = dict(num_hidden_layers=24, model_type='qwen3_5_text')
-        actual = verify_combo.model_options(args, config)
+        actual = recipe.model_options(args, config)
         assert actual['architecture_config'] == hardware.architecture_for(args, 24)
         check_settings(actual['architecture_config'], size)
         assert actual['ple_groups'] and actual['mtp_depth'] == 2

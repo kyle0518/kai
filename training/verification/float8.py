@@ -1,8 +1,8 @@
 """Compare measured FP8 and BF16 training costs and first-update numerical drift."""
 import math
 
-from .float8_training import RECIPES
-from .planning.timing import compare_speed
+from ..float8_training import RECIPES
+from ..planning.timing import compare_speed
 
 
 def _finite(value):

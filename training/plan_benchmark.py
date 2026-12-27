@@ -489,7 +489,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         # The real trainer's FP32 master layout, checkpointing and GDN routing are
         # used below; only the weights and inputs are synthetic.
         if payload.get('verify') or payload.get('snapshot_path'):
-            from .verify_weights import initialize
+            from .benchmarking.weights import initialize
             loading = perf_counter()
             model, checks['snapshot_status'] = initialize(
                 torch, lambda: random_model(config, dtype, attention_backend), payload, phase, rank=rank)
@@ -536,7 +536,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         device, _, hw = train.configure_device(target, local_rank=group.local if group else None)
         dtype = precision.runtime(torch, args, device, hw, group=group)
         if payload.get('gdn_diagnostic'):
-            from .verify_gdn import diagnose
+            from .benchmarking.gdn import diagnose
             result = diagnose(torch, args, dtype, config, phase, payload.get('probe_seconds'))
             print(MARKER + json.dumps(result), flush=True)
             return
@@ -590,7 +590,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 from .triton_warmup import parallel_autotune
                 phase('Probing packed Gated DeltaNet forward/backward (may compile Triton)')
                 if payload.get('trace_packed_gdn'):
-                    from .verify_gdn import packed_trace
+                    from .benchmarking.gdn import packed_trace
                     probes.enter_context(packed_trace(phase, checks))
                 probes.enter_context(parallel_autotune(args.gdn_compile_workers))
             else:
@@ -608,7 +608,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         args.mtp = bool(payload.get('mtp_depth'))
         mp_pipeline.configure(model, args, hw)
         if payload.get('verify_combo'):
-            from .verify_combo import audit_worker
+            from .benchmarking.checks import audit_worker
             audit_worker(payload, model, hw)
         parallel = None
         if group:
@@ -671,10 +671,10 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             depth = (mtp_config.depth_at(payload.get('seed', 42), step, payload.get('mtp_min_depth', high), high)
                      if high else None)
             if not step and payload.get('verify_lastkv_gates'):
-                from .verify_lastkv import HistoryGradients
+                from .benchmarking.lastkv import HistoryGradients
                 history = HistoryGradients(model)
             if not step and payload.get('verify') and not rank:
-                from .verify_warmup import progress
+                from .benchmarking.warmup import progress
                 warmup = progress(phase, payload, hw)
             else:
                 warmup = nullcontext()
@@ -684,14 +684,14 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                                               parallel=parallel, mtp_depth=depth)
             except torch.cuda.OutOfMemoryError as error:
                 if step >= WARMUP and 'post_warmup_allocated_bytes' in checks:
-                    from .verify_fit import oom_note
+                    from .benchmarking.checks import oom_note
                     error._kai_trial_memory = oom_note(config, checks, step - WARMUP + 1, depth)
                 raise
             if not step and payload.get('verify'):
                 phase('Warmup | sampling gradients', completed=0)
-                from .verify import sample_gradients
+                from .benchmarking.checks import sample_gradients
                 if is_fsdp:
-                    from .verify_fsdp import collect_gradients
+                    from .benchmarking.checks import collect_gradients
                     gradients = collect_gradients(sample_gradients(model, allow_empty=True), group, device)
                 else:
                     gradients = sample_gradients(model)
@@ -699,7 +699,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 if payload.get('verify_lastkv_gates'):
                     checks['history_grad_norms'] = history.finish()
                 if payload.get('verify_lastkv_gates') or payload.get('verify_lastkv_blend'):
-                    from .verify_lastkv import gate_gradients
+                    from .benchmarking.lastkv import gate_gradients
                     checks.update(gate_gradients(model))
             if group:
                 if device.type == 'cuda':
@@ -734,7 +734,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 import resource
                 checks['worker_peak_rss_bytes'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
             if length := payload.get('eval_cache_tokens'):
-                from .verify_lastkv import measure_cache
+                from .benchmarking.lastkv import measure_cache
 
                 # Freeze training timings and peaks before the evaluation pass.
                 phase('Measuring persistent evaluation KV', completed=WARMUP + samples)

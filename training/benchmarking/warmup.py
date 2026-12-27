@@ -41,7 +41,7 @@ class _Progress:
 @contextmanager
 def progress(phase, payload, hw):
     """Observe the trainer's existing spans without hooks, synchronizations or timing a profiler."""
-    from . import update_stream
+    from .. import update_stream
 
     observer = _Progress(phase, payload, hw)
     if payload.get('mp_pipeline'):

@@ -4,7 +4,9 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from training import distributed, fsdp2, plan_benchmark, plan_training, verify, verify_fsdp, verify_weights
+from training import distributed, fsdp2, plan_benchmark, verify
+from training.benchmarking import checks, weights as verify_weights
+from training.planning import hardware
 
 
 def test_policy_is_inherited_and_cannot_silently_change():
@@ -64,15 +66,15 @@ def test_shard_samples_are_gathered_in_rank_order_even_with_empty_shard(monkeypa
         out.copy_(torch.tensor([1., 2., 0., 0., 9., 0.]))
 
     monkeypatch.setattr(torch.distributed, 'all_gather_into_tensor', gather)
-    assert verify_fsdp.collect_gradients([9.], group, 'cpu') == [1., 2., 9.]
+    assert checks.collect_gradients([9.], group, 'cpu') == [1., 2., 9.]
     group.numbers = lambda n, device: [0, 0, 0]
     with pytest.raises(RuntimeError, match='Missing gradients'):
-        verify_fsdp.collect_gradients([], group, 'cpu')
+        checks.collect_gradients([], group, 'cpu')
 
 
 def test_fsdp_verification_uses_same_shards_and_rechecks_fastest(monkeypatch):
     budget = dict(shapes=[(16, 16)], config=dict(max_position_embeddings=128))
-    monkeypatch.setattr(plan_training, 'model_budget', lambda *_: ('rev', budget))
+    monkeypatch.setattr(hardware, 'model_budget', lambda *_: ('rev', budget))
     monkeypatch.setattr(verify_weights, 'snapshot', lambda: nullcontext(None))
     fake = NS(cuda=NS(device_count=lambda: 3, mem_get_info=lambda i: ((4, 9, 7)[i] << 30, 10 << 30),
                       device=nullcontext, get_device_capability=lambda: (8, 0),

@@ -1,0 +1,249 @@
+"""Parse and validate the Verify command without importing PyTorch."""
+import argparse
+from pathlib import Path
+
+from .. import activations, fsdp2, kernels
+from ..arguments import CONTEXT_MODES
+from .recipe import FEATURES, GROUP_FOCUS, MP, SINGLE_SEQUENCE, layout, modified_backbone
+
+
+def add_options(parser):
+    from kai_model import loss_config
+
+    group = parser.add_argument_group('combined ablation (--focus combo)')
+    loss_config.add_options(group)
+    group.add_argument('--activation-checkpointing',
+                       choices=('full', 'alternate', *activations.SELECTIVE, 'off', 'offload'),
+                       help='compare against full recomputation (default alternate)')
+    group.add_argument('--batch-size', type=int, help='fixed examples per microbatch per rank (default 1)')
+    group.add_argument('--packing', choices=('off', 'bfd'), help='compare padding-free against the same padded groups')
+    group.add_argument('--h2d-prefetch', choices=('off', 'on'))
+    group.add_argument('--attention-backend', choices=('sdpa', *kernels.FLASH))
+    group.add_argument('--fused-ops', choices=('torch', 'liger'))
+    group.add_argument('--ddp-batched-grad-copy', action='store_true', default=None)
+    group.add_argument('--fsdp-policy', choices=fsdp2.POLICIES)
+    group.add_argument('--fsdp-prefetch-depth', type=int, choices=(0, 1, 2))
+    group.add_argument('--ablate', nargs='+', choices=FEATURES,
+                       help='only measure these removals, in order (default all active, plus overall gain)')
+
+
+def check_combination(parser, args):
+    from kai_model import loss_config
+    from .. import execution
+
+    if args.focus != 'combo':
+        if args.parallelism in (*MP, 'fsdp2') or any(getattr(args, name) is not None for name in (
+                'loss_backend', 'logit_chunk_size', 'activation_checkpointing', 'batch_size', 'packing',
+                'h2d_prefetch', 'attention_backend', 'fused_ops', 'ddp_batched_grad_copy', 'fsdp_policy',
+                'fsdp_prefetch_depth', 'ablate')):
+            parser.error('Combined recipe options require --focus combo')
+        return
+
+    args._combo_auto = args.parallelism == 'auto'
+    if args._combo_auto:
+        args.parallelism = 'single'
+    if args.parallelism in MP and args.device != 'cuda':
+        parser.error('MP requires CUDA')
+    if args.nproc is not None and args.parallelism not in ('ddp', 'fsdp2'):
+        parser.error('--nproc needs --parallelism ddp or fsdp2 in combo mode')
+    if args.parallelism == 'fsdp2' and args.mixed_precision == 'fp16':
+        parser.error('FSDP2 requires FP32 or BF16')
+    if args.packing == 'bfd' and (args.batch_size is not None or args.parallelism == 'mp-pipeline'):
+        parser.error('--packing bfd fixes the groups and conflicts with --batch-size and mp-pipeline')
+    if args.token_budget is not None and args.packing != 'bfd':
+        parser.error('Use --packing bfd with --token-budget in combo mode')
+    if args.batch_size is not None and args.batch_size < 1:
+        parser.error('--batch-size must be positive')
+    specified = [key for key in ('fused', 'streamed', 'cut') if getattr(args, key)]
+    if len(specified) > 1 or specified and args.loss_backend:
+        parser.error('Choose exactly one CE backend for the combined recipe')
+    args.loss_backend = specified[0] if specified else args.loss_backend or 'chunked'
+    if args.logit_chunk_size is not None and args.chunk_size is not None:
+        parser.error('Choose one of --chunk-size or --logit-chunk-size')
+    if args.chunk_size is not None:
+        args.logit_chunk_size = str(args.chunk_size)
+    loss_config.check_args(parser, args)
+    args.chunk_size = args.logit_chunk_size if type(args.logit_chunk_size) is int else (128 if args.mtp else 256)
+    args.batch_size = args.batch_size or 1
+    args.activation_checkpointing = args.activation_checkpointing or 'alternate'
+    args.compile_mode = args.compile_mode or 'off'
+    args.attention_backend = args.attention_backend or 'sdpa'
+    args.fused_ops = args.fused_ops or 'torch'
+    args.h2d_prefetch = args.h2d_prefetch or 'off'
+    execution.check(parser, args)
+    if args.ablate and len(set(args.ablate)) != len(args.ablate):
+        parser.error('--ablate contains duplicate features')
+
+
+def add_model_options(parser):
+    from kai_model import architecture_config, mtp_config, ple_config
+    from .. import model_flags
+
+    group = parser.add_argument_group('fixed model architecture (same for every training arm)')
+    model_flags.add_loop_option(group)
+    model_flags.add_loop_layers_option(group)
+    architecture_config.add_residual_options(group)
+    ple_config.add_options(group)
+    mtp_config.add_options(group)
+
+
+def check_model(parser, args):
+    from kai_model import mtp_config, ple_config
+    from .. import model_flags
+
+    model_flags.check_loop_layers(parser, args)
+    mtp_config.check_args(parser, args)
+    if args.ple_groups is not None:
+        if not args.ple:
+            parser.error('--ple-groups requires --ple')
+        try:
+            args.ple_groups = ple_config.groups(args.ple_groups)
+        except ValueError as error:
+            parser.error(str(error))
+    if modified_backbone(args) and args.focus in ('gdn', 'float8', 'cp', 'cp-fsdp2'):
+        parser.error(f'--focus {args.focus} uses the original Dense backbone')
+    if ((args.focus == 'mp' or args.parallelism == 'mp-pipeline')
+            and (args.esc or args.block_attnres or args.ple or args.mtp)):
+        parser.error('MP pipeline cannot run ESC, Block AttnRes, PLE or MTP. Use --focus combo --parallelism mp.')
+
+
+def parse(argv, *, started, description):
+    from ..arguments import add_compile_workers, check_compile_workers
+    from .. import float8_training, optimizer_mix
+
+    p = argparse.ArgumentParser(prog='kai verify', description=description)
+    p.add_argument('stage', choices=['cpt', 'sft'], nargs='?', default='cpt')
+    p.add_argument('--model', default='Qwen/Qwen3.5-0.8B')
+    p.add_argument('--revision')
+    p.add_argument('--data', help='prepared KAI data directory for real length and supervision shapes')
+    p.add_argument('--device', choices=['cuda', 'cpu'], default='cuda')
+    p.add_argument('--parallelism', choices=['auto', 'single', 'ddp', 'fsdp2', *MP], default='auto',
+                   help='auto compares single and DDP, or fits one layout across all fixed combo arms')
+    from ..mp_layout import parse_cuts
+    p.add_argument('--nproc', type=int)
+    p.add_argument('--mp-size', type=int, help='number of visible stages for --focus mp')
+    p.add_argument('--mp-cuts', type=parse_cuts, help='decoder boundaries from Plan for --focus mp')
+    p.add_argument('--activation-offload-mib', type=int, default=1024)
+    p.add_argument('--mixed-precision', choices=['auto', 'off', 'bf16', 'fp16'], default='auto')
+    p.add_argument('--optimizer', choices=['adafactor', 'adamw', 'lion', 'muon', 'mix'], default='adafactor')
+    optimizer_mix.add_option(p)
+    float8_training.add_options(p)
+    p.add_argument('--compile', dest='compile_mode', choices=('off', 'block', 'mlp'), help='scope for compile (block) or combo (off)')
+    from ..model_flags import add_lastkv_option, check_lastkv
+    from .. import model_preset
+    model_preset.add_option(p)
+    add_lastkv_option(p)
+    add_options(p)
+    add_model_options(p)
+    p.add_argument('--focus', choices=('all', 'combo', 'mp', 'fsdp2', 'execution', 'compile', 'ce', 'long-ce', 'lastkv',
+                                       'packing', 'batching', 'gdn', 'packed-gdn', 'kernels', 'float8', 'ddp',
+                                       *CONTEXT_MODES), default='all',
+                   help='combo disables one optimization at a time, mp compares serial and pipelined MP, execution checks recomputation and transfers, '
+                        'lastkv compares training cost and checks blending gradients, kernels compares decoder kernels, '
+                        'cp and cp-fsdp2 split full sequences, ddp compares gradient copies, '
+                        'float8 measures speed and drift against BF16, long-ce uses one full sequence, '
+                        'fsdp2 compares communication policies, batching compares grouping policies, gdn diagnoses startup, packed-gdn compares GDN training')
+    p.add_argument('--max-length', type=int, help='default 512, 1024 with --kai, 2048 for long-ce, lastkv or cp-fsdp2')
+    p.add_argument('--examples', type=int, help='default 4, fixed at 1 for --focus long-ce or lastkv')
+    p.add_argument('--token-budget', type=int)
+    p.add_argument('--chunk-size', type=int, help='logit rows per CE chunk (default 256)')
+    p.add_argument('--fused', action='store_true')
+    p.add_argument('--streamed', action='store_true', help='compare PyTorch CE with gradients computed per tile')
+    p.add_argument('--cut', action='store_true', help='compare unfiltered Cut CE on CUDA BF16')
+    p.add_argument('--budget-seconds', type=int, default=300, help='total verification budget (default 300)')
+    p.add_argument('--timeout', type=int,
+                   help='explicit seconds per startup including warmup and per measurement. '
+                        'Default 120, adaptive CUDA warmup up to 240, GDN and compile 240')
+    add_compile_workers(p)
+    p.add_argument('--gdn-kernels', choices=('auto', 'off'), default='auto',
+                   help='use off to compare with PyTorch GDN without the local CUDA probe')
+    p.add_argument('--gdn-probe-seconds', type=int,
+                   help='CUDA GDN probe limit (15%% of budget up to 45s, no extra cap for GDN modes)')
+    p.add_argument('--repeats', type=int, default=5)
+    p.add_argument('--json', type=Path, metavar='FILE', help='also save measurements to a new JSON file')
+    args = p.parse_args(argv)
+    args.started = started
+    check_compile_workers(p, args)
+    optimizer_mix.check_args(p, args)
+    check_combination(p, args)
+    if args.focus != 'combo':
+        if args.compile_mode and (args.focus != 'compile' or args.compile_mode == 'off'):
+            p.error('--compile block or mlp requires --focus compile or combo')
+        args.compile_mode = args.compile_mode or 'block'
+        if args.chunk_size is None:
+            args.chunk_size = 256
+    gdn_focus = args.focus in ('gdn', 'packed-gdn')
+    args._auto_timeout = args.timeout is None
+    if args._auto_timeout:
+        compiling = args.focus == 'compile' or args.focus == 'combo' and args.compile_mode != 'off'
+        args.timeout = 240 if gdn_focus or compiling else 120
+    if gdn_focus and (args.device != 'cuda' or args.gdn_kernels == 'off'):
+        p.error(f'--focus {args.focus} needs CUDA and enabled GDN kernels')
+    if args.focus == 'gdn' and (args.data or args.token_budget is not None):
+        p.error('--focus gdn only probes kernels and does not run training updates')
+    long_ce = args.focus in SINGLE_SEQUENCE
+    if args.focus == 'float8':
+        if args.float8 == 'off':
+            p.error('Select a float8 recipe to compare with BF16')
+        args.float8 = args.float8 or 'tensorwise'
+        float8_training.check(p, args)
+        args.mixed_precision = 'bf16'
+    elif args.float8 is not None:
+        p.error('--float8 requires --focus float8')
+    if args.focus == 'kernels' and args.device != 'cuda':
+        p.error('--focus kernels requires CUDA')
+    if layout(args) == 'mp':
+        if args.focus == 'mp' and (args.device != 'cuda' or args.parallelism != 'auto' or args.token_budget is not None):
+            p.error('--focus mp requires CUDA with no --parallelism or token budget')
+        if args.mp_cuts:
+            if args.mp_size not in (None, len(args.mp_cuts) + 1):
+                p.error('--mp-size and --mp-cuts disagree')
+            args.mp_size = len(args.mp_cuts) + 1
+    elif args.mp_size is not None or args.mp_cuts:
+        p.error('MP options require --focus mp or a combo MP layout')
+    if args.focus in GROUP_FOCUS:
+        if args.parallelism != 'auto' or args.token_budget is not None:
+            p.error(f'--focus {args.focus} sets the parallel mode and requires a fixed batch')
+        if args.focus in ('fsdp2', 'cp-fsdp2') and args.mixed_precision == 'fp16':
+            p.error('FSDP2 supports BF16 or FP32')
+        if args.focus in CONTEXT_MODES and (args.stage != 'cpt' or args.data or args.examples is not None):
+            p.error(f'--focus {args.focus} uses synthetic fixed-length CPT only')
+    if args.activation_offload_mib < 1:
+        p.error('--activation-offload-mib must be positive')
+    if args.focus in ('mp', 'execution', 'compile', 'long-ce', 'lastkv', 'packing', 'batching', 'gdn', 'packed-gdn', 'kernels', 'float8'):
+        if args.parallelism == 'ddp' or args.nproc is not None:
+            p.error('DDP requires --focus all or --focus ce')
+        args.parallelism = 'single'
+    if long_ce and (args.data or args.examples not in (None, 1) or args.token_budget is not None):
+        p.error(f'--focus {args.focus} uses one synthetic sequence with --max-length')
+    if args.fused and args.focus not in ('ce', 'long-ce', 'all', 'combo'):
+        p.error('--fused requires a CE comparison')
+    if (args.streamed or args.cut) and args.focus not in ('ce', 'long-ce', 'all', 'combo'):
+        p.error('--streamed and --cut require --focus ce, long-ce or all')
+    args._auto_length = args.max_length is None
+    if args.max_length is None:
+        args.max_length = 2048 if long_ce or args.focus == 'cp-fsdp2' else 1024 if args.kai else 512
+    if args.focus == 'lastkv' and args.lastkv_chunk_size is None:
+        args.lastkv_chunk_size = model_preset.LASTKV_CHUNK_SIZE
+    if args.lastkv_chunk_size is not None and args.focus not in (
+            'lastkv', 'mp', 'fsdp2', 'execution', 'ce', 'long-ce', 'compile', 'combo', 'ddp',
+            'all', 'packing', 'batching', 'kernels'):
+        p.error('Use --focus lastkv to measure LastKV training cost')
+    check_lastkv(p, args)
+    check_model(p, args)
+    if args.focus == 'lastkv' and args.max_length - 1 <= 2 * args.lastkv_chunk_size:
+        p.error('LastKV comparison needs at least three chunks to exercise shared history. '
+                'Increase --max-length or decrease --lastkv-chunk-size')
+    if args.examples is None and args.focus not in ('combo', 'mp', *GROUP_FOCUS):
+        args.examples = 1 if long_ce else 4
+    if args.focus == 'cp':
+        args.examples = 1
+    min_examples = 1 if long_ce or args.focus == 'combo' else 2
+    if (args.budget_seconds < 1 or args.max_length < 4 or (args.examples is not None and args.examples < min_examples)
+            or args.repeats < 3 or args.timeout < 1
+            or args.gdn_probe_seconds is not None and args.gdn_probe_seconds < 1
+            or args.chunk_size < 1 or args.token_budget is not None and args.token_budget < 1):
+        p.error(f'Use length >= 4, examples >= {min_examples}, repeats >= 3 and positive budgets, chunk size and timeout')
+    if args.json and args.json.exists():
+        p.error('Choose a new JSON filename')
+    return p, args

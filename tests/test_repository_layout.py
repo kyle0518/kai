@@ -62,6 +62,10 @@ class RepositoryLayoutTests(unittest.TestCase):
             ('kai_model', ('training', 'sft_studio', 'evaluation')),
             ('training/engine', ('training.cli', 'training.train', 'training.plan_training', 'training.planning')),
             ('training/planning', ('training.cli', 'training.train', 'training.plan_training')),
+            ('training/verification', ('training.cli', 'training.train', 'training.plan_training',
+                                       'training.plan_benchmark', 'training.verify')),
+            ('training/benchmarking', ('training.cli', 'training.train', 'training.plan_training',
+                                       'training.plan_benchmark', 'training.verify', 'training.verification')),
         ]:
             for path in (ROOT / folder).rglob('*.py'):
                 for module in imports(path):

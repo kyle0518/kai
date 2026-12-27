@@ -1,0 +1,72 @@
+"""Inspect installed policies, warmup gradients and OOM evidence outside training timings."""
+
+
+def audit_worker(payload, model, hw):
+    """Check actual paths on every participating rank, outside the timed region."""
+    if (payload.get('architecture_config') or {}).get('lastkv_chunk_size') != getattr(
+            getattr(model, 'model', None), 'kai_lastkv_chunk_size', None):
+        raise RuntimeError('Combined trial did not install the selected LastKV architecture')
+    if getattr(model, '_kai_linear_ce', None) != payload['linear_ce']:
+        raise RuntimeError('Combined trial did not install the requested CE policy')
+    if hw.get('activation_checkpointing') != payload['activation_checkpointing']:
+        raise RuntimeError('Combined trial did not apply the requested activation policy')
+    if (payload['h2d_prefetch'] == 'on') != hasattr(model, '_kai_copy_stream'):
+        raise RuntimeError('Combined trial H2D prefetch differs from the requested recipe')
+    if bool(payload.get('mp_pipeline')) != bool(getattr(model, '_kai_mp_pipeline', None)):
+        raise RuntimeError('Combined trial MP pipeline differs from the requested recipe')
+    if payload.get('fsdp_policy') and payload['fsdp_policy'] != hw.get('fsdp_policy'):
+        raise RuntimeError('Combined trial FSDP communication policy differs from the request')
+    if (hw.get('compile') or {}).get('mode', 'off') != payload['compile_mode']:
+        raise RuntimeError('Combined trial compilation differs from the requested scope')
+
+
+def sample_gradients(model, *, allow_empty=False):
+    """Sample post-clipping gradients on warmup only. Report full pre-clip norm separately."""
+    import torch
+
+    pieces = {}
+    for param in model.parameters():
+        if param.grad is None or not param.numel():
+            continue
+        grad = param.grad.detach()
+        if hasattr(grad, 'to_local'):
+            grad = grad.to_local()
+        flat = grad.flatten()
+        if flat.numel():
+            sample = flat[::max(1, flat.numel() // 16)][:16].float()
+            pieces.setdefault(sample.device, []).append(sample)
+    if not pieces and allow_empty:
+        return []
+    if not pieces:
+        raise RuntimeError('Missing gradients after the verification update')
+    # Layer-split trials span devices. Copy once per device, outside timing.
+    return torch.cat([torch.cat(parts).cpu() for parts in pieces.values()]).tolist()
+
+
+def collect_gradients(local, group, device):
+    """Concatenate small per-shard samples in rank order, including uneven shards."""
+    import torch
+    import torch.distributed as dist
+
+    lengths = group.numbers(len(local), device)
+    width = max(lengths)
+    if not width:
+        raise RuntimeError('Missing gradients after the FSDP2 verification update')
+    piece = torch.zeros(width, device=device, dtype=torch.float32)
+    piece[:len(local)] = torch.as_tensor(local, device=device, dtype=piece.dtype)
+    output = torch.empty(group.size * width, device=device, dtype=piece.dtype)
+    dist.all_gather_into_tensor(output, piece)
+    parts = output.view(group.size, width).cpu()
+    return [value for part, n in zip(parts, lengths, strict=True) for value in part[:n].tolist()]
+
+
+def oom_note(config, checks, update, depth):
+    """Report only pre-collected values. Never issue collectives after an OOM."""
+    def gib(field):
+        return ', '.join(f'{x / 2**30:.2f}' for x in checks[field])
+
+    matrix = config.hidden_size * config.vocab_size * 4 / 2**20
+    return (f"Timed update {update} | MTP depth {depth or 'off'} | "
+            f"warmup peak [{gib('startup_peak_bytes')}] GiB | "
+            f"after warmup including gradients [{gib('post_warmup_allocated_bytes')}] GiB | "
+            f"one FP32 vocabulary matrix {matrix:.2f} MiB")

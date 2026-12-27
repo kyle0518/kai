@@ -5,65 +5,7 @@ import os
 import sys
 import threading
 from time import perf_counter, process_time
-from types import SimpleNamespace
 from unittest.mock import patch
-
-
-def run(args, torch):
-    from . import plan_benchmark, plan_training, qwen
-    from .verify import default_precision, setup_budget
-
-    deadline = args.started + args.budget_seconds
-    with setup_budget(deadline):
-        count = torch.cuda.device_count()
-        if not count:
-            raise ValueError('No CUDA GPUs visible. Run kai doctor on the GPU host.')
-        index = max(range(count), key=lambda i: torch.cuda.mem_get_info(i)[0])
-        visible = plan_training.selected_visibility((index,), count, os.environ.get('CUDA_VISIBLE_DEVICES'))
-        precision = args.mixed_precision
-        if precision == 'auto':
-            precision = default_precision(torch, [index])
-        revision = plan_training.model_revision(args.model, args.revision)
-        config = qwen.config_for_model(args.model, revision).to_dict()
-    print(f'KAI verify | GDN diagnostic | {args.model} | cuda:{index} {torch.cuda.get_device_name(index)} '
-          f'| {precision} | budget {args.budget_seconds}s | no training weights or fallback', flush=True)
-    report = dict(focus='gdn', model=args.model, revision=revision, precision=precision,
-                  cuda_indices=[index], budget_seconds=args.budget_seconds, runs=[])
-    payload = dict(verify=True, gdn_diagnostic=True, mode='single', device='cuda', end_by=deadline,
-                   model=args.model, revision=revision, config=config, stage=args.stage, architecture='dense',
-                   mixed_precision=precision, optimizer=args.optimizer, tf32=False, batch_size=1, max_length=64,
-                   require_gdn_kernels=True, gdn_compile_workers=args.gdn_compile_workers,
-                   probe_seconds=args.gdn_probe_seconds)
-    layout = SimpleNamespace(mode='single', cards=[index])
-    for name in ('initial', 'fresh-process'):
-        remaining = deadline - perf_counter()
-        if remaining < (10 if report['runs'] else 1):
-            print(f'{name} SKIP | insufficient budget', flush=True)
-            break
-        print(f'{name} | startup limit {min(remaining, args.timeout):.0f}s', flush=True)
-        events = []
-
-        def show(message, *, count=None):
-            events.append(message)
-            print(f'  {message}', flush=True)
-
-        started = perf_counter()
-        row = plan_benchmark.worker_command(layout, visible, payload=payload, timeout=args.timeout,
-                                            startup_timeout=args.timeout, show_progress=show)
-        row.update(name=name, elapsed_seconds=perf_counter()-started, events=events)
-        report['runs'].append(row)
-        if row['status'] != 'passed':
-            print(f"{name} {row['status'].upper()} | {row.get('error', '')}", flush=True)
-            if row.get('detail') and row['status'] != 'timeout':
-                print(row['detail'], flush=True)
-            break
-        print(f"{name} PASS | native forward/backward {row['probe_seconds']:.2f}s including imports "
-              f"| worker {row['elapsed_seconds']:.2f}s", flush=True)
-    report['ok'] = len(report['runs']) == 2 and all(r['status'] == 'passed' for r in report['runs'])
-    report['elapsed_seconds'] = perf_counter() - args.started
-    print(f"GDN diagnostic | {report['elapsed_seconds']:.1f}s | "
-          + ('both probes passed' if report['ok'] else 'incomplete'), flush=True)
-    return report
 
 
 def _stacks():
@@ -185,7 +127,7 @@ class Trace:
 
 
 def diagnose(torch, args, dtype, config, phase, limit):
-    from . import qwen, triton_warmup
+    from .. import qwen, triton_warmup
 
     trace = Trace(phase, limit)
     device = torch.device('cuda', 0)
@@ -229,7 +171,7 @@ def packed_trace(phase, checks):
     """Trace the actual per-layer packed probe, removing hooks before warmup."""
     from triton.runtime.autotuner import Autotuner
     from kai_model import varlen_gdn
-    from . import triton_warmup
+    from .. import triton_warmup
 
     trace = Trace(phase, None)
     probe = varlen_gdn.probe

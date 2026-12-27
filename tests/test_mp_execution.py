@@ -141,9 +141,10 @@ def test_plan_pins_measured_mp_cuts_without_verification(monkeypatch, tmp_path):
 
 
 def test_mp_verify_compares_same_stages(monkeypatch):
-    from training import verify_weights
+    from training.benchmarking import weights as verify_weights
+    from training.planning import hardware
     budget = dict(mp_costs=costs(), config=dict(max_position_embeddings=128))
-    monkeypatch.setattr(plan_training, 'model_budget', lambda *_: ('rev', budget))
+    monkeypatch.setattr(hardware, 'model_budget', lambda *_: ('rev', budget))
     monkeypatch.setattr(verify_weights, 'snapshot', lambda: nullcontext(None))
     fake = NS(cuda=NS(device_count=lambda: 3, mem_get_info=lambda i: (18, 20),
                       get_device_name=lambda _: 'test'), __version__='test', version=NS(cuda='test'))

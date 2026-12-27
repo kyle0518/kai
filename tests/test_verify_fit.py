@@ -97,7 +97,7 @@ def test_auto_keeps_the_bf16_device_it_sized(machine, monkeypatch):
 
 
 def test_auto_prefers_one_complete_pair_to_a_longer_unusable_test():
-    from training.verify_fit import Fit
+    from training.verification.fit import Fit
 
     def fit(length, combined, control):
         return Fit('single', (0,), length, (), {'combined': [combined], 'without-ce': [control]}, (100,))
@@ -107,7 +107,7 @@ def test_auto_prefers_one_complete_pair_to_a_longer_unusable_test():
 
 
 def test_oom_preserves_resident_and_startup_memory_without_more_collectives():
-    from training.verify_fit import oom_note
+    from training.benchmarking.checks import oom_note
 
     checks = dict(startup_peak_bytes=[13 * 2**30], post_warmup_allocated_bytes=[9 * 2**30])
     note = oom_note(NS(hidden_size=1024, vocab_size=248320), checks, 1, 1)

@@ -390,7 +390,7 @@ def test_lastkv_verification_requires_two_comparable_trials(hybrid, tmp_path, mo
 
 
 def test_verify_checks_differentiable_history(hybrid):
-    from training.verify_lastkv import HistoryGradients, gate_gradients
+    from training.benchmarking.lastkv import HistoryGradients, gate_gradients
 
     model = apply_architecture(load(hybrid), lastkv_chunk_size=3)
     model.activation_checkpointing_enable(activation_checkpointing_kwargs={'use_reentrant': False})
@@ -406,7 +406,7 @@ def test_verify_checks_differentiable_history(hybrid):
 @pytest.mark.parametrize('backend', ['sdpa', 'eager'])
 @torch.no_grad()
 def test_eval_kv_storage_generation_beams_and_reset(hybrid, backend):
-    from training.verify_lastkv import cache_bytes
+    from training.benchmarking.lastkv import cache_bytes
 
     base = load(hybrid, backend).eval()
     model = apply_architecture(deepcopy(base), lastkv_chunk_size=3)

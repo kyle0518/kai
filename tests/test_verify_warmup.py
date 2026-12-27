@@ -5,7 +5,8 @@ import subprocess
 
 import pytest
 
-from training import plan_benchmark, update_stream, verify_warmup
+from training import plan_benchmark, update_stream
+from training.benchmarking import warmup as verify_warmup
 
 
 def simulate(monkeypatch, *, limit, events, finish=999, deadline=300):

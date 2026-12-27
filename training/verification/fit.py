@@ -2,19 +2,8 @@
 from copy import copy
 from dataclasses import dataclass
 
-from . import kernels, mp_layout, plan_memory, precision, verify_combo
-
-
-def oom_note(config, checks, update, depth):
-    """Report only pre-collected values. Never issue collectives after an OOM."""
-    def gib(field):
-        return ', '.join(f'{x / 2**30:.2f}' for x in checks[field])
-
-    matrix = config.hidden_size * config.vocab_size * 4 / 2**20
-    return (f"Timed update {update} | MTP depth {depth or 'off'} | "
-            f"warmup peak [{gib('startup_peak_bytes')}] GiB | "
-            f"after warmup including gradients [{gib('post_warmup_allocated_bytes')}] GiB | "
-            f"one FP32 vocabulary matrix {matrix:.2f} MiB")
+from .. import kernels, mp_layout, plan_memory, precision
+from .recipe import MP, recipes
 
 
 @dataclass(frozen=True)
@@ -49,10 +38,10 @@ def _estimate(args, model, mode, devices, free, native, length):
     opts.parallelism, opts.max_length = mode, length
     mixed = ('bf16' if native else 'off') if opts.mixed_precision == 'auto' else opts.mixed_precision
     profile = (model.get('fp32_muon') or model) if not native else model
-    recipe, controls = verify_combo.recipes(opts, devices, model['config'], mixed)
+    recipe, controls = recipes(opts, devices, model['config'], mixed)
     arms = {'combined': recipe, **{('all-off' if name == 'overall' else 'without-' + name): arm
                                    for name, arm in controls.items()}}
-    split = mode in verify_combo.MP
+    split = mode in MP
     kind = 'split' if split else mode
     shape = model['shape']
     estimators = {
@@ -94,7 +83,7 @@ def _estimate(args, model, mode, devices, free, native, length):
         if mode == 'fsdp2':
             arm = arms[name]
             if depth := arm['fsdp_depth']:
-                from .fsdp2 import workspace_bytes
+                from ..fsdp2 import workspace_bytes
                 peaks = plan_memory.add_workspace(peaks, workspace_bytes(shape, depth, mixed))
             peaks = plan_memory.fsdp_peaks(peaks, arm['fsdp_policy'], model['parameters'], mixed)
         memory[name] = [p.required for p in peaks]
@@ -103,7 +92,7 @@ def _estimate(args, model, mode, devices, free, native, length):
 
 def _layouts(args, model, devices, nccl):
     if not args._combo_auto:
-        if args.parallelism in verify_combo.MP:
+        if args.parallelism in MP:
             width = args.mp_size or min(len(devices), len(model['mp_costs'].boundaries) - 1)
             if 2 <= width <= len(devices):
                 yield args.parallelism, tuple(range(width))
@@ -134,7 +123,7 @@ def choose(args, torch, count, model):
             native[i] = precision.capable(torch, i).bf16
         except RuntimeError:
             free.pop(i, None)
-    if not free or (args.parallelism in verify_combo.MP and len(free) != count):
+    if not free or (args.parallelism in MP and len(free) != count):
         return
     devices = tuple(sorted(free, key=lambda i: -free[i]))
     if args._combo_auto and (args.mixed_precision == 'bf16' or args.loss_backend == 'cut'
@@ -170,7 +159,7 @@ def apply(args, plan):
     args.parallelism = plan.mode
     args.max_length = plan.length
     args._combo_indices = plan.devices
-    if plan.mode in verify_combo.MP:
+    if plan.mode in MP:
         args.mp_size, args.mp_cuts = len(plan.devices), plan.cuts
     elif plan.mode == 'fsdp2':
         args.nproc = len(plan.devices)

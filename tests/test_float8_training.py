@@ -9,7 +9,8 @@ import torch
 from torch import nn
 
 from training import float8_training as fp8
-from training import optimizers, qwen, verify_float8
+from training import optimizers, qwen
+from training.verification import float8 as verify_float8
 
 
 def test_off_is_lazy_and_legacy_checkpoints_stay_off(monkeypatch):

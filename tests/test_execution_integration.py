@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 
 from training import benchmark_cache, data_cache_compat, execution, plan_training, update_stream, verify
+from training.planning import hardware
 from training.planning import workload as trial_workload
 
 
@@ -160,7 +161,7 @@ def test_budget_keeps_completed_rows_and_skips_late_launches():
               token_budget=None, repeats=5, chunk_size=16, optimizer='adafactor', fused=False, timeout=60)
     budget = dict(single=(5, 2), config=dict(max_position_embeddings=128))
     with (patch.object(verify, 'perf_counter', side_effect=lambda: now[0]),
-          patch.object(plan_training, 'model_budget', return_value=(None, budget)),
+          patch.object(hardware, 'model_budget', return_value=(None, budget)),
           patch('training.plan_benchmark.worker_command', side_effect=worker) as timed_run,
           redirect_stdout(io.StringIO())):
         report = verify.run(args, fake)
@@ -180,7 +181,7 @@ def test_ablation_confirms_only_when_the_reverse_pair_wins():
         cases = [timed([1.]*5), timed([.8]*5), timed([.8]*5), timed([.8]*5, varlen={}),
                  dict(status='fallback', error='no native'), timed([second]*5), timed([1.]*5)]
         with (patch.object(verify, 'perf_counter', return_value=0.),
-              patch.object(plan_training, 'model_budget', return_value=(None, budget)),
+              patch.object(hardware, 'model_budget', return_value=(None, budget)),
               patch('training.plan_benchmark.worker_command', side_effect=cases) as worker,
               redirect_stdout(io.StringIO())):
             report = verify.run(args, fake)

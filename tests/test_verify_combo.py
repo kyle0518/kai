@@ -6,7 +6,9 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
-from training import plan_benchmark, plan_training, qwen, verify, verify_combo, verify_weights
+from training import plan_benchmark, qwen, verify
+from training.benchmarking import checks, weights as verify_weights
+from training.planning import hardware
 from training.planning.display import architecture_label
 
 
@@ -15,7 +17,7 @@ def simulate(monkeypatch):
     clock = [0.]
     monkeypatch.setattr(verify, 'perf_counter', lambda: clock[0])
     monkeypatch.setattr(verify_weights, 'snapshot', lambda: nullcontext(None))
-    monkeypatch.setattr(plan_training, 'model_revision', lambda *args: 'rev')
+    monkeypatch.setattr(hardware, 'model_revision', lambda *args: 'rev')
     config = dict(num_hidden_layers=24, max_position_embeddings=4096, model_type='qwen3_5_text')
     monkeypatch.setattr(qwen, 'config_for_model', lambda *_: NS(to_dict=lambda: config))
 
@@ -156,7 +158,7 @@ def test_fixed_shards_and_independent_fsdp_knobs(simulate):
 def test_mp_pipeline_and_vram_gain_against_same_partition(simulate, monkeypatch):
     from .test_mp_execution import costs
     budget = dict(mp_costs=costs(), config=dict(num_hidden_layers=24, max_position_embeddings=128))
-    monkeypatch.setattr(plan_training, 'model_budget', lambda *_: ('rev', budget))
+    monkeypatch.setattr(hardware, 'model_budget', lambda *_: ('rev', budget))
     monkeypatch.setattr(torch.cuda, 'device_count', lambda: 2)
     monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda i: (18, 20))
     monkeypatch.setattr(torch.cuda, 'get_device_name', lambda i: 'mock')
@@ -197,13 +199,13 @@ def test_combined_worker_must_execute_the_selected_features():
     policy = dict(backend='chunked', chunk_size=32)
     payload = dict(linear_ce=policy, activation_checkpointing='mixer', h2d_prefetch='off', compile_mode='off')
     model = NS(_kai_linear_ce=policy)
-    verify_combo.audit_worker(payload, model, dict(activation_checkpointing='mixer'))
+    checks.audit_worker(payload, model, dict(activation_checkpointing='mixer'))
     with pytest.raises(RuntimeError, match='activation'):
-        verify_combo.audit_worker(payload, model, dict(activation_checkpointing='full'))
+        checks.audit_worker(payload, model, dict(activation_checkpointing='full'))
     with pytest.raises(RuntimeError, match='pipeline'):
-        verify_combo.audit_worker(dict(payload, mp_pipeline=True), model, dict(activation_checkpointing='mixer'))
+        checks.audit_worker(dict(payload, mp_pipeline=True), model, dict(activation_checkpointing='mixer'))
     with pytest.raises(RuntimeError, match='LastKV'):
-        verify_combo.audit_worker(dict(payload, architecture_config=dict(lastkv_chunk_size=8)), model, {})
+        checks.audit_worker(dict(payload, architecture_config=dict(lastkv_chunk_size=8)), model, {})
     model.model = NS(kai_lastkv_chunk_size=8)
-    verify_combo.audit_worker(dict(payload, architecture_config=dict(lastkv_chunk_size=8)),
+    checks.audit_worker(dict(payload, architecture_config=dict(lastkv_chunk_size=8)),
                               model, dict(activation_checkpointing='mixer'))

@@ -20,7 +20,7 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
     shared = (getattr(args, 'goal', None) == 'throughput' and not getattr(args, 'no_benchmark', False)
               and hasattr(args, 'data'))
     if selected is not None and (selected.batches or shared):
-        from ..verify_weights import snapshot
+        from ..benchmarking.weights import snapshot
         with snapshot() as path:
             return _compare(args, selected, candidates, budget, count, progress, path)
     return _compare(args, selected, candidates, budget, count, progress, None)
