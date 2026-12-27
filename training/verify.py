@@ -18,6 +18,13 @@ SINGLE_SEQUENCE = ('long-ce', 'lastkv', 'kernels', 'float8', 'cp')
 GROUP_FOCUS = ('fsdp2', 'ddp', *CONTEXT_MODES)
 
 
+def default_precision(torch, indices):
+    """Match Plan's native BF16 check on every participating GPU."""
+    from .precision import capable
+
+    return 'bf16' if all(capable(torch, index).bf16 for index in indices) else 'off'
+
+
 def sample_gradients(model, *, allow_empty=False):
     """Sample post-clipping gradients on warmup only. Report full pre-clip norm separately."""
     import torch
@@ -276,8 +283,7 @@ def _run(args, torch, snapshot_path):
     worlds = [1, len(indices)] if len(indices) > 1 and focus in ('all', 'ce') else [1]
     precision = args.mixed_precision
     if precision == 'auto':
-        precision = ('bf16' if not cpu and all(torch.cuda.get_device_capability(i)[0] >= 8
-                                                for i in indices) else 'off')
+        precision = 'off' if cpu else default_precision(torch, indices)
     if cpu and precision != 'off':
         raise ValueError('CPU verification requires FP32')
     budget = args.token_budget or args.max_length * 5 // 4

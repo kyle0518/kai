@@ -25,7 +25,7 @@ With `plan --goal throughput`, the default `--compile auto` tests compilation on
 
 ### Command roles and memory options
 
-- `doctor` checks devices, packages and kernel availability. Use `doctor --check-ce` to check CE numerics.
+- `doctor` checks each GPU and its kernels. `--mixed-precision auto` uses native BF16 where supported and FP32 elsewhere. Pass the same `--mixed-precision` as the planned run to check an explicit configuration.
 - `verify --focus execution` compares recomputation, prefetch and CPU offload. `verify --focus mp` compares serial and pipelined MP at identical cuts. Recheck affected paths after hardware, precision, kernel or code changes.
 - `plan` times training updates, checks per-device memory and estimates warmup payback. Runtime kernel probes and nonfinite guards remain active. Cross-configuration loss and sampled gradient comparisons belong to `verify`.
 - `train` defaults to `--activation-checkpointing full`. Use `alternate` for every other layer, `mixer` for attention or GDN only, `mlp` for feed-forward blocks only, `off` to disable decoder recomputation, or `offload` to save checkpoint inputs on CPU. `--activation-offload-mib` defaults to 1024 MiB of live offloaded data per process. `--h2d-prefetch on` stages the next microbatch on a CUDA stream. MP pipelines manage their own input transfers. Repeat these options on resume to retain them.
@@ -175,10 +175,11 @@ CPT, SFT, QAT and validation score the entire vocabulary. `standard` projects th
 
 Run `./kai verify cpt --focus long-ce --streamed --fused --cut` on a single long sequence. `streamed` uses PyTorch to compute first-order input and head gradients per tile for FP32 or BF16. It avoids rematerializing projections in backward and retains the full weight gradient. `cut` uses [Cut Cross-Entropy](https://github.com/apple-aiml-research/ml-cross-entropy) on compatible SM80+ CUDA GPUs with BF16, FP32 accumulation and gradient filtering disabled. Use `--focus kernels` to check decoder kernels separately. For opt-in FP8, `--focus float8` reports speed and drift relative to BF16. Check validation quality separately.
 
-Use Doctor to check the actual GPU before choosing a backend. `--check-ce` compares standard and chunked loss, hidden-state gradients and tied-head gradients against the same reference, and probes Liger when it is installed. Pass `--loss-backend fused` to make a Liger failure fatal; an optional installed kernel that fails is reported without rejecting native PyTorch CE.
+`doctor --check-ce` compares loss, hidden-state gradients and tied-head gradients. It lists the status of standard, chunked, streamed, fused and cut. Standard, chunked and the explicitly requested backend must pass. Other unavailable kernels are reported separately.
 
 ```sh
 ./kai doctor --check-ce
+./kai doctor --check-ce --loss-backend streamed --mixed-precision off
 ./kai doctor --check-ce --loss-backend fused
 ./kai plan cpt --goal throughput --compare-fused --json
 ```

@@ -1,5 +1,5 @@
 """Deadline and backend controls for the GPU verifier, using a simulated clock."""
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 import io
 import json
 import os
@@ -303,6 +303,13 @@ class GdnDiagnosticTests(unittest.TestCase):
         self.assertEqual(failure['last_stage'], 'backward')
         self.assertEqual(now[0], 5.)
 
+    def test_auto_precision_checks_native_bf16_on_the_selected_cards(self):
+        from training import precision
+        caps = [precision.Capabilities(bf16, True, True) for bf16 in (False, True, True)]
+        with patch.object(precision, 'capable', side_effect=lambda _, index: caps[index]):
+            self.assertEqual(verify.default_precision(None, [1, 2]), 'bf16')
+            self.assertEqual(verify.default_precision(None, [1, 0]), 'off')
+
     def test_gdn_cli_uses_fresh_workers_same_precision_and_never_retries_on_torch(self):
         import torch
         from training import qwen
@@ -312,7 +319,9 @@ class GdnDiagnosticTests(unittest.TestCase):
         for outcomes in ([passed.copy(), passed.copy()], [timeout]):
             with (patch.object(torch.cuda, 'device_count', return_value=1),
                   patch.object(torch.cuda, 'get_device_name', return_value='test'),
-                  patch.object(torch.cuda, 'get_device_capability', return_value=(7, 5)),
+                  patch.object(torch.cuda, 'device', side_effect=nullcontext),
+                  patch.object(torch.cuda, 'get_device_capability', return_value=(8, 0)),
+                  patch.object(torch.cuda, 'is_bf16_supported', return_value=False),
                   patch.object(torch.cuda, 'mem_get_info', return_value=(10, 20)),
                   patch.object(qwen, 'config_for_model', return_value=NS(to_dict=lambda: {})),
                   patch.object(plan_benchmark, 'worker_command', side_effect=outcomes) as worker,

@@ -483,6 +483,10 @@ class EntryTests(unittest.TestCase):
         self.assertIn('--gdn-compile-workers', help_text)
         self.assertIn('all available CPUs', ' '.join(help_text.split()))
         self.assertIn('--check-ce', help_text)
+        self.assertIn('--mixed-precision', help_text)
+        result = self.command('doctor', '--check-ce', '--loss-backend', 'streamed',
+                              '--mixed-precision', 'fp16', success=False)
+        self.assertIn('require BF16 or FP32', result.stderr)
         self.assertIn('--loss-backend', help_text)
         self.assertIn('--logit-chunk-size', help_text)
         result = self.command('doctor', '--gdn-compile-workers', '0', success=False)
@@ -499,6 +503,19 @@ class EntryTests(unittest.TestCase):
             with self.subTest(flags=flags):
                 result = self.command(*flags, '--gdn-compile-workers', '0', success=False)
                 self.assertIn('--gdn-compile-workers must be a positive integer', result.stderr)
+
+    def test_doctor_precision_tracks_native_support_and_explicit_selection(self):
+        from training import precision
+
+        torch = SimpleNamespace(float16='fp16', float32='fp32', bfloat16='bf16')
+        with patch.object(precision, 'capable', return_value=precision.Capabilities(False, True, False)):
+            self.assertEqual(runtime.probe_dtype(torch, 0, 'auto'), 'fp32')
+            self.assertEqual(runtime.probe_dtype(torch, 0, 'fp16'), 'fp16')
+            with self.assertRaisesRegex(ValueError, 'cuda:1.*bf16'):
+                runtime.probe_dtype(torch, 1, 'bf16')
+        with patch.object(precision, 'capable', return_value=precision.Capabilities(True, True, True)):
+            self.assertEqual(runtime.probe_dtype(torch, 0, 'auto'), 'bf16')
+            self.assertEqual(runtime.probe_dtype(torch, 0, 'off'), 'fp32')
 
     def test_doctor_flushes_current_stage_before_a_gpu_probe(self):
         from kai_model import ce
@@ -552,11 +569,12 @@ class EntryTests(unittest.TestCase):
         torch = SimpleNamespace(__version__='fixture', version=SimpleNamespace(cuda='13.0'),
                                 autograd=SimpleNamespace(set_multithreading_enabled=nullcontext),
                                 cuda=SimpleNamespace(is_available=lambda: True, device_count=lambda: 2,
-                                                     mem_get_info=memory, get_device_capability=lambda _: (7, 5),
+                                                     mem_get_info=memory, get_device_capability=lambda: (7, 5),
+                                                     device=nullcontext, is_bf16_supported=lambda **k: False,
                                                      get_device_name=lambda _: 'fixture GPU'),
                                 ones=lambda *a, **k: Tensor(), isfinite=lambda x: x,
                                 device=lambda kind, i: f'{kind}:{i}',
-                                float16='float16',
+                                float16='float16', float32='float32', bfloat16='bfloat16',
                                 nn=SimpleNamespace(functional=SimpleNamespace(scaled_dot_product_attention=sdpa)))
         stdout, stderr = io.StringIO(), Output()
         with (patch.dict(sys.modules, torch=torch), patch.dict(os.environ, WORLD_SIZE='1'),
@@ -600,10 +618,11 @@ class EntryTests(unittest.TestCase):
             runtime.doctor(['--check-ce'])
         self.assertEqual(ce_probe.call_count, 2)
         for index, call in enumerate(ce_probe.call_args_list):
-            self.assertEqual(call.args, (torch, f'cuda:{index}', 'float16'))
+            self.assertEqual(call.args, (torch, f'cuda:{index}', 'float32'))
             self.assertEqual(call.kwargs, dict(requested=None, chunk_size=256))
         self.assertIn('CE standard=ok; chunked=ok; fused=unavailable', stdout.getvalue())
         self.assertIn('CE checks passed', stdout.getvalue())
+        self.assertIn('probe dtype float32', stdout.getvalue())
         display = stderr.getvalue()
         self.assertRegex(display, r'2/2 GPUs\s+100% \| \[OK\] All GPU probes finished\.')
         self.assertRegex(display, r'2/2 packages\s+100% \| \[OK\] All pinned versions match\.')

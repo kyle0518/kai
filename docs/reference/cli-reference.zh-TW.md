@@ -25,7 +25,7 @@ CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`�
 
 ### 工具分工與記憶體設定
 
-- `doctor` 檢查裝置、套件與核心可用性，`doctor --check-ce` 可檢查 CE 的數值。
+- `doctor` 逐卡檢查裝置、套件與核心。`--mixed-precision auto` 在原生支援時選 BF16，否則選 FP32。檢查指定的訓練配置時，沿用 Plan 建議的 `--mixed-precision`。
 - `verify --focus execution` 比較重算、預取與 CPU 卸載，`verify --focus mp` 比較相同切點的串行與流水線 MP。變更硬體、精度、核心版本或程式路徑後，可針對該項重新驗證。
 - `plan` 實際執行訓練更新，量測吞吐、每卡顯存與暖機成本。保留訓練本身的非有限值防護和必要的核心探測。跨配置的 loss 與梯度抽樣對照由 `verify` 執行。
 - `train` 預設 `--activation-checkpointing full`。選 `alternate` 每隔一層重算，`mixer` 只重算注意力或 GDN，`mlp` 只重算前饋層，`off` 關閉解碼層重算，`offload` 將部分重算輸入移到 CPU。`--activation-offload-mib` 預設每個程序最多保留 1024 MiB 的有效卸載資料。`--h2d-prefetch on` 用獨立 CUDA stream 預先搬移下一個微批，MP 流水線自行處理輸入。續跑時要保留這些設定，請再傳入旗標。
@@ -176,10 +176,11 @@ CPT、SFT、QAT 和驗證都使用完整詞表。`standard` 一次投影整批�
 
 用 `./kai verify cpt --focus long-ce --streamed --fused --cut` 比較單條長序列。`streamed` 以 PyTorch 逐塊算好輸入與輸出頭的一階梯度，省去反向重算投影，但完整權重梯度仍占顯存。僅支援 BF16 或 FP32。`cut` 使用 [Cut Cross-Entropy](https://github.com/apple-aiml-research/ml-cross-entropy) 融合投影與 CE，要求相容的 CUDA SM80 以上與 BF16。關閉梯度過濾，採用 FP32 累加。可用 `--focus kernels` 獨立驗證解碼層核心。各項需求見[驗證指南](../guides/verify.zh-TW.md)。
 
-選擇後端前，可先用 Doctor 檢查實際 GPU。`--check-ce` 會以同一組參考值比較 standard 與 chunked 的 loss、hidden-state 梯度及 tied-head 梯度，並在安裝 Liger 時一併探測。若加上 `--loss-backend fused`，Liger 失敗會讓檢查失敗；未明確要求時，已安裝但不相容的選用核心只會回報狀態，不會否定原生 PyTorch CE。
+`doctor --check-ce` 比較 loss、隱藏狀態梯度與共享輸出頭梯度，並列出 standard、chunked、streamed、fused 和 cut 的狀態。standard、chunked 與明確指定的後端必須通過。其他核心如無法運行，會顯示原因。
 
 ```sh
 ./kai doctor --check-ce
+./kai doctor --check-ce --loss-backend streamed --mixed-precision off
 ./kai doctor --check-ce --loss-backend fused
 ./kai plan cpt --goal throughput --compare-fused --json
 ```
