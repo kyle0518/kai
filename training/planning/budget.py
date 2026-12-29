@@ -1,4 +1,5 @@
 """Optional total planning deadline; every worker retains its own watchdog."""
+from collections import Counter
 from math import inf, isfinite
 from statistics import median
 from time import perf_counter
@@ -18,10 +19,12 @@ class TrialBudget:
         self.success_times = []
         self.skipped = 0
         self.launched = 0
+        self.worker_phases = Counter()
 
-    def record(self, start, row):
+    def record(self, start, row, *, phase='other'):
         row['worker_seconds'] = max(0., perf_counter() - start)
         self.launched += 1
+        self.worker_phases[phase] += 1
         if row['status'] == 'passed':
             once = row.get('initialization_seconds', 0.) if row.get('snapshot_status') == 'saved' else 0.
             self.success_times.append(max(0., row['worker_seconds'] - once))
@@ -72,5 +75,5 @@ class TrialBudget:
 
     def summary(self):
         return dict(budget_seconds=self.seconds, elapsed_seconds=perf_counter() - self.started,
-                    workers_launched=self.launched,
+                    workers_launched=self.launched, workers_by_phase=dict(self.worker_phases),
                     skipped_for_budget=self.skipped, budget_limited=self.limited and bool(self.skipped or not self.remaining))

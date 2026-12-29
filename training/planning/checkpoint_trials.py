@@ -98,7 +98,7 @@ def compare(args, finalist, layout, clock, progress):
                     progress.update('Testing ' + ('background' if limit else 'synchronous') + ' periodic checkpoint')
                 started = perf_counter()
                 measured = plan_benchmark.worker_command(layout, finalist.visible, payload=payload)
-                clock.record(started, measured)
+                clock.record(started, measured, phase='checkpoint pair')
                 if measured['status'] == 'passed' and not enough_memory(layout, measured):
                     measured.update(status='insufficient_vram', error='Checkpoint probe exceeded GPU headroom')
                 results.append(dict(measured, staging_mib=limit))

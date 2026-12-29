@@ -141,7 +141,7 @@ class Finalist:
                     prefetch_depth=self.payload.get('prefetch_depth', 0),
                     fsdp_prefetch_depth=self.layout.fsdp_prefetch_depth, fsdp_policy=self.layout.fsdp_policy)
 
-    def measure(self, settings, clock, progress, deadline):
+    def measure(self, settings, clock, progress, deadline, *, phase='runtime tuning'):
         start = perf_counter()
         estimate = self.control['worker_seconds'] if self.control else clock.typical
         if not clock.can_start(deadline, estimate=estimate):
@@ -200,11 +200,11 @@ class Finalist:
         self.report['runs'].append(row)
         if row.get('snapshot_status') == 'saved':
             self.payload['reuse_snapshot'] = True
-        clock.record(start, row)
+        clock.record(start, row, phase=phase)
         return row
 
     def repeat(self, clock, progress, deadline):
-        repeat = self.measure(self.settings(), clock, progress, deadline)
+        repeat = self.measure(self.settings(), clock, progress, deadline, phase='matched rechecks')
         if repeat is None:
             return
         expected = self.payload['workload'] if self.full_update else self.row
@@ -253,21 +253,49 @@ class Finalist:
             for change in wave:
                 if change is not None:
                     settings = self.best_settings()
-                    if ('activation_checkpointing' in change and change['activation_checkpointing'] != 'off'
-                            and settings['activation_checkpointing'] == 'off'):
-                        from .dominance import measured_clear
-                        if (self.best or self.control) and measured_clear(self.configured(settings), self.best or self.control):
-                            # Standalone extra recomputation/host transfers
-                            # add work with no required memory benefit. Keep
-                            # every policy in the menu for joint memory rescue.
-                            self.report.setdefault('skipped', []).append(dict(
-                                dict(settings, **change),
-                                reason='measured no-recompute recipe has extra headroom; storage policy held for memory rescue'))
-                            continue
+                    reason = self.redundant_refinement(settings, change)
+                    if reason:
+                        self.report.setdefault('skipped', []).append(dict(dict(settings, **change), reason=reason))
+                        continue
                     yield dict(settings, **change)
         settings = self.best_settings()
         for scope in self.scopes:
             yield dict(settings, compile_mode=scope)
+
+    def redundant_refinement(self, settings, change):
+        """Defer repeated refinements only with relevant measured evidence."""
+        from .dominance import measured_clear
+
+        if change.get('activation_checkpointing') not in (None, 'off'):
+            # Even if no-recompute tied the base and was not selected, its
+            # successful robust-memory measurement is evidence that adding
+            # extra recompute or transfers is unnecessary for capacity.
+            candidates = [r for r in self.report['runs'] if r.get('activation_checkpointing') == 'off'
+                          and r['status'] == 'passed' and all(r.get(k) == v for k,v in settings.items()
+                          if k != 'activation_checkpointing')]
+            if settings['activation_checkpointing'] == 'off' and (self.best or self.control):
+                candidates.append(self.best or self.control)
+            if any(measured_clear(self.configured(dict(settings,activation_checkpointing='off')), r)
+                   for r in candidates):
+                return 'measured no-recompute recipe has extra headroom; storage policy held for memory rescue'
+        if change.get('prefetch_depth') == 2:
+            failed = [r for r in self.report['runs'] if r.get('prefetch_depth') == 1
+                      and all(r.get(k) == v for k,v in settings.items() if k != 'prefetch_depth')
+                      and (r['status'] in ('host_oom','oom') or
+                           r.get('error') == 'Worker did not exercise CPU prefetch')]
+            if failed:
+                return 'depth-one CPU prefetch could not exercise its path or fit memory; deeper queue deferred'
+        if change.get('fsdp_policy') == 'keep-accumulate':
+            # Keep and accumulate affect different communication phases.
+            # Try their combination if either has a gain or uncertain result;
+            # otherwise defer one extra full startup for the jointly costly arm.
+            controls = [r for r in self.report['runs'] if r.get('fsdp_policy') in ('keep','accumulate')
+                        and r['status'] == 'passed' and all(r.get(k) == v for k,v in settings.items()
+                        if k != 'fsdp_policy')]
+            if {r['fsdp_policy'] for r in controls} == {'keep','accumulate'} and all(
+                    r.get('comparison',{}).get('verdict') in ('SIMILAR','SLOWER') for r in controls):
+                return 'both communication changes measured no stable gain; combined policy deferred'
+        return None
 
     def best_settings(self):
         settings = self.settings()

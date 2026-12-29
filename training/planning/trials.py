@@ -69,11 +69,20 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
         profiles = shortlist.shortlisted
     sample = batch_search.TrialSample(args, matched, trial_units)
     calibration = gdn_fallback = None
-    first, later = batch_search.screen(sorted(profiles, key=lambda p: p.probe_only))
+    first_pass = first_comparison = None
+    if shortlist:
+        first, later = batch_search.screen(sorted(profiles, key=lambda p: p.probe_only))
+        shortlist.round('initial', first)
+        shortlist.hierarchy_pending.update(id(p) for p in later)
+        shortlist.deferred.update((id(p), 'held for capacity or measured refinement') for p in later)
+    else:
+        first, later = batch_search.interleave(profiles, batch_search.placement), []
     pending, profiles = deque(first), []
+    round_index = 0
     if progress and shortlist:
         progress.update(f'Estimated {len(estimates)} configurations, {len(shortlist.all)} fit, '
-                        f'{len(shortlist.shortlisted)} shortlisted, {len(first)} initial trials')
+                        f'{len(first)} initial controls across {len(set(map(batch_search.strategy, first)))} strategies; '
+                        f'{len(later)} held for capacity/refinement')
     # A supported kernel is not necessarily faster. Challenge automatic
     # native choices on the same layout, with the same CE and workload.
     challenged_recompute = False
@@ -82,7 +91,8 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     clock = TrialBudget(getattr(args, 'budget_seconds', None))
     reserved = None
     def screen(*, recovery=False, full=None):
-        nonlocal later, reserved, challenged_recompute, reuse_snapshot, calibration, gdn_fallback
+        nonlocal later, reserved, challenged_recompute, reuse_snapshot, calibration, gdn_fallback, round_index
+        nonlocal first_pass, first_comparison
         full_rows = None
         if full is not None:
             full_examples = full['examples']
@@ -105,9 +115,8 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                     if not clock.can_start(deadline):
                         reserved = reserve
             if reports and not clock.can_start(deadline):
-                clock.skipped += len(pending) + len(later)
+                clock.skipped += len(pending)
                 break
-            position = len(reports) + 1
             layout = pending.popleft()
             if shortlist:
                 shortlist.attempted.add(id(layout))
@@ -158,7 +167,16 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
             override = overrides.get(id(layout), {})
             if override:
                 name += ' segmented ' + '+'.join(k.removeprefix('varlen_') for k in override)
-            trial = f'{name} ({position}/{position + len(pending)}) | {clock.remaining_label()}'
+            phase = ('fallback/recheck' if recovery or shortlist and id(layout) in shortlist.used else
+                     ('initial', 'capacity', 'capacity', 'refinement')[round_index])
+            phase_kind = ('rescue' if phase == 'fallback/recheck' else phase)
+            if shortlist and not recovery and phase != 'fallback/recheck':
+                enrolled = shortlist.rounds.get(phase, set())
+                phase = (f'{phase} {len(enrolled & shortlist.attempted)}/{len(enrolled)}'
+                         if id(layout) in enrolled else 'additional matched challenger')
+                if id(layout) not in enrolled:
+                    phase_kind = 'additional challenger'
+            trial = f'{name} | {phase} | worker #{clock.launched + 1} | {clock.remaining_label()}'
 
             def show_trial(detail, *, count=None):
                 progress.update(f'{trial}: {detail}', count=count)
@@ -190,7 +208,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
             if (timing['status'] == 'passed' and (layout.probe_only or 'measured_peak_bytes' in timing)
                     and not enough_memory(layout, timing)):
                 timing.update(status='insufficient_vram', error='Measured peak leaves too little VRAM headroom.')
-            clock.record(start, timing)
+            clock.record(start, timing, phase=phase_kind)
             if progress is not None and progress.enabled:
                 status = timing['status']
                 summary = (f'{timing["tokens_per_second"]:,.0f} supervised tokens/s'
@@ -249,7 +267,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
             timing.setdefault('fsdp_cpu_offload', layout.fsdp_cpu_offload)
             if payload.get('float8') not in (None, 'off'):
                 timing.setdefault('float8_recipe', payload['float8'])
-            reports.append(dict(mode=layout.mode, mixed_precision=layout.mixed_precision, tf32=layout.tf32,
+            reports.append(dict(screening_round=phase_kind, mode=layout.mode, mixed_precision=layout.mixed_precision, tf32=layout.tf32,
                                 gpus=list(indices), mp_pipeline=layout.mp_pipeline, linear_ce=policy,
                                 mp_cuts=list(layout.cuts), activation_checkpointing=layout.activation_checkpointing,
                                 h2d_prefetch=payload['h2d_prefetch'], fsdp_policy=payload.get('fsdp_policy'),
@@ -264,19 +282,43 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                                 global_batch_size=(None if spec['token_budget'] else
                                                    options.batch_size * train_accumulation * layout.replicas),
                                 required_bytes=[p.required for p in layout.peaks], **timing))
+            # A calibration pilot or an unmatched workload cannot count as
+            # the first comparable result. These are observed launch/elapsed
+            # milestones, not a promise that the provisional leader wins.
+            if timing['status'] == 'passed' and not recovery:
+                current = reports[-1]
+                if first_pass is None:
+                    first_pass = dict(worker=clock.launched, elapsed_seconds=perf_counter()-clock.started,
+                                      mode=current['mode'], tokens_per_second=current['tokens_per_second'])
+                if first_comparison is None:
+                    fields = ('workload','trial_global_batch_size','trial_effective_tokens','trial_supervised_tokens')
+                    matched_controls = [r for r in reports[:-1] if r['status'] == 'passed'
+                                        and all(r[k] == current[k] for k in fields)]
+                    if matched_controls:
+                        leader = max([*matched_controls,current], key=lambda r:r['tokens_per_second'])
+                        first_comparison = dict(worker=clock.launched, elapsed_seconds=perf_counter()-clock.started,
+                                                mode=leader['mode'], tokens_per_second=leader['tokens_per_second'],
+                                                examples=current['trial_global_batch_size'])
             if full is not None and not full_match:
                 # Never let an unmatched short fallback outrank a measured full
                 # training update just because its screening tokens/s looks fast.
                 reports[-1]['screening_only'] = True
             if shortlist and not override:
+                shortlist.observe(layout, timing)
+                waiting = [p for p in pending if not shortlist.retry_redundant(p)]
+                pending.clear()
+                pending.extend(waiting)
                 if rescue := shortlist.rescue(layout, timing['status']):
                     pending.append(rescue)
                 restored = shortlist.restore(layout, timing, phase='recovery' if recovery else 'screen')
                 restored.extend(shortlist.restore_slow_replica(profiles, reports))
                 pending.extendleft(reversed(restored))
-            if not recovery and later and not pending:
-                pending.extend(shortlist.narrow(later, profiles, reports, sample.rows))
-                later = []
+            while shortlist and not recovery and not pending and round_index < 3:
+                round_index += 1
+                next_round = shortlist.narrow(later, profiles, reports, sample.rows, refine=round_index == 3, reopen=round_index == 2)
+                pending.extend(next_round)
+                admitted = {id(p) for p in next_round}
+                later = [p for p in later if id(p) not in admitted and id(p) not in shortlist.attempted]
             if shortlist and not recovery and not pending and not challenged_recompute:
                 pending.extend(shortlist.challenge_recompute(profiles, reports))
                 challenged_recompute = True
@@ -304,9 +346,14 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                 # Fresh/full recheck failure invalidates the evidence that
                 # justified deferral. Also admit a sharded/storage backup
                 # if a tried optional optimization exceeds the DDP memory.
-                for p, row in zip(original, reports, strict=True):
+                fresh_failures = {f['run_index'] for f in comparison.get('finalists', ())
+                                  if f.get('reason') == 'fresh eager control unavailable'}
+                for index, (p,row) in enumerate(zip(original,reports,strict=True)):
                     if row['status'] != 'passed':
                         recovered.extend(shortlist.restore(p, row, phase='fresh recheck'))
+                        if index in fresh_failures:
+                            shortlist.observe(p, row)
+                            recovered.extend(shortlist.hierarchy_rescue(p, row, sample.rows))
                     elif not row.get('screening_only'):
                         recovered.extend(shortlist.restore(p, row, phase='fresh recheck'))
                 recovered.extend(shortlist.restore_slow_replica(original, reports))
@@ -315,8 +362,15 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                            r.get('decision') == 'insufficient VRAM headroom'
                            for r in finalist.get('runs', ())) or any(
                                r.get('reason') == 'insufficient estimated VRAM' for r in finalist.get('skipped', ())):
+                        from . import dominance
+                        # An equivalent card assignment with the same or
+                        # smaller capacity cannot unlock an estimated variant
+                        # memory limit. Actual base failure still restores it.
                         recovered.extend(shortlist.restore(original[finalist['run_index']],
-                                                           dict(status='variant memory limit'), phase='finalist'))
+                                                           dict(status='variant memory limit'), phase='finalist',
+                                                           rules={dominance.CE_SPLIT, dominance.REPLICA,
+                                                                  dominance.CONTEXT, dominance.DDP_SERIAL,
+                                                                  dominance.SERIAL}))
                 return bool(recovered)
 
             winner, decision = tournament.run(args, profiles, comparison, recipes, clock, progress,
@@ -381,6 +435,10 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
         comparison['screening'] = [shortlist.explain(p) for p in estimates]
         comparison['search'] = dict(shortlist.report(), estimated=len(estimates), initial_trials=len(first),
                                     measured=len(reports), completed=sum(r['status'] == 'passed' for r in reports))
+    if first_pass is not None:
+        comparison['first_completed_trial'] = first_pass
+    if first_comparison is not None:
+        comparison['first_matched_comparison'] = first_comparison
     if calibration:
         comparison['calibration'] = calibration
     if gdn_fallback:

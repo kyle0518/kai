@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass, replace
 import random
 
 from kai_model import ce
-from .batch_search import placement
+from .batch_search import placement, strategy
 from . import dominance
 
 
@@ -102,6 +102,17 @@ class Shortlist:
         self.restored = {}
         self.checked_controls = {}
         self.attempted = set()
+        self.rescue_counts = Counter()
+        self.rounds = {}
+        self.hierarchy_pending = set()
+        self.hierarchy_rechecked = set()
+        self.capacity_unproven = set()
+        self.capacity_counts = Counter()
+        self.memory_failures = []
+        self.requested_ce = tuple(backend for flag,backend in
+                                  (('compare_fused','fused'), ('compare_streamed','streamed'),
+                                   ('compare_hybrid','fused-hybrid'))
+                                  if getattr(args,flag,False) is True)
         batch_work, stage_work = {}, {}
         groups = defaultdict(list)
         supervision = sum(rows[1]) / (sum(rows[0]) - len(rows[0])) if rows else 1.
@@ -248,34 +259,79 @@ class Shortlist:
             if id(p) not in keep:
                 self.intermediate.append(p)
                 self.reasons[id(p)] = 'intermediate batch with the same CE and storage options'
-    def narrow(self, later, profiles, reports, sample):
-        """Budget refinements against the calibrated workload, not the full update."""
-        from .batch_search import finalists
+    def observe(self, layout, row):
+        if row['status'] == 'oom':
+            self.memory_failures.append(layout)
 
-        count = len(sample[0])
-        # If a short pilot cannot fill the planned intermediate size,
-        # recover the largest smaller divisor that can actually be run.
-        smaller = {}
-        for p in self.intermediate:
-            key = self._batch_arm(p)
-            required = p.batches.size * p.replicas * (2 if p.mp_pipeline else 1)
-            if count >= required and (key not in smaller or smaller[key].batches.size < p.batches.size):
-                smaller[key] = p
-        for p in smaller.values():
-            if any(self._batch_arm(q) == self._batch_arm(p) and not q.batches.budget
-                   and q.batches.size >= p.batches.size
-                   and q.batches.size * q.replicas * (2 if q.mp_pipeline else 1) <= count for q in later):
-                continue
-            self.reasons.pop(id(p))
-            self.used.add(id(p))
-            later.append(p)
-        keep = finalists(later, profiles, reports, sample)
+    def retry_redundant(self, candidate):
+        from .batch_search import memory_retry_dominated
+        if id(candidate) in self.attempted:
+            return False
+        if any(memory_retry_dominated(p,candidate) for p in self.memory_failures):
+            self.deferred[id(candidate)] = 'same or larger memory path after an observed OOM'
+            self.hierarchy_pending.add(id(candidate))
+            return True
+        return False
+
+    def round(self, name, candidates):
+        self.rounds.setdefault(name, set()).update(id(p) for p in candidates)
+
+    def narrow(self, later, profiles, reports, sample, *, refine=False, reopen=False):
+        """Admit a bounded capacity round, then refinements of measured leaders."""
+        from . import batch_search
+
+        # A calibrated short sample may not hold the original largest
+        # divisor. Recover one fitting intermediate per exact execution arm.
+        if not refine and not reopen and sample:
+            count = len(sample[0])
+            smaller = {}
+            for p in self.intermediate:
+                key = self._batch_arm(p)
+                required = p.batches.size * p.replicas * (2 if p.mp_pipeline else 1)
+                if count >= required and (key not in smaller or smaller[key].batches.size < p.batches.size):
+                    smaller[key] = p
+            for p in smaller.values():
+                if id(p) in self.attempted or any(self._batch_arm(q) == self._batch_arm(p)
+                        and not q.batches.budget and q.batches.size >= p.batches.size
+                        and batch_search.sample_fits(q, sample) for q in later):
+                    continue
+                self.reasons.pop(id(p), None)
+                later.append(p)
+        options = [p for p in later if id(p) not in self.attempted and id(p) not in self.used
+                   and not self.retry_redundant(p)]
+        passed = {strategy(p) for p, row in zip(profiles, reports, strict=True) if row['status'] == 'passed'}
+        if reopen:
+            # A rescue that actually passed earns a bounded capacity turn.
+            # This extra wave does not refill the per-family candidate cap.
+            options = [p for p in options if strategy(p) in self.capacity_unproven & passed]
+        elif not refine:
+            self.capacity_unproven = {strategy(p) for p in options} - passed
+        keep = (batch_search.refinements(options, profiles, reports, sample, requested=self.requested_ce)
+                if refine else batch_search.finalists(options, profiles, reports, sample))
+        if reopen:
+            reserved = self.capacity_counts.copy()
+            admitted = []
+            for p in keep:
+                key = strategy(p)
+                if reserved[key] < batch_search.CAPACITY_PER_STRATEGY:
+                    admitted.append(p)
+                    reserved[key] += 1
+            keep = admitted
         ids = {id(p) for p in keep}
-        for p in later:
-            if id(p) not in ids:
-                self.deferred[id(p)] = ('sample too small to fill this batch'
-                    if not p.batches.budget and count < p.batches.size * p.replicas * (2 if p.mp_pipeline else 1)
-                    else 'limited gain after the initial trials')
+        self.round('refinement' if refine else 'capacity', keep)
+        if not refine:
+            self.capacity_counts.update(strategy(p) for p in keep)
+        for p in options:
+            key = id(p)
+            if key not in ids:
+                self.hierarchy_pending.add(key)
+                self.deferred[key] = ('sample too small to fill this batch'
+                    if not batch_search.sample_fits(p, sample) else
+                    'not promoted by measured leader refinement' if refine else
+                    'held for measured leader refinement')
+            else:
+                self.deferred.pop(key, None)
+                self.hierarchy_pending.discard(key)
         return keep
 
     def challenge_recompute(self, profiles, reports):
@@ -306,9 +362,8 @@ class Shortlist:
         candidate = self.reserves.pop(id(layout), None)
         if candidate is None:
             return None
-        self.reasons.pop(id(candidate), None)
-        self.used.add(id(candidate))
-        return candidate
+        admitted = self._bounded_rescues([candidate], 'allocation rescue')
+        return admitted[0] if admitted else None
 
     def restore(self, layout, row, *, phase='screen', rules=None):
         # Promote matched deferrals even when an unrelated recipe passed.
@@ -343,9 +398,7 @@ class Shortlist:
             self.checked_controls[id(layout)] = 'passed with verified VRAM safety margin'
         if tiles:
             selected.append(min(tiles, key=lambda p: max(m.required for m in p.peaks)))
-        for candidate in selected:
-            self._restore(candidate, phase + ': ' + why)
-        return selected
+        return self._bounded_rescues(selected, phase + ': ' + why)
 
     def restore_slow_replica(self, profiles, reports):
         # If a matched single-GPU control approaches/exceeds DDP, real
@@ -372,17 +425,50 @@ class Shortlist:
     def _restore(self, layout, why):
         key = id(layout)
         self.reasons.pop(key, None)
+        self.deferred.pop(key, None)
+        self.hierarchy_pending.discard(key)
         self.used.add(key)
         self.restored[key] = why
 
+    def _bounded_rescues(self, candidates, why):
+        from .batch_search import RESCUE_PER_STRATEGY, safe_candidate
+
+        groups = defaultdict(list)
+        for p in candidates:
+            if (id(p) not in self.used and id(p) not in self.attempted and not self.retry_redundant(p)
+                    and self.rescue_counts[strategy(p)] < RESCUE_PER_STRATEGY):
+                groups[strategy(p)].append(p)
+        result = []
+        for family, group in groups.items():
+            p = safe_candidate(group)
+            self.rescue_counts[family] += 1
+            self._restore(p, why)
+            result.append(p)
+        return result
+
+    def hierarchy_rescue(self, layout, row, sample):
+        """A fresh failure can reopen a matched but untested recipe once."""
+        from .batch_search import sample_fits
+        if row['status'] == 'passed' or id(layout) in self.hierarchy_rechecked:
+            return []
+        self.hierarchy_rechecked.add(id(layout))
+        candidates = [p for p in self.shortlisted if id(p) in self.hierarchy_pending
+                      and strategy(p) == strategy(layout) and p.batches == layout.batches
+                      and sample_fits(p, sample)]
+        return self._bounded_rescues(candidates, 'fresh recheck: bounded alternate recipe')
+
     def fallback(self, sample=None):
-        for layout in self.fallbacks:
-            if (sample and layout.batches and not layout.batches.budget
-                    and len(sample[0]) < layout.batches.size * layout.replicas * (2 if layout.mp_pipeline else 1)):
-                continue
-            if id(layout) not in self.used and id(layout) not in self.attempted:
-                self._restore(layout, 'no measured layout passed')
-                return layout
+        """Finite rescue waves if nothing passed; never walk every deferral."""
+        from .batch_search import RESCUE_PER_STRATEGY, safe_candidate, sample_fits
+        candidates = [p for p in [*self.fallbacks, *self.shortlisted]
+                      if (id(p) in self.dominated or id(p) in self.hierarchy_pending)
+                      and id(p) not in self.used and id(p) not in self.attempted
+                      and self.rescue_counts[strategy(p)] < RESCUE_PER_STRATEGY
+                      and sample_fits(p, sample) and not self.retry_redundant(p)]
+        if candidates:
+            count = min(self.rescue_counts[strategy(p)] for p in candidates)
+            p = safe_candidate([p for p in candidates if self.rescue_counts[strategy(p)] == count])
+            return self._bounded_rescues([p], 'no measured layout passed')[0]
 
     def explain(self, p):
         if p.spare < 0 and not getattr(p, 'probe_only', False):
@@ -404,6 +490,8 @@ class Shortlist:
                                 or 'backup restored but not measured')
         if id(p) in self.estimates:
             result['estimate'] = asdict(self.estimates[id(p)])
+        if id(p) in self.restored and id(p) not in self.dominated:
+            result['restored_because'] = self.restored[id(p)]
         if id(p) in self.dominated:
             control, why = self.dominated[id(p)]
             result['dominance'] = dict(reason=why, preferred_control=dominance.describe(control),
@@ -413,6 +501,8 @@ class Shortlist:
         return result
 
     def report(self):
+        from . import batch_search
+
         reasons = defaultdict(Counter)
         promoted = {key for key, trial in self.promoted.items() if id(trial) in self.attempted}
         pruned = {key: reason for key, reason in self.reasons.items() if key not in promoted}
@@ -423,10 +513,24 @@ class Shortlist:
                     rescued=len(self.used & self.attempted), lower_recompute=len(promoted),
                     pruned=dict(Counter(pruned.values())),
                     after_initial=dict(Counter(self.deferred.values())),
-                    dominance=dict(deferred=len(self.dominated), restored=len(self.restored),
-                                   restored_trials=len(self.restored.keys() & self.attempted),
+                    hierarchy=dict(strategies=len({strategy(p) for p in self.shortlisted}),
+                                   rounds={name: dict(planned=len(ids), attempted=len(ids & self.attempted))
+                                           for name, ids in self.rounds.items()},
+                                   deferred=len(self.hierarchy_pending - self.attempted),
+                                   rescue_strategies=len(self.rescue_counts),
+                                   rescues_admitted=sum(self.rescue_counts.values()),
+                                   rescues_measured=len(self.restored.keys() & self.attempted),
+                                   rescue_reasons=dict(Counter(self.restored.values())),
+                                   limits=dict(initial_per_strategy=batch_search.INITIAL_PER_STRATEGY,
+                                               capacity_per_strategy=batch_search.CAPACITY_PER_STRATEGY,
+                                               refinement_leaders=batch_search.REFINEMENT_LEADERS,
+                                               refinement_per_leader=batch_search.REFINEMENT_PER_LEADER,
+                                               refinement_per_runner=batch_search.REFINEMENT_PER_RUNNER,
+                                               rescue_per_strategy=batch_search.RESCUE_PER_STRATEGY)),
+                    dominance=dict(deferred=len(self.dominated), restored=len(self.restored.keys() & self.dominated.keys()),
+                                   restored_trials=len(self.restored.keys() & self.attempted & self.dominated.keys()),
                                    remaining=sum(k not in self.restored for k in self.dominated),
                                    reasons=dict(Counter(why for _, why in self.dominated.values())),
-                                   restored_because=dict(Counter(self.restored.values()))),
+                                   restored_because=dict(Counter(v for k, v in self.restored.items() if k in self.dominated))),
                     excluded=[dict(mode=k[0], mp_pipeline=k[1], reasons=dict(v))
                               for k, v in reasons.items()])

@@ -2,7 +2,7 @@
 from time import perf_counter
 
 from .. import plan_search
-from .batch_search import placement
+from .batch_search import placement, strategy
 from .compile_trials import Finalist
 from .full_update import FullUpdate
 from .timing import compare_speed
@@ -19,7 +19,9 @@ def _shortlist(profiles, rows, args=None):
     alternatives = [i for i in passing if profiles[i] != profiles[first]
                     and (rows[i]['tokens_per_second'] >= .6 * rows[first]['tokens_per_second']
                          or rows[first].get('cache') == 'hit')]
-    different = [i for i in alternatives if placement(profiles[i]) != placement(profiles[first])]
+    different = [i for i in alternatives if strategy(profiles[i]) != strategy(profiles[first])]
+    if not different:
+        different = [i for i in alternatives if placement(profiles[i]) != placement(profiles[first])]
     selected = [first, *(different or alternatives)[:1]]
     # A slower eager layout can be the only one supporting an optimization.
     # Let a compatible measured representative challenge rather than silently

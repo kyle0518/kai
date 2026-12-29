@@ -184,92 +184,326 @@ def _ce_arm(policy):
     return tuple(sorted((k, v) for k, v in (policy or {}).items() if k != 'chunk_size'))
 
 
-def screen(profiles):
-    """Screen one fitting size per CE family. Leave room for larger batches."""
-    if not any(p.batches for p in profiles):
-        return interleave(profiles, placement), []
-    from .dominance import storage_key
+# Candidate-count bounds, independent of the optional elapsed time limit.
+INITIAL_PER_STRATEGY = 2
+CAPACITY_PER_STRATEGY = 4
+REFINEMENT_LEADERS = 2
+REFINEMENT_PER_LEADER = 4
+REFINEMENT_PER_RUNNER = 2
+RESCUE_PER_STRATEGY = 3
 
-    first, later, seen = [], [], set()
-    baseline = 'fixed/1' if any(p.batches.label == 'fixed/1' for p in profiles) else 'bucket'
-    for layout in profiles:
-        key = (placement(layout), _ce_arm(layout.linear_ce),
-               getattr(layout, 'memory_kernel', ()), storage_key(layout))
-        if layout.batches.label == baseline and key not in seen:
-            first.append(layout)
-            seen.add(key)
+
+def strategy(p):
+    """Group execution knobs, not distinct hardware or parallel strategies.
+
+    Keep exact placement identities for timing and dominance. Cuts, CE tiles,
+    storage menus and FSDP communication knobs are refinement axes.
+    """
+    # Coalesce truly symmetrical device assignments only. Retain unequal
+    # current free capacity, actual GPU type/capability and the complete
+    # within-group peer pattern and external peer identities. Exact card
+    # identities remain in placement(), outcomes and the runnable command.
+    ids = {g.index for g in p.cards}
+    hardware = tuple((g.name, g.free, g.total, g.sms, g.bf16, g.fp16, g.tf32, g.float8,
+                      tuple(other.index in g.peers for other in p.cards),
+                      tuple(sorted(set(g.peers) - ids))) for g in p.cards)
+    return (p.mode, p.mp_pipeline, hardware, p.mixed_precision, p.tf32,
+            p.muon_compute_dtype, p.fsdp_cpu_offload)
+
+
+def _storage_rank(p):
+    from ..activations import split_policy
+    order = ('off', 'mixer', 'alternate', 'mlp', 'full')
+    return min(order.index(split_policy(n)[0]) for n in
+               [p.activation_checkpointing, *(n for n, _ in p.activation_options)])
+
+
+def _rank(p):
+    """Order *experiments*, never substitute an estimate for timing."""
+    from ..activations import offload_enabled, split_policy
+    from .dominance import clear
+    policy = p.linear_ce or {}
+    base = ('off','mixer','alternate','mlp','full').index(split_policy(p.activation_checkpointing)[0])
+    # Order the work actually exercised by the initial worker. A smaller
+    # tile's unused optional storage menu must not outrank a larger fitting
+    # tile with the same active recompute path. Preserve that menu separately.
+    return (p.probe_only, offload_enabled(p.activation_checkpointing), base,
+            not clear(p,p.peaks), policy.get('backend') in ('chunked','streamed'),
+            -policy.get('chunk_size',0), _storage_rank(p), -p.spare)
+
+
+def _size(p):
+    return p.batches.size if p.batches else 1
+
+
+def _fixed(p):
+    return p.batches is None or not p.batches.budget
+
+
+def _arm(p):
+    return _ce_arm(p.linear_ce), p.memory_kernel
+
+
+def _capacity_path(p):
+    from .dominance import storage_key
+    # Ordinary segmented packing is a grouping, not an independent native
+    # kernel or empirical memory rescue. Keep those distinctions in exact
+    # placement/dominance, but don't multiply the capacity round by them.
+    kernel = (p.required_attention, p.required_varlen_attention == 'native', p.memory_probe)
+    return kernel, storage_key(p)[-1]
+
+
+def _special_path(p):
+    kernel, fp8 = _capacity_path(p)
+    return any(kernel) or bool(fp8)
+
+
+
+def _families(profiles):
+    groups = {}
+    for p in profiles:
+        groups.setdefault(strategy(p), []).append(p)
+    return groups
+
+
+def sample_fits(p, prepared):
+    return (not prepared or not p.batches or p.batches.budget
+            or len(prepared[0]) >= p.batches.size * p.replicas * (2 if p.mp_pipeline else 1))
+
+
+def _grouping_useful(p, prepared, successful):
+    if not p.batches or not p.batches.budget or not prepared or not successful:
+        return True
+    if _special_path(p) or p.probe_only:
+        return True
+    lengths = sorted(n - 1 for n in prepared[0])
+    budget = p.batches.budget
+    if len(lengths) < 2 or lengths[0] + lengths[1] > budget:
+        return False
+    return p.batches.packing != 'bucket' or any(
+        2 * high <= budget and 2 * low >= high for low, high in zip(lengths, lengths[1:]))
+
+
+def screen(profiles):
+    """At most two base-workload controls per physical hardware strategy."""
+    from .dominance import clear
+
+    selected = []
+    for group in _families(profiles).values():
+        fixed = [p for p in group if _fixed(p)]
+        if fixed:
+            base = [p for p in fixed if _size(p) == min(map(_size, fixed))]
         else:
-            later.append(layout)
-    if not first:
-        return interleave(later, placement), []
-    return interleave(first, lambda p: (p.mode, p.mp_pipeline)), later
+            baseline = 'bucket' if any(p.batches.packing == 'bucket' for p in group) else 'bfd'
+            base = [p for p in group if p.batches.packing == baseline]
+        # Use an ordinary forecast-fitting control if it exists. A required
+        # Flash/native/probe path should not become the default merely by
+        # winning a VRAM estimate; its actual gain belongs in the race.
+        lead = min(base, key=lambda p: (
+            p.probe_only, bool(p.required_attention or p.required_varlen_attention == 'native' or p.memory_probe),
+            (p.linear_ce or {}).get('backend','standard') not in ('standard','chunked'),
+            not clear(p,p.peaks), _rank(p)))
+        selected.append(lead)
+        distinct = [p for p in base if p is not lead and
+                    (_arm(p) != _arm(lead) or _storage_rank(p) != _storage_rank(lead))]
+        if distinct and (lead.probe_only or not clear(lead, lead.peaks)):
+            selected.append(min(distinct, key=lambda p: (p.probe_only, _arm(p) == _arm(lead), _rank(p))))
+    ids = {id(p) for p in selected}
+    return interleave(selected, strategy), [p for p in profiles if id(p) not in ids]
+
+
+def _evidence(profiles, reports):
+    measured = {}
+    for p, row in zip(profiles, reports, strict=True):
+        measured.setdefault(strategy(p), []).append((p, row))
+    return measured
+
+
+def _passing(items):
+    return [(p, r) for p, r in items if r['status'] == 'passed' and not r.get('screening_only')]
+
+
+def _winner(items):
+    return max(_passing(items), key=lambda x: x[1]['tokens_per_second'], default=(None, None))[0]
+
+
+def _prefer(p, control):
+    return (_rank(p) if control is None else
+            (p.probe_only, _arm(p) != _arm(control), p.cards != control.cards, _rank(p)))
+
+
+def safe_candidate(group):
+    """Choose one independent memory rescue rather than queue every tile."""
+    return min(group, key=lambda p: (p.probe_only, _size(p), -p.spare, _rank(p)))
 
 
 def finalists(later, profiles, reports, prepared):
-    """Explore each placement's capacity, then refine the two leaders."""
-    from .dominance import storage_key
+    """Capacity round: largest fixed batch, useful packing and memory paths.
 
-    winners = {}
-    for layout, row in sorted(zip(profiles, reports, strict=True), key=lambda x: -x[1].get('tokens_per_second', 0)):
-        if row['status'] == 'passed':
-            winners.setdefault(placement(layout), layout.linear_ce)
-
-    available = dict.fromkeys(placement(layout) for layout in later)
-    leaders = [key for key in dict.fromkeys([*winners, *available]) if key in available][:2]
-    lengths = sorted(n - 1 for n in prepared[0])
-    groups = {}
-    for layout in later:
-        key = placement(layout)
-        batches = layout.batches
-        if batches.budget and key in winners and not any(layout.memory_kernel) and not layout.probe_only:
-            # Skip grouping which combines no rows only if it has no
-            # distinct kernel or empirical memory path to exercise.
-            if len(lengths) < 2 or lengths[0] + lengths[1] > batches.budget:
-                continue
-            if batches.packing == 'bucket' and not any(
-                    2 * high <= batches.budget and 2 * low >= high
-                    for low, high in zip(lengths, lengths[1:])):
-                continue
-        if not batches.budget and len(lengths) < batches.size * layout.replicas * (2 if layout.mp_pipeline else 1):
-            continue
-        groups.setdefault(key, {}).setdefault(batches, []).append(layout)
-
-    def preferred(options, key):
-        winner = winners.get(key)
-        # Chunk sizes arrive largest first. Prefer the measured CE, then
-        # its largest fitting chunk, then a different fitting backend.
-        return min(options, key=lambda p: (p.linear_ce != winner,
-                    (p.linear_ce or {}).get('backend') != (winner or {}).get('backend')))
-
+    A poor batch-one screen cannot dismiss a larger feasible batch, packed
+    update or independent memory/kernel path. Failed families get a rescue.
+    """
+    evidence = _evidence(profiles, reports)
     result = []
-    for key in dict.fromkeys([*leaders, *groups]):
-        options = groups.get(key, {})
+    for family, group in _families(later).items():
+        items = evidence.get(family, ())
+        control = _winner(items)
+        options = [p for p in group if sample_fits(p, prepared)
+                   and _grouping_useful(p, prepared, control is not None)]
         if not options:
             continue
-        fixed = sorted((b for b in options if not b.budget), key=lambda b: -b.size)
-        packed = [b for b in options if b.budget]
-        # Probe a high-capacity configuration even if batch 1 lost. E.g.
-        # sharding can leave room for a larger batch than replication.
-        order = fixed[:1] + packed + fixed[1:]
-        # A slow batch-one screen cannot dismiss a larger feasible batch,
-        # distinct packing or a new memory/kernel path. On nonleaders keep
-        # the largest fixed size *per arm* and every distinct packing arm.
-        # Smaller intermediate sizes remain a bounded search heuristic.
-        retained = set()
-        for b in order:
-            arms = {}
-            for item in options[b]:
-                arm = (_ce_arm(item.linear_ce), getattr(item, 'memory_kernel', ()),
-                       storage_key(item))
-                arms.setdefault(arm, []).append(item)
-            for arm, candidates in arms.items():
-                if key not in leaders and not b.budget and arm in retained:
-                    continue
-                if not b.budget:
-                    retained.add(arm)
-                # Shortlist already removed only CE tiles whose larger
-                # control safely covers them. Retain other actual policies.
-                chosen = preferred(candidates, key)
-                result.append(chosen)
-                result.extend(p for p in candidates if p is not chosen)
-    return interleave(result, placement)
+        chosen = []
+
+        def add(p):
+            if p not in chosen and len(chosen) < CAPACITY_PER_STRATEGY:
+                chosen.append(p)
+
+        if control is None:
+            # Do not launch bigger batches on a strategy which cannot yet
+            # execute the base workload. First try a memory-safe recipe and
+            # one genuinely different grouping/kernel rescue. If it passes,
+            # the caller reopens capacity once, on that measured evidence.
+            rescue = safe_candidate(options)
+            add(rescue)
+            alternatives = [p for p in options if p is not rescue and
+                            (_capacity_path(p) != _capacity_path(rescue)
+                             or not _fixed(p) and p.batches != rescue.batches)]
+            if alternatives:
+                add(safe_candidate(alternatives))
+            result.extend(chosen)
+            continue
+        fixed = [p for p in options if _fixed(p)]
+        seen_sizes = [_size(p) for p, _ in items if _fixed(p)]
+        if fixed:
+            largest = max(map(_size, fixed))
+            if largest > max(seen_sizes, default=0):
+                add(min((p for p in fixed if _size(p) == largest), key=lambda p: _prefer(p, control)))
+        seen_grouping = {p.batches.packing for p, _ in items if p.batches and p.batches.budget}
+        packed = []
+        for packing in ('bucket', 'bfd'):
+            choices = [p for p in options if not _fixed(p) and p.batches.packing == packing]
+            if choices and packing not in seen_grouping:
+                packed.append(min(choices, key=lambda p: _prefer(p, control)))
+        if len(packed) > 1:
+            # First compare one predicted useful packing envelope. The
+            # leader's measured refinement can still try the other grouping.
+            from .shortlist import _batch_work
+            packed = [min(packed, key=lambda p: (_batch_work(prepared, p.batches, 42), _rank(p)))]
+        for p in packed:
+            add(p)
+        exercised = {_capacity_path(p) for p, _ in items} | {_capacity_path(p) for p in chosen}
+        special = [p for p in options if _special_path(p) and _capacity_path(p) not in exercised]
+        if special:
+            add(min(special, key=lambda p: (_prefer(p, control), -_size(p))))
+        # A high-capacity boundary may force extra recompute. Preserve a
+        # smaller expanded batch with a strictly cheaper storage menu.
+        if fixed and control is not None:
+            largest = max(map(_size, fixed))
+            boundary = [p for p in chosen if _fixed(p) and _size(p) == largest]
+            if boundary:
+                cheaper = [p for p in fixed if max(seen_sizes, default=0) < _size(p) < largest
+                           and _storage_rank(p) < _storage_rank(boundary[0])]
+                if cheaper:
+                    add(min(cheaper, key=lambda p: (-_size(p), _rank(p))))
+        result.extend(chosen)
+    return interleave(result, strategy)
+
+
+def refinements(later, profiles, reports, prepared, *, requested=()):
+    """Refine the two best measured strategies after capacity challenges."""
+    evidence = _evidence(profiles, reports)
+    leaders = sorted(
+        (k for k, items in evidence.items() if _passing(items)),
+        key=lambda k: -max(r['tokens_per_second'] for _, r in _passing(evidence[k])),
+    )[:REFINEMENT_LEADERS]
+    groups = _families(later)
+    result = []
+    observed_backends = {(p.linear_ce or {}).get('backend','standard') for p,r in zip(profiles,reports,strict=True)}
+    for rank, family in enumerate(leaders):
+        items = evidence[family]
+        control = _winner(items)
+        options = [p for p in groups.get(family, ()) if sample_fits(p, prepared)
+                   and _grouping_useful(p, prepared, True)]
+        chosen = []
+
+        maximum = REFINEMENT_PER_LEADER if rank == 0 else REFINEMENT_PER_RUNNER
+
+        def add(p):
+            if p not in chosen and len(chosen) < maximum:
+                chosen.append(p)
+
+        # A flag explicitly asking for a CE comparison must not be consumed
+        # by optional intermediate/other backend refinements. Test one
+        # representative when that backend has not already been attempted.
+        for backend in sorted(set(requested) - observed_backends):
+            arm = [p for p in options if (p.linear_ce or {}).get('backend') == backend]
+            if arm:
+                add(min(arm,key=lambda p: (p.batches != control.batches, _rank(p))))
+                if chosen and chosen[-1] in arm:
+                    observed_backends.add(backend)
+        sizes = [_size(p) for p, _ in items if _fixed(p)]
+        middle = [p for p in options if _fixed(p) and _size(p) not in sizes]
+        if middle:
+            low = min(sizes, default=1)
+            high = max([*sizes, *map(_size, middle)])
+            add(min(middle, key=lambda p: (abs(_size(p)**2-low*high), _prefer(p, control))))
+        cheaper = [p for p in options if p.batches == control.batches
+                   and _storage_rank(p) < _storage_rank(control)]
+        if cheaper:
+            add(min(cheaper, key=_rank))
+        tried = {_ce_arm(p.linear_ce) for p, _ in items if p.batches == control.batches}
+        tried.update(_ce_arm(p.linear_ce) for p in chosen if p.batches == control.batches)
+        arms = {}
+        for p in options:
+            arm = _ce_arm(p.linear_ce)
+            if arm not in tried:
+                arms.setdefault(arm, []).append(p)
+        # Cover distinct CE algorithms before additional tile modes of an
+        # algorithm already exercised at some measured workload.
+        ranked_arms = sorted(arms.values(), key=lambda group: (
+            (group[0].linear_ce or {}).get('backend','standard') in observed_backends,
+            (group[0].linear_ce or {}).get('liger_mode') == 'deferred'))
+        for candidates in ranked_arms:
+            add(min(candidates, key=lambda p: (p.batches != control.batches,
+                                               p.memory_kernel != control.memory_kernel, _rank(p))))
+        seen_grouping = {p.batches.packing for p,_ in items if not _fixed(p)}
+        packing = [p for p in options if not _fixed(p) and p.batches.packing not in seen_grouping]
+        if packing:
+            add(min(packing, key=lambda p: _prefer(p, control)))
+        # A kernel-dependent capacity path is a separate last challenger,
+        # not a cross-product with every loss backend.
+        known = {_capacity_path(p) for p, _ in items} | {_capacity_path(p) for p in chosen}
+        special = [p for p in options if _special_path(p) and _capacity_path(p) not in known]
+        if special:
+            add(min(special, key=lambda p: (p.batches != control.batches, _rank(p))))
+        result.extend(chosen)
+    # Explicit --compare-* is a requested comparison, not an auto tuning
+    # guess. If only a non-leading family can execute it, retain one trial.
+    tested = {(p.linear_ce or {}).get('backend','standard') for p in result} | observed_backends
+    for backend in sorted(set(requested)-tested):
+        choices = [p for p in later if (p.linear_ce or {}).get('backend') == backend
+                   and sample_fits(p, prepared) and _grouping_useful(p, prepared, False)]
+        if choices:
+            result.append(safe_candidate(choices))
+    return interleave(result, strategy)
+
+
+
+def memory_retry_dominated(failed, candidate):
+    """Same worker path with no smaller memory requirement after actual OOM.
+
+    This is a bounded-search preference, not proof that another backend or
+    untested storage strategy cannot fit. Keep exact topology and storage
+    constraints, and only infer monotonicity for fixed-batch/CE tile growth.
+    """
+    from .dominance import storage_key
+    if (failed.probe_only or candidate.probe_only or placement(failed) != placement(candidate)
+            or failed.memory_kernel != candidate.memory_kernel
+            or storage_key(failed) != storage_key(candidate) or not _fixed(failed) or not _fixed(candidate)
+            or _size(candidate) < _size(failed)):
+        return False
+    a, b = dict(failed.linear_ce or {}), dict(candidate.linear_ce or {})
+    first, later = a.pop('chunk_size',0), b.pop('chunk_size',0)
+    if a != b or later < first:
+        return False
+    return all(q.required >= p.required for p,q in zip(failed.peaks,candidate.peaks,strict=True))

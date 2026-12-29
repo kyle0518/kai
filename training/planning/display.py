@@ -145,13 +145,27 @@ def print_scaling(benchmark):
 def print_search(benchmark, details):
     if search := benchmark.get('search'):
         print(f"Search | {search['estimated']} estimated | {search['eligible']} eligible for trials | "
-              f"{search['shortlisted']} shortlisted | {search['rescued']} fallback | "
-              f"{search['completed']}/{search['measured']} initial and batch trials passed")
-    budget = benchmark.get('budget_seconds')
-    elapsed = f"{benchmark['elapsed_seconds']:.1f}s" if budget is None else f"{benchmark['elapsed_seconds']:.1f}/{budget}s"
-    limit = ' | no total time limit' if budget is None else ''
-    print(f"Trial workers | {benchmark['workers_launched']} launches in "
-          f"{elapsed} including setup and rechecks{limit}")
+              f"{search['shortlisted']} shortlisted for staged search (not all launched) | {search['rescued']} fallback | "
+              f"{search['completed']}/{search['measured']} measured recipe trials passed")
+        if hierarchy := search.get('hierarchy'):
+            rounds = hierarchy['rounds']
+            counts = ' | '.join(f"{name} {row['attempted']}/{row['planned']} attempted"
+                                for name, row in rounds.items())
+            print(f"  {hierarchy['strategies']} physical strategies | {counts}")
+            print(f"  {hierarchy['deferred']} staged alternatives deferred (unmeasured) | "
+                  f"{hierarchy['rescues_measured']} bounded rescues measured")
+    # Older/failed partial reports may have runs and search evidence but
+    # no timing counters. Suppress just the unavailable timing banner.
+    if 'elapsed_seconds' in benchmark and 'workers_launched' in benchmark:
+        budget = benchmark.get('budget_seconds')
+        elapsed = f"{benchmark['elapsed_seconds']:.1f}s" if budget is None else f"{benchmark['elapsed_seconds']:.1f}/{budget}s"
+        limit = ' | no total time limit' if budget is None else ''
+        print(f"Trial workers | {benchmark['workers_launched']} launches in "
+              f"{elapsed} including setup and rechecks{limit}")
+    if first := benchmark.get('first_matched_comparison'):
+        print(f"  First matched comparison | worker #{first['worker']} after {first['elapsed_seconds']:.1f}s | provisional")
+    if phases := benchmark.get('workers_by_phase'):
+        print('  Worker launches | ' + ' | '.join(f'{name}: {count}' for name,count in phases.items()))
     if 'startup_timeout' in benchmark and 'measurement_timeout' in benchmark:
         print(f"  Per-worker limits | startup/warm-up {benchmark['startup_timeout']:g}s | "
               f"measurement up to {benchmark['measurement_timeout']:g}s")
