@@ -41,16 +41,23 @@ class Trace:
         self.counts = dict(main_trials=0, other_trials=0, hits=0, misses=0, prepared=0)
         self.active = 'imports'
 
-    def emit(self, message):
+    def emit(self, message, *, progress=True):
         elapsed = perf_counter() - self.started
         # Substage messages must never extend the probe deadline.
         left = max(.001, self.limit - elapsed) if self.limit else None
-        self.phase(f'GDN +{elapsed:.2f}s | {message}', probe_seconds=left)
+        self.phase(f'GDN +{elapsed:.2f}s | {message}', probe_seconds=left, progress=progress)
 
     def monitor(self, stop):
+        previous = self.counts.copy()
         while not stop.wait(10):
             cpu = process_time() - self.cpu_start
-            self.emit(f'{self.active} | CPU {cpu:.1f}s | {self.counts} | {_stacks()}')
+            counts = self.counts.copy()
+            # A live diagnostic thread is not evidence that the underlying
+            # CUDA/kernel operation progressed. Only advancing counters renew
+            # Verify's inactivity watchdog; passive stacks still get displayed.
+            self.emit(f'{self.active} | CPU {cpu:.1f}s | {counts} | {_stacks()}',
+                      progress=counts != previous)
+            previous = counts
 
     @contextmanager
     def observe(self):

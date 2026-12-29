@@ -162,7 +162,7 @@ def worker_phases(output):
 
 
 def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, show_progress=None,
-                   samples=SAMPLES, end_by=None, trace=None, warmup_limit=None):
+                   samples=SAMPLES, end_by=None, trace=None, warmup_limit=None, progress_timeout=False):
     # Popen.communicate can be retried after TimeoutExpired without losing the
     # captured output. The worker and parent share the system monotonic clock.
     end_by = math.inf if end_by is None else end_by
@@ -173,6 +173,8 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
     last_printed = None
     last_notice = started
     forwarded = 0
+    processed = 0
+    last_advance = started
 
     def phases(output):
         # communicate() returns cumulative output, including fast stages which
@@ -210,24 +212,45 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
         last_notice = now
 
     while True:
+        poll_deadline = deadline
+        if progress_timeout and not measuring and current:
+            limit, stamp = current.get('probe_seconds'), current.get('at')
+            if (type(limit) in (int, float) and limit > 0 and
+                    type(stamp) in (int, float)):
+                poll_deadline = min(poll_deadline, stamp + limit)
         try:
-            output, _ = worker.communicate(timeout=max(0, min(POLL_SECONDS, deadline - perf_counter())))
+            output, _ = worker.communicate(timeout=max(0, min(POLL_SECONDS, poll_deadline - perf_counter())))
         except subprocess.TimeoutExpired as error:
             now = perf_counter()
-            for item in phases(error.output):
-                current = item
-                stamp = item.get('at')
-                # The allowance is anchored at process launch. Only a timely
-                # warmup marker can extend it, never a stalled import or probe.
-                if (not measuring and warmup_limit and warmup_limit > startup_timeout
-                        and type(item.get('completed')) is int and 0 <= item['completed'] < WARMUP
-                        and type(stamp) in (int, float) and started <= stamp <= min(now, startup_deadline)):
-                    startup_timeout = warmup_limit
-                    deadline = startup_deadline = min(started + startup_timeout, end_by)
-                if (not measuring and item.get('timing') is True and type(stamp) in (int, float)
-                        and started <= stamp <= min(now, startup_deadline)):
-                    measuring = True
-                    deadline = min(stamp + timeout, end_by)
+            items = phases(error.output)
+            if progress_timeout:
+                # Verify has an inactivity watchdog, not an absolute trial
+                # duration. Only *new*, timely, genuine progress resets it.
+                # Replayed cumulative output or passive GDN heartbeats cannot
+                # keep a stuck worker alive; an explicit total cap still wins.
+                for item in items[processed:]:
+                    current = item
+                    stamp = item.get('at')
+                    if (item.get('progress', True) and type(stamp) in (int, float)
+                            and last_advance <= stamp <= min(now, deadline)):
+                        measuring = measuring or item.get('timing') is True
+                        last_advance = stamp
+                        deadline = min(stamp + (timeout if measuring else startup_timeout), end_by)
+                processed = len(items)
+            else:
+                # Plan's existing fixed startup and measurement windows.
+                for item in items:
+                    current = item
+                    stamp = item.get('at')
+                    if (not measuring and warmup_limit and warmup_limit > startup_timeout
+                            and type(item.get('completed')) is int and 0 <= item['completed'] < WARMUP
+                            and type(stamp) in (int, float) and started <= stamp <= min(now, startup_deadline)):
+                        startup_timeout = warmup_limit
+                        deadline = startup_deadline = min(started + startup_timeout, end_by)
+                    if (not measuring and item.get('timing') is True and type(stamp) in (int, float)
+                            and started <= stamp <= min(now, startup_deadline)):
+                        measuring = True
+                        deadline = min(stamp + timeout, end_by)
             # The optional probe cap applies only while the worker is still
             # probing. Import, initialization and warmup have their own stages.
             probe_limit = (current or {}).get('probe_seconds')
@@ -245,15 +268,19 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
                 name = bounded_detail(current['name']) if current else None
                 which = 'measurement' if measuring else 'startup/warm-up'
                 seconds = timeout if measuring else startup_timeout
-                message = ('Total time budget exhausted.' if deadline == end_by else
+                exhausted = not cold and deadline == end_by
+                idle_probe = (progress_timeout and not measuring and not exhausted and name is not None
+                              and (name.startswith('Probing Gated DeltaNet') or name.startswith('GDN +')))
+                message = ('Total time budget exhausted.' if exhausted else
+                           f'No worker progress for {seconds:g}s during {which}.' if progress_timeout else
                            f'Exceeded the {seconds:g}s {which} limit.')
                 if cold:
                     message = f'Gated DeltaNet probe exceeded {probe_limit:g}s.'
                 if name:
                     message += f' Last reported stage: {name}.'
                 return None, dict(failed_trial('timeout', message, output),
-                                  budget_exhausted=not cold and deadline == end_by,
-                                  timeout_phase='gdn_probe' if cold else 'measurement' if measuring else 'startup',
+                                  budget_exhausted=exhausted,
+                                  timeout_phase='gdn_probe' if cold or idle_probe else 'measurement' if measuring else 'startup',
                                   last_stage=name)
             progress(now)
         else:
@@ -265,8 +292,16 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
 
 
 def worker_command(layout, visible, *, payload, timeout=None, startup_timeout=None, show_progress=None):
-    raw = json.dumps(payload, separators=(',', ':'))
     options = dict(timeout=timeout, startup_timeout=startup_timeout, show_progress=show_progress)
+    if payload.get('progress_timeout'):
+        with tempfile.TemporaryDirectory(prefix='kai-progress-') as directory:
+            progress_path = str(Path(directory) / 'progress')
+            return _worker_command(layout, visible, dict(payload, progress_path=progress_path), options)
+    return _worker_command(layout, visible, payload, options)
+
+
+def _worker_command(layout, visible, payload, options):
+    raw = json.dumps(payload, separators=(',', ':'))
     if len(raw) < 64000:
         return _launch(layout, visible, payload, raw, **options)
     # Avoid Linux's per-argument size limit on large packed updates.
@@ -324,12 +359,22 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
     guarded = sys.platform == 'linux'
     if guarded:
         guard = Path(__file__).with_name('trial_guard.py')
-        # The CLI owns the precise phase timers. Bound the entire trial even
-        # if a notebook output callback blocks the CLI's polling loop.
-        limit = started + max(startup_timeout, payload.get('warmup_limit', 0)) + timeout
-        if payload.get('end_by') is not None:
-            limit = min(limit, payload['end_by'])
-        child = [sys.executable, str(guard), str(os.getpid()), str(limit + 2), *child]
+        if payload.get('progress_timeout'):
+            # Verify has no default absolute trial limit. The independently
+            # supervised progress sidecar prevents even a blocked terminal
+            # callback from leaving a permanently stalled worker alive.
+            from .benchmarking.process import supervised
+
+            end_by = payload.get('end_by')
+            child = supervised(child, math.inf if end_by is None else end_by + 2,
+                               progress_path=payload['progress_path'],
+                               idle_timeout=max(startup_timeout, timeout) + 2)
+        else:
+            # Preserve Plan's existing absolute watchdog.
+            limit = started + max(startup_timeout, payload.get('warmup_limit', 0)) + timeout
+            if payload.get('end_by') is not None:
+                limit = min(limit, payload['end_by'])
+            child = [sys.executable, str(guard), str(os.getpid()), str(limit + 2), *child]
     try:
         worker = subprocess.Popen(child, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, start_new_session=True)
@@ -364,16 +409,20 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
                                          timeout=timeout, show_progress=None if stream_phases else show_progress,
                                          trace=show_progress if stream_phases else None,
                                          warmup_limit=payload.get('warmup_limit'),
-                                         samples=payload.get('samples', SAMPLES), end_by=payload.get('end_by'))
+                                         samples=payload.get('samples', SAMPLES), end_by=payload.get('end_by'),
+                                         progress_timeout=bool(payload.get('progress_timeout')))
     finally:
         # Also covers signals and progress callbacks inside timeout handling.
         if worker.returncode is None and not stopping:
             stop_worker()
     if failure is not None:
         return failure
-    if guarded and worker.returncode == 124:
-        return dict(failed_trial('timeout', 'Trial watchdog deadline exceeded. Workers reaped.', output),
-                    timeout_phase='watchdog')
+    if guarded and (worker.returncode == 124 or payload.get('progress_timeout') and worker.returncode == 125):
+        message = ('Trial watchdog saw no worker progress. Workers reaped.' if worker.returncode == 125 else
+                   'Trial watchdog deadline exceeded. Workers reaped.')
+        return dict(failed_trial('timeout', message, output), timeout_phase='watchdog',
+                    **({'budget_exhausted': worker.returncode == 124 and payload.get('end_by') is not None}
+                       if payload.get('progress_timeout') else {}))
     for line in reversed(output.splitlines()):
         if worker.returncode == 0 and line.startswith(MARKER):
             try:
@@ -824,19 +873,29 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
 
 def worker_main(raw):
     current_phase = 'Parsing worker arguments'
+    progress_path = None
 
-    def phase(name, *, completed=None, timing=False, probe_seconds=None):
+    def phase(name, *, completed=None, timing=False, probe_seconds=None, progress=True):
         nonlocal current_phase
         current_phase = name
         if os.environ.get('RANK', '0') == '0':
-            print(PHASE_MARKER + json.dumps(dict(name=name, completed=completed, timing=timing,
-                                                 at=perf_counter(), probe_seconds=probe_seconds)), flush=True)
+            if progress and progress_path is not None:
+                progress_path.touch()
+            message = dict(name=name, completed=completed, timing=timing,
+                           at=perf_counter(), probe_seconds=probe_seconds)
+            if not progress:
+                message['progress'] = False
+            print(PHASE_MARKER + json.dumps(message), flush=True)
 
     try:
         phase(current_phase)
         if raw.startswith('@'):
             raw = Path(raw[1:]).read_text(encoding='utf-8')
-        train_trial(json.loads(raw), phase=phase)
+        payload = json.loads(raw)
+        if payload.get('progress_timeout') and payload.get('progress_path'):
+            progress_path = Path(payload['progress_path'])
+            phase(current_phase)
+        train_trial(payload, phase=phase)
     except Exception as error:
         try:
             record = exception_diagnostic(error, current_phase)

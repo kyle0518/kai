@@ -122,7 +122,7 @@ def test_auto_sizes_for_standard_ce_and_reuses_the_same_cut(machine, capsys):
         assert p['max_length'] == fit['max_length'] and p['lastkv_chunk_size'] == 256
         assert p['workload'] == calls[0]['workload'] and p['architecture_config'] == report['architecture']
         assert p['mtp_depth'] == 2 and p['ple_groups'] and p['optimizer'] == 'mix'
-        assert 120 < p['warmup_limit'] <= 240
+        assert p['progress_timeout'] and p['end_by'] is None and 'warmup_limit' not in p
     assert 'Shortened default length' in capsys.readouterr().out
 
 

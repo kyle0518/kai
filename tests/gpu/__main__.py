@@ -89,6 +89,7 @@ def run_groups(path, report, groups, *, load=import_module):
 
 def main(path, groups):
     report = dict(checks=[], active='CUDA initialization', complete=False)
+    acceptance.write_report(path, report)
     try:
         import torch
         if not torch.cuda.is_available():

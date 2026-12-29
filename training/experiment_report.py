@@ -33,9 +33,20 @@ def _table(columns, rows):
         print('  '.join(value.ljust(width) for value, width in zip(row, widths, strict=True)).rstrip())
 
 
+def _time_limits(options):
+    if not isinstance(options, dict):
+        return
+    if 'budget_seconds' in options:
+        total = options['budget_seconds']
+        print('  Total time limit: ' + ('none' if total is None else f'{total}s'))
+    if 'idle_timeout_seconds' in options:
+        print(f"  No-progress timeout: {options['idle_timeout_seconds']}s")
+
+
 def _doctor(report):
     elapsed = _number(report.get('duration_seconds'), '.1f')
     print(f"Status: {report['status'].upper()} | elapsed {elapsed}s")
+    _time_limits(report.get('options', {}))
     env = report.get('environment', {})
     if env:
         print('\nEnvironment')
@@ -124,6 +135,7 @@ def _verify(report):
                     ('cuda_indices', 'GPU indices'), ('parallelism', 'Layout'), ('mp_cuts', 'Layer cuts'),
                     ('max_length', 'Max length'), ('examples', 'Examples/update'), ('samples', 'Timed updates'),
                     ('shapes', 'Workload'), ('gdn_kernels', 'GDN kernels'), ('mtp_depths', 'MTP depths')])
+    _time_limits(report)
     if architecture := report.get('architecture'):
         from .planning.display import architecture_label
         print('  Architecture: ' + architecture_label(dict(architecture, ple=report.get('ple_groups'),

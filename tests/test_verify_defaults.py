@@ -16,7 +16,7 @@ from training.verification.request import Arm
 
 
 class VerificationDefaultTests(unittest.TestCase):
-    def invoke(self, flags, *, elapsed=1, budget=300, expected_exit=None):
+    def invoke(self, flags, *, elapsed=1, budget=None, expected_exit=None):
         clock, calls = [0.], []
         config = dict(num_hidden_layers=24, max_position_embeddings=4096, model_type='qwen3_5_text',
                       layer_types=['linear_attention'] * 24)
@@ -35,8 +35,9 @@ class VerificationDefaultTests(unittest.TestCase):
 
         with TemporaryDirectory() as folder, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             path = Path(folder) / 'verify.json'
-            args = ['verify', 'cpt', '--device', 'cpu', '--model', 'fixture',
-                    '--budget-seconds', str(budget), '--json', str(path), *flags]
+            args = ['verify', 'cpt', '--device', 'cpu', '--model', 'fixture', '--json', str(path), *flags]
+            if budget is not None:
+                args.extend(('--budget-seconds', str(budget)))
             with (patch.object(verify, 'perf_counter', side_effect=lambda: clock[0]),
                   patch.object(weights, 'snapshot', return_value=nullcontext(None)),
                   patch.object(hardware, 'model_revision', return_value='fixture-revision'),
@@ -58,6 +59,9 @@ class VerificationDefaultTests(unittest.TestCase):
             with self.subTest(flags=flags):
                 report, calls = self.invoke(flags)
                 self.assertEqual(tuple(report['sweep_groups']), recipe.CHECKS)
+                self.assertIsNone(report['budget_seconds'])
+                self.assertEqual(report['idle_timeout_seconds'], 900)
+                self.assertTrue(all(p['end_by'] is None and p['progress_timeout'] for p in calls))
                 self.assertEqual(report['architecture']['architecture'], architecture)
                 self.assertGreaterEqual(report['examples'], 4)
                 self.assertEqual(report['shapes'], 'synthetic mixed lengths')
@@ -80,6 +84,8 @@ class VerificationDefaultTests(unittest.TestCase):
         report, calls = self.invoke(['--dense', '--checks', 'checkpoint', 'ce'],
                                     elapsed=10, budget=25, expected_exit=1)
         self.assertEqual(report['sweep_groups'], ['checkpoint', 'ce'])
+        self.assertEqual(report['budget_seconds'], 25)
+        self.assertTrue(all(p['end_by'] <= 25 for p in calls))
         self.assertEqual(calls[1]['activation_checkpointing'], 'alternate')
         self.assertEqual(report['coverage']['matched'], 1)
         self.assertGreater(report['coverage']['pending'], 0)

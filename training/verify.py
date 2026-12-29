@@ -4,7 +4,7 @@ from time import perf_counter
 
 from .benchmarking.checks import sample_gradients
 from .verification import options
-from .verification.budget import setup_budget
+from .verification.budget import end_time, setup_budget
 from .verification.devices import cuda_setup, default_precision, mp_setup
 from .verification.evidence import compare
 from .verification.recipe import GROUP_FOCUS, SINGLE_SEQUENCE
@@ -32,7 +32,7 @@ def main(argv=None):
     started = perf_counter()
     p, args = options.parse(argv, started=started, description=__doc__)
     try:
-        with setup_budget(started + args.budget_seconds, clock=perf_counter):
+        with setup_budget(end_time(args), clock=perf_counter):
             import torch
         result = run(args, torch)
         if args.json:

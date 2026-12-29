@@ -1,9 +1,9 @@
 """Translate one immutable ablation setting into a benchmark worker request."""
 from dataclasses import dataclass
 import os
+import math
 from types import SimpleNamespace
 
-from ..benchmarking import warmup
 from ..planning.hardware import selected_visibility
 from .recipe import fixed_layout
 from .workload import padded_positions, spec_for
@@ -62,7 +62,8 @@ def payload_for(experiment, arm, name, spec, *, deadline, gdn_mode, snapshot, re
                    max_length=args.max_length, linear_ce=arm.policy, microbatches=max(map(len, spec['ranks'])),
                    samples=args.repeats, varlen_attention=arm.attention, varlen_gdn=arm.gdn, workload=spec,
                    verify=True, attention_backend=arm.dense_attention, fused_ops=arm.fused_ops,
-                   end_by=deadline, gdn_kernels=gdn_mode, compile_mode=arm.compile_mode,
+                   end_by=None if math.isinf(deadline) else deadline, progress_timeout=True,
+                   gdn_kernels=gdn_mode, compile_mode=arm.compile_mode,
                    gdn_compile_workers=getattr(args, 'gdn_compile_workers', None),
                    probe_seconds=experiment.probe_seconds if not experiment.cpu and gdn_mode == 'auto' else None)
     payload.update(experiment.model_options)
@@ -105,13 +106,12 @@ def launch(worker, clock, experiment, arm, spec, payload, *, name, control, rema
     layout = arm.placement(experiment)
     visible = '' if experiment.cpu else selected_visibility(
         tuple(layout.cards), experiment.count, os.environ.get('CUDA_VISIBLE_DEVICES'))
-    deadline, end_by = payload['end_by'], experiment.deadline
+    end_by = experiment.deadline
+    deadline = math.inf if payload['end_by'] is None else payload['end_by']
     reserved = f' | {end_by-deadline:.0f}s reserved for recheck' if deadline < end_by else ''
     label = f'{name:<20}' if focus == 'combo' else f'{name:<20} vs {control or "base":<16}'
-    if limit := warmup.limit(args, remaining):
-        payload['warmup_limit'] = limit
-        reserved += f' | startup {args.timeout}s, up to {limit}s including warmup'
-    print(f'{label} | {remaining:.0f}s available{reserved}', flush=True)
+    available = 'no total time limit' if math.isinf(remaining) else f'{remaining:.0f}s available'
+    print(f'{label} | {available}{reserved} | {args.timeout}s without progress', flush=True)
     batches = sum(map(len, spec['ranks']))
     physical = spec['effective_tokens'] if arm.packed else padded_positions(spec)
     padding = 1 - spec['effective_tokens'] / physical
@@ -128,7 +128,8 @@ def launch(worker, clock, experiment, arm, spec, payload, *, name, control, rema
         if count:
             done, total, unit = count
             message += f' | {done}/{total} {unit}'
-        print(f'  {message} | {max(0, deadline - clock()):.0f}s left', flush=True)
+        left = '' if math.isinf(deadline) else f' | {max(0, deadline - clock()):.0f}s left'
+        print(f'  {message}{left}', flush=True)
     row = worker(layout, visible, payload=payload, timeout=args.timeout, startup_timeout=args.timeout,
                  show_progress=progress)
     if 'warmup_limit' in payload:

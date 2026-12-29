@@ -7,7 +7,7 @@ from .. import qwen
 from ..arguments import CONTEXT_MODES
 from ..planning import hardware
 from . import recipe
-from .budget import setup_budget
+from .budget import end_time, setup_budget
 from .devices import cuda_setup, default_precision
 from .recipe import GROUP_FOCUS, SINGLE_SEQUENCE
 from .workload import shapes
@@ -54,7 +54,6 @@ def prepare(args, torch, *, clock):
     combo = recipe.fixed_layout(args)
     layout_kind = recipe.layout(args)
     long_ce = focus in SINGLE_SEQUENCE
-    packed_gdn = focus == 'packed-gdn'
     cpu = args.device == 'cpu'
     count = ((args.nproc or 2) if layout_kind in GROUP_FOCUS else 1) if cpu else torch.cuda.device_count()
     if not count:
@@ -63,7 +62,7 @@ def prepare(args, torch, *, clock):
         raise ValueError('DDP verification needs at least two visible GPUs')
     if args.nproc is not None and (args.nproc > count or args.nproc < 2 or args.parallelism == 'single'):
         raise ValueError('--nproc must select 2 or more visible GPUs for distributed verification')
-    end_by = args.started + args.budget_seconds
+    end_by = end_time(args)
     with setup_budget(end_by, clock=clock):
         if cpu:
             revision = hardware.model_revision(args.model, args.revision)
@@ -120,8 +119,6 @@ def prepare(args, torch, *, clock):
     if budget < max(n - 1 for _, n, _ in rows):
         raise ValueError('Increase --token-budget to cover the longest decoder input')
     probe_seconds = getattr(args, 'gdn_probe_seconds', None)
-    if not packed_gdn and not cpu and getattr(args, 'gdn_kernels', 'auto') == 'auto':
-        probe_seconds = probe_seconds or min(45, args.budget_seconds * .15)
     experiment = Experiment(args, focus, layout_kind, precision, revision, config, model_options, count,
                             indices, rows, budget, fixed, end_by, probe_seconds)
     return experiment, _metadata(experiment, torch, inventory, minimum)
@@ -154,7 +151,7 @@ def _metadata(experiment, torch, inventory, minimum):
     if experiment.layout == 'mp':
         report.update(mp_size=args.mp_size, mp_cuts=list(args.mp_cuts))
     rows = experiment.rows
-    report.update(budget_seconds=args.budget_seconds, examples=len(rows),
+    report.update(budget_seconds=args.budget_seconds, idle_timeout_seconds=args.timeout, examples=len(rows),
                   max_length=args.max_length, chunk_size=args.chunk_size, optimizer=args.optimizer)
     if size := getattr(args, 'lastkv_chunk_size', None):
         report['lastkv_chunk_size'] = size

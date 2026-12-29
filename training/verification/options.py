@@ -192,15 +192,15 @@ def parse(argv, *, started, description):
     p.add_argument('--fused', action='store_true')
     p.add_argument('--streamed', action='store_true', help='compare PyTorch CE with gradients computed per tile')
     p.add_argument('--cut', action='store_true', help='compare unfiltered Cut CE on CUDA BF16')
-    p.add_argument('--budget-seconds', type=int, default=300, help='total verification budget (default 300)')
+    p.add_argument('--budget-seconds', type=int, help='optional total verification budget in seconds (default: no total limit)')
     p.add_argument('--timeout', type=int,
-                   help='explicit seconds per startup including warmup and per measurement. '
-                        'Default 120, adaptive CUDA warmup up to 240, GDN and compile 240')
+                   help='maximum seconds without new worker progress (default 900); '
+                        'separate from an optional total budget')
     add_compile_workers(p)
     p.add_argument('--gdn-kernels', choices=('auto', 'off'), default='auto',
                    help='use off to compare with PyTorch GDN without the local CUDA probe')
     p.add_argument('--gdn-probe-seconds', type=int,
-                   help='CUDA GDN probe limit (15%% of budget up to 45s, no extra cap for GDN modes)')
+                   help='optional hard CUDA GDN probe limit, separate from the progress watchdog')
     p.add_argument('--repeats', type=int, help='timed updates per arm (3 for the KAI sweep, otherwise 5)')
     p.add_argument('--json', type=Path, metavar='FILE', help='also save measurements to a new JSON file')
     args = p.parse_args(argv)
@@ -218,8 +218,7 @@ def parse(argv, *, started, description):
     gdn_focus = args.focus in ('gdn', 'packed-gdn')
     args._auto_timeout = args.timeout is None
     if args._auto_timeout:
-        compiling = args.focus == 'compile' or args.focus == 'combo' and args.compile_mode != 'off'
-        args.timeout = 240 if gdn_focus or compiling else 120
+        args.timeout = 900
     if gdn_focus and (args.device != 'cuda' or args.gdn_kernels == 'off'):
         p.error(f'--focus {args.focus} needs CUDA and enabled GDN kernels')
     if args.focus == 'gdn' and (args.data or args.token_budget is not None):
@@ -282,7 +281,7 @@ def parse(argv, *, started, description):
     if args.focus == 'cp':
         args.examples = 1
     min_examples = 1 if long_ce or fixed_layout(args) else 2
-    if (args.budget_seconds < 1 or args.max_length < 4 or (args.examples is not None and args.examples < min_examples)
+    if ((args.budget_seconds is not None and args.budget_seconds < 1) or args.max_length < 4 or (args.examples is not None and args.examples < min_examples)
             or args.repeats < 3 or args.timeout < 1
             or args.gdn_probe_seconds is not None and args.gdn_probe_seconds < 1
             or args.chunk_size < 1 or args.token_budget is not None and args.token_budget < 1):

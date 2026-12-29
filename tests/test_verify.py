@@ -87,7 +87,8 @@ class VerifyTests(unittest.TestCase):
     def test_cold_control_restarts_once_and_keeps_the_same_backend(self):
         report, calls = self.simulate(dict(status='timeout', timeout_phase='gdn_probe', error='cold'), {})
         self.assertTrue(report['ok'])
-        self.assertEqual(calls[0]['probe_seconds'], 45)
+        self.assertIsNone(calls[0]['probe_seconds'])
+        self.assertTrue(calls[0]['progress_timeout'])
         self.assertEqual(calls[0]['workload'], calls[1]['workload'])
         self.assertEqual(calls[0]['linear_ce'], calls[1]['linear_ce'])
         self.assertTrue(all(c['gdn_kernels'] == 'off' and c['probe_seconds'] is None for c in calls[1:]))
@@ -241,7 +242,7 @@ class VerifyTests(unittest.TestCase):
             self.assertEqual((args.max_length, args.examples, args.parallelism), (2048, 1, 'single'))
             verify.main(['--focus', 'packed-gdn'])
             args = run.call_args.args[0]
-            self.assertEqual((args.timeout, args.parallelism), (240, 'single'))
+            self.assertEqual((args.timeout, args.parallelism), (900, 'single'))
             for options in (['packed-gdn', '--device', 'cpu'], ['packed-gdn', '--gdn-kernels', 'off'],
                             ['packed-gdn', '--parallelism', 'ddp'], ['long-ce', '--data', 'train'], ['long-ce', '--examples', '4'],
                             ['packing', '--fused'], ['packing', '--parallelism', 'ddp']):
@@ -340,12 +341,14 @@ class GdnDiagnosticTests(unittest.TestCase):
                 self.assertEqual(worker.call_count, len(outcomes))
                 for call in worker.call_args_list:
                     self.assertEqual(call.args[1], 'GPU-1')
-                    self.assertEqual(call.kwargs['startup_timeout'], 240)
+                    self.assertEqual(call.kwargs['startup_timeout'], 900)
                     data = call.kwargs['payload']
                     self.assertTrue(data['require_gdn_kernels'])
                     self.assertEqual(data['gdn_compile_workers'], 1)
                     self.assertEqual(data['mixed_precision'], 'off')
                     self.assertIsNone(data['probe_seconds'])
+                    self.assertIsNone(data['end_by'])
+                    self.assertTrue(data['progress_timeout'])
                     self.assertNotIn('snapshot_path', data)
 
     def test_probe_instruments_real_call_boundaries_and_restores_hooks(self):

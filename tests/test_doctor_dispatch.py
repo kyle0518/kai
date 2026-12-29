@@ -38,9 +38,13 @@ class DispatchTests(unittest.TestCase):
                                                       'self.torch.cuda.is_available')]
             self.assertFalse(queries, f'Move hardware checks from {path.name} {queries} into tests/gpu/')
 
-    def invoke(self, groups, callback, *, fails=False):
+    def invoke(self, groups, callback, *, fails=False, budget=None, timeout=None):
         with patch.object(process, 'run_live', side_effect=callback):
-            args = ['doctor', '--gpu-tests', *groups, '--budget-seconds', '11', '--json', str(self.output)]
+            args = ['doctor', '--gpu-tests', *groups, '--json', str(self.output)]
+            if budget is not None:
+                args.extend(('--budget-seconds', str(budget)))
+            if timeout is not None:
+                args.extend(('--timeout', str(timeout)))
             if fails:
                 with self.assertRaises(SystemExit) as error:
                     cli.main(args)
@@ -57,7 +61,10 @@ class DispatchTests(unittest.TestCase):
             def test_unavailable(self):
                 self.skipTest('not installed')
 
-        def fake(command, *, deadline):
+        def fake(command, *, deadline, progress_path, idle_timeout):
+            self.assertIsNone(deadline)
+            self.assertEqual(idle_timeout, 900)
+            self.assertEqual(progress_path, Path(command[4]))
             self.assertEqual(command[1:4], ['-u', '-m', 'tests.gpu'])
             self.assertEqual(command[5:], ['ce', 'transfer'])
             run_groups(Path(command[4]), dict(checks=[]), command[5:], load=lambda _: SimpleNamespace(Case=Fixture))
@@ -71,20 +78,36 @@ class DispatchTests(unittest.TestCase):
         self.assertIn('PARTIAL: skipped checks were not verified', self.terminal.getvalue())
 
     def test_default_order_and_budget_preserve_partial_results(self):
-        def timeout(command, *, deadline):
+        def timeout(command, *, deadline, **kwargs):
+            self.assertIsInstance(deadline, float)
             self.assertEqual(tuple(command[5:]), GROUPS)
             Path(command[4]).write_text(json.dumps(dict(active='next', complete=False,
                                                        checks=[dict(name='first', status='passed')])))
             return 124
 
-        report = self.invoke([], timeout, fails=True)
+        report = self.invoke([], timeout, fails=True, budget=11)
         self.assertEqual(report['checks'][0]['name'], 'first')
         self.assertEqual(report['status'], 'failed')
         self.assertEqual(report['error']['type'], 'TimeoutError')
         self.assertIn('during next', self.terminal.getvalue())
 
+    def test_idle_timeout_preserves_checks_without_a_total_budget(self):
+        def stalled(command, *, deadline, progress_path, idle_timeout):
+            self.assertIsNone(deadline)
+            self.assertEqual(idle_timeout, 13)
+            progress_path.write_text(json.dumps(dict(active='stalled', complete=False,
+                                                     checks=[dict(name='first', status='passed')])))
+            return process.IDLE_TIMEOUT_EXIT
+
+        report = self.invoke([], stalled, fails=True, timeout=13)
+        self.assertEqual(report['checks'][0]['name'], 'first')
+        self.assertEqual(report['status'], 'failed')
+        self.assertIsNone(report['options']['budget_seconds'])
+        self.assertIn('No GPU test progress for 13s', report['error']['message'])
+        self.assertIn('stalled', report['error']['message'])
+
     def test_cleanup_failure_preserves_completed_hardware_checks(self):
-        def cleanup_failure(command, *, deadline):
+        def cleanup_failure(command, *, deadline, **kwargs):
             Path(command[4]).write_text(json.dumps(dict(active='gdn', complete=False,
                                                        checks=[dict(name='transfer', status='passed')])))
             raise RuntimeError('Trial cleanup did not finish within 5s')
@@ -102,7 +125,7 @@ class DispatchTests(unittest.TestCase):
                 with self.subTest(case=1):
                     self.fail('failed check')
 
-        def failed(command, *, deadline):
+        def failed(command, *, deadline, **kwargs):
             run_groups(Path(command[4]), dict(checks=[]), ['ce'], load=lambda _: SimpleNamespace(Case=Fixture))
             return 0
 
@@ -113,7 +136,7 @@ class DispatchTests(unittest.TestCase):
 
     def test_incompatible_options_never_launch(self):
         with patch.object(process, 'run_live') as launch:
-            for flags in (['missing'], ['ce', 'ce'], ['--device', 'cpu'], ['--budget-seconds', '0']):
+            for flags in (['missing'], ['ce', 'ce'], ['--device', 'cpu'], ['--budget-seconds', '0'], ['--timeout', '0']):
                 with self.assertRaises(SystemExit) as error:
                     cli.main(['doctor', '--gpu-tests', *flags])
                 self.assertEqual(error.exception.code, 2)

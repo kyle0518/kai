@@ -1,7 +1,16 @@
 """Keep configuration, launches and reverse-order comparisons within one deadline."""
 from contextlib import contextmanager
+import math
 import signal
 from time import perf_counter
+
+
+def end_time(args):
+    return math.inf if args.budget_seconds is None else args.started + args.budget_seconds
+
+
+def budget_label(seconds):
+    return 'no total time limit' if seconds is None else f'budget {seconds:g}s including setup'
 
 
 @contextmanager
@@ -9,6 +18,9 @@ def setup_budget(deadline, *, clock=perf_counter):
     """Limit configuration and tokenizer work on the Linux CLI before any GPU worker starts."""
     def expired(*_):
         raise TimeoutError('Verification time budget exhausted during setup')
+    if deadline is None or math.isinf(deadline):
+        yield
+        return
     remaining = deadline - clock()
     if remaining <= 0:
         expired()

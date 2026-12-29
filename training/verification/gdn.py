@@ -1,15 +1,16 @@
 """Budget a cold probe and a fresh-process probe of the same CUDA backend."""
 import os
+import math
 from types import SimpleNamespace
 
 from .. import qwen
 from ..planning import hardware
 from .devices import default_precision
-from .budget import setup_budget
+from .budget import budget_label, end_time, setup_budget
 
 
 def run(args, torch, *, worker, clock):
-    deadline = args.started + args.budget_seconds
+    deadline = end_time(args)
     with setup_budget(deadline, clock=clock):
         count = torch.cuda.device_count()
         if not count:
@@ -22,10 +23,11 @@ def run(args, torch, *, worker, clock):
         revision = hardware.model_revision(args.model, args.revision)
         config = qwen.config_for_model(args.model, revision).to_dict()
     print(f'KAI verify | GDN diagnostic | {args.model} | cuda:{index} {torch.cuda.get_device_name(index)} '
-          f'| {precision} | budget {args.budget_seconds}s | no training weights or fallback', flush=True)
+          f'| {precision} | {budget_label(args.budget_seconds)} | no training weights or fallback', flush=True)
     report = dict(focus='gdn', model=args.model, revision=revision, precision=precision,
-                  cuda_indices=[index], budget_seconds=args.budget_seconds, runs=[])
-    payload = dict(verify=True, gdn_diagnostic=True, mode='single', device='cuda', end_by=deadline,
+                  cuda_indices=[index], budget_seconds=args.budget_seconds, idle_timeout_seconds=args.timeout, runs=[])
+    payload = dict(verify=True, gdn_diagnostic=True, mode='single', device='cuda',
+                   end_by=None if math.isinf(deadline) else deadline, progress_timeout=True,
                    model=args.model, revision=revision, config=config, stage=args.stage, architecture='dense',
                    mixed_precision=precision, optimizer=args.optimizer, tf32=False, batch_size=1, max_length=64,
                    require_gdn_kernels=True, gdn_compile_workers=args.gdn_compile_workers,
@@ -36,7 +38,8 @@ def run(args, torch, *, worker, clock):
         if remaining < (10 if report['runs'] else 1):
             print(f'{name} SKIP | insufficient budget', flush=True)
             break
-        print(f'{name} | startup limit {min(remaining, args.timeout):.0f}s', flush=True)
+        available = '' if math.isinf(remaining) else f' | {remaining:.0f}s total left'
+        print(f'{name} | {args.timeout}s without progress{available}', flush=True)
         events = []
 
         def show(message, *, count=None):

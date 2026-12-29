@@ -88,10 +88,10 @@ This runs the environment preflight plus a tiny locally constructed Qwen3.5 forw
 Run the isolated hardware regression suite on the target GPU host separately from the smoke check:
 
 ```bash
-./kai doctor --gpu-tests --budget-seconds 300 --json gpu-tests.json
+./kai doctor --gpu-tests --json gpu-tests.json
 ```
 
-It uses small local fixtures rather than model-weight downloads or a training dataset. Select only the relevant groups (for example, `--gpu-tests transfer ce parallel`) and allow more time for cold GDN compilation if needed. A `partial` result means some checks were skipped; it is **not** full GPU validation. Failures, timeouts, or no passed check exit nonzero. For matched loss/gradient, peak VRAM and throughput comparisons of the actual execution options, use `./kai verify cpt --json verify.json` (all compatible groups by default; use `--checks` only to select a subset). See the [Verify reference](docs/reference/cli-reference.md#verify).
+It uses small local fixtures rather than model-weight downloads or a training dataset. Doctor GPU tests and Verify attempt all compatible checks without a default total time limit. Select only the relevant groups (for example, `--gpu-tests transfer ce parallel`), or set `--budget-seconds N` when you explicitly need a total limit. The independent `--timeout N` watchdog stops workers without new progress (default 900 seconds). A `partial` result means some checks were skipped; it is **not** full GPU validation. Failures, timeouts, or no passed check exit nonzero. For matched loss/gradient, peak VRAM and throughput comparisons of the actual execution options, use `./kai verify cpt --json verify.json` (all compatible groups by default; use `--checks` only to select a subset). See the [Verify reference](docs/reference/cli-reference.md#verify).
 
 The acceptance tool itself can be self-tested on CPU:
 

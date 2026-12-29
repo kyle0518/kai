@@ -3,6 +3,7 @@ from .. import execution
 from ..arguments import CONTEXT_MODES
 from ..planning.display import architecture_label
 from .recipe import GROUP_FOCUS, fixed_layout
+from .budget import budget_label
 
 
 def header(experiment, report):
@@ -42,12 +43,13 @@ def header(experiment, report):
     purpose = ('different architectures, compare training costs only' if lastkv
                else 'compare BF16 and FP8 cost and numerical drift, no equivalence claim' if focus == 'float8'
                else 'only matched, correct updates are compared')
-    print(f"Budget {args.budget_seconds}s including setup | {purpose}", flush=True)
+    print(f"{budget_label(args.budget_seconds)} | {args.timeout}s without progress | {purpose}", flush=True)
     if focus == 'packed-gdn':
         print('Packed GDN | segmented vs native | fixed segmented attention | no PyTorch fallback', flush=True)
     elif not cpu and getattr(args, 'gdn_kernels', 'auto') == 'auto':
         probe_seconds = experiment.probe_seconds
-        print(f'GDN probe budget {probe_seconds:g}s | fallback before the first measurement only', flush=True)
+        print((f'GDN probe limit {probe_seconds:g}s' if probe_seconds is not None else 'GDN probe: no separate time limit')
+              + ' | fallback before the first measurement only', flush=True)
 
 
 def worker_result(row, payload):

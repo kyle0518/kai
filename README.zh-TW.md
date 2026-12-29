@@ -88,10 +88,10 @@ source .venv/bin/activate
 到目標 GPU 主機後，可另外執行獨立硬體回歸，不必跑正式訓練：
 
 ```bash
-./kai doctor --gpu-tests --budget-seconds 300 --json gpu-tests.json
+./kai doctor --gpu-tests --json gpu-tests.json
 ```
 
-使用小型本機測試模型及合成資料，不下載模型權重或資料集。可以只選需要的群組（例如 `--gpu-tests transfer ce parallel`），GDN 首次編譯時間不足時可增加預算。`partial` 表示有測試被跳過，**不代表所有 GPU 測試通過**；失敗、逾時或完全沒有通過的測試會回傳非零。若要比較 CPT 執行優化的 loss、梯度、顯存峰值與吞吐量，使用 `./kai verify cpt --json verify.json`（預設自動測所有相容群組，只要單測部分才加 `--checks`），詳見[限時消融指南](docs/guides/verify.zh-TW.md)。
+使用小型本機測試模型及合成資料，不下載模型權重或資料集。Doctor GPU tests 與 Verify 預設沒有總時間上限，會嘗試所有相容項目。可以只選需要的群組（例如 `--gpu-tests transfer ce parallel`），也可以選填 `--budget-seconds N` 明確限制總時間。獨立的 `--timeout N` 無進度保護會停止卡住的程序（預設 900 秒）。`partial` 表示有測試被跳過，**不代表所有 GPU 測試通過**；失敗、逾時或完全沒有通過的測試會回傳非零。若要比較 CPT 執行優化的 loss、梯度、顯存峰值與吞吐量，使用 `./kai verify cpt --json verify.json`（預設自動測所有相容群組，只要單測部分才加 `--checks`），詳見[消融驗證指南](docs/guides/verify.zh-TW.md)。
 
 本機也可以用 CPU 驗證這個工具本身：
 
@@ -517,7 +517,7 @@ Loop 預設使用 8 層中央核心，並依模型 config 自動調整位置。`
 - **資料：**[資料格式](docs/data-formats.zh-TW.md) · [SFT Studio](docs/sft-studio.zh-TW.md) · [對話資料與評估](docs/research/sft-data-eval.md)
 - **訓練：**[CPT／SFT／RL／QAT](docs/guides/training-stages.zh-TW.md) · [命令與參數](docs/reference/cli-reference.zh-TW.md)
 - **評估：**[與原始模型比較](docs/research/stages/04-evaluation.zh-TW.md)
-- **效能：**[限時消融實驗](docs/guides/verify.zh-TW.md) · [多卡與精度](docs/guides/multi-gpu.zh-TW.md) · [優化器與學習率](docs/reference/optimizers.zh-TW.md) · [MTP](docs/reference/mtp.zh-TW.md)
+- **效能：**[消融驗證實驗](docs/guides/verify.zh-TW.md) · [多卡與精度](docs/guides/multi-gpu.zh-TW.md) · [優化器與學習率](docs/reference/optimizers.zh-TW.md) · [MTP](docs/reference/mtp.zh-TW.md)
 - **長跑：**[私有備份、限時與續跑](docs/guides/time-limits.zh-TW.md) · [Weights & Biases](docs/guides/wandb.zh-TW.md)
 - **專案：**[開發路線圖](ROADMAP.md)
 
