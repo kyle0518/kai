@@ -8,18 +8,34 @@ from training import activations
 class TransferTests(unittest.TestCase):
     def test_cuda_offload_and_input_stream(self):
         import torch
-        from torch.utils.checkpoint import checkpoint
         from training import train
         if not torch.cuda.is_available():
             self.skipTest('requires CUDA')
-        pool = activations.Offload(4096)
-        call = pool.wrap(checkpoint)
-        x = torch.randn(1024, device='cuda', requires_grad=True)
-        y = call(torch.sin, x, use_reentrant=False)
-        z = call(torch.cos, x, use_reentrant=False)
-        self.assertEqual((pool.peak, pool.live), (4096, 4096))
-        (y + z).sum().backward()
-        torch.testing.assert_close(x.grad, x.cos() - x.sin())
+        from copy import deepcopy
+        from training.activation_offload import attach
+
+        class Network(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.first = torch.nn.Linear(128, 256)
+                self.block = torch.nn.Sequential(torch.nn.Linear(256, 512), torch.nn.GELU(),
+                                                 torch.nn.Linear(512, 128))
+            def forward(self, x):
+                return self.block(self.first(x)).square().mean()
+
+        base = Network().cuda()
+        model = deepcopy(base)
+        x = torch.randn(128, 128, device='cuda')
+        pool = attach(model, 1024 << 10)
+        expected = base(x)
+        observed = model(x)
+        torch.testing.assert_close(observed, expected)
+        expected.backward()
+        observed.backward()
+        for a, b in zip(base.parameters(), model.parameters(), strict=True):
+            torch.testing.assert_close(a.grad, b.grad)
+        self.assertGreater(pool.peak, 0)
+        self.assertLessEqual(pool.peak, pool.limit)
         self.assertEqual(pool.live, 0)
         batch = [train.Example([1], [2, 3, 4]), train.Example([1, 3], [3])]
         model = NS(_kai_copy_stream=torch.cuda.Stream())

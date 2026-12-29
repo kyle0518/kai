@@ -63,6 +63,7 @@ def _execution(runner):
     if not runner.experiment.cpu:
         trial('h2d-prefetch', 'full', h2d='on')
         trial('offload', 'full', checkpointing='offload')
+        trial('offload-no-recompute', 'no-recompute', checkpointing='off+offload')
 
 
 def _kernels(runner):

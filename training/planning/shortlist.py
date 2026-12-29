@@ -60,12 +60,15 @@ def _batch_work(rows, batches, seed):
     return 1 - sum(lengths) / slots, len(bins)
 
 
-_RECOMPUTATION = ('off', 'mixer', 'alternate', 'mlp', 'full', 'offload')
+_RECOMPUTATION = ('off', 'mixer', 'alternate', 'mlp', 'full')
+
+
+from ..activations import split_policy, offload_enabled
 
 
 def _storage(layout):
     options = {layout.activation_checkpointing, *(name for name, _ in layout.activation_options)}
-    return min(_RECOMPUTATION.index(name) for name in options)
+    return min(_RECOMPUTATION.index(split_policy(name)[0]) for name in options)
 
 
 def _ce(layout):
@@ -75,7 +78,7 @@ def _ce(layout):
 def _preference(layout):
     # A chunk is useful if it frees enough VRAM to change another decision.
     # Keep smaller chunks in reserve for a real allocation failure.
-    return (layout.activation_checkpointing == 'offload', _ce(layout) in ('chunked', 'streamed'),
+    return (offload_enabled(layout.activation_checkpointing), _ce(layout) in ('chunked', 'streamed'),
             _storage(layout), -(layout.linear_ce or {}).get('chunk_size', 0))
 
 
@@ -127,7 +130,7 @@ class Shortlist:
                 if backend != 'streamed':
                     continue
                 regular = groups.get((place, batches, 'standard', kernel, cuts), ())
-                if any(_ce(p) == 'standard' and p.activation_checkpointing != 'offload' for p in regular):
+                if any(_ce(p) == 'standard' and not offload_enabled(p.activation_checkpointing) for p in regular):
                     # A full projection fits. Keep streamed CE in reserve for
                     # OOM or fewer recomputed layers, without an extra launch.
                     regular.extend(groups.pop((place, batches, backend, kernel, cuts)))
@@ -191,7 +194,7 @@ class Shortlist:
                   and all(_ce(p) == 'chunked' for p in group)):
                 reason = 'MP can avoid the CE split required on one GPU'
             if reason and any((any(getattr(p, 'memory_kernel', ())) or
-                               p.activation_checkpointing == 'offload' or
+                               offload_enabled(p.activation_checkpointing) or
                                getattr(p, 'fsdp_cpu_offload', False)) for p in group):
                 # A saving-dependent placement is a real candidate, not
                 # comparable to a slower or infeasible unoptimized baseline.

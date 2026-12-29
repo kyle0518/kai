@@ -14,7 +14,9 @@ def add_options(parser):
     loss_config.add_options(group)
     group.add_argument('--activation-checkpointing',
                        choices=('full', 'alternate', *activations.SELECTIVE, 'off', 'offload'),
-                       help='compare against full recomputation (default alternate)')
+                       help='compare against full recomputation (default alternate); legacy offload = full + CPU offload')
+    group.add_argument('--activation-offload', choices=('off', 'on'), nargs='?', const='on',
+                       help='compare CPU saved activation offload independently of recomputation')
     group.add_argument('--batch-size', type=int, help='fixed examples per microbatch per rank (default 1)')
     group.add_argument('--packing', choices=('off', 'bfd'), help='compare true BFD against physical-budget padded BFD on the same examples')
     group.add_argument('--h2d-prefetch', choices=('off', 'on'))
@@ -62,7 +64,7 @@ def check_combination(parser, args):
                 args.fused = True
         if (not args.sweep and args.parallelism in (*MP, 'fsdp2') or
                 any(getattr(args, name) is not None for name in (
-                    'loss_backend', 'logit_chunk_size', 'activation_checkpointing', 'batch_size', 'packing',
+                    'loss_backend', 'logit_chunk_size', 'activation_checkpointing', 'activation_offload', 'batch_size', 'packing',
                     'h2d_prefetch', 'attention_backend', 'fused_ops', 'ddp_batched_grad_copy', 'fsdp_policy',
                     'fsdp_prefetch_depth', 'ablate'))):
             parser.error('Combined recipe options require --focus combo')
@@ -109,7 +111,7 @@ def check_combination(parser, args):
     loss_config.check_args(parser, args, fused_candidate=args.sweep)
     args.chunk_size = args.logit_chunk_size if type(args.logit_chunk_size) is int else (128 if args.mtp else 256)
     args.batch_size = args.batch_size or 1
-    args.activation_checkpointing = args.activation_checkpointing or 'alternate'
+    args.activation_checkpointing = args.activation_checkpointing or ('full' if args.activation_offload == 'on' else 'alternate')
     args.compile_mode = args.compile_mode or 'off'
     args.attention_backend = args.attention_backend or 'sdpa'
     args.fused_ops = args.fused_ops or 'torch'

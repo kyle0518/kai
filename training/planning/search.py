@@ -177,6 +177,8 @@ class SearchSpace:
                               accumulation=units or args.gradient_accumulation,
                               activation_checkpointing=args.activation_checkpointing,
                               auto_activations=args._auto_activations and not args.no_benchmark,
+                              auto_offload=getattr(args, '_auto_offload', True) and not args.no_benchmark
+                              and getattr(args, 'compile_mode', 'off') in ('auto', 'off'),
                               context=execution.supports_context(args),
                               flash=getattr(args, 'attention_backend', 'auto') in kernels.FLASH,
                               flash_rescue=(local_flash if profile.get('packed_attention') in ('auto', 'native')

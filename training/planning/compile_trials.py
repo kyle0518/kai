@@ -179,8 +179,18 @@ class Finalist:
             trial.pop('float8', None)
         if self.layout.mode != 'fsdp2':
             trial.pop('fsdp_policy')
+        from ..activations import offload_enabled
+        # Compile and FP8 are separate unsupported combinations; never present
+        # a candidate with offload pending as a successful measured winner.
+        if offload_enabled(settings['activation_checkpointing']) and (
+                settings['compile_mode'] != 'off' or settings['float8_recipe'] != 'off'):
+            self.report.setdefault('skipped', []).append(dict(settings, reason='activation offload requires eager non-FP8'))
+            return None
         row = plan_benchmark.worker_command(self.layout, self.visible, payload=trial, show_progress=callback)
         row.update(settings)
+        if (row['status'] == 'passed' and offload_enabled(settings['activation_checkpointing'])
+                and not row.get('offloaded_bytes')):
+            row.update(status='failed', error='Worker did not exercise activation offload')
         if (row['status'] == 'passed' and settings['prefetch_depth']
                 and not (row.get('cpu_prefetch') or {}).get('background_fetches')):
             row.update(status='failed', error='Worker did not exercise CPU prefetch')
@@ -264,7 +274,8 @@ class Finalist:
             # have no alternatives and are never relaxed.
             base = self.layout.activation_checkpointing
             alternatives = [base, *(name for name, _ in self.layout.activation_options)]
-            for mode in ('full', 'offload'):
+            from ..activations import offload_enabled
+            for mode in ('full', 'offload', *(m for m in alternatives if offload_enabled(m) and m != 'offload')):
                 if mode in alternatives and mode != settings['activation_checkpointing']:
                     rescue = dict(settings, activation_checkpointing=mode)
                     if (fit := self.configured(rescue)).spare >= 0:

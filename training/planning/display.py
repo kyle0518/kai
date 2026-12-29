@@ -276,7 +276,8 @@ def print_report(result, *, details=False, default_data=False):
             print(f"LastKV | {lastkv['chunk_size']} tokens/chunk | up to {lastkv['chunks']} chunks | "
                   f"{lastkv['full_attention_layers']} Full Attention layers | trained history blending")
         if 'activation_checkpointing' in result:
-            print(f"Activation checkpointing {result['activation_checkpointing']} | H2D prefetch {result['h2d_prefetch']}")
+            print(f"Activation checkpointing {result['activation_checkpointing']} | "
+                  f"activation offload {result.get('activation_offload', 'off')} | H2D prefetch {result['h2d_prefetch']}")
         if cp := result.get('context_parallel'):
             print(f"Context parallel | {cp['world_size']} sequence shards | one data replica | "
                   f"{cp['query_heads_per_rank']} attention heads per rank")

@@ -22,8 +22,12 @@ def audit_worker(payload, model, hw):
         raise RuntimeError('Trial MTP head differs from the requested model')
     if getattr(model, '_kai_linear_ce', None) != payload['linear_ce']:
         raise RuntimeError('Combined trial did not install the requested CE policy')
-    if hw.get('activation_checkpointing') != payload['activation_checkpointing']:
+    from ..activations import policy_key, offload_enabled
+    activation = policy_key(payload['activation_checkpointing'], payload.get('activation_offload'))
+    if hw.get('activation_checkpointing') != activation:
         raise RuntimeError('Combined trial did not apply the requested activation policy')
+    if offload_enabled(activation) != hasattr(model, '_kai_offload'):
+        raise RuntimeError('Combined trial did not apply the requested activation offload')
     if (payload['h2d_prefetch'] == 'on') != hasattr(model, '_kai_copy_stream'):
         raise RuntimeError('Combined trial H2D prefetch differs from the requested recipe')
     if bool(payload.get('mp_pipeline')) != bool(getattr(model, '_kai_mp_pipeline', None)):

@@ -145,8 +145,9 @@ class Runner:
                 info = row.get('compile') or {}
                 if arm.compile_mode != 'off' and (info.get('mode') != arm.compile_mode or not info.get('graphs')):
                     raise ValueError('missing compiled graphs')
-                if arm.checkpointing == 'offload' and not row.get('offloaded_bytes'):
-                    raise ValueError('no activation checkpoints were offloaded')
+                from ..activations import offload_enabled
+                if offload_enabled(arm.checkpointing) and not row.get('offloaded_bytes'):
+                    raise ValueError('no saved activations were offloaded')
                 if ref.get('stage_ends') != row.get('stage_ends'):
                     raise ValueError('unmatched MP cuts')
                 if arm.packed:

@@ -146,7 +146,7 @@ class MemoryCombinations(unittest.TestCase):
             calls.append(payload.copy())
             if (payload['attention_backend'],payload['activation_checkpointing'])==('flash_attention_2','offload'):
                 return dict(status='passed',tokens_per_second=150,
-                            measured_peak_bytes=[int(8.5*GIB)],startup_peak_bytes=[int(8.5*GIB)])
+                            measured_peak_bytes=[int(8.5*GIB)],startup_peak_bytes=[int(8.5*GIB)],offloaded_bytes=256<<20)
             return dict(status='oom',error='simulated uncombined trial')
         flags=['plan','cpt','--goal','throughput','--json','--model','Qwen/Qwen3.5-0.8B',
                '--optimizer','adafactor','--max-length','8192','--batch-size','1',
@@ -160,7 +160,7 @@ class MemoryCombinations(unittest.TestCase):
         self.assertTrue(any(p['attention_backend']=='flash_attention_2' and p['activation_checkpointing']=='offload'
                             for p in calls))
         self.assertIn('--attention-backend flash_attention_2',doc['recommended_usage'])
-        self.assertIn('--activation-checkpointing offload',doc['recommended_usage'])
+        self.assertIn('--activation-offload on',doc['recommended_usage'])
 
     def test_four_replica_chunk64_reaches_worker_and_command(self):
         cards=[self.gpu(i,free,False) for i,free in enumerate((18,18,14.46,14.46))]

@@ -3,15 +3,44 @@ from dataclasses import dataclass
 
 
 SELECTIVE = ('mixer', 'mlp')
+CHECKPOINTS = ('full', 'alternate', *SELECTIVE, 'off')
+
+
+def split_policy(checkpointing, offload=None):
+    # Legacy checkpointing=offload and internal planner combination keys
+    # remain serialized-compatible; the public CLI has distinct switches.
+    mode = checkpointing or 'full'
+    encoded = mode == 'offload' or mode.endswith('+offload')
+    mode = 'full' if mode == 'offload' else mode.removesuffix('+offload')
+    return mode, encoded or offload == 'on'
+
+
+def policy_key(checkpointing, offload=None):
+    mode, enabled = split_policy(checkpointing, offload)
+    return ('offload' if mode == 'full' else mode + '+offload') if enabled else mode
+
+
+def offload_enabled(policy):
+    return split_policy(policy)[1]
+
+
+def offload_supported(mode, *, pipeline=False, compile_mode='off'):
+    # FSDP/CP can replace parameter storage during forward; pipeline bypasses
+    # the root forward; Inductor has its own saved-activation partitioning.
+    return mode in (None, 'single', 'ddp', 'mp', 'split', 'auto') and not pipeline and compile_mode in (None, 'off', 'auto')
+
 
 
 def add_options(parser, *, planner=False):
     parser.add_argument('--activation-checkpointing', choices=(('auto',) if planner else ()) +
-                        ('full', 'alternate', *SELECTIVE, 'off', 'offload'), default='auto' if planner else None,
+                        (*CHECKPOINTS, 'offload'), default='auto' if planner else None,
                         help='recompute every layer, every other layer, only attention and Gated DeltaNet '
-                             '(mixer), only MLPs (mlp), none, or store checkpoint inputs on CPU')
+                             '(mixer), only MLPs (mlp), or none; legacy offload means full + CPU activation offload')
+    parser.add_argument('--activation-offload', choices=(('auto',) if planner else ()) + ('off', 'on'),
+                        default='auto' if planner else None, nargs='?', const='on',
+                        help='store eligible saved activations on CPU independently of recomputation')
     parser.add_argument('--activation-offload-mib', type=int, default=1024,
-                        help='maximum live pinned checkpoint input payload per process (default 1024 MiB)')
+                        help='maximum live pinned activation payload per process (default 1024 MiB)')
     parser.add_argument('--h2d-prefetch', choices=(('auto',) if planner else ()) + ('on', 'off'),
                         default='auto' if planner else 'off', help='stage one CUDA microbatch ahead on a copy stream')
 
@@ -20,75 +49,34 @@ def check(parser, args):
     if getattr(args, 'activation_offload_mib', 1) < 1:
         parser.error('--activation-offload-mib must be positive')
     mode = getattr(args, 'activation_checkpointing', None)
+    requested = getattr(args, 'activation_offload', None)
+    if offload_enabled(mode) and requested == 'off':
+        parser.error('--activation-checkpointing offload conflicts with --activation-offload off')
+    mode, offload = split_policy(mode, requested)
+    if offload and (getattr(args, 'float8', None) not in (None, 'off', 'auto') or
+            not offload_supported(getattr(args, 'parallelism', None),
+                pipeline=getattr(args, 'mp_pipeline', False), compile_mode=getattr(args, 'compile_mode', 'off'))):
+        parser.error('Activation offload requires single, DDP or serial MP with compilation and FP8 off')
     h2d = getattr(args, 'h2d_prefetch', 'off')
-    if getattr(args, 'device', 'cuda') != 'cuda' and (mode == 'offload' or h2d == 'on'):
+    if getattr(args, 'device', 'cuda') != 'cuda' and (offload or h2d == 'on'):
         parser.error('Activation offload and H2D prefetch require CUDA')
-    if getattr(args, 'device', None) == 'tpu' and mode not in (None, 'full'):
+    if getattr(args, 'device', None) == 'tpu' and mode not in ('full',):
         parser.error('TPU requires full activation checkpointing')
     if h2d == 'on' and (getattr(args, 'parallelism', None) == 'mp-pipeline' or getattr(args, 'mp_pipeline', False)):
         parser.error('MP pipeline manages its own input streams')
 
 
 def flags(args):
-    mode = getattr(args, 'activation_checkpointing', None)
-    if mode in ('alternate', *SELECTIVE, 'off', 'offload'):
+    requested = getattr(args, 'activation_offload', None)
+    mode, enabled = split_policy(getattr(args, 'activation_checkpointing', None), requested)
+    if mode in ('alternate', *SELECTIVE, 'off'):
         yield from ('--activation-checkpointing', mode)
-    if mode == 'offload':
-        yield from ('--activation-offload-mib', str(args.activation_offload_mib))
+    if enabled:
+        yield from ('--activation-offload', 'on', '--activation-offload-mib', str(args.activation_offload_mib))
+    elif requested == 'off':
+        yield from ('--activation-offload', 'off')
     if getattr(args, 'h2d_prefetch', None) == 'on':
         yield from ('--h2d-prefetch', 'on')
-
-
-class Offload:
-    """Store only positional decoder checkpoint inputs, never parameters or CE."""
-    def __init__(self, limit):
-        self.limit = limit
-        self.live = 0
-        self.peak = 0
-
-    def wrap(self, checkpoint):
-        import torch
-
-        def run(function, hidden, *args, **kwargs):
-            size = hidden.numel() * hidden.element_size()
-            if not hidden.is_cuda or self.live + size > self.limit:
-                return checkpoint(function, hidden, *args, **kwargs)
-
-            hidden_id = id(hidden)
-
-            def pack(tensor):
-                if id(tensor) != hidden_id:
-                    return tensor.detach()
-                host = torch.empty_like(tensor, device='cpu', pin_memory=True)
-                host.copy_(tensor.detach(), non_blocking=True)
-                ready = torch.cuda.current_stream(tensor.device).record_event()
-                self.live += size
-                self.peak = max(self.peak, self.live)
-                return Stored(self, host, tensor.device, ready, size)
-
-            def unpack(value):
-                if isinstance(value, Stored):
-                    torch.cuda.current_stream(value.device).wait_event(value.ready)
-                    return value.host.to(value.device, non_blocking=True)
-                return value
-
-            # The non-reentrant checkpoint installs its own inner hooks during
-            # the layer body. Only the boundary save goes through this context.
-            with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
-                return checkpoint(function, hidden, *args, **kwargs)
-        return run
-
-
-@dataclass
-class Stored:
-    budget: Offload
-    host: object
-    device: object
-    ready: object
-    size: int
-
-    def __del__(self):
-        self.budget.live -= self.size
 
 
 def _selective_forward(self, *args, **kwargs):
@@ -151,18 +139,28 @@ def _selective(layers, mode):
 
 
 def configure(model, args, hardware):
-    mode = getattr(args, 'activation_checkpointing', None) or 'full'
-    hardware['activation_checkpointing'] = mode
+    requested = getattr(args, 'activation_checkpointing', None)
+    independent = getattr(args, 'activation_offload', None)
+    mode, offload = split_policy(requested, independent)
+    hardware['activation_checkpointing'] = policy_key(mode, 'on' if offload else 'off')
+    hardware['activation_offload'] = 'on' if offload else 'off'
     if mode in SELECTIVE:
         _selective(model.model.layers, mode)
     elif mode != 'full':
-        if mode == 'offload':
-            pool = model._kai_offload = Offload(args.activation_offload_mib << 20)
         for i, layer in enumerate(model.model.layers):
-            if mode == 'offload':
-                layer._gradient_checkpointing_func = pool.wrap(layer._gradient_checkpointing_func)
-            elif mode == 'off' or (mode == 'alternate' and i % 2):
+            if mode == 'off' or (mode == 'alternate' and i % 2):
                 layer.gradient_checkpointing = False
+    if offload:
+        if getattr(args, 'mp_pipeline', None) is None:
+            args.mp_pipeline = False
+        parallel = getattr(args, 'parallelism', None)
+        if (getattr(args, 'fsdp2', False) or getattr(args, 'context_parallel', False)
+                or getattr(args, 'float8', None) not in (None, 'off', 'auto')
+                or not offload_supported(parallel, pipeline=getattr(args, 'mp_pipeline', False),
+                                         compile_mode=getattr(args, 'compile_mode', 'off'))):
+            raise ValueError('Activation offload requires single, DDP or serial MP with compilation and FP8 off')
+        from .activation_offload import attach
+        attach(model, args.activation_offload_mib << 20)
     if getattr(args, 'h2d_prefetch', 'off') == 'on':
         import torch
         if getattr(args, 'mp_pipeline', False):

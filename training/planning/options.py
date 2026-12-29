@@ -127,6 +127,11 @@ def parse(argv):
     args._auto_activations = args.activation_checkpointing == 'auto'
     if args._auto_activations:
         args.activation_checkpointing = 'full'
+    from ..activations import policy_key, offload_enabled
+    if offload_enabled(args.activation_checkpointing) and args.activation_offload == 'off':
+        parser.error('--activation-checkpointing offload conflicts with --activation-offload off')
+    args._auto_offload = args.activation_offload == 'auto' and not offload_enabled(args.activation_checkpointing)
+    args.activation_checkpointing = policy_key(args.activation_checkpointing, args.activation_offload)
     if args.h2d_prefetch == 'on' and args.parallelism is None and args.mp_pipeline is None:
         args.mp_pipeline = False
     args._fixed_batch = args.batch_size is not None

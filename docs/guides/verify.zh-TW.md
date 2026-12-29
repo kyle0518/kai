@@ -91,7 +91,8 @@ Liger fused CE 透過公開 functional API 根據實際監督位置數、隱藏�
 | 功能 | 啟用範例 | 移除後的對照 |
 |---|---|---|
 | `ce` | `--loss-backend streamed`，也可用 chunked、fused、cut | standard CE |
-| `checkpoint` | `--activation-checkpointing alternate`、mixer、mlp、off 或 offload | full 全層重算 |
+| `checkpoint` | `--activation-checkpointing alternate`、mixer、mlp、off | full 全層重算（保留 offload 設定） |
+| `activation-offload` | `--activation-offload on` | 同一重算策略、關閉 offload |
 | `compile` | `--compile mlp` 或 block | eager |
 | `packing` | `--packing bfd --token-budget 640` | 相同分組，改回補齊。變長核心固定使用 segmented |
 | `h2d` | `--h2d-prefetch on` | 關閉 GPU 輸入預取 |
@@ -279,3 +280,13 @@ Linux 上若工作目錄有足夠空間，第一組會把初始 FP32 權重暫�
 `--data` 只從 train.jsonl 前 64 個樣本或 CPT 視窗抽樣長度與監督量。若要求超過 64 個樣本，讀取上限會跟著增加。需有相符 tokenizer，資料完整性請另用 prepare 檢查。此取樣可能受資料排序影響。可用 `--examples`、`--max-length`、`--chunk-size` 和 `--token-budget` 調整工作量。預算有限時優先降低長度或樣本數，保留至少五步測量。
 
 正式選型可用 `kai plan cpt --goal throughput`，搭配真實資料目錄、視窗與預算。Plan 另有 `--benchmark-cache DIR`，會在實機暖機與相容性檢查通過後才重用計時。`kai verify` 每次都實測。
+
+
+只測真正 saved-activation offload（使用同一個 no-recompute control）：
+
+```bash
+./kai verify cpt --kai --focus combo --parallelism single \
+  --activation-checkpointing off --activation-offload on --ablate activation-offload
+```
+
+若 control 本身 OOM，無法建立有效的相對比較；請縮短 context、降低 batch 或選擇可容納兩者的配置。實際 pinned payload 並不等於減少的 GPU 峰值。

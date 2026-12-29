@@ -101,8 +101,9 @@ def ce_layouts(args, choices, estimate):
     blocked, fits, refinements = set(), set(), set()
 
     def no_recompute(layout):
-        return (getattr(layout, 'activation_checkpointing', None) == 'off' or
-                any(name == 'off' for name, _ in getattr(layout, 'activation_options', ())))
+        from .activations import split_policy
+        return (split_policy(getattr(layout, 'activation_checkpointing', None))[0] == 'off' or
+                any(split_policy(name)[0] == 'off' for name, _ in getattr(layout, 'activation_options', ())))
 
     for choice in choices:
         for layout in estimate(choice):

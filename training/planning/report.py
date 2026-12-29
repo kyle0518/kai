@@ -213,8 +213,11 @@ def report(args, torch, *, progress=None, hooks=None):
                 result['reason'] = 'None of the tested layouts completed the synthetic training trial.'
     if layout and layout.required_varlen_attention and not chosen.get('varlen'):
         args.varlen_attention = layout.required_varlen_attention
-    args.activation_checkpointing = result['activation_checkpointing'] = chosen.get(
-        'activation_checkpointing', layout.activation_checkpointing if layout else args.activation_checkpointing)
+    from ..activations import split_policy
+    selected_policy = chosen.get('activation_checkpointing', layout.activation_checkpointing if layout else args.activation_checkpointing)
+    checkpoint, offload = split_policy(selected_policy)
+    args.activation_checkpointing = result['activation_checkpointing'] = checkpoint
+    args.activation_offload = result['activation_offload'] = 'on' if offload else 'off'
     args.h2d_prefetch = result['h2d_prefetch'] = chosen.get('h2d_prefetch', 'on' if args.h2d_prefetch == 'on' else 'off')
     if layout is not None and layout.mode == 'fsdp2':
         args.fsdp_cpu_offload = result['fsdp_cpu_offload'] = layout.fsdp_cpu_offload

@@ -187,7 +187,7 @@ class VerificationDefaultTests(unittest.TestCase):
                            step_seconds=[spec['supervised_tokens'] / rate] * payload['samples'], warmup_seconds=.1)
                 if payload.get('snapshot_path') and not payload.get('reuse_snapshot'):
                     row.update(snapshot_status='saved', initialization_seconds=.01)
-                if payload.get('activation_checkpointing') == 'offload':
+                if payload.get('activation_offload') == 'on':
                     row['offloaded_bytes'] = 256
                 return row
             finally:

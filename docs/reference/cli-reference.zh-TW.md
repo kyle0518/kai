@@ -60,8 +60,8 @@ CPT 吞吐量規劃會在不更改使用者指定架構及手動固定設定的�
 - `doctor --gpu-tests` 在獨立程序執行實體 GPU 回歸，預設沒有總時間上限，選填 `--budget-seconds N` 可限制整場；`--timeout N` 是無進度保護（預設 900 秒）。終端直接列出每個結果。可按順序選 `transfer`（非同步搬移）、`ce`（梯度與峰值）、`parallel`（雙卡 DDP 和管線）、`attention`、`resume`（原生 BF16 續跑）和 `gdn`。各組使用小型本地模型和合成資料。缺少硬體或選用套件會列為跳過。發生錯誤、逾時或完全沒有結果時回傳非零。需要留存結果時加 `--json FILE`。此模式與 `--gpu-smoke` 分開執行。
 - `verify --focus execution` 比較重算、預取與 CPU 卸載，`verify --focus mp` 比較相同切點的串行與流水線 MP。變更硬體、精度、核心版本或程式路徑後，可針對該項重新驗證。
 - `plan` 實際執行訓練更新，量測吞吐、每卡顯存與暖機成本。保留訓練本身的非有限值防護和必要的核心探測。跨配置的 loss 與梯度抽樣對照由 `verify` 執行。
-- `train` 預設 `--activation-checkpointing full`。選 `alternate` 每隔一層重算，`mixer` 只重算注意力或 GDN，`mlp` 只重算前饋層，`off` 關閉解碼層重算，`offload` 將部分重算輸入移到 CPU。`--activation-offload-mib` 預設每個程序最多保留 1024 MiB 的有效卸載資料。`--h2d-prefetch on` 用獨立 CUDA stream 預先搬移下一個微批，MP 流水線自行處理輸入。續跑時要保留這些設定，請再傳入旗標。
-- Plan 會估算可行的重算設定，多個微批才試預取。單卡、DDP 或 FSDP2 顯存不足時才會自動嘗試 CPU 卸載。可用上述旗標固定選項。
+- `train` 預設 `--activation-checkpointing full`。選 `alternate` 每隔一層重算，`mixer` 只重算注意力或 GDN，`mlp` 只重算前饋層，`off` 關閉解碼層重算。`--activation-offload on` 可獨立將符合條件的 saved activation 搬至 CPU pinned memory；搭配 `--activation-checkpointing off --activation-offload on` 則不重算解碼層、改搬移保留的 activation。舊 `--activation-checkpointing offload` 等同 full 重算＋offload。`--activation-offload-mib` 預設每個程序最多保留 1024 MiB 的有效卸載資料；參數儲存、view、不支援及超過預算的張量留在 GPU。上限不是 pinned allocator cache 或整體 RSS 的保證。`--h2d-prefetch on` 用獨立 CUDA stream 預先搬移下一個微批，MP 流水線自行處理輸入。續跑時要保留這些設定，請再傳入旗標。
+- Activation offload 目前支援 eager 單卡、DDP 與 serial MP；不支援 FSDP2／CP、MP pipeline、FP8 或 torch.compile 同時啟用。Plan 會實測有需要且可能可行的組合，純估算不計入 offload 節省。以 `--activation-offload off` 固定關閉。Verify 分別比較 full＋offload、no-recompute＋offload 與相同 checkpoint control，報告實際搬移／恢復量、pinned 峰值及回退。
 
 <a id="plan"></a>
 ## 規劃：`./kai plan`

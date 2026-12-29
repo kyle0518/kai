@@ -162,6 +162,14 @@ def _verify(report):
     for run in report.get('runs', ()):
         if reason := run.get('error') or run.get('reason'):
             print(f"  {run['name']}: {str(reason).splitlines()[0]}")
+        if stats := run.get('activation_offload'):
+            mib = 2**20
+            print(f"  {run['name']} | checkpoint {run.get('activation_checkpointing', '-')} | "
+                  f"pinned peak {stats['peak_bytes']/mib:.1f}/{stats['limit_bytes']/mib:.0f} MiB | "
+                  f"moved {stats['moved_bytes']/mib:.1f} MiB ({stats['moved_tensors']} saves) | "
+                  f"restored {stats['restored_bytes']/mib:.1f} MiB | "
+                  f"budget fallback {stats['budget_fallback_bytes']/mib:.1f} MiB | "
+                  f"host allocation fallback {stats['allocation_fallback_bytes']/mib:.1f} MiB")
         if stats := run.get('cost_comparison'):
             _comparison(run['name'] + ' (FP8 drift, not parity)', stats)
         if info := run.get('compile'):

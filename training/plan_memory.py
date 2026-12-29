@@ -157,6 +157,8 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
                     activation_checkpointing='full', activation_offload_mib=0, context_size=1, flash=False,
                     attention_max_length=None):
     """One allowance per position in the trainer's placement, in CUDA bytes."""
+    from .activations import split_policy
+    activation_checkpointing, activation_offload = split_policy(activation_checkpointing)
     # Bound both the padded input length and supervised positions by max_length.
     # CPT usually scores almost every token. SFT only gathers targets, but without
     # reading the prepared data it is unsafe to assume targets are short.
@@ -306,14 +308,21 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
             # though some of its projections are inside the checkpoint.
             stash += 4 * n * shape.loop_lora_workspace * sum(
                 start <= i < end for i in shape.loop_lora_layers)
-        elif activation_checkpointing == 'offload':
-            # Only the residual input to each checkpoint moves to the host.
-            # Leave one in transit and one being restored. Bound by the rank budget.
-            if mode != 'split' and not mp_pipeline and hidden:
-                # Only whole saves can move. Reserve FP32 capacity and credit
-                # the smaller AMP representation if residuals use that dtype.
-                slots = (activation_offload_mib << 20) // (4 * hidden)
-                stash -= precision * hidden * min(max(0, len(groups) - 2), slots)
+        if activation_offload and mode not in ('split', 'fsdp2', 'cp', 'cp-fsdp2') and not mp_pipeline and hidden:
+            # Only saved activations are candidates; parameters/state, local
+            # recompute workspace, live histories and CE are not credited.
+            # The retained-workspace allowance is a ceiling: a real worker
+            # must still pass because views/aliases may stay resident.
+            limit = activation_offload_mib << 20
+            slots = limit // (4 * hidden)
+            boundary_credit = precision * hidden * min(max(0, len(groups) - 2), slots)
+            additional = 0
+            if activation_checkpointing in ('alternate', 'off'):
+                additional = sum(retained[g[0]] for g in groups
+                                 if activation_checkpointing == 'off' or g[0] % 2)
+            elif activation_checkpointing in ('mixer', 'mlp'):
+                additional = sum(retained[g[0]] for g in groups)
+            stash -= min(limit, boundary_credit + additional)
         # FP32 delta, RMS, tanh and their backward saves at each local gate.
         stash += 6 * 4 * hidden * sum(start <= g[-1] < end for g in shape.dual_cores)
         block_work = 0

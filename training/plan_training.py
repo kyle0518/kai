@@ -35,7 +35,7 @@ from .planning.trials import compare_layouts
 def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             stage='cpt', mixed_precision='auto', tf32='auto', pipeline=None, parallelism=None, nproc=None,
             token_batching=False, token_memory_shape=None, mp_size=None, accumulation=None,
-            activation_checkpointing='full', activation_offload_mib=0, auto_activations=False, measure=True,
+            activation_checkpointing='full', activation_offload_mib=0, auto_activations=False, auto_offload=None, measure=True,
             fsdp_policy=None, modes=None, context=False, flash=False, fsdp_prefetch_depth=None, flash_rescue=None):
     """Compatibility generator; resolve patchable planner primitives on iteration."""
     yield from enumerate_layouts(
@@ -43,7 +43,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
         stage=stage, mixed_precision=mixed_precision, tf32=tf32, pipeline=pipeline, parallelism=parallelism,
         nproc=nproc, token_batching=token_batching, token_memory_shape=token_memory_shape, mp_size=mp_size,
         accumulation=accumulation, activation_checkpointing=activation_checkpointing,
-        activation_offload_mib=activation_offload_mib, auto_activations=auto_activations, measure=measure,
+        activation_offload_mib=activation_offload_mib, auto_activations=auto_activations, auto_offload=auto_offload, measure=measure,
         fsdp_policy=fsdp_policy, modes=modes, context=context, flash=flash,
         fsdp_prefetch_depth=fsdp_prefetch_depth, flash_rescue=flash_rescue,
         forecast_memory=lambda *a, **kw: estimate(*a, **kw),

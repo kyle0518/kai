@@ -138,6 +138,11 @@ def launch(worker, clock, experiment, arm, spec, payload, *, name, control, rema
                  show_progress=progress)
     if 'warmup_limit' in payload:
         row['warmup_limit'] = payload['warmup_limit']
+    if 'activation_checkpointing' in payload:
+        from ..activations import split_policy
+        checkpoint, enabled = split_policy(arm.checkpointing)
+        row['activation_checkpointing'] = checkpoint
+        row['activation_offload_enabled'] = enabled
     if experiment.layout == 'fsdp2':
         row['fsdp_policy'] = arm.fsdp_policy
     if events:

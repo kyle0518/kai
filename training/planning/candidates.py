@@ -1,5 +1,5 @@
 """Enumerate allowed single-host GPU layouts and evaluate per-device memory envelopes."""
-from .. import float8_training, precision
+from .. import activations, float8_training, precision
 from ..arguments import CONTEXT_MODES, PARALLEL_LAYOUTS
 from ..plan_memory import estimate, fsdp_state, stage_estimator
 from .layouts import Layout
@@ -31,10 +31,12 @@ def mp_groups(cards, width):
 def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             stage='cpt', mixed_precision='auto', tf32='auto', pipeline=None, parallelism=None, nproc=None,
             token_batching=False, token_memory_shape=None, mp_size=None, accumulation=None,
-            activation_checkpointing='full', activation_offload_mib=0, auto_activations=False, measure=True,
+            activation_checkpointing='full', activation_offload_mib=0, auto_activations=False, auto_offload=None, measure=True,
             fsdp_policy=None, modes=None, context=False, flash=False, fsdp_prefetch_depth=None, flash_rescue=None,
             forecast_memory=None, fsdp_state_fn=None, stage_estimator_fn=None, mp_groups_fn=None):
     shape = budget['shape']
+    checkpoint, pinned_offload = activations.split_policy(activation_checkpointing)
+    auto_offload = auto_activations if auto_offload is None else auto_offload
     requested = PARALLEL_LAYOUTS.get(parallelism)
     mtp_depth = budget.get('mtp_depth', 0)
 
@@ -87,6 +89,10 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             split_variants = ((requested[1],) if requested is not None and mode == 'split' else
                               (False, True) if pipeline is None else (pipeline,))
             for pipelined in (split_variants if mode == 'split' else (False,)):
+                can_offload = (activations.offload_supported(mode, pipeline=pipelined)
+                               and not budget.get('float8') and activation_offload_mib > 0)
+                if pinned_offload and not can_offload:
+                    continue
                 if pipelined and (token_batching or mtp_depth or shape.ple_layers or shape.esc or shape.block_attnres):
                     continue
                 options = dict(batch_size=layout_batch_size, max_length=layout_max_length, mixed_precision=mixed,
@@ -94,7 +100,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                                tiled_fused=measure and goal == 'throughput' and stage == 'cpt',
                                pipeline_window=(2 if shape.lastkv_chunk_size else
                                                 min(len(cards), accumulation or len(cards))),
-                               activation_offload_mib=activation_offload_mib, **envelope)
+                               activation_offload_mib=activation_offload_mib if measure else 0, **envelope)
                 packed = budget.get('packed_attention')
                 if packed and not shape.lastkv_chunk_size:
                     # A packed row cannot attend across document boundaries.
@@ -165,16 +171,25 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                             values = fsdp_peaks(values, sharding, budget['parameters'], mixed)
                         return cuts, values
 
-                    storage = [activation_checkpointing]
-                    if auto_activations:
-                        if goal == 'throughput':
-                            storage.extend(name for name in ('off', 'mixer', 'alternate', 'mlp') if name not in storage)
-                        if mode != 'split' and 'offload' not in storage:
-                            storage.append('offload')
-                    for name in storage:
-                        cuts, peaks = forecast(name)
-                        if safe(peaks) or name == activation_checkpointing:
-                            scores.setdefault(cuts, []).append((name, peaks))
+                    modes_to_try = [checkpoint]
+                    if auto_activations and goal == 'throughput':
+                        modes_to_try.extend(name for name in ('off', 'mixer', 'alternate', 'mlp')
+                                            if name not in modes_to_try)
+                    base_policy = activations.policy_key(checkpoint, 'on' if pinned_offload else 'off')
+                    for name in modes_to_try:
+                        plain = activations.policy_key(name, 'on' if pinned_offload else 'off')
+                        cuts, peaks = forecast(plain)
+                        if safe(peaks) or plain == base_policy:
+                            scores.setdefault(cuts, []).append((plain, peaks))
+                        # Auto offload is a rescue for a larger otherwise
+                        # infeasible saved-activation policy. Keep the existing
+                        # full+offload comparison as a small-memory control.
+                        if (not pinned_offload and auto_offload and can_offload and measure
+                                and (name == 'full' or not safe(peaks))):
+                            policy = activations.policy_key(name, 'on')
+                            moved_cuts, moved_peaks = forecast(policy)
+                            if safe(moved_peaks):
+                                scores.setdefault(moved_cuts, []).append((policy, moved_peaks))
                     recipes = (budget.get('float8_recipes', ()) if mode in ('single', 'ddp')
                                and mixed == 'bf16' and all(g.float8 for g in cards) else ())
                     fp8_workspace = (float8_training.workspace_bytes(shape, layout_batch_size * layout_max_length)

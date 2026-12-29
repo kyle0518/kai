@@ -27,16 +27,17 @@ def compare_layouts(args, selected, candidates, budget, count, *, progress=None)
 
 
 def _compare(args, selected, candidates, budget, count, progress, snapshot_path):
+    from ..activations import offload_enabled
     eta = plan_eta.has_training_file(args) if hasattr(args, 'data') else False
     goal = 'throughput' if getattr(args, 'parallelism', None) == 'ddp' else args.goal
     if (getattr(args, 'no_benchmark', False) or selected is None
             or (goal != 'throughput' and selected.mode == 'single' and not eta
-                and selected.activation_checkpointing != 'offload')):
+                and not offload_enabled(selected.activation_checkpointing))):
         return selected, None
     estimates = list(plan_search.representatives(candidates, selected, goal))
     profiles = [layout for layout in estimates if layout.spare >= 0 or layout.probe_only]
     if not profiles or (len(profiles) < 2 and selected.mode not in ('ddp', 'cp', 'cp-fsdp2') and not eta and
-                        selected.activation_checkpointing != 'offload' and
+                        not offload_enabled(selected.activation_checkpointing) and
                         (args.goal != 'throughput' or not selected.linear_ce)):
         return selected, None
     order = {'ddp': 0, 'single': 1, 'split': 2, 'fsdp2': 3, 'cp': 4, 'cp-fsdp2': 5}

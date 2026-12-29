@@ -23,7 +23,7 @@ def machine(monkeypatch):
         info = {}
         if payload['compile_mode'] != 'off':
             info['compile'] = dict(mode=payload['compile_mode'], graphs=2)
-        if payload.get('activation_checkpointing') == 'offload':
+        if payload.get('activation_offload') == 'on':
             info['offloaded_bytes'] = 256
         if spec['packing'] == 'bfd':
             info['varlen'] = {kind: dict(backend='segmented', reason='fixture')
@@ -79,7 +79,7 @@ def test_bare_cpt_sweep_fits_each_group_and_pins_backbone(machine, capsys):
             assert row['effective_tokens'] == control['effective_tokens']
     assert {trial['compile_mode'] for trial in calls} == {'off', 'block', 'mlp'}
     assert {trial['activation_checkpointing'] for trial in calls} == {
-        'alternate', 'full', 'mixer', 'mlp', 'off', 'offload'}
+        'alternate', 'full', 'mixer', 'mlp', 'off', 'offload', 'off+offload'}
     assert all('gradients' not in r for r in report['runs'])
     assert 'Coverage |' in capsys.readouterr().out
 
@@ -92,7 +92,7 @@ def test_requested_sweep_group_exercises_parallelism_and_overlapping_copies(mach
     assert {p['fsdp_policy'] for p in calls} == {'full', 'accumulate', 'keep', 'keep-accumulate'}
     assert all(p['fsdp_prefetch_depth'] == 0 and p['microbatches'] == 2 for p in calls)
     assert any(p['h2d_prefetch'] == 'on' for p in calls)
-    assert report['coverage']['matched'] == 5
+    assert report['coverage']['matched'] == 4
 
 
 def test_only_explicit_gdn_ablation_can_change_the_gdn_backend(machine, monkeypatch):

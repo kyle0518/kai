@@ -579,6 +579,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     args.mp_size = payload.get('mp_size')
     args.mp_cuts = payload.get('mp_cuts')
     args.activation_checkpointing = payload.get('activation_checkpointing', 'full')
+    args.activation_offload = payload.get('activation_offload')
     args.fused_ops = payload.get('fused_ops', 'torch')
     args.float8 = payload.get('float8', 'off')
     args.context_parallel = mode in CONTEXT_MODES
@@ -744,7 +745,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                     checks['post_warmup_allocated_bytes'] = group.numbers(resident[0], device) if group else resident
                 for local_device in local_devices:
                     torch.cuda.reset_peak_memory_stats(local_device)
-            if step == warmup_steps and payload.get('benchmark_cache') and spec and 'compile' not in hw:
+            if (step == warmup_steps and payload.get('benchmark_cache') and spec and 'compile' not in hw
+                    and not hasattr(model, '_kai_offload')):
                 if not rank:
                     handle, hit, cache_status = trial_cache.lookup(torch, payload, hw, warmup_steps, SAMPLES)
                 if (any(group.numbers(int(bool(hit)), device)) if group else hit):
@@ -874,11 +876,17 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                           warmup_seconds=warmup_elapsed, step_seconds=times, **checks)), flush=True)
                 return
         if hasattr(model, '_kai_offload'):
-            local_peak = model._kai_offload.peak
-            host_peaks = group.numbers(local_peak, device) if group else [local_peak]
+            stats = model._kai_offload.report()
+            # DDP reports worst per-process peak, plus all rank counters.
+            rank_stats = {key: group.numbers(value, device) if group else [value]
+                          for key, value in stats.items()}
+            checks['activation_offload'] = {key: max(values) for key, values in rank_stats.items()}
+            checks['activation_offload_by_rank'] = [dict(zip(rank_stats, values, strict=True))
+                                                     for values in zip(*rank_stats.values(), strict=True)]
+            host_peaks = rank_stats['peak_bytes']
             checks['offloaded_bytes'] = max(host_peaks)
-            if not checks['offloaded_bytes']:
-                raise RuntimeError('Offload did not move any activation checkpoints')
+            if not all(host_peaks):
+                raise RuntimeError('Activation offload did not move any eligible saved activations on every rank')
         peaks = []
         if device.type == 'cuda':
             memory = memory_snapshot(torch.cuda, local_devices, group, device)

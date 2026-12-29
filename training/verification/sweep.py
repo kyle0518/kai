@@ -130,7 +130,12 @@ def candidates(exp, base):
     yield case('transfer', 'h2d-prefetch', cuda or overlap, h2d='on')
     for name in ('mixer', 'mlp', 'off'):
         yield case('checkpoint', 'no-recompute' if name == 'off' else name, checkpointing=name)
-    yield case('transfer', 'offload', cuda, checkpointing='offload')
+    from ..activations import offload_supported
+    offload_reason = cuda or (None if offload_supported(exp.layout) else
+                             'requires single, DDP or serial MP; sharded parameter storage is not supported')
+    yield case('transfer', 'offload', offload_reason, checkpointing='offload')
+    yield case('checkpoint', 'offload-no-recompute', offload_reason,
+               control='no-recompute', checkpointing='off+offload')
     fixed = None if varied else 'uniform lengths, no padding to remove'
     yield case('packing', 'bucket', fixed, bucket=True)
     yield case('packing', 'bfd-padded', fixed, grouped=True)

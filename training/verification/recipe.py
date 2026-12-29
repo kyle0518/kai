@@ -10,7 +10,7 @@ CHECKS = ('ce', 'checkpoint', 'transfer', 'kernels', 'parallel', 'packing', 'com
 # Plan chooses mature distributed layouts; Verify's default scope is the
 # execution optimizations. Keep the multi-card strategy group explicitly opt-in.
 DEFAULT_CHECKS = tuple(group for group in CHECKS if group != 'parallel')
-FEATURES = ('compile', 'checkpoint', 'ce', 'pipeline', 'packing', 'h2d', 'attention', 'fused-ops',
+FEATURES = ('compile', 'checkpoint', 'activation-offload', 'ce', 'pipeline', 'packing', 'h2d', 'attention', 'fused-ops',
             'grad-copy', 'fsdp-keep', 'fsdp-accumulate', 'fsdp-prefetch')
 
 
@@ -37,7 +37,10 @@ def recipes(args, devices, config, precision):
             config, precision, devices):
         raise ValueError(f'{args.attention_backend} is unavailable for this model, precision or device')
     packed = args.packing == 'bfd'
-    recipe = dict(policy=policy, compile_mode=args.compile_mode, checkpointing=args.activation_checkpointing,
+    from ..activations import split_policy, policy_key
+    checkpoint, offload = split_policy(args.activation_checkpointing, getattr(args, 'activation_offload', None))
+    recipe = dict(policy=policy, compile_mode=args.compile_mode,
+                  checkpointing=policy_key(checkpoint, 'on' if offload else 'off'),
                   pipeline=args.parallelism == 'mp-pipeline', packed=packed, grouped=False,
                   h2d=args.h2d_prefetch, dense_attention=args.attention_backend, fused_ops=args.fused_ops,
                   world=len(devices) if args.parallelism in ('ddp', 'fsdp2') else 1,
@@ -46,7 +49,8 @@ def recipes(args, devices, config, precision):
     # The off state for "checkpoint" restores the trainer's full recomputation.
     # Hold the sample set and physical budget fixed when switching back to
     # padded BFD. Membership can change because a padded row costs its width.
-    defaults = {'compile': ('compile_mode', 'off'), 'checkpoint': ('checkpointing', 'full'),
+    defaults = {'compile': ('compile_mode', 'off'),
+                 'checkpoint': ('checkpointing', policy_key('full', 'on' if offload else 'off')),
                 'ce': ('policy', dict(backend='standard')), 'pipeline': ('pipeline', False),
                 'packing': ('packed', False), 'h2d': ('h2d', 'off'), 'attention': ('dense_attention', 'sdpa'),
                 'fused-ops': ('fused_ops', 'torch'), 'grad-copy': ('batched_copy', False),
@@ -54,6 +58,10 @@ def recipes(args, devices, config, precision):
     disabled = {feature: {key: value} for feature, (key, value) in defaults.items() if recipe[key] != value}
     if packed:
         disabled['packing']['grouped'] = True
+    if offload:
+        disabled['activation-offload'] = dict(checkpointing=checkpoint)
+        if args.activation_checkpointing == 'offload' and 'checkpoint' in (args.ablate or ()):
+            disabled['checkpoint'] = dict(checkpointing='full')
     keep, delay = fsdp2.keep_weights(recipe['fsdp_policy']), fsdp2.delay_sync(recipe['fsdp_policy'])
     if keep:
         disabled['fsdp-keep'] = dict(fsdp_policy='accumulate' if delay else 'full')
@@ -71,6 +79,8 @@ def recipes(args, devices, config, precision):
         plain = recipe.copy()
         for change in disabled.values():
             plain.update(change)
+        if checkpoint != 'full' or offload:
+            plain['checkpointing'] = 'full'
         plain['fsdp_policy'] = 'full'
         controls['overall'] = plain
     return recipe, controls
