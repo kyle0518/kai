@@ -52,7 +52,7 @@ KAI 匯出的 wheel 就算被改名、放在唯讀目錄也能用；安裝程式
 bash training/setup-uv.sh
 ```
 
-腳本會建立 Python 3.12 的 `.venv`、選擇 CUDA PyTorch 並安裝依賴。如果找不到相容的官方 wheel，會用本機 `nvcc` 編譯 causal-conv1d，可能要等較久。
+腳本會建立 Python 3.12 的 `.venv`、選擇 CUDA PyTorch 並安裝依賴，包含供選用的融合 CE 與解碼器 kernel 使用的固定版本 Liger Kernel。如果找不到相容的官方 wheel，會用本機 `nvcc` 編譯 causal-conv1d，可能要等較久。
 
 需要先自行編譯 wheel 時，在編譯機的 KAI 目錄執行：
 

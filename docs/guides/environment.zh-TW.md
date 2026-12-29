@@ -27,4 +27,4 @@ GPU 訓練的完整注意力使用 PyTorch 內建的 SDPA。Gated DeltaNet 必�
 
 ### Cross-entropy 預檢
 
-執行 `./kai doctor --check-ce`，在每張可見 GPU 上比較原生 standard／chunked CE 的 loss 與梯度。若已安裝 Liger Kernel 與 Triton，也會一併探測 fused CE。若 fused 是必要後端，請用 `./kai doctor --check-ce --loss-backend fused`，讓核心失敗時直接中止檢查。之後用 `./kai plan cpt --goal throughput --compare-fused` 實測哪些 CE 後端在規劃的 GPU 配置上最快。
+執行 `./kai doctor --check-ce`，在每張可見 GPU 上比較原生 standard／chunked CE 的 loss 與梯度。CUDA setup 預設會在既有 PyTorch／Triton 環境安裝固定版本的 Liger Kernel；舊環境請重新執行 setup。當 Liger 與 Triton 可用時，Doctor 也會一併探測 fused CE，但套件安裝成功不代表 GPU kernel 已通過驗證。若 fused 是必要後端，請用 `./kai doctor --check-ce --loss-backend fused`，讓核心失敗時直接中止檢查。之後用 `./kai plan cpt --goal throughput --compare-fused` 實測哪些 CE 後端在規劃的 GPU 配置上最快。

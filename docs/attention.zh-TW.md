@@ -16,7 +16,7 @@ KAI 的 Qwen3.5-2B 包含 **6 層完整注意力**和 **18 層 Gated DeltaNet**�
 <a id="delta-net"></a>
 ## Gated DeltaNet：CUDA 必裝套件
 
-CUDA 安裝流程在 PyTorch 裝好後，會安裝固定版本的 `flash-linear-attention[cuda]` 和 `causal-conv1d`，不會更換已選定的 PyTorch。這兩個套件加速的是線性注意力和因果卷積，不是完整注意力的 SDPA。CPU 和 TPU 不安裝這組 CUDA 套件。
+CUDA 安裝流程在 PyTorch 裝好後，會安裝固定版本的 `flash-linear-attention[cuda]`、`causal-conv1d` 和 `liger-kernel`，不會更換已選定的 PyTorch。FLA 與 causal-conv1d 加速的是線性注意力和因果卷積，不是完整注意力的 SDPA。預設安裝的 Liger Kernel 基礎套件提供選用的融合交叉熵、RMSNorm 與 SwiGLU；不會自動啟用。CPU 和 TPU 不安裝這組 CUDA 套件。
 
 ```bash
 bash training/setup-uv.sh

@@ -1,4 +1,4 @@
-"""Install the required CUDA Gated DeltaNet packages without replacing PyTorch."""
+"""Install KAI CUDA training kernels without replacing the active PyTorch."""
 import argparse
 from email.parser import BytesParser
 from hashlib import file_digest
@@ -18,6 +18,7 @@ from zipfile import BadZipFile, ZipFile
 
 FLA = '0.6.2'
 CAUSAL = '1.7.0'
+LIGER = '0.8.7'
 PACKAGES = {'flash-linear-attention': FLA, 'causal-conv1d': CAUSAL}
 CAUSAL_BUILD_TOOLS = ('setuptools>=77.0.3', 'wheel', 'packaging', 'ninja')
 RELEASES = 'https://github.com/Dao-AILab/causal-conv1d/releases/download'
@@ -46,6 +47,24 @@ def check_installed():
     if not all(map(callable, (causal_conv1d_fn, causal_conv1d_update,
                               chunk_gated_delta_rule, fused_recurrent_gated_delta_rule))):
         raise RuntimeError('CUDA Gated DeltaNet packages did not expose their expected entry points')
+
+
+def check_liger_installed():
+    """Require the default CUDA setup's Liger pin and the APIs KAI actually uses.
+
+    This is an installation/import check, not a GPU kernel execution or a
+    requirement to select Liger in training. Native GDN preflight remains independent.
+    """
+    present = installed_release('liger-kernel')
+    if present != LIGER:
+        raise RuntimeError(f'liger-kernel=={LIGER} required by CUDA setup ({present})')
+    from liger_kernel.ops import LigerRMSNormFunction, LigerSiLUMulFunction
+    from liger_kernel.transformers.fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
+
+    if not all(map(callable, (getattr(LigerRMSNormFunction, 'apply', None),
+                              getattr(LigerSiLUMulFunction, 'apply', None),
+                              LigerFusedLinearCrossEntropyLoss))):
+        raise RuntimeError('Liger Kernel did not expose its expected training entry points')
 
 
 def causal_build_tag(torch, torch_release):
@@ -265,8 +284,11 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None):
                     subprocess.run([*command, *CAUSAL_BUILD_TOOLS], check=True)
                     subprocess.run([*native, *no_cache, '--no-build-isolation', f'causal-conv1d=={CAUSAL}'],
                                    env=causal_build_env(), check=True)
+        # Install the plain Triton Liger wheel, not hardware-specific optional
+        # CuTe/cuTile/native extras. The exact Torch constraint also applies to
+        # Liger and its dependencies, including the active Torch's Triton pin.
         subprocess.run([*command, *(binary if wheelhouse is not None else ()),
-                        f'flash-linear-attention[cuda]=={FLA}'], check=True)
+                        f'flash-linear-attention[cuda]=={FLA}', f'liger-kernel=={LIGER}'], check=True)
     subprocess.run([sys.executable, __file__, '--check', '--expect-torch', installed], check=True)
 
 
@@ -286,14 +308,15 @@ def main(argv=None):
             if args.expect_torch and version('torch') != args.expect_torch:
                 raise RuntimeError('Package installation unexpectedly changed the PyTorch version')
             check_installed()
+            check_liger_installed()
         else:
             import torch
 
             install(torch, uv=args.uv, wheelhouse=args.wheelhouse, causal_wheel=args.causal_wheel)
     except (RuntimeError, ImportError, ValueError, OSError, subprocess.CalledProcessError) as exc:
-        p.exit(1, f'Could not set up required CUDA Gated DeltaNet packages: {exc}\n')
+        p.exit(1, f'Could not set up CUDA training kernel packages: {exc}\n')
     if args.check:
-        print(f'CUDA packages ready: flash-linear-attention {FLA}, causal-conv1d {CAUSAL}. '
+        print(f'CUDA packages ready: flash-linear-attention {FLA}, causal-conv1d {CAUSAL}, liger-kernel {LIGER}. '
               'Run ./kai doctor to check the kernels on your GPU.', flush=True)
 
 

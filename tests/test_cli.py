@@ -731,7 +731,7 @@ class EntryTests(unittest.TestCase):
         torch = SimpleNamespace(version=SimpleNamespace(cuda='13.0'))
         with (patch.dict(sys.modules, torch=torch), patch.object(runtime, 'version', return_value='2.12.0+cu130'),
               patch.object(runtime.subprocess, 'run', side_effect=spy), redirect_stdout(io.StringIO())):
-            runtime.setup(['--wheelhouse', '/mnt/wheels'])
+            cli.main(['setup', '--wheelhouse', '/mnt/wheels'])
             self.assertIn('--no-index', calls[0])
             self.assertEqual(calls[1][-2:], ['--wheelhouse', '/mnt/wheels'])
             self.assertTrue(calls[1][1].endswith('/gpu_kernels.py'))
@@ -746,7 +746,7 @@ class EntryTests(unittest.TestCase):
         torch = SimpleNamespace(version=SimpleNamespace(cuda='13.0'))
         with (patch.dict(sys.modules, torch=torch), patch.object(runtime, 'version', return_value='2.12.0+cu130'),
               patch.object(runtime.subprocess, 'run') as run, redirect_stdout(io.StringIO())):
-            runtime.setup(['--causal-wheel', str(wheel)])
+            cli.main(['setup', '--causal-wheel', str(wheel)])
             calls = [c.args[0] for c in run.call_args_list]
             self.assertEqual(len(calls), 2)
             self.assertTrue(all('--no-index' not in cmd for cmd in calls))

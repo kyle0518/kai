@@ -16,7 +16,7 @@ With the default `--attention-backend auto`, CUDA training uses SDPA without a s
 <a id="delta-net"></a>
 ## Gated DeltaNet: required CUDA dependencies
 
-CUDA setup installs pinned `flash-linear-attention[cuda]` and `causal-conv1d` after PyTorch, without replacing the active PyTorch build. This accelerates linear attention and causal convolution, not full-attention SDPA. CPU and TPU setup do not install these CUDA packages.
+CUDA setup installs pinned `flash-linear-attention[cuda]`, `causal-conv1d` and `liger-kernel` after PyTorch, without replacing the active PyTorch build. FLA and causal-conv1d accelerate linear attention and causal convolution, not full-attention SDPA. The plain Liger Kernel package supplies optional fused cross-entropy, RMSNorm and SwiGLU; it is installed by default but not enabled automatically. CPU and TPU setup do not install these CUDA packages.
 
 ```bash
 bash training/setup-uv.sh

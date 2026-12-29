@@ -52,7 +52,7 @@ KAI-exported wheels can be renamed and installed from read-only storage: setup c
 bash training/setup-uv.sh
 ```
 
-Setup creates a Python 3.12 `.venv`, selects the CUDA PyTorch build, and installs dependencies. If no compatible official wheel is available, it compiles causal-conv1d with local `nvcc`, which can take a while.
+Setup creates a Python 3.12 `.venv`, selects the CUDA PyTorch build, and installs dependencies, including pinned Liger Kernel for the optional fused CE and decoder kernels. If no compatible official wheel is available, it compiles causal-conv1d with local `nvcc`, which can take a while.
 
 To build the wheel first, run this in the KAI checkout on the build machine:
 

@@ -1,8 +1,10 @@
 """Test required CUDA package installation without contacting indexes or starting CUDA."""
 from base64 import urlsafe_b64encode
+from contextlib import redirect_stderr
 from hashlib import sha256
 import io
 import json
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -52,6 +54,9 @@ class KernelInstallTests(unittest.TestCase):
         self.assertEqual(kwargs['env']['CAUSAL_CONV1D_FORCE_BUILD'], 'TRUE')
         self.assertEqual(kwargs['env']['CAUSAL_CONV1D_SKIP_CUDA_BUILD'], 'FALSE')
         self.assertIn('flash-linear-attention[cuda]==0.6.2', calls[-2][0])
+        self.assertIn('liger-kernel==0.8.7', calls[-2][0])
+        self.assertFalse(any('liger-kernel[' in arg or 'liger-cute-kernels' in arg
+                             for cmd, _ in calls for arg in cmd))
         self.assertEqual(calls[-1][0][-3:], ['--check', '--expect-torch', '2.12.0+cu126'])
 
     def test_wheelhouse_has_no_network_or_source_fallback(self):
@@ -67,6 +72,8 @@ class KernelInstallTests(unittest.TestCase):
             self.assertTrue(kwargs['check'])
         self.assertIn('causal-conv1d==1.7.0', calls[0][0])
         self.assertIn('flash-linear-attention[cuda]==0.6.2', calls[1][0])
+        self.assertIn('liger-kernel==0.8.7', calls[1][0])
+        self.assertEqual(calls[-1][0][-3:], ['--check', '--expect-torch', '2.12.0+cu126'])
 
     def test_only_a_published_wheel_is_fetched_and_success_skips_compilation(self):
         for download_code in (0, 1):
@@ -162,6 +169,7 @@ class KernelInstallTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertIn('--no-deps', calls[0])
         self.assertIn('flash-linear-attention[cuda]==0.6.2', calls[1])
+        self.assertIn('liger-kernel==0.8.7', calls[1])
         self.assertTrue(all('--no-index' not in c and '--no-build-isolation' not in c for c in calls))
         self.assertFalse(staged.exists())
         self.assertEqual(list(wheel.parent.iterdir()), [wheel])
@@ -257,6 +265,31 @@ class KernelInstallTests(unittest.TestCase):
         with patch.object(kernels.platform, 'machine', return_value='x86_64'):
             self.assertIn('/v1.7.0/causal_conv1d-1.7.0+cu12torch2.12cxx11abiTRUE-',
                           kernels.upstream_wheel(torch, '2.12.0+cu126'))
+
+    def test_setup_check_requires_pinned_liger_and_its_training_apis(self):
+        apply = SimpleNamespace(apply=lambda *args: None)
+        with (patch.object(kernels, 'check_installed') as gdn,
+              patch.dict(sys.modules, {
+                  'liger_kernel.ops': SimpleNamespace(LigerRMSNormFunction=apply,
+                                                       LigerSiLUMulFunction=apply),
+                  'liger_kernel.transformers.fused_linear_cross_entropy':
+                      SimpleNamespace(LigerFusedLinearCrossEntropyLoss=lambda *args: None),
+              }),
+              patch.object(kernels, 'installed_release', return_value='0.8.7') as release,
+              patch('builtins.print') as output):
+            kernels.main(['--check'])
+            release.assert_called_once_with('liger-kernel')
+            gdn.assert_called_once()
+            self.assertIn('liger-kernel 0.8.7', output.call_args.args[0])
+            for bad in ('not installed', '0.8.6'):
+                release.return_value = bad
+                with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as stopped:
+                    kernels.main(['--check'])
+                self.assertEqual(stopped.exception.code, 1)
+                self.assertIn('liger-kernel==0.8.7', err.getvalue())
+            release.return_value = '0.8.7'
+            with patch.dict(sys.modules, {'liger_kernel.ops': None}), self.assertRaises(ImportError):
+                kernels.check_liger_installed()
 
     def test_missing_required_packages_cannot_pass_preflight(self):
         with (patch.object(kernels, 'missing_packages', return_value=['causal-conv1d==1.7.0']),

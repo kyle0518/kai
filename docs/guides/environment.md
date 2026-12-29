@@ -27,4 +27,4 @@ KAI estimates the CPU budget per process from CPU affinity, container quotas and
 
 ### Cross-entropy preflight
 
-Run `./kai doctor --check-ce` to compare native standard/chunked CE loss and gradients on every visible GPU. If Liger Kernel and Triton are installed, Doctor also probes fused CE. Use `./kai doctor --check-ce --loss-backend fused` when fused is required and its failure must stop the check. Then use `./kai plan cpt --goal throughput --compare-fused` to measure which CE backend is fastest for the planned layouts.
+Run `./kai doctor --check-ce` to compare native standard/chunked CE loss and gradients on every visible GPU. CUDA setup installs pinned Liger Kernel by default, using the active PyTorch/Triton environment. Rerun setup to add it to an older installation. Doctor probes fused CE when Liger and Triton are available; installation alone does not establish GPU kernel compatibility. Use `./kai doctor --check-ce --loss-backend fused` when fused is required and its failure must stop the check. Then use `./kai plan cpt --goal throughput --compare-fused` to measure which CE backend is fastest for the planned layouts.
