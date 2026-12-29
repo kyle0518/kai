@@ -136,7 +136,7 @@ def test_packed_checkpoint_source_changes_are_atomic():
             assert expected == c.LIGER_WORKSPACE[name][0]
             expected = c.LIGER_WORKSPACE[name][1]
         for changes in (c.PLAN_PREFETCH_DEFAULTS, c.INDEPENDENT_OFFLOAD, c.SHARED_CE, c.LASTKV_COMPILE_SEAM,
-                        c.LIGER_OPS_COVERAGE, c.PACKING_RUNTIME):
+                        c.LIGER_OPS_COVERAGE, c.PACKING_RUNTIME, c.HYBRID_CE, c.PACKED_PROJECTION_BATCH):
             if name in changes:
                 assert expected == changes[name][0]
                 expected = changes[name][1]
@@ -300,7 +300,7 @@ def test_engine_extraction_requires_all_reviewed_sources(stage):
     sources = {Path(m.__file__).name: prepare_sft.file_hash(Path(m.__file__)) for m in modules}
     sources.update(engine_sources())
     if stage != 'rl':
-        sources['activations.py'] = data_cache_compat.CPT_EXECUTION['activations.py'][1]
+        sources['activations.py'] = data_cache_compat.PACKED_PROJECTION_BATCH['activations.py'][1]
     current = dict(stage=stage, source_sha256=sources, optimizer='unchanged')
     old_sources = {'train.py': data_cache_compat.INTEGRATED_EXECUTION['train.py']}
     if stage == 'rl':

@@ -1447,6 +1447,34 @@ def before_shared_ce(current):
     return _before_source_change(current, SHARED_CE, anchor='projection.py')
 
 
+# Hybrid CE is an opt-in FP32 policy; all older CE policies retain the
+# exact same execution. New hybrid checkpoints pin their additional module
+# and may not fall back to any older source signature.
+HYBRID_CE = {
+    'projection.py': ('5d72b4b7f4f025895f1209e56f97d18be01e6378c26e7cd65f93ec7ab04d73a8',
+                       'd41a3134bad73ef14de20ff189c16aa48dd6070bc7bdc28024e9ce633941df1f'),
+    'loss_config.py': ('2aad82445a94fa57614bf0e07a2a272d106accf8ee759b7eb6e1298a0c3b4246',
+                        '8ee5967258eb3a5ac12972932b64c8f8354dd2fe76bae413f431e76ef27791f3'),
+    'engine/devices.py': ('f12226d30b0ae8bf5b8fbca631c3fd7e53e3e0fb817c680d50ce591258aaf63d',
+                           '580888f4bba521f44221967049fc923a5e9f64fdbd57d4657d37297efd84ad09'),
+    'engine/signature.py': ('eb12e71911a63384e07a2aec37c53f0704f16cf3bdf6646c08bfa1fc5a9bbcd2',
+                             'eed90946e0765eba076552bb80e30f4afdaeee66b0bcff33600fc35a43f6ec09'),
+}
+
+
+def before_hybrid_ce(current):
+    sources = current.get('source_sha256', {})
+    if (current.get('linear_ce') or {}).get('backend') == 'fused-hybrid' or 'hybrid_ce.py' in sources:
+        return None
+    # RL signatures record the engine files without the supervised CE pair.
+    # Each pair is all-or-nothing; remaining source pins are matched exactly.
+    changed = sources.keys() & HYBRID_CE.keys()
+    for pair in ({'projection.py', 'loss_config.py'}, {'engine/devices.py', 'engine/signature.py'}):
+        if changed & pair and not pair <= changed:
+            return None
+    return _before_source_change(current, HYBRID_CE, anchor=next(iter(changed))) if changed else None
+
+
 # Plan now distinguishes an omitted CPU prefetch/async checkpoint flag
 # from an explicit zero. The two changes are parser defaults under
 # planner=True only; training and packed probes/backends are identical.
@@ -1527,6 +1555,37 @@ def before_packing_runtime(current):
     return _before_source_change(current, PACKING_RUNTIME, anchor=next(iter(changed)))
 
 
+# Exact source transition: only document-local execution grouping changes.
+# Compact MTP batches token-wise projections around isolated SDPA segments,
+# LastKV may batch exact equal rows in supported single-device layouts, and
+# only canonical right-padding provenance permits removing the mask. Labels,
+# denominators, objective weights and saved architecture remain unchanged.
+PACKED_PROJECTION_BATCH = {
+    'train.py': ('f14f496f393b4678cd59241e881c15d06cfb48349eac6438b0e8e233fdb0aa61',
+                  '8883e7521ba878900bae1eb3c5d7247d64923cdc336349ddf74ee5bdecd4378c'),
+    'activations.py': ('ef8fc41ee90803092a5196bf7335f4a35361340bcdae605f0f0966d9a1b5fb49',
+                        'c2f0a68c733a284ecad68a46f98a3bf416a1d80327147cb0dae833ce9013d7b1'),
+    'execution.py': ('6d32b0ef362977105401b48a675507493ff7d26723ae239300901f168985ed20',
+                      'c87a931bba6c542da131e0e61afbb37474ea807f2efb451148d4d87df6767439'),
+    'lastkv.py': ('d51aef59b88c1c5ea87e951dc9273c727d9cc18c2001f1dc0d13520ca25eaecb',
+                   '73a68bed4533b04473be079e8972aca212d3eb7ebfde3a01623b650bc40d542a'),
+    'mtp.py': ('bab67eb210dca11f2dd095e89b2c4f4ec1d64fcb55c748d4b47f923c8a526a96',
+                'c848dd1c698aea2276817d85b20aa4ab6c7edf67533f345dbf0ded7be76f168f'),
+}
+
+
+def before_packed_projection_batch(current):
+    sources = current.get('source_sha256', {})
+    changed = sources.keys() & PACKED_PROJECTION_BATCH.keys()
+    if not changed:
+        return None
+    if (current.get('mtp') and 'mtp.py' not in sources
+            or (current.get('architecture') or {}).get('lastkv_chunk_size') and 'lastkv.py' not in sources
+            or current.get('packed_execution') and 'execution.py' not in sources):
+        return None
+    return _before_source_change(current, PACKED_PROJECTION_BATCH, anchor=next(iter(changed)))
+
+
 def pre_cpt_tokens_match(previous, current):
     """Match resume signatures without accepting a missing execution pin."""
     if not isinstance(current, dict) or not _plan_storage_pin_matches(current):
@@ -1539,11 +1598,19 @@ def _pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    sources, old = current.get('source_sha256', {}), previous.get('source_sha256', {})
+    if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
+           for name, pair in PACKED_PROJECTION_BATCH.items()):
+        prior = before_packed_projection_batch(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if (current.get('source_sha256', {}).get('execution.py') == PLAN_PREFETCH_DEFAULTS['execution.py'][1]
             and previous.get('source_sha256', {}).get('execution.py') != PLAN_PREFETCH_DEFAULTS['execution.py'][1]):
         prior = _before_source_change(current, PLAN_PREFETCH_DEFAULTS, anchor='execution.py')
         return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
-    sources, old = current.get('source_sha256', {}), previous.get('source_sha256', {})
+    if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
+           for name, pair in HYBRID_CE.items()):
+        prior = before_hybrid_ce(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
            for name, pair in PACKING_RUNTIME.items()):
         prior = before_packing_runtime(current)

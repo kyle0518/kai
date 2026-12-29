@@ -141,6 +141,28 @@ def configure(model, args, dtype, device, hardware, *, group=None, saved=None, d
             if not group or getattr(args, 'fsdp2', False):
                 raise ValueError('Batched gradient copies require DDP buckets')
             hardware['ddp_batched_grad_copy'] = True
+        decoder = getattr(model, 'model', None)
+        if hasattr(decoder, 'kai_lastkv_chunk_size'):
+            # Right padding may be skipped only for causal kernels without
+            # data-dependent FP8 scaling or dropout changing other rows' work.
+            decoder._kai_right_padding_causal = (
+                device.type in ('cpu', 'cuda')
+                and getattr(args, 'float8', None) in (None, 'off')
+                and model.config._attn_implementation == 'sdpa'
+                and not getattr(model.config, 'attention_dropout', 0))
+            # Batched equal-length rows retain a separate recurrent state per
+            # document. Keep the original independently aligned chunk schedule
+            # for distributed/split/compiled/FP8 or other unverified layouts.
+            decoder._kai_equal_lastkv_rows = (
+                getattr(args, 'packing', None) == 'bfd' and group is None
+                and device.type in ('cpu', 'cuda')
+                and not any(getattr(args, k, False) for k in ('fsdp2', 'split_model', 'mp_pipeline', 'context_parallel'))
+                and getattr(args, 'compile_mode', 'off') in (None, 'off')
+                and getattr(args, 'float8', None) in (None, 'off')
+                and getattr(args, 'fused_ops', None) in (None, 'off', 'torch')
+                and getattr(model.config, 'model_type', None) == 'qwen3_5_text'
+                and model.config._attn_implementation == 'sdpa'
+                and not getattr(model.config, 'attention_dropout', 0))
         activations.configure(model, args, hardware)
         if getattr(args, 'fsdp2', False):
             from . import fsdp2

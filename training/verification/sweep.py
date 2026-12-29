@@ -46,6 +46,10 @@ def candidates(exp, base):
     yield case('ce', 'fused-deferred', fused_reason or (
         None if loss_config.supports_liger_deferred(liger['version']) else 'requires Liger >=0.8.7'),
         policy=loss_config.liger_policy(liger['version'], mode='deferred'))
+    hybrid_reason = cuda or ('requires FP32 (--mixed-precision off)' if precision != 'off' else None) \
+        or liger['reason'] or (None if loss_config.supports_liger_deferred(liger['version']) else 'requires Liger >=0.8.7')
+    yield case('ce', 'fused-hybrid', hybrid_reason,
+               policy=loss_config.hybrid_policy(liger['version'], args.chunk_size))
     constant = getattr(args, 'liger_chunk_mem_const', None)
     if constant not in (None, 'auto'):
         yield case('ce', f'fused-{constant}', fused_reason,

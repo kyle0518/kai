@@ -84,7 +84,8 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             if budget.get('float8') and mixed != 'bf16':
                 continue
             backend = (budget.get('linear_ce') or {}).get('backend')
-            if (mixed == 'fp16' and backend in ('fused', 'streamed')) or (backend == 'cut' and mixed != 'bf16'):
+            if ((mixed == 'fp16' and backend in ('fused', 'streamed')) or (backend == 'cut' and mixed != 'bf16')
+                    or (backend == 'fused-hybrid' and mixed != 'off')):
                 continue
             split_variants = ((requested[1],) if requested is not None and mode == 'split' else
                               (False, True) if pipeline is None else (pipeline,))
@@ -137,6 +138,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                 # rather than fixing cuts from the unoptimized baseline.
                 for compact, required_attention, required_varlen in attention_cases:
                     scores = {}
+                    mp_offload_rescues = []
 
                     def forecast(name):
                         opts = dict(options, flash=compact, activation_checkpointing=name)
@@ -190,10 +192,28 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                             moved_cuts, moved_peaks = forecast(policy)
                             if safe(moved_peaks):
                                 scores.setdefault(moved_cuts, []).append((policy, moved_peaks))
+                            elif mode == 'split' and not pipelined:
+                                # The stage estimator deliberately credits no
+                                # saved-activation offload on a multi-device
+                                # process. Preserve near-fit options for a
+                                # bounded empirical probe, not estimated fit.
+                                cap = activation_offload_mib << 20
+                                if sum(max(0, p.required - g.free) for p, g in
+                                       zip(moved_peaks, cards, strict=True)) <= cap:
+                                    mp_offload_rescues.append((moved_cuts, policy, moved_peaks))
                     recipes = (budget.get('float8_recipes', ()) if mode in ('single', 'ddp')
                                and mixed == 'bf16' and all(g.float8 for g in cards) else ())
                     fp8_workspace = (float8_training.workspace_bytes(shape, layout_batch_size * layout_max_length)
                                      if recipes else 0)
+                    def concrete(cuts, policy, peaks, alternatives=()):
+                        return Layout(mode, cards, peaks, mixed, enabled, pipelined, muon_compute_dtype,
+                                      budget.get('linear_ce'), cuts=cuts, activation_checkpointing=policy,
+                                      activation_options=alternatives, fsdp_policy=sharding,
+                                      fsdp_prefetch_depth=depth, fsdp_prefetch_slot=prefetch_slot,
+                                      required_attention=required_attention, required_varlen_attention=required_varlen,
+                                      float8_recipes=recipes, float8_workspace=fp8_workspace,
+                                      fsdp_cpu_offload=cpu_offload)
+
                     for cuts, combinations in scores.items():
                         # Keep a conservative base and every feasible storage
                         # alternative for its exact cuts. If the baseline does
@@ -201,13 +221,9 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                         fitting = [(name, peak) for name, peak in combinations if safe(peak)]
                         policy, peaks = (fitting or combinations)[0]
                         alternatives = tuple((name, peak) for name, peak in fitting if name != policy)
-                        yield Layout(mode, cards, peaks, mixed, enabled, pipelined, muon_compute_dtype,
-                                     budget.get('linear_ce'), cuts=cuts, activation_checkpointing=policy,
-                                     activation_options=alternatives, fsdp_policy=sharding,
-                                     fsdp_prefetch_depth=depth, fsdp_prefetch_slot=prefetch_slot,
-                                     required_attention=required_attention, required_varlen_attention=required_varlen,
-                                     float8_recipes=recipes, float8_workspace=fp8_workspace,
-                                     fsdp_cpu_offload=cpu_offload)
+                        yield concrete(cuts, policy, peaks, alternatives)
+                    for cuts, policy, peaks in mp_offload_rescues:
+                        yield concrete(cuts, policy, peaks)
 
     def usable(card):
         if budget.get('float8') and not card.float8:

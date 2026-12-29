@@ -224,13 +224,14 @@ class PolicyAndEvidenceTests(unittest.TestCase):
                                 peak(loss.liger_policy('0.8.7',mode='deferred')),removed)
 
     def test_exact_source_bridge_only_old_execution(self):
-        from training.data_cache_compat import SHARED_CE, PACKING_RUNTIME, pre_cpt_tokens_match
+        from training.data_cache_compat import SHARED_CE, PACKING_RUNTIME, HYBRID_CE, PACKED_PROJECTION_BATCH, pre_cpt_tokens_match
         before = {name:a for name,(a,b) in SHARED_CE.items()}
         after = {name:b for name,(a,b) in SHARED_CE.items()}
         for name, b in after.items():
-            if name in PACKING_RUNTIME:
-                self.assertEqual(b, PACKING_RUNTIME[name][0])
-                b = after[name] = PACKING_RUNTIME[name][1]
+            for bridge in (PACKING_RUNTIME, HYBRID_CE, PACKED_PROJECTION_BATCH):
+                if name in bridge:
+                    self.assertEqual(b, bridge[name][0])
+                    b = after[name] = bridge[name][1]
             self.assertEqual(b,sha256((Path('kai_model')/name).read_bytes()).hexdigest())
         current = dict(stage='cpt',mtp={'depth':2},linear_ce=dict(backend='streamed',chunk_size=128),source_sha256=after)
         previous = dict(current,source_sha256=before)

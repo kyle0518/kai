@@ -78,7 +78,9 @@ def test_packed_source_pin():
     assert current == start
     cpt_old, cpt_new = data_cache_compat.CPT_EXECUTION['execution.py']
     assert middle == cpt_old
-    assert (cpt_new, sha256(Path(execution.__file__).read_bytes()).hexdigest()) == data_cache_compat.PLAN_PREFETCH_DEFAULTS['execution.py']
+    prefetch_old, prefetch_new = data_cache_compat.PLAN_PREFETCH_DEFAULTS['execution.py']
+    assert cpt_new == prefetch_old
+    assert (prefetch_new, sha256(Path(execution.__file__).read_bytes()).hexdigest()) == data_cache_compat.PACKED_PROJECTION_BATCH['execution.py']
     sig = dict(stage='sft', packed_execution={'gated_delta_net': 'native-varlen'},
                source_sha256={'execution.py': new, 'train.py': data_cache_compat.ENGINE_SPLIT['train.py'],
                               'plan_storage.py': data_cache_compat.PLAN_STORAGE_SHA256})
@@ -503,14 +505,15 @@ def test_post_mixer_region_preserves_lastkv_loop_lora_mtp_and_selective_boundari
 
 
 def test_lastkv_compile_seam_resume_source_bridge():
-    from training.data_cache_compat import LASTKV_COMPILE_SEAM, PACKING_RUNTIME, pre_cpt_tokens_match
+    from training.data_cache_compat import LASTKV_COMPILE_SEAM, PACKING_RUNTIME, PACKED_PROJECTION_BATCH, pre_cpt_tokens_match
 
     old, new = LASTKV_COMPILE_SEAM['lastkv.py']
     path = Path(__file__).resolve().parents[1] / 'kai_model' / 'lastkv.py'
     assert new == PACKING_RUNTIME['lastkv.py'][0]
-    assert sha256(path.read_bytes()).hexdigest() == PACKING_RUNTIME['lastkv.py'][1]
+    assert PACKING_RUNTIME['lastkv.py'][1] == PACKED_PROJECTION_BATCH['lastkv.py'][0]
+    assert sha256(path.read_bytes()).hexdigest() == PACKED_PROJECTION_BATCH['lastkv.py'][1]
     previous = dict(stage='cpt', architecture=dict(lastkv_chunk_size=4), source_sha256={'lastkv.py': old})
-    current = dict(previous, source_sha256={'lastkv.py': PACKING_RUNTIME['lastkv.py'][1]})
+    current = dict(previous, source_sha256={'lastkv.py': PACKED_PROJECTION_BATCH['lastkv.py'][1]})
     assert pre_cpt_tokens_match(previous, current)
     assert not pre_cpt_tokens_match(previous, dict(current, architecture=dict(lastkv_chunk_size=8)))
     assert not pre_cpt_tokens_match(previous, dict(current, source_sha256={'lastkv.py': 'unreviewed'}))

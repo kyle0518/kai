@@ -98,6 +98,15 @@ def compare(reference, candidate, precision):
     return dict(**timing, **numerical)
 
 
+def compile_payback(reference, candidate, comparison):
+    # A tiny positive mean is not a demonstrated saving. A SCREEN, a noisy
+    # pair, or a below-threshold result cannot justify extrapolation.
+    if not comparison.get('parity') or comparison.get('verdict') not in ('FASTER', 'CONFIRMED'):
+        return None
+    from ..compilation import break_even
+    return break_even(reference, candidate)
+
+
 def validate(row, report):
     """Require complete finite evidence before attributing any difference."""
     from math import isfinite

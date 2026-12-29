@@ -113,9 +113,12 @@ def record_features(signature, args, model, hardware, *, device, batching_policy
 
     if args.linear_ce:
         signature['linear_ce'] = args.linear_ce
-        if args.linear_ce['backend'] in ('streamed', 'cut'):
+        if args.linear_ce['backend'] in ('streamed', 'cut', 'fused-hybrid'):
             from kai_model import efficient_ce
             record(efficient_ce)
+        if args.linear_ce['backend'] == 'fused-hybrid':
+            from kai_model import hybrid_ce
+            record(hybrid_ce)
     record(projection, loss_config)
     if hardware.get('muon_compute_dtype') == 'fp32':
         from .. import muon_precision

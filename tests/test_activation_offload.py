@@ -196,6 +196,7 @@ class SavedHooks(unittest.TestCase):
         pool = SavedActivationOffload(4096, min_bytes=1, transport=CPUCopy())
         a = torch.arange(4., requires_grad=True) * 2
         saved = pool.pack(a, set())
+        del a
         restored = saved.unpack()
         alias, weak = restored.detach(), ref(restored)
         del restored
@@ -204,7 +205,7 @@ class SavedHooks(unittest.TestCase):
         # A distinct restore must still share the original counter.
         saved.unpack()
         alias.add_(2)
-        self.assertEqual(a._version, 1)
+        self.assertEqual(saved.anchor._version, 1)
         with self.assertRaisesRegex(RuntimeError, 'modified in place'):
             saved.unpack()
 
@@ -234,7 +235,7 @@ class SavedHooks(unittest.TestCase):
         for disabled in (False, True):
             pool = SavedActivationOffload(4096, min_bytes=1, transport=CPUCopy())
             if disabled:
-                pool._node_api = False
+                pool._task_api = False
             else:
                 pool.cache_limit = 8
             x = torch.arange(4., requires_grad=True)
@@ -242,6 +243,7 @@ class SavedHooks(unittest.TestCase):
                     lambda value: pool.pack(value, set()), lambda saved: saved.unpack()):
                 a = x * 2
                 loss = (a * a).sum()
+            del a
             loss.backward()
             torch.testing.assert_close(x.grad, 8 * x.detach())
             stats = pool.report()
@@ -269,7 +271,7 @@ class SavedHooks(unittest.TestCase):
             loss = (a * a).sum()
         del a
         loss.backward(retain_graph=True)
-        self.assertIsNone(pool._cache_entry)
+        self.assertFalse(pool._cache_entries)
         first = pool.report()
         self.assertEqual(first['restore_copies'], 1)
         self.assertEqual(first['reused_restores'], 1)
@@ -309,13 +311,180 @@ class SavedHooks(unittest.TestCase):
             y.sum().backward()
         # On a failed node the public post-hook need not run. report/context
         # explicitly clears the bounded cache, never retaining a Node wrapper.
-        if pool._cache_entry is not None:
-            self.assertIsInstance(pool._cache_entry[0], tuple)
+        for cached in pool._cache_entries.values():
+            self.assertTrue(cached.entry() is None or isinstance(cached.entry(), Stored))
         self.assertEqual(pool.report()['restore_cache_live_bytes'], 0)
-        self.assertIsNone(pool._cache_entry)
+        self.assertFalse(pool._cache_entries)
         del y
         gc.collect()
         self.assertEqual(pool.report()['live_bytes'], 0)
+
+    def test_cross_node_reuses_and_interleaved_same_node_cache_are_bounded(self):
+        torch = self.torch
+
+        class Alternating(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, a, b):
+                ctx.save_for_backward(a, b, a, b)
+                return a * b
+
+            @staticmethod
+            def backward(ctx, grad):
+                a, b, a2, b2 = ctx.saved_tensors
+                torch.testing.assert_close(a, a2)
+                torch.testing.assert_close(b, b2)
+                return grad * b, grad * a
+
+        for name, cap, copies, hits in (('cross', 16, 1, 1), ('interleaved', 32, 2, 2),
+                                         ('interleaved', 16, 3, 1)):
+            pool = SavedActivationOffload(4096, min_bytes=1, transport=CPUCopy())
+            pool.cache_limit = cap
+            x = torch.arange(4., requires_grad=True)
+            with torch.autograd.graph.saved_tensors_hooks(
+                    lambda value: pool.pack(value, set()), lambda saved: saved.unpack()):
+                a, b = x * 2, x * 3
+                loss = (a.sin() + a.cos()).sum() if name == 'cross' else Alternating.apply(a, b).sum()
+            del a, b
+            loss.backward()
+            expected = 2 * ((2*x.detach()).cos() - (2*x.detach()).sin()) if name == 'cross' else 12*x.detach()
+            torch.testing.assert_close(x.grad, expected)
+            self.assertFalse(pool._cache_entries)
+            stats = pool.report()
+            self.assertEqual(stats['restore_copies'], copies)
+            self.assertEqual(stats['cache_reuses'], hits)
+            self.assertEqual(stats['cross_node_reuses'], int(name == 'cross'))
+            self.assertLessEqual(stats['restore_cache_peak_bytes'], cap)
+            self.assertEqual(stats['restore_cache_live_bytes'], 0)
+
+    def test_resident_alias_reuse_never_keeps_original_storage_alive(self):
+        torch = self.torch
+        pool = SavedActivationOffload(4096, min_bytes=1, transport=CPUCopy())
+        a = torch.arange(16., requires_grad=True) * 2
+        expected = a.detach().clone()
+        key = storage_key(a)
+        weak_storage = a.untyped_storage()._weak_ref()
+        try:
+            stored = pool.pack(a, set())
+            resident = pool.pack(a.view(4, 4), set())
+            self.assertIsInstance(stored, Stored)
+            self.assertIsInstance(resident, Resident)
+            del a
+            gc.collect()
+            restored = stored.unpack()
+            self.assertEqual(storage_key(restored), key)
+            torch.testing.assert_close(restored, expected)
+            self.assertEqual(pool.report()['resident_reuses'], 1)
+            self.assertEqual(pool.report()['restored_bytes'], 0)
+            del restored, resident
+            gc.collect()
+            self.assertTrue(torch.UntypedStorage._expired(weak_storage))
+            restored = stored.unpack()
+            torch.testing.assert_close(restored, expected)
+            self.assertEqual(pool.report()['restored_bytes'], 64)
+        finally:
+            torch.UntypedStorage._free_weak_ref(weak_storage)
+
+    def test_earlier_resident_view_avoids_duplicate_d2h_and_preserves_grad(self):
+        torch = self.torch
+        pool = SavedActivationOffload(4096, min_bytes=1, transport=CPUCopy())
+        x = torch.arange(16., requires_grad=True)
+        with torch.autograd.graph.saved_tensors_hooks(
+                lambda value: pool.pack(value, set()), lambda saved: saved.unpack()):
+            a = x * 2
+            result = a.view(4, 4).cos().sum() + a.sin().sum()
+        del a
+        result.backward()
+        torch.testing.assert_close(x.grad, 2*((2*x.detach()).cos()-(2*x.detach()).sin()))
+        stats = pool.report()
+        self.assertEqual(stats['resident_alias_skipped_bytes'], 64)
+        self.assertEqual(stats['moved_bytes'], 0)
+        self.assertEqual(stats['restored_bytes'], 0)
+
+    def test_registered_view_mutation_detected_and_negative_view_not_reused(self):
+        torch = self.torch
+        pool = SavedActivationOffload(4096, min_bytes=1, transport=CPUCopy())
+        a = torch.arange(16., requires_grad=True) * 2
+        stored = pool.pack(a, set())
+        resident = pool.pack(a.view(4,4), set())
+        del a
+        resident.value.add_(1)
+        with self.assertRaisesRegex(RuntimeError, 'modified in place'):
+            stored.unpack()
+        if hasattr(torch, '_neg_view'):
+            a = torch.arange(16., requires_grad=True) * 2
+            stored = pool.pack(a, set())
+            resident = pool.pack(torch._neg_view(a), set())
+            del a
+            gc.collect()
+            torch.testing.assert_close(stored.unpack(), 2*torch.arange(16.))
+            self.assertEqual(pool.report()['resident_reuses'], 0)
+
+    def trace_model(self):
+        torch = self.torch
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                a, b = x*2, x*3
+                return a.sin().sum(), b.cos().sum()
+        return Model()
+
+    def trace_step(self, pool, model, *, both=True):
+        torch = self.torch
+        x = torch.arange(4., requires_grad=True)
+        with pool.context(model):
+            left, right = model(x)
+        loss = left + right if both else right
+        loss.backward()
+        expected = -3*(3*x.detach()).sin()
+        if both:
+            expected += 2*(2*x.detach()).cos()
+        torch.testing.assert_close(x.grad, expected)
+
+    def test_lookahead_requires_stable_warmup_and_is_frozen_during_timing(self):
+        pool = SavedActivationOffload(4096, min_bytes=1, transport=CPUCopy(), prefetch=True)
+        model = self.trace_model()
+        for _ in range(2):
+            self.trace_step(pool, model)
+            self.assertEqual(pool.report()['prefetch_copies'], 0)
+        pool.freeze_lookahead()
+        self.assertEqual(pool.report()['activation_lookahead_learned_plans'], 1)
+        self.trace_step(pool, model)
+        stats = pool.report()
+        self.assertEqual(stats['prefetch_copies'], 1)
+        self.assertEqual(stats['prefetch_hits'], 1)
+        self.assertEqual(stats['prefetch_wasted_bytes'], 0)
+        self.assertLessEqual(stats['restore_cache_peak_bytes'], stats['restore_cache_limit_bytes'])
+        self.assertEqual(stats['restore_cache_live_bytes'], 0)
+
+        frozen_early = SavedActivationOffload(4096, min_bytes=1, transport=CPUCopy(), prefetch=True)
+        self.trace_step(frozen_early, model)
+        frozen_early.freeze_lookahead()
+        for _ in range(3):
+            self.trace_step(frozen_early, model)
+        self.assertEqual(frozen_early.report()['activation_lookahead_learned_plans'], 0)
+        self.assertEqual(frozen_early.report()['prefetch_copies'], 0)
+
+    def test_wrong_lookahead_is_bounded_and_event_held_until_copy_completes(self):
+        transport = PendingCopy()
+        pool = SavedActivationOffload(4096, min_bytes=1, transport=transport, prefetch=True)
+        model = self.trace_model()
+        for _ in range(2):
+            self.trace_step(pool, model)
+            for event in transport.events:
+                event.done = True
+            pool.report()
+        pool.freeze_lookahead()
+        # The first actual unpack still matches the learned prefix, but the
+        # other branch is deliberately not traversed by this graph task.
+        self.trace_step(pool, model, both=False)
+        stats = pool.report()
+        self.assertEqual(stats['prefetch_copies'], 1)
+        self.assertEqual(stats['prefetch_hits'], 0)
+        self.assertEqual(stats['prefetch_wasted_bytes'], 16)
+        self.assertEqual(stats['restore_cache_live_bytes'], 16)
+        self.assertLessEqual(stats['restore_cache_peak_bytes'], stats['restore_cache_limit_bytes'])
+        for event in transport.events:
+            event.done = True
+        self.assertEqual(pool.report()['restore_cache_live_bytes'], 0)
 
     def test_pending_pinned_payload_remains_charged_until_last_copy(self):
         torch = self.torch
@@ -324,8 +493,9 @@ class SavedHooks(unittest.TestCase):
         a = torch.arange(4., requires_grad=True) * 2
         saved = pool.pack(a, set())
         self.assertIsInstance(saved, Stored)
+        del a
         saved.unpack()
-        del saved, a
+        del saved
         gc.collect()
         copy.events[0].done = True  # D2H done, H2D still pending
         self.assertEqual(pool.live, 16)
@@ -385,6 +555,59 @@ class SavedHooks(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'modified in place'):
                 entry.unpack()
 
+
+    def test_full_kai_tiny_worker_cross_node_reuse_and_gradient_parity(self):
+        try:
+            from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+        except ImportError as error:
+            self.skipTest(str(error))
+        from kai_model import ple_config
+        from training import activation_offload, plan_benchmark
+
+        # Real full KAI forward, optimizer and backward with a tiny
+        # 24-layer config. Only the CPU-copy transport substitutes for CUDA.
+        config = Qwen3_5TextConfig(vocab_size=128, hidden_size=32, intermediate_size=64,
+            num_hidden_layers=24, num_attention_heads=2, num_key_value_heads=1, head_dim=16,
+            linear_key_head_dim=8, linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=2,
+            layer_types=['linear_attention', 'linear_attention', 'linear_attention', 'full_attention'] * 6,
+            tie_word_embeddings=True, mtp_num_hidden_layers=1, mtp_use_dedicated_embeddings=False,
+            rope_parameters=dict(rope_type='default', rope_theta=10000, mrope_section=[1, 1, 0], partial_rotary_factor=.25))
+        base = dict(mode='single', device='cpu', optimizer='mix', batch_size=1, max_length=13,
+                    model='fixture', architecture='dualloop', stage='cpt', tf32=False, mixed_precision='off',
+                    config=config.to_dict(), samples=1, warmup_steps=1, microbatches=1, verify=True,
+                    gdn_kernels='off', linear_ce=dict(backend='chunked', chunk_size=4),
+                    loop_lora=True, loop_lora_rank=4, block_attnres=True, esc=True, s0=True,
+                    gated_residual=True, lastkv_chunk_size=4, ple_groups=(1, 3, 5),
+                    mtp_depth=1, mtp_weight=.3)
+        real_attach = attach
+        def attached(model, limit):
+            pool = real_attach(model, limit, prefetch=False)
+            pool.transport = CPUCopy()
+            pool.min_bytes = 1
+            return pool
+
+        rows = {}
+        with (patch.object(ple_config, 'ROWS', 256),
+              patch.dict(ple_config.ROWS_BY_VERSION, {ple_config.VERSION: 256}),
+              patch.object(activation_offload, 'attach', side_effect=attached)):
+            for setting in ('full', 'offload', 'off', 'off+offload'):
+                out = StringIO()
+                with redirect_stdout(out):
+                    plan_benchmark.train_trial(dict(base, activation_checkpointing=setting))
+                rows[setting] = json.loads(next(line[len(plan_benchmark.MARKER):] for line in out.getvalue().splitlines()
+                                               if line.startswith(plan_benchmark.MARKER)))
+        for plain, offload in (('full', 'offload'), ('off', 'off+offload')):
+            a, b = rows[plain], rows[offload]
+            self.assertEqual(a['first_loss'], b['first_loss'])
+            self.assertEqual(a['first_grad_norm'], b['first_grad_norm'])
+            self.assertEqual(a['gradients'], b['gradients'])
+            stats = b['activation_offload']
+            self.assertTrue(b['activation_offload_exercised'])
+            self.assertGreater(stats['cross_node_reuses'], 0)
+            self.assertGreater(stats['avoided_restore_bytes'], 0)
+            self.assertLessEqual(stats['restore_cache_peak_bytes'], stats['restore_cache_limit_bytes'])
+            self.assertEqual(stats['restore_cache_live_bytes'], 0)
+            self.assertEqual(stats['prefetch_copies'], 0)
 
     def test_real_verify_worker_cpu_mock_transport_and_report(self):
         try:

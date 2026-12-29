@@ -4,7 +4,6 @@ from copy import copy
 from dataclasses import dataclass
 import random
 
-from kai_model import ce
 from .. import plan_eta
 from .batching import batching_lengths
 
@@ -163,7 +162,12 @@ class TrialSample:
 
 def placement(layout):
     mode = 'fsdp2-cpu-offload' if getattr(layout, 'fsdp_cpu_offload', False) else layout.mode
-    return mode, layout.mp_pipeline, len(layout.cards) if layout.mode in ('split', 'cp', 'cp-fsdp2') else layout.replicas
+    # An equal replica count does not make a different GPU, topology, cut
+    # or precision interchangeable. Every phase of screening/refinement and
+    # the final tournament uses this exact placement identity.
+    return (mode, layout.mp_pipeline, len(layout.cards) if layout.mode in ('split', 'cp', 'cp-fsdp2') else layout.replicas,
+            tuple(g.index for g in layout.cards), layout.mixed_precision, layout.tf32,
+            layout.muon_compute_dtype, layout.cuts, layout.fsdp_policy, layout.fsdp_prefetch_depth)
 
 
 def interleave(profiles, group):
@@ -176,15 +180,21 @@ def interleave(profiles, group):
     return [layout for wave in zip_longest(*queues.values()) for layout in wave if layout is not None]
 
 
+def _ce_arm(policy):
+    return tuple(sorted((k, v) for k, v in (policy or {}).items() if k != 'chunk_size'))
+
+
 def screen(profiles):
     """Screen one fitting size per CE family. Leave room for larger batches."""
     if not any(p.batches for p in profiles):
         return interleave(profiles, placement), []
+    from .dominance import storage_key
+
     first, later, seen = [], [], set()
     baseline = 'fixed/1' if any(p.batches.label == 'fixed/1' for p in profiles) else 'bucket'
     for layout in profiles:
-        key = (placement(layout), (layout.linear_ce or {}).get('backend', 'standard'),
-               getattr(layout, 'memory_kernel', ()), layout.cuts)
+        key = (placement(layout), _ce_arm(layout.linear_ce),
+               getattr(layout, 'memory_kernel', ()), storage_key(layout))
         if layout.batches.label == baseline and key not in seen:
             first.append(layout)
             seen.add(key)
@@ -197,12 +207,13 @@ def screen(profiles):
 
 def finalists(later, profiles, reports, prepared):
     """Explore each placement's capacity, then refine the two leaders."""
+    from .dominance import storage_key
+
     winners = {}
-    rates = {}
     for layout, row in sorted(zip(profiles, reports, strict=True), key=lambda x: -x[1].get('tokens_per_second', 0)):
         if row['status'] == 'passed':
             winners.setdefault(placement(layout), layout.linear_ce)
-            rates.setdefault(placement(layout), row['tokens_per_second'])
+
     available = dict.fromkeys(placement(layout) for layout in later)
     leaders = [key for key in dict.fromkeys([*winners, *available]) if key in available][:2]
     lengths = sorted(n - 1 for n in prepared[0])
@@ -210,8 +221,9 @@ def finalists(later, profiles, reports, prepared):
     for layout in later:
         key = placement(layout)
         batches = layout.batches
-        if batches.budget and key in winners:
-            # Skip kernels that cannot combine even two rows in this sample.
+        if batches.budget and key in winners and not any(layout.memory_kernel) and not layout.probe_only:
+            # Skip grouping which combines no rows only if it has no
+            # distinct kernel or empirical memory path to exercise.
             if len(lengths) < 2 or lengths[0] + lengths[1] > batches.budget:
                 continue
             if batches.packing == 'bucket' and not any(
@@ -239,20 +251,25 @@ def finalists(later, profiles, reports, prepared):
         # Probe a high-capacity configuration even if batch 1 lost. E.g.
         # sharding can leave room for a larger batch than replication.
         order = fixed[:1] + packed + fixed[1:]
-        if key not in leaders:
-            # Give a slower placement one more chance only if it might
-            # gain enough from a larger microbatch or reduced padding.
-            if key in rates and rates[key] < .75 * max(rates.values()):
-                if not packed:
-                    continue
-                order = [next((b for b in packed if b.packing == 'bfd'), packed[0])]
-            else:
-                order = order[:1]
+        # A slow batch-one screen cannot dismiss a larger feasible batch,
+        # distinct packing or a new memory/kernel path. On nonleaders keep
+        # the largest fixed size *per arm* and every distinct packing arm.
+        # Smaller intermediate sizes remain a bounded search heuristic.
+        retained = set()
         for b in order:
             arms = {}
             for item in options[b]:
-                arm = ((item.linear_ce or {}).get('backend', 'standard'),
-                       getattr(item, 'memory_kernel', ()), getattr(item, 'cuts', ()))
+                arm = (_ce_arm(item.linear_ce), getattr(item, 'memory_kernel', ()),
+                       storage_key(item))
                 arms.setdefault(arm, []).append(item)
-            result.extend(preferred(arm, key) for arm in arms.values())
+            for arm, candidates in arms.items():
+                if key not in leaders and not b.budget and arm in retained:
+                    continue
+                if not b.budget:
+                    retained.add(arm)
+                # Shortlist already removed only CE tiles whose larger
+                # control safely covers them. Retain other actual policies.
+                chosen = preferred(candidates, key)
+                result.append(chosen)
+                result.extend(p for p in candidates if p is not chosen)
     return interleave(result, placement)

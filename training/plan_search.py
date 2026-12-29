@@ -33,10 +33,16 @@ def _fused_policy(args):
 def policies(args, baseline, length, batch):
     """Respect explicit CE choices and optionally add measured Liger competition."""
     backend = getattr(args, 'loss_backend', None)
-    if backend in ('fused', 'cut'):
+    if backend in ('fused', 'cut', 'fused-hybrid'):
         return [baseline]
     fused = _fused_policy(args) if compare_fused(args) else None
     cut = getattr(args, '_cut_ce', None)
+    hybrid = None
+    if (getattr(args, 'compare_hybrid', False) and getattr(args, 'mixed_precision', None) == 'off'
+            and not getattr(args, 'no_benchmark', False) and args.goal == 'throughput'):
+        availability = getattr(args, '_fused_ce', None) or ce.fused_availability()
+        if availability['installed'] and loss_config.supports_liger_deferred(availability['version']):
+            hybrid = loss_config.hybrid_policy(availability['version'], 128 if getattr(args, 'mtp', False) else 256)
     if (args.goal != 'throughput' or baseline is None
             or (not fused and (backend == 'standard'
                 or getattr(args, 'logit_chunk_size', None) not in (None, 'auto')))):
@@ -73,6 +79,8 @@ def policies(args, baseline, length, batch):
         choices.append(fused)
         if loss_config.supports_liger_deferred(fused['liger_version']):
             choices.append(dict(fused, liger_mode='deferred'))
+    if hybrid is not None and backend in (None, 'auto'):
+        choices.append(hybrid)
     if cut and cut['installed'] and backend in (None, 'auto'):
         choices.append(dict(backend='cut', cce_version=cut['version']))
     return choices
@@ -88,7 +96,7 @@ def label(policy):
 
 def ce_layouts(args, choices, estimate):
     """Try narrow projections only to admit a previously infeasible placement."""
-    backends = {p['backend'] for p in choices if p and p.get('chunk_size') == min(CHUNKS)}
+    backends = {p['backend'] for p in choices if p and p['backend'] in ('chunked', 'streamed') and p.get('chunk_size') == min(CHUNKS)}
     backoff = (args.stage == 'cpt' and args.goal == 'throughput' and not args.no_benchmark
                and getattr(args, 'logit_chunk_size', None) in (None, 'auto')
                and backends)
@@ -193,9 +201,14 @@ def representatives(candidates, selected, goal):
                 continue
             if layout.mode != selected.mode and (selected.mode == 'single' or layout.mp_pipeline):
                 continue
-        key = (layout.mode, layout.mp_pipeline, len(layout.cards), label(layout.linear_ce), layout.batches,
+        # Deduplicate only the same recipe. A different activation menu,
+        # FSDP policy or FP8 capability may change the measured winner.
+        key = (layout.mode, layout.mp_pipeline, tuple(sorted((layout.linear_ce or {}).items())), layout.batches,
                getattr(layout, 'fsdp_cpu_offload', False), getattr(layout, 'memory_kernel', ()),
-               tuple(g.index for g in layout.cards), layout.cuts)
+               tuple(g.index for g in layout.cards), layout.cuts, layout.muon_compute_dtype,
+               layout.activation_checkpointing, layout.activation_options,
+               layout.fsdp_policy, layout.fsdp_prefetch_depth, layout.float8_recipes, layout.float8_workspace,
+               layout.probe_only)
         if key not in groups or placement_score(layout) > placement_score(groups[key]):
             groups[key] = layout
     return groups.values()

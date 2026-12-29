@@ -50,25 +50,85 @@ class Predictor(nn.Module):
         """Use the first pretrained MTP horizon with a request-local KV cache."""
         return self._predict(hidden, embedding, None, rotary, start=cache.get_seq_length() + 1, cache=cache)
 
+    def _can_compact_packed(self):
+        # This is the existing sample-isolated SDPA wrapper, not a native
+        # varlen kernel. Only the token-wise projections/norms/MLP are batched.
+        # Preserve the old per-sample route for other attention policies and
+        # dropout (which can change the RNG sequence when execution is grouped).
+        attn = self.layers[0].self_attn
+        return (self.training and self.config.model_type == 'qwen3_5_text'
+                and self.config._attn_implementation == 'sdpa'
+                and getattr(attn, '_kai_varlen_attached', False)
+                and getattr(attn, 'kai_varlen_attention_backend', None) == 'segmented-sdpa'
+                and not attn.attention_dropout)
+
+    def _compact_packed(self, hidden, embedding, rotary, start, ranges, active):
+        # Compact only valid *document-local* anchors at this horizon. The
+        # next-token embedding is already shifted by training_forward.
+        h = torch.cat([hidden[:, left:stop] for left, stop in active], dim=1)
+        e = torch.cat([embedding[:, left:stop] for left, stop in active], dim=1)
+        x = self.fc(torch.cat((self.pre_fc_norm_embedding(e), self.pre_fc_norm_hidden(h)), dim=-1))
+        sizes = [stop - left for left, stop in active]
+        boundaries = [0]
+        for size in sizes:
+            boundaries.append(boundaries[-1] + size)
+        compact_ranges = tuple(zip(boundaries[:-1], boundaries[1:]))
+        # Each document has its own recurrent horizon offset. The segmented
+        # wrapper consumes host ranges and never attends across these bounds.
+        pos = torch.cat([torch.arange(start, start + size, device=x.device)
+                         for size in sizes])
+        out = self.norm(self.layers[0](
+            x, position_embeddings=rotary(x, pos.view(1, 1, -1).expand(3, 1, -1)),
+            attention_mask=None, position_ids=pos[None], cache=None, use_cache=False,
+            cu_seqlens=torch.tensor(boundaries, dtype=torch.int32, device='cpu'),
+            max_seqlen=max(sizes), kai_seq_ranges=compact_ranges))
+        # Subsequent hops still index physical packed offsets. Restore zero
+        # tails; never join an auxiliary target to the adjacent document.
+        pieces, offset = [], 0
+        for left, right in ranges:
+            if left >= hidden.size(1):
+                break
+            stop = max(left, right - start)
+            if stop > left:
+                count = stop - left
+                pieces.append(out[:, offset:offset + count])
+                offset += count
+            tail = min(right, hidden.size(1))
+            if stop < tail:
+                pieces.append(hidden[:, stop:tail] * 0)
+        return torch.cat(pieces, dim=1)
+
     def _predict(self, hidden, embedding, attention_mask, rotary, *, start, cache=None,
                  cu_seqlens=None, seq_ranges=None):
         if cu_seqlens is not None or seq_ranges is not None:
             if attention_mask is not None or cache is not None:
                 raise ValueError('Packed MTP requires cache-free, mask-free sample execution')
-            if hidden.shape != embedding.shape:
-                raise ValueError('Packed MTP hidden and embedding anchors must align')
+            if hidden.shape != embedding.shape or hidden.ndim != 3 or hidden.size(0) != 1:
+                raise ValueError('Packed MTP hidden and embedding anchors must align in one row')
             if seq_ranges is None:
                 boundaries = cu_seqlens.tolist()
                 seq_ranges = tuple(zip(boundaries[:-1], boundaries[1:]))
             else:
                 seq_ranges = tuple(tuple(item) for item in seq_ranges)
-                valid = bool(seq_ranges) and seq_ranges[0][0] == 0 and seq_ranges[-1][1] - start == hidden.size(1)
-                previous = 0
-                for left, end in seq_ranges:
-                    valid = valid and left == previous and end > left
-                    previous = end
-                if not valid:
-                    raise ValueError('Packed MTP sample ranges must cover the physical row exactly once')
+            valid = bool(seq_ranges) and seq_ranges[0][0] == 0 and seq_ranges[-1][1] - start == hidden.size(1)
+            previous = 0
+            for left, end in seq_ranges:
+                valid = valid and type(left) is int and type(end) is int and left == previous and end > left
+                previous = end
+            if not valid or (cu_seqlens is not None and cu_seqlens.numel() != len(seq_ranges) + 1):
+                raise ValueError('Packed MTP sample ranges must cover the physical row exactly once')
+            if (hidden.device.type in ('cpu', 'cuda') and getattr(rotary, 'rope_type', None) == 'default'
+                    and self._can_compact_packed()):
+                active = [(left, right - start) for left, right in seq_ranges if right - start > left]
+                if len(active) > 1:
+                    witness = getattr(self, '_kai_packing_witness', None)
+                    if witness is not None:
+                        witness['compact_calls'] += 1
+                        witness['compact_documents'] += len(active)
+                    return self._compact_packed(hidden, embedding, rotary, start, seq_ranges, active)
+            witness = getattr(self, '_kai_packing_witness', None)
+            if witness is not None:
+                witness['segmented_calls'] += 1
             # ``hidden`` and ``embedding`` have already been shifted by ``hop``
             # in training_forward.  Execute each sample independently and keep
             # zero tails so the next horizon retains physical packed offsets.
@@ -187,24 +247,19 @@ def projected_cross_entropy(head, hidden, labels, policy=None, lengths=None):
     return linear_ce(head, hidden, labels, policy, lengths, multiple_heads=True)
 
 
-def _all_valid_lastkv_rows(base, ids, mask, labels, lengths):
-    """The trainer's host target counts can prove an entire decoder row valid.
-
-    Restrict the fast path to the normal supervised loss, 2D rectangular
-    inputs, and rows whose target count equals their physical decoder width.
-    This is the all-valid CPT case; do not scan CUDA masks, or infer absence
-    of padding from tensor shapes alone. Real padded/SFT rows and external
-    logit callers retain their original masks.
+def _right_padded_lastkv_rows(base, ids, mask, labels, trusted):
+    """No mask scan: only the trainer's canonical right-padding collator vouches
+    for padded rows. Causal mixers cannot expose future padding to supervised
+    positions; arbitrary external masks (including left padding) stay intact.
     """
-    return (hasattr(base.model, 'kai_lastkv_chunk_size') and labels is not None
-            and torch.is_tensor(mask) and mask.ndim == 2
-            and mask.shape == labels.shape == ids.shape
-            and lengths is not None and len(lengths) == ids.size(0)
-            and all(n == ids.size(1) for n in lengths))
+    return (trusted is True and getattr(base.model, '_kai_right_padding_causal', False)
+            and hasattr(base.model, 'kai_lastkv_chunk_size')
+            and labels is not None and torch.is_tensor(mask) and mask.ndim == 2
+            and ids.ndim == 2 and mask.shape == ids.shape)
 
 
 def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main_labels=None,
-                     mtp_loss_components=False, mtp_lengths=None, **kwargs):
+                     mtp_loss_components=False, mtp_lengths=None, mtp_right_padded=False, **kwargs):
     if mtp_positions is None:
         return base._kai_stock_forward(*args, **kwargs)
     if args or kwargs.get('use_cache') is not False:
@@ -214,11 +269,11 @@ def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main
                                                 (mtp_targets is None or len(mtp_targets) != depth)):
         raise ValueError('MTP inputs must cover the sampled auxiliary horizons within the trained range')
     ids, mask = kwargs['input_ids'], kwargs['attention_mask']
-    all_valid = _all_valid_lastkv_rows(base, ids, mask, mtp_main_labels, mtp_lengths)
+    causal = _right_padded_lastkv_rows(base, ids, mask, mtp_main_labels, mtp_right_padded)
     model_kwargs = {key: value for key, value in kwargs.items()
                     if key not in ('input_ids', 'attention_mask', 'use_cache', 'logits_to_keep',
                                    'loss_mask', 'sample_ids', 'document_ids')}
-    hidden = base.model(input_ids=ids, attention_mask=None if all_valid else mask,
+    hidden = base.model(input_ids=ids, attention_mask=None if causal else mask,
                         use_cache=False, **model_kwargs).last_hidden_state
     batch = torch.arange(ids.size(0), device=hidden.device)[:, None]
     main = hidden[batch, kwargs['logits_to_keep']]
@@ -245,7 +300,7 @@ def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main
     rotary = base.model.rotary_emb
     physical_length = hidden.size(1)
     for hop, positions in enumerate(mtp_positions, 1):
-        step_mask = None if packed or (all_valid and not pad) else mask[:, hop:].clone()
+        step_mask = None if packed or (causal and not pad) else mask[:, hop:].clone()
         if step_mask is not None:
             step_mask[:, 0] = 1
         if packed and physical_length <= hop:

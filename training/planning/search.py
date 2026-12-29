@@ -214,6 +214,24 @@ class SearchSpace:
                 p.floor + probe_margin(layout, p.floor, p.floor) <= g.free
                 for p, g in zip(layout.peaks, layout.cards, strict=True)):
             return
+        from ..activations import offload_enabled
+        from .checkpoint_trials import available_host_bytes
+
+        offload = offload_enabled(layout.activation_checkpointing)
+        if offload and layout.mode == 'split' and not layout.mp_pipeline:
+            # Serial MP has a process-wide pinned activation cap; do not
+            # multiply it by devices or assign fictional per-stage savings.
+            cap = getattr(args, 'activation_offload_mib', 0) << 20
+            shortfall = sum(max(0, p.required - g.free) for p, g in zip(layout.peaks, layout.cards, strict=True))
+            if (cap > 0 and shortfall <= cap and available_host_bytes() >= 2 * cap
+                    and getattr(args, 'compile_mode', 'off') in ('off', 'auto')
+                    and getattr(args, 'float8', 'off') in (None, 'off')
+                    and getattr(args, 'activation_offload', None) != 'off'):
+                yield replace(layout, memory_probe=(('activation_offload', 'on'),),
+                              probe_only=True, activation_options=())
+            # This probe must exercise the exact offload recipe; do not turn
+            # it into an unbounded sweep of incompatible compile/FP8 modes.
+            return
         config = profile.get('config') or {}
         if not config:
             return
@@ -242,8 +260,10 @@ class SearchSpace:
         compiled = getattr(args, 'compile_mode', 'off')
         compile_modes = (('mlp','block') if compiled == 'auto' else
                          (compiled,) if compiled in ('mlp','block') else ())
-        if layout.mode in CONTEXT_MODES or not kernels.installed('triton'):
+        if layout.mode in CONTEXT_MODES or not kernels.installed('triton') or offload:
             compile_modes = ()
+        if offload:
+            fp8 = ()
         common = {}
         for settings in variants:
             common.update(settings)

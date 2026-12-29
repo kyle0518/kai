@@ -17,9 +17,11 @@ def header(experiment, report):
                                                           mtp=report.get('mtp'), lastkv=settings.get('lastkv_chunk_size'))))
     if report.get('lanes'):
         print('Auto sweep | disjoint single-GPU lanes; multi-GPU phases run exclusively', flush=True)
+        from .diagnostics import workload_label
         for lane in report['lanes']:
             print(f"  {lane['id']} | cuda {lane['cuda_indices']} | {lane['precision']} | "
-                  f"{lane['max_length']} tokens | {', '.join(lane['groups'])}", flush=True)
+                  f"{lane['max_length']} max length | {', '.join(lane['groups'])}", flush=True)
+            print('    ' + workload_label(lane), flush=True)
     elif layout_kind == 'mp':
         label = args.parallelism if combo else 'MP serial vs pipeline'
         print(f'{label} | {args.mp_size} GPUs | cuts {args.mp_cuts}', flush=True)
@@ -35,7 +37,8 @@ def header(experiment, report):
         print(f'DDP | {len(indices)} ranks | ordinary vs batched gradient copies')
     elif not cpu:
         print('Selected ' + ', '.join(f'cuda:{i}' for i in indices) + f' | single-GPU control on cuda:{indices[0]}')
-    print(f"{report['shapes']} | max length {args.max_length} | random weights & token IDs | "
+    prefix = 'Initial fit | ' if report.get('lanes') else ''
+    print(f"{prefix}{report['shapes']} | max length {args.max_length} | random weights & token IDs | "
           f"{len(rows)} example{'s' if len(rows) != 1 else ''}/update | "
           f"{report.get('warmup', 1)} warmup + "
           f"{'2–' if report.get('quick_verify') else ''}{args.repeats} timed updates | no timing cache", flush=True)
@@ -74,6 +77,9 @@ def worker_result(row, payload):
     if isinstance(stats := row.get('h2d_prefetch'), dict):
         from ..benchmarking.h2d import describe
         print('  ' + describe(stats), flush=True)
+    if witness := row.get('packed_execution_witness'):
+        from .diagnostics import packed_witness_label
+        print('  ' + packed_witness_label(witness), flush=True)
     if status := row.get('snapshot_status'):
         print(f"  Initial weights | {status} in {row['initialization_seconds']:.2f}s", flush=True)
 
@@ -108,6 +114,9 @@ def comparison(row, packed):
           f"({check['speed_delta']:+.1%}) | {row['effective_tokens_per_second']:,.1f} valid tok/s "
           f"| peak GiB [{peaks}]{memory} | loss Δ {check['loss_abs']:.3g} "
           f"| gradient sample rel-L2 {check['gradient_rel_l2']:.3g}{measured}", flush=True)
+    from .diagnostics import matched_rates
+    if rates := matched_rates(check):
+        print('  Paired speed | ' + rates, flush=True)
     if depth := check.get('mtp_depth_parity'):
         status = 'matched' if depth['parity'] else 'MISMATCH'
         print(f"  MTP depth parity {status} | checked {depth['checked']} | unmeasured {depth['unmeasured']}", flush=True)
@@ -123,7 +132,7 @@ def summary(experiment, report):
     grouped = bool(report.get('lanes'))
     baseline_header = '' if hide_baseline else ('vs local      ' if grouped else f'vs {baseline_name:<8}   ')
     lane_header = 'GPU(s)     ' if grouped else ''
-    print(f'\nAblation             {lane_header}CE         Control             tok/s   vs ctrl   {baseline_header}Peak saved    Result')
+    print(f'\nAblation             {lane_header}CE         Control        Own tok/s   vs ctrl   {baseline_header}Peak saved    Result')
     for row in report['runs']:
         check = row.get('comparison')
         if not check or row['name'].startswith('repeat-'):
@@ -141,6 +150,10 @@ def summary(experiment, report):
             ce_label = 'streamed-shared'
         print(f"{row['name']:<20} {lane}{ce_label:<10} {row['control'] or '-':<16} "
               f"{row['tokens_per_second']:>8.1f} {delta:>9}{net} {memory:>12}    {check['verdict']}")
+    if report.get('quick_verify'):
+        print('Own tok/s uses each row’s timed samples; speed deltas use the same matched update prefix.')
+    from .diagnostics import print_timing
+    print_timing(report)
     incomplete = [r for r in report['runs'] if r['status'] != 'passed']
     if incomplete:
         print('Unmeasured | ' + ', '.join(f"{r['name']} {r['status']}" for r in incomplete))

@@ -80,6 +80,8 @@ def create_model(args, dtype, device, hardware):
     policy = getattr(args, 'linear_ce', None)
     if policy and policy['backend'] in ('fused', 'streamed') and dtype == torch.float16:
         raise ValueError('Fused CE and streamed CE require --mixed-precision bf16 or off')
+    if policy and policy['backend'] == 'fused-hybrid' and (dtype != torch.float32 or device.type != 'cuda'):
+        raise ValueError('Hybrid CE requires CUDA and --mixed-precision off (FP32)')
     if policy and policy['backend'] == 'cut':
         from kai_model import ce
         if dtype != torch.bfloat16 or device.type != 'cuda' or torch.cuda.get_device_capability(device)[0] < 8:

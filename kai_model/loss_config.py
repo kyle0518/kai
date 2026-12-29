@@ -1,7 +1,7 @@
 """Serializable linear CE policy shared by training, planning and synthetic trials."""
 from importlib.metadata import PackageNotFoundError, version
 
-BACKENDS = ('auto', 'standard', 'chunked', 'fused', 'streamed', 'cut')
+BACKENDS = ('auto', 'standard', 'chunked', 'fused', 'streamed', 'cut', 'fused-hybrid')
 LIGER_TILE_TARGET = 128
 
 
@@ -26,6 +26,10 @@ def supports_liger_deferred(installed_version):
         return False
 
 
+def hybrid_policy(installed_version, size):
+    return dict(backend='fused-hybrid', chunk_size=size, liger_version=installed_version)
+
+
 def streamed_policy(size, *, mtp=False):
     policy = dict(backend='streamed', chunk_size=size)
     if mtp:
@@ -35,7 +39,8 @@ def streamed_policy(size, *, mtp=False):
 
 def grouped_mtp(policy):
     return bool(policy and ((policy['backend'] == 'streamed' and policy.get('shared_mtp') == 'v1')
-                            or (policy['backend'] == 'fused' and policy.get('liger_mode') == 'deferred')))
+                            or (policy['backend'] == 'fused' and policy.get('liger_mode') == 'deferred')
+                            or policy['backend'] == 'fused-hybrid'))
 
 
 def liger_chunk_mem_const(tokens, hidden, vocab, policy):
@@ -67,9 +72,9 @@ def liger_tile_rows(tokens, hidden, vocab, policy=None):
 def add_options(parser, *, baseline=False):
     prefix = '--baseline-' if baseline else '--'
     parser.add_argument(prefix + 'loss-backend', choices=BACKENDS,
-                        help='linear CE (streamed uses PyTorch, fused uses Liger, cut uses BF16 Apple CCE)')
+                        help='linear CE (streamed uses PyTorch, fused uses Liger, fused-hybrid uses FP32 Liger token CE, cut uses BF16 Apple CCE)')
     parser.add_argument(prefix + 'logit-chunk-size', metavar='N|auto',
-                        help='maximum projected positions per PyTorch chunk (auto: 256, MTP: 128)')
+                        help='maximum projected positions per PyTorch or hybrid chunk (auto: 256, MTP: 128)')
     parser.add_argument(prefix + 'liger-chunk-mem-const', metavar='N|auto',
                         help='Liger fused CE workspace factor (auto: target <=128 rows; 1: legacy; Verify CE adds N as a comparison)')
     parser.add_argument(prefix + 'liger-ce-mode', choices=('forward', 'deferred'),
@@ -102,15 +107,17 @@ def check_args(parser, args, *, baseline=False, fused_candidate=False):
             setattr(args, const_name, int(const))
     if size is not None:
         if backend in ('standard', 'fused', 'cut'):
-            parser.error('--logit-chunk-size requires --loss-backend auto, chunked or streamed')
+            parser.error('--logit-chunk-size requires --loss-backend auto, chunked, streamed or fused-hybrid')
         if size != 'auto':
             if len(size) > 10 or not size.isascii() or not size.isdecimal() or not 1 <= int(size) <= 2**31 - 1:
                 parser.error('--logit-chunk-size must be auto or a positive 32-bit integer')
             setattr(args, name, int(size))
     if getattr(args, 'device', None) == 'tpu' and (backend not in (None, 'standard', 'auto') or size is not None or const is not None or mode is not None):
         parser.error('TPU requires standard CE')
-    if backend in ('cut', 'fused') and getattr(args, 'device', 'cuda') != 'cuda':
+    if backend in ('cut', 'fused', 'fused-hybrid') and getattr(args, 'device', 'cuda') != 'cuda':
         parser.error(f'--loss-backend {backend} requires CUDA')
+    if backend == 'fused-hybrid' and getattr(args, 'mixed_precision', None) != 'off':
+        parser.error('Hybrid CE requires --mixed-precision off (FP32)')
     if backend == 'cut' and getattr(args, 'mixed_precision', None) not in (None, 'auto', 'bf16'):
         parser.error('Cut CE requires BF16')
     if backend in ('streamed', 'fused') and getattr(args, 'mixed_precision', None) == 'fp16':
@@ -122,6 +129,8 @@ def describe(policy):
     if name in ('chunked', 'streamed'):
         grouping = ', shared MTP gradient' if policy.get('shared_mtp') == 'v1' else ''
         return f"{name} (up to {policy['chunk_size']} targets per projection{grouping})"
+    if name == 'fused-hybrid':
+        return f"fused-hybrid (Liger {policy['liger_version']}, FP32 shared dW, up to {policy['chunk_size']} targets)"
     if name == 'cut':
         return f"cut (CCE {policy['cce_version']}, FP32 accumulation, no gradient filtering)"
     if name == 'fused':
@@ -163,7 +172,7 @@ def resolve(args, saved=None):
         else:
             request = 'chunked'
     policy = dict(backend=request)
-    if request in ('chunked', 'streamed'):
+    if request in ('chunked', 'streamed', 'fused-hybrid'):
         if size in (None, 'auto'):
             size = prior.get('chunk_size') if prior else (128 if getattr(args, 'mtp', False) else 256)
         if type(size) is not int or not 1 <= size <= 2**31 - 1:
@@ -205,6 +214,18 @@ def resolve(args, saved=None):
                 raise ValueError('Deferred Liger CE requires liger-kernel >=0.8.7')
         except PackageNotFoundError as error:
             raise ValueError('Install optional liger-kernel for --loss-backend fused or use chunked') from error
+    if request == 'fused-hybrid':
+        if prior and prior.get('backend') == 'fused-hybrid' and getattr(args, 'mixed_precision', None) is None:
+            args.mixed_precision = 'off'  # The saved hybrid policy is strictly FP32.
+        if getattr(args, 'device', 'cuda') != 'cuda' or getattr(args, 'mixed_precision', None) != 'off':
+            raise ValueError('Hybrid CE requires CUDA and --mixed-precision off (FP32)')
+        try:
+            installed = version('liger-kernel')
+        except PackageNotFoundError as error:
+            raise ValueError('Install optional liger-kernel for --loss-backend fused-hybrid') from error
+        if not supports_liger_deferred(installed):
+            raise ValueError('Hybrid CE requires liger-kernel >=0.8.7')
+        policy = hybrid_policy(installed, size)
     if request == 'cut':
         if getattr(args, 'device', 'cuda') != 'cuda':
             raise ValueError('Cut CE requires CUDA')

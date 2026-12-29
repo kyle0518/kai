@@ -112,7 +112,10 @@ def report(args, torch, *, progress=None, hooks=None):
             dict(mode=x.mode, mp_pipeline=x.mp_pipeline, fsdp_cpu_offload=x.fsdp_cpu_offload, linear_ce=x.linear_ce,
                  required_attention=x.required_attention, required_varlen_attention=x.required_varlen_attention,
                  batching=x.batches.label if x.batches else None, gpus=[g.index for g in x.cards],
-                 mixed_precision=x.mixed_precision, tf32=x.tf32, required_bytes=[p.required for p in x.peaks],
+                 mixed_precision=x.mixed_precision, tf32=x.tf32,
+                 activation_checkpointing=x.activation_checkpointing,
+                 activation_options=[name for name, _ in x.activation_options],
+                 required_bytes=[p.required for p in x.peaks],
                  spare_bytes=x.spare, status='eligible' if x.spare >= 0 else
                  'live_memory_probe' if x.probe_only else 'insufficient_vram',
                  memory_probe=dict(x.memory_probe))

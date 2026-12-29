@@ -20,7 +20,7 @@ def _print_summary(report):
 
 def measure(report, recipe, controls, trial, skip, failures, cost, remaining):
     """Run the combined configuration once, then change only the named feature."""
-    from ..compilation import break_even
+    from .evidence import compile_payback
     from ..plan_search import label
 
     report.update(recipe=recipe, controls=controls, effects=[])
@@ -92,8 +92,9 @@ def measure(report, recipe, controls, trial, skip, failures, cost, remaining):
         print(f"  With {feature} | {change['verdict']} {change['speed_delta']:+.1%} | "
               f"loss Δ {change['loss_abs']:.3g} | gradient sample rel-L2 {change['gradient_rel_l2']:.3g}", flush=True)
         if feature == 'compile':
-            steps = effect['break_even_updates'] = break_even(control, full)
-            print('  Compile break-even | ' + ('no saving' if steps is None else f'{steps} updates'), flush=True)
+            steps = effect['break_even_updates'] = compile_payback(control, full, change)
+            print('  Compile break-even | ' + ('not established by a material speed gain' if steps is None
+                                                else f'{steps} updates (provisional)'), flush=True)
         if change['verdict'] in ('FASTER', 'SLOWER'):
             repeatable.append((effect, control))
 
@@ -122,6 +123,9 @@ def measure(report, recipe, controls, trial, skip, failures, cost, remaining):
                 except ValueError as error:
                     effect.update(verdict='MISMATCH', parity=False, reason=str(error))
                     mismatch('repeat-' + feature, error)
+                if 'break_even_updates' in effect and effect['verdict'] != 'CONFIRMED':
+                    effect['break_even_updates'] = None
+                    print('  Compile break-even not established after the reverse pair.', flush=True)
             break
         else:
             skip('recheck', 'insufficient time for two more runs')

@@ -223,6 +223,7 @@ def run_chunks(decoder, input_ids, inputs_embeds, mask, position_ids, kwargs, ca
     if (input_ids is None) == (inputs_embeds is None):
         raise ValueError('Specify exactly one of input_ids or inputs_embeds')
     inputs = input_ids if input_ids is not None else inputs_embeds
+    canonical = kwargs.pop('_kai_canonical_packed_rows', False)
     packed = _packed_arguments(kwargs, inputs)
     offset = cache.length if cache is not None else 0
     if not inputs.size(1):
@@ -238,6 +239,25 @@ def run_chunks(decoder, input_ids, inputs_embeds, mask, position_ids, kwargs, ca
     ranges = packed[1] if packed else ((0, inputs.size(1)),)
     if packed and position_ids is None:
         position_ids = torch.cat([torch.arange(b - a, device=inputs.device) for a, b in ranges])[None]
+    if (packed and canonical is True and getattr(decoder, '_kai_equal_lastkv_rows', False)
+            and getattr(decoder, '_kai_align_chunks', None) is None and cache is None
+            and mask is None and input_ids is not None and len(ranges) > 1
+            and position_ids is not None and position_ids.shape == input_ids.shape):
+        lengths = [end - start for start, end in ranges]
+        if len(set(lengths)) == 1:
+            # Exact same lengths: every row has its own GDN state, LastKV
+            # history, PLE lookups and position resets. No extra padding, no
+            # sharing across documents. The loss/MTP still see packed offsets.
+            batch, length = len(lengths), lengths[0]
+            witness = getattr(decoder, '_kai_packing_witness', None)
+            if witness is not None:
+                witness['exact_equal_batches'] += 1
+                witness['batched_documents'] += batch
+            out = run_chunks(decoder, input_ids.reshape(batch, length), None, None,
+                             position_ids.reshape(batch, length), kwargs)
+            return out.reshape(1, batch * length, -1)
+    if packed and (witness := getattr(decoder, '_kai_packing_witness', None)) is not None:
+        witness['segmented_batches'] += 1
     # RoPE and PLE span chunk seams. Position resets still separate packed documents.
     hidden, rotary, _, positions = decoder.prepare_decoder(input_ids, {}, position_ids, inputs_embeds, cache)
     values = decoder._ple_values(input_ids, mask, positions, cache)

@@ -446,7 +446,7 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
                 if missing := _unconfirmed(payload, result, ranks):
                     return failed_trial('failed', f'Training worker did not confirm {missing}.', output)
                 ce_backend = (payload.get('linear_ce') or {}).get('backend')
-                if (ce_backend in ('fused', 'cut', 'streamed') and not result.get('measured_peak_bytes')
+                if (ce_backend in ('fused', 'cut', 'streamed', 'fused-hybrid') and not result.get('measured_peak_bytes')
                         and payload.get('device', 'cuda') != 'cpu'):
                     return failed_trial('failed', f'{ce_backend.capitalize()} CE trial returned no measured VRAM peak.', output)
                 from .verification.evidence import valid_mtp_witness
@@ -771,6 +771,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                     torch.cuda.synchronize(local_device)
             if step == warmup_steps and hasattr(model, '_kai_offload'):
                 pool = model._kai_offload
+                pool.freeze_lookahead()
                 offload_warmup = dict(stats=pool.report(), devices=pool.device_report())
             if step == warmup_steps and device.type == 'cuda':
                 if payload.get('startup_peak') or payload.get('verify'):
@@ -839,6 +840,16 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 warmup = progress(phase, payload, hw, completed=step)
             else:
                 warmup = nullcontext()
+            packing_witness = []
+            if not step and payload.get('verify') and args.packing == 'bfd':
+                if hasattr(model.model, 'kai_lastkv_chunk_size'):
+                    stats = dict(exact_equal_batches=0, batched_documents=0, segmented_batches=0)
+                    packing_witness.append(('lastkv', model.model, stats))
+                if getattr(model, 'mtp', None) is not None:
+                    stats = dict(compact_calls=0, compact_documents=0, segmented_calls=0)
+                    packing_witness.append(('mtp', model.mtp, stats))
+                for _, owner, stats in packing_witness:
+                    owner._kai_packing_witness = stats
             h2d_witness = None
             if not step and payload.get('verify') and args.h2d_prefetch == 'on':
                 from .benchmarking.h2d import H2DWitness
@@ -857,6 +868,12 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             finally:
                 if h2d_witness is not None:
                     del model._kai_h2d_witness
+                for _, owner, _ in packing_witness:
+                    del owner._kai_packing_witness
+            if packing_witness:
+                checks['packed_execution_witness'] = dict(
+                    scope='first untimed warmup update, including checkpoint replay',
+                    rank=rank, **{name: stats for name, _, stats in packing_witness})
             if not step and payload.get('verify'):
                 phase('Warmup | sampling gradients', completed=0)
                 from .benchmarking.checks import sample_gradients
@@ -975,7 +992,11 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             # don't subtract high-water marks to invent a timed peak.
             fields = ('moved_bytes', 'restored_bytes', 'eligible_bytes', 'budget_fallback_bytes',
                       'inflight_fallback_bytes', 'allocation_fallback_bytes', 'moved_tensors',
-                      'reused_saves', 'restore_copies', 'reused_restores', 'avoided_restore_bytes')
+                      'reused_saves', 'restore_copies', 'reused_restores', 'avoided_restore_bytes',
+                      'cache_reuses', 'cross_node_reuses', 'weak_reuses', 'resident_reuses',
+                      'resident_avoided_restore_bytes', 'resident_alias_skipped_bytes',
+                      'resident_alias_skips', 'prefetch_copies', 'prefetched_bytes',
+                      'prefetch_hits', 'prefetch_hit_bytes', 'prefetch_wasted_bytes')
             def delta(stats, before):
                 return {key: stats[key] - before.get(key, 0) for key in fields}
             local['timed'] = delta(local['stats'], offload_warmup['stats'])

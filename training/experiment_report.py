@@ -118,11 +118,14 @@ def _comparison(label, value):
     if depth := value.get('mtp_depth_parity'):
         print('    MTP depth parity checked: ' + (', '.join(map(str, depth.get('checked', ()))) or 'none') +
               ' | unmeasured: ' + (', '.join(map(str, depth.get('unmeasured', ()))) or 'none'))
-    if 'matched_updates' in value:
+    from .verification.diagnostics import matched_rates
+    if rates := matched_rates(value):
+        print('    Paired speed: ' + rates)
+    elif 'matched_updates' in value:
         print(f"    Matched timed updates: {value['matched_updates']}")
     if 'break_even_updates' in value:
         count = value['break_even_updates']
-        print('    Compile break-even: ' + (f'{count} timed updates' if count is not None else 'no saving'))
+        print('    Compile break-even: ' + (f'{count} timed updates' if count is not None else 'not established by a material speed gain'))
 
 
 def _verify(report):
@@ -141,8 +144,10 @@ def _verify(report):
     print('\nConfiguration')
     _items(report, [('model', 'Model'), ('revision', 'Revision'), ('stage', 'Stage'), ('focus', 'Focus'),
                     ('precision', 'Precision'), ('optimizer', 'Optimizer'), ('devices', 'Devices'),
-                    ('cuda_indices', 'GPU indices'), ('parallelism', 'Layout'), ('mp_cuts', 'Layer cuts'),
-                    ('max_length', 'Max length'), ('examples', 'Examples/update'), ('warmup', 'Warmup updates'),
+                    ('cuda_indices', 'GPU indices'), ('parallelism', 'Layout'),
+                    ('mp_cuts', 'Initial fit layer cuts' if report.get('lanes') else 'Layer cuts'),
+                    ('max_length', 'Initial fit max length' if report.get('lanes') else 'Max length'),
+                    ('examples', 'Initial fit examples/update' if report.get('lanes') else 'Examples/update'), ('warmup', 'Warmup updates'),
                     ('samples', 'Timed updates'),
                     ('shapes', 'Workload'), ('gdn_kernels', 'GDN kernels'), ('mtp_depths', 'MTP depths')])
     _time_limits(report)
@@ -155,7 +160,12 @@ def _verify(report):
         _table(('Lane', 'GPU indices', 'Layout', 'Precision', 'Max length', 'Groups'),
                [[lane['id'], ','.join(map(str, lane['cuda_indices'])), lane['parallelism'],
                  lane['precision'], str(lane['max_length']), ', '.join(lane['groups'])] for lane in lanes])
+        from .verification.diagnostics import workload_label, print_timing
+        for lane in lanes:
+            if 'supervised_tokens' in lane:
+                print(f"  {lane['id']} | " + workload_label(lane))
         print(f"At most {report.get('max_concurrent_lanes', 1)} independent lanes ran at once; multi-GPU phases were exclusive.")
+        print_timing(report)
         print('For stable speed estimates, repeat important comparisons in isolation.')
     if architecture := report.get('architecture'):
         from .planning.display import architecture_label
@@ -170,8 +180,10 @@ def _verify(report):
                      _number(run.get('effective_tokens_per_second'), ',.1f'),
                      _peak(run.get('measured_peak_bytes')), _number(run.get('first_loss')),
                      _number(run.get('first_grad_norm')), _number(run.get('probe_seconds'), '.2f')])
-    _table(('Trial', *(['Lane'] if lanes else []), 'Status', 'Control', 'Supervised tok/s', 'Valid tok/s', 'Peak GiB',
+    _table(('Trial', *(['Lane'] if lanes else []), 'Status', 'Control', 'Own supervised tok/s', 'Own valid tok/s', 'Peak GiB',
             'First loss', 'Grad norm', 'Probe s'), rows)
+    if report.get('quick_verify'):
+        print('Own rates use each row’s timed samples; matched speed comparisons use the same update prefix.')
     for run in report.get('runs', ()):
         if reason := run.get('error') or run.get('reason'):
             print(f"  {run['name']}: {str(reason).splitlines()[0]}")
@@ -190,16 +202,28 @@ def _verify(report):
                 print(f"    {run.get('activation_offload_scope', 'All observed saves')} | "
                       f"restore copies {stats['restore_copies']} | avoided {stats['reused_restores']} "
                       f"({stats['avoided_restore_bytes']/mib:.1f} MiB) | "
-                      f"same-node cache peak {stats['restore_cache_peak_bytes']/mib:.1f}/"
+                      f"restore cache peak {stats['restore_cache_peak_bytes']/mib:.1f}/"
                       f"{stats['restore_cache_limit_bytes']/mib:.1f} MiB | "
-                      f"retired in-flight pinned peak {stats['pending_peak_bytes']/mib:.1f} MiB")
+                      f"retired event-held pinned peak {stats.get('retired_event_held_peak_bytes', stats['pending_peak_bytes'])/mib:.1f} MiB")
+                if 'cache_reuses' in stats:
+                    print(f"    Cache hits {stats['cache_reuses']} (cross-node {stats['cross_node_reuses']}) | "
+                          f"weak hits {stats['weak_reuses']} | live-storage hits {stats['resident_reuses']} "
+                          f"({stats['resident_avoided_restore_bytes']/mib:.1f} MiB) | "
+                          f"resident-alias D2H skipped {stats['resident_alias_skipped_bytes']/mib:.1f} MiB")
+                    if stats.get('activation_lookahead_limit_bytes'):
+                        print(f"    Experimental lookahead | plans {stats['activation_lookahead_learned_plans']} | "
+                              f"copies {stats['prefetch_copies']} ({stats['prefetched_bytes']/mib:.1f} MiB) | "
+                              f"hits {stats['prefetch_hits']} ({stats['prefetch_hit_bytes']/mib:.1f} MiB) | "
+                              f"wasted {stats['prefetch_wasted_bytes']/mib:.1f} MiB")
+                        if not stats['activation_lookahead_learned_plans']:
+                            print('      No stable warmup trace; timed lookahead remained disabled.')
                 print(f"    Excluded saved bytes (cumulative, not unique storage): "
                       f"parameter {stats['excluded_parameter_bytes']/mib:.1f}, "
                       f"shared {stats['excluded_shared_bytes']/mib:.1f}, "
                       f"other {stats['excluded_other_bytes']/mib:.1f} MiB "
                       f"(leaf {stats['excluded_leaf_bytes']/mib:.1f}, "
                       f"version guard {stats['excluded_version_bytes']/mib:.1f}) | "
-                      f"in-flight budget fallback {stats['inflight_fallback_bytes']/mib:.1f} MiB")
+                      f"event-held budget fallback {stats.get('retired_budget_fallback_bytes', stats['inflight_fallback_bytes'])/mib:.1f} MiB")
                 if timed := run.get('activation_offload_timed'):
                     print(f"    Timed updates only | D2H {timed['moved_bytes']/mib:.1f} | "
                           f"H2D {timed['restored_bytes']/mib:.1f} | "
@@ -212,7 +236,9 @@ def _verify(report):
                           f"budget/host allocation fallback {d['budget_fallback_bytes']/mib:.1f}/"
                           f"{d['allocation_fallback_bytes']/mib:.1f} MiB | "
                           f"excluded param/shared/other {d['excluded_parameter_bytes']/mib:.1f}/"
-                          f"{d['excluded_shared_bytes']/mib:.1f}/{d['excluded_other_bytes']/mib:.1f} MiB")
+                          f"{d['excluded_shared_bytes']/mib:.1f}/{d['excluded_other_bytes']/mib:.1f} MiB"
+                          + (f" | cache/live/weak hits {d['cache_reuses']}/{d['resident_reuses']}/{d['weak_reuses']}"
+                             if 'cache_reuses' in d else ''))
         if stats := run.get('cost_comparison'):
             _comparison(run['name'] + ' (FP8 drift, not parity)', stats)
         if info := run.get('compile'):
@@ -227,12 +253,15 @@ def _verify(report):
                 print('    Eager: ' + '; '.join(info['eager_boundary']))
             if info.get('excluded_targets'):
                 print('    Unsupported/custom targets left eager: ' + str(info['excluded_targets']))
+        if witness := run.get('packed_execution_witness'):
+            from .verification.diagnostics import packed_witness_label
+            print(f"  {run['name']} | " + packed_witness_label(witness))
         if run.get('screen_stop'):
             print(f"  {run['name']}: {run['screen_stop']} | {len(run['step_seconds'])} matched updates only")
         if 'break_even_updates' in run:
             count = run['break_even_updates']
             print(f"  {run['name']} compile break-even: " +
-                  (f'{count} timed updates' if count is not None else 'no saving'))
+                  (f'{count} timed updates' if count is not None else 'not established by a material speed gain'))
     if report.get('effects'):
         print('\nCombined ablations | control = feature disabled')
         for effect in report['effects']:

@@ -1304,8 +1304,10 @@ class RealModelPlan(unittest.TestCase):
             self.assertGreaterEqual(layout.spare, 0)
             size = layout.linear_ce.get('chunk_size')
             if layout.mode == 'ddp':
-                return dict(status='passed', tokens_per_second={512: 620, 256: 610, 128: 550}[size])
-            return dict(status='passed', tokens_per_second=380)
+                return dict(status='passed', tokens_per_second={512: 620, 256: 610, 128: 550}[size],
+                            measured_peak_bytes=[p.estimated for p in layout.peaks])
+            return dict(status='passed', tokens_per_second=380,
+                        measured_peak_bytes=[p.estimated for p in layout.peaks])
 
         doc = self.dual_t4_plan(4096, measure, '--batch-size', '1', '--no-compare-streamed')
         runs = doc['benchmark']['runs']

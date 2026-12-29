@@ -181,7 +181,7 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
     fused_tokens = n * (1 + mtp_depth) if deferred_fused else n
     if linear_ce is None:  # Legacy MTP bounded training logits only.
         logit_rows = min(n, LOGIT_CHUNK) if mtp_depth else n
-    elif linear_ce['backend'] in ('chunked', 'streamed'):
+    elif linear_ce['backend'] in ('chunked', 'streamed', 'fused-hybrid'):
         logit_rows = min(n, linear_ce['chunk_size'])
     elif linear_ce['backend'] == 'standard':
         logit_rows = n * (1 + mtp_depth)
@@ -203,12 +203,13 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
     # Allow the tied weight's autocast copy and the low-precision GEMM
     # gradient as the loss is backpropagated through the projection.
     head_backward = ce + (2 * precision * shape.head_elements if precision < 4 and mode != 'fsdp2' else 0)
-    if linear_ce and linear_ce['backend'] == 'streamed':
+    if linear_ce and linear_ce['backend'] in ('streamed', 'fused-hybrid'):
         # Saved dW survives forward; scalar backward creates another dW.
         # These phases do not also require the logit tile. MTP shared-v1
         # accumulates all objectives into one dW; legacy saves one per head.
         weight_grad = 4 * shape.head_elements
-        retained = weight_grad * (1 if linear_ce.get('shared_mtp') == 'v1' else 1 + mtp_depth)
+        retained = weight_grad * (1 if linear_ce['backend'] == 'fused-hybrid' or linear_ce.get('shared_mtp') == 'v1'
+                                  else 1 + mtp_depth)
         cast = 2 * precision * shape.head_elements if precision < 4 else 0
         product = precision * shape.head_elements if precision < 4 else 0
         workspace = max(8 * logit_rows * shape.vocab + product, weight_grad + 4 * hidden * (1 + mtp_depth))
@@ -271,6 +272,12 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
                      for kind, params in zip(shape.layer_types, shape.layer_elements, strict=True))
 
     active = batch_size * width
+    # In single-accelerator LastKV, an exact equal-length packed group can
+    # execute as independent batched rows rather than serial sample chunks.
+    # Bound the concurrent scratch by both total tokens and the row envelope.
+    # This also safely covers the planner's padded-token row envelope.
+    if shape.lastkv_chunk_size and mode == 'single' and padded_rows:
+        active = min(n, max(batch_size, padded_rows) * width)
     layer_work = workspace(active, rectangle, (active + 63 * rows) // 64, n)
     retained = layer_work
     if seams and activation_checkpointing in ('alternate', 'off', 'mlp'):
@@ -365,7 +372,13 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
                 # MTP keeps a hidden boundary per hop but recomputes one
                 # full-attention draft block and one vocabulary chunk at a time.
                 stash += (mtp_depth + 1) * boundary
-                work = max(work, base_per_token * n + score_bytes * tokens_squared + head_backward)
+                compact = 0
+                if padded_rows and padded_rows > 1:
+                    # Packed MTP batches valid anchors' FC/norms/QKV/MLP
+                    # while keeping the attention segments independent. Allow
+                    # compact gather/reassembly and expanded GQA buffers.
+                    compact = 8 * 4 * hidden + 6 * qkv_bytes * n
+                work = max(work, base_per_token * n + score_bytes * tokens_squared + head_backward + compact)
         backward = static + stash + work
         if mode == 'split' and mp_pipeline:
             # At most one active decoder kernel per stage for N-way MP.

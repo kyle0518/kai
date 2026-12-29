@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
 
-from kai_model import ce
+from kai_model import ce, loss_config
 from kai_model.architecture_config import public_architecture
 from .. import float8_training, kernels, plan_search, precision
 from ..arguments import CONTEXT_MODES, PROCESS_MODES
@@ -41,11 +41,14 @@ def eligible_optimizers(args, torch, cards, nccl, result):
     output_checker = _output_checker.get()
     if output_checker is None:
         output_checker = unused_output
-    if plan_search.compare_fused(args):
+    if plan_search.compare_fused(args) or getattr(args, 'compare_hybrid', False):
         if args.mixed_precision in ('auto', 'bf16') and any(g.bf16 for g in cards):
             args._cut_ce = result['cut_ce'] = ce.cut_availability()
         availability = ce.fused_availability()
         args._fused_ce = result['fused_ce'] = availability
+        if getattr(args, 'compare_hybrid', False) and (not availability['installed']
+                or not loss_config.supports_liger_deferred(availability['version'])):
+            result['notes'].append('Hybrid CE was not benchmarked: requires Liger >=0.8.7 and Triton.')
         if not availability['installed']:
             action = 'is unavailable' if args.loss_backend == 'fused' else 'was not benchmarked'
             result['notes'].append(f'Liger fused CE {action}: {availability["reason"]}.')

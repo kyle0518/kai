@@ -27,7 +27,8 @@ def test_reviewed_transition_is_pinned_and_does_not_rewrite_architecture():
         for reviewed_pair in (compat.CHECKPOINT_CONSISTENCY, compat.LIGER_WORKSPACE,
                               compat.PLAN_PREFETCH_DEFAULTS, compat.INDEPENDENT_OFFLOAD,
                               compat.SHARED_CE, compat.LASTKV_COMPILE_SEAM,
-                              compat.LIGER_OPS_COVERAGE, compat.PACKING_RUNTIME):
+                              compat.LIGER_OPS_COVERAGE, compat.PACKING_RUNTIME, compat.HYBRID_CE,
+                              compat.PACKED_PROJECTION_BATCH):
             if name in reviewed_pair:
                 reviewed, after = reviewed_pair[name]
                 assert reviewed == live
@@ -88,8 +89,10 @@ def test_context_exchanges_are_deferred_only_when_replicas_cover_the_same_work()
                                     linear_ce={'backend': 'standard'}, activation_checkpointing=activation)
     cp, sharded, ddp = layout('cp'), layout('cp-fsdp2'), layout('ddp')
     choices = Shortlist([cp, sharded, ddp], {}, None, NS())
-    assert choices.shortlisted == [ddp]
-    assert set(choices.fallbacks) == {cp, sharded}
+    # CP splits a sequence rather than replicating independent microbatches:
+    # it is not mathematically the same work per physical rank as DDP.
+    assert set(choices.shortlisted) == {cp, ddp}
+    assert set(choices.fallbacks) == {sharded}
     assert Shortlist([cp], {}, None, NS()).shortlisted == [cp]
     cheaper = layout('cp', 'off')
     assert cheaper in Shortlist([ddp, cheaper], {}, None, NS()).shortlisted

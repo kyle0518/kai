@@ -5,6 +5,7 @@ import random
 
 from kai_model import ce
 from .batch_search import placement
+from . import dominance
 
 
 @dataclass(frozen=True)
@@ -96,18 +97,24 @@ class Shortlist:
         self.intermediate = []
         self.shortlisted = []
         self.fallbacks = []
-        self.primary = []
+        self.dominated = {}
+        self.backups = defaultdict(list)
+        self.restored = {}
+        self.checked_controls = {}
         self.attempted = set()
         batch_work, stage_work = {}, {}
         groups = defaultdict(list)
         supervision = sum(rows[1]) / (sum(rows[0]) - len(rows[0])) if rows else 1.
         shape = model.get('shape')
+        strict_ce = getattr(args, 'stage', None) in ('cpt', 'sft')
         for p in profiles:
             if p.batches not in batch_work:
                 batch_work[p.batches] = _batch_work(rows, p.batches, getattr(args, 'seed', 42))
             padding, bins = batch_work[p.batches]
             if (rows and p.batches and p.batches.budget and bins == len(rows[0])
-                    and not getattr(args, 'token_budget', None)):
+                    and not getattr(args, 'token_budget', None)
+                    and p.batches.packing != 'bfd' and not any(p.memory_kernel)
+                    and not p.probe_only):
                 self.reasons[id(p)] = 'no rows can share a token batch'
                 continue
             if not rows:
@@ -120,12 +127,12 @@ class Shortlist:
             work = stage_work[devices] / (1 - padding)
             self.estimates[id(p)] = Estimate(work, links, padding, (bins + p.replicas - 1) // p.replicas)
             family = ce.family(p.linear_ce)
-            if getattr(args, 'stage', None) == 'cpt' and _ce(p) == 'chunked':
+            if strict_ce and _ce(p) == 'chunked':
                 family = 'chunked'
             groups[placement(p), p.batches, family, getattr(p, 'memory_kernel', ()), p.cuts].append(p)
 
         by_placement = defaultdict(list)
-        if getattr(args, 'compare_streamed', None) is False or getattr(args, 'stage', None) != 'cpt':
+        if not strict_ce:
             for place, batches, backend, kernel, cuts in tuple(groups):
                 if backend != 'streamed':
                     continue
@@ -137,8 +144,22 @@ class Shortlist:
         # With an explicit request to disable streamed CE, it cannot become a
         # separate family. Other unpinned CE kernels retain independent arms.
         for group in groups.values():
-            best, *others = sorted(group, key=lambda p: (
+            ranked = sorted(group, key=lambda p: (
                 max(m.required for m in p.peaks) if p.probe_only else 0, _preference(p)))
+            if strict_ce:
+                # Remove only tiles covered by a strictly larger same-backend
+                # tile, at the same exact placement and all storage options.
+                # Near-fit and recompute-saving choices remain distinct.
+                controls = []
+                for p in ranked:
+                    match = next((q for q in controls if dominance.ce_reason(q, p)), None)
+                    if match is not None:
+                        self._defer(match, p, dominance.CE_SPLIT)
+                    else:
+                        controls.append(p)
+                        by_placement[placement(p)].append(p)
+                continue
+            best, *others = ranked
             by_placement[placement(best)].append(best)
             if others:
                 self.reserves[id(best)] = min(others, key=lambda p: max(m.required for m in p.peaks))
@@ -158,56 +179,33 @@ class Shortlist:
                     _storage(p), _ce(p) == 'chunked', est.launches, -p.spare)
 
         leaders = {key: min(group, key=rank) for key, group in by_placement.items()}
-        single = by_placement.get(('single', False, 1), [])
-        widest_ddp = max((k[2] for k in leaders if k[0] == 'ddp'), default=0)
-        replicated = by_placement.get(('ddp', False, widest_ddp), [])
-        widths = defaultdict(list)
+        # Relative estimated compute/SMS and peer paths rank experiments;
+        # they cannot prove a different width, cut or pipeline is slower.
+        ordered = []
         for key, leader in sorted(leaders.items(), key=lambda item: rank(item[1])):
-            family = key[:2]
-            group = by_placement[key]
-            reason = None
-            # A full replica serves as a communication-free control. Keep
-            # serial MP if it unlocks a cheaper loss or less recomputation
-            # at the baseline size. Extra capacity matters most on the
-            # parallel strategies, where throughput can scale with it.
-            baseline = [p for p in group if not p.batches or p.batches.size == 1] or group
-            if family == ('split', False) and single and all(
-                    any(s.batches == p.batches and _preference(s)[:3] <= _preference(p)[:3]
-                        and self.estimates[id(s)].work <= self.estimates[id(p)].work
-                        for s in single) for p in baseline):
-                reason = 'serial MP adds transfers without improving baseline CE or checkpointing'
-            elif family == ('split', True) and single and replicated and all(
-                    any(d.batches == p.batches and _preference(d)[:3] <= _preference(p)[:3]
-                        and self.estimates[id(d)].work * 1.25 < self.estimates[id(p)].work
-                        for d in replicated) for p in baseline):
-                reason = 'pipeline fill and stage imbalance reduce estimated capacity'
-            elif widths[family]:
-                previous = self.estimates[id(widths[family][0])]
-                current = self.estimates[id(leader)]
-                if current.work > previous.work * 1.25 and current.links < len(leader.cards):
-                    reason = 'lower estimated capacity without a direct peer path'
-                elif len(widths[family]) >= 2:
-                    reason = 'lower estimated capacity for the same parallelism'
-            elif (replicated and family == ('single', False)
-                  and any(p.mode == 'split' and not p.mp_pipeline and _ce(p) == 'standard'
-                          for p in self.primary)
-                  and all(_ce(p) == 'chunked' for p in group)):
-                reason = 'MP can avoid the CE split required on one GPU'
-            if reason and any((any(getattr(p, 'memory_kernel', ())) or
-                               offload_enabled(p.activation_checkpointing) or
-                               getattr(p, 'fsdp_cpu_offload', False)) for p in group):
-                # A saving-dependent placement is a real candidate, not
-                # comparable to a slower or infeasible unoptimized baseline.
-                reason = None
-            if reason:
-                # Defer a conservative size, never an unfillable large batch.
-                self.fallbacks.append(min(group, key=lambda p: p.batches.size if p.batches else 1))
-                for p in group:
-                    self.reasons[id(p)] = reason
-                continue
-            widths[family].append(leader)
-            self.primary.append(leader)
-            self.shortlisted.extend(self._batches(group))
+            ordered.extend(by_placement[key])
+
+        # Match before intermediate-size thinning. Otherwise a redundant
+        # sharded intermediate might re-enter in narrow() simply because
+        # the same DDP size was also thinned. Both can return if the matched
+        # replica control is later attempted and fails. A larger sharded
+        # batch, novel activation option or different kernel stays in the race.
+        preference = {'single': 0, 'ddp': 1, 'cp': 1, 'fsdp2': 2, 'cp-fsdp2': 2, 'split': 3}
+        controls = []
+        for p in sorted(ordered, key=lambda x: (preference[x.mode], -x.spare)):
+            preferred = sorted(controls, key=lambda q: q.mode != 'ddp') if p.mode == 'split' else controls
+            match = next(((q, reason) for q in preferred if
+                          (reason := dominance.layout_reason(q, p, args))), None)
+            if match is None:
+                controls.append(p)
+            else:
+                self._defer(match[0], p, match[1])
+        kept = {id(p) for p in controls}
+        full_groups = defaultdict(list)
+        for p in ordered:
+            if id(p) in kept:
+                full_groups[placement(p)].append(p)
+        self.shortlisted = [p for group in full_groups.values() for p in self._batches(group)]
         if not self.shortlisted:
             # Even a degenerate sample must leave one feasible way to train.
             self.shortlisted.append(profiles[0])
@@ -218,13 +216,25 @@ class Shortlist:
         fixed_by_arm = defaultdict(list)
         for p in group:
             if p.batches and not p.batches.budget and ce.family(p.linear_ce) == 'standard':
-                fixed_by_arm[getattr(p, 'memory_kernel', ()), p.cuts, _ce(p)].append(p)
+                fixed_by_arm[self._batch_arm(p)].append(p)
         for fixed in fixed_by_arm.values():
             self._prune_intermediate(fixed)
         return [p for p in group if id(p) not in self.reasons]
 
+    @staticmethod
+    def _batch_arm(p):
+        return (placement(p), p.memory_kernel, tuple(sorted((p.linear_ce or {}).items())),
+                dominance.storage_key(p))
+
+    def _defer(self, control, candidate, reason):
+        key = id(candidate)
+        self.reasons[key] = reason
+        self.dominated[key] = (control, reason)
+        self.backups[id(control)].append(candidate)
+        self.fallbacks.append(candidate)
+
     def _prune_intermediate(self, fixed):
-        if len(fixed) <= 3:
+        if len(fixed) <= 3 or any(p.probe_only for p in fixed):
             return
         fixed.sort(key=lambda p: p.batches.size)
         smallest, largest = fixed[0], fixed[-1]
@@ -237,7 +247,7 @@ class Shortlist:
         for p in fixed:
             if id(p) not in keep:
                 self.intermediate.append(p)
-                self.reasons[id(p)] = 'intermediate batch with similar memory tradeoff'
+                self.reasons[id(p)] = 'intermediate batch with the same CE and storage options'
     def narrow(self, later, profiles, reports, sample):
         """Budget refinements against the calibrated workload, not the full update."""
         from .batch_search import finalists
@@ -247,13 +257,12 @@ class Shortlist:
         # recover the largest smaller divisor that can actually be run.
         smaller = {}
         for p in self.intermediate:
-            key = placement(p), getattr(p, 'memory_kernel', ()), p.cuts, _ce(p)
+            key = self._batch_arm(p)
             required = p.batches.size * p.replicas * (2 if p.mp_pipeline else 1)
             if count >= required and (key not in smaller or smaller[key].batches.size < p.batches.size):
                 smaller[key] = p
         for p in smaller.values():
-            if any((placement(q), getattr(q, 'memory_kernel', ()), q.cuts, _ce(q)) ==
-                   (placement(p), getattr(p, 'memory_kernel', ()), p.cuts, _ce(p)) and not q.batches.budget
+            if any(self._batch_arm(q) == self._batch_arm(p) and not q.batches.budget
                    and q.batches.size >= p.batches.size
                    and q.batches.size * q.replicas * (2 if q.mp_pipeline else 1) <= count for q in later):
                 continue
@@ -285,7 +294,7 @@ class Shortlist:
             if other is None or not other.activation_options or id(other) in self.attempted:
                 continue
             choices = dict(other.activation_options)
-            mode = min(choices, key=_RECOMPUTATION.index)
+            mode = min(choices, key=lambda name: _RECOMPUTATION.index(split_policy(name)[0]))
             trial = replace(other, activation_checkpointing=mode, peaks=choices[mode], activation_options=())
             challengers.append(trial)
             self.promoted[id(other)] = trial
@@ -301,12 +310,79 @@ class Shortlist:
         self.used.add(id(candidate))
         return candidate
 
-    def fallback(self):
-        if self.fallbacks:
-            layout = self.fallbacks.pop(0)
-            self.reasons.pop(id(layout), None)
-            self.used.add(id(layout))
-            return layout
+    def restore(self, layout, row, *, phase='screen', rules=None):
+        # Promote matched deferrals even when an unrelated recipe passed.
+        candidates = [p for p in self.backups.get(id(layout), ())
+                      if rules is None or self.dominated[id(p)][1] in rules]
+        if not candidates:
+            return []
+        status = row['status']
+        if status == 'passed' and dominance.measured_clear(layout, row):
+            self.checked_controls[id(layout)] = 'passed with extra measured headroom'
+            return []
+        from .timing import enough_memory
+        normal_clearance = status == 'passed' and enough_memory(layout, row)
+        why = status if status != 'passed' else 'extra headroom not confirmed by measurement'
+        if self.checked_controls.get(id(layout)) == why:
+            return []
+        self.checked_controls[id(layout)] = why
+        # A very narrow CE tile is the most useful rescue after allocation
+        # failure. Do not flood the queue; cross-layout backups are independent.
+        selected, tiles = [], []
+        for candidate in candidates:
+            if id(candidate) in self.used:
+                continue
+            if self.dominated[id(candidate)][1] == dominance.CE_SPLIT:
+                # Same-layout CE tile controls already include the normal
+                # planner margin. No additional cross-layout uncertainty.
+                if not normal_clearance:
+                    tiles.append(candidate)
+            else:
+                selected.append(candidate)
+        if normal_clearance and not selected:
+            self.checked_controls[id(layout)] = 'passed with verified VRAM safety margin'
+        if tiles:
+            selected.append(min(tiles, key=lambda p: max(m.required for m in p.peaks)))
+        for candidate in selected:
+            self._restore(candidate, phase + ': ' + why)
+        return selected
+
+    def restore_slow_replica(self, profiles, reports):
+        # If a matched single-GPU control approaches/exceeds DDP, real
+        # communication overhead contradicts the replica preference. Reopen
+        # serial MP/sharding; don't assume a theoretical ranking is proof.
+        fields = ('trial_effective_tokens', 'trial_supervised_tokens', 'trial_global_batch_size',
+                  'linear_ce', 'activation_checkpointing', 'mixed_precision', 'tf32', 'batch_size',
+                  'token_budget', 'batching', 'gdn_dispatch', 'varlen', 'fused_ops',
+                  'attention_backend', 'compile_mode')
+        passing = [(p, r) for p, r in zip(profiles, reports, strict=True)
+                   if r['status'] == 'passed' and not r.get('screening_only')]
+        single = [(p, r) for p, r in passing if p.mode == 'single']
+        result = []
+        for p, row in passing:
+            if p.mode != 'ddp' or not self.backups.get(id(p)):
+                continue
+            if any(s.cards[0] in p.cards and all(row.get(k) == ref.get(k) for k in fields)
+                   and row['tokens_per_second'] <= 1.05 * ref['tokens_per_second']
+                   for s, ref in single):
+                result.extend(self.restore(p, dict(status='replication gain not confirmed against matched single GPU'),
+                                           phase='speed evidence', rules={dominance.REPLICA, dominance.DDP_SERIAL}))
+        return result
+
+    def _restore(self, layout, why):
+        key = id(layout)
+        self.reasons.pop(key, None)
+        self.used.add(key)
+        self.restored[key] = why
+
+    def fallback(self, sample=None):
+        for layout in self.fallbacks:
+            if (sample and layout.batches and not layout.batches.budget
+                    and len(sample[0]) < layout.batches.size * layout.replicas * (2 if layout.mp_pipeline else 1)):
+                continue
+            if id(layout) not in self.used and id(layout) not in self.attempted:
+                self._restore(layout, 'no measured layout passed')
+                return layout
 
     def explain(self, p):
         if p.spare < 0 and not getattr(p, 'probe_only', False):
@@ -318,15 +394,22 @@ class Shortlist:
                         trial_required_bytes=[peak.required for peak in promotion.peaks])
         if id(p) in self.attempted:
             status = 'rescue' if id(p) in self.used else 'measured'
-        elif id(p) in self.reasons or id(p) in self.deferred:
+        elif id(p) in self.reasons or id(p) in self.deferred or id(p) in self.restored:
             status = 'deferred'
         else:
             status = 'shortlisted'
         result = dict(screening=status)
         if status == 'deferred':
-            result['reason'] = self.reasons.get(id(p)) or self.deferred[id(p)]
+            result['reason'] = (self.reasons.get(id(p)) or self.deferred.get(id(p))
+                                or 'backup restored but not measured')
         if id(p) in self.estimates:
             result['estimate'] = asdict(self.estimates[id(p)])
+        if id(p) in self.dominated:
+            control, why = self.dominated[id(p)]
+            result['dominance'] = dict(reason=why, preferred_control=dominance.describe(control),
+                                       control_evidence=self.checked_controls.get(id(control), 'not measured'))
+            if id(p) in self.restored:
+                result['dominance']['restored_because'] = self.restored[id(p)]
         return result
 
     def report(self):
@@ -340,5 +423,10 @@ class Shortlist:
                     rescued=len(self.used & self.attempted), lower_recompute=len(promoted),
                     pruned=dict(Counter(pruned.values())),
                     after_initial=dict(Counter(self.deferred.values())),
+                    dominance=dict(deferred=len(self.dominated), restored=len(self.restored),
+                                   restored_trials=len(self.restored.keys() & self.attempted),
+                                   remaining=sum(k not in self.restored for k in self.dominated),
+                                   reasons=dict(Counter(why for _, why in self.dominated.values())),
+                                   restored_because=dict(Counter(self.restored.values()))),
                     excluded=[dict(mode=k[0], mp_pipeline=k[1], reasons=dict(v))
                               for k, v in reasons.items()])

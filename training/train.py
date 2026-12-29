@@ -58,7 +58,11 @@ def loss_sum(model, batch, pad, device, *, track_components=False, mtp_depth=Non
         weight = getattr(base, '_kai_mtp_weight', None)
         model_inputs = {key: value for key, value in inputs.items()
                         if key not in ('loss_mask', 'sample_ids', 'document_ids')}
-        if (not packed and weight is None and hasattr(getattr(base, 'model', None), 'kai_lastkv_chunk_size')):
+        decoder = getattr(base, 'model', None)
+        right_padded = not packed and prepared.layout == 'right-padded'
+        if packed and prepared.layout == 'packed' and getattr(decoder, '_kai_equal_lastkv_rows', False):
+            model_inputs['_kai_canonical_packed_rows'] = True
+        if right_padded and weight is None and hasattr(decoder, 'kai_lastkv_chunk_size'):
             # The KAI collator only pads on the right and assigns no loss to
             # these positions. Causal mixing cannot affect any earlier token.
             # Keep SDPA on its lower-right bias path without a GPU mask scan.
@@ -95,7 +99,7 @@ def loss_sum(model, batch, pad, device, *, track_components=False, mtp_depth=Non
         # Both objectives still use the same global NTP denominator in update().
         return model(**model_inputs, mtp_positions=positions, mtp_targets=targets,
                      mtp_main_labels=projection_labels, mtp_loss_components=track_components,
-                     mtp_lengths=lengths)
+                     mtp_lengths=lengths, mtp_right_padded=right_padded)
 
 
 def validate(model, examples, batch_size, pad, device, budget=None, group=None):

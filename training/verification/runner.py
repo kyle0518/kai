@@ -178,10 +178,10 @@ class Runner:
             print(f'  MISMATCH | {exc}', flush=True)
             return
         if arm.compile_mode != 'off' and control and not repeat and check['parity']:
-            from ..compilation import break_even
-            steps = row['break_even_updates'] = break_even(ref, row)
-            print('  Estimated break-even | ' + ('no saving' if steps is None else f'{steps} timed updates'),
-                  flush=True)
+            from .evidence import compile_payback
+            steps = row['break_even_updates'] = compile_payback(ref, row, check)
+            print('  Estimated break-even | ' + ('not established by a material speed gain' if steps is None
+                                                  else f'{steps} timed updates (provisional)'), flush=True)
         if not control and check['parity']:
             check['verdict'] = 'REFERENCE'
         if not check['parity']:
@@ -220,3 +220,6 @@ class Runner:
             winner['comparison']['verdict'] = 'MISMATCH'
         else:
             winner['comparison']['verdict'] = 'CONFIRMED' if second['verdict'] == 'FASTER' else 'INCONCLUSIVE'
+        if 'break_even_updates' in winner and winner['comparison']['verdict'] != 'CONFIRMED':
+            winner['break_even_updates'] = None
+            print('  Compile break-even not established after the reverse pair.', flush=True)

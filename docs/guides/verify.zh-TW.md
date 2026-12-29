@@ -61,6 +61,8 @@ Doctor GPU tests、Verify 皆保留獨立的無進度保護（`--timeout N`，�
 
 Notebook 直接使用同一參數，例如 `%kai verify cpt --trials streamed compile-block`。也能用 `--skip-trials NAME ...` 排除已知項目，不能同時使用兩種選擇方式。`--checks` 可以限制群組；有指定細項時，僅估算並執行所選候選與必要對照，同一 GPU lane 保留相同的基準、權重、布局、精度與工作量。選擇 `offload-no-recompute` 自動納入 `no-recompute`，`padding-free-matched` 自動納入 `bfd-padded`。若略過的項目仍是另一項的對照，會明確列為自動納入；chunked 基準則一定按需建立。
 
+只用 `--trials` 而未指定 `--checks` 時，工具會把相容、可單卡容納的群組一併平衡分配，避免被需要獨占多卡的群組切開而重建同卡對照。明確指定 `--checks` 則保留群組順序。不同 GPU、精度、布局、權重設定或實際工作量不共用對照。各 lane 會列出真正的樣本數、解碼長度與監督 token，並顯示既有 worker 的 setup、warmup、timed 及各 phase 實際耗時（不增加測試）。初測速度差以相同更新前綴比較；表格的 own tok/s 使用各列自己的計時次數。Compile 若未量到明顯且一致的速度收益，不外推暖機回本步數。
+
 報告及 JSON 的 `trial_selection` 區分 requested、auto_controls 和 filtered；`filtered` 表示主動略過，不是不相容或已通過。明確指定的 trial 若未獲得有效對照，單獨完成其基準也不算成功。細項篩選保留篩選前的群組工作量預設（原先 `--checks` 或完整預設）；需重現先前報告時仍要固定相同布局、長度、樣本數、shape 模式與其他選項。省略細項選擇時仍測完整預設群組，`--repeats N` 仍採原本的固定次數。
 
 Liger fused CE 透過公開 functional API 根據實際監督位置數、隱藏維度、詞彙大小自動選擇 workspace factor，目標每個 projection tile 不超過 128 個位置（極長序列／小詞彙時最低 factor 1 仍可能超過）。它仍會保留每個 NTP／MTP 目標的權重梯度，不能保證比 chunked CE 快或省顯存。可加入 `--liger-chunk-mem-const 1`，在同一組對照及布局額外比較舊的 Liger factor 1；其他正整數也可。若要重現雙 T4、FP32、全 KAI 的混合長度測試：
@@ -336,3 +338,14 @@ Linux 上若工作目錄有足夠空間，第一組會把初始 FP32 權重暫�
 ```
 
 若 control 本身 OOM，無法建立有效的相對比較；請縮短 context、降低 batch 或選擇可容納兩者的配置。實際 pinned payload 並不等於減少的 GPU 峰值。
+
+
+### 實驗性 FP32 Hybrid CE
+
+`fused-hybrid` 只接受 CUDA、FP32（`--mixed-precision off`）與 Liger ≥0.8.7。它在暫時的 logits tile 上呼叫公開的 Liger token CE API，立即取回該 tile 的梯度，透過 FP32 GEMM 共用一份 NTP/MTP 權重梯度；不在 backward 重算 logits。這避免每個 tile 建立完整 dW 暫存，但 Liger token CE 本身可能有同步及呼叫成本，因此不保證速度或整步 VRAM 改善，也不改變既有預設。
+
+```bash
+./kai verify cpt --kai --model Qwen/Qwen3.5-0.8B --mixed-precision off --parallelism fsdp2 --nproc 2 --max-length 768 --examples 8 --synthetic-shapes mixed --repeats 5 --trials streamed fused fused-deferred fused-hybrid
+```
+
+Plan 比較時明確加 `--compare-hybrid --mixed-precision off`。若實測可採用，Train 或固定 Plan 用 `--loss-backend fused-hybrid --mixed-precision off --logit-chunk-size 128`。舊 checkpoint 保持原 CE，不能在同一續訓中切換後端。

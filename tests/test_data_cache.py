@@ -332,7 +332,8 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(compat.NWAY_MP['train.py'][1], compat.LASTKV_OFF['train.py'][0])
         self.assertEqual(compat.LASTKV_OFF['train.py'][1], compat.CPT_EXECUTION['train.py'][0])
         self.assertEqual(compat.CPT_EXECUTION['train.py'][1], compat.CHECKPOINT_CONSISTENCY['train.py'][0])
-        current_hash = compat.CHECKPOINT_CONSISTENCY['train.py'][1]
+        prior_hash, current_hash = compat.PACKED_PROJECTION_BATCH['train.py']
+        self.assertEqual(prior_hash, compat.CHECKPOINT_CONSISTENCY['train.py'][1])
         self.assertEqual(compat.CLI_CLEANUP['train.py'][1], prior_lora)
         self.assertEqual(current_hash, file_hash(root / 'training/train.py'))
         self.assertEqual(compat.VALIDATION_SAMPLING['train.py'][1], prior)
@@ -478,7 +479,8 @@ class CacheTests(unittest.TestCase):
         paths = {name: root / ('kai_model' if name in ('projection.py', 'forward.py', 'mtp.py') else 'training') / name
                  for name in compat.MULTI_DATASET_VALIDATION_PRE_MERGE}
         current_sources = {name: file_hash(path) for name, path in paths.items()}
-        for changes in (compat.PACKING_RUNTIME, compat.LASTKV_COMPILE_SEAM, compat.LIGER_OPS_COVERAGE,
+        for changes in (compat.PACKED_PROJECTION_BATCH, compat.HYBRID_CE, compat.PACKING_RUNTIME,
+                        compat.LASTKV_COMPILE_SEAM, compat.LIGER_OPS_COVERAGE,
                         compat.SHARED_CE, compat.INDEPENDENT_OFFLOAD, compat.PLAN_PREFETCH_DEFAULTS,
                         compat.LIGER_WORKSPACE, compat.MP_STREAM_OWNERSHIP,
                         compat.CHECKPOINT_CONSISTENCY, compat.CPT_EXECUTION,

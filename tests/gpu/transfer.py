@@ -107,3 +107,40 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(stats['live_bytes'], 0)
         self.assertEqual(stats['restored_bytes'], size)
         self.assertEqual(pool.device_report()['cuda:0']['moved_bytes'], size)
+
+    def test_cuda_cross_node_restore_and_experimental_lookahead(self):
+        import gc
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('requires CUDA')
+        from training.activation_offload import SavedActivationOffload
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                a, b = x*2, x*3
+                return a.sin().sum() + a.cos().sum() + b.sin().sum()
+
+        device = torch.device('cuda:0')
+        pool = SavedActivationOffload(2 << 20, min_bytes=1, prefetch=True)
+        model = Model().to(device)
+        for i in range(3):
+            if i == 2:
+                pool.freeze_lookahead()
+            x = torch.arange(32768, device=device, dtype=torch.float32, requires_grad=True) / 1000
+            x.retain_grad()
+            with pool.context(model):
+                loss = model(x)
+            loss.backward()
+            torch.cuda.synchronize(device)
+            torch.testing.assert_close(x.grad, 2*((2*x.detach()).cos()-(2*x.detach()).sin())+3*(3*x.detach()).cos())
+            del loss, x
+            gc.collect()
+            stats = pool.report()
+            self.assertLessEqual(stats['restore_cache_peak_bytes'], stats['restore_cache_limit_bytes'])
+            self.assertLessEqual(stats['peak_bytes'], stats['limit_bytes'])
+            self.assertEqual(stats['restore_cache_live_bytes'], 0)
+            self.assertEqual(stats['live_bytes'], 0)
+        self.assertGreater(stats['cross_node_reuses'], 0)
+        self.assertGreater(stats['prefetch_copies'], 0)
+        self.assertGreater(stats['prefetch_hits'], 0)
+        # CUDA acceptance proves event ordering/lifetime/parity, not speed.

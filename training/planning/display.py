@@ -64,11 +64,14 @@ def print_details(result, planned, gpus):
             if item.get('batching'):
                 ce += ' ' + item['batching']
             needs = ', '.join(f'cuda:{i} {gib(need)}' for i, need in zip(item['gpus'], item['required_bytes']))
-            status = 'fits' if item['status'] == 'eligible' else 'skipped, insufficient VRAM'
-            if item.get('screening') and item['status'] == 'eligible':
-                status = item['screening']
+            live = item['status'] == 'live_memory_probe'
+            status = 'fits' if item['status'] == 'eligible' else 'live probe, estimate non-fit' if live else 'skipped, insufficient VRAM'
+            if item.get('screening') and (item['status'] == 'eligible' or live):
+                status = item['screening'] + (' | live probe, estimate non-fit' if live else '')
                 if item.get('reason'):
                     status += ' | ' + item['reason']
+                if restored := (item.get('dominance') or {}).get('restored_because'):
+                    status += ' | restored: ' + restored
             print(f'    {name} {ce} ({precision.LABELS[item["mixed_precision"]]}): {needs} ({status})')
     for trial in result.get('benchmark', {}).get('runs', []):
         policy = plan_search.label(trial.get('linear_ce'))
@@ -147,6 +150,10 @@ def print_search(benchmark, details):
           f"{search['completed']}/{search['measured']} initial and batch trials passed")
     print(f"Trial workers | {benchmark['workers_launched']} launches in "
           f"{benchmark['elapsed_seconds']:.1f}/{benchmark['budget_seconds']}s including setup and rechecks")
+    if (dominance := search.get('dominance')) and dominance['deferred']:
+        print(f"  Matched candidates deferred | {dominance['deferred']} | "
+              f"{dominance['restored']} restored for measurement | "
+              f"{dominance['remaining']} left unmeasured (not a speed ranking)")
     print_scaling(benchmark)
     if details:
         if extra := search.get('lower_recompute'):
@@ -155,6 +162,8 @@ def print_search(benchmark, details):
             print(f"  Deferred {count} | {reason}")
         for reason, count in search.get('after_initial', {}).items():
             print(f"  After initial trials | {count} deferred | {reason}")
+        for reason, count in (dominance or {}).get('restored_because', {}).items():
+            print(f"  Restored {count} | {reason}")
         if pilot := benchmark.get('calibration'):
             print(f"  Calibration | {pilot['examples']} examples in {pilot['worker_seconds']:.1f}s | "
                   "excluded from ranking")

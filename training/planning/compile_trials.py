@@ -73,6 +73,7 @@ class Finalist:
         for kind, info in (row.get('varlen') or {}).items():
             self.payload['varlen_' + kind] = info['backend']
         self.control = self.best = None
+        self.variant_keys = set()
         self.full_update = False
         self.tokens = training_tokens(args, row, base)
         self.report = dict(run_index=index, selected='off', estimated_training_tokens=self.tokens,
@@ -250,7 +251,19 @@ class Finalist:
         for wave in zip_longest(*families):
             for change in wave:
                 if change is not None:
-                    yield dict(self.best_settings(), **change)
+                    settings = self.best_settings()
+                    if ('activation_checkpointing' in change and change['activation_checkpointing'] != 'off'
+                            and settings['activation_checkpointing'] == 'off'):
+                        from .dominance import measured_clear
+                        if (self.best or self.control) and measured_clear(self.configured(settings), self.best or self.control):
+                            # Standalone extra recomputation/host transfers
+                            # add work with no required memory benefit. Keep
+                            # every policy in the menu for joint memory rescue.
+                            self.report.setdefault('skipped', []).append(dict(
+                                dict(settings, **change),
+                                reason='measured no-recompute recipe has extra headroom; storage policy held for memory rescue'))
+                            continue
+                    yield dict(settings, **change)
         settings = self.best_settings()
         for scope in self.scopes:
             yield dict(settings, compile_mode=scope)
@@ -265,7 +278,7 @@ class Finalist:
                                            float8=settings['float8_recipe'] != 'off')
         return replace(configured, tf32=settings['tf32'])
 
-    def attempt(self, settings, clock, progress, deadline):
+    def attempt(self, settings, clock, progress, deadline, *, allow_rescue=True):
         candidate = self.configured(settings)
         if candidate.spare < 0:
             # A communication/FP8/etc. optimization may need a previously
@@ -276,7 +289,9 @@ class Finalist:
             alternatives = [base, *(name for name, _ in self.layout.activation_options)]
             from ..activations import offload_enabled
             for mode in ('full', 'offload', *(m for m in alternatives if offload_enabled(m) and m != 'offload')):
-                if mode in alternatives and mode != settings['activation_checkpointing']:
+                if (mode in alternatives and mode != settings['activation_checkpointing']
+                        and not (offload_enabled(mode) and
+                                 (settings['compile_mode'] != 'off' or settings['float8_recipe'] != 'off'))):
                     rescue = dict(settings, activation_checkpointing=mode)
                     if (fit := self.configured(rescue)).spare >= 0:
                         settings, candidate = rescue, fit
@@ -284,9 +299,14 @@ class Finalist:
             else:
                 self.report.setdefault('skipped', []).append(dict(settings, reason='insufficient estimated VRAM'))
                 return
+        key = tuple(sorted(settings.items()))
+        if key in self.variant_keys or settings == self.settings():
+            self.report.setdefault('skipped', []).append(dict(settings, reason='identical recipe already exercised'))
+            return
         row = self.measure(settings, clock, progress, deadline)
         if row is None:
             return
+        self.variant_keys.add(key)
         # For eager changes without a duration, score the measured steady
         # state. Compilation requires a real amortization horizon.
         tokens = (self.tokens if settings['compile_mode'] != 'off' and self.settings()['compile_mode'] == 'off'
@@ -297,6 +317,25 @@ class Finalist:
                                  compiled=settings['compile_mode'] != 'off',
                                  gdn_changed=settings['gdn_kernels'] != self.settings()['gdn_kernels'])
         if row['decision'] != 'eligible':
+            if allow_rescue and row['decision'] in ('oom', 'insufficient_vram', 'insufficient VRAM headroom'):
+                from ..activations import offload_enabled
+                alternatives = []
+                for mode in (self.layout.activation_checkpointing, *self.storage):
+                    if mode == settings['activation_checkpointing']:
+                        continue
+                    if offload_enabled(mode) and (settings['compile_mode'] != 'off' or settings['float8_recipe'] != 'off'):
+                        continue
+                    changed = dict(settings, activation_checkpointing=mode)
+                    if tuple(sorted(changed.items())) in self.variant_keys or changed == self.settings():
+                        continue
+                    fit = self.configured(changed)
+                    if fit.spare >= 0 and fit.spare > candidate.spare:
+                        alternatives.append((fit.spare, changed))
+                if alternatives:
+                    _, saved = max(alternatives, key=lambda item: item[0])
+                    self.report.setdefault('storage_rescues', []).append(dict(
+                        original=settings, retry=saved, reason=row['decision']))
+                    self.attempt(saved, clock, progress, deadline, allow_rescue=False)
             return
         if self.best:
             # Avoid attributing a previous gain to an additional mechanism.

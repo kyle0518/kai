@@ -60,6 +60,9 @@ def _estimate(args, model, mode, devices, free, native, length):
                 if loss_config.supports_liger_deferred(liger['version']):
                     arms['fused-deferred'] = dict(arms['combined'], policy=loss_config.liger_policy(
                         liger['version'], mode='deferred'))
+                    if mixed == 'off':
+                        arms['fused-hybrid'] = dict(arms['combined'], policy=loss_config.hybrid_policy(
+                            liger['version'], opts.chunk_size))
                 constant = getattr(args, 'liger_chunk_mem_const', None)
                 if constant not in (None, 'auto'):
                     arms[f'fused-{constant}'] = dict(arms['combined'],

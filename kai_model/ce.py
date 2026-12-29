@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
 
-from .loss_config import BACKENDS as ALL_BACKENDS, liger_policy
+from .loss_config import BACKENDS as ALL_BACKENDS, hybrid_policy, liger_policy, supports_liger_deferred
 
 BACKENDS = ALL_BACKENDS[1:]
 
@@ -91,7 +91,7 @@ def numerical_check(torch, device, policy, *, dtype=None, vocab_size=320, hidden
     """Compare one backend with standard CE for loss, hidden grad and tied-head grad."""
     if policy['backend'] not in BACKENDS:
         raise ValueError(f'Unknown CE backend: {policy["backend"]}')
-    if policy['backend'] in ('chunked', 'streamed'):
+    if policy['backend'] in ('chunked', 'streamed', 'fused-hybrid'):
         size = policy.get('chunk_size', chunk_size)
         if type(size) is not int or size < 1:
             raise ValueError('CE chunk size must be a positive integer')
@@ -173,6 +173,10 @@ def probe(torch, device, dtype=None, *, requested=None, chunk_size=3, liger_chun
         check('fused', liger_policy(fused['version'], liger_chunk_mem_const, mode=liger_ce_mode))
         if rows['fused']['status'] == 'failed':
             rows['fused']['reason'] = f'{fused["reason"] or "Liger probe failed"}: {rows["fused"]["reason"]}'
+    if device.type != 'cuda' or dtype != torch.float32 or not fused['installed'] or not supports_liger_deferred(fused['version']):
+        rows['fused-hybrid'] = dict(status='unavailable', reason=fused['reason'] or 'Hybrid CE requires CUDA FP32 and Liger >=0.8.7')
+    else:
+        check('fused-hybrid', hybrid_policy(fused['version'], chunk_size))
     required = ('standard', 'chunked', requested) if requested else ('standard', 'chunked')
     return dict(device=str(device), dtype=str(dtype), liger=fused, cce=cut, backends=rows,
                 ok=all(rows[name]['status'] == 'ok' for name in required if name))

@@ -92,6 +92,9 @@ def linear_ce(head, hidden, labels, policy, lengths=None, *, multiple_heads=Fals
         return project(rows, targets)
     if policy['backend'] == 'fused':
         return _fused(head, rows, targets, policy)
+    if policy['backend'] == 'fused-hybrid':
+        from .hybrid_ce import hybrid
+        return hybrid(head, rows, targets, (targets.numel(),), 0., policy['chunk_size'])[0]
     if policy['backend'] == 'streamed':
         from .efficient_ce import streamed
         return streamed(head, rows, targets, policy['chunk_size'])
@@ -125,6 +128,9 @@ def grouped_cross_entropy(head, objectives, policy, coefficient):
     if policy['backend'] == 'streamed' and policy.get('shared_mtp') == 'v1':
         from .efficient_ce import shared_streamed
         return shared_streamed(head, rows, targets, lengths, coefficient, policy['chunk_size'])
+    if policy['backend'] == 'fused-hybrid':
+        from .hybrid_ce import hybrid
+        return hybrid(head, rows, targets, lengths, coefficient, policy['chunk_size'])
     if policy['backend'] != 'fused' or policy.get('liger_mode') != 'deferred':
         raise ValueError('Unknown grouped MTP CE policy')
     if not targets.numel():
@@ -155,7 +161,7 @@ def _forward(base, *args, kai_labels=None, kai_lengths=None, **kwargs):
 
 def attach(model, policy):
     """Keep DDP/FSDP hooks on the root and leave generation and state keys unchanged."""
-    if policy['backend'] not in ('standard', 'chunked', 'fused', 'streamed', 'cut'):
+    if policy['backend'] not in ('standard', 'chunked', 'fused', 'streamed', 'cut', 'fused-hybrid'):
         raise ValueError('Unknown linear CE backend')
     if policy['backend'] == 'fused':
         if policy.get('liger_mode') == 'deferred' and not supports_liger_deferred(policy.get('liger_version')):
@@ -164,6 +170,11 @@ def attach(model, policy):
             liger_loss()
         else:
             liger_functional()
+    if policy['backend'] == 'fused-hybrid':
+        from .hybrid_ce import token_loss
+        if not supports_liger_deferred(policy.get('liger_version')):
+            raise ValueError('Hybrid CE requires liger-kernel >=0.8.7')
+        token_loss()
     if policy['backend'] == 'cut':
         from .efficient_ce import cut_kernel
         cut_kernel()

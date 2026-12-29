@@ -176,6 +176,8 @@ class Prepared:
     lengths: tuple | None
     packed: bool
     supervised: object = None
+    # Populated only by this canonical collator, never inferred from tensors.
+    layout: str | None = None
 
 
 def collate(batch, pad, device, selective_logits=True):
@@ -185,7 +187,7 @@ def collate(batch, pad, device, selective_logits=True):
     if isinstance(batch, VariableLengthBatch):
         inputs, labels = packed_collate(batch, pad, device)
         if not selective_logits:
-            return Prepared(inputs, labels, None, True)
+            return Prepared(inputs, labels, None, True, layout='packed')
         # packed_collate validated that each example has one nonempty target
         # suffix. Keep the original physical labels for validation and MTP.
         lengths = tuple(s.num_tokens - s.loss_mask.index(True) for s in batch.samples)
@@ -198,10 +200,10 @@ def collate(batch, pad, device, selective_logits=True):
             indices = [i for end, n in zip(batch.cu_seqlens[1:], lengths, strict=True)
                        for i in range(end - n, end)]
             supervised = torch.tensor(indices, dtype=torch.long, device=device)
-        return Prepared(inputs, labels, lengths, True, supervised)
+        return Prepared(inputs, labels, lengths, True, supervised, layout='packed')
     inputs, labels = padded(batch, pad, device, selective_logits=selective_logits)
     lengths = tuple(len(row.target) for row in batch) if selective_logits else None
-    return Prepared(inputs, labels, lengths, False)
+    return Prepared(inputs, labels, lengths, False, layout='right-padded')
 
 
 def packed_selection(prepared):

@@ -23,7 +23,7 @@ def catalog(args):
         for name in names:
             entries.append(Trial(name, kind))
 
-    group('ce', 'standard', 'streamed', 'fused', 'fused-deferred', 'cut')
+    group('ce', 'standard', 'streamed', 'fused', 'fused-deferred', 'fused-hybrid', 'cut')
     constant = getattr(args, 'liger_chunk_mem_const', None)
     if constant not in (None, 'auto'):
         try:
@@ -97,6 +97,7 @@ def configure(parser, args):
     args._trial_selection = dict(mode='include' if include else 'exclude', requested=requested,
                                  included=included, auto_controls=[name for name in included if name not in requested],
                                  explicitly_skipped=list(exclude or ()), original_groups=universe_groups,
+                                 explicit_group_order=bool(explicit),
                                  filtered=[name for name in universe if name not in included])
 
 
@@ -119,6 +120,7 @@ def listing(args):
     if not args.checks or 'ce' in args.checks:
         print('  fused-N: set --liger-chunk-mem-const N to list/use that exact workspace trial.')
     print('Use --trials NAME ... or --skip-trials NAME ... with the optional --checks group scope.')
+    print('Without --checks, selected single-GPU trials are grouped for efficient parallel execution.')
 
 
 def selected_cases(args, cases):
@@ -129,6 +131,9 @@ def selected_cases(args, cases):
     groups = set(args.checks or DEFAULT_CHECKS)
     inventory = catalog(args)
     names = [name for name in selection['included'] if inventory[name].group in groups]
+    if selection.get('explicit_group_order'):
+        order = list(args.checks or DEFAULT_CHECKS)
+        names.sort(key=lambda name: order.index(inventory[name].group))
     found = {case.name: case for case in cases}
     missing = [name for name in names if name not in found]
     if missing:

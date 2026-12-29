@@ -50,6 +50,8 @@ def parser_for_plan():
     parser.add_argument('--compare-fused', action=argparse.BooleanOptionalAction, default=None,
                         help='include installed Liger fused CE and BF16 Cut CE in throughput trials '
                              '(default: automatic for unpinned CPT with BF16 or FP32)')
+    parser.add_argument('--compare-hybrid', action='store_true',
+                        help='opt in to comparing experimental shared FP32 Liger token CE with automatic CE candidates')
     parser.add_argument('--compare-streamed', action=argparse.BooleanOptionalAction, default=None,
                         help='time single-pass PyTorch CE when it changes the memory tradeoff (auto for CPT)')
     parser.add_argument('--max-length', type=int, metavar='N',
@@ -157,6 +159,10 @@ def parse(argv):
     mp_layout.check(parser, args)
     if args.compare_fused and args.goal != 'throughput':
         parser.error('--compare-fused requires --goal throughput')
+    if args.compare_hybrid and (args.goal != 'throughput' or args.no_benchmark or args.mixed_precision != 'off'
+                                or args.loss_backend not in (None, 'auto')
+                                or args.logit_chunk_size not in (None, 'auto')):
+        parser.error('--compare-hybrid requires timed throughput, --mixed-precision off and automatic CE')
     if args.compare_streamed and (args.goal != 'throughput' or args.no_benchmark or args.mixed_precision == 'fp16'
                                   or args.loss_backend not in (None, 'auto')
                                   or args.logit_chunk_size not in (None, 'auto')):

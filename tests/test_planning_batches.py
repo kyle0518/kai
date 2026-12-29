@@ -133,8 +133,11 @@ def test_auto_gdn_requires_measured_win_or_falls_back(tmp_path, monkeypatch, spe
     measured = {r['batching'] for r in doc['benchmark']['runs']}
     assert {'fixed/1', 'fixed/2', 'bucket', 'bfd'} <= measured
     assert any(r['batch_size'] > 2 for r in doc['benchmark']['runs'])
-    assert measured < {r['batching'] for r in doc['ce_candidates']}
-    assert doc['benchmark']['search']['pruned']
+    # Unique labels can be identical across very different placements;
+    # count actual deferred configurations, not aggregate batch labels.
+    search = doc['benchmark']['search']
+    assert search['shortlisted'] < search['eligible']
+    assert search['pruned']
     assert doc['benchmark']['sample']['examples'] == 16
     assert doc['batching_metrics']['sequences_per_batch'] > 1
 
@@ -167,8 +170,15 @@ def test_explicit_flags_disable_automatic_challenges(tmp_path, monkeypatch):
 
 
 def test_no_extra_packed_compile_for_singleton_groups():
-    trial = NS(mode='ddp', mp_pipeline=False, replicas=2, linear_ce=dict(backend='standard'))
-    candidate = NS(**vars(trial), batches=batch_search.Batches(1, 'bfd', 64))
+    from dataclasses import replace
+    from training.plan_memory import Peak
+    from training.planning.layouts import Layout
+    from .test_plan_training import card
+    trial = Layout('ddp', (card(0, 32), card(1, 32)), (Peak(20, 30, 2),) * 2,
+                   linear_ce=dict(backend='standard'))
+    candidate = replace(trial, batches=batch_search.Batches(1, 'bfd', 64))
     report = [dict(status='passed', tokens_per_second=100)]
     assert not batch_search.finalists([candidate], [trial], report, ([35, 60, 62], [34, 59, 61]))
     assert batch_search.finalists([candidate], [trial], report, ([5, 60, 62], [4, 59, 61])) == [candidate]
+    native = replace(candidate, required_varlen_attention='native')
+    assert batch_search.finalists([native], [trial], report, ([35, 60, 62], [34, 59, 61])) == [native]

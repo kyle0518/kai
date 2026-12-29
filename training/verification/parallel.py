@@ -1,4 +1,5 @@
 """Auto-schedule independent sweep groups without sharing a GPU or a timed control."""
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import copy
 from dataclasses import dataclass, replace
@@ -102,12 +103,40 @@ def _same_control(a, b):
     if (a.layout, a.precision, a.indices, a.revision, a.model_options, a.config) != (
             b.layout, b.precision, b.indices, b.revision, b.model_options, b.config):
         return False
-    fields = ('parallelism', 'mp_size', 'mp_cuts', 'optimizer', 'gdn_kernels',
-              'activation_offload_mib', 'warmup_updates', 'repeats', 'quick_verify')
+    fields = ('model', 'stage', 'parallelism', 'mp_size', 'mp_cuts', 'optimizer', 'optimizer_mix',
+              'gdn_kernels', 'activation_offload_mib', 'warmup_updates', 'repeats', 'quick_verify')
     if any(getattr(a.args, field, None) != getattr(b.args, field, None) for field in fields):
         return False
     left, right = sweep.baseline_arm(a), sweep.baseline_arm(b)
     return left == right and left.workload(a) == right.workload(b)
+
+
+def _group_order(original, choices):
+    groups = list(original.checks or DEFAULT_CHECKS)
+    info = getattr(original, '_trial_selection', None)
+    # An explicit --checks order (and the ordinary unfiltered sweep) is a
+    # scheduling constraint. Individual --trials select names, not a global
+    # chronology; keep all compatible single-card work in one phase instead.
+    if not info or info['mode'] != 'include' or info.get('explicit_group_order', True):
+        return groups
+    single = [group for group in groups if choices.get(group)]
+    if len(single) < 2:
+        return groups
+
+    def load(group):
+        options = choices[group]
+        best = max(option[2] for option in options)
+        # Place capability-constrained groups first, then the larger runnable
+        # groups. The existing per-card assignment balances those groups.
+        compatible = sum(option[2] == best for option in options)
+        return compatible, -best, groups.index(group)
+
+    # Keep the relative order of exclusive groups, and retain the first
+    # single-card group's position. No completed timings are reused across
+    # phases; this coalesces groups *before* launching their controls.
+    first = groups.index(single[0])
+    return [*groups[:first], *sorted(single, key=load),
+            *(group for group in groups[first:] if group not in single)]
 
 
 def plan(initial, original, torch, *, clock):
@@ -122,7 +151,7 @@ def plan(initial, original, torch, *, clock):
         phases.append(list(single.values()))
         single.clear()
 
-    for group in original.checks or DEFAULT_CHECKS:
+    for group in _group_order(original, choices):
         options = choices.get(group, ())
         if options:
             # Scheduled arm counts are a simple cost proxy. A lane has one
@@ -131,9 +160,14 @@ def plan(initial, original, torch, *, clock):
                 exp, _, count, required, free, _ = option
                 current = single.get(exp.indices[0])
                 load = sum(not c.unavailable for c in current.tests) + 1 if current else 0
-                return (-count, load, -(free - required), exp.indices[0])
+                incompatible = current is not None and not _same_control(current.spec, exp)
+                return (-count, incompatible, load, -(free - required), exp.indices[0])
             exp, cases, _, required, free, total = min(options, key=order)
             index = exp.indices[0]
+            if index in single and not _same_control(single[index].spec, exp):
+                # A future group-specific workload must measure a fresh local
+                # control, even on the same device. Never combine unequal specs.
+                flush()
             if index not in single:
                 # A GPU can participate in several sequential phases. Its
                 # options and metadata must not be mutated by another lane.
@@ -176,6 +210,9 @@ def plan(initial, original, torch, *, clock):
             lane = phases[-1][0]
             lane.groups.append(group)
             lane.tests.extend(cases)
+            old_fit, new_fit = lane.report.get('memory_fit'), report.get('memory_fit')
+            if old_fit and new_fit:
+                old_fit['required_bytes'].update(new_fit['required_bytes'])
         else:
             phases.append([Lane(exp, report, cases, [group])])
     flush()
@@ -194,11 +231,20 @@ def plan(initial, original, torch, *, clock):
 
 
 def _lane_summary(lane):
+    spec = lane.report.get('workload') or sweep.baseline_arm(lane.spec).workload(lane.spec)
+    frequency = Counter(n - 1 for _, n, _ in lane.spec.rows)
+    lengths = sorted(frequency)
     return dict(id=lane.label, groups=lane.groups, cuda_indices=lane.spec.indices,
                 precision=lane.spec.precision, parallelism=lane.spec.args.parallelism,
                 max_length=lane.spec.args.max_length, examples=len(lane.spec.rows),
-                memory_fit=lane.report.get('memory_fit'), workload=lane.report.get('workload'),
-                gdn_kernels=lane.report.get('gdn_kernels'))
+                decoder_lengths=lengths[:12], decoder_length_count=len(lengths),
+                decoder_length_frequencies=[frequency[n] for n in lengths[:12]],
+                decoder_length_range=[lengths[0], lengths[-1]] if lengths else [],
+                supervised_tokens=spec['supervised_tokens'], effective_tokens=spec['effective_tokens'],
+                microbatches_per_rank=[len(rank) for rank in spec['ranks']],
+                memory_fit=lane.report.get('memory_fit'), workload=spec,
+                gdn_kernels=lane.report.get('gdn_kernels'), timing=lane.report.get('lane_timing'))
+
 
 
 def _merge(report, lanes, selected, torch):
@@ -249,6 +295,8 @@ def run(parent, original, torch):
     publisher = next((lane.label for lane in lanes if any(not case.unavailable for case in lane.tests)), lanes[0].label)
 
     def execute(lane):
+        started = parent.clock()
+
         def worker(layout, visible, *, payload, **kwargs):
             if abort.is_set():
                 raise RuntimeError('Stopped after another verification worker failed')
@@ -279,9 +327,13 @@ def run(parent, original, torch):
         runner = Runner(lane.spec, lane.report, worker, parent.clock, parent.snapshot)
         sweep.measure(runner, planned=lane.tests)
         runner.recheck()
-        lane.report.update(failed=runner.failures, gdn_kernels=runner.gdn_mode)
+        from .diagnostics import lane_timing
+        lane.report.update(failed=runner.failures, gdn_kernels=runner.gdn_mode,
+                           lane_timing=lane_timing(lane.report['runs'], parent.clock() - started))
 
-    for phase in phases:
+    phase_timings = []
+    for phase_number, phase in enumerate(phases, 1):
+        phase_started = parent.clock()
         print('Verify phase | ' + ' | '.join(f'{lane.label} {", ".join(lane.groups)} ({lane.spec.precision})' for lane in phase), flush=True)
         with ThreadPoolExecutor(max_workers=len(phase)) as pool:
             futures = [pool.submit(execute, lane) for lane in phase]
@@ -293,8 +345,17 @@ def run(parent, original, torch):
                 for future in futures:
                     future.cancel()
                 raise
+        critical = max(phase, key=lambda lane: lane.report['lane_timing']['elapsed_seconds'])
+        phase_timings.append(dict(phase=phase_number, lanes=[lane.label for lane in phase],
+                                  elapsed_seconds=max(0., parent.clock() - phase_started),
+                                  critical_lane=critical.label,
+                                  critical_lane_seconds=critical.report['lane_timing']['elapsed_seconds']))
     _merge(report, lanes, selected, torch)
     report['elapsed_seconds'] = parent.clock() - original.started
+    phase_wall = sum(p['elapsed_seconds'] for p in phase_timings)
+    report['phase_timing'] = dict(phases=phase_timings, phase_wall_seconds=phase_wall,
+                                  critical_path_seconds=sum(p['critical_lane_seconds'] for p in phase_timings),
+                                  outside_phases_seconds=max(0., report['elapsed_seconds'] - phase_wall))
     sweep.coverage(report)
     display.summary(exp, report)
     return report

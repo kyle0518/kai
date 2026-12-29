@@ -81,176 +81,205 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     recipes = {}
     clock = TrialBudget(getattr(args, 'budget_seconds', DEFAULT_SECONDS))
     reserved = None
-    while pending:
-        deadline = clock.screen_deadline() if goal == 'throughput' else clock.deadline
-        if shortlist and not overrides and len(reports) >= 2:
-            from .full_update import prioritize_retries, reserve_for_finalists
-            if getattr(args, 'stage', None) == 'cpt' and not getattr(args, 'parallelism', None):
-                prioritize_retries(pending, profiles, reports)
-            reserve = reserve_for_finalists(args, profiles, reports, pending, prepared, clock)
-            if reserve and clock.deadline - reserve < deadline:
-                deadline = clock.deadline - reserve
-                if not clock.can_start(deadline):
-                    reserved = reserve
-        if reports and not clock.can_start(deadline):
-            clock.skipped += len(pending) + len(later)
-            break
-        position = len(reports) + 1
-        layout = pending.popleft()
-        if shortlist:
-            shortlist.attempted.add(id(layout))
-        microbatches = (trial_units // layout.replicas if trial_units else
-                        getattr(args, 'gradient_accumulation', None) or plan_benchmark.MICROBATCHES)
-        options = layout.batches.options(args) if layout.batches else args
-        train_accumulation = plan_search.accumulation(options, layout)
-        key = layout.replicas, train_accumulation, microbatches, layout.batches
-        if key not in workloads:
-            workloads[key] = trial_workload.workload(
-                options, world=layout.replicas, accumulation=train_accumulation,
-                microbatches=microbatches, prepared=sample.rows or prepared, matched=bool(matched))
-            if synthetic:
-                workloads[key]['kind'] = 'fixed-synthetic'
-        spec = workloads[key]
-        if matched:
-            microbatches = max(map(len, spec['ranks']))
-            if options.token_budget and args.token_budget is None:
-                # Automatic token batching should target the original update
-                # size even if several examples now share one microbatch.
-                train_accumulation = max(1, round(train_accumulation / spec['sequences_per_batch']))
-        grouping = (options.packing if getattr(options, 'token_budget', None) else f'fixed/{options.batch_size}')
-        default_timeout = plan_benchmark.TIMEOUT * max(1., microbatches / plan_benchmark.MICROBATCHES)
-        measurement_timeout = getattr(args, 'benchmark_timeout', None) or default_timeout
-        policy = layout.linear_ce or budget.get('linear_ce')
-        indices = tuple(g.index for g in layout.cards)
-        visible = selected_visibility(indices, count, os.environ.get('CUDA_VISIBLE_DEVICES'))
-        name = option_name(layout.mode, layout.mp_pipeline)
-        if layout.mode == 'split':
-            name += f' x{len(indices)}'
-        if layout.fsdp_cpu_offload:
-            name += ' CPU offload'
-        if layout.probe_only:
-            name += ' | live memory rescue'
-        if policy and args.goal == 'throughput':
-            name += f' {plan_search.label(policy)}'
-        if layout.required_attention:
-            name += ' ' + layout.required_attention
-        if layout.required_varlen_attention:
-            name += ' packed-' + layout.required_varlen_attention
-        if matched:
-            name += ' ' + grouping
-        override = overrides.get(id(layout), {})
-        if override:
-            name += ' segmented ' + '+'.join(k.removeprefix('varlen_') for k in override)
-        trial = f'{name} ({position}/{position + len(pending)}) | {clock.remaining:.0f}s left'
+    def screen(*, recovery=False, full=None):
+        nonlocal later, reserved, challenged_recompute, reuse_snapshot, calibration, gdn_fallback
+        full_rows = None
+        if full is not None:
+            full_examples = full['examples']
+            full_rows = (batch_search.sample(prepared, full_examples, getattr(args, 'seed', 42)) if prepared
+                         else trial_workload.synthetic_lengths(args, full_examples))
+        while pending:
+            deadline = clock.screen_deadline() if goal == 'throughput' and not recovery else clock.deadline
+            if shortlist and not recovery and not overrides and len(reports) >= 2:
+                from .full_update import prioritize_retries, reserve_for_finalists
+                if getattr(args, 'stage', None) == 'cpt' and not getattr(args, 'parallelism', None):
+                    prioritize_retries(pending, profiles, reports)
+                reserve = reserve_for_finalists(args, profiles, reports, pending, prepared, clock)
+                if reserve and clock.deadline - reserve < deadline:
+                    deadline = clock.deadline - reserve
+                    if not clock.can_start(deadline):
+                        reserved = reserve
+            if reports and not clock.can_start(deadline):
+                clock.skipped += len(pending) + len(later)
+                break
+            position = len(reports) + 1
+            layout = pending.popleft()
+            if shortlist:
+                shortlist.attempted.add(id(layout))
+            microbatches = (trial_units // layout.replicas if trial_units else
+                            getattr(args, 'gradient_accumulation', None) or plan_benchmark.MICROBATCHES)
+            options = layout.batches.options(args) if layout.batches else args
+            train_accumulation = plan_search.accumulation(options, layout)
+            full_match = (full is not None and getattr(options, 'token_budget', None) is None
+                          and options.batch_size * train_accumulation * layout.replicas == full['examples'])
+            if full_match:
+                microbatches = train_accumulation
+            key = layout.replicas, train_accumulation, microbatches, layout.batches, full_match
+            if key not in workloads:
+                workloads[key] = trial_workload.workload(
+                    options, world=layout.replicas, accumulation=train_accumulation,
+                    microbatches=microbatches, prepared=full_rows if full_match else sample.rows or prepared,
+                    matched=bool(matched) or full_match)
+                if synthetic:
+                    workloads[key]['kind'] = 'fixed-synthetic'
+            spec = workloads[key]
+            if matched or full_match:
+                microbatches = max(map(len, spec['ranks']))
+                if options.token_budget and args.token_budget is None:
+                    # Automatic token batching should target the original update
+                    # size even if several examples now share one microbatch.
+                    train_accumulation = max(1, round(train_accumulation / spec['sequences_per_batch']))
+            grouping = (options.packing if getattr(options, 'token_budget', None) else f'fixed/{options.batch_size}')
+            default_timeout = plan_benchmark.TIMEOUT * max(1., microbatches / plan_benchmark.MICROBATCHES)
+            measurement_timeout = getattr(args, 'benchmark_timeout', None) or default_timeout
+            policy = layout.linear_ce or budget.get('linear_ce')
+            indices = tuple(g.index for g in layout.cards)
+            visible = selected_visibility(indices, count, os.environ.get('CUDA_VISIBLE_DEVICES'))
+            name = option_name(layout.mode, layout.mp_pipeline)
+            if layout.mode == 'split':
+                name += f' x{len(indices)}'
+            if layout.fsdp_cpu_offload:
+                name += ' CPU offload'
+            if layout.probe_only:
+                name += ' | live memory rescue'
+            if policy and args.goal == 'throughput':
+                name += f' {plan_search.label(policy)}'
+            if layout.required_attention:
+                name += ' ' + layout.required_attention
+            if layout.required_varlen_attention:
+                name += ' packed-' + layout.required_varlen_attention
+            if matched:
+                name += ' ' + grouping
+            override = overrides.get(id(layout), {})
+            if override:
+                name += ' segmented ' + '+'.join(k.removeprefix('varlen_') for k in override)
+            trial = f'{name} ({position}/{position + len(pending)}) | {clock.remaining:.0f}s left'
 
-        def show_trial(detail, *, count=None):
-            progress.update(f'{trial}: {detail}', count=count)
-        payload = worker_payload(options, layout, budget, spec, microbatches=microbatches,
-                                 startup_timeout=startup_timeout, measurement_timeout=measurement_timeout,
-                                 snapshot_path=snapshot_path, reuse_snapshot=reuse_snapshot)
-        payload.update(override, end_by=deadline)
-        if gdn_fallback and not payload['require_gdn_kernels'] and payload['varlen_gdn'] != 'native':
-            payload['gdn_kernels'] = 'off'
-        elif (shortlist and payload['gdn_kernels'] == 'auto' and not payload['require_gdn_kernels']
-              and payload['varlen_gdn'] != 'native' and not clock.success_times):
-            # Leave most of the global budget for actual training updates.
-            payload['probe_seconds'] = min(startup_timeout, clock.seconds / 3)
-        recipes[id(layout)] = visible, payload
-        start = perf_counter()
-        if progress is None or not progress.enabled:
-            timing = plan_benchmark.worker_command(layout, visible, payload=payload)
-        else:
-            show_trial('Starting synthetic worker')
-            timing = plan_benchmark.worker_command(layout, visible, payload=payload, show_progress=show_trial)
-        if (timing['status'] == 'passed' and (layout.probe_only or 'measured_peak_bytes' in timing)
-                and not enough_memory(layout, timing)):
-            timing.update(status='insufficient_vram', error='Measured peak leaves too little VRAM headroom.')
-        clock.record(start, timing)
-        if progress is not None and progress.enabled:
-            status = timing['status']
-            summary = (f'{timing["tokens_per_second"]:,.0f} supervised tokens/s'
-                       if status == 'passed' else {
-                           'oom': 'CUDA memory exhausted', 'host_oom': 'System RAM exhausted',
-                           'timeout': 'Timed out', 'nonfinite': 'Non-finite values',
-                           'terminated': 'Worker terminated', 'skipped': 'Worker could not start',
-                       }.get(status, 'Trial failed'))
-            progress.finish(f'{trial}: {summary}.', status='OK' if status == 'passed' else 'WARN',
-                            count=(plan_benchmark.SAMPLES, plan_benchmark.SAMPLES, 'timed updates')
-                            if progress.animated and status == 'passed' else None)
-        if (timing.get('timeout_phase') == 'gdn_probe' and payload.get('probe_seconds')
-                and not gdn_fallback and clock.remaining > 0):
-            gdn_fallback = timing
-            pending.appendleft(layout)
-            if progress:
-                progress.update('GDN probe timed out. Retrying with PyTorch GDN for all measurements.')
-            continue
-        if timing.get('snapshot_status') == 'saved':
-            reuse_snapshot = True
-        if sample.expand(timing, clock.remaining, len(first)):
-            # The pilot used fewer rows. Re-run its recipe on the common
-            # workload before allowing it to compete.
-            calibration = dict(examples=spec['examples'], worker_seconds=timing['worker_seconds'],
-                               tokens_per_second=timing['tokens_per_second'])
-            workloads.clear()
-            pending.appendleft(layout)
-            continue
-        if layout.probe_only and timing['status'] == 'passed':
-            estimated = layout
-            layout = layout.confirm_memory_probe(timing)
-            recipes[id(layout)] = recipes[id(estimated)]
-            timing['memory_probe_measured'] = True
-            timing['original_required_bytes'] = list(layout.original_required_bytes)
-        profiles.append(layout)
-        if not override and goal == 'throughput' and spec['packing'] == 'bfd':
-            native = [key for key in ('varlen_attention', 'varlen_gdn')
-                      if payload[key] in (None, 'auto') and (
-                          (timing.get('varlen') or {}).get(key[7:], {}).get('backend') == 'native')]
-            # Only test alternatives to paths the worker actually selected.
-            alternatives = [[key] for key in native]
-            if len(native) > 1:
-                alternatives.append(native)
-            if timing['status'] in ('oom', 'failed', 'timeout', 'insufficient_vram') and not native:
-                fallback = [k for k in ('varlen_attention', 'varlen_gdn') if payload[k] in (None, 'auto')]
-                if fallback:
-                    alternatives.append(fallback)
-            for keys in alternatives:
-                challenger = copy(layout)
-                overrides[id(challenger)] = dict.fromkeys(keys, 'segmented')
-                pending.append(challenger)
-        # Persist actual requested runtime controls even when no finalist recheck fits.
-        for key in ('compile_mode', 'fused_ops', 'attention_backend', 'gdn_kernels', 'require_gdn_kernels',
-                    'ddp_batched_grad_copy', 'prefetch_depth'):
-            timing.setdefault(key, payload.get(key, 'off' if key == 'compile_mode' else 0 if key == 'prefetch_depth' else False))
-        timing.setdefault('fsdp_cpu_offload', layout.fsdp_cpu_offload)
-        if payload.get('float8') not in (None, 'off'):
-            timing.setdefault('float8_recipe', payload['float8'])
-        reports.append(dict(mode=layout.mode, mixed_precision=layout.mixed_precision, tf32=layout.tf32,
-                            gpus=list(indices), mp_pipeline=layout.mp_pipeline, linear_ce=policy,
-                            mp_cuts=list(layout.cuts), activation_checkpointing=layout.activation_checkpointing,
-                            h2d_prefetch=payload['h2d_prefetch'], fsdp_policy=payload.get('fsdp_policy'),
-                            microbatches_per_step=microbatches, measurement_timeout=measurement_timeout,
-                            trial_global_batch_size=spec['examples'], workload=spec['kind'],
-                            trial_effective_tokens=spec['effective_tokens'],
-                            trial_supervised_tokens=spec['supervised_tokens'],
-                            gradient_accumulation=train_accumulation,
-                            batching=grouping, batch_size=options.batch_size,
-                            token_budget=getattr(options, 'token_budget', None),
-                            sequences_per_batch=spec['sequences_per_batch'], padding_ratio=spec['padding_ratio'],
-                            global_batch_size=(None if spec['token_budget'] else
-                                               options.batch_size * train_accumulation * layout.replicas),
-                            required_bytes=[p.required for p in layout.peaks], **timing))
-        if shortlist and not override:
-            if rescue := shortlist.rescue(layout, timing['status']):
-                pending.append(rescue)
-        if later and not pending:
-            pending.extend(shortlist.narrow(later, profiles, reports, sample.rows))
-            later = []
-        if shortlist and not pending and not challenged_recompute:
-            pending.extend(shortlist.challenge_recompute(profiles, reports))
-            challenged_recompute = True
-        if shortlist and not pending and not any(r['status'] == 'passed' for r in reports):
-            if fallback := shortlist.fallback():
-                pending.append(fallback)
+            def show_trial(detail, *, count=None):
+                progress.update(f'{trial}: {detail}', count=count)
+            payload = worker_payload(options, layout, budget, spec, microbatches=microbatches,
+                                     startup_timeout=startup_timeout, measurement_timeout=measurement_timeout,
+                                     snapshot_path=snapshot_path, reuse_snapshot=reuse_snapshot)
+            payload.update(override, end_by=deadline)
+            if full_match:
+                payload['samples'] = full['samples']
+                payload['startup_peak'] = True
+                payload.pop('benchmark_cache', None)
+            if gdn_fallback and not payload['require_gdn_kernels'] and payload['varlen_gdn'] != 'native':
+                payload['gdn_kernels'] = 'off'
+            elif (shortlist and payload['gdn_kernels'] == 'auto' and not payload['require_gdn_kernels']
+                  and payload['varlen_gdn'] != 'native' and not clock.success_times):
+                # Leave most of the global budget for actual training updates.
+                payload['probe_seconds'] = min(startup_timeout, clock.seconds / 3)
+            recipes[id(layout)] = visible, payload
+            start = perf_counter()
+            if progress is None or not progress.enabled:
+                timing = plan_benchmark.worker_command(layout, visible, payload=payload)
+            else:
+                show_trial('Starting synthetic worker')
+                timing = plan_benchmark.worker_command(layout, visible, payload=payload, show_progress=show_trial)
+            if (timing['status'] == 'passed' and layout.probe_only and offload_enabled(layout.activation_checkpointing)
+                    and (not timing.get('activation_offload_exercised') or not timing.get('offloaded_bytes')
+                         or not timing.get('activation_offload_timed', {}).get('moved_bytes'))):
+                timing.update(status='failed', error='Activation offload was not exercised during the live memory probe.')
+            if (timing['status'] == 'passed' and (layout.probe_only or 'measured_peak_bytes' in timing)
+                    and not enough_memory(layout, timing)):
+                timing.update(status='insufficient_vram', error='Measured peak leaves too little VRAM headroom.')
+            clock.record(start, timing)
+            if progress is not None and progress.enabled:
+                status = timing['status']
+                summary = (f'{timing["tokens_per_second"]:,.0f} supervised tokens/s'
+                           if status == 'passed' else {
+                               'oom': 'CUDA memory exhausted', 'host_oom': 'System RAM exhausted',
+                               'timeout': 'Timed out', 'nonfinite': 'Non-finite values',
+                               'terminated': 'Worker terminated', 'skipped': 'Worker could not start',
+                           }.get(status, 'Trial failed'))
+                progress.finish(f'{trial}: {summary}.', status='OK' if status == 'passed' else 'WARN',
+                                count=(plan_benchmark.SAMPLES, plan_benchmark.SAMPLES, 'timed updates')
+                                if progress.animated and status == 'passed' else None)
+            if (timing.get('timeout_phase') == 'gdn_probe' and payload.get('probe_seconds')
+                    and not gdn_fallback and clock.remaining > 0):
+                gdn_fallback = timing
+                pending.appendleft(layout)
+                if progress:
+                    progress.update('GDN probe timed out. Retrying with PyTorch GDN for all measurements.')
+                continue
+            if timing.get('snapshot_status') == 'saved':
+                reuse_snapshot = True
+            if not recovery and sample.expand(timing, clock.remaining, len(first)):
+                # The pilot used fewer rows. Re-run its recipe on the common
+                # workload before allowing it to compete.
+                calibration = dict(examples=spec['examples'], worker_seconds=timing['worker_seconds'],
+                                   tokens_per_second=timing['tokens_per_second'])
+                workloads.clear()
+                pending.appendleft(layout)
+                continue
+            if layout.probe_only and timing['status'] == 'passed':
+                estimated = layout
+                layout = layout.confirm_memory_probe(timing)
+                recipes[id(layout)] = recipes[id(estimated)]
+                timing['memory_probe_measured'] = True
+                timing['original_required_bytes'] = list(layout.original_required_bytes)
+            profiles.append(layout)
+            if not override and goal == 'throughput' and spec['packing'] == 'bfd':
+                native = [key for key in ('varlen_attention', 'varlen_gdn')
+                          if payload[key] in (None, 'auto') and (
+                              (timing.get('varlen') or {}).get(key[7:], {}).get('backend') == 'native')]
+                # Only test alternatives to paths the worker actually selected.
+                alternatives = [[key] for key in native]
+                if len(native) > 1:
+                    alternatives.append(native)
+                if timing['status'] in ('oom', 'failed', 'timeout', 'insufficient_vram') and not native:
+                    fallback = [k for k in ('varlen_attention', 'varlen_gdn') if payload[k] in (None, 'auto')]
+                    if fallback:
+                        alternatives.append(fallback)
+                for keys in alternatives:
+                    challenger = copy(layout)
+                    overrides[id(challenger)] = dict.fromkeys(keys, 'segmented')
+                    pending.append(challenger)
+            # Persist actual requested runtime controls even when no finalist recheck fits.
+            for key in ('compile_mode', 'fused_ops', 'attention_backend', 'gdn_kernels', 'require_gdn_kernels',
+                        'ddp_batched_grad_copy', 'prefetch_depth'):
+                timing.setdefault(key, payload.get(key, 'off' if key == 'compile_mode' else 0 if key == 'prefetch_depth' else False))
+            timing.setdefault('fsdp_cpu_offload', layout.fsdp_cpu_offload)
+            if payload.get('float8') not in (None, 'off'):
+                timing.setdefault('float8_recipe', payload['float8'])
+            reports.append(dict(mode=layout.mode, mixed_precision=layout.mixed_precision, tf32=layout.tf32,
+                                gpus=list(indices), mp_pipeline=layout.mp_pipeline, linear_ce=policy,
+                                mp_cuts=list(layout.cuts), activation_checkpointing=layout.activation_checkpointing,
+                                h2d_prefetch=payload['h2d_prefetch'], fsdp_policy=payload.get('fsdp_policy'),
+                                microbatches_per_step=microbatches, measurement_timeout=measurement_timeout,
+                                trial_global_batch_size=spec['examples'], workload=spec['kind'],
+                                trial_effective_tokens=spec['effective_tokens'],
+                                trial_supervised_tokens=spec['supervised_tokens'],
+                                gradient_accumulation=train_accumulation,
+                                batching=grouping, batch_size=options.batch_size,
+                                token_budget=getattr(options, 'token_budget', None),
+                                sequences_per_batch=spec['sequences_per_batch'], padding_ratio=spec['padding_ratio'],
+                                global_batch_size=(None if spec['token_budget'] else
+                                                   options.batch_size * train_accumulation * layout.replicas),
+                                required_bytes=[p.required for p in layout.peaks], **timing))
+            if full is not None and not full_match:
+                # Never let an unmatched short fallback outrank a measured full
+                # training update just because its screening tokens/s looks fast.
+                reports[-1]['screening_only'] = True
+            if shortlist and not override:
+                if rescue := shortlist.rescue(layout, timing['status']):
+                    pending.append(rescue)
+                restored = shortlist.restore(layout, timing, phase='recovery' if recovery else 'screen')
+                restored.extend(shortlist.restore_slow_replica(profiles, reports))
+                pending.extendleft(reversed(restored))
+            if not recovery and later and not pending:
+                pending.extend(shortlist.narrow(later, profiles, reports, sample.rows))
+                later = []
+            if shortlist and not recovery and not pending and not challenged_recompute:
+                pending.extend(shortlist.challenge_recompute(profiles, reports))
+                challenged_recompute = True
+            if shortlist and not pending and not any(r['status'] == 'passed' for r in reports):
+                if fallback := shortlist.fallback(sample.rows):
+                    pending.append(fallback)
+
+    screen()
     winner, decision = plan_search.select_trial(profiles, reports)
     selected_run = next((r for r in reports if r.get('selected')), None)
     measurement_timeout = max(r['measurement_timeout'] for r in reports)
@@ -260,9 +289,83 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     if selected_run and args.goal == 'throughput' and selected_run.get('step_seconds'):
         from . import tournament
 
-        winner, decision = tournament.run(args, profiles, comparison, recipes, clock, progress,
-                                          reuse_snapshot, prepared)
-        selected_run = next((r for r in reports if r.get('selected')), None)
+        while selected_run:
+            original = list(profiles)
+            recovered = []
+
+            def recover():
+                if not shortlist:
+                    return False
+                # Fresh/full recheck failure invalidates the evidence that
+                # justified deferral. Also admit a sharded/storage backup
+                # if a tried optional optimization exceeds the DDP memory.
+                for p, row in zip(original, reports, strict=True):
+                    if row['status'] != 'passed':
+                        recovered.extend(shortlist.restore(p, row, phase='fresh recheck'))
+                    elif not row.get('screening_only'):
+                        recovered.extend(shortlist.restore(p, row, phase='fresh recheck'))
+                recovered.extend(shortlist.restore_slow_replica(original, reports))
+                for finalist in comparison.get('finalists', ()):
+                    if any(r.get('status') in ('oom', 'insufficient_vram') or
+                           r.get('decision') == 'insufficient VRAM headroom'
+                           for r in finalist.get('runs', ())) or any(
+                               r.get('reason') == 'insufficient estimated VRAM' for r in finalist.get('skipped', ())):
+                        recovered.extend(shortlist.restore(original[finalist['run_index']],
+                                                           dict(status='variant memory limit'), phase='finalist'))
+                return bool(recovered)
+
+            winner, decision = tournament.run(args, profiles, comparison, recipes, clock, progress,
+                                              reuse_snapshot, prepared, recover=recover)
+            selected_run = next((r for r in reports if r.get('selected')), None)
+            if not recovered:
+                break
+            if not clock.can_start(clock.deadline):
+                clock.skipped += len(recovered)
+                break
+            # The previous screen may have stopped to reserve the tournament
+            # budget. Recover only newly uncovered backups, not that entire
+            # queue, using the same global deadline.
+            pending.clear()
+            later = []
+            pending.extend(recovered)
+            comparison.setdefault('recovery_rounds', []).append(dict(
+                controls=comparison.get('finalists', []), reason='deferred layout restored by live evidence',
+                candidates=len(recovered)))
+            full = comparison.get('full_update', {})
+            keep_previous = full.get('status') == 'measured' or comparison.get('recovery_after_tuning')
+            if keep_previous:
+                first_backup = len(reports)
+                screen(recovery=True, full=full if full.get('status') == 'measured' else None)
+                # Previous measured/tuned controls already have their own
+                # evidence. Tune only newly admitted matched backups, never
+                # compare a short screen with a full update or retest every
+                # already completed variant just to recover one placement.
+                backup_profiles, backup_rows = profiles[first_backup:], reports[first_backup:]
+                backup_winner, _ = plan_search.select_trial(backup_profiles, backup_rows)
+                if backup_winner and next(r for r in backup_rows if r.get('selected')).get('step_seconds'):
+                    reverse = dict(runs=backup_rows)
+                    tournament.run(args, backup_profiles, reverse, recipes, clock, progress,
+                                   reuse_snapshot, prepared, allow_full=False)
+                    profiles[first_backup:] = backup_profiles
+                    comparison['recovery_rounds'][-1]['tournament'] = {
+                        k: v for k, v in reverse.items() if k != 'runs'}
+                winner, decision = plan_search.select_trial(profiles, reports)
+                selected_run = next((r for r in reports if r.get('selected')), None)
+                if selected_run is not None and any(selected_run is r for r in backup_rows):
+                    backup_report = comparison['recovery_rounds'][-1].get('tournament', {}).get('compilation')
+                    if backup_report is not None:
+                        comparison['compilation'] = dict(backup_report, run_index=first_backup + backup_report['run_index'])
+                    else:
+                        comparison.pop('compilation', None)
+                break
+            screen(recovery=True)
+            winner, decision = plan_search.select_trial(profiles, reports)
+            selected_run = next((r for r in reports if r.get('selected')), None)
+            if not selected_run or not selected_run.get('step_seconds'):
+                break
+            for key in ('finalists', 'full_update', 'recheck_order', 'recheck', 'compilation',
+                        'checkpoint_trial', 'winner_unrechecked'):
+                comparison.pop(key, None)
     if selected_run:
         comparison['microbatches_per_step'] = selected_run['microbatches_per_step']
         measurement_timeout = max(r['measurement_timeout'] for r in reports)

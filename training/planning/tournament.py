@@ -9,7 +9,7 @@ from .timing import compare_speed
 
 
 def _shortlist(profiles, rows, args=None):
-    passing = sorted((i for i, row in enumerate(rows) if row['status'] == 'passed'),
+    passing = sorted((i for i, row in enumerate(rows) if row['status'] == 'passed' and not row.get('screening_only')),
                      key=lambda i: -rows[i]['tokens_per_second'])
     if not passing:
         return []
@@ -78,19 +78,21 @@ def _tune(pair, clock, progress):
         pending = again
 
 
-def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot, prepared=None):
+def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot, prepared=None, *, recover=None, allow_full=True):
     rows = comparison['runs']
     indices = _shortlist(profiles, rows, args)
     pair = [Finalist(args, i, profiles[i], rows[i], recipes[id(profiles[i])], reuse_snapshot=reuse_snapshot)
             for i in indices]
     if len(pair) == 1 and not pair[0].has_variants and pair[0].row.get('cache') != 'hit':
         comparison['recheck'] = 'single_finalist'
+        if recover:
+            recover()
         return plan_search.select_trial(profiles, rows)
     primary = pair[:2]
     order = sorted(primary, key=lambda p: -p.index)
     comparison['recheck_order'] = [p.index for p in order]
     comparison['finalists'] = [p.report for p in pair]
-    full = FullUpdate.plan(args, primary, comparison, prepared, clock)
+    full = FullUpdate.plan(args, primary, comparison, prepared, clock) if allow_full else None
     if not full or not full.run(order, comparison, clock, progress):
         full = None
         for p in order:
@@ -108,7 +110,8 @@ def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot, pr
         p.commit()
     best = max((plan_search.score(p.row) for p in pair if p.row['status'] == 'passed'), default=0.)
     third = max((i for i, r in enumerate(rows)
-                 if i not in indices and r['status'] == 'passed' and plan_search.score(r) > best),
+                 if i not in indices and r['status'] == 'passed' and (full or not r.get('screening_only'))
+                    and plan_search.score(r) > best),
                 key=lambda i: plan_search.score(rows[i]), default=None)
     if third is not None:
         challenger = Finalist(args, third, profiles[third], rows[third], recipes[id(profiles[third])],
@@ -120,6 +123,9 @@ def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot, pr
             challenger.repeat(clock, progress, clock.deadline)
         challenger.commit()
         pair.append(challenger)
+    if recover and recover():
+        comparison['recheck'] = 'fallback_after_recheck'
+        return plan_search.select_trial(profiles, rows)
     active = sorted((p for p in pair if p.control), key=lambda p: -plan_search.score(p.row))
     _tune(active, clock, progress)
     for p in active:
@@ -129,6 +135,10 @@ def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot, pr
     chosen = next((p for p in pair if p.row.get('selected')), None)
     if chosen:
         comparison['compilation'] = chosen.report
+    if recover and recover():
+        comparison['recovery_after_tuning'] = True
+        return winner, decision
+    if chosen:
         if chosen.control and winner:
             from .checkpoint_trials import compare
             if checkpoint := compare(args, chosen, winner, clock, progress):

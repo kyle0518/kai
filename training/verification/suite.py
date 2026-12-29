@@ -139,6 +139,11 @@ def _loss(runner):
             else:
                 trial(name, 'standard' if 'standard' in results else 'chunked',
                       policy=loss_config.liger_policy(avail['version'], value, mode=mode))
+        if cpu or precision != 'off' or not avail['installed'] or not loss_config.supports_liger_deferred(avail['version']):
+            skip('fused-hybrid', avail['reason'] or 'Hybrid CE requires CUDA, FP32 and Liger >=0.8.7')
+        else:
+            trial('fused-hybrid', 'standard' if 'standard' in results else 'chunked',
+                  policy=loss_config.hybrid_policy(avail['version'], args.chunk_size))
 
 
 def _packing(runner):

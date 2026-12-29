@@ -8,7 +8,7 @@ from training import cli, plan_benchmark, plan_eta, plan_training
 from training.planning import budget, compile_trials, timing, tournament, trials
 
 
-def plan(tmp_path, monkeypatch, speed, *flags, devices=2, lengths=None, seconds=0, prepared=True, config=None):
+def plan(tmp_path, monkeypatch, speed, *flags, devices=2, lengths=None, seconds=0, prepared=True, config=None, free=64):
     from .test_plan_training import PlanTests, card
 
     if prepared:
@@ -16,7 +16,7 @@ def plan(tmp_path, monkeypatch, speed, *flags, devices=2, lengths=None, seconds=
     lengths = lengths or [63] * 160
     data = plan_eta.Targets(len(lengths), sum(lengths), lengths.__getitem__)
     monkeypatch.setattr(plan_eta, 'prepared_targets', lambda *_: nullcontext(data))
-    cards = [card(i, 64) for i in range(devices)]
+    cards = [card(i, free) for i in range(devices)]
     monkeypatch.setattr(plan_training, 'detect', lambda _: (cards, len(cards), True, []))
     model = dict(PlanTests.budget, parameters=790000000, config=config or {}, linear_ce=dict(backend='standard'))
     monkeypatch.setattr(plan_training, 'model_budget', lambda *_: ('rev', model))
@@ -85,7 +85,8 @@ def test_fsdp_can_overtake_ddp_and_every_setting_reaches_train(tmp_path, monkeyp
             return {'full': 100, 'keep': 112, 'accumulate': 135, 'keep-accumulate': 160}[p['fsdp_policy']]
         return 80
 
-    doc, calls = plan(tmp_path, monkeypatch, rate, '--batch-size', '1', '--benchmark-cache', str(tmp_path))
+    # DDP fits but has little reserve: FSDP remains a distinct memory tradeoff.
+    doc, calls = plan(tmp_path, monkeypatch, rate, '--batch-size', '1', '--benchmark-cache', str(tmp_path), free=22)
     assert doc['parallelism'] == 'fsdp2'
     assert doc['fsdp_policy'] == 'keep-accumulate'
     assert '--fsdp-policy keep-accumulate' in doc['recommended_usage']
@@ -105,7 +106,7 @@ def test_no_layout_bias_when_small_speedup_repeats(tmp_path, monkeypatch):
     def speed(p):
         return dict(ddp=100, fsdp2=103, split=50, single=70)[p['mode']]
 
-    doc, _ = plan(tmp_path, monkeypatch, speed, '--batch-size', '1')
+    doc, _ = plan(tmp_path, monkeypatch, speed, '--batch-size', '1', free=22)
     assert doc['recommendation'] == 'fsdp2' and doc['benchmark']['decision'] == 'near_tie'
     assert doc['benchmark']['recheck'] == 'similar'
     assert doc['fsdp_policy'] == 'full'
@@ -117,7 +118,7 @@ def test_recheck_rejects_a_spike_and_uses_matching_steps(tmp_path, monkeypatch):
             return 90 if 'compile_mode' in p else 170
         return 110 if p['mode'] == 'fsdp2' else 80
 
-    doc, _ = plan(tmp_path, monkeypatch, speed, '--batch-size', '1')
+    doc, _ = plan(tmp_path, monkeypatch, speed, '--batch-size', '1', free=22)
     assert doc['recommendation'] == 'fsdp2'
     assert doc['benchmark']['recheck'] == 'order_reversed'
     selected = next(r for r in doc['benchmark']['runs'] if r.get('selected'))
@@ -225,11 +226,12 @@ def test_narrow_projection_can_admit_ddp_without_retesting_feasible_modes(tmp_pa
     cards = [plan_training.GPU(i, 'fixture', int(14.46 * gib), int(14.56 * gib), False, True, False, 40, ())
              for i in range(2)]
     monkeypatch.setattr(plan_training, 'detect', lambda _: (cards, 2, True, []))
-    measured = []
+    measured, measured_layouts = [], []
     ddp_oom = False
 
     def worker(layout, visible, *, payload, **kwargs):
         measured.append((layout.mode, payload['linear_ce']))
+        measured_layouts.append(layout)
         if ddp_oom and layout.mode == 'ddp':
             return dict(status='oom')
         return dict(status='passed', tokens_per_second=500 if layout.mode == 'ddp' else 400,
@@ -243,16 +245,27 @@ def test_narrow_projection_can_admit_ddp_without_retesting_feasible_modes(tmp_pa
     assert result['recommendation'] == 'ddp' and result['linear_ce'] == small
     assert '--logit-chunk-size 64' in result['recommended_usage']
     assert ('ddp', small) in measured
-    assert all(m in ('ddp','cp','cp-fsdp2') for m,c in measured if c.get('chunk_size',128)<128)
+    # Other placements may need a narrow tile for less recomputation or
+    # real near-fit headroom; do not ban these genuinely different recipes.
+    from training.planning.dominance import ce_reason
+    for narrow in measured_layouts:
+        if narrow.linear_ce.get('chunk_size', 128) < 128 and narrow.mode not in ('ddp', 'cp', 'cp-fsdp2'):
+            assert not any(ce_reason(larger, narrow) for larger in measured_layouts)
     assert ('ddp', small) in [(r['mode'],r['linear_ce']) for r in result['ce_candidates']
                               if r['linear_ce'].get('chunk_size',128)<128]
     assert any(r['mode'] == 'ddp' and r['linear_ce'].get('chunk_size') == 128 and r['spare_bytes'] < 0
                for r in result['ce_candidates'])
     measured.clear()
     enabled = cli.main(args)
-    streamed = dict(backend='streamed', chunk_size=128)
-    assert ('ddp', small) in measured and ('ddp', streamed) in measured
-    assert enabled['linear_ce'] in (small, streamed)
+    # Since shared CE workspace accounting, this fixture's streamed DDP
+    # estimates are all non-fit; keep the candidate evidence, not a fake
+    # successful trial. A separate fixture covers eligible streamed wins.
+    assert ('ddp', small) in measured
+    streamed = [r for r in enabled['ce_candidates'] if r['mode'] == 'ddp'
+                and r['linear_ce']['backend'] == 'streamed']
+    assert streamed and all(r['spare_bytes'] < 0 and r['screening'] == 'excluded' for r in streamed)
+    assert not any(mode == 'ddp' and ce['backend'] == 'streamed' for mode, ce in measured)
+    assert enabled['linear_ce'] == small
     ddp_oom = True
     measured.clear()
     result = cli.main(args)
@@ -295,7 +308,7 @@ def test_recheck_can_promote_a_third_placement(tmp_path, monkeypatch):
             return 125 if 'compile_mode' not in p else 85
         return 100 if p['mode'] == 'single' else 60
 
-    doc, calls = plan(tmp_path, monkeypatch, speed, '--batch-size', '1')
+    doc, calls = plan(tmp_path, monkeypatch, speed, '--batch-size', '1', free=22)
     assert doc['recommendation'] == 'single'
     assert len(doc['benchmark']['finalists']) == 3
     assert any(p['mode'] == 'single' and p.get('compile_mode') == 'off' for p in calls)
