@@ -7,7 +7,7 @@ from time import perf_counter
 from .. import plan_eta, plan_search
 from . import batch_search, workload as trial_workload
 from .batching import batching_lengths
-from .budget import DEFAULT_SECONDS, TrialBudget
+from .budget import TrialBudget
 from .hardware import selected_visibility
 from .recipes import worker_payload
 from .shortlist import Shortlist
@@ -79,7 +79,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     challenged_recompute = False
     overrides = {}
     recipes = {}
-    clock = TrialBudget(getattr(args, 'budget_seconds', DEFAULT_SECONDS))
+    clock = TrialBudget(getattr(args, 'budget_seconds', None))
     reserved = None
     def screen(*, recovery=False, full=None):
         nonlocal later, reserved, challenged_recompute, reuse_snapshot, calibration, gdn_fallback
@@ -90,11 +90,16 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                          else trial_workload.synthetic_lengths(args, full_examples))
         while pending:
             deadline = clock.screen_deadline() if goal == 'throughput' and not recovery else clock.deadline
+            if shortlist and not recovery and reports and not getattr(args, 'parallelism', None):
+                from .full_update import prioritize_unproven
+
+                prioritize_unproven(pending, profiles, reports)
             if shortlist and not recovery and not overrides and len(reports) >= 2:
                 from .full_update import prioritize_retries, reserve_for_finalists
-                if getattr(args, 'stage', None) == 'cpt' and not getattr(args, 'parallelism', None):
+                if (getattr(args, 'stage', None) == 'cpt' and not getattr(args, 'parallelism', None)
+                        and any(r['status'] == 'passed' for r in reports)):
                     prioritize_retries(pending, profiles, reports)
-                reserve = reserve_for_finalists(args, profiles, reports, pending, prepared, clock)
+                reserve = reserve_for_finalists(args, profiles, reports, pending, prepared, clock) if clock.limited else None
                 if reserve and clock.deadline - reserve < deadline:
                     deadline = clock.deadline - reserve
                     if not clock.can_start(deadline):
@@ -153,14 +158,14 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
             override = overrides.get(id(layout), {})
             if override:
                 name += ' segmented ' + '+'.join(k.removeprefix('varlen_') for k in override)
-            trial = f'{name} ({position}/{position + len(pending)}) | {clock.remaining:.0f}s left'
+            trial = f'{name} ({position}/{position + len(pending)}) | {clock.remaining_label()}'
 
             def show_trial(detail, *, count=None):
                 progress.update(f'{trial}: {detail}', count=count)
             payload = worker_payload(options, layout, budget, spec, microbatches=microbatches,
                                      startup_timeout=startup_timeout, measurement_timeout=measurement_timeout,
                                      snapshot_path=snapshot_path, reuse_snapshot=reuse_snapshot)
-            payload.update(override, end_by=deadline)
+            payload.update(override, end_by=clock.worker_deadline(deadline))
             if full_match:
                 payload['samples'] = full['samples']
                 payload['startup_peak'] = True
@@ -169,8 +174,8 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                 payload['gdn_kernels'] = 'off'
             elif (shortlist and payload['gdn_kernels'] == 'auto' and not payload['require_gdn_kernels']
                   and payload['varlen_gdn'] != 'native' and not clock.success_times):
-                # Leave most of the global budget for actual training updates.
-                payload['probe_seconds'] = min(startup_timeout, clock.seconds / 3)
+                # Bound the cold native probe even without a total Plan cap.
+                payload['probe_seconds'] = clock.probe_seconds(startup_timeout)
             recipes[id(layout)] = visible, payload
             start = perf_counter()
             if progress is None or not progress.enabled:

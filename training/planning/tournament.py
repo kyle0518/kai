@@ -72,7 +72,8 @@ def _tune(pair, clock, progress):
                 continue
             # Reserve a fair turn for the next compiler. A slow cold start
             # cannot claim both finalists' entire remaining allowance.
-            deadline = clock.deadline if eager else perf_counter() + clock.remaining / (len(pending) - j)
+            deadline = (perf_counter() + clock.remaining / (len(pending) - j)
+                        if clock.limited and not eager else clock.deadline)
             p.attempt(settings, clock, progress, deadline)
             again.append((p, it, next(it, None)))
         pending = again

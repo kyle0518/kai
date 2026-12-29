@@ -1,16 +1,20 @@
-"""One monotonic deadline for all planning workers, including retries."""
+"""Optional total planning deadline; every worker retains its own watchdog."""
+from math import inf, isfinite
 from statistics import median
 from time import perf_counter
 
 
-DEFAULT_SECONDS = 600
+# Preserve the former default automatic GDN probe allowance independently
+# of the optional *whole-plan* limit. A cold kernel probe must still finish
+# or fall back; removing the total deadline does not remove safeguards.
+GDN_PROBE_SECONDS = 200
 
 
 class TrialBudget:
-    def __init__(self, seconds):
+    def __init__(self, seconds=None):
         self.started = perf_counter()
         self.seconds = seconds
-        self.deadline = self.started + seconds
+        self.deadline = inf if seconds is None else self.started + seconds
         self.success_times = []
         self.skipped = 0
         self.launched = 0
@@ -23,8 +27,29 @@ class TrialBudget:
             self.success_times.append(max(0., row['worker_seconds'] - once))
 
     @property
+    def limited(self):
+        return self.seconds is not None
+
+    @property
     def remaining(self):
         return max(0., self.deadline - perf_counter())
+
+    @property
+    def remaining_seconds(self):
+        # JSON null, never the nonstandard Infinity literal.
+        return self.remaining if self.limited else None
+
+    def remaining_label(self):
+        return f'{self.remaining:.0f}s left' if self.limited else 'no total time limit'
+
+    def worker_deadline(self, deadline=None):
+        # Infinity is useful for internal scheduling arithmetic only.
+        # Worker requests must not serialize it or mistake it for a real cap.
+        bound = min(self.deadline, self.deadline if deadline is None else deadline)
+        return bound if isfinite(bound) else None
+
+    def probe_seconds(self, startup_timeout):
+        return min(startup_timeout, self.seconds / 3 if self.limited else GDN_PROBE_SECONDS)
 
     @property
     def typical(self):
@@ -33,7 +58,7 @@ class TrialBudget:
     def screen_deadline(self):
         # Never reserve time at the expense of the first comparison. Once
         # two runs pass, save room for a reverse pair and execution trials.
-        if len(self.success_times) < 2:
+        if not self.limited or len(self.success_times) < 2:
             return self.deadline
         reserve = min(self.seconds * .4, self.typical * 4)
         return self.deadline - reserve
@@ -42,9 +67,10 @@ class TrialBudget:
         # A measured worker is a better lower-cost estimate than assuming
         # the next candidate will be substantially faster.
         estimate = self.typical if estimate is None else estimate
-        return perf_counter() + estimate <= min(deadline, self.deadline) and self.remaining > 0
+        bound = min(deadline, self.deadline)
+        return not isfinite(bound) or (perf_counter() + estimate <= bound and self.remaining > 0)
 
     def summary(self):
         return dict(budget_seconds=self.seconds, elapsed_seconds=perf_counter() - self.started,
                     workers_launched=self.launched,
-                    skipped_for_budget=self.skipped, budget_limited=bool(self.skipped or not self.remaining))
+                    skipped_for_budget=self.skipped, budget_limited=self.limited and bool(self.skipped or not self.remaining))

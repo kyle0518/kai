@@ -27,11 +27,12 @@ def plan(tmp_path, monkeypatch, speed, *flags, devices=2, lengths=None, seconds=
 
     def worker(layout, visible, *, payload, **kwargs):
         assert not payload.get('verify') and not payload.get('check_numerics')
-        assert now[0] < payload['end_by']
+        deadline = payload.get('end_by')
+        assert deadline is None or now[0] < deadline
         calls.append(payload)
         rate = speed(payload)
-        if now[0] + seconds > payload['end_by']:
-            now[0] = payload['end_by']
+        if deadline is not None and now[0] + seconds > deadline:
+            now[0] = deadline
             return dict(status='timeout', error='time up')
         now[0] += seconds
         changes = dict(rate) if isinstance(rate, dict) else {}

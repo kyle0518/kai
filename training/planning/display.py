@@ -143,13 +143,22 @@ def print_scaling(benchmark):
 
 
 def print_search(benchmark, details):
-    if not (search := benchmark.get('search')):
-        return
-    print(f"Search | {search['estimated']} estimated | {search['eligible']} eligible for trials | "
-          f"{search['shortlisted']} shortlisted | {search['rescued']} fallback | "
-          f"{search['completed']}/{search['measured']} initial and batch trials passed")
+    if search := benchmark.get('search'):
+        print(f"Search | {search['estimated']} estimated | {search['eligible']} eligible for trials | "
+              f"{search['shortlisted']} shortlisted | {search['rescued']} fallback | "
+              f"{search['completed']}/{search['measured']} initial and batch trials passed")
+    budget = benchmark.get('budget_seconds')
+    elapsed = f"{benchmark['elapsed_seconds']:.1f}s" if budget is None else f"{benchmark['elapsed_seconds']:.1f}/{budget}s"
+    limit = ' | no total time limit' if budget is None else ''
     print(f"Trial workers | {benchmark['workers_launched']} launches in "
-          f"{benchmark['elapsed_seconds']:.1f}/{benchmark['budget_seconds']}s including setup and rechecks")
+          f"{elapsed} including setup and rechecks{limit}")
+    if 'startup_timeout' in benchmark and 'measurement_timeout' in benchmark:
+        print(f"  Per-worker limits | startup/warm-up {benchmark['startup_timeout']:g}s | "
+              f"measurement up to {benchmark['measurement_timeout']:g}s")
+    if not search:
+        if benchmark.get('budget_limited'):
+            print('  Time limited | some trials did not run to completion')
+        return
     if (dominance := search.get('dominance')) and dominance['deferred']:
         print(f"  Matched candidates deferred | {dominance['deferred']} | "
               f"{dominance['restored']} restored for measurement | "
@@ -186,7 +195,7 @@ def print_search(benchmark, details):
                   f"{full['samples']} timed steps per finalist | shorter trials excluded from ranking")
         else:
             reason = full['reason']
-            if full['status'] == 'skipped' and 'estimated_seconds' in full:
+            if full['status'] == 'skipped' and 'estimated_seconds' in full and full.get('available_seconds') is not None:
                 reason += f" (about {full['estimated_seconds']:.0f}s needed, {full['available_seconds']:.0f}s left)"
             print(f"  Full update {full['status']} | {reason} | speed projected from shorter trials")
     if reason := benchmark.get('recheck'):
@@ -391,6 +400,8 @@ def print_report(result, *, details=False, default_data=False):
                 print(f"  valid {trial['trial_effective_tokens']:,} | supervised "
                       f"{trial['trial_supervised_tokens']:,} | peak {peaks} | cache {trial.get('cache', 'off')}")
         print_tuning(result['benchmark'], details)
+    elif result.get('benchmark'):
+        print_search(result['benchmark'], details)
     if result.get('varlen'):
         print('Packed ' + execution.describe(result['varlen']))
     print_other_options(result)

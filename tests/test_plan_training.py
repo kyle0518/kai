@@ -425,8 +425,12 @@ class PlanTests(unittest.TestCase):
         def result(rate):
             return dict(status='passed', tokens_per_second=rate)
 
-        doc, calls = run([dict(status='failed', error='NCCL failed'), result(220), result(300), result(250)])
-        self.assertEqual([x.kwargs['payload']['mode'] for x in calls], ['ddp', 'fsdp2', 'split', 'split'])
+        # A failed collective gives a viable serial MP family its first
+        # turn before more collective layouts. Preserve the same per-layout
+        # simulated rates: serial 300, FSDP2 220, pipeline 250.
+        doc, calls = run([dict(status='failed', error='NCCL failed'), result(300), result(220), result(250)])
+        self.assertEqual([(x.kwargs['payload']['mode'], x.kwargs['payload']['mp_pipeline']) for x in calls],
+                         [('ddp', False), ('split', False), ('fsdp2', False), ('split', True)])
         self.assertEqual(doc['parallelism'], 'mp')
         self.assertEqual(doc['layout_options'][0]['status'], 'trial_failed')
         self.assertIn('--parallelism mp', doc['recommended_usage'])

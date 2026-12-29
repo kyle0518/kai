@@ -91,9 +91,8 @@ def parser_for_plan():
                         help='exact output path, must not exist; omit for first free runs/<stage>-01, -02, etc.')
     parser.add_argument('--no-benchmark', action='store_true',
                         help='use VRAM estimates only; skip synthetic training trials')
-    from .budget import DEFAULT_SECONDS
-    parser.add_argument('--budget-seconds', type=parse_positive_int, default=DEFAULT_SECONDS, metavar='SECONDS',
-                        help=f'total trial budget including worker startup, warm-up and rechecks (default: {DEFAULT_SECONDS}s)')
+    parser.add_argument('--budget-seconds', type=parse_positive_int, metavar='SECONDS',
+                        help='optional total trial budget including worker startup, warm-up and rechecks (default: no total limit)')
     from ..plan_benchmark import STARTUP_TIMEOUT, TIMEOUT
     parser.add_argument('--benchmark-startup-timeout', type=int, default=STARTUP_TIMEOUT, metavar='SECONDS',
                         help=f'per-layout setup and warm-up limit (default: {STARTUP_TIMEOUT}s)')

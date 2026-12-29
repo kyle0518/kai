@@ -165,12 +165,12 @@ class Finalist:
             label += f" | {settings['attention_backend']} | {settings['fused_ops']}"
 
         def show(message, *, count=None):
-            progress.update(f'{label} | {clock.remaining:.0f}s left | {message}', count=count)
+            progress.update(f'{label} | {clock.remaining_label()} | {message}', count=count)
 
         callback = show if progress and progress.enabled else None
         if callback:
             show('Starting matched trial')
-        trial = dict(self.payload, **settings, end_by=min(deadline, clock.deadline))
+        trial = dict(self.payload, **settings, end_by=clock.worker_deadline(deadline))
         if 'prefetch_depth' not in self.payload:
             trial.pop('prefetch_depth', None)
         recipe = trial.pop('float8_recipe')
@@ -218,7 +218,8 @@ class Finalist:
             self.report['reason'] = 'fresh eager control unavailable'
             # A budget cutoff adds no evidence. A real failure invalidates
             # an earlier pass, including any cached timing.
-            if repeat['status'] != 'timeout' or not repeat.get('budget_exhausted', not clock.remaining):
+            exhausted = clock.limited and repeat.get('budget_exhausted', not clock.remaining)
+            if repeat['status'] != 'timeout' or not exhausted:
                 self.row.update(status=repeat['status'], error=repeat.get('error', repeat['status']))
             return
         self.control = repeat

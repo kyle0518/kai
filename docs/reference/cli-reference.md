@@ -112,7 +112,7 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--gradient-accumulation N` | Depends on layout | Pin microbatches per rank. Global batches can differ between layouts. Mutually exclusive with `--global-batch-size`. |
 | `--warmup` | Off | Pass automatic LR warmup to the recommended train command. Does not change benchmark warmup. |
 | `--seed N` | `42` | Match the training shuffle when estimating a capped, partial epoch. |
-| `--budget-seconds N` | `600` | Total worker seconds including startup, warmup, retries, rechecks and compilation. |
+| `--budget-seconds N` | no total limit | Optional total worker seconds including startup, warmup, retries, rechecks and compilation. Independent per-worker timeouts remain. |
 | `--fsdp-policy` | Automatic | With `--parallelism fsdp2`, pin `full`, `keep`, `accumulate` or `keep-accumulate`. |
 | `--no-benchmark` | Off | Estimate VRAM and skip all synthetic trials. |
 | `--details` | Off | Show memory estimates, candidate layouts, and trial diagnostics. |

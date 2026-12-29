@@ -141,6 +141,8 @@ class CompleteOptimizations(unittest.TestCase):
         self.assertIn('--async-checkpoint-mib',doc['recommended_usage'])
         self.assertEqual(doc['tokens_per_second'],100)
         self.assertEqual(len([p for p in calls if p.get('checkpoint_trial')]),2)
+        self.assertTrue(all(p['end_by'] is None for p in calls))
+        self.assertIsNone(doc['benchmark']['budget_seconds'])
 
     def test_auto_tf32_measures_off_and_pins_winner(self):
         doc,calls = self.run_plan(lambda p: 170 if not p['tf32'] else 100,

@@ -85,7 +85,7 @@ def compare(args, finalist, layout, clock, progress):
                     break
                 path = str(Path(folder) / ('async.pt' if limit else 'sync.pt'))
                 settings = finalist.best_settings()
-                payload = dict(finalist.payload, **settings, end_by=clock.deadline, samples=2,
+                payload = dict(finalist.payload, **settings, end_by=clock.worker_deadline(), samples=2,
                                checkpoint_trial=dict(path=path, mib=limit))
                 recipe = payload.pop('float8_recipe', 'off')
                 if recipe != 'off':

@@ -13,6 +13,32 @@ def _optional(layout, seen):
             and not layout.batches.budget and layout.batches.size > 1)
 
 
+def prioritize_unproven(pending, profiles, reports):
+    """After failure, give an untried viable layout family a turn first.
+
+    A failed DDP (or CP) worker must not strand serial MP/FSDP behind
+    several expensive retries of the same collective strategy. This changes
+    only order, not candidate admission, matching, or measured ranking.
+    """
+    if not reports or any(r['status'] == 'passed' for r in reports):
+        return
+
+    def family(p):
+        return p.mode, p.mp_pipeline, getattr(p, 'fsdp_cpu_offload', False)
+
+    seen = {family(p) for p in profiles}
+    priority = {('ddp', False): 0, ('single', False): 1, ('split', False): 2,
+                ('fsdp2', False): 3, ('split', True): 4,
+                ('cp', False): 5, ('cp-fsdp2', False): 6}
+    candidate = min((i for i, p in enumerate(pending) if family(p) not in seen),
+                    key=lambda i: (pending[i].probe_only, priority[family(pending[i])[:2]],
+                                   family(pending[i])[2], i), default=None)
+    if candidate is not None and candidate:
+        layout = pending[candidate]
+        del pending[candidate]
+        pending.appendleft(layout)
+
+
 def prioritize_retries(pending, profiles, reports):
     """Do not strand a parallel strategy's memory retry behind optional controls."""
     seen = {batch_search.placement(p) for p in profiles}
@@ -64,7 +90,8 @@ def _seconds(pair, count, samples):
 
 def reserve_for_finalists(args, profiles, reports, pending, prepared, clock):
     """Bound optional screening by the time needed for both full trials."""
-    if (getattr(args, 'stage', None) != 'cpt' or getattr(args, 'parallelism', None)
+    if (not getattr(clock, 'limited', True)
+            or getattr(args, 'stage', None) != 'cpt' or getattr(args, 'parallelism', None)
             or getattr(args, 'compare_fused', False) or getattr(args, 'compare_streamed', False)
             or len(reports) < 2 or not clock.typical):
         return
@@ -108,7 +135,7 @@ class FullUpdate:
         count = _target(contenders)
         if not count:
             return
-        report = comparison['full_update'] = dict(examples=count, status='skipped', available_seconds=clock.remaining)
+        report = comparison['full_update'] = dict(examples=count, status='skipped', available_seconds=clock.remaining_seconds)
         if prepared and len(prepared[0]) < count:
             report['reason'] = 'too few training rows'
             return
