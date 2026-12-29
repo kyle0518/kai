@@ -146,6 +146,12 @@ def print_search(benchmark, details):
     if search := benchmark.get('search'):
         if search.get('policy') == 'quick':
             print('Quick search | measured recommendation; untested alternatives remain (use --search thorough to explore more)')
+        if quick := search.get('quick'):
+            start, full = quick.get('initial_examples'),quick.get('available_examples')
+            if start is not None and full is not None and start<full:
+                print(f'  Quick matched workload | {start}/{full} available examples per update initially; larger updates deferred unless needed for rescue')
+            for reason,count in quick.get('capacity_deferred',{}).items():
+                print(f'  Optional capacity held | {count} | {reason}')
         print(f"Search | {search['estimated']} estimated | {search['eligible']} eligible for trials | "
               f"{search['shortlisted']} shortlisted for staged search (not all launched) | {search['rescued']} fallback | "
               f"{search['completed']}/{search['measured']} measured recipe trials passed")
@@ -220,6 +226,8 @@ def print_search(benchmark, details):
             print(f"  Full update {full['status']} | {reason} | speed projected from shorter trials")
     if reason := benchmark.get('recheck'):
         print('  Eager recheck | ' + reason.replace('_', ' '))
+        if reason=='selected_recipe_verified':
+            print('  Quick search verifies the provisional winner; other completed controls need not repeat.')
     if checkpoint := benchmark.get('checkpoint_trial'):
         if checkpoint['status'] == 'measured':
             print(f"  Periodic checkpoint | measured save + updates | staging {checkpoint['selected_mib']} MiB")

@@ -14,11 +14,12 @@ from training.planning.shortlist import Shortlist
 from .test_plan_training import card
 
 
-def t4_plan(tmp_path, monkeypatch, kai=False, fail=False, search='thorough'):
+def t4_plan(tmp_path, monkeypatch, kai=False, fail=False, search='thorough', *, lengths=None, override=None, synthetic=False):
     cards = [plan_training.GPU(i, 'Tesla T4', int(14.46*GIB), int(14.56*GIB),
                                False, True, False, 40, ()) for i in range(2)]
-    (tmp_path / 'train.jsonl').touch()
-    lengths = [1023,900,512,260,1022,140,850,670]*40
+    if not synthetic:
+        (tmp_path / 'train.jsonl').touch()
+    lengths = lengths or [1023,900,512,260,1022,140,850,670]*40
     targets = plan_eta.Targets(len(lengths), sum(lengths), lengths.__getitem__)
     monkeypatch.setattr(plan_training, 'detect', lambda _: (cards, 2, True, []))
     monkeypatch.setattr(plan_eta, 'prepared_targets', lambda *_: nullcontext(targets))
@@ -38,13 +39,14 @@ def t4_plan(tmp_path, monkeypatch, kai=False, fail=False, search='thorough'):
         rate *= 1 + .055*min(5, payload['batch_size']-1)
         spec = payload['workload']
         peaks = [max(0, min(p.estimated, gpu.free-p.margin)) for p, gpu in zip(layout.peaks, layout.cards)]
-        return dict(status='passed', tokens_per_second=rate, measured_peak_bytes=peaks, startup_peak_bytes=peaks,
+        row = dict(status='passed', tokens_per_second=rate, measured_peak_bytes=peaks, startup_peak_bytes=peaks,
                     activation_offload_exercised=True, offloaded_bytes=128 << 20,
                     activation_offload_timed=dict(moved_bytes=128 << 20), gdn_dispatch=['torch'], cache='off',
                     effective_tokens=spec['effective_tokens'], supervised_tokens=spec['supervised_tokens'],
                     step_seconds=[spec['supervised_tokens']/rate]*payload.get('samples',2),
                     warmup_seconds=1., setup_seconds=1.,
                     effective_tokens_per_second=rate*spec['effective_tokens']/spec['supervised_tokens'])
+        return override(layout,payload,row) if override else row
 
     monkeypatch.setattr(plan_benchmark, 'worker_command', worker)
     doc = cli.main(['plan','cpt','--data',str(tmp_path),'--model','Qwen/Qwen3.5-0.8B',

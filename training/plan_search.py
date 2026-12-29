@@ -234,7 +234,7 @@ def score(row):
     return row.get('amortized_tokens_per_second', row['tokens_per_second'])
 
 
-def select_trial(profiles, reports):
+def select_trial(profiles, reports, *, quick=False):
     """Rank completed measurements. Never substitute a placement preference for a timing."""
     passing = []
     for layout, row in zip(profiles, reports, strict=True):
@@ -243,6 +243,13 @@ def select_trial(profiles, reports):
             passing.append((layout, row))
     if not passing:
         return None, 'failed'
+    if quick:
+        from .planning.quick_search import best, near_tie
+        winner, selected = best(passing)
+        decision = ('only_completed' if len(passing)==1 else
+                    'near_tie' if any(row is not selected and near_tie(row,selected) for _,row in passing) else 'faster')
+        selected['selected'] = True
+        return winner, decision
     passing.sort(key=lambda pair: -score(pair[1]))
     winner, selected = passing[0]
     threshold = .95 * score(selected)

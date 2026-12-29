@@ -10,7 +10,7 @@ from .test_plan_autotune import plan
 from .test_plan_hierarchy import t4_plan
 
 
-@pytest.mark.parametrize('kai,old_workers', [(False,43),(True,36)])
+@pytest.mark.parametrize('kai,old_workers', [(False,8),(True,9)])
 def test_default_quick_t4_real_meta_model_and_large_capacity(tmp_path,monkeypatch,capsys,kai,old_workers):
     doc,calls=t4_plan(tmp_path,monkeypatch,kai,search=None)  # No --search flag: user default.
     capsys.readouterr()
@@ -26,11 +26,16 @@ def test_default_quick_t4_real_meta_model_and_large_capacity(tmp_path,monkeypatc
     assert b['budget_seconds'] is None and not b['budget_limited']
     assert all(p['end_by'] is None for _,p in calls)
     assert len(b['recheck_order'])<=2
-    # The initial small-batch race must not exclude a much larger competing
-    # FSDP or MP capacity. Both boundary recipes in this fixture matter.
+    # A short common update now bounds every worker. The competitive
+    # family still exercises a genuine larger batch, not an oversized
+    # allocation boundary. The untested larger sizes remain in thorough.
     fixed=[r for r in b['runs'] if r['screening_round']=='capacity']
-    assert {r['mode'] for r in fixed}==({'split','fsdp2'} if kai else {'split','ddp'})
-    assert doc['batch_size']==(4 if kai else 8) and doc['recommendation']==('fsdp2' if kai else 'split')
+    assert ('fsdp2' if kai else 'split') in {r['mode'] for r in fixed}
+    assert doc['batch_size']==2 and doc['recommendation']==('fsdp2' if kai else 'split')
+    assert len(calls)<old_workers and b['sample']['examples']==4 and b['sample_limited']
+    assert all(p['workload']['examples']==4 for _,p in calls)
+    assert max(p['batch_size'] for _,p in calls)<=4
+    assert b['recheck']=='selected_recipe_verified'
     assert doc['parameters']==(813585767 if kai else 752393024)
     assert doc['optimizer']=='mix' and doc['max_length']==1024
     assert b['search']['hierarchy']['deferred']>0
@@ -153,3 +158,109 @@ def test_quick_all_failed_reports_no_recommendation_without_time_cap(tmp_path,mo
     assert b['workers_launched']==len(calls)
     with capsys.disabled():
         print('quick all failed:',len(calls),'actual launches, phases',b['workers_by_phase'])
+
+
+def report_witness(tmp_path,monkeypatch):
+    """Recreate the reported T4 failure/tie pattern; no physical CUDA."""
+    from training.planning import budget,trials,tournament,compile_trials
+    from training.plan_memory import GIB
+    now=[100.]
+    for module in (budget,trials,tournament,compile_trials):
+        monkeypatch.setattr(module,'perf_counter',lambda:now[0])
+
+    def simulated(layout,payload,row):
+        size=payload['batch_size']
+        kind=payload['linear_ce']['backend']
+        # The estimator in this offline fixture admits smaller boundaries
+        # than Kyle's measured device (8/4 rather than 16/8). Both
+        # still recreate the observed excessive capacity warm-up failure.
+        if ((layout.mode=='split' and size>=8) or (layout.mode=='fsdp2' and size>=4)):
+            now[0]+=300
+            return dict(status='timeout',timeout_phase='warmup',budget_exhausted=False)
+        rate={'fsdp2':398.,'split':298.5,'single':200.,'ddp':380.,
+              'cp':280.,'cp-fsdp2':270.}[layout.mode]
+        if layout.mode=='fsdp2' and kind=='fused':
+            rate=399.
+        peak=(10.66 if layout.mode=='fsdp2' and kind=='fused' else
+              9.76 if layout.mode=='fsdp2' else 10.50)
+        # Fixed cold-process cost plus actual requested optimizer-update
+        # work. This is a scheduling simulation, never a GPU time forecast.
+        spec=payload['workload']; duration=spec['supervised_tokens']/rate
+        samples=payload.get('samples',2)
+        now[0]+=85+(samples+1)*duration
+        return dict(row,tokens_per_second=rate,effective_tokens_per_second=spec['effective_tokens']/duration,
+                    step_seconds=[duration]*samples,warmup_seconds=duration,setup_seconds=85.,
+                    measured_peak_bytes=[int(peak*GIB)]*len(layout.cards),
+                    startup_peak_bytes=[int(peak*GIB)]*len(layout.cards))
+
+    return t4_plan(tmp_path,monkeypatch,True,search=None,lengths=[1023]*320,override=simulated,synthetic=True)
+
+
+def test_quick_real_report_pattern_avoids_capacity_timeouts_and_rechecks_only_safest(tmp_path,monkeypatch,capsys):
+    doc,calls=report_witness(tmp_path,monkeypatch)
+    capsys.readouterr()
+    b=doc['benchmark']
+    work=sum(p['workload']['supervised_tokens']*(p.get('samples',2)+1) for _,p in calls)
+    with capsys.disabled():
+        print('report-shaped simulation:',len(calls),'launches;',b['elapsed_seconds'],
+              'simulated seconds;',work,'requested supervised token-updates;',
+              b['workers_by_phase'],'sample',b['sample'],
+              'first pair',b['first_matched_comparison']['elapsed_seconds'])
+    assert doc['recommendation']=='fsdp2' and doc['linear_ce']['backend']=='chunked'
+    assert b['workers_launched']==len(calls)<=7 and b['workers_by_phase']['matched rechecks']==1
+    assert b['workers_by_phase'].get('runtime tuning',0)<=1
+    assert all(p['workload']['examples']==4 and p['batch_size']<=4 for _,p in calls)
+    assert not any(r['status']=='timeout' for r in b['runs'])
+    assert b['search']['quick']['capacity_deferred'].get('family substantially slower',0)>=1
+    assert b['first_matched_comparison']['worker']==2 and b['sample_limited']
+    assert b['recheck']=='selected_recipe_verified' and not b.get('winner_unrechecked')
+    assert next(r for r in b['runs'] if r.get('selected'))['quick_verified']
+    json.dumps(doc,allow_nan=False)
+
+
+def test_quick_uncertain_398_vs_399_chooses_measured_safer_recipe():
+    from dataclasses import replace
+    from training import plan_search
+    from training.plan_memory import GIB,Peak
+    from training.planning.layouts import Layout
+    from .test_plan_training import card
+    a,b=card(0,14.46),card(1,14.46)
+    # Base has ample forecast clearance; the nominal 0.25% winner
+    # has only 0.13 GiB after its forecast safety margin.
+    base=Layout('fsdp2',(a,b),(Peak(5*GIB,10*GIB,2*GIB),)*2,
+                linear_ce=dict(backend='chunked',chunk_size=512))
+    challenger=replace(base,peaks=(Peak(5*GIB,int(12.33*GIB),2*GIB),)*2,linear_ce=dict(backend='fused'))
+    def observed(rate,peak,verified):
+        return dict(status='passed',tokens_per_second=rate,step_seconds=[1000/rate]*2,
+                    effective_tokens=1000,supervised_tokens=1000,measured_peak_bytes=[int(peak*GIB)]*2,
+                    startup_peak_bytes=[int(peak*GIB)]*2,cache='off',quick_verified=verified)
+    rows=[observed(398.,9.76,True),observed(399.,10.66,False)]
+    win,decision=plan_search.select_trial([base,challenger],rows,quick=True)
+    assert win==base and decision=='near_tie' and rows[0]['selected']
+    # Thorough ranking remains the original throughput-based ranking.
+    assert plan_search.select_trial([base,challenger],rows)[0]==challenger
+    rows[1]=observed(500.,10.66,False)
+    assert plan_search.select_trial([base,challenger],rows,quick=True)[0]==challenger
+
+
+def test_quick_short_sample_does_not_discard_untried_larger_strategy():
+    from types import SimpleNamespace as NS
+    from training.plan_memory import GIB,Peak
+    from training.planning import quick_search
+    from training.planning.layouts import Layout
+    from training.planning.shortlist import Shortlist
+    from .test_plan_training import card
+    a,b=card(0,24),card(1,24)
+    peaks=(Peak(8*GIB,10*GIB,GIB),)
+    one=Layout('single',(a,),peaks,batches=batch_search.Batches(1),linear_ce=dict(backend='standard'))
+    larger=Layout('fsdp2',(a,b),peaks*2,batches=batch_search.Batches(4),linear_ce=dict(backend='chunked',chunk_size=128))
+    args=NS(stage='cpt',goal='throughput',search='quick',max_length=1024,_global_units=16)
+    full=([1024]*16,[1023]*16); short=quick_search.initial_sample(args,full,2,[one,larger])
+    assert len(short[0])==4
+    shortlist=Shortlist([one,larger],{},full,args)
+    state=quick_search.QuickSearch(shortlist,short,args,full_sample=full)
+    p,phase,_=state.next([],[])
+    assert p==one and phase=='initial'
+    shortlist.attempted.add(id(p))
+    p,phase,_=state.next([one],[dict(status='oom')])
+    assert p==larger and phase=='rescue' and state.sample==full

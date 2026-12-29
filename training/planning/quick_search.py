@@ -5,11 +5,13 @@ worker. Estimates set the order and the information value of experiments,
 not the measured ranking or a claim of an exhaustive optimum.
 """
 from collections import Counter
-from math import log2
+from math import log2, lcm
+from statistics import median
 
 from ..activations import offload_enabled, split_policy
 from . import batch_search as batches
-from .dominance import clear
+from .dominance import clear, measured_clear
+from .timing import memory_headroom
 
 
 def enabled(args):
@@ -38,6 +40,71 @@ def _rescue_arm(p):
             p.cuts, p.fsdp_policy, p.fsdp_prefetch_depth, _static_path(p), grouping)
 
 
+def initial_sample(args, full, units, profiles):
+    """Use a complete, common *short* update, not the largest candidate's update.
+
+    The 4096-position target controls experimental work, not elapsed time.
+    Respect ranks, pipeline fill, legal batch divisors and explicit user pins.
+    The full sample remains available if no short-update recipe works.
+    """
+    if (not full or not units or getattr(args, 'global_batch_size', None)
+            or getattr(args, 'token_budget', None) or getattr(args, '_fixed_batch', False)
+            or getattr(args, 'gradient_accumulation', None)):
+        return full
+    multiple = lcm(*(p.replicas for p in profiles))
+    mean = sum(full[0])/len(full[0])-1
+    goal = max(units, multiple, int(4096 / max(1,mean)))
+    count = max((n for n in batches.batch_sizes(getattr(args, '_global_units', len(full[0])), len(full[0]))
+                 if n % multiple == 0 and n <= goal), default=len(full[0]))
+    if count>=len(full[0]):
+        return full
+    rows = batches.sample(full,count,getattr(args,'seed',42))
+    # Include the longest shape available in the matched pool so a short
+    # sample does not accidentally avoid the difficult length boundary.
+    longest = max(zip(*full))
+    if longest not in zip(*rows):
+        pairs = list(zip(*rows))
+        pairs[max(range(len(pairs)),key=pairs.__getitem__)] = longest
+        rows = tuple(zip(*pairs))
+    return rows
+
+
+def jitter(row):
+    values = row.get('step_seconds') or ()
+    if len(values) < 2 or min(values) <= 0:
+        return None
+    center = median(values)
+    return median(abs(v-center) for v in values)/center
+
+
+def near_tie(a,b):
+    """Treat unresolved speed differences as ties, not proof of dominance."""
+    from ..plan_search import score
+    noise = max(jitter(a) or 0., jitter(b) or 0.)
+    return min(score(a),score(b)) >= max(score(a),score(b)) * (1-min(.50,max(.05,2*noise)))
+
+
+def _safe_key(item):
+    p,r = item
+    # Fresh live evidence, extra clearance on every rank, then measured
+    # clearance. The estimate is a final safety tiebreak, not a speed rank.
+    # Small noise in allocator peaks is not a reason to drop a confirmed run.
+    room = memory_headroom(p,r)
+    return (r.get('cache') != 'hit', measured_clear(p,r),
+            room // (256 << 20), bool(r.get('quick_verified')),
+            p.spare if room>=0 else 0, room, r['tokens_per_second'])
+
+
+def best(items):
+    from ..plan_search import score
+    items = list(items)
+    if not items:
+        return None
+    fastest = max(items, key=lambda x:score(x[1]))
+    comparable = [x for x in items if near_tie(x[1],fastest[1])]
+    return max(comparable,key=_safe_key)
+
+
 class QuickSearch:
     """Progressively admit only useful representatives.
 
@@ -48,10 +115,12 @@ class QuickSearch:
     one independent recipe refinement. Explicit
     CE comparison flags can admit additional measured arms.
     """
-    def __init__(self, shortlist, sample, args):
+    def __init__(self, shortlist, sample, args, *, full_sample=None):
         self.shortlist, self.sample, self.args = shortlist, sample, args
-        self.pool = {id(p): p for p in shortlist.shortlisted
-                     if batches.sample_fits(p, sample)}
+        self.full_sample = full_sample or sample
+        self.initial_examples = len(sample[0]) if sample else None
+        self.pool = {id(p): p for p in shortlist.shortlisted}
+        self.capacity_deferred = Counter()
         self.offered = {}
         self.planned = {}
         self.rivals = 0
@@ -65,8 +134,7 @@ class QuickSearch:
 
     def offer(self, candidates):
         for p in candidates:
-            if batches.sample_fits(p, self.sample):
-                self.offered[id(p)] = p
+            self.offered[id(p)] = p
 
     def effort(self, p):
         """Dimensionless optimistic work heuristic, never estimated tok/s."""
@@ -90,6 +158,7 @@ class QuickSearch:
         all_candidates = {**self.pool, **self.offered}
         return [p for key,p in all_candidates.items()
                 if key not in self.shortlist.attempted and key not in self.planned
+                and batches.sample_fits(p,self.sample)
                 and not self.shortlist.retry_redundant(p)]
 
     def representative(self, group):
@@ -114,7 +183,7 @@ class QuickSearch:
         # choosing batch one merely for zero padding. A filled larger
         # microbatch exercises real capacity/launch efficiency immediately.
         larger = [p for p in options if batches._fixed(p) and clear(p,p.peaks)
-                  and not p.probe_only and batches._size(p)>batches._size(base)
+                  and not p.probe_only and batches._size(base)<batches._size(p)<=2*batches._size(base)
                   and offload_enabled(p.activation_checkpointing)==offload_enabled(base.activation_checkpointing)
                   and _active_storage(p)<=_active_storage(base)
                   and self.effort(p)<=1.15*self.effort(base)]
@@ -142,7 +211,7 @@ class QuickSearch:
                     and len(p.cards)>=len(lead.cards) and lead.mode!='ddp']
         if replicas:
             return replicas
-        tokens = (sum(self.sample[0]) if self.sample else
+        tokens = (sum(self.full_sample[0]) if self.full_sample else
                   (getattr(self.args,'max_length',None) or 2048) *
                   (getattr(self.args,'gradient_accumulation',None) or 2*lead.replicas))
         small = (getattr(self.args,'global_batch_size',None) or 100) <= 2*len(lead.cards)
@@ -163,34 +232,71 @@ class QuickSearch:
                 or (p.float8_recipes and not lead.float8_recipes)]
 
     def _capacity(self,candidates,passing):
-        if len(self.capacity_checked)>=2:
-            return None
         frontiers = []
-        # One actual larger-batch witness on each of the two measured
-        # strategies. Do not infer that the short race decided capacity.
+        leader,lead_row = best(passing)
         for key,group in batches._families(candidates).items():
             if key in self.capacity_checked:
                 continue
-            family_pass = [p for p,_ in passing if batches.strategy(p)==key and batches._fixed(p)]
+            family_pass = [(p,r) for p,r in passing if batches.strategy(p)==key and batches._fixed(p)]
             if not family_pass:
                 continue
-            best_size = max(map(batches._size,family_pass))
-            larger = [p for p in group if batches._fixed(p) and batches._size(p)>best_size]
+            control,row = best(family_pass)
+            size = max(batches._size(p) for p,_ in family_pass)
+            larger = [p for p in group if batches._fixed(p) and batches._size(p)>size]
             if not larger:
                 continue
-            maximum = max(map(batches._size,larger))
-            boundary = [p for p in larger if batches._size(p)==maximum]
-            frontiers.append((self.representative(boundary),maximum/best_size))
+            # A losing serial layout needs a material launch-efficiency
+            # opportunity to justify another cold worker. Pipeline fill
+            # and independent FP8 capability remain real tradeoffs.
+            floor = .75 if control.mp_pipeline else .85
+            if (row['tokens_per_second'] < floor*lead_row['tokens_per_second']
+                    and not (control.float8_recipes and not leader.float8_recipes)):
+                self.capacity_checked.add(key)
+                self.capacity_deferred['family substantially slower'] += 1
+                continue
+            # Advance one legal batch step, at most doubling when such a
+            # divisor exists. A largest-fitting allocation estimate alone
+            # says nothing about warmup duration or useful throughput.
+            nearby = [p for p in larger if batches._size(p)<=2*size]
+            target = (max(map(batches._size,nearby)) if nearby else min(map(batches._size,larger)))
+            boundary = [p for p in larger if batches._size(p)==target]
+            safe = [p for p in boundary if clear(p,p.peaks) and not p.probe_only]
+            if not safe and not measured_clear(control,row):
+                self.capacity_checked.add(key)
+                self.capacity_deferred['insufficient extra headroom for optional capacity'] += 1
+                continue
+            p = self.representative(safe or boundary)
+            # If no nearby divisor exists for a user-pinned global workload,
+            # testing the next legal one is intentional. Automatic plans
+            # defer distant jumps (and retain them for thorough/rescue).
+            if target>2*size and not getattr(self.args,'global_batch_size',None):
+                self.capacity_checked.add(key)
+                self.capacity_deferred['distant batch jump'] += 1
+                continue
+            if self.sample and row.get('step_seconds'):
+                from .. import plan_benchmark
+                from math import ceil
+                micro = ceil(len(self.sample[0])/(target*p.replicas))
+                watchdog = (getattr(self.args,'benchmark_timeout',None)
+                            or plan_benchmark.TIMEOUT*max(1.,micro/plan_benchmark.MICROBATCHES))
+                measured = sum(row['step_seconds'])
+                # Even granting a 2x gain to the optional challenger,
+                # the known matched work must plausibly fit its watchdog.
+                if measured/2>watchdog:
+                    self.capacity_checked.add(key)
+                    self.capacity_deferred['measured work exceeds optional trial allowance'] += 1
+                    continue
+            frontiers.append((p, row['tokens_per_second'], key))
         if frontiers:
-            p,_ = min(frontiers,key=lambda item:(item[0].probe_only,-item[1],self.order(item[0])))
-            self.capacity_checked.add(batches.strategy(p))
+            p,_,key = min(frontiers,key=lambda item:(-item[1],self.order(item[0])))
+            self.capacity_checked.add(key)
             return p
         return None
 
     def _refinement(self, candidates, passing, reports, profiles):
         # The highest measured throughput, not the estimate, owns the next
         # adjustment. Try one informative axis, then reconsider.
-        control = max(passing, key=lambda item:item[1]['tokens_per_second'])[0]
+        control,_ = best(passing)
         family = batches.strategy(control)
         options = [p for p in candidates if batches.strategy(p) == family
                    and batches._grouping_useful(p, self.sample, True)]
@@ -236,7 +342,8 @@ class QuickSearch:
             if cheaper:
                 axes.append(('storage',min(cheaper,key=self.order)))
         if 'ce' not in self.refined_axes:
-            alternate = [p for p in options if _backend(p) not in seen_backends]
+            alternate = [p for p in options if _backend(p) not in seen_backends and p.batches==control.batches
+                         and (clear(p,p.peaks) or p.spare>control.spare)]
             if alternate:
                 axes.append(('ce',min(alternate,key=lambda p:(p.batches!=control.batches,self.order(p)))))
         if 'packing' not in self.refined_axes:
@@ -332,10 +439,13 @@ class QuickSearch:
             restored = self.shortlist.fallback(self.sample)
             if restored is not None:
                 return self.admit(restored,'rescue','no recipe has passed; held dominance backup')
+            if self.full_sample and self.sample is not self.full_sample:
+                self.sample = self.full_sample
+                return self.next(profiles,reports)
             return None
 
         self.had_pass = True
-        lead = max(passing,key=lambda item:item[1]['tokens_per_second'])[0]
+        lead,_ = best(passing)
         passed_families = {batches.strategy(p) for p,_ in passing}
         if len(passed_families)<2 and self.rivals<2:
             rivals = self._rivals(candidates,tried,lead,profiles,reports)
@@ -382,5 +492,8 @@ class QuickSearch:
         return dict(policy='quick', exhaustive=False,
                     reason=('safe measured recommendation; further candidate and runtime comparisons deferred'
                             if completed else 'no completed safe measured recommendation'),
-                    optional_recipe_refinements=self.refinements, capacity_witnesses=len(self.capacity_checked),
+                    optional_recipe_refinements=self.refinements,
+                    capacity_witnesses=len(self.shortlist.rounds.get('capacity',())),
+                    capacity_deferred=dict(self.capacity_deferred), initial_examples=self.initial_examples,
+                    available_examples=len(self.full_sample[0]) if self.full_sample else None,
                     rival_trials=self.rivals)

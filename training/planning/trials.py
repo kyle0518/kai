@@ -67,14 +67,21 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     shortlist = Shortlist(profiles, budget, matched, args) if goal == 'throughput' else None
     if shortlist:
         profiles = shortlist.shortlisted
-    from .quick_search import QuickSearch, enabled as quick_enabled
+    from .quick_search import QuickSearch, enabled as quick_enabled, initial_sample
     sample = batch_search.TrialSample(args, matched, trial_units)
     quick = None
     if shortlist and quick_enabled(args):
         # Use one shared matched workload from the start. Do not pay for a
         # pilot worker and immediately discard its timing/reinitialize it.
-        sample.rows, sample.pending = sample.full, False
-        quick = QuickSearch(shortlist, sample.rows,args)
+        sample.rows, sample.pending = initial_sample(args,sample.full,trial_units,profiles), False
+        quick = QuickSearch(shortlist, sample.rows,args,full_sample=sample.full)
+
+    def quick_next(profiles,reports):
+        choice = quick.next(profiles,reports)
+        if sample.rows is not quick.sample:
+            sample.rows = quick.sample
+            workloads.clear()
+        return choice
     calibration = gdn_fallback = None
     first_pass = first_comparison = None
     if quick:
@@ -82,7 +89,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
         # actual pass/failure evidence, never an entire pre-filled queue.
         shortlist.hierarchy_pending.update(id(p) for p in profiles)
         shortlist.deferred.update((id(p), 'held for quick representative or evidence-based rescue') for p in profiles)
-        choice = quick.next([], [])
+        choice = quick_next([], [])
         first, later = ([choice[0]] if choice else []), []
     elif shortlist:
         first, later = batch_search.screen(sorted(profiles, key=lambda p: p.probe_only))
@@ -339,7 +346,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                 else:
                     pending.extendleft(reversed(restored))
             if quick and not pending and (not recovery or not any(r['status']=='passed' for r in reports)):
-                choice = quick.next(profiles,reports)
+                choice = quick_next(profiles,reports)
                 if choice:
                     pending.append(choice[0])
                     if progress:
@@ -358,7 +365,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                     pending.append(fallback)
 
     screen()
-    winner, decision = plan_search.select_trial(profiles, reports)
+    winner, decision = plan_search.select_trial(profiles, reports, quick=bool(quick))
     selected_run = next((r for r in reports if r.get('selected')), None)
     measurement_timeout = max((r['measurement_timeout'] for r in reports), default=plan_benchmark.TIMEOUT)
     comparison = dict(runs=reports, warmup_steps=plan_benchmark.WARMUP, timed_steps=plan_benchmark.SAMPLES,
@@ -409,7 +416,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                     # completed control. Do not reopen a whole tournament
                     # merely to try an unneeded automatic optimization.
                     if not any(r['status']=='passed' and not r.get('screening_only') for r in reports):
-                        if choice := quick.next(profiles,reports):
+                        if choice := quick_next(profiles,reports):
                             recovered.append(choice[0])
                     return bool(recovered)
                 return bool(recovered)
@@ -441,7 +448,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                 # compare a short screen with a full update or retest every
                 # already completed variant just to recover one placement.
                 backup_profiles, backup_rows = profiles[first_backup:], reports[first_backup:]
-                backup_winner, _ = plan_search.select_trial(backup_profiles, backup_rows)
+                backup_winner, _ = plan_search.select_trial(backup_profiles, backup_rows, quick=bool(quick))
                 if backup_winner and next(r for r in backup_rows if r.get('selected')).get('step_seconds'):
                     reverse = dict(runs=backup_rows)
                     tournament.run(args, backup_profiles, reverse, recipes, clock, progress,
@@ -449,7 +456,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                     profiles[first_backup:] = backup_profiles
                     comparison['recovery_rounds'][-1]['tournament'] = {
                         k: v for k, v in reverse.items() if k != 'runs'}
-                winner, decision = plan_search.select_trial(profiles, reports)
+                winner, decision = plan_search.select_trial(profiles, reports, quick=bool(quick))
                 selected_run = next((r for r in reports if r.get('selected')), None)
                 if selected_run is not None and any(selected_run is r for r in backup_rows):
                     backup_report = comparison['recovery_rounds'][-1].get('tournament', {}).get('compilation')
@@ -459,7 +466,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                         comparison.pop('compilation', None)
                 break
             screen(recovery=True)
-            winner, decision = plan_search.select_trial(profiles, reports)
+            winner, decision = plan_search.select_trial(profiles, reports, quick=bool(quick))
             selected_run = next((r for r in reports if r.get('selected')), None)
             if not selected_run or not selected_run.get('step_seconds'):
                 break

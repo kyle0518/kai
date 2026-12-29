@@ -53,3 +53,17 @@ def enough_memory(layout, row):
         if max(max(floor, allocated) + margin, reserved) > available:
             return False
     return True
+
+
+def memory_headroom(layout,row):
+    """Minimum live clearance after the same safety gate used for a pass."""
+    if not enough_memory(layout,row):
+        return -1
+    answer = []
+    for i,(card,peak) in enumerate(zip(layout.cards,layout.peaks,strict=True)):
+        used = max(row[k][i] for k in ('measured_peak_bytes','startup_peak_bytes') if k in row)
+        reserved = max((row[k][i] for k in ('reserved_peak_bytes','startup_reserved_peak_bytes') if k in row),default=0)
+        available = min([card.free] + [row[k][i] for k in ('available_bytes','startup_available_bytes') if k in row])
+        margin = probe_margin(layout,peak.floor,used) if layout.probe_only else peak.margin
+        answer.append(available-max(used+margin,reserved))
+    return min(answer)

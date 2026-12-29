@@ -85,47 +85,137 @@ def _tune(pair, clock, progress):
 
 
 
-def _tune_quick(active, clock, progress):
-    """Tune the measured leader, plus one informative close-rival variant."""
-    if not active:
-        return
-    leader = active[0]
-    for i,p in enumerate(active):
-        proposals = p.quick_changes()
-        close = (i == 0 or (i == 1 and p.row['tokens_per_second'] >= .9*leader.row['tokens_per_second']
-                               and strategy(p.layout) != strategy(leader.layout)))
-        axes = ('saved activations','FSDP communication','gradient copies','FP8')
-        tested = []
-        start = clock.launched
-        for axis,change in proposals:
-            unique_fp8 = (i == 1 and axis == 'FP8' and not leader.float8
-                          and p.row['tokens_per_second'] >= .65*leader.row['tokens_per_second'])
-            if (not close and not unique_fp8) or (i and axis not in axes) or clock.launched-start >= (3 if i==0 else 1):
-                continue
-            before = clock.launched
-            p.attempt(dict(p.best_settings(),**change),clock,progress,clock.deadline)
+def _tune_quick(leader, clock, progress):
+    """One high-information experiment; expand only after a measured gain."""
+    proposals = leader.quick_changes()
+    tested = []
+    # After a real gain another independent mechanism can be worthwhile.
+    # A tie, fail, or timeout supplies no reason for an automatic sweep.
+    for axis,change in proposals:
+        before = clock.launched
+        previous = leader.best
+        leader.attempt(dict(leader.best_settings(),**change),clock,progress,clock.deadline)
+        if clock.launched == before:
+            continue
+        tested.append(axis)
+        if leader.best is previous or len(tested)>=2:
+            break
+    if leader.explicit_compile_auto:
+        for scope in leader.scopes:
+            before=clock.launched
+            leader.attempt(dict(leader.best_settings(),compile_mode=scope),clock,progress,clock.deadline)
             if clock.launched>before:
-                tested.append(axis)
-        # An explicit --compile auto asks to compare compiler scopes. The
-        # default quick plan does not spend minutes compiling unsolicited
-        # optional graphs; thorough mode retains that measurement.
-        if i==0 and p.explicit_compile_auto:
-            for scope in p.scopes:
-                before=clock.launched
-                p.attempt(dict(p.best_settings(),compile_mode=scope),clock,progress,clock.deadline)
-                if clock.launched>before:
-                    tested.append('compile '+scope)
-        deferred = [axis for axis,_ in proposals if axis not in tested]
-        deferred += ['compile '+scope for scope in p.scopes if 'compile '+scope not in tested]
-        if p.async_checkpoint:
-            deferred.append('periodic checkpoint staging')
-        p.report['quick_runtime'] = dict(tested=tested,deferred=deferred,
-                                         reason='quick search: optional unmeasured execution variants held for thorough search')
+                tested.append('compile '+scope)
+    deferred = [axis for axis,_ in proposals if axis not in tested]
+    deferred += ['compile '+scope for scope in leader.scopes if 'compile '+scope not in tested]
+    if leader.async_checkpoint:
+        deferred.append('periodic checkpoint staging')
+    leader.report['quick_runtime'] = dict(tested=tested,deferred=deferred,
+        reason='quick search: stop automatic refinement without a new stable gain; remaining variants held for thorough search')
+
+
+def _run_quick(args,profiles,comparison,recipes,clock,progress,reuse_snapshot,recover):
+    """Recheck the actual recommendation, not every distant rival.
+
+    All screening passes are real isolated timed updates. Only a live
+    recheck of a provisional winner (or its replacement) is required;
+    failures remove that evidence and reopen untouched rescue families.
+    """
+    from .quick_search import best
+    from .timing import enough_memory
+    rows = comparison['runs']
+    finalists = {}
+    attempted = set()
+    comparison['finalists'] = []
+    comparison['recheck_order'] = []
+
+    def finalist(i):
+        if i not in finalists:
+            p = Finalist(args,i,profiles[i],rows[i],recipes[id(profiles[i])],reuse_snapshot=reuse_snapshot)
+            # Maintain matched sample counts for an eager comparison.
+            p.payload['samples'] = len(rows[i]['step_seconds'])
+            finalists[i] = p
+            comparison['finalists'].append(p.report)
+        return finalists[i]
+
+    def select():
+        return plan_search.select_trial(profiles,rows,quick=True)
+
+    def repeat(i):
+        p = finalist(i)
+        attempted.add(i)
+        comparison['recheck_order'].append(i)
+        p.repeat(clock,progress,clock.deadline)
+        if p.control:
+            profiles[i] = p.commit()
+            if not enough_memory(profiles[i],rows[i]):
+                rows[i].update(status='insufficient_vram',error='Combined live peak and availability observations fail the safety margin')
+                p.control = None
+                p.report['reason'] = 'fresh eager control unavailable'
+            else:
+                rows[i]['quick_verified'] = True
+                p.report['quick_verified'] = True
+        return p
+
+    def verify_winner():
+        while True:
+            winner,decision = select()
+            if winner is None:
+                return None,decision,None
+            i = next(i for i,r in enumerate(rows) if r.get('selected'))
+            if i in attempted or not rows[i].get('step_seconds'):
+                return winner,decision,finalists.get(i)
+            p = repeat(i)
+            if not p.control and rows[i]['status']=='passed':
+                # Explicit total budget has run out; retain the real
+                # successful trial but label the result provisional.
+                return winner,decision,p
+
+    winner,decision,leader = verify_winner()
+    if recover and recover():
+        comparison['recheck'] = 'fallback_after_recheck'
+        return select()
+    comparison['recheck'] = ('selected_recipe_verified' if leader and leader.control else 'incomplete')
+    if leader and leader.control:
+        _tune_quick(leader,clock,progress)
+        if leader.best:
+            profiles[leader.index] = leader.commit()
+            rows[leader.index]['quick_verified'] = True
+        # A radically different accelerator capability can justify a
+        # separate experiment even when its eager layout is slower.
+        rival = best((p,r) for i,(p,r) in enumerate(zip(profiles,rows,strict=True))
+                     if i!=leader.index and r['status']=='passed' and not r.get('screening_only')
+                     and p.float8_recipes and not leader.float8 and r.get('step_seconds')
+                     and r['tokens_per_second']>=.65*leader.row['tokens_per_second'])
+        if rival:
+            layout,row = rival
+            i = next(i for i,r in enumerate(rows) if r is row)
+            challenger = finalist(i)
+            if i not in attempted:
+                challenger = repeat(i)
+            if challenger.control:
+                challenger.attempt(dict(challenger.best_settings(),float8_recipe=challenger.float8[0]),
+                                   clock,progress,clock.deadline)
+                if challenger.best:
+                    profiles[i] = challenger.commit()
+                    row['quick_verified'] = True
+        winner,decision,leader = verify_winner()
+    if leader:
+        comparison['compilation'] = leader.report
+    chosen = next((r for r in rows if r.get('selected')),None)
+    comparison['recheck'] = ('selected_recipe_verified' if chosen and chosen.get('quick_verified') else 'incomplete')
+    if winner and not next(r for r in rows if r.get('selected')).get('quick_verified'):
+        comparison['winner_unrechecked'] = True
+    if recover and recover():
+        comparison['recovery_after_tuning'] = True
+    return winner,decision
 
 
 def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot, prepared=None, *, recover=None, allow_full=True):
     from .quick_search import enabled
     quick = enabled(args)
+    if quick:
+        return _run_quick(args,profiles,comparison,recipes,clock,progress,reuse_snapshot,recover)
     rows = comparison['runs']
     indices = _shortlist(profiles, rows, args)
     pair = [Finalist(args, i, profiles[i], rows[i], recipes[id(profiles[i])], reuse_snapshot=reuse_snapshot)
@@ -174,10 +264,7 @@ def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot, pr
         comparison['recheck'] = 'fallback_after_recheck'
         return plan_search.select_trial(profiles, rows)
     active = sorted((p for p in pair if p.control), key=lambda p: -plan_search.score(p.row))
-    if quick:
-        _tune_quick(active, clock, progress)
-    else:
-        _tune(active, clock, progress)
+    _tune(active, clock, progress)
     for p in active:
         if p.best:
             profiles[p.index] = p.commit()
