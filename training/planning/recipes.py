@@ -81,11 +81,13 @@ def worker_payload(args, layout, budget, spec, *, microbatches, startup_timeout,
         payload['linear_ce'] = policy
     payload.update(model_options(args, budget))
     payload.update(workload=spec, revision=getattr(args, '_trial_revision', None),
-                   varlen_attention=getattr(args, 'varlen_attention', None),
+                   varlen_attention=(layout.required_varlen_attention or
+                                     getattr(args, 'varlen_attention', None)),
                    varlen_gdn=getattr(args, 'varlen_gdn', None),
                    gdn_kernels=getattr(args, 'gdn_kernels', 'auto'),
                    require_gdn_kernels=getattr(args, 'require_gdn_kernels', False),
                    attention_backend=layout.required_attention or getattr(args, 'attention_backend', 'auto'))
+    payload.update(dict(layout.memory_probe))
     if directory := getattr(args, 'benchmark_cache', None):
         payload.update(benchmark_cache=str(directory.expanduser().resolve()),
                        selected_gpus=list(indices), free_bytes=[gpu.free for gpu in layout.cards],

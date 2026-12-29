@@ -142,7 +142,7 @@ def print_scaling(benchmark):
 def print_search(benchmark, details):
     if not (search := benchmark.get('search')):
         return
-    print(f"Search | {search['estimated']} estimated | {search['eligible']} fit VRAM | "
+    print(f"Search | {search['estimated']} estimated | {search['eligible']} eligible for trials | "
           f"{search['shortlisted']} shortlisted | {search['rescued']} fallback | "
           f"{search['completed']}/{search['measured']} initial and batch trials passed")
     print(f"Trial workers | {benchmark['workers_launched']} launches in "

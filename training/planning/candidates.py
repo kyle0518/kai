@@ -90,88 +90,109 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                 if pipelined and (token_batching or mtp_depth or shape.ple_layers or shape.esc or shape.block_attnres):
                     continue
                 options = dict(batch_size=layout_batch_size, max_length=layout_max_length, mixed_precision=mixed,
-                               flash=flash and measure,
                                mp_pipeline=pipelined, mtp_depth=mtp_depth, linear_ce=budget.get('linear_ce'),
                                tiled_fused=measure and goal == 'throughput' and stage == 'cpt',
                                pipeline_window=(2 if shape.lastkv_chunk_size else
                                                 min(len(cards), accumulation or len(cards))),
-                               activation_checkpointing=activation_checkpointing,
                                activation_offload_mib=activation_offload_mib, **envelope)
-                cuts = ()
-                if mode == 'split':
-                    costs = profile.get('mp_costs')
-                    if costs is None or (len(cards) == 2 and not measure):
-                        cuts = (profile['cut'],)
-                    else:
-                        peak_for = (stage_estimator if stage_estimator_fn is None else stage_estimator_fn)(
-                            shape, mode=mode, **options)
+                packed = budget.get('packed_attention')
+                if packed and not shape.lastkv_chunk_size:
+                    # A packed row cannot attend across document boundaries.
+                    # Even segmented SDPA only materializes each segment's
+                    # attention; use a conservative sum-of-squares bound.
+                    options['attention_max_length'] = max_length
 
-                        def fits(i, start, end):
-                            return peak_for(i, start, end, costs.memory(start, end)).required <= cards[i].free
+                # Treat every locally plausible attention memory policy as a
+                # separate candidate *before* fit, including native varlen.
+                # Pin the actual worker path whenever taking memory credit.
+                available = (flash_rescue(mixed, tuple(g.index for g in cards))
+                             if flash_rescue and (measure and goal == 'throughput' or packed == 'native')
+                             and not shape.lastkv_chunk_size and 'full_attention' in shape.layer_types
+                             and mixed in ('bf16', 'fp16') else ())
+                if packed:
+                    attention_cases = [] if packed == 'native' else [(False, None, 'segmented')]
+                    if packed in ('auto', 'native') and available:
+                        attention_cases.append((bool(measure), None, 'native'))
+                else:
+                    attention_cases = [(bool(flash and measure), None, None)]
+                    if not flash:
+                        attention_cases.extend((True, name, None) for name in available)
 
-                        # A P2P path and SM count guide the shortlist. Timings decide.
-                        cuts = costs.partition(len(cards), fits=fits, speeds=[g.sms for g in cards])
-                        if cuts is None:
-                            cuts = costs.partition(len(cards))
-                        states = costs.layout(cuts)
                 sharding = (fsdp_policy or 'full') if mode == 'fsdp2' else 'full'
-
                 from ..fsdp2 import workspace_bytes
                 depth = (fsdp_prefetch_depth or 0) if mode == 'fsdp2' else 0
                 prefetch_slot = (workspace_bytes(shape, 1, mixed) if mode == 'fsdp2' and not cpu_offload and
                                  not shape.dual_cores and not shape.lastkv_chunk_size else 0)
 
-                def forecast(name):
-                    values = (estimate if forecast_memory is None else forecast_memory)(
-                        shape, states, mode=mode, cut=cuts, **dict(options, activation_checkpointing=name))
-                    if budget.get('float8'):
-                        from ..plan_memory import add_workspace
-                        scratch = float8_training.workspace_bytes(shape, layout_batch_size * layout_max_length)
-                        values = add_workspace(values, scratch)
-                    if depth:
-                        from ..plan_memory import add_workspace
-                        values = add_workspace(values, depth * prefetch_slot)
-                    if sharding == 'full':
-                        return values
-                    from ..plan_memory import fsdp_peaks
-                    return fsdp_peaks(values, sharding, budget['parameters'], mixed)
-
                 def safe(estimates):
                     return all(p.required <= g.free for p, g in zip(estimates, cards, strict=True))
 
-                peaks = forecast(activation_checkpointing)
-                policy, alternatives, required_attention = activation_checkpointing, (), None
-                if (not safe(peaks) and not flash and flash_rescue and measure and goal == 'throughput'
-                        and not shape.lastkv_chunk_size and mixed in ('bf16', 'fp16')):
-                    # Credit a linear attention workspace only for a pinned,
-                    # locally available implementation that must pass a live trial.
-                    choices = flash_rescue(mixed, tuple(g.index for g in cards))
-                    if choices:
-                        options['flash'] = True
-                        compact = forecast(activation_checkpointing)
-                        if safe(compact):
-                            peaks, required_attention = compact, choices[0]
-                        else:
-                            options['flash'] = False
-                if auto_activations:
-                    if safe(peaks) and goal == 'throughput':
-                        alternatives = tuple((name, trial) for name in ('off', 'mixer', 'alternate', 'mlp')
-                                             if safe(trial := forecast(name)))
-                    elif not safe(peaks) and mode != 'split':
-                        # Only give host memory credit when a live trial can prove it fits.
-                        host = forecast('offload')
-                        if safe(host):
-                            policy, peaks = 'offload', host
-                recipes = (budget.get('float8_recipes', ()) if mode in ('single', 'ddp')
-                           and mixed == 'bf16' and all(g.float8 for g in cards) else ())
-                fp8_workspace = (float8_training.workspace_bytes(shape, layout_batch_size * layout_max_length)
-                                 if recipes else 0)
-                yield Layout(mode, cards, peaks, mixed, enabled, pipelined, muon_compute_dtype,
-                             budget.get('linear_ce'), cuts=cuts, activation_checkpointing=policy,
-                             activation_options=alternatives, fsdp_policy=sharding,
-                             fsdp_prefetch_depth=depth, fsdp_prefetch_slot=prefetch_slot,
-                             required_attention=required_attention, float8_recipes=recipes, float8_workspace=fp8_workspace,
-                             fsdp_cpu_offload=cpu_offload)
+                # Repartition MP under *each* memory-saving combination,
+                # rather than fixing cuts from the unoptimized baseline.
+                for compact, required_attention, required_varlen in attention_cases:
+                    scores = {}
+
+                    def forecast(name):
+                        opts = dict(options, flash=compact, activation_checkpointing=name)
+                        cuts, local_states = (), states
+                        if mode == 'split':
+                            costs = profile.get('mp_costs')
+                            if costs is None or (len(cards) == 2 and not measure):
+                                cuts = (profile['cut'],)
+                            else:
+                                peak_for = (stage_estimator if stage_estimator_fn is None else stage_estimator_fn)(
+                                    shape, mode=mode, **opts)
+
+                                def fits(i, start, end):
+                                    return (peak_for(i, start, end, costs.memory(start, end)).required
+                                            <= cards[i].free)
+
+                                cuts = costs.partition(len(cards), fits=fits, speeds=[g.sms for g in cards])
+                                if cuts is None:
+                                    cuts = costs.partition(len(cards))
+                                local_states = costs.layout(cuts)
+                        values = (estimate if forecast_memory is None else forecast_memory)(
+                            shape, local_states, mode=mode, cut=cuts, **opts)
+                        if budget.get('float8'):
+                            from ..plan_memory import add_workspace
+                            values = add_workspace(values, float8_training.workspace_bytes(
+                                shape, layout_batch_size * layout_max_length))
+                        if depth:
+                            from ..plan_memory import add_workspace
+                            values = add_workspace(values, depth * prefetch_slot)
+                        if sharding != 'full':
+                            from ..plan_memory import fsdp_peaks
+                            values = fsdp_peaks(values, sharding, budget['parameters'], mixed)
+                        return cuts, values
+
+                    storage = [activation_checkpointing]
+                    if auto_activations:
+                        if goal == 'throughput':
+                            storage.extend(name for name in ('off', 'mixer', 'alternate', 'mlp') if name not in storage)
+                        if mode != 'split' and 'offload' not in storage:
+                            storage.append('offload')
+                    for name in storage:
+                        cuts, peaks = forecast(name)
+                        if safe(peaks) or name == activation_checkpointing:
+                            scores.setdefault(cuts, []).append((name, peaks))
+                    recipes = (budget.get('float8_recipes', ()) if mode in ('single', 'ddp')
+                               and mixed == 'bf16' and all(g.float8 for g in cards) else ())
+                    fp8_workspace = (float8_training.workspace_bytes(shape, layout_batch_size * layout_max_length)
+                                     if recipes else 0)
+                    for cuts, combinations in scores.items():
+                        # Keep a conservative base and every feasible storage
+                        # alternative for its exact cuts. If the baseline does
+                        # not fit, a joint Flash/native+offload can be the base.
+                        fitting = [(name, peak) for name, peak in combinations if safe(peak)]
+                        policy, peaks = (fitting or combinations)[0]
+                        alternatives = tuple((name, peak) for name, peak in fitting if name != policy)
+                        yield Layout(mode, cards, peaks, mixed, enabled, pipelined, muon_compute_dtype,
+                                     budget.get('linear_ce'), cuts=cuts, activation_checkpointing=policy,
+                                     activation_options=alternatives, fsdp_policy=sharding,
+                                     fsdp_prefetch_depth=depth, fsdp_prefetch_slot=prefetch_slot,
+                                     required_attention=required_attention, required_varlen_attention=required_varlen,
+                                     float8_recipes=recipes, float8_workspace=fp8_workspace,
+                                     fsdp_cpu_offload=cpu_offload)
 
     def usable(card):
         if budget.get('float8') and not card.float8:
@@ -195,7 +216,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             from kai_model.context_parallel import validate_config
             counts = (nproc,) if nproc else range(2, len(compatible) + 1)
             for count in counts:
-                if count > len(compatible) or (parallelism not in CONTEXT_MODES and max_length < 512 * count):
+                if count > len(compatible):
                     continue
                 try:
                     validate_config(budget.get('config', {}), count)
@@ -203,32 +224,15 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                     continue
                 yield from make('cp', compatible[:count])
                 yield from make('cp-fsdp2', compatible[:count])
-        if nccl and (goal == 'throughput' or parallelism == 'ddp') and len(compatible) >= (nproc or 2):
-            replicas = compatible[:nproc] if nproc is not None else compatible
-            for template in make('ddp', replicas):
-                enough = tuple(g for g in replicas if g.free >= template.peaks[0].required)
-                # An explicit world size is fixed even when one replica fails.
-                selected = replicas if nproc is not None else (enough if len(enough) >= 2 else replicas[:2])
-                units = budget.get('global_units')
-                if units and nproc is None:
-                    size = next((n for n in range(len(selected), 1, -1) if units % n == 0), None)
-                    if size is None:
-                        continue
-                    selected = selected[:size]
-                if selected == replicas:
-                    yield template
-                else:
-                    yield from (layout for layout in make('ddp', selected)
-                                if layout.mixed_precision == template.mixed_precision)
-                if units and nproc is None and len(selected) >= 4:
-                    # A slower link or straggler can make fewer replicas faster.
-                    # Only compare groups with exactly the same global work.
-                    width = 2
-                    while width < len(selected):
-                        if units % width == 0:
-                            yield from (layout for layout in make('ddp', selected[:width])
-                                        if layout.mixed_precision == template.mixed_precision)
-                        width *= 2
+        if nccl and (goal == 'throughput' or parallelism == 'ddp'):
+            # Keep every legal replica width, including currently infeasible
+            # ones. Narrower CE/Flash/offload may unlock additional devices.
+            # Capacity-first ordering maximizes feasible memory for each width.
+            counts = (nproc,) if nproc else range(2, len(compatible) + 1)
+            units = budget.get('global_units')
+            for width in counts:
+                if width <= len(compatible) and (not units or units % width == 0):
+                    yield from make('ddp', compatible[:width])
         if budget.get('split') and (not requested or requested[0] == 'split'):
             costs = budget.get('mp_costs')
             maximum = min(len(compatible), len(costs.boundaries) - 1 if costs else 2)

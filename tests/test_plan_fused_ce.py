@@ -58,7 +58,7 @@ def test_measured_fused_only_wins_when_usable(tmp_path, monkeypatch, failure):
 
     report, calls = plan(tmp_path, monkeypatch, speed, '--loss-backend', 'auto', '--batch-size', '1')
     inventory.assert_called_once_with()
-    assert {p['linear_ce']['backend'] for p in calls} == {'standard', 'fused'}
+    assert {p['linear_ce']['backend'] for p in calls} == {'standard', 'chunked', 'streamed', 'fused'}
     assert ('--loss-backend fused' in report['recommended_usage']) == (failure is None)
     assert all(row['status'] == (failure or 'passed') for row in report['benchmark']['runs']
                if row['linear_ce']['backend'] == 'fused')

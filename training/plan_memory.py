@@ -160,7 +160,8 @@ def liger_tile_rows(tokens, hidden, vocab):
 
 def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_pipeline=False,
                     mtp_depth=0, linear_ce=None, tiled_fused=False, padded_rows=None, pipeline_window=2,
-                    activation_checkpointing='full', activation_offload_mib=0, context_size=1, flash=False):
+                    activation_checkpointing='full', activation_offload_mib=0, context_size=1, flash=False,
+                    attention_max_length=None):
     """One allowance per position in the trainer's placement, in CUDA bytes."""
     # Bound both the padded input length and supervised positions by max_length.
     # CPT usually scores almost every token. SFT only gathers targets, but without
@@ -169,7 +170,10 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
         # The input is shifted once before right-padding to equal sequence shards.
         max_length = (max_length - 1 + context_size - 1) // context_size
     n = batch_size * max_length
-    tokens_squared = n * max_length
+    # For packed segments, sum(T_i²) <= sum(T_i) * max(T_i).
+    # Keep full physical token count for all projection, GDN and MLP work.
+    attention_width = min(max_length, attention_max_length or max_length)
+    tokens_squared = n * attention_width
     hidden = n * shape.hidden
     # Both AMP modes use 2-byte compute casts. TF32 is an FP32 operation
     # policy, not a smaller storage dtype, so it does not change this budget.
@@ -231,7 +235,7 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
     size = shape.lastkv_chunk_size or max_length
     width = min(size, max_length)
     seams = (max_length - 1) // size
-    rectangle = n * width
+    rectangle = n * min(width, attention_width)
     base_per_token = 4 * (6 * shape.hidden + 4 * shape.intermediate)
     if shape.gated_residual:
         base_per_token += 12 * 4 * shape.hidden

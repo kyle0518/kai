@@ -24,6 +24,13 @@ def compare_speed(reference, candidate):
     return dict(verdict=verdict, speed_delta=speed, peak_saving=saving, relative_mad=noise)
 
 
+
+def probe_margin(layout, floor, used):
+    """The planner's safety allowance, applied to real measured rescue peaks."""
+    gib = 1 << 30
+    comms = gib // 2 if layout.mode in ('fsdp2','cp','cp-fsdp2') else gib // 4 if layout.mode == 'ddp' else 0
+    return max(5 * gib // 4, (max(floor,used) + 7) // 8) + comms
+
 def enough_memory(layout, row):
     """Apply the same per-device headroom gate to warm-up, cached and live runs."""
     count = len(layout.cards)
@@ -40,6 +47,9 @@ def enough_memory(layout, row):
         available = min([card.free] + [row[key][i] for key in fields[4:] if key in row])
         # The caching allocator can reuse its own unused blocks. Charging
         # the safety margin again on top of reserved bytes double-counts them.
-        if max(allocated + peak.margin, reserved) > available:
+        probing = getattr(layout, 'probe_only', False)
+        floor = peak.floor if probing else 0
+        margin = probe_margin(layout, floor, allocated) if probing else peak.margin
+        if max(max(floor, allocated) + margin, reserved) > available:
             return False
     return True

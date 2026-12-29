@@ -110,9 +110,12 @@ def report(args, torch, *, progress=None, hooks=None):
     if args.goal == 'throughput' and winner_or_closest:
         result['ce_candidates'] = [
             dict(mode=x.mode, mp_pipeline=x.mp_pipeline, fsdp_cpu_offload=x.fsdp_cpu_offload, linear_ce=x.linear_ce,
+                 required_attention=x.required_attention, required_varlen_attention=x.required_varlen_attention,
                  batching=x.batches.label if x.batches else None, gpus=[g.index for g in x.cards],
                  mixed_precision=x.mixed_precision, tf32=x.tf32, required_bytes=[p.required for p in x.peaks],
-                 spare_bytes=x.spare, status='eligible' if x.spare >= 0 else 'insufficient_vram')
+                 spare_bytes=x.spare, status='eligible' if x.spare >= 0 else
+                 'live_memory_probe' if x.probe_only else 'insufficient_vram',
+                 memory_probe=dict(x.memory_probe))
             for x in plan_search.representatives(candidates, winner_or_closest.layout, args.goal)]
     if getattr(args, 'mtp', False):
         result['mtp'] = mtp_config.from_args(args)
@@ -181,7 +184,8 @@ def report(args, torch, *, progress=None, hooks=None):
     chosen = {}
     if layout is not None:
         if progress is not None:
-            progress.finish('Found a layout with enough estimated VRAM.')
+            progress.finish('Found an optional kernel recipe with feasible persistent state; checking live memory.'
+                            if layout.probe_only else 'Found a layout with enough estimated VRAM.')
         layout, comparison = h.compare_layouts(args, layout, candidates, budget, count, progress=progress)
         if comparison is None and progress is not None:
             why = 'Disabled by --no-benchmark.' if args.no_benchmark else 'No eligible layouts to compare.'
@@ -207,6 +211,8 @@ def report(args, torch, *, progress=None, hooks=None):
             if layout is None:
                 result.pop('linear_ce', None)
                 result['reason'] = 'None of the tested layouts completed the synthetic training trial.'
+    if layout and layout.required_varlen_attention and not chosen.get('varlen'):
+        args.varlen_attention = layout.required_varlen_attention
     args.activation_checkpointing = result['activation_checkpointing'] = chosen.get(
         'activation_checkpointing', layout.activation_checkpointing if layout else args.activation_checkpointing)
     args.h2d_prefetch = result['h2d_prefetch'] = chosen.get('h2d_prefetch', 'on' if args.h2d_prefetch == 'on' else 'off')

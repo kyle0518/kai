@@ -183,7 +183,8 @@ def screen(profiles):
     first, later, seen = [], [], set()
     baseline = 'fixed/1' if any(p.batches.label == 'fixed/1' for p in profiles) else 'bucket'
     for layout in profiles:
-        key = placement(layout), (layout.linear_ce or {}).get('backend', 'standard')
+        key = (placement(layout), (layout.linear_ce or {}).get('backend', 'standard'),
+               getattr(layout, 'memory_kernel', ()), layout.cuts)
         if layout.batches.label == baseline and key not in seen:
             first.append(layout)
             seen.add(key)
@@ -247,5 +248,11 @@ def finalists(later, profiles, reports, prepared):
                 order = [next((b for b in packed if b.packing == 'bfd'), packed[0])]
             else:
                 order = order[:1]
-        result.extend(preferred(options[b], key) for b in order)
+        for b in order:
+            arms = {}
+            for item in options[b]:
+                arm = ((item.linear_ce or {}).get('backend', 'standard'),
+                       getattr(item, 'memory_kernel', ()), getattr(item, 'cuts', ()))
+                arms.setdefault(arm, []).append(item)
+            result.extend(preferred(arm, key) for arm in arms.values())
     return interleave(result, placement)

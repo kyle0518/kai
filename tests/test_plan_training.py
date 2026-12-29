@@ -1583,7 +1583,8 @@ class RealModelPlan(unittest.TestCase):
         flags = ['--model', str(model), '--data', str(data), '--max-length', '32', '--optimizer','adafactor', '--batch-size','1', '--gradient-accumulation','3',
                  '--epochs','2', '--max-steps','3', '--seed','19', '--output', str(destination)]
         cards = [card(0,64), card(1,64)]
-        rates = {('single', False):110, ('ddp', False):160, ('split', False):100, ('split', True):120}
+        rates = {('single', False):110, ('ddp', False):160, ('split', False):100,
+                 ('split', True):120, ('cp', False):95}
 
         def measure(layout, _, *, payload, **__):
             self.assertEqual(payload['microbatches'], 3)
@@ -1607,7 +1608,7 @@ class RealModelPlan(unittest.TestCase):
                          ('estimated', train.token_count(corpus), len(corpus)))
         for row in eta['layouts']:
             with self.subTest(mode=row['mode'], pipeline=row['mp_pipeline']):
-                if row['mode']=='fsdp2':
+                if row['mode'] in ('fsdp2','cp-fsdp2'):
                     self.assertEqual(row['trial_status'], 'timeout')
                     self.assertNotIn('estimated_training_seconds', row)
                     continue
@@ -1737,7 +1738,8 @@ class RealModelPlan(unittest.TestCase):
     def test_public_plan_builds_a_real_model_config_for_the_trials(self):
         cards = [plan.GPU(i, 'Tesla T4', int(14.46*GIB), int(14.56*GIB), False) for i in range(2)]
         out = io.StringIO()
-        rates = {('split', False): 130, ('split', True): 180, ('fsdp2', False): 110}
+        rates = {('split', False):130, ('split', True):180, ('fsdp2', False):110,
+                 ('cp', False):90, ('cp-fsdp2', False):80}
         def simulate(layout, visibility, *, payload):
             self.assertEqual(payload['config']['vocab_size'], 248320)
             self.assertEqual(payload['config']['num_hidden_layers'], 24)

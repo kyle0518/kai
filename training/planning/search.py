@@ -3,10 +3,10 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Callable
 
-from .. import execution, float8_training, kernels, plan_eta, plan_search
+from .. import execution, float8_training, kernels, plan_eta, plan_search, qwen
 from ..arguments import CONTEXT_MODES
 from . import batch_search, choices as plan_choices
-from .batching import batching_policy, bucket_row_limit
+from .batching import batching_policy, bucket_row_limit, packed_row_limit
 
 
 def smaller_settings(args, cards, budget, nccl, *, candidates_at=None, recommend_fn=None):
@@ -61,6 +61,7 @@ class SearchSpace:
         self.goal = 'throughput' if self.args.parallelism == 'ddp' else self.args.goal
         # Keep capability decisions local to this model and hardware inventory.
         self.local_flash = lru_cache(maxsize=None)(self._flash)
+        self.gdn_packages = None
         self.float8_recipes = ()
         # CPU state offload is a distinct measured placement. Do not change
         # the user's optimizer just to obtain this alternative.
@@ -114,9 +115,11 @@ class SearchSpace:
             rows = row_limit_fn(args, revision, length, policy.token_budget)
             memory_shapes[key] = (1, max(length, policy.token_budget), rows)
         if key not in memory_shapes:
-            memory_shapes[key] = self.memory_shape(
-                length, policy.token_budget, packing=policy.packing,
-                args=args, revision=revision)
+            envelope = self.memory_shape(length, policy.token_budget, packing=policy.packing,
+                                         args=args, revision=revision)
+            if policy.packing and len(envelope) == 2:
+                envelope = (*envelope, packed_row_limit(args, revision, length, policy.token_budget))
+            memory_shapes[key] = envelope
         return memory_shapes[key]
 
     def for_strategy(self, args, length, batch):
@@ -143,8 +146,13 @@ class SearchSpace:
                     continue
                 units = args.global_batch_size // batch
             def project(policy, *, modes=None, kind=kind, units=units):
+                packed = (getattr(args, 'varlen_attention', None) or 'auto') if args.packing == 'bfd' else None
+                # An explicit ordinary attention backend preserves segmented
+                # auto, but a separately pinned native packed path is allowed.
+                if packed == 'auto' and getattr(args, 'attention_backend', 'auto') != 'auto':
+                    packed = 'segmented'
                 profile = dict(budgets[kind], linear_ce=policy, global_units=units,
-                               float8_recipes=self.float8_recipes)
+                               float8_recipes=self.float8_recipes, packed_attention=packed)
                 shape = token_shape if token_batching else None
                 if not getattr(args, 'fsdp_cpu_offload', False):
                     yield from self.project(args, profile, modes, kind, batch, length, shape)
@@ -171,8 +179,9 @@ class SearchSpace:
                               auto_activations=args._auto_activations and not args.no_benchmark,
                               context=execution.supports_context(args),
                               flash=getattr(args, 'attention_backend', 'auto') in kernels.FLASH,
-                              flash_rescue=(local_flash if getattr(args, 'attention_backend', 'auto') == 'auto'
-                                            and args.packing != 'bfd' and profile.get('linear_ce') else None),
+                              flash_rescue=(local_flash if profile.get('packed_attention') in ('auto', 'native')
+                                            or (getattr(args, 'attention_backend', 'auto') == 'auto'
+                                                and args.packing != 'bfd' and profile.get('linear_ce')) else None),
                               fsdp_prefetch_depth=getattr(args, 'fsdp_prefetch_depth', None),
                               measure=not args.no_benchmark, fsdp_policy=args.fsdp_policy,
                               activation_offload_mib=args.activation_offload_mib,
@@ -186,6 +195,71 @@ class SearchSpace:
             if layout.mp_pipeline and (units == 1 or getattr(args, 'gradient_accumulation', None) == 1):
                 continue
             yield layout
+            if self.goal == 'throughput' and not args.no_benchmark:
+                yield from self.memory_probes(args, layout, profile)
+
+    def memory_probes(self, args, layout, profile):
+        """An empirical near-fit screen for kernels without a proven VRAM formula.
+
+        The reference estimate is not rewritten. A real full backward/update
+        with measured per-device headroom must succeed before selection.
+        The persistent training state and its safety margin must fit; the
+        temporary memory forecast is deliberately not a hard exclusion.
+        The existing trial deadline bounds experiments that still OOM.
+        """
+        from .timing import probe_margin
+        if layout.spare >= 0 or not all(
+                p.floor + probe_margin(layout, p.floor, p.floor) <= g.free
+                for p, g in zip(layout.peaks, layout.cards, strict=True)):
+            return
+        config = profile.get('config') or {}
+        if not config:
+            return
+        variants = []
+        if (getattr(args, 'gdn_kernels', 'auto') != 'off'
+                and 'linear_attention' in config.get('layer_types', ())):
+            if self.gdn_packages is None:
+                self.gdn_packages = set(qwen.gdn_kernel_versions())
+            if ({'flash-linear-attention','fla-core'} & self.gdn_packages
+                    and 'causal-conv1d' in self.gdn_packages):
+                settings = dict(gdn_kernels='auto', require_gdn_kernels=True)
+                if (args.packing == 'bfd' and getattr(args, 'varlen_gdn', None) != 'segmented'
+                        and not getattr(args, 'lastkv_chunk_size', None)):
+                    settings['varlen_gdn'] = 'native'
+                variants.append(settings)
+        if (getattr(args, 'fused_ops', None) in ('auto','liger')
+                and config.get('model_type') == 'qwen3_5_text'
+                and kernels.installed('liger-kernel') and kernels.installed('triton')):
+            variants.append(dict(fused_ops='liger'))
+        # Dense FP8 does not reduce FP32 masters or optimizer state. The real
+        # kernel may still change transient GEMM/saved-activation memory.
+        fp8 = layout.float8_recipes
+        pinned = getattr(args, 'float8', 'off')
+        if pinned not in (None,'off'):
+            fp8 = (pinned,)
+        compiled = getattr(args, 'compile_mode', 'off')
+        compile_modes = (('mlp','block') if compiled == 'auto' else
+                         (compiled,) if compiled in ('mlp','block') else ())
+        if layout.mode in CONTEXT_MODES or not kernels.installed('triton'):
+            compile_modes = ()
+        common = {}
+        for settings in variants:
+            common.update(settings)
+        probes = list(variants)
+        if len(variants) > 1:
+            probes.append(common)
+        probes.extend(dict(float8=recipe) for recipe in fp8)
+        if common:
+            probes.extend(dict(common,float8=recipe) for recipe in fp8)
+        probes.extend(dict(compile_mode=mode) for mode in compile_modes)
+        if common:
+            probes.extend(dict(common,compile_mode=mode) for mode in compile_modes)
+        if layout.required_attention or layout.required_varlen_attention == 'native':
+            # These backend estimates also remain conservative, so let a
+            # near-fit explicit native candidate prove actual allocation.
+            probes.append(dict(attention_backend=layout.required_attention or getattr(args, 'attention_backend', 'auto')))
+        for settings in dict.fromkeys(tuple(sorted(p.items())) for p in probes if p):
+            yield replace(layout, memory_probe=settings, probe_only=True, activation_options=())
 
     def select(self):
         args, metadata = self.args, self.metadata

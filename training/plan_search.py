@@ -52,6 +52,10 @@ def policies(args, baseline, length, batch):
         size = min(n for n in CHUNKS if n >= targets)
         choices.append(dict(backend='chunked', chunk_size=size))
     choices.extend(dict(backend='chunked', chunk_size=n) for n in CHUNKS if n < targets)
+    # Very short windows may have no regular tile at all. Still consider a
+    # genuinely smaller CE tile instead of silently pinning full projection.
+    if not any(n < targets for n in CHUNKS):
+        choices.extend(dict(backend='chunked', chunk_size=n) for n in SMALL_CHUNKS if n < targets)
     compare_streamed = getattr(args, 'compare_streamed', None)
     if backend == 'streamed':
         choices = [dict(c, backend='streamed') for c in choices]
@@ -59,6 +63,8 @@ def policies(args, baseline, length, batch):
           and getattr(args, 'mixed_precision', None) != 'fp16' and
           (compare_streamed or (compare_streamed is None and getattr(args, 'stage', None) == 'cpt'))):
         choices.extend(dict(backend='streamed', chunk_size=n) for n in CHUNKS if n < targets)
+        if not any(n < targets for n in CHUNKS):
+            choices.extend(dict(backend='streamed', chunk_size=n) for n in SMALL_CHUNKS if n < targets)
     if backend == 'standard':
         choices = [baseline]
     elif getattr(args, 'logit_chunk_size', None) not in (None, 'auto'):
@@ -84,34 +90,51 @@ def ce_layouts(args, choices, estimate):
                and backends)
 
     def key(layout):
-        # DDP can enlarge its replica group once the projection shrinks.
-        width = None if layout.mode == 'ddp' else len(layout.cards)
-        return layout.mode, layout.mp_pipeline, width, layout.mixed_precision, layout.tf32, getattr(layout, 'fsdp_cpu_offload', False), ce.family(layout.linear_ce)
+        # Track exact replica width/placement and memory-saving backend.
+        width = tuple(g.index for g in layout.cards)
+        return (layout.mode, layout.mp_pipeline, width, layout.mixed_precision, layout.tf32,
+                getattr(layout, 'fsdp_cpu_offload', False), getattr(layout, 'memory_kernel', ()),
+                (layout.linear_ce or {}).get('backend', 'standard'))
 
-    blocked, fits = set(), set()
+    blocked, fits, refinements = set(), set(), set()
+
+    def no_recompute(layout):
+        return (getattr(layout, 'activation_checkpointing', None) == 'off' or
+                any(name == 'off' for name, _ in getattr(layout, 'activation_options', ())))
+
     for choice in choices:
         for layout in estimate(choice):
             if backoff:
+                ident = key(layout)
                 if layout.spare >= 0:
-                    fits.add(key(layout))
+                    fits.add(ident)
+                    if no_recompute(layout):
+                        refinements.discard(ident)
+                    elif (choice.get('chunk_size') == min(CHUNKS)
+                          and getattr(args, '_auto_activations', False)):
+                        refinements.add(ident)
                 elif choice.get('chunk_size') == min(CHUNKS):
-                    blocked.add(key(layout))
+                    blocked.add(ident)
             yield layout
     missing = blocked - fits
     for size in SMALL_CHUNKS:
-        if not missing:
+        pending = missing | refinements
+        if not pending:
             break
-        # Avoid repartitioning MP or rebuilding FSDP state to retry just DDP.
         for backend in sorted(backends):
-            family = ce.family(dict(backend=backend))
-            modes = {k[0] for k in missing if k[-1] == family}
+            modes = {k[0] for k in pending if k[-1] == backend}
             if modes:
                 for layout in estimate(dict(backend=backend, chunk_size=size), modes=modes):
-                    if key(layout) in missing:
+                    ident = key(layout)
+                    if ident in pending:
                         if layout.spare >= 0:
-                            fits.add(key(layout))
+                            if ident in missing:
+                                missing.discard(ident)
+                                if getattr(args, '_auto_activations', False) and not no_recompute(layout):
+                                    refinements.add(ident)
+                            if no_recompute(layout):
+                                refinements.discard(ident)
                         yield layout
-        missing.difference_update(fits)
 
 
 def global_units(args, cards):
@@ -163,7 +186,9 @@ def representatives(candidates, selected, goal):
                 continue
             if layout.mode != selected.mode and (selected.mode == 'single' or layout.mp_pipeline):
                 continue
-        key = layout.mode, layout.mp_pipeline, len(layout.cards), label(layout.linear_ce), layout.batches, getattr(layout, 'fsdp_cpu_offload', False)
+        key = (layout.mode, layout.mp_pipeline, len(layout.cards), label(layout.linear_ce), layout.batches,
+               getattr(layout, 'fsdp_cpu_offload', False), getattr(layout, 'memory_kernel', ()),
+               tuple(g.index for g in layout.cards), layout.cuts)
         if key not in groups or placement_score(layout) > placement_score(groups[key]):
             groups[key] = layout
     return groups.values()

@@ -61,7 +61,7 @@ def pick(candidates, goal, preference):
 
 def select_windows(lengths, candidates_at, *, goal, preference, automatic_precision):
     """Preserve a supplied window; otherwise keep the longest safe window that fits."""
-    first = fallback = None
+    first = fallback = empirical = None
     for length in lengths:
         cases = tuple(candidates_at(length))
         best = pick(cases, goal, preference)
@@ -69,6 +69,11 @@ def select_windows(lengths, candidates_at, *, goal, preference, automatic_precis
         if first is None:
             first = decision
         if best is None:
+            if empirical is None and goal == 'throughput':
+                probes = [x for x in cases if getattr(x.layout, 'probe_only', False)]
+                if probes:
+                    selected = max(probes, key=lambda x: x.layout.spare)
+                    empirical = Decision(length, selected, cases)
             continue
         # Without pinned precision, prefer a smaller safe window over enabling
         # FP16 (which can overflow on BF16-pretrained checkpoints).
@@ -77,4 +82,4 @@ def select_windows(lengths, candidates_at, *, goal, preference, automatic_precis
                 fallback = decision
         else:
             return decision
-    return fallback or first
+    return fallback or empirical or first

@@ -34,9 +34,13 @@ class Layout:
     fsdp_prefetch_depth: int = 0
     fsdp_prefetch_slot: int = 0
     required_attention: str | None = None
+    required_varlen_attention: str | None = None
     float8_recipes: tuple = ()
     float8_workspace: int = 0
     fsdp_cpu_offload: bool = False
+    memory_probe: tuple = ()
+    probe_only: bool = False
+    original_required_bytes: tuple = ()
 
     def execution(self, activation, fsdp_policy, parameters, prefetch_depth=None, float8=False):
         """Start from a measured base. Include both storage and communication costs."""
@@ -58,6 +62,27 @@ class Layout:
             peaks = add_workspace(peaks, self.float8_workspace)
         return replace(self, activation_checkpointing=activation, fsdp_policy=fsdp_policy, peaks=peaks,
                        fsdp_prefetch_depth=prefetch_depth)
+
+    @property
+    def memory_kernel(self):
+        # A memory saving backend is not interchangeable with its baseline.
+        return self.required_attention, self.required_varlen_attention, self.memory_probe
+
+    def confirm_memory_probe(self, timing):
+        """Convert a passed isolated worker into a measured-fit layout."""
+        if not self.probe_only:
+            return self
+        from ..plan_memory import Peak
+        from .timing import probe_margin
+        observed = [max(timing[key][i] for key in ('measured_peak_bytes','startup_peak_bytes') if key in timing)
+                    for i in range(len(self.cards))]
+        peaks = tuple(Peak(p.floor, max(p.floor, used), probe_margin(self, p.floor, used))
+                      for p, used in zip(self.peaks, observed, strict=True))
+        result = replace(self, peaks=peaks, probe_only=False, float8_workspace=0,
+                         original_required_bytes=tuple(p.required for p in self.peaks))
+        if result.spare < 0:
+            raise ValueError('Measured memory probe still fails safety margin')
+        return result
 
     @property
     def replicas(self):
@@ -99,7 +124,12 @@ def recommend(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
 def layout_report(layout):
     muon_dtype = getattr(layout, 'muon_compute_dtype', None)
     return dict(mode=layout.mode, parallelism=LAYOUT_PARALLELISMS.get((layout.mode, layout.mp_pipeline)),
+                **(dict(memory_probe=dict(layout.memory_probe), memory_probe_measured=not layout.probe_only,
+                           original_required_bytes=list(layout.original_required_bytes))
+                   if layout.memory_probe else {}),
                 **(dict(required_attention=layout.required_attention) if layout.required_attention else {}),
+                **(dict(required_varlen_attention=layout.required_varlen_attention)
+                   if layout.required_varlen_attention else {}),
                 **({'muon_compute_dtype': muon_dtype} if muon_dtype else {}),
                 **(dict(fsdp_policy=layout.fsdp_policy, fsdp_cpu_offload=layout.fsdp_cpu_offload) if layout.mode == 'fsdp2' else {}),
                 selected_gpus=[g.index for g in layout.cards],

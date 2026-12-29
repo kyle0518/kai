@@ -63,6 +63,25 @@ def bucket_row_limit(args, revision, length, budget):
     return bound
 
 
+
+def packed_row_limit(args, revision, length, budget):
+    """Maximum segments in one packed row, using the shortest real samples."""
+    if not plan_eta.has_training_file(args):
+        # Without actual data use the maximum possible number of segments.
+        return max(1, budget)
+    try:
+        lengths, _ = batching_lengths(args, revision, max_length=length)
+    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return max(1, budget)
+    count, remaining = 0, budget
+    for width, frequency in sorted(Counter(n - 1 for n in lengths).items()):
+        take = min(frequency, remaining // width)
+        count += take
+        remaining -= take * width
+        if take < frequency:
+            break
+    return max(1, count)
+
 def batching_update_budget(args, revision, policy, *, world):
     """Count optimizer updates and supervised tokens under the token plan."""
     from ..token_batching import build_epoch_plan

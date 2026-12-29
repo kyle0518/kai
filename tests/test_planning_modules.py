@@ -291,7 +291,7 @@ def test_search_space_resolves_module_policy_patches_at_use(monkeypatch):
         return SimpleNamespace(token_budget=64, packing=True, bucket=False)
 
     monkeypatch.setattr(search_module, 'batching_policy', policy)
-    assert search._token_shape(args, 128, 'single', ()) == (1, 128)
+    assert search._token_shape(args, 128, 'single', ()) == (1, 128, 64)
     assert calls and calls[0]['world'] == 1
 
 
@@ -349,7 +349,7 @@ def test_search_space_forwards_token_shape_and_caches_it_per_request():
     assert layout_calls[0]['max_length'] == 128
     assert layout_calls[0]['activation_checkpointing'] == args.activation_checkpointing
     assert shape_calls == [(128, 64, True)]
-    assert search._token_shape(args, 128, 'single', ()) == (1, 128)
+    assert search._token_shape(args, 128, 'single', ()) == (1, 128, 64)
     assert shape_calls == [(128, 64, True)]
 
 

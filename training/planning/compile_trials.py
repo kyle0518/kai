@@ -255,8 +255,21 @@ class Finalist:
     def attempt(self, settings, clock, progress, deadline):
         candidate = self.configured(settings)
         if candidate.spare < 0:
-            self.report.setdefault('skipped', []).append(dict(settings, reason='insufficient estimated VRAM'))
-            return
+            # A communication/FP8/etc. optimization may need a previously
+            # slower memory-saving activation policy. Recompute the joint
+            # configuration before excluding it. Explicit activation pins
+            # have no alternatives and are never relaxed.
+            base = self.layout.activation_checkpointing
+            alternatives = [base, *(name for name, _ in self.layout.activation_options)]
+            for mode in ('full', 'offload'):
+                if mode in alternatives and mode != settings['activation_checkpointing']:
+                    rescue = dict(settings, activation_checkpointing=mode)
+                    if (fit := self.configured(rescue)).spare >= 0:
+                        settings, candidate = rescue, fit
+                        break
+            else:
+                self.report.setdefault('skipped', []).append(dict(settings, reason='insufficient estimated VRAM'))
+                return
         row = self.measure(settings, clock, progress, deadline)
         if row is None:
             return

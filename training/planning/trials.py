@@ -34,7 +34,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                 and selected.activation_checkpointing != 'offload')):
         return selected, None
     estimates = list(plan_search.representatives(candidates, selected, goal))
-    profiles = [layout for layout in estimates if layout.spare >= 0]
+    profiles = [layout for layout in estimates if layout.spare >= 0 or layout.probe_only]
     if not profiles or (len(profiles) < 2 and selected.mode not in ('ddp', 'cp', 'cp-fsdp2') and not eta and
                         selected.activation_checkpointing != 'offload' and
                         (args.goal != 'throughput' or not selected.linear_ce)):
@@ -68,7 +68,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
         profiles = shortlist.shortlisted
     sample = batch_search.TrialSample(args, matched, trial_units)
     calibration = gdn_fallback = None
-    first, later = batch_search.screen(profiles)
+    first, later = batch_search.screen(sorted(profiles, key=lambda p: p.probe_only))
     pending, profiles = deque(first), []
     if progress and shortlist:
         progress.update(f'Estimated {len(estimates)} configurations, {len(shortlist.all)} fit, '
@@ -127,8 +127,14 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
             name += f' x{len(indices)}'
         if layout.fsdp_cpu_offload:
             name += ' CPU offload'
+        if layout.probe_only:
+            name += ' | live memory rescue'
         if policy and args.goal == 'throughput':
             name += f' {plan_search.label(policy)}'
+        if layout.required_attention:
+            name += ' ' + layout.required_attention
+        if layout.required_varlen_attention:
+            name += ' packed-' + layout.required_varlen_attention
         if matched:
             name += ' ' + grouping
         override = overrides.get(id(layout), {})
@@ -142,7 +148,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                                  startup_timeout=startup_timeout, measurement_timeout=measurement_timeout,
                                  snapshot_path=snapshot_path, reuse_snapshot=reuse_snapshot)
         payload.update(override, end_by=deadline)
-        if gdn_fallback:
+        if gdn_fallback and not payload['require_gdn_kernels'] and payload['varlen_gdn'] != 'native':
             payload['gdn_kernels'] = 'off'
         elif (shortlist and payload['gdn_kernels'] == 'auto' and not payload['require_gdn_kernels']
               and payload['varlen_gdn'] != 'native' and not clock.success_times):
@@ -155,7 +161,8 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
         else:
             show_trial('Starting synthetic worker')
             timing = plan_benchmark.worker_command(layout, visible, payload=payload, show_progress=show_trial)
-        if timing['status'] == 'passed' and 'measured_peak_bytes' in timing and not enough_memory(layout, timing):
+        if (timing['status'] == 'passed' and (layout.probe_only or 'measured_peak_bytes' in timing)
+                and not enough_memory(layout, timing)):
             timing.update(status='insufficient_vram', error='Measured peak leaves too little VRAM headroom.')
         clock.record(start, timing)
         if progress is not None and progress.enabled:
@@ -186,6 +193,12 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
             workloads.clear()
             pending.appendleft(layout)
             continue
+        if layout.probe_only and timing['status'] == 'passed':
+            estimated = layout
+            layout = layout.confirm_memory_probe(timing)
+            recipes[id(layout)] = recipes[id(estimated)]
+            timing['memory_probe_measured'] = True
+            timing['original_required_bytes'] = list(layout.original_required_bytes)
         profiles.append(layout)
         if not override and goal == 'throughput' and spec['packing'] == 'bfd':
             native = [key for key in ('varlen_attention', 'varlen_gdn')

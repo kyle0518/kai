@@ -118,22 +118,23 @@ class Shortlist:
             family = ce.family(p.linear_ce)
             if getattr(args, 'stage', None) == 'cpt' and _ce(p) == 'chunked':
                 family = 'chunked'
-            groups[placement(p), p.batches, family].append(p)
+            groups[placement(p), p.batches, family, getattr(p, 'memory_kernel', ()), p.cuts].append(p)
 
         by_placement = defaultdict(list)
         if getattr(args, 'compare_streamed', None) is False or getattr(args, 'stage', None) != 'cpt':
-            for place, batches, backend in tuple(groups):
+            for place, batches, backend, kernel, cuts in tuple(groups):
                 if backend != 'streamed':
                     continue
-                regular = groups.get((place, batches, 'standard'), ())
+                regular = groups.get((place, batches, 'standard', kernel, cuts), ())
                 if any(_ce(p) == 'standard' and p.activation_checkpointing != 'offload' for p in regular):
                     # A full projection fits. Keep streamed CE in reserve for
                     # OOM or fewer recomputed layers, without an extra launch.
-                    regular.extend(groups.pop((place, batches, backend)))
+                    regular.extend(groups.pop((place, batches, backend, kernel, cuts)))
         # With an explicit request to disable streamed CE, it cannot become a
         # separate family. Other unpinned CE kernels retain independent arms.
         for group in groups.values():
-            best, *others = sorted(group, key=_preference)
+            best, *others = sorted(group, key=lambda p: (
+                max(m.required for m in p.peaks) if p.probe_only else 0, _preference(p)))
             by_placement[placement(best)].append(best)
             if others:
                 self.reserves[id(best)] = min(others, key=lambda p: max(m.required for m in p.peaks))
@@ -188,6 +189,12 @@ class Shortlist:
                           for p in self.primary)
                   and all(_ce(p) == 'chunked' for p in group)):
                 reason = 'MP can avoid the CE split required on one GPU'
+            if reason and any((any(getattr(p, 'memory_kernel', ())) or
+                               p.activation_checkpointing == 'offload' or
+                               getattr(p, 'fsdp_cpu_offload', False)) for p in group):
+                # A saving-dependent placement is a real candidate, not
+                # comparable to a slower or infeasible unoptimized baseline.
+                reason = None
             if reason:
                 # Defer a conservative size, never an unfillable large batch.
                 self.fallbacks.append(min(group, key=lambda p: p.batches.size if p.batches else 1))
@@ -204,9 +211,17 @@ class Shortlist:
 
     def _batches(self, group):
         """Keep capacity limits, efficient intermediate sizes and variable-length options."""
-        fixed = [p for p in group if p.batches and not p.batches.budget and ce.family(p.linear_ce) == 'standard']
+        fixed_by_arm = defaultdict(list)
+        for p in group:
+            if p.batches and not p.batches.budget and ce.family(p.linear_ce) == 'standard':
+                fixed_by_arm[getattr(p, 'memory_kernel', ()), p.cuts, _ce(p)].append(p)
+        for fixed in fixed_by_arm.values():
+            self._prune_intermediate(fixed)
+        return [p for p in group if id(p) not in self.reasons]
+
+    def _prune_intermediate(self, fixed):
         if len(fixed) <= 3:
-            return group
+            return
         fixed.sort(key=lambda p: p.batches.size)
         smallest, largest = fixed[0], fixed[-1]
         # A middle point on the geometric scale can win if a larger batch
@@ -219,8 +234,6 @@ class Shortlist:
             if id(p) not in keep:
                 self.intermediate.append(p)
                 self.reasons[id(p)] = 'intermediate batch with similar memory tradeoff'
-        return [p for p in group if id(p) not in self.reasons]
-
     def narrow(self, later, profiles, reports, sample):
         """Budget refinements against the calibrated workload, not the full update."""
         from .batch_search import finalists
@@ -230,12 +243,13 @@ class Shortlist:
         # recover the largest smaller divisor that can actually be run.
         smaller = {}
         for p in self.intermediate:
-            key = placement(p)
+            key = placement(p), getattr(p, 'memory_kernel', ()), p.cuts, _ce(p)
             required = p.batches.size * p.replicas * (2 if p.mp_pipeline else 1)
             if count >= required and (key not in smaller or smaller[key].batches.size < p.batches.size):
                 smaller[key] = p
         for p in smaller.values():
-            if any(placement(q) == placement(p) and not q.batches.budget
+            if any((placement(q), getattr(q, 'memory_kernel', ()), q.cuts, _ce(q)) ==
+                   (placement(p), getattr(p, 'memory_kernel', ()), p.cuts, _ce(p)) and not q.batches.budget
                    and q.batches.size >= p.batches.size
                    and q.batches.size * q.replicas * (2 if q.mp_pipeline else 1) <= count for q in later):
                 continue
@@ -291,7 +305,7 @@ class Shortlist:
             return layout
 
     def explain(self, p):
-        if p.spare < 0:
+        if p.spare < 0 and not getattr(p, 'probe_only', False):
             return dict(screening='excluded', reason='insufficient VRAM')
         promotion = self.promoted.get(id(p))
         if promotion and id(promotion) in self.attempted:
