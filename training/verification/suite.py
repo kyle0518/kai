@@ -85,7 +85,7 @@ def _kernels(runner):
 
 
 def _loss(runner):
-    from kai_model import ce
+    from kai_model import ce, loss_config
 
     exp, results = runner.experiment, runner.results
     trial, skip = runner.trial, runner.skip
@@ -120,11 +120,16 @@ def _loss(runner):
             skip(name, 'not enough free memory on a second GPU for a full replica')
     if args.fused:
         avail = ce.fused_availability()
-        if not avail['installed'] or cpu or precision == 'fp16':
-            skip('fused', 'Liger requires CUDA and BF16 or FP32')
-        else:
-            trial('fused', 'standard' if 'standard' in results else 'chunked',
-                  policy=dict(backend='fused', liger_version=avail['version']))
+        constant = getattr(args, 'liger_chunk_mem_const', None)
+        choices = [('fused', 'auto')]
+        if constant not in (None, 'auto'):
+            choices.append((f'fused-{constant}', constant))
+        for name, value in choices:
+            if not avail['installed'] or cpu or precision == 'fp16':
+                skip(name, avail['reason'] or 'Liger requires CUDA and BF16 or FP32')
+            else:
+                trial(name, 'standard' if 'standard' in results else 'chunked',
+                      policy=loss_config.liger_policy(avail['version'], value))
 
 
 def _packing(runner):
@@ -137,7 +142,8 @@ def _packing(runner):
         trial('bfd-padded', 'chunked', grouped=True)
     if focus in ('all', 'packing'):
         trial('bfd-padded', 'chunked', grouped=True)
-        trial('padding-free', 'bfd-padded', packed=True)
+        trial('padding-free', 'chunked', packed=True)
+        trial('padding-free-matched', 'bfd-padded', packed=True, grouped=True)
         # The native probes run before each worker loads timed updates. A
         # capability miss is never evidence for a kernel speedup.
         if getattr(args, 'lastkv_chunk_size', None):

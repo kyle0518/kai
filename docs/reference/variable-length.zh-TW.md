@@ -8,9 +8,9 @@
 | --- | --- |
 | `--packing bucket` 或新訓練只給預算 | 將相近長度排在一起。每批的列數乘以最大長度須在預算內，短於最長列一半的樣本另開一批。 |
 | `--packing bfd` | 用 Best-Fit Decreasing 填入完整序列，移除 padding。 |
-| `--packing off` 並給預算 | 保留舊版分組，先以 BFD 填入序列再補齊。補齊後可能超過預算。 |
+| `--packing off` 並給預算 | 實體預算 padded BFD：列數乘以最長 decoder 長度須在預算內。 |
 
-舊 checkpoint 續跑時可省略分組參數，KAI 會恢復原順序。新分桶政策會記錄 `grouping=length-v1`。
+舊 checkpoint 續跑時可省略分組參數，KAI 會恢復原順序。分桶記錄 `grouping=length-v1`，新版 padded BFD 記錄 `grouping=physical-bfd-v1`；舊版 padded checkpoint 保留原本以有效 token 加總的分組，即使補齊後超過預算。
 
 ## 以實際長度選擇配置
 

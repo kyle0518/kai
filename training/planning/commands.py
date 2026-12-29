@@ -111,6 +111,8 @@ def command(args, revision, layout, count, original_visibility):
         flags.extend(('--warmup-steps', str(warmup)))
     if getattr(args, 'goal', None) == 'throughput' and layout.linear_ce:
         flags.extend(('--loss-backend', layout.linear_ce['backend']))
+        if layout.linear_ce['backend'] == 'fused':
+            flags.extend(('--liger-chunk-mem-const', str(layout.linear_ce.get('chunk_mem_const', 1))))
         if 'chunk_size' in layout.linear_ce:
             flags.extend(('--logit-chunk-size', str(layout.linear_ce['chunk_size'])))
     else:

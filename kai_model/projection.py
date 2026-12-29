@@ -1,10 +1,13 @@
 """Compute a summed, full-vocabulary objective inside the model forward."""
 from functools import lru_cache
+from inspect import signature
 from types import MethodType
 
 import torch
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
+
+from .loss_config import liger_chunk_mem_const
 
 
 @lru_cache(maxsize=1)
@@ -16,7 +19,19 @@ def liger_loss():
         raise RuntimeError('Fused CE requires compatible liger-kernel and Triton with accum_dtype support') from error
 
 
-def _fused(head, rows, targets):
+@lru_cache(maxsize=1)
+def liger_functional():
+    try:
+        from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
+        if 'chunk_mem_const' not in signature(liger_fused_linear_cross_entropy).parameters:
+            raise TypeError('missing chunk_mem_const')
+        return liger_fused_linear_cross_entropy
+    except (ImportError, TypeError, ValueError, OSError) as error:
+        raise RuntimeError('Tuned fused CE requires Liger with public chunk_mem_const support '
+                           '(use ./kai setup or --liger-chunk-mem-const 1)') from error
+
+
+def _fused(head, rows, targets, policy):
     if not rows.is_cuda or head.bias is not None:
         raise ValueError('Fused CE requires a bias-free CUDA LM head')
     dtype = torch.get_autocast_dtype('cuda') if torch.is_autocast_enabled('cuda') else head.weight.dtype
@@ -25,7 +40,12 @@ def _fused(head, rows, targets):
     # Liger internally tiles the projection. Keep its operands in the same compute
     # dtype and let autograd return the tied weight gradient to the FP32 master.
     with torch.cuda.device(rows.device), torch.autocast('cuda', enabled=False):
-        return liger_loss()(head.weight.to(dtype), rows.to(dtype).contiguous(), targets.contiguous())
+        weight, inputs, labels = head.weight.to(dtype), rows.to(dtype).contiguous(), targets.contiguous()
+        if policy.get('chunk_mem_const', 1) == 1:
+            return liger_loss()(weight, inputs, labels)
+        constant = liger_chunk_mem_const(inputs.shape[0], weight.shape[1], weight.shape[0], policy)
+        return liger_functional()(inputs, weight, labels, ignore_index=-100, reduction='sum',
+                                  accum_dtype=torch.float32, chunk_mem_const=constant)
 
 
 def _compact(hidden, labels, lengths):
@@ -64,7 +84,7 @@ def linear_ce(head, hidden, labels, policy, lengths=None, *, multiple_heads=Fals
         # An empty MTP horizon must still participate in autograd on every rank.
         return project(rows, targets)
     if policy['backend'] == 'fused':
-        return _fused(head, rows, targets)
+        return _fused(head, rows, targets, policy)
     if policy['backend'] == 'streamed':
         from .efficient_ce import streamed
         return streamed(head, rows, targets, policy['chunk_size'])
@@ -104,7 +124,10 @@ def attach(model, policy):
     if policy['backend'] not in ('standard', 'chunked', 'fused', 'streamed', 'cut'):
         raise ValueError('Unknown linear CE backend')
     if policy['backend'] == 'fused':
-        liger_loss()
+        if policy.get('chunk_mem_const', 1) == 1:
+            liger_loss()
+        else:
+            liger_functional()
     if policy['backend'] == 'cut':
         from .efficient_ce import cut_kernel
         cut_kernel()

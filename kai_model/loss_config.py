@@ -2,6 +2,40 @@
 from importlib.metadata import PackageNotFoundError, version
 
 BACKENDS = ('auto', 'standard', 'chunked', 'fused', 'streamed', 'cut')
+LIGER_TILE_TARGET = 128
+
+
+def liger_policy(installed_version, setting=None):
+    # A new run uses bounded, shape-aware tiles; absent policy fields in old
+    # checkpoints retain the original class and its memory constant of one.
+    return dict(backend='fused', liger_version=installed_version,
+                chunk_mem_const='auto' if setting is None else setting)
+
+
+def liger_chunk_mem_const(tokens, hidden, vocab, policy):
+    setting = policy.get('chunk_mem_const', 1)
+    if setting != 'auto':
+        if type(setting) is not int or not 1 <= setting <= 2**31 - 1:
+            raise ValueError('Invalid Liger chunk memory constant')
+        return setting
+    # Liger v0.8.7 factor = ceil(V / (C * H)); tile = nextpow2(ceil(N/factor)).
+    # Choose the largest safe integer C so the tile targets <=128 rows.
+    # If even C=1 exceeds the target (small vocab / extremely long batch),
+    # keep C=1; the memory estimator still accounts for the actual larger tile.
+    factor = (tokens + LIGER_TILE_TARGET - 1) // LIGER_TILE_TARGET
+    if factor <= 1:
+        return max(1, (vocab + hidden - 1) // hidden)
+    return max(1, (vocab - 1) // (hidden * (factor - 1)))
+
+
+def liger_tile_rows(tokens, hidden, vocab, policy=None):
+    if tokens <= 0:
+        return 0
+    c = liger_chunk_mem_const(tokens, hidden, vocab, policy or {})
+    factor = (vocab + c * hidden - 1) // (c * hidden)
+    rows = (tokens + factor - 1) // factor
+    return min(tokens, 1 << (rows - 1).bit_length())
+
 
 
 def add_options(parser, *, baseline=False):
@@ -10,13 +44,28 @@ def add_options(parser, *, baseline=False):
                         help='linear CE (streamed uses PyTorch, fused uses Liger, cut uses BF16 Apple CCE)')
     parser.add_argument(prefix + 'logit-chunk-size', metavar='N|auto',
                         help='maximum projected positions per PyTorch chunk (auto: 256, MTP: 128)')
+    parser.add_argument(prefix + 'liger-chunk-mem-const', metavar='N|auto',
+                        help='Liger fused CE workspace factor (auto: target <=128 rows; 1: legacy; Verify CE adds N as a comparison)')
 
 
-def check_args(parser, args, *, baseline=False):
+def check_args(parser, args, *, baseline=False, fused_candidate=False):
     prefix = 'baseline_' if baseline else ''
     name = prefix + 'logit_chunk_size'
-    size = getattr(args, name)
-    backend = getattr(args, prefix + 'loss_backend')
+    size = getattr(args, name, None)
+    backend = getattr(args, prefix + 'loss_backend', None)
+    const_name = prefix + 'liger_chunk_mem_const'
+    const = getattr(args, const_name, None)
+    if const is not None:
+        if not fused_candidate:
+            if backend not in (None, 'auto', 'fused'):
+                parser.error('--liger-chunk-mem-const requires --loss-backend fused')
+            backend = 'fused'
+            setattr(args, prefix + 'loss_backend', backend)
+        if const != 'auto':
+            if (not isinstance(const, str) or len(const) > 10 or not const.isascii()
+                    or not const.isdecimal() or not 1 <= int(const) <= 2**31 - 1):
+                parser.error('--liger-chunk-mem-const must be auto or a positive 32-bit integer')
+            setattr(args, const_name, int(const))
     if size is not None:
         if backend in ('standard', 'fused', 'cut'):
             parser.error('--logit-chunk-size requires --loss-backend auto, chunked or streamed')
@@ -24,7 +73,7 @@ def check_args(parser, args, *, baseline=False):
             if len(size) > 10 or not size.isascii() or not size.isdecimal() or not 1 <= int(size) <= 2**31 - 1:
                 parser.error('--logit-chunk-size must be auto or a positive 32-bit integer')
             setattr(args, name, int(size))
-    if getattr(args, 'device', None) == 'tpu' and (backend not in (None, 'standard', 'auto') or size is not None):
+    if getattr(args, 'device', None) == 'tpu' and (backend not in (None, 'standard', 'auto') or size is not None or const is not None):
         parser.error('TPU requires standard CE')
     if backend in ('cut', 'fused') and getattr(args, 'device', 'cuda') != 'cuda':
         parser.error(f'--loss-backend {backend} requires CUDA')
@@ -41,13 +90,13 @@ def describe(policy):
     if name == 'cut':
         return f"cut (CCE {policy['cce_version']}, FP32 accumulation, no gradient filtering)"
     if name == 'fused':
-        return f"fused (Liger {policy['liger_version']})"
+        return f"fused (Liger {policy['liger_version']}, workspace {policy.get('chunk_mem_const', 1)})"
     return name
 
 
 def flags(args):
     result = []
-    for key in ('loss_backend', 'logit_chunk_size'):
+    for key in ('loss_backend', 'logit_chunk_size', 'liger_chunk_mem_const'):
         value = getattr(args, key, None)
         if value is not None:
             result.extend(('--' + key.replace('_', '-'), str(value)))
@@ -58,9 +107,10 @@ def resolve(args, saved=None):
     """Never change a resumed run's reduction order, including pre-policy checkpoints."""
     request = getattr(args, 'loss_backend', None)
     size = getattr(args, 'logit_chunk_size', None)
+    const = getattr(args, 'liger_chunk_mem_const', None)
     prior = saved.get('linear_ce') if saved is not None else None
     if saved is not None and prior is None:
-        if request not in (None, 'auto') or size is not None:
+        if request not in (None, 'auto') or size is not None or const is not None:
             raise ValueError('Legacy checkpoint uses its original CE path. Omit loss options to resume.')
         return None
     if getattr(args, 'stage', None) == 'rl':
@@ -72,6 +122,8 @@ def resolve(args, saved=None):
             request = prior['backend']
         elif getattr(args, 'device', None) == 'tpu':
             request = 'standard'
+        elif const is not None:
+            request = 'fused'
         else:
             request = 'chunked'
     policy = dict(backend=request)
@@ -83,11 +135,21 @@ def resolve(args, saved=None):
         policy['chunk_size'] = size
     elif size is not None:
         raise ValueError('The checkpoint CE backend does not use --logit-chunk-size')
+    if request != 'fused' and const is not None:
+        raise ValueError('The checkpoint CE backend does not use --liger-chunk-mem-const')
     if request == 'fused':
         if getattr(args, 'device', 'cuda') != 'cuda':
             raise ValueError('Fused CE requires CUDA')
         try:
             policy['liger_version'] = version('liger-kernel')
+            if prior is None:
+                policy.update(liger_policy(policy['liger_version'], const))
+            elif 'chunk_mem_const' in prior:
+                policy['chunk_mem_const'] = prior['chunk_mem_const'] if const is None else const
+            elif const not in (None, 1):
+                raise ValueError('Resume mismatch: legacy Liger workspace factor is one')
+            if 'chunk_mem_const' in policy:
+                liger_chunk_mem_const(1, 1, 1, policy)
         except PackageNotFoundError as error:
             raise ValueError('Install optional liger-kernel for --loss-backend fused or use chunked') from error
     if request == 'cut':
@@ -98,5 +160,5 @@ def resolve(args, saved=None):
         except PackageNotFoundError as error:
             raise ValueError('Install optional cut-cross-entropy for --loss-backend cut') from error
     if saved is not None and prior != policy:
-        raise ValueError('Resume mismatch: linear CE backend, chunk size or kernel version changed')
+        raise ValueError('Resume mismatch: linear CE backend, chunk size, Liger workspace or kernel version changed')
     return policy

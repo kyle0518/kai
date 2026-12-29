@@ -92,11 +92,16 @@ def test_combo_direction_keeping_same_model_and_examples(simulate, capsys):
     assert 'Loop + Loop LoRA + S0 + Block AttnRes + ESC + PLE' in capsys.readouterr().out
 
 
-def test_combo_frozen_packing_groups_and_per_component_filter(simulate):
+def test_combo_common_examples_physical_budget_and_per_component_filter(simulate):
     result, calls = simulate('--packing', 'bfd', '--token-budget', '40', '--ablate', 'packing', 'ce')
     assert [e['feature'] for e in result['effects']] == ['packing', 'ce']
     assert len(calls) == 3 and calls[0]['workload']['packing'] == 'bfd'
-    assert calls[1]['workload'] == dict(calls[0]['workload'], packing='off')
+    from training.verification.workload import batch_shapes
+    packed, padded = calls[0]['workload'], calls[1]['workload']
+    assert padded['packing'] == 'off' and padded['grouping'] == 'physical-bfd-v1'
+    assert sorted(row for rank in packed['ranks'] for batch in rank for row in batch) == sorted(row for rank in padded['ranks'] for batch in rank for row in batch)
+    assert packed['token_budget'] == padded['token_budget'] == 40
+    assert all(b * n <= 40 for rank in batch_shapes(padded) for b, n in rank)
     assert calls[2]['workload'] == calls[0]['workload']
     assert calls[1]['activation_checkpointing'] == calls[0]['activation_checkpointing']
 

@@ -3,8 +3,8 @@
 The legacy trainer shuffles example indices and slices fixed-size batches.  The
 optional token planner keeps that path untouched, but plans complete optimizer
 steps from lengths before reading any tokens. Packed plans use BFD. Padded
-length buckets bound the physical rectangle. Explicit off with a budget
-retains the legacy padded BFD order for resume.
+length buckets and padded BFD bound the physical rectangle. Legacy padded
+BFD (sum-budget) remains available only to reproduce recorded checkpoints.
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ class TokenBatching:
     seed: int
     accumulation: int
     bucket: bool = False
+    padded_bfd: bool = False
 
     @property
     def enabled(self):
@@ -43,6 +44,8 @@ class TokenBatching:
                     automatic_microbatch_size=True)
         if self.bucket:
             result['grouping'] = 'length-v1'
+        elif self.padded_bfd:
+            result['grouping'] = 'physical-bfd-v1'
         return result
 
 
@@ -148,6 +151,7 @@ def policy_from_args(args, world):
         local = budget
     shuffle = getattr(args, 'packing_shuffle', True)
     return TokenBatching(packing=packing == 'bfd', bucket=packing == 'bucket',
+                         padded_bfd=(packing == 'off' and not getattr(args, '_kai_legacy_padded_bfd', False)),
                          token_budget=local, requested_token_budget=budget,
                          scope=scope, shuffle=True if shuffle is None else bool(shuffle),
                          seed=getattr(args, 'seed', 42), accumulation=accumulation)
@@ -204,8 +208,15 @@ def supervised_lengths(dataset, *, compact=False):
     return tuple(values)
 
 
-def length_buckets(lengths, budget, *, seed=0, shuffle=False):
-    """Sort once, then fill contiguous padded rectangles without splitting rows."""
+def length_buckets(lengths, budget, *, seed=0, shuffle=False, similar=True):
+    """Sort once, then fill physical rectangles without splitting rows.
+
+    Descending lengths fix a bin's maximum at its first row. Each shorter
+    row costs that maximum, not its own length. Thus physical best-fit
+    decreasing fills the current bin until its rectangle is full. The
+    bucket policy additionally declines tails shorter than half its width.
+    A single over-budget row is kept intact.
+    """
     if budget < 1:
         raise ValueError('Token budget must be positive')
     order = list(range(len(lengths)))
@@ -217,12 +228,17 @@ def length_buckets(lengths, budget, *, seed=0, shuffle=False):
     for pos, index in enumerate(order):
         width = lengths[order[start]]
         # Avoid filling a long row with extremely short tails even if space remains.
-        if pos > start and ((pos - start + 1) * width > budget or 2 * lengths[index] < width):
+        if pos > start and ((pos - start + 1) * width > budget or (similar and 2 * lengths[index] < width)):
             offsets.append(pos)
             start = pos
     if order:
         offsets.append(len(order))
     return CompactBins(UIntVector(order), UIntVector._from_array(offsets))
+
+
+def padded_bfd_indices(lengths, budget, *, seed=0, shuffle=False):
+    """Best-fit decreasing using physical padded positions, not token sums."""
+    return length_buckets(lengths, budget, seed=seed, shuffle=shuffle, similar=False)
 
 
 def build_epoch_plan(dataset, policy, *, world, epoch):
@@ -242,7 +258,8 @@ def build_epoch_plan(dataset, policy, *, world, epoch):
     if any(count > length for count, length in zip(supervised, lengths, strict=True)):
         raise ValueError('Supervised lengths must be between zero and decoder length')
     seed = policy.seed + epoch
-    group_rows = length_buckets if policy.bucket else pack_indices_compact
+    group_rows = (length_buckets if policy.bucket else padded_bfd_indices
+                  if policy.padded_bfd else pack_indices_compact)
     bins = group_rows(lengths, policy.token_budget, seed=seed, shuffle=policy.shuffle)
     if policy.shuffle and len(bins) > 1:
         # Shuffling bin positions is identical to shuffling the bin objects,
@@ -264,7 +281,7 @@ def build_epoch_plan(dataset, policy, *, world, epoch):
         for bin_ in chunk:
             valid = sum(lengths[index] for index in bin_)
             targets = sum(supervised[index] for index in bin_)
-            physical = len(bin_) * lengths[bin_[0]] if policy.bucket else valid
+            physical = len(bin_) * lengths[bin_[0]] if policy.bucket or policy.padded_bfd else valid
             costs.append((physical + targets, valid, targets))
 
         # Largest attention/supervision workload first, then stable chunk position.

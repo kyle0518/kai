@@ -25,7 +25,7 @@ def header(experiment, report):
         print(f'{label} | {args.mp_size} GPUs | cuts {args.mp_cuts}', flush=True)
     elif combo:
         print(f'Fixed layout | {args.parallelism} | {len(indices)} device(s) | '
-              + ('same BFD groups' if args.packing == 'bfd' else f'batch {args.batch_size} per rank'))
+              + ('common examples and physical token budget' if args.packing == 'bfd' else f'batch {args.batch_size} per rank'))
     elif focus == 'fsdp2':
         print(f'FSDP2 | GPUs {indices} | fixed shards, full sharding vs communication policies')
     elif focus in CONTEXT_MODES:
@@ -115,7 +115,9 @@ def summary(experiment, report):
         baseline = f"{row[baseline_key]:+.1%}" if baseline_key in row else '-'
         net = '' if hide_baseline else f' {baseline:>13}'
         lane = (f"{','.join(map(str, row.get('cuda_indices', ()))):<10} " if grouped else '')
-        print(f"{row['name']:<20} {lane}{row['policy']['backend']:<10} {row['control'] or '-':<16} "
+        policy = row['policy']
+        ce_label = (f"fused/{policy.get('chunk_mem_const', 1)}" if policy['backend'] == 'fused' else policy['backend'])
+        print(f"{row['name']:<20} {lane}{ce_label:<10} {row['control'] or '-':<16} "
               f"{row['tokens_per_second']:>8.1f} {delta:>9}{net} {memory:>12}    {check['verdict']}")
     incomplete = [r for r in report['runs'] if r['status'] != 'passed']
     if incomplete:

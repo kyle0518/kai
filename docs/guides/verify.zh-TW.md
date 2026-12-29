@@ -33,12 +33,12 @@ Doctor GPU tests、Verify 皆保留獨立的無進度保護（`--timeout N`，�
 
 | 群組 | 執行內容 |
 | --- | --- |
-| `ce` | standard、streamed 和相容的 Liger fused、Cut CE |
+| `ce` | standard、streamed 和相容的 Liger fused（自動 workspace）、Cut CE |
 | `checkpoint` | 隔層、mixer、MLP、關閉重算 |
 | `transfer` | CUDA 預取與卸載，預設綜合驗證會預留兩個以上微批 |
 | `kernels` | Liger 解碼器操作、原生 GDN 與 PyTorch GDN、相容的 FlashAttention；Dense BF16 的可用 FP8 另報速度與數值偏差，不當作 parity |
 | `parallel` | 在所選布局比較 FSDP2 保留權重、延後同步與相容的預取，DDP 批次複製梯度，或相容的 MP pipeline；其他布局列為待另測 |
-| `packing` | 分桶、BFD、同分組的 padding-free 與相容的原生 packed attention/GDN，預設使用混合長度 |
+| `packing` | 分桶、實體預算 padded BFD、真正 padding-free BFD、同分組 padding 移除對照與相容的原生 packed attention/GDN，預設使用混合長度 |
 | `compile` | CUDA 上分別編譯 MLP 或整個區塊，記錄實際產生的圖和暖機成本 |
 
 ```bash
@@ -47,6 +47,16 @@ Doctor GPU tests、Verify 皆保留獨立的無進度保護（`--timeout N`，�
 ./kai verify cpt --checks transfer packing
 ./kai verify cpt --checks compile --budget-seconds 600
 ```
+
+Liger fused CE 透過公開 functional API 根據實際監督位置數、隱藏維度、詞彙大小自動選擇 workspace factor，目標每個 projection tile 不超過 128 個位置（極長序列／小詞彙時最低 factor 1 仍可能超過）。它仍會保留每個 NTP／MTP 目標的權重梯度，不能保證比 chunked CE 快或省顯存。可加入 `--liger-chunk-mem-const 1`，在同一組對照及布局額外比較舊的 Liger factor 1；其他正整數也可。若要重現雙 T4、FP32、全 KAI 的混合長度測試：
+
+```bash
+./kai verify cpt --kai --model Qwen/Qwen3.5-0.8B --parallelism mp --mp-size 2 \
+  --mixed-precision off --optimizer mix --max-length 768 --examples 4 \
+  --checks ce packing --liger-chunk-mem-const 1 --json liger-workspace.json
+```
+
+比較 `fused/auto`、`fused/1` 和同一組 `chunked` 的數值、tok/s 與各卡顯存峰值；若重現既有測試，請固定相同的模型 revision 和 MP cuts。Plan 預設實測自動 workspace，也可用 `--loss-backend fused --liger-chunk-mem-const N` 鎖定一個候選；推薦訓練命令會保存所選 factor。舊 checkpoint 續訓保留 factor 1，不會默默切換至 auto。
 
 全開 KAI 的 LastKV 需要分段注意力和獨立歷史，部分原生核心與管線模式不適用。**Coverage 只計算本次環境、布局和工作量下可執行的選項**。有指定總預算時，比較對照和反向複測共用預算。預設優先首輪覆蓋各群組，再做反向複測。報告區分 `matched`（數值匹配）、`drift-measured`（FP8 偏差量測）、`unavailable`（硬體或架構等不相容）、`deferred`（需另一布局或專項工作量）及未完成比較。`SCOPED COMPLETE` 表示當次可執行的範圍完整，但其他布局仍未測，報告會列出補測指令。時間不足、數值失敗或無任何有效對照都不會回傳成功。分卡或樣本改變時，請以新一輪的對照為準。
 
@@ -231,8 +241,9 @@ Linux 上若工作目錄有足夠空間，第一組會把初始 FP32 權重暫�
 | chunked | standard | 分塊交叉熵，預設每塊 256 |
 | ddp-standard | standard | 一般交叉熵，將相同的微批次分給多張卡 |
 | ddp | chunked | 分塊交叉熵，將相同的微批次分給多張卡 |
-| bfd-padded | chunked | 依 token 預算重組樣本，仍補齊長度 |
-| padding-free | bfd-padded | 保留相同分組，移除 padding，依樣本分段運算 |
+| bfd-padded | chunked | 以列數乘以最長 decoder 長度限制實體預算，仍補齊長度 |
+| padding-free | chunked | 真正 BFD 以有效 decoder token 加總打包，測整體收益 |
+| padding-free-matched | bfd-padded | 保留安全 padded BFD 分組，僅移除 padding；沒有 padding 時略過 |
 | fused | standard 或 chunked | 選填 `--fused` 測試 Liger |
 | attention、gdn | padding-free | 每次只換一種原生核心 |
 | both | attention | 原生 attention 上再加原生 GDN |
@@ -241,7 +252,7 @@ Linux 上若工作目錄有足夠空間，第一組會把初始 FP32 權重暫�
 
 ## 如何判讀
 
-表格的 `tok/s` 是全域監督 token 吞吐量。`vs ctrl`、`Peak saved` 和判定都以該列的 Control 為準。`vs standard` 另列相對於單卡 Standard CE 的速度差，只有與該基準直接核對數值通過才會顯示。`--focus packing` 會改列 `vs chunked`，用原始分組的分塊 CE 衡量整體收益。Padding-free 的 `vs ctrl` 只衡量在相同 BFD 分組下移除 padding 的效果。
+表格的 `tok/s` 是全域監督 token 吞吐量。`vs ctrl`、`Peak saved` 和判定都以該列的 Control 為準。`vs standard` 另列相對於單卡 Standard CE 的速度差，只有與該基準直接核對數值通過才會顯示。`--focus packing` 會改列 `vs chunked`，用原始分組的分塊 CE 衡量整體收益。Padding-free 的 `vs ctrl` 衡量真正打包相對於固定批次的整體收益；padding-free-matched 才衡量在相同分組下移除 padding 的效果。
 
 例如 DDP 比 chunked 快 35.8%，但 chunked 本身比 standard 慢 10.1%，合計相對 standard 約快 22.1%。
 

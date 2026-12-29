@@ -43,9 +43,13 @@ def validate(row, report):
         raise ValueError('invalid per-device VRAM peaks')
 
 
-def pair(off, on, precision):
+def pair(off, on, precision, *, regrouped=False):
+    # Only a packing-policy change may use a different number of microbatches.
+    # It still measures the exact same examples, tokens and physical budget.
+    if regrouped and (off.get('token_budget') != on.get('token_budget') or off.get('token_budget') is None):
+        raise ValueError('unmatched physical token budget')
     if (off['cuda_indices'] != on['cuda_indices'] or off['world'] != on['world']
-            or off['microbatches'] != on['microbatches'] or off.get('stage_ends') != on.get('stage_ends')):
+            or not regrouped and off['microbatches'] != on['microbatches'] or off.get('stage_ends') != on.get('stage_ends')):
         raise ValueError('unmatched device layout or microbatches')
     if off.get('gdn_dispatch') != on.get('gdn_dispatch'):
         raise ValueError('GDN backend changed between trials')

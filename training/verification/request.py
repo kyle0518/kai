@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from ..planning.hardware import selected_visibility
 from .recipe import fixed_layout
-from .workload import padded_positions, spec_for
+from .workload import batch_shapes, padded_positions, spec_for
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -117,9 +117,11 @@ def launch(worker, clock, experiment, arm, spec, payload, *, name, control, rema
     batches = sum(map(len, spec['ranks']))
     physical = spec['effective_tokens'] if arm.packed else padded_positions(spec)
     padding = 1 - spec['effective_tokens'] / physical
-    if focus in ('batching', 'packing', 'packed-gdn'):
-        print(f'  {batches} microbatches | {len(rows)/batches:.2f} sequences/microbatch '
-              f'| {physical} positions | padding {padding:.1%}', flush=True)
+    if focus in ('batching', 'packing', 'packed-gdn') or arm.grouped or arm.bucket or arm.packed:
+        largest = max(b * n for rank in batch_shapes(spec) for b, n in rank)
+        print(f'  {spec["grouping"]} | {batches} microbatches | {len(rows)/batches:.2f} sequences/microbatch '
+              f'| {physical} positions | padding {padding:.1%} | max {largest} positions/microbatch '
+              f'| budget {spec["token_budget"]}', flush=True)
     started = clock()
 
     events = []
@@ -142,7 +144,7 @@ def launch(worker, clock, experiment, arm, spec, payload, *, name, control, rema
         row['packed_events'] = events
     row.update(name=name, control=control, policy=arm.policy, world=arm.world, token_budget=spec['token_budget'],
                microbatches=batches, sequences_per_batch=len(rows)/batches, padding_ratio=padding,
-               physical_positions=physical,
+               physical_positions=physical, grouping=spec['grouping'], microbatch_shapes=batch_shapes(spec),
                cuda_indices=[] if experiment.cpu else layout.cards,
                elapsed_seconds=clock() - started)
     if deadline < end_by and row['status'] == 'timeout':

@@ -171,7 +171,7 @@ class PlanTests(unittest.TestCase):
             metrics = plan.batching_metrics(padded_args, None, padded, world=1, accumulation=1)
         self.assertEqual(padded.record()['mode'], 'padded-tokens')
         self.assertEqual((metrics['packed_batches'], metrics['valid_tokens']), (3, 44))
-        self.assertAlmostEqual(metrics['padding_ratio'], 8 / 52)
+        self.assertAlmostEqual(metrics['padding_ratio'], 4 / 48)
         self.assertAlmostEqual(metrics['packing_utilization'], 44 / 52)
 
         budget_args = SimpleNamespace(**{**vars(padded_args), 'packing': 'bfd', 'epochs': 2, 'max_steps': 2})
@@ -303,7 +303,7 @@ class PlanTests(unittest.TestCase):
             self.assertFalse(any(p['backend'] == 'fused' for p in plan_search.policies(args, baseline, 2048, 1)))
             args.compare_fused = True
             choices = plan_search.policies(args, baseline, 2048, 1)
-            self.assertIn(dict(backend='fused', liger_version='fixture'), choices)
+            self.assertIn(dict(backend='fused', liger_version='fixture', chunk_mem_const='auto'), choices)
             args.loss_backend = 'standard'
             baseline = dict(backend='standard')
             self.assertEqual([p['backend'] for p in plan_search.policies(args, baseline, 2048, 1)],
@@ -1370,6 +1370,7 @@ class RealModelPlan(unittest.TestCase):
         self.assertTrue(any(row['linear_ce']['backend'] == 'fused' for row in doc['ce_candidates']))
         self.assertEqual(doc['linear_ce']['backend'], 'fused')
         self.assertIn('--loss-backend fused', doc['recommended_usage'])
+        self.assertIn('--liger-chunk-mem-const auto', doc['recommended_usage'])
         self.assertNotIn('--logit-chunk-size', doc['recommended_usage'])
 
     def test_throughput_honors_pinned_ce_and_indivisible_batch(self):

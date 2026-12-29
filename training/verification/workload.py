@@ -42,16 +42,17 @@ def shapes(args, revision):
 
 
 def spec_for(rows, world, packed, budget, prepared, *, grouped=False, bucket=False, batch_size=2):
-    from ..token_batching import length_buckets
+    from ..token_batching import length_buckets, padded_bfd_indices
     from ..variable import pack_indices
 
     if packed or grouped or bucket:
-        group = length_buckets if bucket else pack_indices
+        group = (length_buckets if bucket else padded_bfd_indices if grouped else pack_indices)
         groups = group([n - 1 for _, n, _ in rows], budget)
     else:
         groups = [list(range(i, min(i+batch_size, len(rows)))) for i in range(0, len(rows), batch_size)]
     batches = [[rows[i] for i in batch] for batch in groups]
     return dict(kind='prepared-lengths' if prepared else 'ragged-synthetic',
+                grouping=('length-v1' if bucket else 'physical-bfd-v1' if grouped else 'bfd' if packed else 'fixed'),
                 packing='bfd' if packed else 'off', token_budget=budget if packed or grouped or bucket else None,
                 ranks=[batches[i::world] for i in range(world)], examples=len(rows),
                 effective_tokens=sum(n - 1 for _, n, _ in rows), supervised_tokens=sum(t for _, _, t in rows))
@@ -60,3 +61,18 @@ def spec_for(rows, world, packed, budget, prepared, *, grouped=False, bucket=Fal
 def padded_positions(spec):
     return sum(len(batch) * max(n - 1 for _, n, _ in batch)
                for rank in spec['ranks'] for batch in rank)
+
+def batch_shapes(spec):
+    """Actual decoder input rectangle of each microbatch, per rank."""
+    packed = spec['packing'] == 'bfd'
+    return [[(1, sum(n - 1 for _, n, _ in batch)) if packed
+             else (len(batch), max(n - 1 for _, n, _ in batch))
+             for batch in rank] for rank in spec['ranks']]
+
+
+def same_groups(left, right):
+    """Identical per-rank memberships, even if singleton order changed."""
+    def groups(spec):
+        return [sorted(tuple(sorted(row[0] for row in batch)) for batch in rank)
+                for rank in spec['ranks']]
+    return groups(left) == groups(right)

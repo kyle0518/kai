@@ -7,7 +7,7 @@ from pathlib import Path
 def add_token_batching_options(parser, *, prefix=''):
     """Add the optional token planner flags shared by GPU-facing commands."""
     parser.add_argument(f'--{prefix}packing', choices=('off', 'bucket', 'bfd'), default=None,
-                        help='bucket pads similar lengths, bfd packs isolated sequences, off retains legacy grouping')
+                        help='bucket pads similar lengths, bfd packs isolated sequences, off with a budget uses physical padded BFD (legacy checkpoints retain their grouping)')
     parser.add_argument(f'--{prefix}token-budget', type=int, metavar='N', default=None,
                         help='decoder-token budget per microbatch; automatically chooses its example count')
     parser.add_argument(f'--{prefix}token-budget-scope', choices=('rank', 'global'), default=None,

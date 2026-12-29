@@ -262,9 +262,11 @@ def run(args):
         setattr(baseline_args, name, getattr(args, 'baseline_' + name))
     if baseline_args.packing != 'bfd':
         baseline_args.varlen_gdn = baseline_args.varlen_attention = None
-    if args.baseline_loss_backend is not None or args.baseline_logit_chunk_size is not None:
+    if (args.baseline_loss_backend is not None or args.baseline_logit_chunk_size is not None
+            or getattr(args, 'baseline_liger_chunk_mem_const', None) is not None):
         baseline_args.loss_backend = args.baseline_loss_backend
         baseline_args.logit_chunk_size = args.baseline_logit_chunk_size
+        baseline_args.liger_chunk_mem_const = getattr(args, 'baseline_liger_chunk_mem_const', None)
     baseline_index = candidate_ple_index(baseline_args, revision) if baseline_args.ple else None
     baseline = measure(torch, baseline_args, revision, args.baseline_architecture,
                        args.baseline_parallelism or args.parallelism,
@@ -372,6 +374,7 @@ def parse_args(argv):
     loss_config.check_args(p, args, baseline=True)
     if (not args.lengths and args.mtp != args.baseline_mtp
             and args.baseline_loss_backend is None and args.baseline_logit_chunk_size is None
+            and getattr(args, 'baseline_liger_chunk_mem_const', None) is None
             and args.loss_backend in (None, 'auto', 'chunked', 'streamed')
             and args.logit_chunk_size in (None, 'auto')):
         # The trainer defaults to 128 with MTP and 256 without. Comparing the
@@ -405,6 +408,8 @@ def print_results(report):
             features += f'+lastkv:{size}'
         ce = row['linear_ce']
         loss_name = ce['backend'] + (f"/{ce['chunk_size']}" if 'chunk_size' in ce else '')
+        if ce['backend'] == 'fused':
+            loss_name += f"/{ce.get('chunk_mem_const', 1)}"
         print(f"{label}: {row['architecture']}{features}/{row['parallelism']}: CE={loss_name}, {row['median_ms']:.2f} ms/step, "
               f"{row['effective_tokens_per_second']:.1f} effective tokens/s; "
               f"peak bytes: {row['peak_allocated_bytes_by_device'] or 'not a CUDA run'}")

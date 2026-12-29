@@ -109,8 +109,8 @@ class SearchSpace:
                         args.gradient_accumulation or plan_eta.TRAIN_ACCUMULATION)
         policy_fn = batching_policy if self.batching_policy_fn is None else self.batching_policy_fn
         policy = policy_fn(args, world=replicas, accumulation=accumulation)
-        key = (length, policy.token_budget, policy.packing, policy.bucket)
-        if policy.bucket and key not in memory_shapes:
+        key = (length, policy.token_budget, policy.packing, policy.bucket, getattr(policy, 'padded_bfd', False))
+        if (policy.bucket or getattr(policy, 'padded_bfd', False)) and key not in memory_shapes:
             row_limit_fn = bucket_row_limit if self.bucket_row_limit_fn is None else self.bucket_row_limit_fn
             rows = row_limit_fn(args, revision, length, policy.token_budget)
             memory_shapes[key] = (1, max(length, policy.token_budget), rows)

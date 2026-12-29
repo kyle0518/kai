@@ -8,9 +8,9 @@ Without a token budget, direct training uses fixed-size batches. With a budget, 
 | --- | --- |
 | `--packing bucket` or a budget alone on a fresh run | Group similar lengths. Rows times the longest decoder length must fit the budget. A row shorter than half the longest starts a new batch. |
 | `--packing bfd` | Pack complete sequences with Best-Fit Decreasing and remove padding. |
-| `--packing off` with a budget | Retain legacy padded BFD. Padding can expand the physical rectangle beyond the budget. |
+| `--packing off` with a budget | Physical-budget padded BFD: rows times longest decoder length must fit the budget. |
 
-Omit batching flags on resume to restore the original ordering. New length buckets record `grouping=length-v1`.
+Omit batching flags on resume to restore the original ordering. Buckets record `grouping=length-v1`; new padded BFD records `grouping=physical-bfd-v1`. Old padded checkpoints retain their original sum-budget BFD order, even if padding exceeds the budget.
 
 ## Choosing a configuration with prepared lengths
 

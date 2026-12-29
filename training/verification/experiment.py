@@ -152,6 +152,7 @@ def _metadata(experiment, torch, inventory, minimum):
         report.update(mp_size=args.mp_size, mp_cuts=list(args.mp_cuts))
     rows = experiment.rows
     report.update(budget_seconds=args.budget_seconds, idle_timeout_seconds=args.timeout, examples=len(rows),
+                  token_budget=experiment.token_budget,
                   max_length=args.max_length, chunk_size=args.chunk_size, optimizer=args.optimizer)
     if size := getattr(args, 'lastkv_chunk_size', None):
         report['lastkv_chunk_size'] = size

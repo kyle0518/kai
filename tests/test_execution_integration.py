@@ -129,6 +129,12 @@ def test_packed_checkpoint_source_changes_are_atomic():
         if name in c.CHECKPOINT_CONSISTENCY:
             assert expected == c.CHECKPOINT_CONSISTENCY[name][0]
             expected = c.CHECKPOINT_CONSISTENCY[name][1]
+        if name in c.PHYSICAL_PADDED_BFD:
+            assert expected == c.PHYSICAL_PADDED_BFD[name][0]
+            expected = c.PHYSICAL_PADDED_BFD[name][1]
+        if name in c.LIGER_WORKSPACE:
+            assert expected == c.LIGER_WORKSPACE[name][0]
+            expected = c.LIGER_WORKSPACE[name][1]
         assert file_hash(path) == expected
 
 

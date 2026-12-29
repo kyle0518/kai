@@ -74,8 +74,11 @@ def measure(report, recipe, controls, trial, skip, failures, cost, remaining):
             last = report['runs'][-1]
             effect.update(verdict=last['status'].upper(), reason=last.get('reason') or last.get('error'))
             continue
+        regrouped = options['packed'] != recipe['packed']
+        if regrouped:
+            effect['comparison_scope'] = 'same examples and physical budget; grouping may differ'
         try:
-            change = pair(control, full, precision)
+            change = pair(control, full, precision, regrouped=regrouped)
         except ValueError as error:
             effect.update(verdict='MISMATCH', reason=str(error))
             mismatch(name, error)
@@ -105,7 +108,7 @@ def measure(report, recipe, controls, trial, skip, failures, cost, remaining):
                 try:
                     pair(control, off, precision)
                     pair(full, on, precision)
-                    second = pair(off, on, precision)
+                    second = pair(off, on, precision, regrouped=controls[feature]['packed'] != recipe['packed'])
                     effect['recheck'] = second
                     if second['verdict'] == effect['verdict']:
                         effect['verdict'] = 'CONFIRMED' if second['verdict'] == 'FASTER' else 'HARMFUL'

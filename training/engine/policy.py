@@ -169,6 +169,10 @@ def resolve_batching_args(args, saved=None, *, resuming=False):
         if getattr(args, 'packing', None) is None:
             args.packing = ('bfd' if recorded.get('mode') == 'packed' else
                             'bucket' if recorded.get('grouping') == 'length-v1' else 'off')
+        # A checkpoint without the new grouping marker used sum-token BFD even
+        # when padded. Preserve its exact grouping and rank assignment on resume.
+        args._kai_legacy_padded_bfd = (args.packing == 'off' and recorded.get('mode') == 'padded-tokens'
+                                      and recorded.get('grouping') is None)
         if getattr(args, 'token_budget', None) is None:
             args.token_budget = recorded.get('requested_token_budget', recorded.get('token_budget'))
         if getattr(args, 'token_budget_scope', None) is None:

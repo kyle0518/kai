@@ -38,26 +38,71 @@ def _estimate(args, model, mode, devices, free, native, length):
     opts.parallelism, opts.max_length = mode, length
     mixed = ('bf16' if native else 'off') if opts.mixed_precision == 'auto' else opts.mixed_precision
     profile = (model.get('fp32_muon') or model) if not native else model
+    if getattr(args, 'sweep', False):
+        opts.liger_chunk_mem_const = None  # Fit the unchanged PyTorch control.
     recipe, controls = recipes(opts, devices, model['config'], mixed)
     if getattr(args, 'sweep', False):
         arms = {'combined': controls['checkpoint']}
         if not args.checks or 'ce' in args.checks:
             arms['standard'] = controls['overall']
+            from kai_model import ce, loss_config
+
+            liger = ce.fused_availability()
+            if liger['installed'] and mixed != 'fp16':
+                arms['fused'] = dict(arms['combined'], policy=loss_config.liger_policy(liger['version']))
+                constant = getattr(args, 'liger_chunk_mem_const', None)
+                if constant not in (None, 'auto'):
+                    arms[f'fused-{constant}'] = dict(arms['combined'],
+                                                    policy=loss_config.liger_policy(liger['version'], constant))
         if not args.checks or 'checkpoint' in args.checks:
             arms['alternate'] = recipe
+        if not args.checks or 'packing' in args.checks:
+            base = arms['combined']
+            arms.update(bucket=dict(base, bucket=True), **{
+                'bfd-padded': dict(base, grouped=True),
+                'padding-free': dict(base, packed=True),
+                'padding-free-matched': dict(base, packed=True, grouped=True),
+            })
     else:
         arms = {'combined': recipe, **{('all-off' if name == 'overall' else 'without-' + name): arm
                                        for name, arm in controls.items()}}
     split = mode in MP
     kind = 'split' if split else mode
     shape = model['shape']
-    estimators = {
-        name: plan_memory.stage_estimator(
-            shape, mode=kind, batch_size=opts.batch_size, max_length=length, mixed_precision=mixed,
-            mtp_depth=model['mtp_depth'], linear_ce=arm['policy'], tiled_fused=True,
-            activation_checkpointing=arm['checkpointing'], activation_offload_mib=opts.activation_offload_mib,
-            mp_pipeline=arm['pipeline'], pipeline_window=2 if shape.lastkv_chunk_size else len(devices))
-        for name, arm in arms.items()}
+    def estimate_shapes(arm):
+        if not (arm.get('packed') or arm.get('grouped') or arm.get('bucket')):
+            return {(opts.batch_size, length, None)}
+        from .workload import batch_shapes, shapes, spec_for
+
+        budget = opts.token_budget or length * 5 // 4
+        # Real preparation happens after choosing placement. With prepared
+        # data conservatively bound the physical positions and recurrent rows;
+        # with synthetic lengths estimate the actual rectangles.
+        world = len(devices) if mode in ('ddp', 'fsdp2') else 1
+        samples = opts.examples or 4 * world
+        if opts.data:
+            return {(1, max(length, budget + 1), min(samples, budget))}
+        shape_options = copy(opts)
+        shape_options.examples = samples
+        rows = shapes(shape_options, None)
+        spec = spec_for(rows, world, arm.get('packed', False), budget, False,
+                        grouped=arm.get('grouped', False), bucket=arm.get('bucket', False),
+                        batch_size=opts.batch_size)
+        return {(b, n + 1, len(batch) if arm.get('packed') else None)
+                for rank, sizes in zip(spec['ranks'], batch_shapes(spec), strict=True)
+                for batch, (b, n) in zip(rank, sizes, strict=True)}
+
+    def estimator(arm):
+        functions = [
+            plan_memory.stage_estimator(
+                shape, mode=kind, batch_size=batch, max_length=seq_length, mixed_precision=mixed,
+                mtp_depth=model['mtp_depth'], linear_ce=arm['policy'], tiled_fused=True, padded_rows=rows,
+                activation_checkpointing=arm['checkpointing'], activation_offload_mib=opts.activation_offload_mib,
+                mp_pipeline=arm['pipeline'], pipeline_window=2 if shape.lastkv_chunk_size else len(devices))
+            for batch, seq_length, rows in estimate_shapes(arm)]
+        return lambda *a: max((stage(*a) for stage in functions), key=lambda peak: peak.required)
+
+    estimators = {name: estimator(arm) for name, arm in arms.items()}
     cuts = ()
     if split:
         costs = profile['mp_costs']
@@ -124,7 +169,7 @@ def _layouts(args, model, devices, nccl):
 
 def choose(args, torch, count, model):
     """Keep explicit sizes and hardware choices. Never shrink a supplied workload."""
-    if (args.data and not getattr(args, 'sweep', False) or args.packing == 'bfd' or not model.get('shape')
+    if (args.data and not getattr(args, 'sweep', False) or not model.get('shape')
             or args.max_length > model['config']['max_position_embeddings']):
         return
     free, native = {}, {}

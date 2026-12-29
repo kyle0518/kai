@@ -18,7 +18,7 @@ class Candidate:
 
 
 def candidates(exp, base):
-    from kai_model import ce
+    from kai_model import ce, loss_config
     from .. import float8_training
 
     args = exp.args
@@ -41,8 +41,12 @@ def candidates(exp, base):
     yield case('ce', 'standard', policy=dict(backend='standard'))
     yield case('checkpoint', 'alternate', checkpointing='alternate')
     yield case('ce', 'streamed', valid, policy=dict(backend='streamed', chunk_size=args.chunk_size))
-    yield case('ce', 'fused', cuda or valid or liger['reason'],
-               policy=dict(backend='fused', liger_version=liger['version']))
+    fused_reason = cuda or valid or liger['reason']
+    yield case('ce', 'fused', fused_reason, policy=loss_config.liger_policy(liger['version']))
+    constant = getattr(args, 'liger_chunk_mem_const', None)
+    if constant not in (None, 'auto'):
+        yield case('ce', f'fused-{constant}', fused_reason,
+                   policy=loss_config.liger_policy(liger['version'], constant))
     yield case('ce', 'cut', cuda or ('requires BF16 on SM80+' if precision != 'bf16' else cut['reason']),
                policy=dict(backend='cut', cce_version=cut['version']))
     yield case('kernels', 'liger-ops', cuda or liger['reason'] or (
@@ -130,7 +134,15 @@ def candidates(exp, base):
     fixed = None if varied else 'uniform lengths, no padding to remove'
     yield case('packing', 'bucket', fixed, bucket=True)
     yield case('packing', 'bfd-padded', fixed, grouped=True)
-    yield case('packing', 'padding-free', fixed, control='bfd-padded', packed=True)
+    # The real training BFD policy may choose different groups under the same
+    # budget. Its net speed must be measured against the original control.
+    yield case('packing', 'padding-free', fixed, packed=True)
+    # Isolate padding removal separately, using exactly the safe padded groups.
+    from .workload import padded_positions
+    padded = replace(base, grouped=True).workload(exp)
+    paired = fixed or ('no padding in the physical-budget groups'
+                       if padded_positions(padded) == padded['effective_tokens'] else None)
+    yield case('packing', 'padding-free-matched', paired, control='bfd-padded', packed=True, grouped=True)
     segmented = 'LastKV needs independent histories and segmented execution' if lastkv else None
     attention_reason = fixed or segmented or cuda or ('requires CUDA BF16/FP16' if precision == 'off' else None)
     gdn_reason = fixed or segmented or cuda or (
@@ -249,7 +261,8 @@ def coverage(report):
         elif row.get('cost_comparison') is not None:
             drift += 1
             item.update(status='drift-measured', verdict=row['cost_comparison']['verdict'])
-        elif row.get('reason') == 'identical groups, reusing the control':
+        elif row.get('reason') in ('identical groups, reusing the control',
+                                   'no padding in the physical-budget groups'):
             item.update(status='unavailable', reason=row['reason'])
         elif row['status'] == 'fallback':
             item.update(status='unavailable', reason=row.get('error') or 'requested native backend fell back')

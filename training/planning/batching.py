@@ -91,7 +91,7 @@ def batching_update_budget(args, revision, policy, *, world):
     # A whole update covers consecutive bins regardless of rank assignment.
     # Reuse counts across CE, placement and replica counts for complete epochs.
     counts = getattr(args, '_kai_bin_counts', {})
-    key = policy.packing, policy.bucket, policy.token_budget
+    key = policy.packing, policy.bucket, policy.padded_bfd, policy.token_budget
     first = None
     if key not in counts:
         first = build_epoch_plan(dataset, policy, world=world, epoch=0)
@@ -156,7 +156,7 @@ def batching_metrics(args, revision, policy, *, world, accumulation):
         dataset = SimpleNamespace(example_lengths=lambda: lengths, supervised_lengths=lambda: supervised)
         epoch = build_epoch_plan(dataset, policy, world=world, epoch=0)
         if hasattr(args, '_kai_bin_counts'):
-            args._kai_bin_counts[policy.packing, policy.bucket, policy.token_budget] = len(epoch.bins)
+            args._kai_bin_counts[policy.packing, policy.bucket, policy.padded_bfd, policy.token_budget] = len(epoch.bins)
         return dict(epoch_metrics(epoch), epoch=0, examples=len(lengths),
                     sequences_per_batch=len(lengths) / len(epoch.bins),
                     optimizer_steps=len(epoch), world=world,

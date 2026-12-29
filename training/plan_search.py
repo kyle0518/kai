@@ -1,7 +1,7 @@
 """Bound the planner's CE search and match work per update across layouts."""
 from math import lcm
 
-from kai_model import ce
+from kai_model import ce, loss_config
 
 from . import plan_eta
 
@@ -27,7 +27,7 @@ def _fused_policy(args):
     availability = getattr(args, '_fused_ce', None) or ce.fused_availability()
     if not availability['installed']:
         return None
-    return dict(backend='fused', liger_version=availability['version'])
+    return loss_config.liger_policy(availability['version'], getattr(args, 'liger_chunk_mem_const', None))
 
 
 def policies(args, baseline, length, batch):
@@ -79,6 +79,8 @@ def policies(args, baseline, length, batch):
 def label(policy):
     if not policy:
         return ''
+    if policy['backend'] == 'fused':
+        return f"fused/{policy.get('chunk_mem_const', 1)}"
     return policy['backend'] + (f"/{policy['chunk_size']}" if 'chunk_size' in policy else '')
 
 

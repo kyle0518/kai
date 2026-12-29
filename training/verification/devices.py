@@ -75,6 +75,9 @@ def cuda_setup(args, torch, count):
 
     print('Checking per-GPU memory before allocating synthetic weights', flush=True)
     options = SimpleNamespace(**{'architecture': 'dense', **vars(args)})
+    if getattr(args, 'focus', 'all') != 'combo':
+        # A requested Liger comparison is not the control's CE policy.
+        options.liger_chunk_mem_const = None
     cached = getattr(args, '_verify_model_budget', None)
     revision, model = cached if cached is not None else hardware.model_budget(options, torch)
     if getattr(args, 'sweep', False) and getattr(args, '_combo_auto', False):

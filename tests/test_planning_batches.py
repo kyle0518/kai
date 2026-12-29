@@ -43,10 +43,13 @@ def test_cpt_context_search_reads_documents_once_and_preserves_eod(tmp_path, mon
 def test_length_buckets_bound_physical_work_and_preserve_long_rows():
     lengths = [129, 80, 80, 32, 32, 16, 8, 8, 8, 8, 1, 1]
     rows = [[i, n + 1, n] for i, n in enumerate(lengths)]
-    legacy = spec_for(rows, 1, False, 96, True, grouped=True)
+    from training.variable import pack_indices
+    legacy = sum(len(b) * max(lengths[i] for i in b) for b in pack_indices(lengths, 96))
     bucket = spec_for(rows, 1, False, 96, True, bucket=True)
-    assert padded_positions(bucket) < padded_positions(legacy)
-    assert bucket['supervised_tokens'] == legacy['supervised_tokens'] == sum(lengths)
+    physical = spec_for(rows, 1, False, 96, True, grouped=True)
+    assert padded_positions(bucket) < legacy
+    assert padded_positions(physical) < legacy
+    assert bucket['supervised_tokens'] == physical['supervised_tokens'] == sum(lengths)
     bins = token_batching.length_buckets(lengths, 96)
     assert bins[0] == (0,)
     assert sorted(i for b in bins for i in b) == list(range(len(rows)))

@@ -92,6 +92,7 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--parallelism MODE` | Unset (automatic) | Pin `ddp`, `fsdp2`, `mp` or `mp-pipeline`. Dense CPT also supports `cp` and `cp-fsdp2`. |
 | `--max-length N` | Start at `2048` tokens | Try shorter windows only if no length was specified. |
 | `--loss-backend` / `--logit-chunk-size` | `auto` | Timed CPT searches filter CE candidates by precision, installed packages and memory. Pin a backend or a chunk size to narrow the search. |
+| `--liger-chunk-mem-const N\|auto` | `auto` | Liger fused CE workspace factor. Auto targets ≤128 projected rows per tile; 1 is legacy. Resumed checkpoints preserve their recorded policy. |
 | `--[no-]compare-streamed` | Automatic for CPT | Allow tiled PyTorch gradient precomputation in timed multi-chunk FP32 or BF16 searches with automatic CE. |
 | `--[no-]compare-fused` | Auto for CPT | Timed BF16/FP32 CPT plans include installed Liger automatically. An explicit CE or chunk size pins the choice unless you add `--compare-fused`. Use `--no-compare-fused` to disable the extra comparison. |
 | `--batch-size N` | Automatic | Pin examples per GPU. Throughput can test divisors of the global batch when omitted. |
@@ -161,6 +162,7 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--max-steps` | Unset (no step cap) | `--max-steps 2000` stops at 2,000 total optimizer updates or the epoch limit, whichever comes first. |
 | `--max-length` | `2048` tokens | `--max-length 1024` uses shorter windows. For [SFT/QAT](../guides/training-stages.md#sft), the limit includes the dialogue history and final answer. |
 | `--loss-backend {auto,standard,chunked,fused,streamed,cut}` | `auto` | CPU and CUDA default to PyTorch chunks. TPU supports only `standard`. |
+| `--liger-chunk-mem-const N\|auto` | `auto` | Liger fused CE workspace factor. Auto targets ≤128 projected rows per tile; 1 is legacy. Resumed checkpoints preserve their recorded policy. |
 | `--logit-chunk-size N` | `auto` | Up to 256 supervised positions per projection, or 128 with MTP. Available with `auto`, `chunked` and `streamed`. |
 | `--attention-backend` | `auto` (SDPA on CUDA) | Pin `eager`, `sdpa` or a compatible local `flash_attention_2`, `flash_attention_3` or `flash_attention_4`. For packing use `--varlen-attention`. |
 | `--fused-ops {torch,liger}` | `torch` | Select Qwen3.5 RMSNorm and SwiGLU for CUDA CPT/SFT independently of CE. Plan also accepts `auto`. |

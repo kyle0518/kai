@@ -92,6 +92,7 @@ CPT 吞吐量規劃會在不更改使用者指定架構及手動固定設定的�
 | `--parallelism MODE` | 不設定則自動選擇 | 指定後只評估該模式。一般有 `ddp`、`fsdp2`、`mp`、`mp-pipeline`。Dense CPT 另有 `cp`、`cp-fsdp2`。 |
 | `--max-length N` | 先試 `2048` tokens | 只有沒指定時才會嘗試縮短。 |
 | `--loss-backend` / `--logit-chunk-size` | `auto` | 有測速的 CPT 依精度、套件與顯存篩選可用的 CE。可指定後端或分塊大小。 |
+| `--liger-chunk-mem-const N\|auto` | `auto` | Liger fused CE 的 workspace factor。自動目標是每 tile ≤128 個位置；1 為舊行為。舊 checkpoint 保留其設定。 |
 | `--[no-]compare-streamed` | CPT 自動 | 自動選 CE 時，允許在多塊投影的 FP32 或 BF16 吞吐量搜尋中加入 streamed。 |
 | `--[no-]compare-fused` | CPT 自動 | 有測速的 CPT 在 BF16／FP32 下自動納入已安裝的 Liger。指定 CE 或固定分塊大小會限制候選，可另加 `--compare-fused` 比較。用 `--no-compare-fused` 關閉額外比較。 |
 | `--batch-size N` | 自動 | 固定每卡微批大小。省略時，throughput 可在符合全域批次的因數中挑選。 |
@@ -162,6 +163,7 @@ CPT 吞吐量規劃會在不更改使用者指定架構及手動固定設定的�
 | `--max-steps` | 不設定，沒有步數上限 | `--max-steps 2000` 最多累計更新 2,000 次；輪數先跑完就先停。 |
 | `--max-length` | `2048` tokens | `--max-length 1024` 可縮短視窗。[SFT／QAT](../guides/training-stages.zh-TW.md#sft) 的上限包含對話歷史和最後回答。 |
 | `--loss-backend {auto,standard,chunked,fused,streamed,cut}` | `auto` | CPU 和 CUDA 預設使用 PyTorch 分塊計算。TPU 只支援 `standard`。 |
+| `--liger-chunk-mem-const N\|auto` | `auto` | Liger fused CE 的 workspace factor。自動目標是每 tile ≤128 個位置；1 為舊行為。舊 checkpoint 保留其設定。 |
 | `--logit-chunk-size N` | `auto` | 每次投影最多 256 個受監督位置，啟用 MTP 時為 128。只適用於 `auto`、`chunked` 或 `streamed`。 |
 | `--attention-backend` | `auto`（CUDA 用 SDPA） | 可指定 `eager`、`sdpa` 或本機相容的 `flash_attention_2`、`flash_attention_3`、`flash_attention_4`。打包時用 `--varlen-attention`。 |
 | `--fused-ops {torch,liger}` | `torch` | CUDA CPT／SFT 的 Qwen3.5 RMSNorm 與 SwiGLU。可與 CE 後端分開選，Plan 亦接受 `auto`。 |

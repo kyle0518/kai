@@ -45,9 +45,10 @@ def _batch_work(rows, batches, seed):
         return 0., 1
     lengths = [n - 1 for n in rows[0]]
     if batches.budget:
-        from ..token_batching import length_buckets
+        from ..token_batching import length_buckets, padded_bfd_indices
         from ..variable import pack_indices
-        group = pack_indices if batches.packing == 'bfd' else length_buckets
+        group = (pack_indices if batches.packing == 'bfd' else padded_bfd_indices
+                 if batches.packing == 'off' else length_buckets)
         bins = group(lengths, batches.budget)
         if batches.packing == 'bfd':
             return 0., len(bins)

@@ -151,10 +151,11 @@ class VerifyTests(unittest.TestCase):
 
     def test_packing_targets_native_kernel_and_long_ce_has_no_padding(self):
         native = dict(gdn_dispatch=['fla'])
-        report, calls = self.simulate(native, native, focus='packing', extra=[native, dict(status='fallback')])
+        report, calls = self.simulate(native, native, focus='packing', extra=[native, native, dict(status='fallback')])
         self.assertEqual(calls[0]['linear_ce']['backend'], 'chunked')
         self.assertEqual(calls[-1]['probe_kind'], 'gdn')
-        self.assertEqual(calls[-1]['workload'], calls[-2]['workload'])
+        self.assertEqual(calls[-1]['workload'], calls[2]['workload'])
+        self.assertEqual(calls[1]['workload']['ranks'], calls[3]['workload']['ranks'])
         report, calls = self.simulate({}, {}, focus='long-ce')
         self.assertEqual(len(calls), 2)
         for call in calls:
@@ -256,11 +257,12 @@ class VerifyTests(unittest.TestCase):
 
         for rate, expected in [(282., 'CONFIRMED'), (350., 'INCONCLUSIVE')]:
             report, calls = self.simulate(speed(327.8), speed(280.6), focus='packing',
-                                          extra=[speed(351.7), speed(353.3), speed(rate)],
-                                          durations=[48, 36, 31, 30, 37])
-            self.assertEqual(len(calls), 5)
-            self.assertEqual(calls[2]['workload'], calls[3]['workload'])
-            self.assertEqual(calls[1]['workload'], calls[4]['workload'])
+                                          extra=[speed(351.7), speed(350.), speed(353.3), speed(rate)],
+                                          durations=[48, 36, 31, 30, 37, 30])
+            self.assertEqual(len(calls), 6)
+            self.assertEqual(calls[2]['workload'], calls[4]['workload'])
+            self.assertEqual(calls[0]['workload'], calls[5]['workload'])
+            self.assertEqual(calls[1]['workload']['ranks'], calls[3]['workload']['ranks'])
             runs = {r['name']: r for r in report['runs']}
             self.assertEqual(runs['repeat-control']['status'], 'passed')
             result = runs['padding-free']
@@ -270,23 +272,24 @@ class VerifyTests(unittest.TestCase):
 
     def test_grouped_candidate_is_remeasured_too(self):
         fast = dict(step_seconds=[.8] * 5, tokens_per_second=125.)
-        report, calls = self.simulate({}, fast, focus='packing', extra=[fast, fast, {}])
-        self.assertEqual(len(calls), 5)
-        self.assertEqual(calls[1]['workload'], calls[3]['workload'])
-        self.assertEqual(calls[0]['workload'], calls[4]['workload'])
+        report, calls = self.simulate({}, fast, focus='packing', extra=[fast, fast, fast, {}])
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(calls[1]['workload'], calls[4]['workload'])
+        self.assertEqual(calls[0]['workload'], calls[5]['workload'])
         self.assertEqual(report['runs'][1]['comparison']['verdict'], 'CONFIRMED')
 
-    def test_no_bfd_start_when_padding_would_use_recheck_budget(self):
+    def test_safe_padded_bfd_runs_with_budget_without_inventing_reverse_pair(self):
         fast = dict(step_seconds=[3.] * 5, tokens_per_second=130.)
         report, calls = self.simulate(
             dict(step_seconds=[4.] * 5, snapshot_status='saved', initialization_seconds=15),
             dict(step_seconds=[4.] * 5, warmup_seconds=4.), memory=(12, 12), parallelism='auto',
-            extra=[fast, {}, fast, dict(step_seconds=[4.] * 5)],
-            durations=[46, 32, 31, 91, 31, 31])
+            extra=[fast, {}, {}, fast, dict(step_seconds=[4.] * 5)],
+            durations=[46, 32, 31, 91, 10, 31, 31])
         runs = {r['name']: r for r in report['runs']}
-        self.assertEqual(runs['bfd-padded']['status'], 'skipped')
-        self.assertIn('estimate', runs['bfd-padded']['reason'])
-        self.assertEqual(runs['ddp-standard']['comparison']['verdict'], 'CONFIRMED')
+        self.assertEqual(runs['bfd-padded']['status'], 'passed')
+        self.assertTrue(all(b * n <= 40 for rank in runs['bfd-padded']['microbatch_shapes'] for b, n in rank))
+        self.assertEqual(runs['ddp-standard']['comparison']['verdict'], 'FASTER')
+        self.assertEqual(runs['recheck']['status'], 'skipped')
         self.assertEqual(len(calls), 6)
 
 class GdnDiagnosticTests(unittest.TestCase):

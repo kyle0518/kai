@@ -96,7 +96,7 @@ def doctor(argv):
     check_compile_workers(p, args)
     loss_config.check_args(p, args)
     if not args.check_ce and (args.loss_backend is not None or args.logit_chunk_size is not None):
-        p.error('--loss-backend and --logit-chunk-size require --check-ce')
+        p.error('--loss-backend and CE workspace options require --check-ce')
     if args.require_gdn_kernels and args.gdn_kernels == 'off':
         p.error('--require-gdn-kernels cannot be combined with --gdn-kernels off')
     if args.device == 'cpu':
@@ -256,7 +256,8 @@ def check_environment(args, progress, *, report=None):
 
             progress.update('cpu: Testing CE backends and gradients', tty_only=True)
             chunk = args.logit_chunk_size if type(args.logit_chunk_size) is int else 256
-            ce_report = ce.probe(torch, device, dtype, requested=args.loss_backend, chunk_size=chunk)
+            ce_report = ce.probe(torch, device, dtype, requested=args.loss_backend, chunk_size=chunk,
+                                 liger_chunk_mem_const=getattr(args, 'liger_chunk_mem_const', None))
             environment['gpus'][0]['ce'] = ce_report
             progress.clear()
             print(f'cpu: CE {ce.format_probe(ce_report)}', flush=True)
@@ -357,7 +358,8 @@ def check_environment(args, progress, *, report=None):
 
             progress.update(f'{label}: Testing CE backends and gradients', count=running, tty_only=True)
             chunk = args.logit_chunk_size if type(args.logit_chunk_size) is int else 256
-            ce_report = ce.probe(torch, device, dtype, requested=args.loss_backend, chunk_size=chunk)
+            ce_report = ce.probe(torch, device, dtype, requested=args.loss_backend, chunk_size=chunk,
+                                 liger_chunk_mem_const=getattr(args, 'liger_chunk_mem_const', None))
             gpu['ce'] = ce_report
             progress.clear()
             print(f'{label}: CE {ce.format_probe(ce_report)}', flush=True)

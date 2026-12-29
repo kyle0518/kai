@@ -6,6 +6,7 @@ from . import budget, display, lastkv
 from .evidence import compare, validate
 from .experiment import Experiment
 from .request import Arm, launch, payload_for
+from .workload import padded_positions, same_groups
 
 
 @dataclass
@@ -54,9 +55,13 @@ class Runner:
         if reason:
             return self.skip(name, reason)
         spec = arm.workload(exp)
+        if not all(spec['ranks']):
+            return self.skip(name, 'too few groups to supply all ranks')
+        if arm.packed and arm.grouped and padded_positions(spec) == spec['effective_tokens']:
+            return self.skip(name, 'no padding in the physical-budget groups')
         if exp.focus != 'combo' and (arm.grouped or arm.bucket) and not arm.packed and not repeat:
             prior = self.workloads[control]
-            if spec['ranks'] == prior['ranks']:
+            if same_groups(spec, prior):
                 self.results[name] = self.results[control]
                 self.workloads[name] = spec
                 return self.skip(name, 'identical groups, reusing the control')

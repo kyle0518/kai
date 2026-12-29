@@ -38,19 +38,22 @@ def recipes(args, devices, config, precision):
         raise ValueError(f'{args.attention_backend} is unavailable for this model, precision or device')
     packed = args.packing == 'bfd'
     recipe = dict(policy=policy, compile_mode=args.compile_mode, checkpointing=args.activation_checkpointing,
-                  pipeline=args.parallelism == 'mp-pipeline', packed=packed, grouped=packed,
+                  pipeline=args.parallelism == 'mp-pipeline', packed=packed, grouped=False,
                   h2d=args.h2d_prefetch, dense_attention=args.attention_backend, fused_ops=args.fused_ops,
                   world=len(devices) if args.parallelism in ('ddp', 'fsdp2') else 1,
                   batched_copy=bool(args.ddp_batched_grad_copy), fsdp_policy=args.fsdp_policy or 'full',
                   fsdp_depth=args.fsdp_prefetch_depth or 0)
     # The off state for "checkpoint" restores the trainer's full recomputation.
-    # Keep BFD group membership even when switching back to padded execution.
+    # Hold the sample set and physical budget fixed when switching back to
+    # padded BFD. Membership can change because a padded row costs its width.
     defaults = {'compile': ('compile_mode', 'off'), 'checkpoint': ('checkpointing', 'full'),
                 'ce': ('policy', dict(backend='standard')), 'pipeline': ('pipeline', False),
                 'packing': ('packed', False), 'h2d': ('h2d', 'off'), 'attention': ('dense_attention', 'sdpa'),
                 'fused-ops': ('fused_ops', 'torch'), 'grad-copy': ('batched_copy', False),
                 'fsdp-prefetch': ('fsdp_depth', 0)}
     disabled = {feature: {key: value} for feature, (key, value) in defaults.items() if recipe[key] != value}
+    if packed:
+        disabled['packing']['grouped'] = True
     keep, delay = fsdp2.keep_weights(recipe['fsdp_policy']), fsdp2.delay_sync(recipe['fsdp_policy'])
     if keep:
         disabled['fsdp-keep'] = dict(fsdp_policy='accumulate' if delay else 'full')

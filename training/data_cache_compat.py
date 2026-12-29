@@ -1096,6 +1096,25 @@ LENGTH_BUCKETS = {
 }
 
 
+# Physical-budget padded BFD is a new opt-in grouping identity. Existing
+# fixed, packed, bucket and legacy padded checkpoints retain their old math
+# and exact grouping; never migrate a new physical-bfd-v1 record backwards.
+PHYSICAL_PADDED_BFD = {
+    'engine/policy.py': (LENGTH_BUCKETS['engine/policy.py'][1],
+                         'd161e569dc999a8c42f79419766c003a26cfd3d5739491bde957db70026b68f0'),
+    'token_batching.py': (LENGTH_BUCKETS['token_batching.py'][1],
+                          '6fcab2c3afcf8d02a228ba3370a158a8cabcfad036e5a2b9e12f7ca56e07eb73'),
+}
+
+
+def before_physical_padded_bfd(current):
+    if (current.get('batching') or {}).get('grouping') == 'physical-bfd-v1':
+        return None
+    if 'batching' in current and current.get('source_sha256', {}).get('token_batching.py') != PHYSICAL_PADDED_BFD['token_batching.py'][1]:
+        return None
+    return _before_source_change(current, PHYSICAL_PADDED_BFD, anchor='engine/policy.py')
+
+
 def before_engine_split(current):
     stage = current.get('stage')
     sources = current.get('source_sha256', {})
@@ -1380,6 +1399,25 @@ def before_mp_stream_ownership(current):
     return _before_source_change(current, MP_STREAM_OWNERSHIP, anchor='mp_pipeline.py')
 
 
+# Auto Liger tiling is a new explicit CE policy. The other backends and
+# older fused checkpoints (the omitted constant means the original class)
+# retain their execution order. Bridge only these two audited source digests.
+LIGER_WORKSPACE = {
+    'projection.py': ('8bcf44297e278ae0da480676e085f1305c85a1d76053813af7f8d78490ad4a41',
+                      '2561c62c5ce63e57a232ec44c6462bb534408224c4ea6200692933ac586f53b8'),
+    'loss_config.py': ('f9f52024412510041f381b6abb833f21e1b581a37f329e9e88d141275db333ca',
+                       '0404b56af54966146f4ea4baec496479cf93098500e94dac253438ee1e451a7a'),
+}
+
+
+def before_liger_workspace(current):
+    if 'chunk_mem_const' in (current.get('linear_ce') or {}):
+        return None
+    if not LIGER_WORKSPACE.keys() <= current.get('source_sha256', {}).keys():
+        return None
+    return _before_source_change(current, LIGER_WORKSPACE, anchor='projection.py')
+
+
 def pre_cpt_tokens_match(previous, current):
     """Match resume signatures without accepting a missing execution pin."""
     if not isinstance(current, dict) or not _plan_storage_pin_matches(current):
@@ -1392,6 +1430,14 @@ def _pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    if (current.get('source_sha256', {}).get('engine/policy.py') == PHYSICAL_PADDED_BFD['engine/policy.py'][1]
+            and previous.get('source_sha256', {}).get('engine/policy.py') != PHYSICAL_PADDED_BFD['engine/policy.py'][1]):
+        prior = before_physical_padded_bfd(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
+    if (current.get('source_sha256', {}).get('projection.py') == LIGER_WORKSPACE['projection.py'][1]
+            and previous.get('source_sha256', {}).get('projection.py') != LIGER_WORKSPACE['projection.py'][1]):
+        prior = before_liger_workspace(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if (current.get('source_sha256', {}).get('mp_pipeline.py') == MP_STREAM_OWNERSHIP['mp_pipeline.py'][1]
             and previous.get('source_sha256', {}).get('mp_pipeline.py') != MP_STREAM_OWNERSHIP['mp_pipeline.py'][1]):
         prior = before_mp_stream_ownership(current)

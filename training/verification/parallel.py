@@ -32,12 +32,12 @@ def _required(exp, model, native_bf16, arm):
     """Estimate every microbatch of the actual group (including packed positions)."""
     shape = model['shape']
     state = (model.get('fp32_muon') or model)['single'] if not native_bf16 else model['single']
+    from .workload import batch_shapes
+
     result = sum(state)
-    for batch in arm.workload(exp)['ranks'][0]:
-        if arm.packed:
-            batch_size, length = 1, 1 + sum(n - 1 for _, n, _ in batch)
-        else:
-            batch_size, length = len(batch), max(n for _, n, _ in batch)
+    spec = arm.workload(exp)
+    for batch, (batch_size, decoder_length) in zip(spec['ranks'][0], batch_shapes(spec)[0], strict=True):
+        length = decoder_length + 1
         estimate = plan_memory.stage_estimator(
             shape, mode='single', batch_size=batch_size, max_length=length,
             mixed_precision=exp.precision, mtp_depth=model['mtp_depth'], linear_ce=arm.policy,

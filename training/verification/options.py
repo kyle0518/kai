@@ -10,13 +10,13 @@ from .recipe import CHECKS, DEFAULT_CHECKS, FEATURES, GROUP_FOCUS, MP, SINGLE_SE
 def add_options(parser):
     from kai_model import loss_config
 
-    group = parser.add_argument_group('combined ablation (--focus combo)')
+    group = parser.add_argument_group('combined ablation (--focus combo); Liger workspace also applies to CE checks')
     loss_config.add_options(group)
     group.add_argument('--activation-checkpointing',
                        choices=('full', 'alternate', *activations.SELECTIVE, 'off', 'offload'),
                        help='compare against full recomputation (default alternate)')
     group.add_argument('--batch-size', type=int, help='fixed examples per microbatch per rank (default 1)')
-    group.add_argument('--packing', choices=('off', 'bfd'), help='compare padding-free against the same padded groups')
+    group.add_argument('--packing', choices=('off', 'bfd'), help='compare true BFD against physical-budget padded BFD on the same examples')
     group.add_argument('--h2d-prefetch', choices=('off', 'on'))
     group.add_argument('--attention-backend', choices=('sdpa', *kernels.FLASH))
     group.add_argument('--fused-ops', choices=('torch', 'liger'))
@@ -54,6 +54,12 @@ def check_combination(parser, args):
     from .. import execution
 
     if args.focus != 'combo':
+        if args.liger_chunk_mem_const is not None:
+            if (args.sweep and args.checks and 'ce' not in args.checks
+                    or not args.sweep and args.focus not in ('all', 'ce', 'long-ce')):
+                parser.error('--liger-chunk-mem-const needs a CE comparison')
+            if not args.sweep:
+                args.fused = True
         if (not args.sweep and args.parallelism in (*MP, 'fsdp2') or
                 any(getattr(args, name) is not None for name in (
                     'loss_backend', 'logit_chunk_size', 'activation_checkpointing', 'batch_size', 'packing',
@@ -61,6 +67,7 @@ def check_combination(parser, args):
                     'fsdp_prefetch_depth', 'ablate'))):
             parser.error('Combined recipe options require --focus combo')
         if not args.sweep:
+            loss_config.check_args(parser, args, fused_candidate=True)
             return
         if args.compile_mode is not None:
             parser.error('Use --checks compile for both modes, or --focus compile for one scope')
@@ -99,7 +106,7 @@ def check_combination(parser, args):
         parser.error('Choose one of --chunk-size or --logit-chunk-size')
     if args.chunk_size is not None:
         args.logit_chunk_size = str(args.chunk_size)
-    loss_config.check_args(parser, args)
+    loss_config.check_args(parser, args, fused_candidate=args.sweep)
     args.chunk_size = args.logit_chunk_size if type(args.logit_chunk_size) is int else (128 if args.mtp else 256)
     args.batch_size = args.batch_size or 1
     args.activation_checkpointing = args.activation_checkpointing or 'alternate'

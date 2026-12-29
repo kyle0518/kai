@@ -478,7 +478,9 @@ class CacheTests(unittest.TestCase):
         paths = {name: root / ('kai_model' if name in ('projection.py', 'forward.py', 'mtp.py') else 'training') / name
                  for name in compat.MULTI_DATASET_VALIDATION_PRE_MERGE}
         current_sources = {name: file_hash(path) for name, path in paths.items()}
-        for changes in (compat.CHECKPOINT_CONSISTENCY, compat.CPT_EXECUTION, compat.LASTKV_OFF, compat.FSDP_POLICIES, compat.NWAY_MP):
+        for changes in (compat.LIGER_WORKSPACE, compat.MP_STREAM_OWNERSHIP,
+                        compat.CHECKPOINT_CONSISTENCY, compat.CPT_EXECUTION,
+                        compat.LASTKV_OFF, compat.FSDP_POLICIES, compat.NWAY_MP):
             for name in current_sources.keys() & changes.keys():
                 old, new = changes[name]
                 self.assertEqual(current_sources[name], new)

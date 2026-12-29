@@ -107,6 +107,14 @@ class VerificationDefaultTests(unittest.TestCase):
         self.assertEqual(args.focus, 'ce')
         self.assertEqual(args.optimizer, 'adafactor')
 
+    def test_explicit_liger_workspace_keeps_cpu_control_and_reports_both_unavailable(self):
+        report, calls = self.invoke(['--checks', 'ce', '--liger-chunk-mem-const', '1'])
+        checks = {c['name']: c['status'] for c in report['checks']}
+        self.assertEqual(checks['fused'], 'unavailable')
+        self.assertEqual(checks['fused-1'], 'unavailable')
+        self.assertTrue(all(p['linear_ce']['backend'] != 'fused' for p in calls))
+        self.assertEqual(calls[0]['linear_ce']['backend'], 'chunked')
+
     def test_fp8_drift_and_native_fallback_are_not_parity_matches(self):
         from training.verification.float8 import compare_cost
 
@@ -279,6 +287,14 @@ class VerificationDefaultTests(unittest.TestCase):
               patch.object(float8_training, 'supported', return_value=True),
               patch.object(float8_training, 'validate_config')):
             candidates = {c.name: c for c in sweep.candidates(exp, base)}
+            self.assertEqual(candidates['fused'].arm.policy['chunk_mem_const'], 'auto')
+            self.assertNotIn('fused-1', candidates)
+            args.liger_chunk_mem_const = 1
+            alternatives = {c.name: c for c in sweep.candidates(exp, base)}
+            self.assertEqual(alternatives['fused-1'].arm.policy['chunk_mem_const'], 1)
+            self.assertEqual(alternatives['fused-1'].control, alternatives['fused'].control)
+            self.assertEqual(alternatives['fused-1'].arm.workload(exp), alternatives['fused'].arm.workload(exp))
+            args.liger_chunk_mem_const = None
             self.assertIsNone(candidates['flash_attention_2'].unavailable)
             self.assertIsNone(candidates['fsdp-prefetch'].unavailable)
             self.assertEqual(candidates['fsdp-prefetch-1'].arm.fsdp_depth, 1)

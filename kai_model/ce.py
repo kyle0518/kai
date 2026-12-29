@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
 
-from .loss_config import BACKENDS as ALL_BACKENDS
+from .loss_config import BACKENDS as ALL_BACKENDS, liger_policy
 
 BACKENDS = ALL_BACKENDS[1:]
 
@@ -126,7 +126,7 @@ def numerical_check(torch, device, policy, *, dtype=None, vocab_size=320, hidden
                 max_abs_delta=deltas, rtol=rtol, atol=atol)
 
 
-def probe(torch, device, dtype=None, *, requested=None, chunk_size=3):
+def probe(torch, device, dtype=None, *, requested=None, chunk_size=3, liger_chunk_mem_const=None):
     """Check native CE always and Liger when requested or installed.
 
     Optional Liger failures are reported without making the native PyTorch path
@@ -168,7 +168,7 @@ def probe(torch, device, dtype=None, *, requested=None, chunk_size=3):
         rows['fused'] = dict(status='unavailable', policy=dict(backend='fused'),
                              reason='Liger fused CE requires BF16 or FP32, not FP16')
     else:
-        check('fused', dict(backend='fused'))
+        check('fused', liger_policy(fused['version'], liger_chunk_mem_const))
         if rows['fused']['status'] == 'failed':
             rows['fused']['reason'] = f'{fused["reason"] or "Liger probe failed"}: {rows["fused"]["reason"]}'
     required = ('standard', 'chunked', requested) if requested else ('standard', 'chunked')
@@ -183,7 +183,7 @@ def format_probe(report):
         status = row['status']
         if status == 'ok' and row.get('max_abs_delta'):
             delta = max(row['max_abs_delta'].values())
-            version = (f"Liger {report['liger']['version']}; "
+            version = (f"Liger {report['liger']['version']}, workspace {row.get('policy', {}).get('chunk_mem_const', 1)}; "
                        if name == 'fused' and report['liger'].get('version') else '')
             status = f'ok ({version}max |delta| {delta:.3g})'
         elif status != 'ok':
