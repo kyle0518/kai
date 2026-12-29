@@ -185,9 +185,14 @@ def retry_command(exp, options):
                '--device', args.device, '--optimizer', args.optimizer,
                '--max-length', str(args.max_length),
                '--mixed-precision', 'bf16' if '--focus float8' in options else exp.precision]
+    if '--focus compile' in options:
+        command.extend(('--examples', str(len(exp.rows)), '--repeats', str(args.repeats),
+                        '--warmup-updates', str(getattr(args, 'warmup_updates', 1))))
+        if not args.data:
+            command.extend(('--synthetic-shapes', 'fixed' if exp.fixed else 'mixed'))
     if exp.revision is not None:
         command.extend(('--revision', exp.revision))
-    if args.data and '--focus' not in options:
+    if args.data and ('--focus' not in options or '--focus compile' in options):
         command.extend(('--data', args.data))
     return join([*map(str, command), *split(options)])
 

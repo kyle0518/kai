@@ -15,8 +15,9 @@ def limit(args, remaining):
 class _Progress:
     active = True
 
-    def __init__(self, phase, payload, hw):
+    def __init__(self, phase, payload, hw, completed):
         self.phase = phase
+        self.completed = completed
         self.total = payload['microbatches']
         self.index = 0
         self.recipe = (f"CE {payload['linear_ce']['backend']} | ops {payload.get('fused_ops', 'torch')}"
@@ -34,18 +35,18 @@ class _Progress:
         if label:
             if name in ('forward_loss', 'backward'):
                 label += f' | microbatch {self.index}/{self.total}'
-            self.phase(f'Warmup | {label} | {self.recipe}', completed=0)
+            self.phase(f'Warmup | {label} | {self.recipe}', completed=self.completed)
         return nullcontext()
 
 
 @contextmanager
-def progress(phase, payload, hw):
+def progress(phase, payload, hw, *, completed=0):
     """Observe the trainer's existing spans without hooks, synchronizations or timing a profiler."""
     from .. import update_stream
 
-    observer = _Progress(phase, payload, hw)
+    observer = _Progress(phase, payload, hw, completed)
     if payload.get('mp_pipeline'):
-        phase('Warmup | MP pipeline | ' + observer.recipe, completed=0)
+        phase('Warmup | MP pipeline | ' + observer.recipe, completed=completed)
     token = update_stream._current.set(observer)
     try:
         yield

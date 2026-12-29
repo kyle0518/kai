@@ -44,12 +44,16 @@ def measure(report, recipe, controls, trial, skip, failures, cost, remaining):
             if options['compile_mode'] != 'off' and (info.get('mode') != options['compile_mode']
                                                      or not info.get('graphs')):
                 raise ValueError('missing compiled graphs')
+            if options['compile_mode'] != 'off' and info.get('strategy') == 'tensor-regions' and (
+                    not info.get('stable') or not info.get('coverage_verified')):
+                raise ValueError('unverified timed compile coverage')
         except (KeyError, ValueError, TypeError) as error:
             row.update(status='mismatch', error=str(error))
             mismatch(name, error)
             return
         peak = ', '.join(f'{v / 2**30:.2f}' for v in row['measured_peak_bytes']) or 'n/a'
-        extra = f" | {info['graphs']} graphs" if info else ''
+        from ..compilation import describe
+        extra = ' | ' + describe(info) if info else ''
         if allocated := row.get('post_warmup_allocated_bytes'):
             extra += ' | after warmup incl. grads GiB [' + ', '.join(f'{n / 2**30:.2f}' for n in allocated) + ']'
         print(f"  {row['tokens_per_second']:.1f} supervised tok/s | peak GiB [{peak}] "

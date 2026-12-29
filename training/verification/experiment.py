@@ -102,7 +102,9 @@ def prepare(args, torch, *, clock):
             raise ValueError('Supply at least four examples per GPU for two full microbatches per rank.')
         if focus in ('mp', 'execution') and len(rows) < 3:
             raise ValueError('This comparison requires at least two microbatches (3 or more examples)')
-        fixed = combo and not varied and not args.data and args.packing != 'bfd'
+        requested_shapes = getattr(args, 'synthetic_shapes', None)
+        fixed = (requested_shapes == 'fixed' or requested_shapes is None and combo and not varied
+                 and not args.data and args.packing != 'bfd')
         if fixed:
             rows = [[i, args.max_length, rows[0][2]] for i in range(args.examples)]
         if long_ce:
@@ -137,7 +139,7 @@ def _metadata(experiment, torch, inventory, minimum):
                                        'fixed full-length sequences' if fixed else
                                        'single full-length sequence' if long_ce else
                                        'sampled prepared lengths' if args.data else 'synthetic mixed lengths'), seed=319,
-                  samples=args.repeats, warmup=1, runs=[])
+                  samples=args.repeats, warmup=getattr(args, 'warmup_updates', 1), runs=[])
     if args.optimizer == 'mix':
         report['optimizer_mix'] = args.optimizer_mix
     if fit := getattr(args, '_memory_fit', None):

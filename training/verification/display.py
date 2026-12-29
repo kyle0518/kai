@@ -37,7 +37,7 @@ def header(experiment, report):
         print('Selected ' + ', '.join(f'cuda:{i}' for i in indices) + f' | single-GPU control on cuda:{indices[0]}')
     print(f"{report['shapes']} | max length {args.max_length} | random weights & token IDs | "
           f"{len(rows)} example{'s' if len(rows) != 1 else ''}/update | "
-          f"1 warmup + {args.repeats} timed updates | no timing cache", flush=True)
+          f"{report.get('warmup', 1)} warmup + {args.repeats} timed updates | no timing cache", flush=True)
     if size := report.get('lastkv_chunk_size'):
         chunks = report['max_sample_chunks']
         print(f"LastKV | {size} tokens/chunk | up to {chunks} chunks per sample"
@@ -77,8 +77,9 @@ def resources(row, ref, focus, compile_mode):
         print(f'  Host RAM | worker peak RSS {rss / 2**30:.2f} GiB{delta} | excludes child processes', flush=True)
     if focus == 'compile':
         info = row.get('compile', {})
-        print(f"  torch.compile {compile_mode} | {info.get('graphs', 0)} graphs | "
-              f"warmup {row['warmup_seconds']:.2f}s", flush=True)
+        from ..compilation import describe
+        print(f"  torch.compile {compile_mode} | warmup {row['warmup_seconds']:.2f}s | "
+              f"{describe(info) if info else 'eager control'}", flush=True)
         if startup := row.get('startup_peak_bytes'):
             print(f'  Startup peak allocated VRAM | {max(startup) / 2**30:.2f} GiB', flush=True)
 

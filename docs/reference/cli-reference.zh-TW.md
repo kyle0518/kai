@@ -40,7 +40,9 @@ CPT 和 SFT 的計畫、驗證與訓練都能使用 `--kai`。例如 `./kai veri
 
 Plan 與訓練支援 `--varlen-attention`、`--varlen-gdn`，可選 `auto`、`native` 或 `segmented`。Plan 可加 `--benchmark-cache DIR`。訓練可加 `--prefetch-depth N` 與 `--profile summary`。
 
-用 `./kai verify --focus compile` 比較單張卡的原始訓練與 Inductor。預設 `--compile block` 編譯解碼層，保留現有的注意力與 GDN 核心調度。可改用 `--compile mlp` 只編譯前饋網路。驗證資料仍用原始路徑。
+用 `./kai verify cpt --checks compile --kai --parallelism single` 獨立比較 eager、MLP 與 block，或指定 `--focus compile --kai --compile mlp|block` 測單一範圍。Qwen3.5 Dense 解碼器的 `mlp` 編譯共用的純張量 SwiGLU 區域，包括 Loop 第二次訪問的低秩投影；`block` 另外編譯解碼層 RMSNorm 和 Gated Residual 寫回。LastKV/Loop 調度、原生 Attention/GDN、PLE、MTP、loss 和 optimizer 保持 eager。Liger/FP8 自訂核心不會被偷換；沒有可編譯區域時會明確拒絕。驗證資料仍用 eager。
+
+分別指定 `--synthetic-shapes fixed`、`--synthetic-shapes mixed`，或用 `--data DIR` 取樣真實資料長度。每次 update 重複相同的一組樣本。`--warmup-updates N` 為所有對照組設定相同的不計時完整更新次數（預設 1、範圍 1–10），另列暖機和回本時間。報告區分實體 shape、編譯圖數、guard failure、graph break 與實際執行編譯區域的次數／目標數，不把它當成全模型 FLOPs 覆蓋率。計時中出現新圖、或預定純張量區域未完整執行，該測量無效。小幅速度差需獨立複測，正式訓練遇到新資料形狀仍可能重編譯。
 
 CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`，預設關閉。續跑時要繼續編譯就再帶一次旗標。不同模式可互讀權重與優化器狀態，浮點結果可能有微小差異。
 

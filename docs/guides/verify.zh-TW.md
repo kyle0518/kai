@@ -162,18 +162,26 @@ Liger fused CE 透過公開 functional API 根據實際監督位置數、隱藏�
 
 ## 比較 torch.compile
 
+在雙 T4 等多卡環境中，先隔離一張卡，分別測試固定與混合形狀。同一條命令會用相同初始權重、資料、精度、loss 與 GDN 路徑，比較 eager、MLP 和 block：
+
 ```bash
-./.venv/bin/python kai verify --focus compile --optimizer mix --max-length 512 --examples 4
-./.venv/bin/python kai verify --focus compile --optimizer mix --compile mlp --max-length 512 --examples 4
+CUDA_VISIBLE_DEVICES=1 ./.venv/bin/python kai verify cpt --checks compile --kai \
+  --model Qwen/Qwen3.5-0.8B --parallelism single --mixed-precision off --optimizer mix \
+  --max-length 768 --examples 4 --synthetic-shapes fixed --warmup-updates 2 --repeats 7 \
+  --json compile-fixed.json
+CUDA_VISIBLE_DEVICES=1 ./.venv/bin/python kai verify cpt --checks compile --kai \
+  --model Qwen/Qwen3.5-0.8B --parallelism single --mixed-precision off --optimizer mix \
+  --max-length 768 --examples 4 --synthetic-shapes mixed --warmup-updates 2 --repeats 7 \
+  --json compile-mixed.json
 ```
 
-這兩個例子沿用 `train --optimizer mix` 預設的 Muon 與 Lion 分組。若訓練時使用自訂設定，請同時傳入 `--optimizer-config 檔名.json`。省略 `--optimizer` 會使用 Adafactor。
+也可用 `--focus compile --compile mlp|block --kai` 測單一範圍；指定 `--data DIR` 取樣準備好的資料長度，不再指定合成形狀。權重與 token 都是合成的，固定和混合短測都重複使用相同的一組樣本，而非模擬每一步出現新 shape。訓練使用自訂混合優化器時傳入相同的 `--optimizer-config 檔名.json`。
 
-每次比較相同的單卡、分塊 CE、輸入形狀、初始權重和 GDN 路徑。第一條使用 `block`，將解碼層中的正規化、殘差與前饋計算交給 Inductor。保留原本的 Attention 與 GDN 調度、activation checkpointing 與分散式 hooks。第二條只編譯前饋網路。兩者都使用動態形狀。這是混合長度的短測，新形狀仍可能讓正式訓練再次編譯。
+Qwen3.5 Dense 解碼層的 `mlp` 使用共享的 fullgraph 純張量 SwiGLU（含 Loop 第二次訪問的低秩投影）；`block` 另含 RMSNorm 和 Gated Residual 寫回。原本 Attention/GDN、LastKV/Loop 調度、PLE/MTP、CE/optimizer、activation checkpointing 與分散式 hooks 保持原路徑。Liger/FP8 等自訂核心保留 eager，不會用一般矩陣運算取代。兩者均使用動態形狀，不宣稱編譯整個 KAI。
 
-先看數值檢查與編譯圖數。若零張圖或計時中又產生新圖，該次測量失敗。暖機包含第一個完整更新。額外暖機時間除以每步省下的時間即為估計回本步數，編譯快取可能縮短後續暖機。Linux 顯示訓練程序的峰值 RSS，包含模型載入，不含子程序。GPU 顯存分開報告啟動與穩態的 PyTorch 峰值配置量。用 `--data DIR` 可取準備好的資料長度，權重和 token 仍是合成的。
+先看數值檢查、實際每區域的編譯呼叫／目標、編譯圖數和 graph break。報告另列實體 batch 形狀與 guard failure（guard failure 不等於一次重編譯）；JSON 有暖機觀察到的區域 shape/stride。固定樣本長度也可能因 LastKV 尾段與 Loop 訪問不同而存在多種內部形狀。計時中仍產生新圖或未完整執行預定區域會標為無效，而不當成吞吐量通過。可提高 `--warmup-updates`，讓 eager 與 compile 都多做相同次數的完整暖機更新。額外暖機時間除以每步省下的時間即為估計回本步數。有編譯成功或數值吻合不代表一定加速；小幅速度差請獨占 GPU 反覆確認。
 
-`kai plan cpt --optimizer mix --data DIR` 先估算再短測，對決選配置反向複測，再比較重算、FSDP2 通訊、預取與編譯。這些程序共用 `--budget-seconds`，預設 600 秒。決選每組計時三步，固定 CE、分組、多卡與變長核心，忽略舊測速快取。沒有訓練量估計時會略過編譯，提供資料或 `--max-steps` 可估算暖機回本時間。一般訓練 ETA 列穩態更新時間。
+`kai plan cpt --optimizer mix --data DIR` 對實測決選配置比較重算、通訊、預取與編譯，只有完整測到預定編譯區域、穩定加速、顯存足夠並能抵銷暖機時間，才推薦自動啟用。沒有實體 GPU 實測前不預設加速收益。
 
 ## 依問題分配時間
 

@@ -16,7 +16,10 @@ def assess(layout, control, candidate, tokens, *, compiled=True, gdn_changed=Fal
     """Check timing stability, matched work, headroom and warmup payback."""
     if candidate['status'] != 'passed':
         return candidate['status']
-    graphs = candidate.get('compile', {}).get('graphs', 0)
+    info = candidate.get('compile', {})
+    graphs = info.get('graphs', 0)
+    if compiled and (info.get('stable') is False or info.get('coverage_verified') is False):
+        return 'unverified compile coverage'
     before, after = _paths(control), _paths(candidate)
     if gdn_changed:
         # Switching to the reference GDN is intentional, but changing the

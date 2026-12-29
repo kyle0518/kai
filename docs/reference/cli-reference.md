@@ -40,7 +40,9 @@ Use `--gdn-kernels off` for a PyTorch-only GDN comparison or `--gdn-probe-second
 
 Packed training and Plan share `--varlen-attention` and `--varlen-gdn` with choices `auto`, `native`, and `segmented`. Plan accepts `--benchmark-cache DIR`. Training supports optional `--prefetch-depth N` and `--profile summary`.
 
-Use `./kai verify --focus compile` to compare eager training and Inductor on one device. The default `--compile block` covers decoder computation around the existing attention and GDN dispatch. Use `--compile mlp` for just the feed-forward layers. Validation stays eager.
+Use `./kai verify cpt --checks compile --kai --parallelism single` for isolated matched eager/MLP/block comparisons, or `--focus compile --kai --compile mlp|block` for one scope. For the dense Qwen3.5 text decoder, `mlp` compiles shared tensor-only SwiGLU regions, including Loop's second-visit low-rank projections; `block` adds decoder RMSNorm and gated residual writeback. LastKV chunk/Loop scheduling, native attention/GDN mixers, PLE, MTP, loss and optimizer remain eager. Custom Liger/FP8 operations retain their native paths; an empty compilation scope is rejected. Validation stays eager.
+
+Use `--synthetic-shapes fixed` and `--synthetic-shapes mixed` in separate runs, or `--data DIR` for sampled prepared lengths. Each update repeats the same sampled workload. `--warmup-updates N` applies the same untimed full updates to every arm (default 1, range 1–10); timing and break-even are reported separately. The report includes physical shapes, graph counts, guard failures, graph breaks and actual compiled-region calls/targets, not a percentage of total model FLOPs. A new graph or incomplete tensor-region execution during timing invalidates the trial. Repeat modest speed changes in isolation; longer or different real data can still trigger recompilation.
 
 For CPT, SFT and QAT, `train` accepts `--compile off|mlp|block` on CPU and CUDA. The default is off. Reapply the flag on resume to keep compiling. Module names and checkpoint weights are portable between modes. Floating-point rounding can differ.
 

@@ -133,7 +133,8 @@ def _verify(report):
     _items(report, [('model', 'Model'), ('revision', 'Revision'), ('stage', 'Stage'), ('focus', 'Focus'),
                     ('precision', 'Precision'), ('optimizer', 'Optimizer'), ('devices', 'Devices'),
                     ('cuda_indices', 'GPU indices'), ('parallelism', 'Layout'), ('mp_cuts', 'Layer cuts'),
-                    ('max_length', 'Max length'), ('examples', 'Examples/update'), ('samples', 'Timed updates'),
+                    ('max_length', 'Max length'), ('examples', 'Examples/update'), ('warmup', 'Warmup updates'),
+                    ('samples', 'Timed updates'),
                     ('shapes', 'Workload'), ('gdn_kernels', 'GDN kernels'), ('mtp_depths', 'MTP depths')])
     _time_limits(report)
     if lanes := report.get('lanes'):
@@ -163,6 +164,18 @@ def _verify(report):
             print(f"  {run['name']}: {str(reason).splitlines()[0]}")
         if stats := run.get('cost_comparison'):
             _comparison(run['name'] + ' (FP8 drift, not parity)', stats)
+        if info := run.get('compile'):
+            from .compilation import describe
+            print(f"  {run['name']} compile | warmup {run.get('warmup_seconds', 0):.2f}s | {describe(info)}")
+            if workload := run.get('compile_workload'):
+                print(f"    {workload['length_mode']} row lengths {workload.get('row_lengths', [])}; physical batches {workload['batch_shapes']}; "
+                      "same workload repeated per update")
+            if info.get('graph_break_reasons'):
+                print('    Graph breaks: ' + '; '.join(info['graph_break_reasons']))
+            if info.get('eager_boundary'):
+                print('    Eager: ' + '; '.join(info['eager_boundary']))
+            if info.get('excluded_targets'):
+                print('    Unsupported/custom targets left eager: ' + str(info['excluded_targets']))
         if 'break_even_updates' in run:
             count = run['break_even_updates']
             print(f"  {run['name']} compile break-even: " +

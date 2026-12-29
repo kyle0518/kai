@@ -230,11 +230,17 @@ def print_tuning(benchmark, details):
                 label += f" | {row.get('attention_backend', 'auto')} | {row.get('fused_ops', 'torch')}"
             if row['status'] != 'passed':
                 print(f"  {label} | {row['status']} | {row.get('error', '')}")
+                if info := row.get('compile'):
+                    from ..compilation import describe
+                    print('    ' + describe(info))
                 continue
             peaks = ', '.join(gib(value) for value in row['measured_peak_bytes'])
             print(f"  {label} | {row['tokens_per_second']:,.1f} tok/s | peak {peaks} | "
                   f"warmup {row['warmup_seconds']:.2f}s | {row.get('compile', {}).get('graphs', 0)} graphs | "
                   f"{row.get('decision', 'control')}")
+            if info := row.get('compile'):
+                from ..compilation import describe
+                print('    ' + describe(info))
             if 'net_seconds_saved' in row:
                 print(f"    break-even {row['break_even_updates']} trial updates | "
                       f"estimated net saving {row['net_seconds_saved']:+.1f}s")

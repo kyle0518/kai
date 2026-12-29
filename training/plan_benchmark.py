@@ -162,7 +162,8 @@ def worker_phases(output):
 
 
 def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, show_progress=None,
-                   samples=SAMPLES, end_by=None, trace=None, warmup_limit=None, progress_timeout=False):
+                   samples=SAMPLES, end_by=None, trace=None, warmup_limit=None, progress_timeout=False,
+                   warmup_steps=WARMUP):
     # Popen.communicate can be retried after TimeoutExpired without losing the
     # captured output. The worker and parent share the system monotonic clock.
     end_by = math.inf if end_by is None else end_by
@@ -185,8 +186,8 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
             for item in items[forwarded:]:
                 name = bounded_detail(item['name'])
                 done = item.get('completed')
-                if type(done) is int and WARMUP <= done <= WARMUP + samples:
-                    name += f' | {done - WARMUP}/{samples} timed updates'
+                if type(done) is int and warmup_steps <= done <= warmup_steps + samples:
+                    name += f' | {done - warmup_steps}/{samples} timed updates'
                 trace(name)
             forwarded = len(items)
         return items
@@ -196,13 +197,13 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
         name = bounded_detail(current['name']) if current else 'Waiting for the worker to start'
         done = current.get('completed') if current else None
         key = name, done
-        if show_progress is None or (final and done != WARMUP + samples):
+        if show_progress is None or (final and done != warmup_steps + samples):
             return
         if key == last_printed and (final or now - last_notice < HEARTBEAT_SECONDS):
             return
         count = None
-        if type(done) is int and WARMUP <= done <= WARMUP + samples:
-            count = (done - WARMUP, samples, 'timed updates')
+        if type(done) is int and warmup_steps <= done <= warmup_steps + samples:
+            count = (done - warmup_steps, samples, 'timed updates')
         if key == last_printed:
             at = current.get('at') if current else None
             since = at if type(at) in (int, float) and started <= at <= now else started
@@ -243,7 +244,7 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
                     current = item
                     stamp = item.get('at')
                     if (not measuring and warmup_limit and warmup_limit > startup_timeout
-                            and type(item.get('completed')) is int and 0 <= item['completed'] < WARMUP
+                            and type(item.get('completed')) is int and 0 <= item['completed'] < warmup_steps
                             and type(stamp) in (int, float) and started <= stamp <= min(now, startup_deadline)):
                         startup_timeout = warmup_limit
                         deadline = startup_deadline = min(started + startup_timeout, end_by)
@@ -410,6 +411,7 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
                                          trace=show_progress if stream_phases else None,
                                          warmup_limit=payload.get('warmup_limit'),
                                          samples=payload.get('samples', SAMPLES), end_by=payload.get('end_by'),
+                                         warmup_steps=payload.get('warmup_steps', WARMUP),
                                          progress_timeout=bool(payload.get('progress_timeout')))
     finally:
         # Also covers signals and progress callbacks inside timeout handling.
@@ -433,6 +435,8 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
                         return result
                     continue
                 if payload.get('probe_kind') and result.get('status') == 'fallback':
+                    return result
+                if result.get('status') == 'compile_unstable':
                     return result
                 if missing := _unconfirmed(payload, result, ranks):
                     return failed_trial('failed', f'Training worker did not confirm {missing}.', output)
@@ -497,6 +501,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     mode = payload['mode']
     target = payload.get('device', 'cuda')
     samples = payload.get('samples', SAMPLES)
+    warmup_steps = payload.get('warmup_steps', WARMUP)
+    if type(warmup_steps) is not int or not 1 <= warmup_steps <= 10:
+        raise ValueError('Warmup updates must be between 1 and 10')
     checks = {}
     is_fsdp = mode in ('fsdp2', 'cp-fsdp2')
     microbatches = payload.get('microbatches', MICROBATCHES)
@@ -690,7 +697,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         if spec and 'prefetch_depth' in payload:
             cpu_queue = stack.enter_context(trial_workload.update_queue(
                 spec, replica, config.vocab_size, payload['prefetch_depth'],
-                payload.get('prefetch_mib', 256), WARMUP + samples))
+                payload.get('prefetch_mib', 256), warmup_steps + samples))
         checkpoint_trial = payload.get('checkpoint_trial')
         writer = None
         if checkpoint_trial and not rank and checkpoint_trial['mib']:
@@ -699,10 +706,28 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             stack.callback(writer.close)
         setup_elapsed = perf_counter() - started
         warmup_elapsed = 0.
-        for step in range(WARMUP + samples):
-            if step < WARMUP:
-                phase('Compiling ' + args.compile_mode + ' and warming up' if 'compile' in hw
-                      else 'Warming up (may compile kernels)', completed=step)
+        checks['warmup_steps'] = warmup_steps
+        if 'compile' in hw:
+            from . import compilation
+
+            hw['compile']['observe_shapes'] = True
+            if spec:
+                row_lengths = sorted({n - 1 for shard in spec['ranks'] for batch in shard for _, n, _ in batch})
+                packed = spec['packing'] == 'bfd'
+                batch_shapes = sorted({(1, sum(n - 1 for _, n, _ in batch)) if packed else
+                                       (len(batch), max(n - 1 for _, n, _ in batch))
+                                       for shard in spec['ranks'] for batch in shard})
+            else:
+                row_lengths = [length - 1]
+                batch_shapes = [(count, length - 1)]
+            checks['compile_workload'] = dict(batch_shapes=batch_shapes, row_lengths=row_lengths, repeated_update=True,
+                                              packing=args.packing,
+                                              length_mode='fixed' if len(row_lengths) == 1 else 'mixed')
+        for step in range(warmup_steps + samples):
+            if step < warmup_steps:
+                label = ('Compiling ' + args.compile_mode + ' and warming up' if 'compile' in hw
+                         else 'Warming up (may compile kernels)')
+                phase(f'{label} | {step + 1}/{warmup_steps}' if warmup_steps > 1 else label, completed=step)
             if group:
                 if device.type == 'cuda':
                     torch.cuda.synchronize(device)
@@ -710,7 +735,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             else:
                 for local_device in local_devices:
                     torch.cuda.synchronize(local_device)
-            if step == WARMUP and device.type == 'cuda':
+            if step == warmup_steps and device.type == 'cuda':
                 if payload.get('startup_peak') or payload.get('verify'):
                     startup = memory_snapshot(torch.cuda, local_devices, group, device)
                     checks.update({'startup_' + key: value for key, value in startup.items()})
@@ -719,19 +744,29 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                     checks['post_warmup_allocated_bytes'] = group.numbers(resident[0], device) if group else resident
                 for local_device in local_devices:
                     torch.cuda.reset_peak_memory_stats(local_device)
-            if step == WARMUP and payload.get('benchmark_cache') and spec and 'compile' not in hw:
+            if step == warmup_steps and payload.get('benchmark_cache') and spec and 'compile' not in hw:
                 if not rank:
-                    handle, hit, cache_status = trial_cache.lookup(torch, payload, hw, WARMUP, SAMPLES)
+                    handle, hit, cache_status = trial_cache.lookup(torch, payload, hw, warmup_steps, SAMPLES)
                 if (any(group.numbers(int(bool(hit)), device)) if group else hit):
                     break
-            if step == WARMUP and 'compile' in hw:
-                graphs = hw['compile'].get('graphs', 0)
+            if step == warmup_steps and 'compile' in hw:
+                compile_warmup = compilation.snapshot(hw['compile'])
+                # Shape/stride inventory is a cold diagnostic only. Timing
+                # retains inexpensive region call counts, not per-call strings.
+                hw['compile']['observe_shapes'] = False
+                graphs = compile_warmup['graphs']
                 if not (group.all_finite(graphs > 0, device) if group else graphs):
-                    raise RuntimeError('torch.compile did not compile any training graphs on at least one rank')
-            if step >= WARMUP:
-                phase('Measuring', completed=step, timing=step == WARMUP)
+                    if not rank:
+                        info = compilation.timing_report(compile_warmup, compile_warmup)
+                        info['stable'] = False
+                        print(MARKER + json.dumps(dict(status='compile_unstable', compile=info,
+                              error='torch.compile did not compile any training graphs on at least one rank',
+                              warmup_seconds=warmup_elapsed, **checks)), flush=True)
+                    return
+            if step >= warmup_steps:
+                phase('Measuring', completed=step, timing=step == warmup_steps)
             start = perf_counter()
-            if step == WARMUP and checkpoint_trial:
+            if step == warmup_steps and checkpoint_trial:
                 from .engine.checkpoints import checkpoint
 
                 phase('Measuring periodic checkpoint and following optimizer updates', completed=step)
@@ -760,9 +795,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             if not step and payload.get('verify_lastkv_gates'):
                 from .benchmarking.lastkv import HistoryGradients
                 history = HistoryGradients(model)
-            if not step and payload.get('verify') and not rank:
+            if step < warmup_steps and payload.get('verify') and not rank:
                 from .benchmarking.warmup import progress
-                warmup = progress(phase, payload, hw)
+                warmup = progress(phase, payload, hw, completed=step)
             else:
                 warmup = nullcontext()
             try:
@@ -770,9 +805,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                     loss, norm = train.update(model, optimizer, scaler, rows, count, 0, device,
                                               parallel=parallel, mtp_depth=depth)
             except torch.cuda.OutOfMemoryError as error:
-                if step >= WARMUP and 'post_warmup_allocated_bytes' in checks:
+                if step >= warmup_steps and 'post_warmup_allocated_bytes' in checks:
                     from .benchmarking.checks import oom_note
-                    error._kai_trial_memory = oom_note(config, checks, step - WARMUP + 1, depth)
+                    error._kai_trial_memory = oom_note(config, checks, step - warmup_steps + 1, depth)
                 raise
             if not step and payload.get('verify'):
                 phase('Warmup | sampling gradients', completed=0)
@@ -796,7 +831,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 for local_device in local_devices:
                     torch.cuda.synchronize(local_device)
                 elapsed = perf_counter() - start
-            if step >= WARMUP:
+            if step >= warmup_steps:
                 times.append(elapsed)
             else:
                 warmup_elapsed += elapsed
@@ -822,10 +857,22 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             if payload['prefetch_depth'] and not stats['background_fetches']:
                 raise RuntimeError('CPU prefetch did not execute a background read')
         if 'compile' in hw:
-            checks['compile'] = hw['compile']
-            stable = hw['compile']['graphs'] == graphs
-            if not (group.all_finite(stable, device) if group else stable):
-                raise RuntimeError('Unstable torch.compile graph count during timing')
+            info = checks['compile'] = compilation.timing_report(compile_warmup, compilation.snapshot(hw['compile']))
+            valid = info['stable'] and (info['strategy'] != 'tensor-regions' or info['coverage_verified'])
+            if group:
+                info['graphs_per_rank'] = group.numbers(info['graphs'], device)
+                info['new_graphs_per_rank'] = group.numbers(info['timed_new_graphs'], device)
+                info['coverage_verified_per_rank'] = group.numbers(int(info['coverage_verified']), device)
+                valid = group.all_finite(valid, device)
+            if not valid:
+                # Retain the diagnostic instead of publishing unstable timings
+                # as a passed throughput result or losing the graph evidence.
+                if not rank:
+                    print(MARKER + json.dumps(dict(status='compile_unstable',
+                          error='Compilation changed during timing or intended regions were not fully exercised. '
+                                'Repeat with more matched warmup updates.',
+                          warmup_seconds=warmup_elapsed, step_seconds=times, **checks)), flush=True)
+                return
         if hasattr(model, '_kai_offload'):
             local_peak = model._kai_offload.peak
             host_peaks = group.numbers(local_peak, device) if group else [local_peak]
@@ -845,12 +892,12 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 from .benchmarking.lastkv import measure_cache
 
                 # Freeze training timings and peaks before the evaluation pass.
-                phase('Measuring persistent evaluation KV', completed=WARMUP + samples)
+                phase('Measuring persistent evaluation KV', completed=warmup_steps + samples)
                 try:
                     checks['eval_cache'] = measure_cache(model, device, length)
                 except torch.OutOfMemoryError:
                     checks['eval_cache_error'] = 'Out of memory during evaluation'
-            phase('Collecting trial results', completed=WARMUP + samples)
+            phase('Collecting trial results', completed=warmup_steps + samples)
             if hit:
                 times, peaks = hit['step_seconds'], hit['measured_peak_bytes']
             elif handle:

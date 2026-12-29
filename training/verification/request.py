@@ -60,7 +60,7 @@ def payload_for(experiment, arm, name, spec, *, deadline, gdn_mode, snapshot, re
                    architecture='dense', optimizer=args.optimizer, mode=mode, device=args.device,
                    mixed_precision=experiment.precision, tf32=False, batch_size=experiment.batch_size,
                    max_length=args.max_length, linear_ce=arm.policy, microbatches=max(map(len, spec['ranks'])),
-                   samples=args.repeats, varlen_attention=arm.attention, varlen_gdn=arm.gdn, workload=spec,
+                   samples=args.repeats, warmup_steps=getattr(args, 'warmup_updates', 1), varlen_attention=arm.attention, varlen_gdn=arm.gdn, workload=spec,
                    verify=True, attention_backend=arm.dense_attention, fused_ops=arm.fused_ops,
                    end_by=None if math.isinf(deadline) else deadline, progress_timeout=True,
                    gdn_kernels=gdn_mode, compile_mode=arm.compile_mode,

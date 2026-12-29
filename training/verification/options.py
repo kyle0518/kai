@@ -194,6 +194,10 @@ def parse(argv, *, started, description):
                         'fsdp2 compares communication policies, batching compares grouping policies, gdn diagnoses startup, packed-gdn compares GDN training')
     p.add_argument('--max-length', type=int, help='default 512, 1024 with --kai, 2048 for long-ce, lastkv or cp-fsdp2')
     p.add_argument('--examples', type=int, help='default 4, fixed at 1 for --focus long-ce or lastkv')
+    p.add_argument('--synthetic-shapes', choices=('fixed', 'mixed'),
+                   help='choose uniform full-length or mixed-length synthetic rows (no --data)')
+    p.add_argument('--warmup-updates', type=int, default=1,
+                   help='matched untimed optimizer updates per arm (1–10; compiler startup excluded from throughput)')
     p.add_argument('--token-budget', type=int)
     p.add_argument('--chunk-size', type=int, help='logit rows per CE chunk (default 256)')
     p.add_argument('--fused', action='store_true')
@@ -280,6 +284,11 @@ def parse(argv, *, started, description):
         p.error('Use --focus lastkv to measure LastKV training cost')
     check_lastkv(p, args)
     check_model(p, args)
+    if args.synthetic_shapes is not None and (args.data or args.focus in SINGLE_SEQUENCE
+                                                or args.focus in (*CONTEXT_MODES, 'gdn')):
+        p.error('--synthetic-shapes requires synthetic variable-length or fixed-layout comparisons')
+    if not 1 <= args.warmup_updates <= 10:
+        p.error('--warmup-updates must be between 1 and 10')
     if args.focus == 'lastkv' and args.max_length - 1 <= 2 * args.lastkv_chunk_size:
         p.error('LastKV comparison needs at least three chunks to exercise shared history. '
                 'Increase --max-length or decrease --lastkv-chunk-size')

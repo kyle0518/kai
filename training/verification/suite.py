@@ -12,10 +12,11 @@ def _depths(exp, report):
         from kai_model import mtp_config
         model_options = exp.model_options
         high = model_options['mtp_depth']
+        warmup = getattr(exp.args, 'warmup_updates', 1)
         depths = [mtp_config.depth_at(model_options['seed'], step, model_options['mtp_min_depth'], high)
-                  for step in range(1 + exp.args.repeats)]
+                  for step in range(warmup + exp.args.repeats)]
         report['mtp_depths'] = depths
-        print(f'MTP | warmup depth {depths[0]} | timed depths {depths[1:]}', flush=True)
+        print(f'MTP | warmup depths {depths[:warmup]} | timed depths {depths[warmup:]}', flush=True)
 
 
 def _combined(runner):

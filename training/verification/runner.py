@@ -93,6 +93,9 @@ class Runner:
         if row['status'] != 'passed':
             reason = row.get('error') if row['status'] == 'timeout' else row.get('detail') or row.get('error')
             print(f"  {row['status'].upper()} | {reason}", flush=True)
+            if row.get('compile'):
+                from ..compilation import describe
+                print('  ' + describe(row['compile']), flush=True)
             if name == 'gdn' and row['status'] == 'timeout' and not packed_gdn:
                 print('  To isolate native packed GDN, use kai verify --focus packed-gdn.', flush=True)
             if row['status'] not in ('oom', 'timeout', 'fallback'):
@@ -131,6 +134,10 @@ class Runner:
             print('  SKIP | ' + row['reason'], flush=True)
             return
         try:
+            info = row.get('compile') or {}
+            if arm.compile_mode != 'off' and info.get('strategy') == 'tensor-regions' and (
+                    not info.get('stable') or not info.get('coverage_verified')):
+                raise ValueError('unverified timed compile coverage')
             if getattr(exp.args, 'sweep', False):
                 validate(row, self.report)
                 if row['cuda_indices'] != ref['cuda_indices']:

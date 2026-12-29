@@ -96,6 +96,8 @@ def timing(seconds=1., **overrides):
 @pytest.mark.parametrize('change, decision', [
     (dict(supervised_tokens=99), 'workload mismatch'),
     (dict(compile=dict(graphs=0)), 'unmatched backend'),
+    (dict(compile=dict(graphs=1, stable=False)), 'unverified compile coverage'),
+    (dict(compile=dict(graphs=1, coverage_verified=False)), 'unverified compile coverage'),
     (dict(gdn_dispatch=['fla']), 'unmatched backend'),
     (dict(measured_peak_bytes=[199]), 'insufficient VRAM headroom'),
     (dict(warmup_seconds=600.), 'warmup exceeds savings'),
@@ -195,3 +197,185 @@ def test_verify_mix_config_matches_training_and_gpu_preflight(monkeypatch, tmp_p
     assert result['optimizer_mix'] == config
     assert len(calls) == 2
     assert all(p['optimizer'] == 'mix' and p['optimizer_mix'] == config for p in calls)
+
+
+def test_shared_tensor_regions_capture_loop_weights_and_replay_without_breaks(monkeypatch):
+    """Use actual Dynamo but a graph executor, so CPU CI needs no native compiler."""
+    torch = pytest.importorskip('torch')
+    from copy import deepcopy
+    from torch.utils.checkpoint import checkpoint
+    from training.compilation import _Regions, _swiglu, _rms_norm, _residual, snapshot, timing_report
+
+    class Region(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.projections = torch.nn.ModuleList([torch.nn.Linear(8, 16), torch.nn.Linear(8, 16),
+                                                    torch.nn.Linear(16, 8)])
+            self.adapters = torch.nn.ModuleList([
+                torch.nn.Sequential(torch.nn.Linear(p.in_features, 4, bias=False),
+                                    torch.nn.Linear(4, p.out_features, bias=False))
+                for p in self.projections])
+
+        def forward(self, x, second):
+            gate, up, down = self.projections
+            a, b, c = self.adapters
+            def project(y, p, adapter):
+                result = p(y)
+                return result + adapter(y) if second else result
+
+            hidden = torch.nn.functional.silu(project(x, gate, a)) * project(x, up, b)
+            return project(hidden, down, c)
+
+    def inputs(module, x, second):
+        return (x, *[(p.weight, p.bias, *((a[0].weight, a[1].weight) if second else ()))
+                     for p, a in zip(module.projections, module.adapters, strict=True)])
+
+    torch._dynamo.reset()
+    before = torch.nn.ModuleList([Region(), Region()])
+    after = deepcopy(before)
+    stats = dict(graphs=0, regions={}, observe_shapes=True)
+    book = _Regions(torch, lambda graph, _: graph.forward, stats)
+    names = list(after.state_dict())
+    identities = list(after.parameters())
+    for module in after:
+        book.install('decoder-swiglu', _swiglu, module, 'forward', module.forward,
+                     lambda x, second, m=module: inputs(m, x, second),
+                     children=tuple(m for m in module.modules() if m is not module))
+    assert list(after.parameters()) == identities and list(after.state_dict()) == names
+
+    def update():
+        for length in (5, 9):
+            x = torch.randn(1, length, 8, requires_grad=True)
+            for eager, compiled in zip(before, after, strict=True):
+                for second in (False, True):
+                    left = checkpoint(lambda z: eager(z, second), x, use_reentrant=False)
+                    right = checkpoint(lambda z: compiled(z, second), x, use_reentrant=False)
+                    torch.testing.assert_close(left, right)
+                    torch.testing.assert_close(
+                        torch.autograd.grad(left.square().mean(), (x, *eager.parameters()), allow_unused=True),
+                        torch.autograd.grad(right.square().mean(), (x, *compiled.parameters()), allow_unused=True))
+
+    update()
+    warm = snapshot(stats)
+    update()
+    info = timing_report(warm, snapshot(stats))
+    assert info['stable'] and info['coverage_verified']
+    assert info['regions']['decoder-swiglu']['targets'] == 2
+    assert info['regions']['decoder-swiglu']['timed']['calls'] > 0
+    # Shared functions specialize by shape/visit if needed, not per module.
+    assert info['graphs'] <= 4
+    # Hooks on a bypassed child still run, and a timed eager fallback is not
+    # allowed to masquerade as complete compiled-region coverage.
+    seen = []
+    handle = after[0].projections[0].register_forward_hook(lambda *args: seen.append(True))
+    x = torch.randn(1, 5, 8)
+    try:
+        torch.testing.assert_close(after[0](x, True), before[0](x, True))
+    finally:
+        handle.remove()
+    assert seen
+    assert not timing_report(warm, snapshot(stats))['coverage_verified']
+    # Check block's pure tensor arithmetic under the eager FX executor too.
+    torch.testing.assert_close(torch.compile(_rms_norm, backend='eager', fullgraph=True)(x, torch.zeros(8), 1e-5),
+                               _rms_norm(x, torch.zeros(8), 1e-5))
+    values = (x, x * .5, x * 2, torch.zeros(8), torch.zeros(8), x.dtype)
+    torch.testing.assert_close(torch.compile(_residual, backend='eager', fullgraph=True)(*values), _residual(*values))
+
+
+@pytest.mark.parametrize('kind', ['fixed', 'mixed'])
+def test_compile_cli_keeps_matched_warmup_and_synthetic_shapes(kind, monkeypatch, tmp_path):
+    """Public entry point and JSON report with a deliberately simulated worker."""
+    pytest.importorskip('torch')
+    from contextlib import nullcontext
+    from training import qwen, verify
+    from training.benchmarking import weights
+    from training.planning import hardware
+
+    monkeypatch.setattr(weights, 'snapshot', lambda: nullcontext(None))
+    monkeypatch.setattr(hardware, 'model_revision', lambda *a: 'rev')
+    config = dict(num_hidden_layers=24, max_position_embeddings=32, model_type='qwen3_5_text')
+    monkeypatch.setattr(qwen, 'config_for_model', lambda *a: NS(to_dict=lambda: config))
+    calls = []
+
+    def worker(layout, visible, *, payload, **kwargs):
+        calls.append(payload)
+        spec = payload['workload']
+        row = dict(status='passed', first_loss=2., first_grad_norm=4., gradients=[1., 2.],
+                   effective_tokens=spec['effective_tokens'], supervised_tokens=spec['supervised_tokens'],
+                   tokens_per_second=100., effective_tokens_per_second=100., step_seconds=[1.] * payload['samples'],
+                   warmup_seconds=2., warmup_steps=payload['warmup_steps'], measured_peak_bytes=[], gdn_dispatch=['torch'])
+        if payload['compile_mode'] != 'off':
+            row['compile'] = dict(mode='block', graphs=2, stable=True, coverage_verified=True)
+        return row
+
+    monkeypatch.setattr(plan_benchmark, 'worker_command', worker)
+    report = cli.main(['verify', 'cpt', '--device', 'cpu', '--model', 'fixture',
+                       '--focus', 'compile', '--kai', '--optimizer', 'mix', '--max-length', '16', '--lastkv-chunk-size', '4',
+                       '--examples', '4', '--warmup-updates', '3', '--synthetic-shapes', kind,
+                       '--repeats', '3', '--json', str(tmp_path / 'compile.json')])
+    assert report['ok'] and report['warmup'] == 3
+    assert len(report['mtp_depths']) == 6
+    assert len(calls) == 2 and calls[0]['workload'] == calls[1]['workload']
+    assert all(p['warmup_steps'] == 3 for p in calls)
+    lengths = {n for rank in calls[0]['workload']['ranks'] for batch in rank for _, n, _ in batch}
+    assert (len(lengths) == 1) == (kind == 'fixed')
+
+
+def test_actual_tiny_kai_compile_matches_eager_under_lastkv(monkeypatch, tmp_path):
+    """Run the real worker through Verify on CPU when pinned Transformers is installed."""
+    torch = pytest.importorskip('torch')
+    transformers = pytest.importorskip('transformers')
+    from contextlib import nullcontext, redirect_stdout
+    from io import StringIO
+    import json
+    from statistics import median
+    from torch._dynamo.backends import registry
+    from kai_model import ple_config
+    from training import qwen
+    from training.benchmarking import weights
+    from training.planning import hardware
+
+    torch._dynamo.reset()
+    monkeypatch.setattr(registry, 'lookup_backend', lambda _: lambda graph, inputs: graph.forward)
+    # Retain the actual reader/optimizer path with small test-only embeddings.
+    monkeypatch.setattr(ple_config, 'ROWS', 256)
+    monkeypatch.setitem(ple_config.ROWS_BY_VERSION, ple_config.VERSION, 256)
+    config = transformers.Qwen3_5TextConfig(vocab_size=128, hidden_size=32, intermediate_size=64,
+        num_hidden_layers=24, num_attention_heads=2, num_key_value_heads=1, head_dim=16,
+        linear_key_head_dim=8, linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=2,
+        layer_types=(['linear_attention'] * 3 + ['full_attention']) * 6, tie_word_embeddings=True,
+        mtp_num_hidden_layers=1, mtp_use_dedicated_embeddings=False,
+        rope_parameters=dict(rope_type='default', rope_theta=10000, mrope_section=[1, 1, 0], partial_rotary_factor=.25))
+    monkeypatch.setattr(weights, 'snapshot', lambda: nullcontext(None))
+    monkeypatch.setattr(hardware, 'model_revision', lambda *a: 'fixture')
+    monkeypatch.setattr(qwen, 'config_for_model', lambda *a: config)
+
+    def worker(layout, visible, *, payload, **kwargs):
+        # The real loader, native reference GDN, ancestral chunk scheduler,
+        # loss, checkpoint replay, gradients and optimizer run in-process.
+        # No subprocess watchdog or accelerator needed for this CPU fixture.
+        torch._dynamo.reset()
+        output = StringIO()
+        with redirect_stdout(output):
+            plan_benchmark.train_trial(payload)
+        record = json.loads(next(line[len(plan_benchmark.MARKER):] for line in output.getvalue().splitlines()
+                                 if line.startswith(plan_benchmark.MARKER)))
+        if record.get('status') == 'compile_unstable':
+            return record
+        return dict(status='passed', tokens_per_second=record['tokens_per_step'] / median(record['step_seconds']), **record)
+
+    monkeypatch.setattr(plan_benchmark, 'worker_command', worker)
+    report = cli.main(['verify', 'cpt', '--focus', 'combo', '--device', 'cpu', '--kai', '--optimizer', 'mix',
+                       '--model', 'fixture', '--lastkv-chunk-size', '4', '--mtp-depth', '1', '--loop-lora-rank', '4',
+                       '--max-length', '13', '--examples', '2', '--batch-size', '1', '--synthetic-shapes', 'mixed',
+                       '--compile', 'block', '--ablate', 'compile', '--activation-checkpointing', 'full',
+                       '--warmup-updates', '2', '--repeats', '3', '--gdn-kernels', 'off',
+                       '--json', str(tmp_path / 'tiny-compile.json')])
+    assert report['ok'] and report['effects'][0]['parity']
+    info = report['runs'][0]['compile']
+    assert info['coverage_verified'] and info['stable'] and info['timed_new_graphs'] == 0
+    assert set(info['regions']) == {'decoder-swiglu', 'decoder-rmsnorm', 'gated-writeback'}
+    assert info['regions']['decoder-swiglu']['targets'] == 24
+    assert info['regions']['decoder-rmsnorm']['targets'] == 48
+    assert info['regions']['gated-writeback']['targets'] == 48
+    assert report['runs'][0]['compile_workload']['length_mode'] == 'mixed'
