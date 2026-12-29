@@ -508,6 +508,104 @@ class PlanTests(unittest.TestCase):
         mp_pipeline.schedule([], launch, finish)
         self.assertEqual(trace, [])
 
+    @unittest.skipUnless(find_spec('torch'), 'requires the CPU training stack')
+    def test_full_graph_pipeline_uses_one_stream_per_device_and_preserves_gradients(self):
+        import copy
+        import weakref
+        import torch
+
+        waits, lifetimes = [], []
+
+        class Stream:
+            def __init__(self, device):
+                self.device = device
+
+            def wait_stream(self, other):
+                waits.append((self, other))
+
+        class Cuda:
+            def __init__(self):
+                self.active = {torch.device(f'cuda:{i}'): Stream(torch.device(f'cuda:{i}')) for i in range(2)}
+                self.created = []
+
+            def Stream(self, *, device):
+                result = Stream(device)
+                self.created.append(result)
+                return result
+
+            def current_stream(self, device):
+                return self.active[device]
+
+            @contextmanager
+            def stream(self, stream):
+                previous = self.active[stream.device]
+                self.active[stream.device] = stream
+                try:
+                    yield
+                finally:
+                    self.active[stream.device] = previous
+
+            def device(self, _):
+                return nullcontext()
+
+        cuda = Cuda()
+        caller = tuple(cuda.active.values())
+        pipeline = mp_pipeline.Pipeline(SimpleNamespace(cuda=cuda, device=torch.device, is_tensor=torch.is_tensor))
+        self.assertEqual(len(cuda.created), len(caller))
+        # The real CPU autograd graph shares a tied parameter across all live
+        # flights; fake CUDA contexts observe stream ownership, not GPU math.
+        model = torch.nn.Module()
+        model.embed = torch.nn.Embedding(7, 4)
+        model.decoder = torch.nn.Linear(4, 4)
+        model.lm_head = torch.nn.Linear(4, 7, bias=False)
+        model.lm_head.weight = model.embed.weight
+        serial = copy.deepcopy(model)
+        groups = [[SimpleNamespace(prompt=[i], target=[(i + 1) % 7])] for i in range(5)]
+        def decode(m, rows, _pad, _device):
+            ids = torch.tensor([r.prompt for r in rows])
+            labels = torch.tensor([r.target for r in rows]).flatten()
+            hidden = m.decoder(m.embed(ids)).reshape(-1, 4)
+            if m is model:
+                self.assertEqual(tuple(cuda.active.values()), pipeline.compute)
+                lifetimes.append(weakref.ref(hidden))
+            return hidden, None, labels
+
+        def project(m, decoded, _lengths):
+            if m is model:
+                self.assertEqual(tuple(cuda.active.values()), pipeline.compute)
+            h, _, labels = decoded
+            return torch.nn.functional.cross_entropy(m.lm_head(h), labels, reduction='sum')
+
+        expected = 0.
+        for rows in groups:
+            loss = project(serial, decode(serial, rows, 0, None), (1,)) / len(groups)
+            loss.backward()
+            expected += loss.detach()
+        recorded = []
+        scaler = SimpleNamespace(scale=lambda x: x)
+        with (patch.object(mp_pipeline, 'decoder_batch', new=decode),
+              patch.object(mp_pipeline, 'projection_loss', new=project),
+              patch.object(torch.Tensor, 'record_stream', new=lambda _t, st: recorded.append(st))):
+            actual = pipeline.backward(model, groups, 0, len(groups), scaler)
+            self.assertIsNone(actual.grad_fn)
+            torch.testing.assert_close(actual, expected, rtol=0., atol=0.)
+            self.assertTrue(all(ref() is None for ref in lifetimes))
+            self.assertEqual(tuple(cuda.active.values()), caller)
+            self.assertEqual(recorded, [caller[0]])
+            self.assertEqual(waits, [*zip(pipeline.compute, caller), *zip(caller, pipeline.compute)])
+            for a, b in zip(serial.parameters(), model.parameters(), strict=True):
+                torch.testing.assert_close(a.grad, b.grad, rtol=0., atol=0.)
+            for m in (serial, model):
+                torch.optim.SGD(m.parameters(), lr=.01).step()
+            for a, b in zip(serial.parameters(), model.parameters(), strict=True):
+                torch.testing.assert_close(a, b, rtol=0., atol=0.)
+            waits.clear()
+            with patch.object(mp_pipeline, 'projection_loss', side_effect=RuntimeError('fixture error')):
+                with self.assertRaisesRegex(RuntimeError, 'fixture error'):
+                    pipeline.backward(model, groups, 0, len(groups), scaler)
+            self.assertEqual(tuple(cuda.active.values()), caller)
+            self.assertEqual(waits, [*zip(pipeline.compute, caller), *zip(caller, pipeline.compute)])
+
     def test_probes_are_isolated_and_compare_tokens_not_step_time(self):
         gpus = (card(0, 16), card(1, 16))
         payload = dict(parameters=1000)

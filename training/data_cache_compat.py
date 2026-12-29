@@ -1362,6 +1362,24 @@ def before_rl_rollout(current):
     return dict(current, source_sha256=prior)
 
 
+# The full-graph MP path now uses one owning stream per device. It retains
+# the decoder/projection, global token denominator, lookahead, backward and
+# optimizer order. Staged MP only imports this helper; its math is unchanged.
+# Bridge the exact source pair, without changing any other signature field.
+MP_STREAM_OWNERSHIP = {
+    'mp_pipeline.py': ('a45d592118acd8bfc251191f88f80e7098204fd3927b3fae6fb3bdc8ea69dc21',
+                       '7ceaf2200c7aac7daaac47048aaa508c47df030a27859efccba8691a61a25cd0'),
+}
+
+
+def before_mp_stream_ownership(current):
+    if (current.get('stage') not in ('cpt', 'sft')
+            or current.get('mp_pipeline') not in ('two-slot-decoder-shared-head-v1', 'lastkv-two-slot-v1',
+                                                  'dualloop-two-slot-stage-v1', 'multi-stage-tied-head-v1')):
+        return None
+    return _before_source_change(current, MP_STREAM_OWNERSHIP, anchor='mp_pipeline.py')
+
+
 def pre_cpt_tokens_match(previous, current):
     """Match resume signatures without accepting a missing execution pin."""
     if not isinstance(current, dict) or not _plan_storage_pin_matches(current):
@@ -1374,6 +1392,10 @@ def _pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    if (current.get('source_sha256', {}).get('mp_pipeline.py') == MP_STREAM_OWNERSHIP['mp_pipeline.py'][1]
+            and previous.get('source_sha256', {}).get('mp_pipeline.py') != MP_STREAM_OWNERSHIP['mp_pipeline.py'][1]):
+        prior = before_mp_stream_ownership(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if (current.get('stage') == 'rl'
             and current.get('source_sha256', {}).get('rl.py') == RL_ROLLOUT['rl.py']
             and previous.get('source_sha256', {}).get('rl.py') != RL_ROLLOUT['rl.py']):

@@ -6,12 +6,23 @@ KAI’s Qwen3.5-2B backbone has **6 full-attention layers** and **18 Gated Delta
 
 ## Full attention: PyTorch SDPA on CUDA
 
-With the default `--attention-backend auto`, CUDA training uses SDPA without a separately installed `flash-attn` package. PyTorch chooses a kernel according to the GPU, dtype, tensor shape and mask. It may use FlashAttention or another kernel; KAI does not force FlashAttention. The existing causal mask and padding behavior are unchanged. `--attention-backend eager` selects the reference implementation. The actual setting is recorded in `run.json`. [PyTorch SDPA](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html)
+With the default `--attention-backend auto`, CUDA training uses SDPA and does not require a separately installed `flash-attn` package. PyTorch chooses a kernel according to the GPU, dtype, tensor shape and mask. It may use FlashAttention or another kernel; KAI does not force FlashAttention. The existing causal mask and padding behavior are unchanged. `--attention-backend eager` selects the reference implementation. The actual setting is recorded in `run.json`. [PyTorch SDPA](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html)
 
 ```bash
 ./kai doctor
 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt
 ```
+
+### Optional external FlashAttention
+
+Both standard CUDA setup and `./kai setup` detect visible GPU architectures and consider external FlashAttention backends. KAI installs only a compatible candidate; it does not switch training away from SDPA. Each backend reports AVAILABLE (package/import verified), UNSUPPORTED, SKIPPED or FAILED. Use the GPU verification/throughput comparison before enabling it.
+
+- FA2 uses pinned `flash-attn==2.8.3.post2` on eligible SM8/SM9 devices (also SM100/SM120 with CUDA 12.8+). Prefer an ABI-matched official wheel; without one, a matching local CUDA compiler builds the pinned source. FA3 uses the pinned upstream Hopper source on SM90; the empty/yanked PyPI FA3 package is never installed. Source builds can take time.
+- FA4 uses a pinned official `flash-attn-4` beta wheel with CUTLASS DSL on compatible newer GPUs; the driver must support the DSL toolkit (CUDA 12.9 or 13.1, depending on the Torch CUDA family). FA2 and FA4 share package files, so setup preserves the installed one rather than overwriting it with the other. Mixed GPU machines can install a kernel for eligible cards, but a training configuration needs support on every participating GPU.
+- SM75/T4 is not compatible with KAI's existing external FA2/FA3/FA4 interfaces. FA1 is too old for the pinned Transformers API, and the independently implemented Turing variant lacks the 256-wide attention heads required by Qwen3.5. SDPA still works without those packages. No third-party Turing fork is installed automatically.
+- `--wheelhouse` stays fully offline and uses only matching binary wheels; native FA2/FA3 wheels must identify their Torch/CUDA/C++ ABI. Setup preserves the active PyTorch and training package pins. An optional failure does not prevent the required CUDA dependencies from being set up.
+
+[Official FlashAttention supported hardware](https://github.com/Dao-AILab/flash-attention) · [CUTLASS DSL requirements](https://docs.nvidia.com/cutlass/4.6.2/media/docs/pythonDSL/quick_start.html)
 
 <a id="delta-net"></a>
 ## Gated DeltaNet: required CUDA dependencies

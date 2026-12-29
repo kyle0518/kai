@@ -1,8 +1,8 @@
-"""Pipeline dispatch and legacy two-slot dense trainer.
+"""Pipeline dispatch and bounded two-flight, full-graph trainer.
 
-A microbatch's decoder crosses cuda:0 -> cuda:1 -> cuda:0. The two slots
-enqueue decoder work on independent per-device streams; one guarded head
-stream runs supervised projection, CE and backwards in original order.
+A microbatch's decoder crosses the devices and returns to cuda:0. The two
+slots share one compute stream per device, including the tied projection on
+cuda:0. The lookahead and globally normalized backward order stay unchanged.
 """
 from collections import deque
 from contextlib import ExitStack, contextmanager
@@ -137,13 +137,17 @@ class Pipeline:
     def __init__(self, torch, count=2):
         self.torch = torch
         self.devices = tuple(torch.device(f'cuda:{i}') for i in range(count))
-        self.decoder = tuple(tuple(torch.cuda.Stream(device=d) for d in self.devices) for _ in range(2))
-        self.head = torch.cuda.Stream(device=self.devices[0])
+        # A parameter's AccumulateGrad is shared while multiple forward graphs
+        # are live. A different stream for each slot (or for the tied head)
+        # makes that node consume gradients from another stream. Waiting on
+        # events cannot change the node's stream identity. Keep all uses of
+        # a parameter on one owning stream for the lifetime of the pipeline.
+        self.compute = tuple(torch.cuda.Stream(device=d) for d in self.devices)
 
     @contextmanager
-    def slot_context(self, streams):
+    def compute_context(self):
         with ExitStack() as stack:
-            for stream in streams:
+            for stream in self.compute:
                 stack.enter_context(self.torch.cuda.stream(stream))
             stack.enter_context(self.torch.cuda.device(self.devices[0]))
             yield
@@ -151,43 +155,34 @@ class Pipeline:
     def backward(self, model, groups, pad, count, scaler):
         torch = self.torch
         caller = tuple(torch.cuda.current_stream(d) for d in self.devices)
-        for streams in self.decoder:
-            for stream, stream0 in zip(streams, caller, strict=True):
-                stream.wait_stream(stream0)
-        self.head.wait_stream(caller[0])
+        for stream, main in zip(self.compute, caller, strict=True):
+            stream.wait_stream(main)
         total = 0.
 
-        def launch(slot, rows):
-            with self.slot_context(self.decoder[slot]):
+        def launch(_slot, rows):
+            with self.compute_context():
                 decoded = decoder_batch(model, rows, pad, self.devices[0])
             return decoded, tuple(len(row.target) for row in rows)
 
-        def finish(slot, flight):
+        def finish(_slot, flight):
             nonlocal total
             decoded, lengths = flight
-            streams = self.decoder[slot]
-            # The last norm is colocated with the tied projection on cuda:0.
-            # GPU-to-GPU copies already order their source/destination streams.
-            self.head.wait_stream(streams[0])
-            with torch.cuda.stream(self.head):
-                for tensor in decoded:
-                    tensor.record_stream(self.head)
+            # Forward, tied head and backward have the same current stream on
+            # every participating device. Autograd and cross-device copies
+            # order their respective dependencies. No shared parameter writes
+            # occur on a second compute stream, even for the next live graph.
+            with self.compute_context():
                 ce = projection_loss(model, decoded, lengths) / count
                 scaler.scale(ce).backward()
-                # Before another head/backward starts, join the decoder's
-                # backward streams. This also orders tied-parameter gradients.
-                for stream in streams:
-                    self.head.wait_stream(stream)
                 total = total + ce.detach()
 
         try:
             schedule(groups, launch, finish)
         finally:
-            # Step/clip/validation use the original streams, not worker streams.
-            for i, stream in enumerate(caller):
-                for slots in self.decoder:
-                    stream.wait_stream(slots[i])
-                stream.wait_stream(self.head)
+            # Clip/step/validation run on caller streams. Join each device's
+            # actual compute stream even when a microbatch fails.
+            for main, stream in zip(caller, self.compute, strict=True):
+                main.wait_stream(stream)
         if torch.is_tensor(total):
             total.record_stream(caller[0])
         return total

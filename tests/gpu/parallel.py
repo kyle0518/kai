@@ -1,15 +1,31 @@
 """Two-device DDP and serial vs pipelined update parity."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import warnings
 
 from kai_model.architecture_config import architecture_settings
 from training import full, mp_pipeline, plan_benchmark, qwen, train
 from training.planning.hardware import selected_visibility
 from ..fixtures.qwen import ddp_trial_payload, tiny_model
+
+
+@contextmanager
+def no_accumulate_grad_stream_mismatch(torch):
+    """Make the actual CUDA regression fail on this warning, even after WARN_ONCE."""
+    previous = torch.is_warn_always_enabled()
+    torch.set_warn_always(True)
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings('error', category=UserWarning,
+                                    message=r"The AccumulateGrad node's stream does not match.*")
+            yield
+    finally:
+        torch.set_warn_always(previous)
 
 
 class ParallelTests(unittest.TestCase):
@@ -54,19 +70,25 @@ class ParallelTests(unittest.TestCase):
                               plan_benchmark.random_model(cfg, dtype, attention_backend)):
                 model = train.create_model(args, torch.float32, device, hw)
             return model, hw
-        a, _ = build()
-        b, hw = build()
-        mp_pipeline.configure(b, args, hw)
-        self.assertEqual(hw['mp_pipeline'], mp_pipeline.VERSION)
-        aopt, bopt = (full.optimizer(m, 3e-4) for m in (a,b))
-        rows = [train.Example([1], [2,3,4,5]), train.Example([1,3], [3,4]),
+        rows = [train.Example([1], [2,3,4,5,6,7]), train.Example([1,3], [3,4]),
                 train.Example([1,2], [4,5,6]), train.Example([1], [5,6,7])]
-        for _ in range(2):
-            x = train.update(a, aopt, torch.amp.GradScaler('cuda', enabled=False), rows, 1, 0, device)
-            y = train.update(b, bopt, torch.amp.GradScaler('cuda', enabled=False), rows, 1, 0, device)
-            torch.testing.assert_close(torch.tensor(x), torch.tensor(y), rtol=1e-4, atol=1e-5)
-            for p, q in zip(a.parameters(), b.parameters(), strict=True):
-                torch.testing.assert_close(p, q, rtol=1e-4, atol=1e-6)
+        # Both full-graph modes use the same stream owner across overlapping
+        # microbatch lifetimes, including tied projection and LastKV history.
+        for chunk in (None, 2):
+            with self.subTest(lastkv_chunk_size=chunk), no_accumulate_grad_stream_mismatch(torch):
+                args.architecture_config = architecture_settings('dense', lastkv_chunk_size=chunk)
+                a, _ = build()
+                b, hw = build()
+                mp_pipeline.configure(b, args, hw)
+                self.assertEqual(hw['mp_pipeline'], 'lastkv-two-slot-v1' if chunk else mp_pipeline.VERSION)
+                aopt, bopt = (full.optimizer(m, 3e-4) for m in (a, b))
+                for _ in range(2):
+                    x = train.update(a, aopt, torch.amp.GradScaler('cuda', enabled=False), rows, 1, 0, device)
+                    y = train.update(b, bopt, torch.amp.GradScaler('cuda', enabled=False), rows, 1, 0, device)
+                    torch.testing.assert_close(torch.tensor(x), torch.tensor(y), rtol=1e-4, atol=1e-5)
+                    for p, q in zip(a.parameters(), b.parameters(), strict=True):
+                        torch.testing.assert_close(p.grad, q.grad, rtol=1e-4, atol=1e-6)
+                        torch.testing.assert_close(p, q, rtol=1e-4, atol=1e-6)
 
     def test_two_cuda_gpu_pipeline_parity(self):
         import torch
@@ -92,8 +114,9 @@ class ParallelTests(unittest.TestCase):
             a.append(model)
             b.append(full.optimizer(model,.0003))
         rows = [train.Example([1], [2,3,4,5]), train.Example([1,2], [3,4]), train.Example([3], [4,5])]
-        out = [train.update(m,o,torch.amp.GradScaler('cuda', enabled=False),rows,1,0,device)
-               for m,o in zip(a,b,strict=True)]
+        with no_accumulate_grad_stream_mismatch(torch):
+            out = [train.update(m,o,torch.amp.GradScaler('cuda', enabled=False),rows,1,0,device)
+                   for m,o in zip(a,b,strict=True)]
         torch.testing.assert_close(torch.tensor(out[0]),torch.tensor(out[1]),rtol=1e-4,atol=1e-5)
         for x,y in zip(a[0].parameters(), a[1].parameters(), strict=True):
             torch.testing.assert_close(x,y,rtol=1e-4,atol=1e-6)

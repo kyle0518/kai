@@ -13,6 +13,17 @@ KAI 的 Qwen3.5-2B 包含 **6 層完整注意力**和 **18 層 Gated DeltaNet**�
 ./kai train cpt --model Qwen/Qwen3.5-2B --data data/cpt --output runs/cpt
 ```
 
+### 選用的外部 FlashAttention
+
+標準 CUDA setup 與 `./kai setup` 都會辨識可見 GPU 架構，評估外部 FlashAttention 後端。只在相容時安裝，不會將訓練從 SDPA 自動切換；每個後端會顯示 AVAILABLE（套件可匯入）、UNSUPPORTED（不支援）、SKIPPED（略過）或 FAILED（失敗）。實際啟用前仍要用 GPU 驗證數值與吞吐量。
+
+- FA2 使用固定版 `flash-attn==2.8.3.post2`，支援符合條件的 SM8／SM9（CUDA 12.8 以上亦可考慮 SM100／SM120）。優先使用符合 ABI 的官方 wheel；沒有 wheel 時，使用相容的本機 CUDA 編譯器建置固定版原始碼。FA3 只在 SM90 使用固定的原廠 Hopper 原始碼，不安裝 PyPI 上已撤回的空套件。編譯可能需要較久。
+- FA4 使用固定版官方 `flash-attn-4` beta wheel 和 CUTLASS DSL，支援相容的新一代 GPU；驅動程式需支援 DSL 對應的 CUDA 12.9 或 13.1（依 PyTorch CUDA 系列而定）。FA2 和 FA4 共用套件檔案，安裝器保留已安裝的版本，避免互相覆蓋。混合 GPU 環境可為符合條件的卡安裝後端，但訓練所選的每張卡都需相容。
+- SM75／T4 與 KAI 目前外部 FA2／FA3／FA4 介面不相容。FA1 不支援目前固定版 Transformers 的介面；另外的 Turing 實作也不支援 Qwen3.5 所需的 256 維 attention head。不會自動裝第三方 Turing fork，SDPA 不需這些套件即可運作。
+- `--wheelhouse` 保持完全離線，只安裝符合條件的二進位 wheel；原生 FA2／FA3 wheel 必須能辨識 Torch／CUDA／C++ ABI。保留現有 PyTorch 和訓練套件的固定版本；選用後端失敗不會阻擋必裝 CUDA 依賴。
+
+[FlashAttention 官方硬體支援](https://github.com/Dao-AILab/flash-attention) · [CUTLASS DSL 環境需求](https://docs.nvidia.com/cutlass/4.6.2/media/docs/pythonDSL/quick_start.html)
+
 <a id="delta-net"></a>
 ## Gated DeltaNet：CUDA 必裝套件
 

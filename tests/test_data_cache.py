@@ -560,6 +560,25 @@ class CacheTests(unittest.TestCase):
         self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, mp_pipeline='different')))
         self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, source_sha256={'train.py': 'unreviewed'})))
 
+    def test_mp_stream_migration_preserves_only_the_exact_pipeline_source_pair(self):
+        from hashlib import sha256
+        from training import data_cache_compat as compat, mp_pipeline
+
+        old_hash, new_hash = compat.MP_STREAM_OWNERSHIP['mp_pipeline.py']
+        self.assertEqual(sha256(Path(mp_pipeline.__file__).read_bytes()).hexdigest(), new_hash)
+        for version in (mp_pipeline.VERSION, 'lastkv-two-slot-v1', 'dualloop-two-slot-stage-v1',
+                        'multi-stage-tied-head-v1'):
+            current = dict(stage='cpt', mp_pipeline=version, optimizer='adafactor',
+                           source_sha256={'mp_pipeline.py': new_hash, 'train.py': 'exact'})
+            previous = dict(current, source_sha256={'mp_pipeline.py': old_hash, 'train.py': 'exact'})
+            self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+            self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, optimizer='different')))
+            self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, mp_pipeline='different')))
+            self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current,
+                source_sha256={'mp_pipeline.py': 'unreviewed', 'train.py': 'exact'})))
+            self.assertFalse(compat.pre_cpt_tokens_match(dict(previous,
+                source_sha256={'mp_pipeline.py': old_hash, 'train.py': 'other'}), current))
+
     def test_precision_flags_do_not_silently_change_checkpoint_math(self):
         from training import data_cache_compat as compat
 

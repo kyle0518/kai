@@ -289,6 +289,26 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None):
         # Liger and its dependencies, including the active Torch's Triton pin.
         subprocess.run([*command, *(binary if wheelhouse is not None else ()),
                         f'flash-linear-attention[cuda]=={FLA}', f'liger-kernel=={LIGER}'], check=True)
+        # Both public setup routes invoke this shared installer as a script.
+        if __package__:
+            from . import flash_setup
+        else:
+            import flash_setup
+        # Optional backends get the exact same Torch constraint. Also constrain
+        # the installed training packages (and Torch's Triton when present).
+        optional_constraint = Path(tmp) / 'optional.txt'
+        pinned = [*PACKAGES, 'liger-kernel', 'triton', 'pytorch-triton']
+        pins = []
+        for package in pinned:
+            try:
+                pins.append(f'{package}==={version(package)}')
+            except PackageNotFoundError:
+                continue
+        optional_constraint.write_text('\n'.join(pins) + '\n', encoding='utf-8')
+        flash_setup.install_optional(torch, installed,
+                                     [*command, '-c', str(optional_constraint),
+                                      '-c', str(Path(__file__).with_name('requirements-sft.txt'))],
+                                     wheelhouse=wheelhouse, check_compiler=check_compiler)
     subprocess.run([sys.executable, __file__, '--check', '--expect-torch', installed], check=True)
 
 
