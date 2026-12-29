@@ -29,6 +29,8 @@ Both standard CUDA setup and `./kai setup` detect visible GPU architectures and 
 
 CUDA setup installs pinned `flash-linear-attention[cuda]`, `causal-conv1d` and `liger-kernel` after PyTorch, without replacing the active PyTorch build. FLA and causal-conv1d accelerate linear attention and causal convolution, not full-attention SDPA. The plain Liger Kernel package supplies optional fused cross-entropy, RMSNorm and SwiGLU; it is installed by default but not enabled automatically. CPU and TPU setup do not install these CUDA packages.
 
+New `--fused-ops liger` jobs use Liger RMSNorm on both Loop visits and Liger SwiGLU/RMSNorm in the stock MTP predictor. Same-stage resumes retain the recorded legacy scope and kernel version. `--compile block` uses a tensor-only post-mixer region where safe, while GDN/attention, LastKV cache handling and Loop/MTP scheduling stay native; selective MLP checkpoint boundaries and child hooks are preserved. Use Verify on the actual GPU to establish throughput and peak memory; a successful numerical and coverage check is not a speed guarantee.
+
 ```bash
 bash training/setup-uv.sh
 source .venv/bin/activate

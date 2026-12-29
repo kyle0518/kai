@@ -241,6 +241,44 @@ def padded_bfd_indices(lengths, budget, *, seed=0, shuffle=False):
     return length_buckets(lengths, budget, seed=seed, shuffle=shuffle, similar=False)
 
 
+def assign_ranks(chunk, lengths, supervised, world, *, padded=False):
+    """Stable trainer rank assignment for one optimizer update of sorted bins.
+
+    Use the same physical/target cost and count constraint for Train and
+    Verify. Padded controls charge the actual rectangle; packed rows charge
+    valid tokens. A matched packed arm reuses its padded control's assignment.
+    """
+    totals = [0] * world
+    valid_totals = [0] * world
+    supervised_totals = [0] * world
+    assignment_counts = [0] * world
+    costs = []
+    for bin_ in chunk:
+        valid = sum(lengths[index] for index in bin_)
+        targets = sum(supervised[index] for index in bin_)
+        physical = len(bin_) * lengths[bin_[0]] if padded else valid
+        costs.append((physical + targets, valid, targets))
+
+    # Largest attention/supervision workload first, then stable chunk position.
+    order = sorted(range(len(chunk)), key=lambda pos: (-costs[pos][0], -costs[pos][1],
+                                                       -costs[pos][2], pos))
+    assignment = [0] * len(chunk)
+    for pos in order:
+        # Keep microbatch counts balanced so DDP/FSDP execute the same
+        # number of backwards; balance combined valid/supervised work and
+        # then each component within that count constraint.
+        fewest = min(assignment_counts)
+        rank = min((r for r in range(world) if assignment_counts[r] == fewest),
+                   key=lambda r: (totals[r], valid_totals[r], supervised_totals[r], r))
+        assignment[pos] = rank
+        assignment_counts[rank] += 1
+        workload, valid, targets = costs[pos]
+        totals[rank] += workload
+        valid_totals[rank] += valid
+        supervised_totals[rank] += targets
+    return assignment
+
+
 def build_epoch_plan(dataset, policy, *, world, epoch):
     """Plan one epoch from lengths only, with deterministic per-epoch repacking."""
     if type(world) is not int or world < 1:
@@ -273,35 +311,8 @@ def build_epoch_plan(dataset, policy, *, world, epoch):
     rank_values = array(unsigned_typecode(world - 1))
     for start in range(0, len(bins), microbatches):
         chunk = tuple(bins[position] for position in range(start, min(start + microbatches, len(bins))))
-        totals = [0] * world
-        valid_totals = [0] * world
-        supervised_totals = [0] * world
-        assignment_counts = [0] * world
-        costs = []
-        for bin_ in chunk:
-            valid = sum(lengths[index] for index in bin_)
-            targets = sum(supervised[index] for index in bin_)
-            physical = len(bin_) * lengths[bin_[0]] if policy.bucket or policy.padded_bfd else valid
-            costs.append((physical + targets, valid, targets))
-
-        # Largest attention/supervision workload first, then stable chunk position.
-        order = sorted(range(len(chunk)), key=lambda pos: (-costs[pos][0], -costs[pos][1],
-                                                           -costs[pos][2], pos))
-        assignment = [0] * len(chunk)
-        for pos in order:
-            # Keep microbatch counts balanced so DDP/FSDP execute the same
-            # number of backwards; balance combined valid/supervised work and
-            # then each component within that count constraint.
-            fewest = min(assignment_counts)
-            rank = min((r for r in range(world) if assignment_counts[r] == fewest),
-                       key=lambda r: (totals[r], valid_totals[r], supervised_totals[r], r))
-            assignment[pos] = rank
-            assignment_counts[rank] += 1
-            workload, valid, targets = costs[pos]
-            totals[rank] += workload
-            valid_totals[rank] += valid
-            supervised_totals[rank] += targets
-        rank_values.extend(assignment)
+        rank_values.extend(assign_ranks(chunk, lengths, supervised, world,
+                                        padded=policy.bucket or policy.padded_bfd))
     groups = RankedGroups(bins, UIntVector._from_array(rank_values), world, microbatches)
     return EpochPlan(bins=bins, groups=groups, lengths=lengths, supervised=supervised,
                      token_budget=policy.token_budget, packing=policy.packing,

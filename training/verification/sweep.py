@@ -40,9 +40,12 @@ def candidates(exp, base):
 
     yield case('ce', 'standard', policy=dict(backend='standard'))
     yield case('checkpoint', 'alternate', checkpointing='alternate')
-    yield case('ce', 'streamed', valid, policy=dict(backend='streamed', chunk_size=args.chunk_size))
+    yield case('ce', 'streamed', valid, policy=loss_config.streamed_policy(args.chunk_size, mtp=args.mtp))
     fused_reason = cuda or valid or liger['reason']
     yield case('ce', 'fused', fused_reason, policy=loss_config.liger_policy(liger['version']))
+    yield case('ce', 'fused-deferred', fused_reason or (
+        None if loss_config.supports_liger_deferred(liger['version']) else 'requires Liger >=0.8.7'),
+        policy=loss_config.liger_policy(liger['version'], mode='deferred'))
     constant = getattr(args, 'liger_chunk_mem_const', None)
     if constant not in (None, 'auto'):
         yield case('ce', f'fused-{constant}', fused_reason,
@@ -177,7 +180,7 @@ def ordered(tests, selected, explicit):
     return [c for layer in zip_longest(*groups) for c in layer if c is not None]
 
 
-def retry_command(exp, options):
+def retry_command(exp, options, *, trial_name=None):
     from copy import copy
     from shlex import join, split
     from ..planning.commands import model_flags
@@ -199,6 +202,8 @@ def retry_command(exp, options):
         command.extend(('--revision', exp.revision))
     if args.data and ('--focus' not in options or '--focus compile' in options):
         command.extend(('--data', args.data))
+    if getattr(args, '_trial_selection', None) and trial_name and '--checks' in options:
+        command.extend(('--trials', trial_name))
     return join([*map(str, command), *split(options)])
 
 
@@ -215,8 +220,13 @@ def measure(runner, *, planned=None):
     if not all(spec['ranks']):
         raise ValueError('Increase --examples to supply each rank with a microbatch')
     selected = list(args.checks or DEFAULT_CHECKS)
-    tests = ordered(list(candidates(exp, base)) if planned is None else planned, selected,
-                    bool(args.checks) and not getattr(args, '_whole_sweep', False))
+    from . import selection
+
+    cases = list(candidates(exp, base)) if planned is None else planned
+    if getattr(args, '_trial_selection', None):
+        tests = selection.selected_cases(args, cases)
+    else:
+        tests = ordered(cases, selected, bool(args.checks) and not getattr(args, '_whole_sweep', False))
     report.update(parallelism=args.parallelism, batch_size=args.batch_size, workload=spec,
                   sweep_groups=selected, checks=[])
     print(f"Execution sweep | {', '.join(selected)} | chunked/{args.chunk_size} + full checkpoint control",
@@ -230,7 +240,7 @@ def measure(runner, *, planned=None):
         record = dict(group=case.group, name=case.name, control=case.control)
         report['checks'].append(record)
         if case.retry:
-            record['retry'] = retry_command(exp, case.retry)
+            record['retry'] = retry_command(exp, case.retry, trial_name=case.name)
         reason = case.unavailable
         if not reason and case.arm.reference_gdn and 'chunked' in runner.results:
             if set(runner.results['chunked'].get('gdn_dispatch', ())) != {'fla+causal-conv1d'}:
@@ -305,12 +315,35 @@ def coverage(report):
                                   timed_updates_avoided=avoided)
         print(f"Quick timing evidence | {screened} preliminary screens, {matched-screened} full matched measurements "
               f"| {avoided} timed update(s) avoided", flush=True)
+    if info := report.get('trial_selection'):
+        requested = set(info['requested'])
+        measured = {item['name'] for item in report['checks'] if item['status'] in ('matched', 'drift-measured')}
+        remaining_requested = [name for name in info['requested'] if name not in measured]
+        report['coverage'].update(filtered=len(info['filtered']), requested=len(requested),
+                                  requested_measured=len(requested & measured),
+                                  requested_unverified=remaining_requested)
+        if info['mode'] == 'include' and remaining_requested:
+            # A successful prerequisite is not a successful requested trial.
+            complete = False
+            label = 'FAILED' if report['failed'] else 'PARTIAL'
+            report['coverage'].update(complete=False, all_requested_tested=False,
+                                      status=label.lower())
+        print(f"Selected scope | {len(requested & measured)}/{len(requested)} requested trials measured | "
+              f"{len(info['auto_controls'])} auto controls | {len(info['filtered'])} filtered out", flush=True)
+        if remaining_requested and info['mode'] == 'include':
+            print('Requested trials not measured | ' + ', '.join(remaining_requested))
     report['ok'] = complete
     print(f"Coverage | {label} | {matched} matched, {drift} drift measured / {eligible} eligible comparisons | "
           f"{excluded} unavailable | {deferred} deferred outside this layout/workload | "
           f"scope: {', '.join(report['sweep_groups'])}")
     if remaining:
-        print('Pending groups | retry with --checks ' + ' '.join(remaining))
+        info = report.get('trial_selection')
+        if info and info['requested']:
+            pending_names = [name for name in info['requested']
+                             if name in report['coverage'].get('requested_unverified', [])]
+            print('Pending trials | retry with --trials ' + ' '.join(pending_names))
+        else:
+            print('Pending groups | retry with --checks ' + ' '.join(remaining))
     retries = list(dict.fromkeys(item['retry'] for item in report['checks'] if item.get('retry')))
     if retries:
         print('Separate comparisons (preserve your model flags and options):')

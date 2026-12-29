@@ -58,19 +58,21 @@ def policies(args, baseline, length, batch):
         choices.extend(dict(backend='chunked', chunk_size=n) for n in SMALL_CHUNKS if n < targets)
     compare_streamed = getattr(args, 'compare_streamed', None)
     if backend == 'streamed':
-        choices = [dict(c, backend='streamed') for c in choices]
+        choices = [loss_config.streamed_policy(c['chunk_size'], mtp=getattr(args, 'mtp', False)) for c in choices]
     elif (backend in (None, 'auto') and not getattr(args, 'no_benchmark', False)
           and getattr(args, 'mixed_precision', None) != 'fp16' and
           (compare_streamed or (compare_streamed is None and getattr(args, 'stage', None) == 'cpt'))):
-        choices.extend(dict(backend='streamed', chunk_size=n) for n in CHUNKS if n < targets)
+        choices.extend(loss_config.streamed_policy(n, mtp=getattr(args, 'mtp', False)) for n in CHUNKS if n < targets)
         if not any(n < targets for n in CHUNKS):
-            choices.extend(dict(backend='streamed', chunk_size=n) for n in SMALL_CHUNKS if n < targets)
+            choices.extend(loss_config.streamed_policy(n, mtp=getattr(args, 'mtp', False)) for n in SMALL_CHUNKS if n < targets)
     if backend == 'standard':
         choices = [baseline]
     elif getattr(args, 'logit_chunk_size', None) not in (None, 'auto'):
         choices = [baseline]
     if fused is not None and fused not in choices:
         choices.append(fused)
+        if loss_config.supports_liger_deferred(fused['liger_version']):
+            choices.append(dict(fused, liger_mode='deferred'))
     if cut and cut['installed'] and backend in (None, 'auto'):
         choices.append(dict(backend='cut', cce_version=cut['version']))
     return choices
@@ -80,7 +82,7 @@ def label(policy):
     if not policy:
         return ''
     if policy['backend'] == 'fused':
-        return f"fused/{policy.get('chunk_mem_const', 1)}"
+        return f"fused{'-deferred' if policy.get('liger_mode') == 'deferred' else ''}/{policy.get('chunk_mem_const', 1)}"
     return policy['backend'] + (f"/{policy['chunk_size']}" if 'chunk_size' in policy else '')
 
 
@@ -127,7 +129,9 @@ def ce_layouts(args, choices, estimate):
         for backend in sorted(backends):
             modes = {k[0] for k in pending if k[-1] == backend}
             if modes:
-                for layout in estimate(dict(backend=backend, chunk_size=size), modes=modes):
+                policy = (loss_config.streamed_policy(size, mtp=getattr(args, 'mtp', False))
+                          if backend == 'streamed' else dict(backend=backend, chunk_size=size))
+                for layout in estimate(policy, modes=modes):
                     ident = key(layout)
                     if ident in pending:
                         if layout.spare >= 0:

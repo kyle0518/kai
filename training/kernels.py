@@ -5,6 +5,9 @@ from types import MethodType
 
 FLASH = {'flash_attention_4': 'flash-attn-4', 'flash_attention_3': 'flash-attn-3', 'flash_attention_2': 'flash-attn'}
 ATTENTION = ('auto', 'sdpa', 'eager', *FLASH)
+LIGER_LEGACY = 'decoder-v1'
+LIGER_CURRENT = 'decoder-loop-mtp-v2'
+LEGACY_SOURCE = '05e7ef3c9f5e2d23a3a960132ac3ebccbdccc5f261fe0eebb6dbc0926ba0e00c'
 
 
 def installed(package):
@@ -65,6 +68,19 @@ def resolve(args, saved):
         args.attention_backend = previous['attention']
     if not getattr(args, 'fused_ops', None):
         args.fused_ops = previous.get('fused_ops', 'torch')
+    # A same-stage resume must keep exactly the old arithmetic scope; new
+    # training/Verify runs use the corrected coverage. An unrecognized
+    # source or unknown version is not a license to silently change kernels.
+    args._kai_liger_scope = LIGER_CURRENT
+    if previous.get('fused_ops') == 'liger':
+        scope = previous.get('liger_scope')
+        if scope is None:
+            if (saved or {}).get('source_sha256', {}).get('kernels.py') != LEGACY_SOURCE:
+                raise ValueError('Unrecognized saved Liger decoder kernel implementation')
+            scope = LIGER_LEGACY
+        if scope not in (LIGER_LEGACY, LIGER_CURRENT):
+            raise ValueError('Unrecognized saved Liger decoder coverage')
+        args._kai_liger_scope = scope
 
 
 def require_attention(args, dtype, devices):
@@ -78,28 +94,53 @@ def require_attention(args, dtype, devices):
             raise ValueError(f'{backend} requires a compatible local {FLASH[backend]} build on all selected GPUs')
 
 
-def _liger(model, rms, silu):
+def _liger(model, rms, silu, *, scope=LIGER_CURRENT):
     """Patch instances, never the global Transformers classes or parameter paths."""
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5MLP, Qwen3_5RMSNorm
+
+    from kai_model.loop_lora import LoopRMSNorm, _active_layer
 
     def norm(self, hidden):
         # Qwen3.5 uses a zero-centred offset and multiplies before rounding.
         # Preserve incoming gradients used by the residual and Loop paths.
         return rms.apply(hidden, self.weight, self.eps, 1., 'gemma', False)
 
+    def loop_norm(self, hidden):
+        # The second visit owns an independent parameter and child hook path.
+        # Do not fuse the parent weight on that visit or evaluate both norms.
+        if _active_layer.get() is self.kai_layer_key:
+            return self.kai_second_norm(hidden)
+        return norm(self, hidden)
+
     def mlp(self, hidden):
         return self.down_proj(silu.apply(self.gate_proj(hidden), self.up_proj(hidden)))
 
     modules = list(model.model.modules())
+    predictor = getattr(model, 'mtp', None)
+    mtp_modules = []
+    if scope != LIGER_LEGACY and predictor is not None:
+        from kai_model.mtp import Predictor
+        if type(predictor) is Predictor:
+            mtp_modules = list(predictor.modules())
+            modules.extend(mtp_modules)
     norms = [m for m in modules if type(m) is Qwen3_5RMSNorm]
+    loop_norms = [m for m in modules if type(m) is LoopRMSNorm and scope != LIGER_LEGACY]
     mlps = [m for m in modules if type(m) is Qwen3_5MLP]
     if not norms or not mlps or not all(m.config.hidden_act == 'silu' for m in mlps):
         raise ValueError('Liger decoder kernels require a dense Qwen3.5 decoder with SwiGLU')
     for module in norms:
         module.forward = MethodType(norm, module)
+    for module in loop_norms:
+        module.forward = MethodType(loop_norm, module)
     for module in mlps:
         module.forward = MethodType(mlp, module)
-    return dict(rms_norm=len(norms), swiglu=len(mlps))
+    counts = dict(rms_norm=len(norms) + len(loop_norms), swiglu=len(mlps))
+    if loop_norms:
+        counts['loop_first_visit_rms_norm'] = len(loop_norms)
+    if mtp_modules:
+        counts['mtp_rms_norm'] = sum(type(m) is Qwen3_5RMSNorm for m in mtp_modules)
+        counts['mtp_swiglu'] = sum(type(m) is Qwen3_5MLP for m in mtp_modules)
+    return counts
 
 
 def configure(model, args, device, hardware):
@@ -120,7 +161,8 @@ def configure(model, args, device, hardware):
             from liger_kernel.ops import LigerRMSNormFunction, LigerSiLUMulFunction
         except (ImportError, OSError) as error:
             raise RuntimeError('Install compatible liger-kernel for --fused-ops liger') from error
-        counts = _liger(model, LigerRMSNormFunction, LigerSiLUMulFunction)
-        settings.update(fused_ops='liger', liger_version=version('liger-kernel'), **counts)
+        scope = getattr(args, '_kai_liger_scope', LIGER_CURRENT)
+        counts = _liger(model, LigerRMSNormFunction, LigerSiLUMulFunction, scope=scope)
+        settings.update(fused_ops='liger', liger_version=version('liger-kernel'), liger_scope=scope, **counts)
     if settings:
         hardware['decoder_kernels'] = settings

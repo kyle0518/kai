@@ -116,7 +116,8 @@ def configure(parser, args):
            if key.startswith('baseline_') and key != 'baseline_architecture') or args.baseline_architecture != 'dense':
         parser.error('CE sweeps share one architecture and layout. Omit --baseline-* options.')
     if (args.loss_backend is not None or args.logit_chunk_size is not None
-            or getattr(args, 'liger_chunk_mem_const', None) is not None):
+            or getattr(args, 'liger_chunk_mem_const', None) is not None
+            or getattr(args, 'liger_ce_mode', None) is not None):
         parser.error('CE sweeps choose the loss backend and chunk sizes. Use --chunks only.')
     args.lengths = args.lengths or ([args.max_length] if args.max_length else [1024, 2048])
     args.chunks = args.chunks or [256]

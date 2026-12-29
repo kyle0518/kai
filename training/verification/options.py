@@ -59,6 +59,8 @@ def check_combination(parser, args):
     from .. import execution
 
     if args.focus != 'combo':
+        if args.liger_ce_mode is not None:
+            parser.error('Use --checks ce to compare both Liger modes, or --focus combo to pin one mode')
         if args.liger_chunk_mem_const is not None:
             if (args.sweep and args.checks and 'ce' not in args.checks
                     or not args.sweep and args.focus not in ('all', 'ce', 'long-ce')):
@@ -76,7 +78,8 @@ def check_combination(parser, args):
             return
         if args.compile_mode is not None:
             parser.error('Use --checks compile for both modes, or --focus compile for one scope')
-        if args.token_budget is not None and not (args.data or 'packing' in (args.checks or DEFAULT_CHECKS)):
+        from .selection import workload_groups
+        if args.token_budget is not None and not (args.data or 'packing' in workload_groups(args)):
             parser.error('Use --checks packing with --token-budget for mixed-length synthetic data')
         # A parallel-only request still prefers FSDP2 where it fits, but a
         # single visible GPU can report unsupported comparisons normally.
@@ -186,6 +189,12 @@ def parse(argv, *, started, description):
                    help='test the unmodified backbone. Default CPT --focus all uses full KAI')
     p.add_argument('--checks', nargs='+', choices=CHECKS,
                    help='optional verification groups in order (default excludes parallel; use --checks parallel to test distributed strategies)')
+    filters = p.add_mutually_exclusive_group()
+    filters.add_argument('--trials', nargs='+', metavar='NAME',
+                         help='only these sweep trials, with required controls (see --list-trials)')
+    filters.add_argument('--skip-trials', nargs='+', metavar='NAME',
+                         help='exclude these sweep trials, except required controls')
+    filters.add_argument('--list-trials', action='store_true', help='list exact trial names and dependencies; no GPU needed')
     add_lastkv_option(p)
     add_options(p)
     add_model_options(p)
@@ -221,7 +230,11 @@ def parse(argv, *, started, description):
     p.add_argument('--json', type=Path, metavar='FILE', help='also save measurements to a new JSON file')
     args = p.parse_args(argv)
     args.started = started
+    from . import selection
+    if args.list_trials:
+        return p, args
     diagnostic_defaults(p, args)
+    selection.configure(p, args)
     check_compile_workers(p, args)
     optimizer_mix.check_args(p, args)
     check_combination(p, args)

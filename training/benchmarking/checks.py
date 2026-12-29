@@ -49,9 +49,19 @@ def sample_gradients(model, *, allow_empty=False):
         grad = param.grad.detach()
         if hasattr(grad, 'to_local'):
             grad = grad.to_local()
-        flat = grad.flatten()
-        if flat.numel():
-            sample = flat[::max(1, flat.numel() // 16)][:16].float()
+        if grad.numel():
+            stride = max(1, grad.numel() // 16)
+            if grad.is_contiguous():
+                sample = grad.view(-1)[::stride][:16].float()
+            else:
+                # Flattening a non-contiguous training gradient can allocate
+                # a full extra matrix just to collect sixteen values.
+                flat_indices = torch.arange(0, min(grad.numel(), stride * 16), stride, device=grad.device)
+                indices = []
+                for length in reversed(grad.shape):
+                    indices.append(flat_indices.remainder(length))
+                    flat_indices = flat_indices.div(length, rounding_mode='floor')
+                sample = grad[tuple(reversed(indices))].float()
             pieces.setdefault(sample.device, []).append(sample)
     if not pieces and allow_empty:
         return []

@@ -176,6 +176,9 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
     precision = 4 if mixed_precision == 'off' else 2
     # AMP logits/backward cast and concurrent FP32 log-softmax / CE backward
     # buffers. This is concentrated on cuda:0 in a layer split (tied LM head).
+    deferred_fused = bool(linear_ce and linear_ce['backend'] == 'fused'
+                          and linear_ce.get('liger_mode') == 'deferred')
+    fused_tokens = n * (1 + mtp_depth) if deferred_fused else n
     if linear_ce is None:  # Legacy MTP bounded training logits only.
         logit_rows = min(n, LOGIT_CHUNK) if mtp_depth else n
     elif linear_ce['backend'] in ('chunked', 'streamed'):
@@ -185,35 +188,41 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
     elif linear_ce['backend'] == 'fused' and tiled_fused:
         # For timed CPT only. Allow the same per-row scratch as PyTorch
         # even though Liger can overwrite the logits with their gradients.
-        logit_rows = liger_tile_rows(n, shape.hidden, shape.vocab, linear_ce)
+        logit_rows = liger_tile_rows(fused_tokens, shape.hidden, shape.vocab, linear_ce)
         if linear_ce.get('chunk_mem_const') == 'auto':
             # Actual supervised row counts can be smaller and choose a
             # different constant. Budget the whole <=128-row envelope.
-            logit_rows = max(logit_rows, min(n, LIGER_TILE_TARGET))
+            logit_rows = max(logit_rows, min(fused_tokens, LIGER_TILE_TARGET))
     elif linear_ce['backend'] == 'cut' and tiled_fused:
         # The projection and LSE reduction are tiled on chip.
         logit_rows = 0
     else:
         # Estimates without a training trial retain the full projection.
-        logit_rows = n
+        logit_rows = fused_tokens if deferred_fused else n
     ce = (3 * 4 + precision) * logit_rows * shape.vocab
     # Allow the tied weight's autocast copy and the low-precision GEMM
     # gradient as the loss is backpropagated through the projection.
     head_backward = ce + (2 * precision * shape.head_elements if precision < 4 and mode != 'fsdp2' else 0)
     if linear_ce and linear_ce['backend'] == 'streamed':
-        # A logit and a log-softmax tile (reused as dLogits), FP32 dW
-        # retained for each head, and the output of gradient scaling.
+        # Saved dW survives forward; scalar backward creates another dW.
+        # These phases do not also require the logit tile. MTP shared-v1
+        # accumulates all objectives into one dW; legacy saves one per head.
+        weight_grad = 4 * shape.head_elements
+        retained = weight_grad * (1 if linear_ce.get('shared_mtp') == 'v1' else 1 + mtp_depth)
         cast = 2 * precision * shape.head_elements if precision < 4 else 0
-        head_backward = (8 * logit_rows * shape.vocab + cast
-                         + (1 + mtp_depth) * 4 * (shape.head_elements + hidden))
+        product = precision * shape.head_elements if precision < 4 else 0
+        workspace = max(8 * logit_rows * shape.vocab + product, weight_grad + 4 * hidden * (1 + mtp_depth))
+        head_backward = cast + retained + (1 + mtp_depth) * 4 * hidden + workspace
     elif linear_ce and linear_ce['backend'] == 'cut':
         # FP32 gradient accumulators, low precision operands, LSE and targets.
         head_backward += 4 * (shape.head_elements + hidden + 8 * n)
         if mode == 'fsdp2':
             head_backward += precision * shape.head_elements
     elif linear_ce and linear_ce['backend'] == 'fused':
-        # Liger computes and saves a weight gradient per objective during forward.
-        head_backward += (1 + mtp_depth) * 4 * shape.head_elements
+        # Liger forward mode saves one weight-gradient per objective.
+        # Deferred mode combines all per-token gradients in backward and
+        # retains no full dW in forward; budget the one backward accumulator.
+        head_backward += (1 if deferred_fused else 1 + mtp_depth) * 4 * shape.head_elements
         # In addition to the FP32 accumulators, allow a temporary weight
         # product (mm + cast on older kernels), one input gradient and
         # per-row loss per objective. The GEMM scratch is reused.

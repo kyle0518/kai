@@ -48,6 +48,21 @@ Doctor GPU tests、Verify 皆保留獨立的無進度保護（`--timeout N`，�
 ./kai verify cpt --checks compile --budget-seconds 600
 ```
 
+### 只重測需要修正的細項
+
+`--list-trials` 列出所有精確的細項名稱及依賴，不需 GPU。已確認沒問題的項目可略過：
+
+```bash
+./kai verify --list-trials
+./kai verify cpt --trials streamed fused fused-deferred compile-block offload-no-recompute
+./kai verify cpt --checks packing --trials padding-free-matched --repeats 5
+./kai verify cpt --checks compile --skip-trials compile-mlp
+```
+
+Notebook 直接使用同一參數，例如 `%kai verify cpt --trials streamed compile-block`。也能用 `--skip-trials NAME ...` 排除已知項目，不能同時使用兩種選擇方式。`--checks` 可以限制群組；有指定細項時，僅估算並執行所選候選與必要對照，同一 GPU lane 保留相同的基準、權重、布局、精度與工作量。選擇 `offload-no-recompute` 自動納入 `no-recompute`，`padding-free-matched` 自動納入 `bfd-padded`。若略過的項目仍是另一項的對照，會明確列為自動納入；chunked 基準則一定按需建立。
+
+報告及 JSON 的 `trial_selection` 區分 requested、auto_controls 和 filtered；`filtered` 表示主動略過，不是不相容或已通過。明確指定的 trial 若未獲得有效對照，單獨完成其基準也不算成功。細項篩選保留篩選前的群組工作量預設（原先 `--checks` 或完整預設）；需重現先前報告時仍要固定相同布局、長度、樣本數、shape 模式與其他選項。省略細項選擇時仍測完整預設群組，`--repeats N` 仍採原本的固定次數。
+
 Liger fused CE 透過公開 functional API 根據實際監督位置數、隱藏維度、詞彙大小自動選擇 workspace factor，目標每個 projection tile 不超過 128 個位置（極長序列／小詞彙時最低 factor 1 仍可能超過）。它仍會保留每個 NTP／MTP 目標的權重梯度，不能保證比 chunked CE 快或省顯存。可加入 `--liger-chunk-mem-const 1`，在同一組對照及布局額外比較舊的 Liger factor 1；其他正整數也可。若要重現雙 T4、FP32、全 KAI 的混合長度測試：
 
 ```bash
@@ -57,6 +72,14 @@ Liger fused CE 透過公開 functional API 根據實際監督位置數、隱藏�
 ```
 
 比較 `fused/auto`、`fused/1` 和同一組 `chunked` 的數值、tok/s 與各卡顯存峰值；若重現既有測試，請固定相同的模型 revision 和 MP cuts。Plan 預設實測自動 workspace，也可用 `--loss-backend fused --liger-chunk-mem-const N` 鎖定一個候選；推薦訓練命令會保存所選 factor。舊 checkpoint 續訓保留 factor 1，不會默默切換至 auto。
+
+新版 Streamed CE 對全 KAI 的 NTP/MTP 共用一份 FP32 LM-head 梯度，保留各目標原始 loss、權重及全域 NTP token 正規化。Verify 的 CE 群組也比較 `fused-deferred`：透過 Liger ≥0.8.7 公開的 per-token loss API，延後至 backward 並依實際 loss 權重累加同一份梯度；它會重算 projection，不保證較快。Plan 只依實測選擇，可用 `--loss-backend fused --liger-ce-mode deferred` 固定候選；舊 checkpoint 保持原 CE 路徑。用 `--chunk-size 256` 或 512 測 Streamed/Chunked 的較大分塊，用 `--liger-chunk-mem-const 128` 增加 Liger workspace 候選（128 是 factor，不是固定 tile rows）。
+
+```bash
+./kai verify cpt --checks ce --synthetic-shapes mixed
+```
+
+每個實際執行的 MTP depth 都有獨立的 loss／梯度 witness（首次對應 step 對齊）；額外診斷不計入 timed update。報告分別列出已驗與未出現的深度，不把未量到的深度當成已驗證。
 
 全開 KAI 的 LastKV 需要分段注意力和獨立歷史，部分原生核心與管線模式不適用。**Coverage 只計算本次環境、布局和工作量下可執行的選項**。有指定總預算時，比較對照和反向複測共用預算。預設優先首輪覆蓋各群組，再做反向複測。報告區分 `matched`（數值匹配）、`drift-measured`（FP8 偏差量測）、`unavailable`（硬體或架構等不相容）、`deferred`（需另一布局或專項工作量）及未完成比較。`SCOPED COMPLETE` 表示當次可執行的範圍完整，但其他布局仍未測，報告會列出補測指令。時間不足、數值失敗或無任何有效對照都不會回傳成功。分卡或樣本改變時，請以新一輪的對照為準。
 
@@ -94,7 +117,7 @@ Liger fused CE 透過公開 functional API 根據實際監督位置數、隱藏�
 | `checkpoint` | `--activation-checkpointing alternate`、mixer、mlp、off | full 全層重算（保留 offload 設定） |
 | `activation-offload` | `--activation-offload on` | 同一重算策略、關閉 offload |
 | `compile` | `--compile mlp` 或 block | eager |
-| `packing` | `--packing bfd --token-budget 640` | 相同分組，改回補齊。變長核心固定使用 segmented |
+| `packing` | `--packing bfd --token-budget 640` | 相同樣本、相同實體 token 預算，改用 padded BFD（分組可能不同）。變長核心固定使用 segmented |
 | `h2d` | `--h2d-prefetch on` | 關閉 GPU 輸入預取 |
 | `attention`、`fused-ops` | `--attention-backend flash_attention_2 --fused-ops liger` | 分別換回 SDPA、PyTorch |
 | `pipeline` | `--parallelism mp-pipeline` | 固定 GPU 與切點，改跑串行 MP |
@@ -189,6 +212,10 @@ Qwen3.5 Dense 解碼層的 `mlp` 使用共享的 fullgraph 純張量 SwiGLU（�
 一般 `./kai verify cpt` 保留每個相容的加速項目，不再把所有候選都當作固定三次吞吐量實驗。每個相同硬體、精度、模型、長度與分組的對照組跑滿三次計時更新，候選先跑兩次。兩次都在 ±3% 內或一致較慢才可能提前結束（`SCREEN_SIMILAR`、`SCREEN_SLOWER`）。這只是初測，不是已確認沒有加速。可能加速、方向不一致、臨界差異都在同一 worker 原地加跑第三次；不重新載入或暖機。仍保留第一步 loss、完整梯度範數、梯度抽樣和原有編譯/原生核心檢查；`CONFIRMED` 才表示反序同條件複測也有加速。
 
 未指定樣本數的快速混合長度工作量保留 max length，加上 3/8、1/3、1/8 的短樣本。例如 768、288、256、96 可同時形成實體預算 padded BFD、相似長度 Bucket、真 BFD 三種不同分組，不把單筆無 padding 當作 packing 無收益。MTP 暖機用最大指定深度，計時使用相同 min/max 深度序列；同長度、同深度配對的平均時間才比較吞吐。若候選僅測兩次，峰值顯存也只和對照的前兩次比較。這些只是代表性短測，Plan 才負責選最佳訓練配置。
+
+快速測試的顯存預估與實際 worker 共享長度和各 rank 分組；padded BFD 以實體矩形計算工作量，padding-free BFD 以有效 token 計算。變長注意力估算以最長獨立樣本作為寬度，不將整個拼接列誤當成單一長序列。同分組的 padding-free-matched 保留 padded 控制組的 rank 與樣本成員。
+
+H2D 預取的診斷顯示第一個不計時暖機更新的真實傳輸位元組數、張量筆數及 CUDA copy/compute stream 時間窗重疊。這不是硬體 profiler 的 DMA 與核心同時運作逐指令證明，也不計入測速；同一個合成 token 小批或非常少量 H2D 複製本來就未必有可觀加速。
 
 `--repeats N` 明確要求完整固定次數（原始測量及原預設工作量），例如 `./kai verify cpt --checks packing --examples 4 --repeats 5`。有實際語料時用 `--data DIR`，重要微幅收益用相同硬體獨立重跑。`--examples N` 保留指定樣本數。
 

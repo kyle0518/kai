@@ -115,6 +115,11 @@ def _comparison(label, value):
         print('    ' + str(value['reason']))
     if 'norm_relative_error' in value:
         print(f"    full gradient norm relative error {_number(value['norm_relative_error'])}")
+    if depth := value.get('mtp_depth_parity'):
+        print('    MTP depth parity checked: ' + (', '.join(map(str, depth.get('checked', ()))) or 'none') +
+              ' | unmeasured: ' + (', '.join(map(str, depth.get('unmeasured', ()))) or 'none'))
+    if 'matched_updates' in value:
+        print(f"    Matched timed updates: {value['matched_updates']}")
     if 'break_even_updates' in value:
         count = value['break_even_updates']
         print('    Compile break-even: ' + (f'{count} timed updates' if count is not None else 'no saving'))
@@ -131,6 +136,8 @@ def _verify(report):
     print(f"Status: {outcome} | elapsed {_number(report.get('elapsed_seconds'), '.1f')}s")
     from .verification.benefits import print_summary
     print_summary(report)
+    from .verification.selection import describe
+    describe(report)
     print('\nConfiguration')
     _items(report, [('model', 'Model'), ('revision', 'Revision'), ('stage', 'Stage'), ('focus', 'Focus'),
                     ('precision', 'Precision'), ('optimizer', 'Optimizer'), ('devices', 'Devices'),
@@ -168,6 +175,9 @@ def _verify(report):
     for run in report.get('runs', ()):
         if reason := run.get('error') or run.get('reason'):
             print(f"  {run['name']}: {str(reason).splitlines()[0]}")
+        if isinstance(stats := run.get('h2d_prefetch'), dict):
+            from .benchmarking.h2d import describe
+            print('  ' + run['name'] + ' | ' + describe(stats))
         if stats := run.get('activation_offload'):
             mib = 2**20
             print(f"  {run['name']} | checkpoint {run.get('activation_checkpointing', '-')} | "
@@ -176,6 +186,33 @@ def _verify(report):
                   f"restored {stats['restored_bytes']/mib:.1f} MiB | "
                   f"budget fallback {stats['budget_fallback_bytes']/mib:.1f} MiB | "
                   f"host allocation fallback {stats['allocation_fallback_bytes']/mib:.1f} MiB")
+            if 'restore_copies' in stats:
+                print(f"    {run.get('activation_offload_scope', 'All observed saves')} | "
+                      f"restore copies {stats['restore_copies']} | avoided {stats['reused_restores']} "
+                      f"({stats['avoided_restore_bytes']/mib:.1f} MiB) | "
+                      f"same-node cache peak {stats['restore_cache_peak_bytes']/mib:.1f}/"
+                      f"{stats['restore_cache_limit_bytes']/mib:.1f} MiB | "
+                      f"retired in-flight pinned peak {stats['pending_peak_bytes']/mib:.1f} MiB")
+                print(f"    Excluded saved bytes (cumulative, not unique storage): "
+                      f"parameter {stats['excluded_parameter_bytes']/mib:.1f}, "
+                      f"shared {stats['excluded_shared_bytes']/mib:.1f}, "
+                      f"other {stats['excluded_other_bytes']/mib:.1f} MiB "
+                      f"(leaf {stats['excluded_leaf_bytes']/mib:.1f}, "
+                      f"version guard {stats['excluded_version_bytes']/mib:.1f}) | "
+                      f"in-flight budget fallback {stats['inflight_fallback_bytes']/mib:.1f} MiB")
+                if timed := run.get('activation_offload_timed'):
+                    print(f"    Timed updates only | D2H {timed['moved_bytes']/mib:.1f} | "
+                          f"H2D {timed['restored_bytes']/mib:.1f} | "
+                          f"avoided H2D {timed['avoided_restore_bytes']/mib:.1f} | "
+                          f"budget fallback {timed['budget_fallback_bytes']/mib:.1f} MiB")
+                for d in run.get('activation_offload_by_device', ()):
+                    print(f"    Rank {d['rank']} {d['device']} | pinned peak {d['peak_bytes']/mib:.1f} MiB | "
+                          f"D2H {d['moved_bytes']/mib:.1f} | H2D {d['restored_bytes']/mib:.1f} | "
+                          f"avoided H2D {d['avoided_restore_bytes']/mib:.1f} | "
+                          f"budget/host allocation fallback {d['budget_fallback_bytes']/mib:.1f}/"
+                          f"{d['allocation_fallback_bytes']/mib:.1f} MiB | "
+                          f"excluded param/shared/other {d['excluded_parameter_bytes']/mib:.1f}/"
+                          f"{d['excluded_shared_bytes']/mib:.1f}/{d['excluded_other_bytes']/mib:.1f} MiB")
         if stats := run.get('cost_comparison'):
             _comparison(run['name'] + ' (FP8 drift, not parity)', stats)
         if info := run.get('compile'):
@@ -218,10 +255,15 @@ def _verify(report):
                           ('full_timing_matches', 'Full timing matches'), ('timed_updates_avoided', 'Timed updates avoided'),
                           ('drift_measured', 'Drift measured'),
                           ('unavailable', 'Unavailable'), ('deferred', 'Deferred'),
-                          ('pending', 'Pending'), ('complete', 'Complete'),
+                          ('pending', 'Pending'), ('filtered', 'Filtered out (not tested)'),
+                          ('requested', 'Requested trials'), ('requested_measured', 'Requested measured'),
+                          ('requested_unverified', 'Requested unverified'), ('complete', 'Complete'),
                           ('all_requested_tested', 'All requested tested')])
         if coverage.get('pending_groups'):
-            print('  Pending groups: retry with --checks ' + ' '.join(coverage['pending_groups']))
+            if report.get('trial_selection') and coverage.get('requested_unverified'):
+                print('  Pending trials: retry with --trials ' + ' '.join(coverage['requested_unverified']))
+            else:
+                print('  Pending groups: retry with --checks ' + ' '.join(coverage['pending_groups']))
         for check in report.get('checks', ()):
             if check.get('status') in ('unavailable', 'deferred'):
                 print(f"  {check['name']} ({check['status']}): {check.get('reason', '-')}")

@@ -6,7 +6,7 @@ from threading import Event
 
 from .. import plan_memory, precision
 from ..prep_workers import cpu_workers
-from . import budget, display, experiment, sweep
+from . import budget, display, experiment, selection, sweep
 from .recipe import DEFAULT_CHECKS
 from .runner import Runner
 
@@ -42,6 +42,7 @@ def _required(exp, model, native_bf16, arm):
             shape, mode='single', batch_size=batch_size, max_length=length,
             mixed_precision=exp.precision, mtp_depth=model['mtp_depth'], linear_ce=arm.policy,
             tiled_fused=True, padded_rows=len(batch) if arm.packed else None,
+            attention_max_length=max(n for _, n, _ in batch) if arm.packed else None,
             activation_checkpointing=arm.checkpointing,
             activation_offload_mib=exp.args.activation_offload_mib,
             flash=arm.dense_attention.startswith('flash_attention_'))
@@ -78,7 +79,7 @@ def _single_options(initial, original, torch, model):
             rows = shapes(args, initial.revision)
         exp = replace(initial, args=args, indices=[index], layout='single', precision=mixed, rows=rows)
         base = sweep.baseline_arm(exp)
-        tests = list(sweep.candidates(exp, base))
+        tests = selection.selected_cases(args, sweep.candidates(exp, base))
         base_required = _required(exp, model, caps.bf16, base)
         for group in candidates:
             cases = [case for case in tests if case.group == group]
@@ -167,7 +168,8 @@ def plan(initial, original, torch, *, clock):
             args._whole_sweep = not original.checks
             exp = replace(initial, args=args)
             report = experiment._metadata(exp, torch, [], None)
-        cases = [case for case in sweep.candidates(exp, sweep.baseline_arm(exp)) if case.group == group]
+        cases = [case for case in selection.selected_cases(args, sweep.candidates(exp, sweep.baseline_arm(exp)))
+                 if case.group == group]
         # Consecutive compatible fitted groups can share the same control
         # and snapshot; never reuse a timing after a different phase/device.
         if phases and len(phases[-1]) == 1 and _same_control(phases[-1][0].spec, exp):
@@ -210,7 +212,8 @@ def _merge(report, lanes, selected, torch):
                 row['control'] = scoped(row['control'])
             row.update(lane=lane.label, precision=lane.spec.precision)
             row.setdefault('cuda_indices', lane.spec.indices)
-            row.pop('gradients', None)
+            from .evidence import strip_samples
+            strip_samples(row)
             report['runs'].append(row)
         for check in lane.report['checks']:
             check['control'] = scoped(check['control'])

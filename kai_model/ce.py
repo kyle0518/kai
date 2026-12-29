@@ -15,6 +15,8 @@ BACKENDS = ALL_BACKENDS[1:]
 def family(policy):
     """Standard and checkpointed CE compete for one placement. Other kernels need independent trials."""
     backend = (policy or {}).get('backend', 'standard')
+    if backend == 'fused' and policy.get('liger_mode') == 'deferred':
+        return 'fused-deferred'
     return 'standard' if backend == 'chunked' else backend
 
 
@@ -126,7 +128,7 @@ def numerical_check(torch, device, policy, *, dtype=None, vocab_size=320, hidden
                 max_abs_delta=deltas, rtol=rtol, atol=atol)
 
 
-def probe(torch, device, dtype=None, *, requested=None, chunk_size=3, liger_chunk_mem_const=None):
+def probe(torch, device, dtype=None, *, requested=None, chunk_size=3, liger_chunk_mem_const=None, liger_ce_mode=None):
     """Check native CE always and Liger when requested or installed.
 
     Optional Liger failures are reported without making the native PyTorch path
@@ -168,7 +170,7 @@ def probe(torch, device, dtype=None, *, requested=None, chunk_size=3, liger_chun
         rows['fused'] = dict(status='unavailable', policy=dict(backend='fused'),
                              reason='Liger fused CE requires BF16 or FP32, not FP16')
     else:
-        check('fused', liger_policy(fused['version'], liger_chunk_mem_const))
+        check('fused', liger_policy(fused['version'], liger_chunk_mem_const, mode=liger_ce_mode))
         if rows['fused']['status'] == 'failed':
             rows['fused']['reason'] = f'{fused["reason"] or "Liger probe failed"}: {rows["fused"]["reason"]}'
     required = ('standard', 'chunked', requested) if requested else ('standard', 'chunked')

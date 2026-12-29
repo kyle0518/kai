@@ -127,7 +127,8 @@ def measure(report, recipe, controls, trial, skip, failures, cost, remaining):
             skip('recheck', 'insufficient time for two more runs')
 
     for row in report['runs']:
-        row.pop('gradients', None)
+        from .evidence import strip_samples
+        strip_samples(row)
     matched = sum(bool(e.get('parity')) for e in report['effects'])
     report.update(matched=matched, failed=failures, ok=not failures and matched > 0)
     from .benefits import print_summary

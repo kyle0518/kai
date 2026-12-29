@@ -102,8 +102,32 @@ def _attention_mask(x, valid, prefix, backend):
     return torch.zeros(allowed.shape, device=x.device, dtype=x.dtype).masked_fill_(~allowed, torch.finfo(x.dtype).min)
 
 
+class _ChunkMasks:
+    """Share identical causal rectangles during this chunk's forward only.
+
+    Checkpoint replay deliberately rebuilds the mask from its original input.
+    A cache containing materialized masks must not keep them alive across
+    chunks or the backward pass merely to save a few kernels.
+    """
+    def __init__(self):
+        self.cache = {}
+        self.active = True
+
+    def get(self, hidden, valid, prefix, backend):
+        if not self.active:
+            return _attention_mask(hidden, valid, prefix, backend)
+        key = hidden.device, hidden.dtype, hidden.size(1), prefix, backend
+        if key not in self.cache:
+            self.cache[key] = _attention_mask(hidden, valid, prefix, backend)
+        return self.cache[key]
+
+    def finish(self):
+        self.active = False
+        self.cache.clear()
+
+
 class _LastKVLayer:
-    def forward(self, hidden_states, *, kai_past, attention_mask=None, **kwargs):
+    def forward(self, hidden_states, *, kai_past, attention_mask=None, kai_mask_cache=None, **kwargs):
         previous, history, prefix, final, partial = kai_past
         gate = getattr(self, 'kai_lastkv_gate', None)
         # This adapter is created *inside* the checkpoint. Replaying the layer
@@ -111,15 +135,21 @@ class _LastKVLayer:
         cache = _LayerCache(previous, history, gate, partial) if previous is not None or not final else None
         width = hidden_states.size(1)
         if self.block_type == 'full_attention':
-            attention_mask = _attention_mask(hidden_states, attention_mask, prefix,
-                                              self.self_attn.config._attn_implementation)
+            make_mask = kai_mask_cache.get if kai_mask_cache is not None else _attention_mask
+            attention_mask = make_mask(hidden_states, attention_mask, prefix,
+                                       self.self_attn.config._attn_implementation)
         elif final and previous is not None and width == 1:
             # Some FLA recurrent decode kernels have no backward. A disposable
             # second position keeps the last token on the chunked training path.
             hidden_states = F.pad(hidden_states, (0, 0, 0, 1))
             if attention_mask is not None:
                 attention_mask = F.pad(attention_mask, (0, 1))
-        result = super().forward(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
+        # Training compilation may replace only the decoder tensor region's
+        # caller. The native cache, padding, checkpoint and replay stay here.
+        decoder_forward = getattr(self, '_kai_lastkv_decoder_forward', None)
+        if decoder_forward is None:
+            decoder_forward = super().forward
+        result = decoder_forward(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
         if cache is None and gate is not None and torch.is_grad_enabled():
             # Short rows must participate in the same DDP gradient reductions.
             result = result + gate.sum().to(result.dtype) * 0
@@ -171,6 +201,7 @@ class _Chunk:
         self.final = final
         self.partial = partial
         self.current = {}
+        self.masks = _ChunkMasks()
 
     def visit(self, layer, index, first, hidden, rotary, mask, positions, kwargs):
         key = index, first
@@ -178,7 +209,7 @@ class _Chunk:
         archive = self.history.setdefault(hidden.device, ()) if layer.block_type == 'full_attention' else ()
         result = layer(hidden, position_embeddings=rotary, position_ids=positions, attention_mask=mask,
                        kai_past=(prior, archive, self.prefix, self.final, self.partial.get(key)),
-                       use_cache=False, **kwargs)
+                       kai_mask_cache=self.masks, use_cache=False, **kwargs)
         if self.final:
             return result
         hidden, a, b = result
@@ -230,8 +261,11 @@ def run_chunks(decoder, input_ids, inputs_embeds, mask, position_ids, kwargs, ca
                      'linear_attention': None if mask is None else mask[:, offset + start:offset + stop]}
             state = (tuple(v[:, start:stop] for v in rotary), masks,
                      positions[:, start:stop] if positions is not None else None)
-            out = decoder.run_decoder(hidden[:, start:stop], state, dict(kwargs, _kai_chunk=chunk), None,
-                                      values[:, start:stop] if values is not None else None)
+            try:
+                out = decoder.run_decoder(hidden[:, start:stop], state, dict(kwargs, _kai_chunk=chunk), None,
+                                          values[:, start:stop] if values is not None else None)
+            finally:
+                chunk.masks.finish()
             outputs.append(out)
             if cache is not None and (offset + stop) % size:
                 # The open chunk reads its own layer-specific prefix. Its deep

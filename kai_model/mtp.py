@@ -9,6 +9,7 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .mtp_config import DEFAULT_DEPTH, LOGIT_CHUNK
+from .loss_config import grouped_mtp
 
 PREFIX = 'mtp.'
 
@@ -51,8 +52,6 @@ class Predictor(nn.Module):
 
     def _predict(self, hidden, embedding, attention_mask, rotary, *, start, cache=None,
                  cu_seqlens=None, seq_ranges=None):
-        from transformers.masking_utils import create_causal_mask
-
         if cu_seqlens is not None or seq_ranges is not None:
             if attention_mask is not None or cache is not None:
                 raise ValueError('Packed MTP requires cache-free, mask-free sample execution')
@@ -73,23 +72,31 @@ class Predictor(nn.Module):
             # ``hidden`` and ``embedding`` have already been shifted by ``hop``
             # in training_forward.  Execute each sample independently and keep
             # zero tails so the next horizon retains physical packed offsets.
-            output = hidden * 0
+            pieces = []
             connected = False
             for left, right in seq_ranges:
-                stop = right - start
-                if stop <= left:
-                    continue
-                part = self._predict(hidden[:, left:stop], embedding[:, left:stop],
-                                     None, rotary, start=start)
-                output[:, left:stop] = part
-                connected = True
+                if left >= hidden.size(1):
+                    break
+                stop = max(left, right - start)
+                if stop > left:
+                    pieces.append(self._predict(hidden[:, left:stop], embedding[:, left:stop],
+                                                None, rotary, start=start))
+                    connected = True
+                # Each invalid horizon tail keeps its original flat offset,
+                # including short and final samples. Unlike chained slice
+                # assignments, cat has one assembly backward for the whole row.
+                tail = min(right, hidden.size(1))
+                if stop < tail:
+                    pieces.append(hidden[:, stop:tail] * 0)
             if not connected:
                 # DDP/FSDP still require every MTP parameter to participate when
-                # all samples are shorter than this horizon.  The dummy target is
+                # all samples are shorter than this horizon. The dummy target is
                 # ignored, and multiplication by zero keeps its gradient zero.
                 dummy = self._predict(hidden[:, :1], embedding[:, :1], None, rotary, start=start)
-                output = output + dummy * 0
-            return output
+                return hidden * 0 + dummy * 0
+            return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=1)
+
+        from transformers.masking_utils import create_causal_mask
 
         x = self.fc(torch.cat([self.pre_fc_norm_embedding(embedding),
                               self.pre_fc_norm_hidden(hidden)], dim=-1))
@@ -180,6 +187,22 @@ def projected_cross_entropy(head, hidden, labels, policy=None, lengths=None):
     return linear_ce(head, hidden, labels, policy, lengths, multiple_heads=True)
 
 
+def _all_valid_lastkv_rows(base, ids, mask, labels, lengths):
+    """The trainer's host target counts can prove an entire decoder row valid.
+
+    Restrict the fast path to the normal supervised loss, 2D rectangular
+    inputs, and rows whose target count equals their physical decoder width.
+    This is the all-valid CPT case; do not scan CUDA masks, or infer absence
+    of padding from tensor shapes alone. Real padded/SFT rows and external
+    logit callers retain their original masks.
+    """
+    return (hasattr(base.model, 'kai_lastkv_chunk_size') and labels is not None
+            and torch.is_tensor(mask) and mask.ndim == 2
+            and mask.shape == labels.shape == ids.shape
+            and lengths is not None and len(lengths) == ids.size(0)
+            and all(n == ids.size(1) for n in lengths))
+
+
 def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main_labels=None,
                      mtp_loss_components=False, mtp_lengths=None, **kwargs):
     if mtp_positions is None:
@@ -191,16 +214,21 @@ def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main
                                                 (mtp_targets is None or len(mtp_targets) != depth)):
         raise ValueError('MTP inputs must cover the sampled auxiliary horizons within the trained range')
     ids, mask = kwargs['input_ids'], kwargs['attention_mask']
+    all_valid = _all_valid_lastkv_rows(base, ids, mask, mtp_main_labels, mtp_lengths)
     model_kwargs = {key: value for key, value in kwargs.items()
                     if key not in ('input_ids', 'attention_mask', 'use_cache', 'logits_to_keep',
                                    'loss_mask', 'sample_ids', 'document_ids')}
-    hidden = base.model(input_ids=ids, attention_mask=mask, use_cache=False, **model_kwargs).last_hidden_state
+    hidden = base.model(input_ids=ids, attention_mask=None if all_valid else mask,
+                        use_cache=False, **model_kwargs).last_hidden_state
     batch = torch.arange(ids.size(0), device=hidden.device)[:, None]
     main = hidden[batch, kwargs['logits_to_keep']]
     head = base.lm_head
     training_loss = mtp_main_labels is not None
     policy = getattr(base, '_kai_linear_ce', None)
-    primary = projected_cross_entropy(head, main, mtp_main_labels, policy, mtp_lengths) if training_loss else head(main)
+    group_objectives = training_loss and grouped_mtp(policy)
+    objectives = [(main, mtp_main_labels, mtp_lengths)] if group_objectives else None
+    if not group_objectives:
+        primary = projected_cross_entropy(head, main, mtp_main_labels, policy, mtp_lengths) if training_loss else head(main)
     auxiliary, logits = 0., []
     cu_seqlens = kwargs.get('cu_seqlens', kwargs.get('kai_cu_seqlens'))
     packed = cu_seqlens is not None
@@ -217,7 +245,7 @@ def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main
     rotary = base.model.rotary_emb
     physical_length = hidden.size(1)
     for hop, positions in enumerate(mtp_positions, 1):
-        step_mask = None if packed else mask[:, hop:].clone()
+        step_mask = None if packed or (all_valid and not pad) else mask[:, hop:].clone()
         if step_mask is not None:
             step_mask[:, 0] = 1
         if packed and physical_length <= hop:
@@ -236,10 +264,17 @@ def training_forward(base, *args, mtp_positions=None, mtp_targets=None, mtp_main
         selected = hidden[batch, positions]
         if training_loss:
             lengths = tuple(max(0, n - hop) for n in mtp_lengths) if mtp_lengths is not None else None
-            auxiliary = auxiliary + projected_cross_entropy(head, selected, mtp_targets[hop - 1], policy, lengths)
+            if group_objectives:
+                objectives.append((selected, mtp_targets[hop - 1], lengths))
+            else:
+                auxiliary = auxiliary + projected_cross_entropy(head, selected, mtp_targets[hop - 1], policy, lengths)
         else:
             logits.append(head(selected))
     if training_loss:
+        if group_objectives:
+            from .projection import grouped_cross_entropy
+            total, components = grouped_cross_entropy(head, objectives, policy, base._kai_mtp_weight / depth)
+            return (total, components) if mtp_loss_components else total
         total = primary + (base._kai_mtp_weight / depth) * auxiliary
         if mtp_loss_components:
             # Reuse this forward: detached raw loss sums are only for reporting.

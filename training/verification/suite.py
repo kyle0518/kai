@@ -106,7 +106,7 @@ def _loss(runner):
             skip('streamed', 'Streamed CE requires FP32 or BF16')
         else:
             trial('streamed', 'standard' if 'standard' in results else 'chunked',
-                  policy=dict(backend='streamed', chunk_size=args.chunk_size))
+                  policy=loss_config.streamed_policy(args.chunk_size, mtp=getattr(args, 'mtp', False)))
     if getattr(args, 'cut', False):
         inventory = ce.cut_availability()
         if not inventory['installed'] or cpu or precision != 'bf16':
@@ -128,15 +128,17 @@ def _loss(runner):
     if args.fused:
         avail = ce.fused_availability()
         constant = getattr(args, 'liger_chunk_mem_const', None)
-        choices = [('fused', 'auto')]
+        choices = [('fused', 'auto', 'forward'), ('fused-deferred', 'auto', 'deferred')]
         if constant not in (None, 'auto'):
-            choices.append((f'fused-{constant}', constant))
-        for name, value in choices:
+            choices.append((f'fused-{constant}', constant, 'forward'))
+        for name, value, mode in choices:
             if not avail['installed'] or cpu or precision == 'fp16':
                 skip(name, avail['reason'] or 'Liger requires CUDA and BF16 or FP32')
+            elif mode == 'deferred' and not loss_config.supports_liger_deferred(avail['version']):
+                skip(name, 'requires Liger >=0.8.7')
             else:
                 trial(name, 'standard' if 'standard' in results else 'chunked',
-                      policy=loss_config.liger_policy(avail['version'], value))
+                      policy=loss_config.liger_policy(avail['version'], value, mode=mode))
 
 
 def _packing(runner):
@@ -213,7 +215,8 @@ def run(runner: Runner):
         _packing(runner)
     runner.recheck()
     for row in report['runs']:
-        row.pop('gradients', None)
+        from .evidence import strip_samples
+        strip_samples(row)
     report.update(elapsed_seconds=runner.clock() - args.started, gdn_kernels=runner.gdn_mode,
                   failed=runner.failures, ok=not runner.failures and any(
                       row.get('control') and row.get('comparison', {}).get('parity') for row in report['runs']))

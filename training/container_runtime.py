@@ -257,7 +257,8 @@ def check_environment(args, progress, *, report=None):
             progress.update('cpu: Testing CE backends and gradients', tty_only=True)
             chunk = args.logit_chunk_size if type(args.logit_chunk_size) is int else 256
             ce_report = ce.probe(torch, device, dtype, requested=args.loss_backend, chunk_size=chunk,
-                                 liger_chunk_mem_const=getattr(args, 'liger_chunk_mem_const', None))
+                                 liger_chunk_mem_const=getattr(args, 'liger_chunk_mem_const', None),
+                                 liger_ce_mode=getattr(args, 'liger_ce_mode', None))
             environment['gpus'][0]['ce'] = ce_report
             progress.clear()
             print(f'cpu: CE {ce.format_probe(ce_report)}', flush=True)
@@ -359,7 +360,8 @@ def check_environment(args, progress, *, report=None):
             progress.update(f'{label}: Testing CE backends and gradients', count=running, tty_only=True)
             chunk = args.logit_chunk_size if type(args.logit_chunk_size) is int else 256
             ce_report = ce.probe(torch, device, dtype, requested=args.loss_backend, chunk_size=chunk,
-                                 liger_chunk_mem_const=getattr(args, 'liger_chunk_mem_const', None))
+                                 liger_chunk_mem_const=getattr(args, 'liger_chunk_mem_const', None),
+                                 liger_ce_mode=getattr(args, 'liger_ce_mode', None))
             gpu['ce'] = ce_report
             progress.clear()
             print(f'{label}: CE {ce.format_probe(ce_report)}', flush=True)

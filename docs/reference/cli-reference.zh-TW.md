@@ -9,6 +9,8 @@
 
 直接執行 `./kai verify cpt` 預設在完整 KAI、`mix` 和自動估算的各群組分卡上，使用代表性變長樣本、暖機一次，以及自適應 2–3 次計時更新，自動嘗試相容的執行優化群組。共用對照跑滿三次；明顯相近／較慢的候選初測兩次即停，標為初步 SCREEN，不代表已確認無收益；可能有收益或不確定則在同一 worker 補跑第三次。`--repeats N` 恢復完整固定次數與原預設工作量；`--examples N` 保留指定樣本數。用 `--dense` 測原始模型或自行指定架構開關，仍會自動測試且固定原架構。預設群組是 `ce checkpoint transfer kernels packing compile`。獨立 DDP／FSDP2／MP／CP 多卡策略消融預設不跑，由 Plan 選擇多卡布局；需要時再指定 `--checks parallel` 或對應的 `--focus`。其他群組仍可在單卡放不下時使用多卡布局。覆蓋率分別列出數值匹配、FP8 偏差量測、不相容、其他布局待測和時間不足的項目。預算不足不算完成。Plan 和 Train 只開啟自行指定的架構功能，單項 `--focus` 也須指定 `--kai` 才套用整組架構。最終效益摘要（JSON 的 `benefit_diagnostics`）區分正確性通過與實際速度／顯存收益，指出實測退步、沒有明顯收益、正常取捨、初測不確定及未驗證項目；只分析原本的 matched control，不新增測量，也不把退步直接定性為程式錯誤。
 
+只重測需要修正的細項時，用 `./kai verify cpt --trials streamed compile-block offload-no-recompute`；也可用 `--skip-trials NAME ...` 略過已確認的細項。先執行 `./kai verify --list-trials` 列出精確名稱及依賴（不需 GPU）。兩種選擇方式互斥，可搭配 `--checks` 限制群組。必要的同 lane 對照會自動納入；主動略過不是不相容或已驗證。JSON `trial_selection` 保存範圍，明確指定的細項未取得有效對照時不算成功。Notebook 的 `%kai` 同樣支援。
+
 自動布局偵測到多張 CUDA GPU、且有多個驗證群組時，會依每組的顯存估算及核心相容性，把可單卡執行的獨立群組分派到不同 GPU 同時測量。每條測試路徑在同一卡、同精度及同工作量上測自己的對照組，不拿異質卡的結果算加速。需要多卡的群組（包含明確指定的 `parallel`）會單獨安排階段，等其他測試結束釋放 GPU 再啟動。明確指定 `--parallelism single|ddp|fsdp2|mp|mp-pipeline` 或單項 `--focus` 時，仍沿用指定布局。報告會標示各路徑的 GPU、精度、長度及本地對照。並行短測仍會共用 CPU、I/O，重要的效能結論建議再單獨複測。
 
 Verify 預設沒有總時間上限，會嘗試所有相容的選定比較。只有需要限制整場（含程序啟動、編譯與暖機）時才加 `--budget-seconds N`。`--timeout N` 是獨立的無進度保護（預設 900 秒），有實際進度的程序不受固定單組總時長限制。選填 `--json FILE` 保存量測。用 `--focus ce` 測單卡與 DDP 的一般及分塊 CE，`--focus long-ce` 測單卡一條完整合成序列（預設 2048），`--focus packing` 測單卡分組與原生核心。各組比較相同工作量的訓練更新，並核對首步 loss 與梯度。詳見[消融驗證實驗](../guides/verify.zh-TW.md)。
@@ -95,6 +97,7 @@ CPT 吞吐量規劃會在不更改使用者指定架構及手動固定設定的�
 | `--max-length N` | 先試 `2048` tokens | 只有沒指定時才會嘗試縮短。 |
 | `--loss-backend` / `--logit-chunk-size` | `auto` | 有測速的 CPT 依精度、套件與顯存篩選可用的 CE。可指定後端或分塊大小。 |
 | `--liger-chunk-mem-const N\|auto` | `auto` | Liger fused CE 的 workspace factor。自動目標是每 tile ≤128 個位置；1 為舊行為。舊 checkpoint 保留其設定。 |
+| `--liger-ce-mode {forward,deferred}` | `forward` | Liger 前向預算梯度或延遲至 backward。deferred 需要 Liger ≥0.8.7，會重算 logits 並共用 MTP 權重梯度。 |
 | `--[no-]compare-streamed` | CPT 自動 | 自動選 CE 時，允許在多塊投影的 FP32 或 BF16 吞吐量搜尋中加入 streamed。 |
 | `--[no-]compare-fused` | CPT 自動 | 有測速的 CPT 在 BF16／FP32 下自動納入已安裝的 Liger。指定 CE 或固定分塊大小會限制候選，可另加 `--compare-fused` 比較。用 `--no-compare-fused` 關閉額外比較。 |
 | `--batch-size N` | 自動 | 固定每卡微批大小。省略時，throughput 可在符合全域批次的因數中挑選。 |
@@ -166,6 +169,7 @@ CPT 吞吐量規劃會在不更改使用者指定架構及手動固定設定的�
 | `--max-length` | `2048` tokens | `--max-length 1024` 可縮短視窗。[SFT／QAT](../guides/training-stages.zh-TW.md#sft) 的上限包含對話歷史和最後回答。 |
 | `--loss-backend {auto,standard,chunked,fused,streamed,cut}` | `auto` | CPU 和 CUDA 預設使用 PyTorch 分塊計算。TPU 只支援 `standard`。 |
 | `--liger-chunk-mem-const N\|auto` | `auto` | Liger fused CE 的 workspace factor。自動目標是每 tile ≤128 個位置；1 為舊行為。舊 checkpoint 保留其設定。 |
+| `--liger-ce-mode {forward,deferred}` | `forward` | Liger 前向預算梯度或延遲至 backward。deferred 需要 Liger ≥0.8.7，會重算 logits 並共用 MTP 權重梯度。 |
 | `--logit-chunk-size N` | `auto` | 每次投影最多 256 個受監督位置，啟用 MTP 時為 128。只適用於 `auto`、`chunked` 或 `streamed`。 |
 | `--attention-backend` | `auto`（CUDA 用 SDPA） | 可指定 `eager`、`sdpa` 或本機相容的 `flash_attention_2`、`flash_attention_3`、`flash_attention_4`。打包時用 `--varlen-attention`。 |
 | `--fused-ops {torch,liger}` | `torch` | CUDA CPT／SFT 的 Qwen3.5 RMSNorm 與 SwiGLU。可與 CE 後端分開選，Plan 亦接受 `auto`。 |

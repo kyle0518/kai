@@ -10,7 +10,7 @@ from . import recipe
 from .budget import end_time, setup_budget
 from .devices import cuda_setup, default_precision
 from .recipe import GROUP_FOCUS, SINGLE_SEQUENCE
-from .workload import shapes
+from .workload import configure_combo_workload, fixed_workload, shapes
 
 
 @dataclass(frozen=True)
@@ -79,39 +79,23 @@ def prepare(args, torch, *, clock):
             from kai_model.context_parallel import validate_config
             validate_config(config, len(indices))
         sweep = getattr(args, 'sweep', False)
-        selected = getattr(args, 'checks', None) or recipe.DEFAULT_CHECKS
+        from .selection import workload_groups
+        selected = workload_groups(args)
         varied = sweep and ('packing' in selected or getattr(args, 'synthetic_shapes', None) == 'mixed')
-        if combo and args.examples is None:
+        if combo:
             ranks = len(indices) if layout_kind in ('ddp', 'fsdp2') else 1
-            if sweep:
-                # A second microbatch lets H2D overlap compute and tests delayed
-                # reductions. Keep the default short on single/serial layouts.
-                pair = 'transfer' in selected or 'parallel' in selected or layout_kind in ('ddp', 'fsdp2')
-                args.examples = (4 if varied or args.data else 2 if pair else 1) * ranks
-                if (getattr(args, 'quick_verify', False) and varied and not args.data
-                        and getattr(args, 'synthetic_shapes', None) != 'fixed' and args.batch_size == 1):
-                    # Keep distinct Bucket, physical-padded BFD, matched
-                    # padding-free and true BFD groups at the original context.
-                    args._quick_shape_ranks = ranks
-            elif args.kai and args._combo_auto and not args.data and args.packing != 'bfd':
-                args.examples = args.batch_size * ranks * (2 if args.h2d_prefetch == 'on' else 1)
-            else:
-                args.examples = max(4, 2 * args.batch_size * ranks)
+            configure_combo_workload(args, world=ranks, layout=layout_kind, varied=varied, selected=selected)
         if focus in ('fsdp2', 'ddp') and args.examples is None:
             args.examples = 4 * len(indices)
         if focus == 'mp' and args.examples is None:
             args.examples = 2 * len(indices)
+        fixed = fixed_workload(args, combo=combo, varied=varied)
         rows = ([[i, args.max_length, args.max_length - 1] for i in indices] if focus == 'cp-fsdp2'
-                else shapes(args, revision))
+                else shapes(args, revision, fixed=fixed))
         if focus in ('fsdp2', 'ddp') and len(rows) < 4 * len(indices):
             raise ValueError('Supply at least four examples per GPU for two full microbatches per rank.')
         if focus in ('mp', 'execution') and len(rows) < 3:
             raise ValueError('This comparison requires at least two microbatches (3 or more examples)')
-        requested_shapes = getattr(args, 'synthetic_shapes', None)
-        fixed = (requested_shapes == 'fixed' or requested_shapes is None and combo and not varied
-                 and not args.data and args.packing != 'bfd')
-        if fixed:
-            rows = [[i, args.max_length, rows[0][2]] for i in range(args.examples)]
         if long_ce:
             rows = rows[:1]  # First synthetic example uses the full context.
         model_options = recipe.model_options(args, config)
@@ -148,6 +132,8 @@ def _metadata(experiment, torch, inventory, minimum):
                   quick_verify=getattr(args, 'quick_verify', False), runs=[])
     if getattr(args, '_quick_shape_ranks', None):
         report['quick_shape_ratios'] = ['1', '3/8', '1/3', '1/8']
+    from .selection import report_selection
+    report_selection(args, report)
     if args.optimizer == 'mix':
         report['optimizer_mix'] = args.optimizer_mix
     if fit := getattr(args, '_memory_fit', None):

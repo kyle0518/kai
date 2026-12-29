@@ -241,6 +241,9 @@ def prefetch(model, batches, pad):
 
     stream = model._kai_copy_stream
     compute = torch.cuda.current_stream(stream.device)
+    witness = getattr(model, '_kai_h2d_witness', None)
+    if witness is not None:
+        witness.begin(stream, compute)
 
     def stage(rows):
         if not rows:
@@ -249,22 +252,40 @@ def prefetch(model, batches, pad):
         with torch.cuda.stream(stream):
             def upload(x):
                 if torch.is_tensor(x):
-                    return x.pin_memory().to(stream.device, non_blocking=True)
+                    host = x.pin_memory()
+                    return (witness.copy(host, stream) if witness is not None else
+                            host.to(stream.device, non_blocking=True))
                 return x
             batch.inputs = {k: upload(v) for k, v in batch.inputs.items()}
             batch.labels = upload(batch.labels)
             batch.supervised = upload(batch.supervised)
             return batch, stream.record_event()
 
+    def observed(pending):
+        batch = consume(pending, compute)
+        if pending[1] is None:
+            yield batch
+        else:
+            # The wait is already enqueued, so the first event represents
+            # when this microbatch can really start on the compute stream.
+            with witness.computation(compute):
+                yield batch
+
     source = iter(batches)
     pending = None
     for rows in source:
         ready = stage(rows)
         if pending is not None:
-            yield consume(pending, compute)
+            if witness is None:
+                yield consume(pending, compute)
+            else:
+                yield from observed(pending)
         pending = ready
     if pending is not None:
-        yield consume(pending, compute)
+        if witness is None:
+            yield consume(pending, compute)
+        else:
+            yield from observed(pending)
 
 
 def consume(pending, compute):

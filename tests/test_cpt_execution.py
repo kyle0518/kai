@@ -24,9 +24,14 @@ def test_reviewed_transition_is_pinned_and_does_not_rewrite_architecture():
         directory = 'kai_model' if name in ('projection.py', 'loss_config.py') else 'training'
         path = Path(__file__).resolve().parents[1] / directory / name
         live = current
-        if name in compat.CHECKPOINT_CONSISTENCY:
-            reviewed, live = compat.CHECKPOINT_CONSISTENCY[name]
-            assert reviewed == current
+        for reviewed_pair in (compat.CHECKPOINT_CONSISTENCY, compat.LIGER_WORKSPACE,
+                              compat.PLAN_PREFETCH_DEFAULTS, compat.INDEPENDENT_OFFLOAD,
+                              compat.SHARED_CE, compat.LASTKV_COMPILE_SEAM,
+                              compat.LIGER_OPS_COVERAGE, compat.PACKING_RUNTIME):
+            if name in reviewed_pair:
+                reviewed, after = reviewed_pair[name]
+                assert reviewed == live
+                live = after
         assert sha256(path.read_bytes()).hexdigest() == live and current != prev
         sig['source_sha256'][name] = 'unknown'
         assert compat.before_cpt_execution(sig) is None

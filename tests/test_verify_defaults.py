@@ -8,6 +8,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
+from training.activations import split_policy
 from training import cli, plan_benchmark, qwen, verify
 from training.benchmarking import weights
 from training.planning import hardware
@@ -187,7 +188,7 @@ class VerificationDefaultTests(unittest.TestCase):
                            step_seconds=[spec['supervised_tokens'] / rate] * payload['samples'], warmup_seconds=.1)
                 if payload.get('snapshot_path') and not payload.get('reuse_snapshot'):
                     row.update(snapshot_status='saved', initialization_seconds=.01)
-                if payload.get('activation_offload') == 'on':
+                if split_policy(payload.get('activation_checkpointing'), payload.get('activation_offload'))[1]:
                     row['offloaded_bytes'] = 256
                 return row
             finally:

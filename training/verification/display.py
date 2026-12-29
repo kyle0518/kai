@@ -44,6 +44,8 @@ def header(experiment, report):
               'Positive or uncertain candidates continue in the same worker. SCREEN is preliminary.', flush=True)
         if ratios := report.get('quick_shape_ratios'):
             print('Synthetic decoder row-length ratios | ' + ', '.join(ratios))
+    from .selection import describe
+    describe(report)
     if size := report.get('lastkv_chunk_size'):
         chunks = report['max_sample_chunks']
         print(f"LastKV | {size} tokens/chunk | up to {chunks} chunks per sample"
@@ -69,6 +71,9 @@ def worker_result(row, payload):
     if payload.get('verify_lastkv_blend') and row.get('gated_layers'):
         print(f"  LastKV | {row['gated_layers']} blend layers | warmup gate grad norm "
               f"{row['gate_grad_norm']:.3g}", flush=True)
+    if isinstance(stats := row.get('h2d_prefetch'), dict):
+        from ..benchmarking.h2d import describe
+        print('  ' + describe(stats), flush=True)
     if status := row.get('snapshot_status'):
         print(f"  Initial weights | {status} in {row['initialization_seconds']:.2f}s", flush=True)
 
@@ -103,6 +108,9 @@ def comparison(row, packed):
           f"({check['speed_delta']:+.1%}) | {row['effective_tokens_per_second']:,.1f} valid tok/s "
           f"| peak GiB [{peaks}]{memory} | loss Δ {check['loss_abs']:.3g} "
           f"| gradient sample rel-L2 {check['gradient_rel_l2']:.3g}{measured}", flush=True)
+    if depth := check.get('mtp_depth_parity'):
+        status = 'matched' if depth['parity'] else 'MISMATCH'
+        print(f"  MTP depth parity {status} | checked {depth['checked']} | unmeasured {depth['unmeasured']}", flush=True)
 
 
 def summary(experiment, report):
@@ -127,6 +135,10 @@ def summary(experiment, report):
         lane = (f"{','.join(map(str, row.get('cuda_indices', ()))):<10} " if grouped else '')
         policy = row['policy']
         ce_label = (f"fused/{policy.get('chunk_mem_const', 1)}" if policy['backend'] == 'fused' else policy['backend'])
+        if policy.get('liger_mode') == 'deferred':
+            ce_label = 'fused-defer'
+        elif policy.get('shared_mtp') == 'v1':
+            ce_label = 'streamed-shared'
         print(f"{row['name']:<20} {lane}{ce_label:<10} {row['control'] or '-':<16} "
               f"{row['tokens_per_second']:>8.1f} {delta:>9}{net} {memory:>12}    {check['verdict']}")
     incomplete = [r for r in report['runs'] if r['status'] != 'passed']

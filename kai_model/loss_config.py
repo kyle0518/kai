@@ -5,11 +5,37 @@ BACKENDS = ('auto', 'standard', 'chunked', 'fused', 'streamed', 'cut')
 LIGER_TILE_TARGET = 128
 
 
-def liger_policy(installed_version, setting=None):
+def liger_policy(installed_version, setting=None, *, mode=None):
     # A new run uses bounded, shape-aware tiles; absent policy fields in old
     # checkpoints retain the original class and its memory constant of one.
-    return dict(backend='fused', liger_version=installed_version,
-                chunk_mem_const='auto' if setting is None else setting)
+    policy = dict(backend='fused', liger_version=installed_version,
+                  chunk_mem_const='auto' if setting is None else setting)
+    if mode == 'deferred':
+        policy['liger_mode'] = 'deferred'
+    return policy
+
+
+def supports_liger_deferred(installed_version):
+    # v0.8.7 explicitly supports per-token upstream gradients and deferred dW.
+    if installed_version is None:
+        return False
+    from packaging.version import InvalidVersion, Version
+    try:
+        return Version(installed_version) >= Version('0.8.7')
+    except InvalidVersion:
+        return False
+
+
+def streamed_policy(size, *, mtp=False):
+    policy = dict(backend='streamed', chunk_size=size)
+    if mtp:
+        policy['shared_mtp'] = 'v1'
+    return policy
+
+
+def grouped_mtp(policy):
+    return bool(policy and ((policy['backend'] == 'streamed' and policy.get('shared_mtp') == 'v1')
+                            or (policy['backend'] == 'fused' and policy.get('liger_mode') == 'deferred')))
 
 
 def liger_chunk_mem_const(tokens, hidden, vocab, policy):
@@ -46,6 +72,8 @@ def add_options(parser, *, baseline=False):
                         help='maximum projected positions per PyTorch chunk (auto: 256, MTP: 128)')
     parser.add_argument(prefix + 'liger-chunk-mem-const', metavar='N|auto',
                         help='Liger fused CE workspace factor (auto: target <=128 rows; 1: legacy; Verify CE adds N as a comparison)')
+    parser.add_argument(prefix + 'liger-ce-mode', choices=('forward', 'deferred'),
+                        help='Liger CE gradient schedule (deferred recomputes in backward and shares NTP/MTP dW)')
 
 
 def check_args(parser, args, *, baseline=False, fused_candidate=False):
@@ -55,6 +83,12 @@ def check_args(parser, args, *, baseline=False, fused_candidate=False):
     backend = getattr(args, prefix + 'loss_backend', None)
     const_name = prefix + 'liger_chunk_mem_const'
     const = getattr(args, const_name, None)
+    mode = getattr(args, prefix + 'liger_ce_mode', None)
+    if mode is not None and not fused_candidate:
+        if backend not in (None, 'auto', 'fused'):
+            parser.error('--liger-ce-mode requires --loss-backend fused')
+        backend = 'fused'
+        setattr(args, prefix + 'loss_backend', backend)
     if const is not None:
         if not fused_candidate:
             if backend not in (None, 'auto', 'fused'):
@@ -73,7 +107,7 @@ def check_args(parser, args, *, baseline=False, fused_candidate=False):
             if len(size) > 10 or not size.isascii() or not size.isdecimal() or not 1 <= int(size) <= 2**31 - 1:
                 parser.error('--logit-chunk-size must be auto or a positive 32-bit integer')
             setattr(args, name, int(size))
-    if getattr(args, 'device', None) == 'tpu' and (backend not in (None, 'standard', 'auto') or size is not None or const is not None):
+    if getattr(args, 'device', None) == 'tpu' and (backend not in (None, 'standard', 'auto') or size is not None or const is not None or mode is not None):
         parser.error('TPU requires standard CE')
     if backend in ('cut', 'fused') and getattr(args, 'device', 'cuda') != 'cuda':
         parser.error(f'--loss-backend {backend} requires CUDA')
@@ -86,17 +120,18 @@ def check_args(parser, args, *, baseline=False, fused_candidate=False):
 def describe(policy):
     name = policy['backend']
     if name in ('chunked', 'streamed'):
-        return f"{name} (up to {policy['chunk_size']} targets per projection)"
+        grouping = ', shared MTP gradient' if policy.get('shared_mtp') == 'v1' else ''
+        return f"{name} (up to {policy['chunk_size']} targets per projection{grouping})"
     if name == 'cut':
         return f"cut (CCE {policy['cce_version']}, FP32 accumulation, no gradient filtering)"
     if name == 'fused':
-        return f"fused (Liger {policy['liger_version']}, workspace {policy.get('chunk_mem_const', 1)})"
+        return f"fused (Liger {policy['liger_version']}, workspace {policy.get('chunk_mem_const', 1)}, {policy.get('liger_mode', 'forward')})"
     return name
 
 
 def flags(args):
     result = []
-    for key in ('loss_backend', 'logit_chunk_size', 'liger_chunk_mem_const'):
+    for key in ('loss_backend', 'logit_chunk_size', 'liger_chunk_mem_const', 'liger_ce_mode'):
         value = getattr(args, key, None)
         if value is not None:
             result.extend(('--' + key.replace('_', '-'), str(value)))
@@ -108,9 +143,10 @@ def resolve(args, saved=None):
     request = getattr(args, 'loss_backend', None)
     size = getattr(args, 'logit_chunk_size', None)
     const = getattr(args, 'liger_chunk_mem_const', None)
+    mode = getattr(args, 'liger_ce_mode', None)
     prior = saved.get('linear_ce') if saved is not None else None
     if saved is not None and prior is None:
-        if request not in (None, 'auto') or size is not None or const is not None:
+        if request not in (None, 'auto') or size is not None or const is not None or mode is not None:
             raise ValueError('Legacy checkpoint uses its original CE path. Omit loss options to resume.')
         return None
     if getattr(args, 'stage', None) == 'rl':
@@ -122,7 +158,7 @@ def resolve(args, saved=None):
             request = prior['backend']
         elif getattr(args, 'device', None) == 'tpu':
             request = 'standard'
-        elif const is not None:
+        elif const is not None or mode is not None:
             request = 'fused'
         else:
             request = 'chunked'
@@ -133,23 +169,40 @@ def resolve(args, saved=None):
         if type(size) is not int or not 1 <= size <= 2**31 - 1:
             raise ValueError('Invalid linear CE chunk size')
         policy['chunk_size'] = size
+        if request == 'streamed':
+            if prior is None:
+                policy = streamed_policy(size, mtp=getattr(args, 'mtp', False))
+            elif 'shared_mtp' in prior:
+                if prior['shared_mtp'] != 'v1':
+                    raise ValueError('Unknown streamed MTP policy')
+                policy['shared_mtp'] = prior['shared_mtp']
     elif size is not None:
         raise ValueError('The checkpoint CE backend does not use --logit-chunk-size')
-    if request != 'fused' and const is not None:
-        raise ValueError('The checkpoint CE backend does not use --liger-chunk-mem-const')
+    if request != 'fused' and (const is not None or mode is not None):
+        raise ValueError('The checkpoint CE backend does not use Liger workspace or mode options')
     if request == 'fused':
         if getattr(args, 'device', 'cuda') != 'cuda':
             raise ValueError('Fused CE requires CUDA')
         try:
             policy['liger_version'] = version('liger-kernel')
             if prior is None:
-                policy.update(liger_policy(policy['liger_version'], const))
+                policy.update(liger_policy(policy['liger_version'], const, mode=mode))
             elif 'chunk_mem_const' in prior:
                 policy['chunk_mem_const'] = prior['chunk_mem_const'] if const is None else const
             elif const not in (None, 1):
                 raise ValueError('Resume mismatch: legacy Liger workspace factor is one')
+            if prior is not None:
+                saved_mode = prior.get('liger_mode', 'forward')
+                if mode is not None and mode != saved_mode:
+                    raise ValueError('Resume mismatch: Liger gradient schedule changed')
+                if saved_mode == 'deferred':
+                    policy['liger_mode'] = saved_mode
+                elif saved_mode != 'forward':
+                    raise ValueError('Unknown Liger gradient schedule')
             if 'chunk_mem_const' in policy:
                 liger_chunk_mem_const(1, 1, 1, policy)
+            if policy.get('liger_mode') == 'deferred' and not supports_liger_deferred(policy['liger_version']):
+                raise ValueError('Deferred Liger CE requires liger-kernel >=0.8.7')
         except PackageNotFoundError as error:
             raise ValueError('Install optional liger-kernel for --loss-backend fused or use chunked') from error
     if request == 'cut':

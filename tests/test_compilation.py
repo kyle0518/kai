@@ -76,7 +76,9 @@ def test_packed_source_pin():
     assert (new, before) == data_cache_compat.NWAY_MP['execution.py']
     start, middle = data_cache_compat.LASTKV_OFF['execution.py']
     assert current == start
-    assert (middle, sha256(Path(execution.__file__).read_bytes()).hexdigest()) == data_cache_compat.CPT_EXECUTION['execution.py']
+    cpt_old, cpt_new = data_cache_compat.CPT_EXECUTION['execution.py']
+    assert middle == cpt_old
+    assert (cpt_new, sha256(Path(execution.__file__).read_bytes()).hexdigest()) == data_cache_compat.PLAN_PREFETCH_DEFAULTS['execution.py']
     sig = dict(stage='sft', packed_execution={'gated_delta_net': 'native-varlen'},
                source_sha256={'execution.py': new, 'train.py': data_cache_compat.ENGINE_SPLIT['train.py'],
                               'plan_storage.py': data_cache_compat.PLAN_STORAGE_SHA256})
@@ -336,7 +338,9 @@ def test_actual_tiny_kai_compile_matches_eager_under_lastkv(monkeypatch, tmp_pat
     from training.planning import hardware
 
     torch._dynamo.reset()
-    monkeypatch.setattr(registry, 'lookup_backend', lambda _: lambda graph, inputs: graph.forward)
+    lookup = registry.lookup_backend
+    monkeypatch.setattr(registry, 'lookup_backend', lambda name: (lambda graph, inputs: graph.forward)
+                        if name == 'inductor' else lookup(name))
     # Retain the actual reader/optimizer path with small test-only embeddings.
     monkeypatch.setattr(ple_config, 'ROWS', 256)
     monkeypatch.setitem(ple_config.ROWS_BY_VERSION, ple_config.VERSION, 256)
@@ -369,13 +373,260 @@ def test_actual_tiny_kai_compile_matches_eager_under_lastkv(monkeypatch, tmp_pat
                        '--model', 'fixture', '--lastkv-chunk-size', '4', '--mtp-depth', '1', '--loop-lora-rank', '4',
                        '--max-length', '13', '--examples', '2', '--batch-size', '1', '--synthetic-shapes', 'mixed',
                        '--compile', 'block', '--ablate', 'compile', '--activation-checkpointing', 'full',
+                       '--loss-backend', 'streamed', '--logit-chunk-size', '4',
                        '--warmup-updates', '2', '--repeats', '3', '--gdn-kernels', 'off',
                        '--json', str(tmp_path / 'tiny-compile.json')])
     assert report['ok'] and report['effects'][0]['parity']
+    assert report['runs'][0]['policy'].get('shared_mtp') == 'v1'
     info = report['runs'][0]['compile']
     assert info['coverage_verified'] and info['stable'] and info['timed_new_graphs'] == 0
-    assert set(info['regions']) == {'decoder-swiglu', 'decoder-rmsnorm', 'gated-writeback'}
-    assert info['regions']['decoder-swiglu']['targets'] == 24
-    assert info['regions']['decoder-rmsnorm']['targets'] == 48
-    assert info['regions']['gated-writeback']['targets'] == 48
+    assert set(info['regions']) == {'decoder-post-mixer', 'decoder-rmsnorm'}
+    # 24 trunk layers plus the MTP decoder, and its three predictor norms.
+    assert info['regions']['decoder-post-mixer']['targets'] == 25
+    assert info['regions']['decoder-rmsnorm']['targets'] == 28
     assert report['runs'][0]['compile_workload']['length_mode'] == 'mixed'
+
+
+def test_production_regions_cache_absent_hooks_without_timed_counters(monkeypatch):
+    """No hot-path reporting or module-tree scan on a stable hook-free region."""
+    torch = pytest.importorskip('torch')
+    from training import compilation
+
+    class M(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = torch.nn.Linear(3, 3, bias=False)
+
+        def forward(self, x):
+            return self.proj(x)
+
+    m = M()
+    original = m.forward
+    scans = []
+    scan = compilation._hooks
+    monkeypatch.setattr(compilation, '_hooks', lambda children: (scans.append(True), scan(children))[1])
+    stats = dict(graphs=0, regions={}, observe_calls=False)
+    book = compilation._Regions(torch, lambda graph, inputs: graph.forward, stats)
+    book.install('linear-fixture', compilation._linear, m, 'forward', original,
+                 lambda x: (x, (m.proj.weight, m.proj.bias)), children=(m.proj,))
+    x = torch.randn(1, 5, 3)
+    for _ in range(3):
+        torch.testing.assert_close(m(x), original(x))
+    assert len(scans) == 1 and stats['graphs'] == 1
+    info = stats['regions']['linear-fixture']
+    assert info['calls'] == info['compiled_calls'] == info['eager_calls'] == 0
+    hook = m.proj.register_forward_hook(lambda module, args, output: output + 2)
+    try:
+        torch.testing.assert_close(m(x), original(x))
+    finally:
+        hook.remove()
+    torch.testing.assert_close(m(x), original(x))
+    n = len(scans)
+    torch.testing.assert_close(m(x), original(x))
+    assert len(scans) == n  # Cached again after hook removal.
+    events = []
+    global_hook = torch.nn.modules.module.register_module_forward_hook(
+        lambda module, args, output: events.append(module))
+    try:
+        m(x)
+        assert m.proj in events
+    finally:
+        global_hook.remove()
+
+
+@pytest.mark.parametrize('policy', ['full', 'mlp', 'mixer'])
+def test_post_mixer_region_preserves_lastkv_loop_lora_mtp_and_selective_boundaries(policy, monkeypatch):
+    """Actual modules, nonzero adapters/gates, checkpoint replay and child hooks."""
+    torch = pytest.importorskip('torch')
+    pytest.importorskip('transformers')
+    from copy import deepcopy
+    from kai_model import mtp, projection
+    from kai_model.architecture import apply_architecture
+    from training import compilation, train
+    from .test_selective_recompute import tiny, configure
+    from torch._dynamo.backends import registry
+
+    torch._dynamo.reset()
+    lookup = registry.lookup_backend
+    monkeypatch.setattr(registry, 'lookup_backend', lambda name: (lambda graph, inputs: graph.forward)
+                        if name == 'inductor' else lookup(name))
+    base = apply_architecture(tiny(6), 'loop', loop_lora=True, loop_lora_rank=4,
+                              gated_residual=True, lastkv_chunk_size=4)
+    base.config.mtp_num_hidden_layers = 1
+    base.config.mtp_use_dedicated_embeddings = False
+    mtp.attach(base, mtp.Predictor(base.config), .3, 2)
+    projection.attach(base, dict(backend='chunked', chunk_size=4))
+    with torch.no_grad():
+        for name, p in base.named_parameters():
+            if any(tag in name for tag in ('kai_lora_b', 'kai_second_norm', 'kai_attn_residual', 'kai_mlp_residual')):
+                p.normal_(std=.03)
+    reference, actual = deepcopy(base), deepcopy(base)
+    configure(reference, policy)
+    hw = configure(actual, policy, compile_mode='block')
+    stats = hw['compile']
+    stats['observe_calls'] = True
+    batch = [train.Example([1, 2], [3, 4, 5, 6, 7, 8, 9])]
+    for _ in range(2):
+        for model in (reference, actual):
+            model.zero_grad(set_to_none=True)
+            loss = train.loss_sum(model, batch, 0, torch.device('cpu'))
+            loss.backward()
+            if model is reference:
+                expected = loss.detach()
+            else:
+                torch.testing.assert_close(loss.detach(), expected, rtol=2e-5, atol=1e-6)
+        for (name, a), (other, b) in zip(reference.named_parameters(), actual.named_parameters(), strict=True):
+            assert name == other
+            assert a.grad is not None and b.grad is not None, name
+            torch.testing.assert_close(a.grad, b.grad, rtol=2e-4, atol=3e-6, msg=name)
+        if _ == 0:
+            warm = compilation.snapshot(stats)
+    info = compilation.timing_report(warm, compilation.snapshot(stats))
+    assert info['stable'] and info['coverage_verified'], info
+    assert info['regions']['decoder-post-mixer']['targets'] == (1 if policy == 'mlp' else 25)
+    if policy == 'mlp':
+        # MTP prediction uses its own existing wrapper; only the trunk MLPs
+        # have the separate selective checkpoint boundary.
+        assert info['regions']['decoder-swiglu']['targets'] == 24
+        assert all(hasattr(layer.mlp, '_kai_plain_forward') for layer in actual.model.layers)
+    else:
+        assert 'decoder-swiglu' not in info['regions'] and 'gated-writeback' not in info['regions']
+        # A late child hook must execute instead of disappearing in fusion.
+        seen = []
+        hook = actual.model.layers[0].mlp.gate_proj.register_forward_hook(lambda *args: seen.append(True))
+        try:
+            train.loss_sum(actual, batch, 0, torch.device('cpu')).backward()
+        finally:
+            hook.remove()
+        assert seen
+        assert not compilation.timing_report(warm, compilation.snapshot(stats))['coverage_verified']
+
+
+def test_lastkv_compile_seam_resume_source_bridge():
+    from training.data_cache_compat import LASTKV_COMPILE_SEAM, PACKING_RUNTIME, pre_cpt_tokens_match
+
+    old, new = LASTKV_COMPILE_SEAM['lastkv.py']
+    path = Path(__file__).resolve().parents[1] / 'kai_model' / 'lastkv.py'
+    assert new == PACKING_RUNTIME['lastkv.py'][0]
+    assert sha256(path.read_bytes()).hexdigest() == PACKING_RUNTIME['lastkv.py'][1]
+    previous = dict(stage='cpt', architecture=dict(lastkv_chunk_size=4), source_sha256={'lastkv.py': old})
+    current = dict(previous, source_sha256={'lastkv.py': PACKING_RUNTIME['lastkv.py'][1]})
+    assert pre_cpt_tokens_match(previous, current)
+    assert not pre_cpt_tokens_match(previous, dict(current, architecture=dict(lastkv_chunk_size=8)))
+    assert not pre_cpt_tokens_match(previous, dict(current, source_sha256={'lastkv.py': 'unreviewed'}))
+
+
+def test_native_inductor_post_mixer_gradients(monkeypatch):
+    """Optional native CPU compiler witness, not a GPU throughput claim."""
+    import os
+    if os.environ.get('KAI_TEST_NATIVE_INDUCTOR') != '1':
+        pytest.skip('set KAI_TEST_NATIVE_INDUCTOR=1 to exercise native Inductor codegen')
+    torch = pytest.importorskip('torch')
+    from training.compilation import _post_mixer
+    from torch import nn
+
+    torch._dynamo.reset()
+    torch.manual_seed(8)
+    x = torch.randn(2, 5, 8, requires_grad=True)
+    norm = nn.Parameter(torch.randn(8) * .04)
+    gate_params = tuple(nn.Parameter(torch.randn(8) * .05) for _ in range(4))
+    mlp_params = tuple((nn.Parameter(torch.randn(o, i) * .1), None,
+                        nn.Parameter(torch.randn(4, i) * .1),
+                        nn.Parameter(torch.randn(o, 4) * .1))
+                       for i, o in ((8, 16), (8, 16), (16, 8)))
+    all_params = (x, norm, *gate_params, *(p for proj in mlp_params for p in proj if p is not None))
+    compiled = torch.compile(_post_mixer, dynamic=True, fullgraph=True, backend='inductor')
+
+    # Independent stock arithmetic, with nonzero LoRA and both writebacks.
+    def eager(residual, normalized, update, weight, eps, projections, gates):
+        from torch.nn import functional as F
+
+        def gate(residual, normed, update, gain, bias):
+            score = torch.addcmul(bias.float(), normed.float(), gain.float())
+            return torch.addcmul(residual.float(), update.float(), 2 * score.sigmoid()).to(
+                torch.result_type(residual, update))
+
+        def project(tensor, values):
+            return F.linear(tensor, values[0], values[1]) + F.linear(F.linear(tensor, values[2]), values[3])
+
+        hidden = gate(residual, normalized, update, *gates[:2])
+        normed = (hidden.float() * torch.rsqrt(hidden.float().square().mean(-1, keepdim=True) + eps)
+                  * (1 + weight.float())).type_as(hidden)
+        update = project(F.silu(project(normed, projections[0])) * project(normed, projections[1]),
+                         projections[2])
+        return gate(hidden, normed, update, *gates[2:])
+
+    for length in (5, 3):
+        values = (x[:, :length], x[:, :length] / 3, x[:, :length] * .2,
+                  norm, 1e-6, mlp_params, gate_params)
+        baseline, actual = eager(*values), compiled(*values)
+        torch.testing.assert_close(actual, baseline, atol=3e-6, rtol=3e-5)
+        expected_grads = torch.autograd.grad(baseline.square().mean(), all_params, retain_graph=True)
+        actual_grads = torch.autograd.grad(actual.square().mean(), all_params)
+        torch.testing.assert_close(actual_grads, expected_grads, atol=3e-6, rtol=3e-5)
+
+
+def test_post_mixer_mixed_autocast_stock_cast_order():
+    """FP32 residual writeback and BF16 autocast MLP, including weight grads."""
+    torch = pytest.importorskip('torch')
+    pytest.importorskip('transformers')
+    from copy import deepcopy
+    from kai_model.architecture import apply_architecture
+    from .test_selective_recompute import tiny, configure
+    from torch._dynamo.backends import registry
+    from unittest.mock import patch
+
+    torch._dynamo.reset()
+    lookup = registry.lookup_backend
+    base = apply_architecture(tiny(6), gated_residual=True)
+    ref, actual = deepcopy(base), deepcopy(base)
+    configure(ref, 'off')
+    with patch.object(registry, 'lookup_backend', lambda name: (lambda graph, inputs: graph.forward)
+                      if name == 'inductor' else lookup(name)):
+        hw = configure(actual, 'off', compile_mode='block')
+        for model in (ref, actual):
+            with torch.autocast('cpu', dtype=torch.bfloat16):
+                logits = model(torch.arange(1, 7).unsqueeze(0), use_cache=False).logits
+                loss = logits.float().square().mean()
+            loss.backward()
+            if model is ref:
+                expected = (logits.detach(), loss.detach(), [p.grad for p in model.parameters()])
+            else:
+                torch.testing.assert_close((logits.detach(), loss.detach(), [p.grad for p in model.parameters()]),
+                                           expected, rtol=2e-5, atol=1e-6)
+        assert hw['compile']['graphs'] > 0
+
+
+@pytest.mark.parametrize('packed_gdn', ['native-varlen', 'segmented-stock-forward'])
+def test_plan_prefetch_defaults_bridge_unchanged_packed_training(packed_gdn):
+    import argparse
+
+    old, new = data_cache_compat.PLAN_PREFETCH_DEFAULTS['execution.py']
+    assert sha256(Path(execution.__file__).read_bytes()).hexdigest() == new
+    options = argparse.ArgumentParser()
+    execution.add_options(options, runtime=True, planner=False)
+    defaults = options.parse_args([])
+    assert (defaults.prefetch_depth, defaults.async_checkpoint_mib) == (0, 0)
+    options = argparse.ArgumentParser()
+    execution.add_options(options, runtime=True, planner=True)
+    defaults = options.parse_args([])
+    assert (defaults.prefetch_depth, defaults.async_checkpoint_mib) == (None, None)
+    pinned = options.parse_args(['--prefetch-depth', '0', '--async-checkpoint-mib', '0'])
+    assert (pinned.prefetch_depth, pinned.async_checkpoint_mib) == (0, 0)
+
+    # Chain through the prior reviewed CPT execution transition as well as
+    # direct same-stage resume; only the exact two source pins may change.
+    previous = dict(stage='cpt', packed_execution={'gated_delta_net': packed_gdn, 'full_attention': 'segmented-sdpa'},
+                    architecture={'lastkv_chunk_size': 512}, source_sha256={
+                        **{name: pair[1] for name, pair in data_cache_compat.CPT_EXECUTION.items()},
+                        'execution.py': old, 'plan_storage.py': data_cache_compat.PLAN_STORAGE_SHA256})
+    current = dict(previous, source_sha256={**previous['source_sha256'], 'execution.py': new})
+    assert data_cache_compat.pre_cpt_tokens_match(previous, current)
+    earlier = data_cache_compat.before_cpt_execution(previous)
+    assert earlier is not None and data_cache_compat.pre_cpt_tokens_match(earlier, current)
+    assert not data_cache_compat.pre_cpt_tokens_match(
+        previous, dict(current, packed_execution={'gated_delta_net': 'changed'}))
+    assert not data_cache_compat.pre_cpt_tokens_match(
+        previous, dict(current, source_sha256={**current['source_sha256'], 'execution.py': 'unknown'}))
+    assert not data_cache_compat.pre_cpt_tokens_match(
+        previous, dict(current, source_sha256={k: v for k, v in current['source_sha256'].items() if k != 'plan_storage.py'}))

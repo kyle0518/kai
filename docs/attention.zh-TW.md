@@ -29,6 +29,8 @@ KAI 的 Qwen3.5-2B 包含 **6 層完整注意力**和 **18 層 Gated DeltaNet**�
 
 CUDA 安裝流程在 PyTorch 裝好後，會安裝固定版本的 `flash-linear-attention[cuda]`、`causal-conv1d` 和 `liger-kernel`，不會更換已選定的 PyTorch。FLA 與 causal-conv1d 加速的是線性注意力和因果卷積，不是完整注意力的 SDPA。預設安裝的 Liger Kernel 基礎套件提供選用的融合交叉熵、RMSNorm 與 SwiGLU；不會自動啟用。CPU 和 TPU 不安裝這組 CUDA 套件。
 
+新工作使用 `--fused-ops liger` 時，Loop 的兩次訪問皆使用 Liger RMSNorm，原生 MTP predictor 也使用 Liger SwiGLU／RMSNorm。同階段續訓會保留已記錄的舊版覆蓋範圍及 kernel 版本。`--compile block` 在安全情況下合併 mixer 後的純張量運算；GDN／注意力、LastKV 快取處理與 Loop／MTP 排程仍走原生路徑，且保留選擇性 MLP checkpoint 與子模組 hook。請用 Verify 在實際 GPU 上確認吞吐與尖峰顯存；數值與覆蓋檢查通過不代表一定加速。
+
 ```bash
 bash training/setup-uv.sh
 source .venv/bin/activate

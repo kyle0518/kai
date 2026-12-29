@@ -29,7 +29,29 @@ def prepared_shapes(args, revision):
                     yield len(block), len(block) - 1
 
 
-def shapes(args, revision):
+def configure_combo_workload(args, *, world, layout, varied, selected):
+    """Resolve default examples and quick shapes before fitting a candidate."""
+    if args.examples is not None:
+        return
+    if getattr(args, 'sweep', False):
+        pair = 'transfer' in selected or 'parallel' in selected or layout in ('ddp', 'fsdp2')
+        args.examples = (4 if varied or args.data else 2 if pair else 1) * world
+        if (getattr(args, 'quick_verify', False) and varied and not args.data
+                and getattr(args, 'synthetic_shapes', None) != 'fixed' and args.batch_size == 1):
+            args._quick_shape_ranks = world
+    elif args.kai and args._combo_auto and not args.data and args.packing != 'bfd':
+        args.examples = args.batch_size * world * (2 if args.h2d_prefetch == 'on' else 1)
+    else:
+        args.examples = max(4, 2 * args.batch_size * world)
+
+
+def fixed_workload(args, *, combo, varied):
+    requested = getattr(args, 'synthetic_shapes', None)
+    return (requested == 'fixed' or requested is None and combo and not varied
+            and not args.data and args.packing != 'bfd')
+
+
+def shapes(args, revision, *, fixed=False):
     if args.data:
         pool = list(islice(prepared_shapes(args, revision), max(64, args.examples)))
         picked = random.Random(42).sample(pool, min(len(pool), args.examples))
@@ -41,12 +63,14 @@ def shapes(args, revision):
             length = max(4, args.max_length * num // den)
         else:
             length = max(4, args.max_length * (4, 3, 1, 2)[i % 4] // 4)
+        if fixed:
+            length = args.max_length
         result.append([i, length, length - 1 if args.stage == 'cpt' else length // 2])
     return result
 
 
 def spec_for(rows, world, packed, budget, prepared, *, grouped=False, bucket=False, batch_size=2):
-    from ..token_batching import length_buckets, padded_bfd_indices
+    from ..token_batching import assign_ranks, length_buckets, padded_bfd_indices
     from ..variable import pack_indices
 
     if packed or grouped or bucket:
@@ -55,10 +79,18 @@ def spec_for(rows, world, packed, budget, prepared, *, grouped=False, bucket=Fal
     else:
         groups = [list(range(i, min(i+batch_size, len(rows)))) for i in range(0, len(rows), batch_size)]
     batches = [[rows[i] for i in batch] for batch in groups]
+    if packed or grouped or bucket:
+        assignment = assign_ranks(groups, [n - 1 for _, n, _ in rows],
+                                  [t for _, _, t in rows], world, padded=grouped or bucket)
+        ranks = [[] for _ in range(world)]
+        for batch, rank in zip(batches, assignment, strict=True):
+            ranks[rank].append(batch)
+    else:
+        ranks = [batches[i::world] for i in range(world)]
     return dict(kind='prepared-lengths' if prepared else 'ragged-synthetic',
                 grouping=('length-v1' if bucket else 'physical-bfd-v1' if grouped else 'bfd' if packed else 'fixed'),
                 packing='bfd' if packed else 'off', token_budget=budget if packed or grouped or bucket else None,
-                ranks=[batches[i::world] for i in range(world)], examples=len(rows),
+                ranks=ranks, examples=len(rows),
                 effective_tokens=sum(n - 1 for _, n, _ in rows), supervised_tokens=sum(t for _, _, t in rows))
 
 

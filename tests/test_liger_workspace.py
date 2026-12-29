@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from kai_model import loss_config as loss
 from training import plan_memory, plan_search
-from training.data_cache_compat import LIGER_WORKSPACE, pre_cpt_tokens_match
+from training.data_cache_compat import LIGER_WORKSPACE, SHARED_CE, pre_cpt_tokens_match
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -47,7 +47,8 @@ class WorkspaceTests(unittest.TestCase):
         now = {name: pair[1] for name, pair in LIGER_WORKSPACE.items()}
         before = {name: pair[0] for name, pair in LIGER_WORKSPACE.items()}
         for name, digest in now.items():
-            self.assertEqual(digest, sha256((Path('kai_model') / name).read_bytes()).hexdigest())
+            self.assertEqual(digest, SHARED_CE[name][0])
+            self.assertEqual(SHARED_CE[name][1], sha256((Path('kai_model') / name).read_bytes()).hexdigest())
         for policy in (legacy, dict(backend='chunked', chunk_size=128)):
             current = dict(stage='cpt', linear_ce=policy, source_sha256=now)
             previous = dict(current, source_sha256=before)
@@ -58,12 +59,17 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(pre_cpt_tokens_match(dict(pinned, source_sha256=before), pinned))
 
     def test_integrated_source_bridges_preserve_only_legacy_policies(self):
-        from training.data_cache_compat import PHYSICAL_PADDED_BFD, PLAN_STORAGE_SHA256
+        from training.data_cache_compat import PHYSICAL_PADDED_BFD, PACKING_RUNTIME, PLAN_STORAGE_SHA256
         pairs = {**LIGER_WORKSPACE, **PHYSICAL_PADDED_BFD}
         new = {name: pair[1] for name, pair in pairs.items()}
         old = {name: pair[0] for name, pair in pairs.items()}
         for name, digest in new.items():
             folder = 'kai_model' if name in LIGER_WORKSPACE else 'training'
+            for changes in (SHARED_CE, PACKING_RUNTIME):
+                if name in changes:
+                    self.assertEqual(digest, changes[name][0])
+                    digest = changes[name][1]
+            new[name] = digest
             self.assertEqual(sha256((Path(folder) / name).read_bytes()).hexdigest(), digest)
         policy = dict(backend='fused', liger_version='0.8.7')
         current = dict(stage='cpt', batching=dict(grouping='length-v1'), linear_ce=policy,

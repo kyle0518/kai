@@ -1418,6 +1418,115 @@ def before_liger_workspace(current):
     return _before_source_change(current, LIGER_WORKSPACE, anchor='projection.py')
 
 
+# Shared MTP Streamed and deferred Liger are new, explicitly pinned CE
+# policies. A checkpoint without these fields continues the original
+# numerical path. Bridge only exact reviewed unchanged-policy source pairs.
+SHARED_CE = {
+    'projection.py': ('2561c62c5ce63e57a232ec44c6462bb534408224c4ea6200692933ac586f53b8',
+                       '5d72b4b7f4f025895f1209e56f97d18be01e6378c26e7cd65f93ec7ab04d73a8'),
+    'loss_config.py': ('0404b56af54966146f4ea4baec496479cf93098500e94dac253438ee1e451a7a',
+                        '2aad82445a94fa57614bf0e07a2a272d106accf8ee759b7eb6e1298a0c3b4246'),
+    'efficient_ce.py': ('81beadb569f86ad08874c9918b1bc004c5943f2734f6b1f769e61e179526c935',
+                         '41024560fff24e2ccdd8dd0b857f093e00cef12be7d15ed0eeb1ade6dc0103d2'),
+    'mtp.py': ('6f26156e6d5fb7657953081b17bd34e91e4c8cac88b3cd5b25b10b6724d515ef',
+                'ccf0f1db10e0f8fa8c778427ffc02447010293bd80d9a6c65a62699b96e6d3e2'),
+}
+
+
+def before_shared_ce(current):
+    policy = current.get('linear_ce') or {}
+    if 'shared_mtp' in policy or 'liger_mode' in policy:
+        return None
+    required = {'projection.py', 'loss_config.py'}
+    if current.get('mtp'):
+        required.add('mtp.py')
+    if policy.get('backend') in ('streamed', 'cut'):
+        required.add('efficient_ce.py')
+    if not required <= current.get('source_sha256', {}).keys():
+        return None
+    return _before_source_change(current, SHARED_CE, anchor='projection.py')
+
+
+# Plan now distinguishes an omitted CPU prefetch/async checkpoint flag
+# from an explicit zero. The two changes are parser defaults under
+# planner=True only; training and packed probes/backends are identical.
+PLAN_PREFETCH_DEFAULTS = {
+    'execution.py': (CPT_EXECUTION['execution.py'][1],
+                     '6d32b0ef362977105401b48a675507493ff7d26723ae239300901f168985ed20'),
+}
+
+
+# The LastKV adapter now offers a training-only decoder call seam. With no
+# compiled region installed it invokes the identical original decoder body.
+LASTKV_COMPILE_SEAM = {
+    'lastkv.py': ('576cdb62ea1581b811754925c09f8199dfa5d642b8f44ad985782d45d6d3fdd4',
+                  'a719335895811f3ada11c9628e6524e068a3bb395a641c472c39c3e8de6a4b54'),
+}
+
+
+# Resumed legacy Liger jobs retain their original scope; Flash attention
+# and legacy Liger retain their exact old math.
+# Never reinterpret an old checkpoint as having compiled its Loop/MTP norms.
+LIGER_OPS_COVERAGE = {
+    'kernels.py': ('05e7ef3c9f5e2d23a3a960132ac3ebccbdccc5f261fe0eebb6dbc0926ba0e00c',
+                   'd5d6a2a8ec509a1f2ac85a2eb1fe2b253ff07cd496580975a3313f448a0b2b4f'),
+}
+
+
+def before_liger_ops_coverage(current):
+    kernels = current.get('decoder_kernels') or {}
+    if not kernels or (kernels.get('fused_ops') == 'liger' and kernels.get('liger_scope') != 'decoder-v1'):
+        return None
+    prior = _before_source_change(current, LIGER_OPS_COVERAGE, anchor='kernels.py')
+    if prior is not None and kernels.get('liger_scope') == 'decoder-v1':
+        settings = dict(kernels)
+        del settings['liger_scope']
+        prior['decoder_kernels'] = settings
+    return prior
+
+# The independent saved-activation offload release retained the training
+# objective and legacy full-recompute+offload spelling. Offloading and
+# recomputation location are runtime storage policies, not model state.
+INDEPENDENT_OFFLOAD = {
+    'activations.py': ('ab373322c3fb0e6bf9f0b3fa4b91e6f985e7f8546cd0a5e50b92c46c0556adbb',
+                       '2d44e63cfd6dfa5879ab8985863b9d0292d92fc8b12751f3e48148fb40bbe2ab'),
+}
+
+
+def before_independent_offload(current):
+    return _before_source_change(current, INDEPENDENT_OFFLOAD, anchor='activations.py')
+
+
+# The rank planner extraction preserves the serialized assignment exactly.
+# LastKV shares only identical forward masks; checkpoint replay rebuilds the
+# original masks. In MTP only host-proven all-valid rectangular decoder rows
+# can use the causal no-padding path. Packed MTP preserves independent
+# sample/hop computation, labels, objective and zero tails. H2D events are
+# only an untimed witness.
+PACKING_RUNTIME = {
+    'activations.py': (INDEPENDENT_OFFLOAD['activations.py'][1],
+                       'ef8fc41ee90803092a5196bf7335f4a35361340bcdae605f0f0966d9a1b5fb49'),
+    'token_batching.py': (PHYSICAL_PADDED_BFD['token_batching.py'][1],
+                          'de15743609ab948ddab06385d83cb66da14752d1f5eebba2413517f4f10e33f5'),
+    'lastkv.py': ('a719335895811f3ada11c9628e6524e068a3bb395a641c472c39c3e8de6a4b54',
+                  'd51aef59b88c1c5ea87e951dc9273c727d9cc18c2001f1dc0d13520ca25eaecb'),
+    'mtp.py': ('ccf0f1db10e0f8fa8c778427ffc02447010293bd80d9a6c65a62699b96e6d3e2',
+               'bab67eb210dca11f2dd095e89b2c4f4ec1d64fcb55c748d4b47f923c8a526a96'),
+}
+
+
+def before_packing_runtime(current):
+    sources = current.get('source_sha256', {})
+    changed = sources.keys() & PACKING_RUNTIME.keys()
+    if not changed:
+        return None
+    if ('batching' in current and 'token_batching.py' not in sources
+            or current.get('mtp') and 'mtp.py' not in sources
+            or (current.get('architecture') or {}).get('lastkv_chunk_size') and 'lastkv.py' not in sources):
+        return None
+    return _before_source_change(current, PACKING_RUNTIME, anchor=next(iter(changed)))
+
+
 def pre_cpt_tokens_match(previous, current):
     """Match resume signatures without accepting a missing execution pin."""
     if not isinstance(current, dict) or not _plan_storage_pin_matches(current):
@@ -1430,6 +1539,31 @@ def _pre_cpt_tokens_match(previous, current):
 
     if not isinstance(previous, dict):
         return False
+    if (current.get('source_sha256', {}).get('execution.py') == PLAN_PREFETCH_DEFAULTS['execution.py'][1]
+            and previous.get('source_sha256', {}).get('execution.py') != PLAN_PREFETCH_DEFAULTS['execution.py'][1]):
+        prior = _before_source_change(current, PLAN_PREFETCH_DEFAULTS, anchor='execution.py')
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
+    sources, old = current.get('source_sha256', {}), previous.get('source_sha256', {})
+    if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
+           for name, pair in PACKING_RUNTIME.items()):
+        prior = before_packing_runtime(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
+    if (sources.get('activations.py') == INDEPENDENT_OFFLOAD['activations.py'][1]
+            and old.get('activations.py') != INDEPENDENT_OFFLOAD['activations.py'][1]):
+        prior = before_independent_offload(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
+    if (current.get('source_sha256', {}).get('lastkv.py') == LASTKV_COMPILE_SEAM['lastkv.py'][1]
+            and previous.get('source_sha256', {}).get('lastkv.py') != LASTKV_COMPILE_SEAM['lastkv.py'][1]):
+        prior = _before_source_change(current, LASTKV_COMPILE_SEAM, anchor='lastkv.py')
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
+    if (current.get('source_sha256', {}).get('kernels.py') == LIGER_OPS_COVERAGE['kernels.py'][1]
+            and previous.get('source_sha256', {}).get('kernels.py') != LIGER_OPS_COVERAGE['kernels.py'][1]):
+        prior = before_liger_ops_coverage(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
+    if (current.get('source_sha256', {}).get('projection.py') == SHARED_CE['projection.py'][1]
+            and previous.get('source_sha256', {}).get('projection.py') != SHARED_CE['projection.py'][1]):
+        prior = before_shared_ce(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if (current.get('source_sha256', {}).get('engine/policy.py') == PHYSICAL_PADDED_BFD['engine/policy.py'][1]
             and previous.get('source_sha256', {}).get('engine/policy.py') != PHYSICAL_PADDED_BFD['engine/policy.py'][1]):
         prior = before_physical_padded_bfd(current)

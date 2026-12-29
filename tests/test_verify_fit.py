@@ -4,6 +4,7 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
+from training.activations import split_policy
 from training import plan_benchmark, precision, verify
 
 
@@ -23,7 +24,7 @@ def machine(monkeypatch):
         info = {}
         if payload['compile_mode'] != 'off':
             info['compile'] = dict(mode=payload['compile_mode'], graphs=2)
-        if payload.get('activation_offload') == 'on':
+        if split_policy(payload.get('activation_checkpointing'), payload.get('activation_offload'))[1]:
             info['offloaded_bytes'] = 256
         if spec['packing'] == 'bfd':
             info['varlen'] = {kind: dict(backend='segmented', reason='fixture')
@@ -51,7 +52,7 @@ def test_bare_cpt_sweep_fits_each_group_and_pins_backbone(machine, capsys):
     assert report['memory_fit']['mode'] == 'mp'
     assert report['max_sample_chunks'] >= 3 and report['examples'] == 4
     assert report['shapes'] == 'synthetic mixed lengths'
-    assert report['mtp_depths'] == [1, 1, 1, 2]
+    assert report['mtp_depths'] == [2, 1, 2, 1]
     assert report['optimizer'] == 'mix' and anchor['linear_ce']['backend'] == 'chunked'
     assert anchor['ple_groups'] and anchor['mtp_depth'] == 2
     assert report['coverage']['matched'] >= 8

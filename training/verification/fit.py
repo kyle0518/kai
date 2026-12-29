@@ -3,7 +3,7 @@ from copy import copy
 from dataclasses import dataclass
 
 from .. import kernels, mp_layout, plan_memory, precision
-from .recipe import MP, recipes
+from .recipe import DEFAULT_CHECKS, MP, recipes
 
 
 @dataclass(frozen=True)
@@ -14,6 +14,7 @@ class Fit:
     cuts: tuple
     memory: dict
     free: tuple
+    runnable: int | None = None
 
     @property
     def margins(self):
@@ -41,15 +42,24 @@ def _estimate(args, model, mode, devices, free, native, length):
     if getattr(args, 'sweep', False):
         opts.liger_chunk_mem_const = None  # Fit the unchanged PyTorch control.
     recipe, controls = recipes(opts, devices, model['config'], mixed)
-    if getattr(args, 'sweep', False):
+    narrowed = getattr(args, '_trial_selection', None)
+    if narrowed:
+        from .selection import fit_arms
+        arms = fit_arms(args, opts, model, mode, devices, mixed)
+    elif getattr(args, 'sweep', False):
         arms = {'combined': controls['checkpoint']}
         if not args.checks or 'ce' in args.checks:
             arms['standard'] = controls['overall']
             from kai_model import ce, loss_config
 
+            if mixed != 'fp16':
+                arms['streamed'] = dict(arms['combined'], policy=loss_config.streamed_policy(opts.chunk_size, mtp=opts.mtp))
             liger = ce.fused_availability()
             if liger['installed'] and mixed != 'fp16':
                 arms['fused'] = dict(arms['combined'], policy=loss_config.liger_policy(liger['version']))
+                if loss_config.supports_liger_deferred(liger['version']):
+                    arms['fused-deferred'] = dict(arms['combined'], policy=loss_config.liger_policy(
+                        liger['version'], mode='deferred'))
                 constant = getattr(args, 'liger_chunk_mem_const', None)
                 if constant not in (None, 'auto'):
                     arms[f'fused-{constant}'] = dict(arms['combined'],
@@ -71,24 +81,28 @@ def _estimate(args, model, mode, devices, free, native, length):
     shape = model['shape']
     def estimate_shapes(arm):
         if not (arm.get('packed') or arm.get('grouped') or arm.get('bucket')):
-            return {(opts.batch_size, length, None)}
-        from .workload import batch_shapes, shapes, spec_for
+            return {(opts.batch_size, length, None, None)}
+        from .workload import batch_shapes, configure_combo_workload, fixed_workload, shapes, spec_for
 
         budget = opts.token_budget or length * 5 // 4
         # Real preparation happens after choosing placement. With prepared
         # data conservatively bound the physical positions and recurrent rows;
         # with synthetic lengths estimate the actual rectangles.
         world = len(devices) if mode in ('ddp', 'fsdp2') else 1
-        samples = opts.examples or 4 * world
-        if opts.data:
-            return {(1, max(length, budget + 1), min(samples, budget))}
         shape_options = copy(opts)
-        shape_options.examples = samples
-        rows = shapes(shape_options, None)
+        from .selection import workload_groups
+        selected = workload_groups(opts)
+        varied = getattr(opts, 'sweep', False) and ('packing' in selected or getattr(opts, 'synthetic_shapes', None) == 'mixed')
+        configure_combo_workload(shape_options, world=world, layout=mode, varied=varied, selected=selected)
+        samples = shape_options.examples
+        if opts.data:
+            return {(1, max(length, budget + 1), min(samples, budget), length if arm.get('packed') else None)}
+        rows = shapes(shape_options, None, fixed=fixed_workload(shape_options, combo=True, varied=varied))
         spec = spec_for(rows, world, arm.get('packed', False), budget, False,
                         grouped=arm.get('grouped', False), bucket=arm.get('bucket', False),
                         batch_size=opts.batch_size)
-        return {(b, n + 1, len(batch) if arm.get('packed') else None)
+        return {(b, n + 1, len(batch) if arm.get('packed') else None,
+                 max(source_length for _, source_length, _ in batch) if arm.get('packed') else None)
                 for rank, sizes in zip(spec['ranks'], batch_shapes(spec), strict=True)
                 for batch, (b, n) in zip(rank, sizes, strict=True)}
 
@@ -97,9 +111,11 @@ def _estimate(args, model, mode, devices, free, native, length):
             plan_memory.stage_estimator(
                 shape, mode=kind, batch_size=batch, max_length=seq_length, mixed_precision=mixed,
                 mtp_depth=model['mtp_depth'], linear_ce=arm['policy'], tiled_fused=True, padded_rows=rows,
+                attention_max_length=attention_length,
                 activation_checkpointing=arm['checkpointing'], activation_offload_mib=opts.activation_offload_mib,
-                mp_pipeline=arm['pipeline'], pipeline_window=2 if shape.lastkv_chunk_size else len(devices))
-            for batch, seq_length, rows in estimate_shapes(arm)]
+                mp_pipeline=arm['pipeline'], pipeline_window=2 if shape.lastkv_chunk_size else len(devices),
+                flash=bool(narrowed and arm.get('dense_attention', '').startswith('flash_attention_')))
+            for batch, seq_length, rows, attention_length in estimate_shapes(arm)]
         return lambda *a: max((stage(*a) for stage in functions), key=lambda peak: peak.required)
 
     estimators = {name: estimator(arm) for name, arm in arms.items()}
@@ -139,7 +155,7 @@ def _estimate(args, model, mode, devices, free, native, length):
                 peaks = plan_memory.add_workspace(peaks, workspace_bytes(shape, depth, mixed))
             peaks = plan_memory.fsdp_peaks(peaks, arm['fsdp_policy'], model['parameters'], mixed)
         memory[name] = [p.required for p in peaks]
-    return Fit(mode, devices, length, cuts, memory, free)
+    return Fit(mode, devices, length, cuts, memory, free, len(arms)-1 if narrowed else None)
 
 
 def _layouts(args, model, devices, nccl):
@@ -189,6 +205,13 @@ def choose(args, torch, count, model):
             raise ValueError('The requested combination needs a native BF16 device.')
     nccl = getattr(getattr(torch, 'distributed', None), 'is_nccl_available', lambda: False)()
     choices = list(_layouts(args, model, devices, nccl))
+    narrowed = getattr(args, '_trial_selection', None)
+    if narrowed and args._combo_auto:
+        # A requested capability may only exist on a smaller visible card.
+        # Check other single-card placements before requiring a wider layout.
+        choices = [(mode, indices) for mode, indices in choices if mode != 'single']
+        singles = [('single', (i,)) for i in devices]
+        choices = choices + singles if getattr(args, '_prefer_parallel', False) else singles + choices
     lengths = [args.max_length]
     if args._auto_length and args._combo_auto:
         minimum = max(128, 2 * (args.lastkv_chunk_size or 0) + 2)
@@ -197,15 +220,35 @@ def choose(args, torch, count, model):
             lengths.append(minimum)
     best = None
     for length in lengths:
+        attempts = []
         for mode, indices in choices:
             bf16 = all(native[i] for i in indices)
             if args.mixed_precision == 'bf16' and not bf16:
                 continue
             plan = _estimate(args, model, mode, indices, tuple(free[i] for i in indices), bf16, length)
-            if plan.complete:
+            if plan.complete and not narrowed:
                 return plan
-            if best is None or plan.score() > best.score():
+            attempts.append(plan)
+            if narrowed:
+                def score(candidate):
+                    margins = candidate.margins
+                    anchor = margins['combined'] >= 0
+                    return (anchor, sum(v >= 0 for k, v in margins.items() if k != 'combined') if anchor else 0,
+                            candidate.complete, candidate.length, -len(candidate.devices), candidate.score())
+                if best is None or score(plan) > score(best):
+                    best = plan
+            elif best is None or plan.score() > best.score():
                 best = plan
+        if narrowed and attempts:
+            # At the current length prefer a layout which exercises the most
+            # *selected* arms, not a base-only fit on an incompatible device.
+            # Only shorten an automatic length if doing so can rescue an
+            # otherwise runnable selected arm (not an unsupported backend).
+            ready = [p for p in attempts if p.complete]
+            most = max(p.runnable for p in attempts)
+            matching = [p for p in ready if p.runnable == most]
+            if matching:
+                return matching[0]
     return best
 
 

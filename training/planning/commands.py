@@ -113,6 +113,8 @@ def command(args, revision, layout, count, original_visibility):
         flags.extend(('--loss-backend', layout.linear_ce['backend']))
         if layout.linear_ce['backend'] == 'fused':
             flags.extend(('--liger-chunk-mem-const', str(layout.linear_ce.get('chunk_mem_const', 1))))
+            if layout.linear_ce.get('liger_mode') == 'deferred':
+                flags.extend(('--liger-ce-mode', 'deferred'))
         if 'chunk_size' in layout.linear_ce:
             flags.extend(('--logit-chunk-size', str(layout.linear_ce['chunk_size'])))
     else:

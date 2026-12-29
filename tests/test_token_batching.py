@@ -165,21 +165,23 @@ class LegacyVariableLengthResumeTests(unittest.TestCase):
         current_sources.update({k: v for k, v in data_cache_compat.ENGINE_SPLIT.items() if k != 'rl.py'})
         current_sources['engine/policy.py'] = data_cache_compat.LENGTH_BUCKETS['engine/policy.py'][1]
         current_sources['activations.py'] = data_cache_compat.NWAY_HELPERS['activations.py']
+        current_sources['loss_config.py'] = data_cache_compat.LINEAR_CE_SOURCES['loss_config.py']
         for changes in (data_cache_compat.NWAY_MP, data_cache_compat.FSDP_POLICIES,
                         data_cache_compat.LASTKV_OFF, data_cache_compat.CPT_EXECUTION,
-                        data_cache_compat.CHECKPOINT_CONSISTENCY, data_cache_compat.PHYSICAL_PADDED_BFD):
+                        data_cache_compat.CHECKPOINT_CONSISTENCY, data_cache_compat.PHYSICAL_PADDED_BFD,
+                        data_cache_compat.PLAN_PREFETCH_DEFAULTS, data_cache_compat.INDEPENDENT_OFFLOAD,
+                        data_cache_compat.LIGER_WORKSPACE,
+                        data_cache_compat.SHARED_CE, data_cache_compat.LASTKV_COMPILE_SEAM,
+                        data_cache_compat.LIGER_OPS_COVERAGE, data_cache_compat.PACKING_RUNTIME):
             for name in current_sources.keys() & changes.keys():
                 old, new = changes[name]
                 self.assertEqual(current_sources[name], old)
                 current_sources[name] = new
         for name, current_hash in current_sources.items():
-            directory = 'kai_model' if name in ('forward.py', 'projection.py', 'mtp.py') else 'training'
-            if name in data_cache_compat.LIGER_WORKSPACE:
-                old_hash, new_hash = data_cache_compat.LIGER_WORKSPACE[name]
-                self.assertEqual(current_hash, old_hash, name)
-                current_hash = new_hash
+            directory = 'kai_model' if name in ('forward.py', 'projection.py', 'mtp.py', 'loss_config.py', 'lastkv.py') else 'training'
             self.assertEqual(sha256((root / directory / name).read_bytes()).hexdigest(), current_hash, name)
         previous = dict(stage='sft', source_sha256={name: pair[0] for name, pair in pairs.items()})
+        previous['source_sha256']['loss_config.py'] = data_cache_compat.LINEAR_CE_SOURCES['loss_config.py']
         previous['source_sha256']['validation_sampling.py'] = validation_pairs['validation_sampling.py'][0]
         current = dict(stage='sft', source_sha256=current_sources)
         self.assertTrue(data_cache_compat.pre_cpt_tokens_match(previous, current))
@@ -353,7 +355,9 @@ class TokenBatchingResumeTests(unittest.TestCase):
                     # Recreate the complete pre-bucketing source set (f73deb1).
                     # Replacing only the batching files mixes two releases.
                     sources = state['signature']['source_sha256']
-                    for changes in (compat.LIGER_WORKSPACE, compat.PHYSICAL_PADDED_BFD, compat.CHECKPOINT_CONSISTENCY,
+                    for changes in (compat.PACKING_RUNTIME, compat.LASTKV_COMPILE_SEAM, compat.LIGER_OPS_COVERAGE,
+                                    compat.SHARED_CE, compat.INDEPENDENT_OFFLOAD, compat.PLAN_PREFETCH_DEFAULTS,
+                                    compat.LIGER_WORKSPACE, compat.PHYSICAL_PADDED_BFD, compat.CHECKPOINT_CONSISTENCY,
                                     compat.CPT_EXECUTION, compat.LASTKV_OFF, compat.FSDP_POLICIES,
                                     compat.NWAY_MP, compat.LENGTH_BUCKETS):
                         for name in changes.keys() & sources.keys():

@@ -175,11 +175,11 @@ class PhysicalBFDTests(unittest.TestCase):
                      mtp_depth=2, single=(0, 0))
         seen = []
 
-        def estimator(shape, *, batch_size, max_length, padded_rows=None, **kwargs):
-            seen.append((batch_size, max_length, padded_rows))
+        def estimator(shape, *, batch_size, max_length, padded_rows=None, attention_max_length=None, **kwargs):
+            seen.append((batch_size, max_length, padded_rows, attention_max_length))
             return lambda *_: NS(required=batch_size * max_length)
 
         with patch.object(fit.plan_memory, 'stage_estimator', side_effect=estimator):
             result = fit._estimate(args, model, 'single', (0,), (10000,), False, 768)
-        assert (2, 384, None) in seen and (1, 959, 2) in seen
+        assert (2, 384, None, None) in seen and (1, 959, 2, 768) in seen
         assert result.memory['bfd-padded'] == [768] and result.memory['padding-free'] == [959]

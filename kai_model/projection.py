@@ -7,7 +7,7 @@ import torch
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .loss_config import liger_chunk_mem_const
+from .loss_config import liger_chunk_mem_const, supports_liger_deferred
 
 
 @lru_cache(maxsize=1)
@@ -31,7 +31,7 @@ def liger_functional():
                            '(use ./kai setup or --liger-chunk-mem-const 1)') from error
 
 
-def _fused(head, rows, targets, policy):
+def _fused(head, rows, targets, policy, *, per_token=False):
     if not rows.is_cuda or head.bias is not None:
         raise ValueError('Fused CE requires a bias-free CUDA LM head')
     dtype = torch.get_autocast_dtype('cuda') if torch.is_autocast_enabled('cuda') else head.weight.dtype
@@ -41,11 +41,18 @@ def _fused(head, rows, targets, policy):
     # dtype and let autograd return the tied weight gradient to the FP32 master.
     with torch.cuda.device(rows.device), torch.autocast('cuda', enabled=False):
         weight, inputs, labels = head.weight.to(dtype), rows.to(dtype).contiguous(), targets.contiguous()
-        if policy.get('chunk_mem_const', 1) == 1:
+        deferred = policy.get('liger_mode') == 'deferred'
+        if deferred and not supports_liger_deferred(policy.get('liger_version')):
+            raise ValueError('Deferred Liger CE requires liger-kernel >=0.8.7')
+        if not deferred and policy.get('chunk_mem_const', 1) == 1:
             return liger_loss()(weight, inputs, labels)
         constant = liger_chunk_mem_const(inputs.shape[0], weight.shape[1], weight.shape[0], policy)
-        return liger_functional()(inputs, weight, labels, ignore_index=-100, reduction='sum',
-                                  accum_dtype=torch.float32, chunk_mem_const=constant)
+        result = liger_functional()(inputs, weight, labels, ignore_index=-100,
+                                    reduction='none' if deferred else 'sum',
+                                    accum_dtype=torch.float32, chunk_mem_const=constant)
+        # Liger v0.8.7's per-token public API defers gradient computation
+        # until backward; the upstream vector carries the true loss weights.
+        return result if per_token or not deferred else result.sum()
 
 
 def _compact(hidden, labels, lengths):
@@ -104,6 +111,33 @@ def linear_ce(head, hidden, labels, policy, lengths=None, *, multiple_heads=Fals
     return total
 
 
+def grouped_cross_entropy(head, objectives, policy, coefficient):
+    """Project NTP and MTP's compact targets with one tied-weight gradient.
+
+    `objectives` contains (hidden, targets, valid_lengths) in horizon order.
+    Return the weighted scalar and detached raw (NTP, sum MTP) components.
+    Empty/ignored horizons stay in the graph, including on distributed ranks.
+    """
+    compact = [_compact(hidden, labels, lengths) for hidden, labels, lengths in objectives]
+    lengths = tuple(y.numel() for _, y in compact)
+    rows = torch.cat([x for x, _ in compact], dim=0)
+    targets = torch.cat([y for _, y in compact], dim=0)
+    if policy['backend'] == 'streamed' and policy.get('shared_mtp') == 'v1':
+        from .efficient_ce import shared_streamed
+        return shared_streamed(head, rows, targets, lengths, coefficient, policy['chunk_size'])
+    if policy['backend'] != 'fused' or policy.get('liger_mode') != 'deferred':
+        raise ValueError('Unknown grouped MTP CE policy')
+    if not targets.numel():
+        # An empty Liger call cannot create a zero-size CUDA launch. Keep
+        # every selected horizon and tied parameter connected instead.
+        zero = F.cross_entropy(head(rows).float(), targets, ignore_index=-100, reduction='sum')
+        return zero, torch.stack((zero.detach(), zero.detach()))
+    losses = _fused(head, rows, targets, policy, per_token=True)
+    parts = [piece.sum() for piece in losses.split(lengths)]
+    auxiliary = sum(parts[1:], rows.new_zeros((), dtype=torch.float32))
+    return parts[0] + coefficient * auxiliary, torch.stack((parts[0], auxiliary)).detach()
+
+
 def _forward(base, *args, kai_labels=None, kai_lengths=None, **kwargs):
     if kwargs.pop('_kai_full_logits', False):
         if kai_labels is not None:
@@ -124,7 +158,9 @@ def attach(model, policy):
     if policy['backend'] not in ('standard', 'chunked', 'fused', 'streamed', 'cut'):
         raise ValueError('Unknown linear CE backend')
     if policy['backend'] == 'fused':
-        if policy.get('chunk_mem_const', 1) == 1:
+        if policy.get('liger_mode') == 'deferred' and not supports_liger_deferred(policy.get('liger_version')):
+            raise ValueError('Deferred Liger CE requires liger-kernel >=0.8.7')
+        if policy.get('liger_mode') != 'deferred' and policy.get('chunk_mem_const', 1) == 1:
             liger_loss()
         else:
             liger_functional()

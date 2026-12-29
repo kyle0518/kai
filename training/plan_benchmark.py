@@ -439,12 +439,19 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
                     return result
                 if result.get('status') == 'compile_unstable':
                     return result
+                if result.get('status') == 'failed' and result.get('activation_offload_exercised') is False:
+                    # Preserve measured pool/exclusion diagnostics instead of
+                    # reducing an entirely resident trial to a generic error.
+                    return result
                 if missing := _unconfirmed(payload, result, ranks):
                     return failed_trial('failed', f'Training worker did not confirm {missing}.', output)
                 ce_backend = (payload.get('linear_ce') or {}).get('backend')
                 if (ce_backend in ('fused', 'cut', 'streamed') and not result.get('measured_peak_bytes')
                         and payload.get('device', 'cuda') != 'cpu'):
                     return failed_trial('failed', f'{ce_backend.capitalize()} CE trial returned no measured VRAM peak.', output)
+                from .verification.evidence import valid_mtp_witness
+                if not valid_mtp_witness(payload, result):
+                    return failed_trial('failed', 'Training worker did not confirm each executed MTP depth gradient.', output)
                 from .verification.screen import allowed_result
                 if allowed_result(payload, result, payload.get('samples', SAMPLES)):
                     average = statistics.mean if payload.get('quick_verify') else statistics.median
@@ -489,6 +496,14 @@ def memory_snapshot(cuda, devices, group, device):
     return dict(peak_bytes=gather([cuda.max_memory_allocated(d) for d in devices]),
                 reserved_peak_bytes=gather([cuda.max_memory_reserved(d) for d in devices]),
                 available_bytes=gather([cuda.mem_get_info(d)[0] + cuda.memory_reserved(d) for d in devices]))
+
+
+def merge_memory_peaks(previous, current):
+    if previous is None:
+        return current
+    return {key: [fn(a, b) for a, b in zip(previous[key], values, strict=True)]
+            for key, values in current.items()
+            for fn in (min if key == 'available_bytes' else max,)}
 
 
 def train_trial(payload, *, phase=lambda _name, **_state: None):
@@ -665,6 +680,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             else:
                 phase('Checking packed execution backends')
             execution.configure(model, args, dtype, device, hw, group=group)
+            if 'compile' in hw:
+                hw['compile']['observe_calls'] = True
         for feature in ('decoder_kernels', 'float8', 'context_parallel', 'ddp_batched_grad_copy', 'fsdp_prefetch_depth'):
             if feature in hw:
                 checks[feature] = hw[feature]
@@ -718,7 +735,12 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             stack.callback(writer.close)
         setup_elapsed = perf_counter() - started
         warmup_elapsed = 0.
+        offload_warmup = None
         checks['warmup_steps'] = warmup_steps
+        witnessed_depths, measured_memory = [], None
+        if payload.get('verify') and payload.get('mtp_depth'):
+            checks['mtp_depth_range'] = [payload.get('mtp_min_depth', payload['mtp_depth']), payload['mtp_depth']]
+            checks['mtp_depth_evidence'] = {}
         if 'compile' in hw:
             from . import compilation
 
@@ -747,6 +769,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             else:
                 for local_device in local_devices:
                     torch.cuda.synchronize(local_device)
+            if step == warmup_steps and hasattr(model, '_kai_offload'):
+                pool = model._kai_offload
+                offload_warmup = dict(stats=pool.report(), devices=pool.device_report())
             if step == warmup_steps and device.type == 'cuda':
                 if payload.get('startup_peak') or payload.get('verify'):
                     startup = memory_snapshot(torch.cuda, local_devices, group, device)
@@ -814,6 +839,12 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 warmup = progress(phase, payload, hw, completed=step)
             else:
                 warmup = nullcontext()
+            h2d_witness = None
+            if not step and payload.get('verify') and args.h2d_prefetch == 'on':
+                from .benchmarking.h2d import H2DWitness
+                if not hasattr(model, '_kai_copy_stream'):
+                    raise RuntimeError('H2D prefetch requested but the trainer copy stream was not configured')
+                h2d_witness = model._kai_h2d_witness = H2DWitness()
             try:
                 with warmup:
                     loss, norm = train.update(model, optimizer, scaler, rows, count, 0, device,
@@ -823,6 +854,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                     from .benchmarking.checks import oom_note
                     error._kai_trial_memory = oom_note(config, checks, step - warmup_steps + 1, depth)
                 raise
+            finally:
+                if h2d_witness is not None:
+                    del model._kai_h2d_witness
             if not step and payload.get('verify'):
                 phase('Warmup | sampling gradients', completed=0)
                 from .benchmarking.checks import sample_gradients
@@ -832,6 +866,9 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 else:
                     gradients = sample_gradients(model)
                 checks.update(first_loss=loss, first_grad_norm=norm, gradients=gradients)
+                if depth is not None:
+                    checks['mtp_depth_evidence'][str(depth)] = dict(
+                        step=step, first_loss=loss, first_grad_norm=norm, gradients=gradients)
                 if payload.get('verify_lastkv_gates'):
                     checks['history_grad_norms'] = history.finish()
                 if payload.get('verify_lastkv_gates') or payload.get('verify_lastkv_blend'):
@@ -845,14 +882,36 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 for local_device in local_devices:
                     torch.cuda.synchronize(local_device)
                 elapsed = perf_counter() - start
+            if h2d_witness is not None:
+                checks['h2d_prefetch'] = h2d_witness.report(rank=rank)
+
+            if payload.get('verify') and depth is not None:
+                witnessed_depths.append(depth)
+                if str(depth) not in checks['mtp_depth_evidence']:
+                    # Numerical evidence for a new depth is sampled AFTER
+                    # collecting its elapsed time and CUDA training peak.
+                    # Reset afterwards so witness allocations cannot inflate
+                    # the measured peak of a later update.
+                    if step >= warmup_steps and device.type == 'cuda':
+                        measured_memory = merge_memory_peaks(measured_memory, memory_snapshot(
+                            torch.cuda, local_devices, group, device))
+                    from .benchmarking.checks import sample_gradients, collect_gradients
+                    gradients = (collect_gradients(sample_gradients(model, allow_empty=True), group, device)
+                                 if is_fsdp else sample_gradients(model))
+                    checks['mtp_depth_evidence'][str(depth)] = dict(
+                        step=step, first_loss=loss, first_grad_norm=norm, gradients=gradients)
+                    if step >= warmup_steps and device.type == 'cuda':
+                        for local_device in local_devices:
+                            torch.cuda.synchronize(local_device)
+                            torch.cuda.reset_peak_memory_stats(local_device)
             if step >= warmup_steps:
                 times.append(elapsed)
                 if quick and len(times) == screen.MIN_SAMPLES:
                     # Match peak memory over exactly the timed screening
                     # prefix even though the shared control may run longer.
                     if device.type == 'cuda':
-                        checks['screen_peak_bytes'] = memory_snapshot(
-                            torch.cuda, local_devices, group, device)['peak_bytes']
+                        checks['screen_peak_bytes'] = merge_memory_peaks(measured_memory, memory_snapshot(
+                            torch.cuda, local_devices, group, device))['peak_bytes']
                     else:
                         checks['screen_peak_bytes'] = []
                     reason = screen.stop_reason(payload.get('screen_reference') or (), times)
@@ -864,8 +923,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                         phase('Quick screen needs another measured update', completed=step+1)
             else:
                 warmup_elapsed += elapsed
-        if quick:
-            checks['mtp_depths'] = quick_depths[:warmup_steps + len(times)]
+        if witnessed_depths or quick:
+            checks['mtp_depths'] = witnessed_depths
         if checkpoint_trial:
             # Charge any unfinished background write to this probe; never
             # report a staged snapshot as a completed checkpoint.
@@ -904,23 +963,45 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                                 'Repeat with more matched warmup updates.',
                           warmup_seconds=warmup_elapsed, step_seconds=times, **checks)), flush=True)
                 return
-        if hasattr(model, '_kai_offload'):
-            stats = model._kai_offload.report()
-            # DDP reports worst per-process peak, plus all rank counters.
-            rank_stats = {key: group.numbers(value, device) if group else [value]
-                          for key, value in stats.items()}
-            checks['activation_offload'] = {key: max(values) for key, values in rank_stats.items()}
-            checks['activation_offload_by_rank'] = [dict(zip(rank_stats, values, strict=True))
-                                                     for values in zip(*rank_stats.values(), strict=True)]
-            host_peaks = rank_stats['peak_bytes']
-            checks['offloaded_bytes'] = max(host_peaks)
-            if not all(host_peaks):
-                raise RuntimeError('Activation offload did not move any eligible saved activations on every rank')
         peaks = []
         if device.type == 'cuda':
-            memory = memory_snapshot(torch.cuda, local_devices, group, device)
+            memory = merge_memory_peaks(measured_memory, memory_snapshot(torch.cuda, local_devices, group, device))
             peaks = memory.pop('peak_bytes')
             checks.update(memory)
+        if hasattr(model, '_kai_offload'):
+            pool = model._kai_offload
+            local = dict(stats=pool.report(), devices=pool.device_report())
+            # Keep both cumulative totals and deltas for timed updates, but
+            # don't subtract high-water marks to invent a timed peak.
+            fields = ('moved_bytes', 'restored_bytes', 'eligible_bytes', 'budget_fallback_bytes',
+                      'inflight_fallback_bytes', 'allocation_fallback_bytes', 'moved_tensors',
+                      'reused_saves', 'restore_copies', 'reused_restores', 'avoided_restore_bytes')
+            def delta(stats, before):
+                return {key: stats[key] - before.get(key, 0) for key in fields}
+            local['timed'] = delta(local['stats'], offload_warmup['stats'])
+            local['timed_devices'] = {name: delta(stats, offload_warmup['devices'].get(name, {}))
+                                      for name, stats in local['devices'].items()}
+            reports = [local]
+            if group:
+                # Gather all counters in one collective after the timed
+                # updates. Device names are worker-local CUDA ordinals.
+                reports = [None] * group.size
+                torch.distributed.all_gather_object(reports, local)
+            rank_stats = checks['activation_offload_by_rank'] = [r['stats'] for r in reports]
+            checks['activation_offload'] = {key: max(r[key] for r in rank_stats) for key in local['stats']}
+            checks['activation_offload_timed_by_rank'] = [r['timed'] for r in reports]
+            checks['activation_offload_timed'] = {key: max(r['timed'][key] for r in reports) for key in fields}
+            checks['activation_offload_by_device'] = [
+                dict(rank=i, device=name, timed=report['timed_devices'][name], **stats)
+                for i, report in enumerate(reports) for name, stats in report['devices'].items()]
+            checks['activation_offload_scope'] = 'warmup+measured updates; max per-rank aggregate'
+            host_peaks = [r['peak_bytes'] for r in rank_stats]
+            checks['activation_offload_exercised'] = all(r['timed']['moved_bytes'] > 0 for r in reports)
+            checks['offloaded_bytes'] = max(host_peaks)
+            if not checks['activation_offload_exercised']:
+                # No claim of a successful offload if safety classification
+                # or host capacity left every save resident on any rank.
+                checks.update(status='failed', error='Activation offload did not move a saved activation during measured updates on every rank')
         if group is None or group.rank == 0:
             if payload.get('verify') and sys.platform == 'linux':
                 import resource

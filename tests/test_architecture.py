@@ -84,15 +84,21 @@ class PackageCompatibilityTests(unittest.TestCase):
             'kai_model/gated_residual.py': 'd6b497134dfe8a59b9cc16c23fd1b30174027b928506108c5168773cc95a5af3',
         }
         from training.data_cache_compat import (FSDP_POLICIES, LASTKV_OFF, CPT_EXECUTION, CHECKPOINT_CONSISTENCY,
-                                                MP_STREAM_OWNERSHIP, LIGER_WORKSPACE)
+                                                MP_STREAM_OWNERSHIP, LIGER_WORKSPACE, SHARED_CE,
+                                                INDEPENDENT_OFFLOAD, PACKING_RUNTIME, LASTKV_COMPILE_SEAM,
+                                                LIGER_OPS_COVERAGE, PLAN_PREFETCH_DEFAULTS)
         for name, (old, current) in (*NWAY_MP.items(), *FSDP_POLICIES.items()):
             if 'training/' + name in expected:
                 self.assertEqual(old, expected['training/' + name])
             expected['training/' + name] = current
         expected.update({'training/' + key: value for key, value in NWAY_HELPERS.items()})
         for name, (old, current) in (*LASTKV_OFF.items(), *CPT_EXECUTION.items(), *CHECKPOINT_CONSISTENCY.items(),
-                                     *MP_STREAM_OWNERSHIP.items(), *LIGER_WORKSPACE.items()):
-            path = ('kai_model/' if 'kai_model/' + name in expected else 'training/') + name
+                                     *MP_STREAM_OWNERSHIP.items(), *LIGER_WORKSPACE.items(),
+                                     *PLAN_PREFETCH_DEFAULTS.items(), *INDEPENDENT_OFFLOAD.items(), *SHARED_CE.items(),
+                                     *LASTKV_COMPILE_SEAM.items(), *LIGER_OPS_COVERAGE.items(),
+                                     *PACKING_RUNTIME.items()):
+            model_sources = set(SHARED_CE) | set(LASTKV_COMPILE_SEAM)
+            path = ('kai_model/' if 'kai_model/' + name in expected or name in model_sources else 'training/') + name
             if path in expected:
                 self.assertEqual(old, expected[path])
             expected[path] = current

@@ -35,6 +35,10 @@ def run(args, torch):
 def main(argv=None):
     started = perf_counter()
     p, args = options.parse(argv, started=started, description=__doc__)
+    from .verification import selection
+    if args.list_trials:
+        selection.listing(args)
+        return
     try:
         with setup_budget(end_time(args), clock=perf_counter):
             import torch

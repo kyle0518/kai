@@ -2,10 +2,10 @@
 import math
 
 
-def compare(reference, candidate, precision):
+def _numbers(reference, candidate, precision):
     a, b = reference['gradients'], candidate['gradients']
-    if len(a) != len(b) or not a:
-        raise ValueError('Gradient samples have different shapes or are empty')
+    if len(a) != len(b) or not a or not all(math.isfinite(x) for x in (*a, *b)):
+        raise ValueError('Gradient samples have different shapes, are empty or non-finite')
     denominator = math.sqrt(sum(x*x for x in a))
     if not denominator or not reference['first_grad_norm']:
         raise ValueError('Reference gradients are empty or zero')
@@ -13,6 +13,75 @@ def compare(reference, candidate, precision):
     norm_error = abs(candidate['first_grad_norm'] / reference['first_grad_norm'] - 1)
     loss_error = abs(candidate['first_loss'] - reference['first_loss'])
     loss_tol, grad_tol = ((1e-4, 1e-3) if precision == 'off' else (0.03, 0.08))
+    return dict(loss_abs=loss_error, gradient_rel_l2=grad_error, norm_relative_error=norm_error,
+                loss_limit=loss_tol, gradient_limit=grad_tol,
+                parity=(loss_error <= loss_tol and max(grad_error, norm_error) <= grad_tol))
+
+
+def valid_mtp_witness(payload, row):
+    """A real Verify worker must attest every MTP depth it actually executed."""
+    high = payload.get('mtp_depth')
+    if not payload.get('verify') or not high:
+        return True
+    from kai_model import mtp_config
+    from . import screen
+
+    warmup = payload.get('warmup_steps', 1)
+    steps = warmup + len(row.get('step_seconds', ()))
+    low = payload.get('mtp_min_depth', high)
+    expected = (screen.depths(payload, warmup, len(row.get('step_seconds', ())))
+                if payload.get('quick_verify') else
+                [mtp_config.depth_at(payload.get('seed', 42), step, low, high) for step in range(steps)])
+    if row.get('mtp_depths') != expected or row.get('mtp_depth_range') != [low, high]:
+        return False
+    witnesses = row.get('mtp_depth_evidence')
+    if not isinstance(witnesses, dict) or set(witnesses) != set(map(str, expected)):
+        return False
+    for depth in set(expected):
+        witness = witnesses[str(depth)]
+        try:
+            if (witness['step'] != expected.index(depth)
+                    or not math.isfinite(witness['first_loss'])
+                    or not math.isfinite(witness['first_grad_norm']) or witness['first_grad_norm'] <= 0
+                    or not witness['gradients'] or not any(witness['gradients'])
+                    or not all(math.isfinite(x) for x in witness['gradients'])):
+                return False
+        except (KeyError, TypeError, ValueError):
+            return False
+    return True
+
+
+def _depth_parity(reference, candidate, precision):
+    a, b = reference.get('mtp_depth_evidence'), candidate.get('mtp_depth_evidence')
+    if a is None and b is None:
+        return None  # Legacy fixtures/reports have no additional witness.
+    if not a or not b or reference.get('mtp_depth_range') != candidate.get('mtp_depth_range'):
+        raise ValueError('missing or unmatched MTP depth witnesses')
+    n = min(len(reference['mtp_depths']), len(candidate['mtp_depths']))
+    sequence = reference['mtp_depths'][:n]
+    if not sequence or candidate['mtp_depths'][:n] != sequence:
+        raise ValueError('unmatched MTP depth sequence')
+    results = {}
+    for depth in sorted(set(sequence)):
+        left, right = a[str(depth)], b[str(depth)]
+        if left['step'] != right['step'] or left['step'] != sequence.index(depth):
+            raise ValueError('unmatched MTP depth witness step')
+        results[str(depth)] = dict(step=left['step'], **_numbers(left, right, precision))
+    low, high = reference['mtp_depth_range']
+    unmeasured = sorted(set(range(low, high + 1)) - set(sequence))
+    return dict(checked=sorted(set(sequence)), unmeasured=unmeasured, complete=not unmeasured,
+                comparisons=results, parity=all(row['parity'] for row in results.values()))
+
+
+def strip_samples(row):
+    row.pop('gradients', None)
+    for witness in (row.get('mtp_depth_evidence') or {}).values():
+        witness.pop('gradients', None)
+
+
+def compare(reference, candidate, precision):
+    numerical = _numbers(reference, candidate, precision)
+    depth = _depth_parity(reference, candidate, precision)
     from ..planning.timing import compare_speed
     if reference.get('quick_verify') and candidate.get('quick_verify'):
         from .screen import compare as quick_compare
@@ -20,11 +89,13 @@ def compare(reference, candidate, precision):
     else:
         timing = compare_speed(reference, candidate)
     same = all(candidate[k] == reference[k] for k in ('effective_tokens', 'supervised_tokens'))
-    ok = same and loss_error <= loss_tol and max(grad_error, norm_error) <= grad_tol
+    ok = same and numerical['parity'] and (depth is None or depth['parity'])
     if not ok:
         timing['verdict'] = 'MISMATCH'
-    return dict(**timing, parity=ok, loss_abs=loss_error, gradient_rel_l2=grad_error,
-                norm_relative_error=norm_error, loss_limit=loss_tol, gradient_limit=grad_tol)
+    numerical['parity'] = ok
+    if depth is not None:
+        numerical['mtp_depth_parity'] = depth
+    return dict(**timing, **numerical)
 
 
 def validate(row, report):
@@ -62,6 +133,10 @@ def pair(off, on, precision, *, regrouped=False):
         raise ValueError('GDN backend changed between trials')
     result = compare(off, on, precision)
     if not result['parity']:
+        depth = result.get('mtp_depth_parity') or {}
+        if not depth.get('parity', True):
+            failed = [d for d, row in depth['comparisons'].items() if not row['parity']]
+            raise ValueError('MTP gradient parity failed at depths ' + ', '.join(failed))
         raise ValueError(f"loss Δ {result['loss_abs']:.3g}, gradient rel-L2 {result['gradient_rel_l2']:.3g}, "
                          f"norm Δ {result['norm_relative_error']:.3g}")
     return result

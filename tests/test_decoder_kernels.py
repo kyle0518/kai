@@ -131,3 +131,136 @@ def test_polynomial_workspace_can_only_be_waived_for_a_bound_live_flash_trial():
                              measurement_timeout=20, snapshot_path=None, reuse_snapshot=False)
     assert payload['attention_backend'] == 'flash_attention_3'
     assert plan_training.layout_report(rescued)['required_attention'] == payload['attention_backend']
+
+
+def test_liger_covers_both_loop_norm_visits_and_mtp_during_checkpoint_replay():
+    from collections import Counter
+    from kai_model import mtp, projection
+    from kai_model.architecture import apply_architecture
+    from training import train
+    from .test_selective_recompute import configure
+
+    base = apply_architecture(tiny(6), 'loop', loop_lora=True, loop_lora_rank=4,
+                              gated_residual=True, lastkv_chunk_size=4)
+    base.config.mtp_num_hidden_layers = 1
+    base.config.mtp_use_dedicated_embeddings = False
+    mtp.attach(base, mtp.Predictor(base.config), .3, 2)
+    projection.attach(base, dict(backend='chunked', chunk_size=4))
+    with torch.no_grad():
+        for name, p in base.named_parameters():
+            if 'kai_lora_b' in name or 'norm.weight' in name:
+                p.normal_(std=.1)
+    model, ref = deepcopy(base), deepcopy(base)
+    names = {p.data_ptr(): n for n, p in model.named_parameters()}
+    calls = Counter()
+    def rms(x, weight, eps, offset, casting, inplace):
+        assert (offset, casting, inplace) == (1., 'gemma', False)
+        calls[names[weight.data_ptr()]] += 1
+        return (x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + eps)
+                * (1 + weight.float())).type_as(x)
+
+    counts = kernels._liger(model, NS(apply=rms), NS(apply=lambda a, b: F.silu(a) * b))
+    assert counts['loop_first_visit_rms_norm'] == 16
+    assert counts['mtp_rms_norm'] == 7 and counts['mtp_swiglu'] == 1 and counts['swiglu'] == 25
+    assert names == {p.data_ptr(): n for n, p in model.named_parameters()}
+    batch = [train.Example([1, 2], [3, 4, 5, 6, 7, 8, 9])]
+    for net in (ref, model):
+        configure(net, 'full')
+        loss = train.loss_sum(net, batch, 0, torch.device('cpu'))
+        loss.backward()
+        if net is ref:
+            expected = loss.detach()
+        else:
+            torch.testing.assert_close(loss.detach(), expected)
+    for (name, p), (other, q) in zip(model.named_parameters(), ref.named_parameters(), strict=True):
+        assert name == other
+        torch.testing.assert_close(p.grad, q.grad, msg=name)
+        if 'kai_second_norm.weight' in name or (name.startswith('mtp.') and 'norm.weight' in name):
+            assert calls[name] > 0, name
+        if any(name == n.replace('.kai_second_norm', '') for n in calls if 'kai_second_norm' in n):
+            assert calls[name] > 0, name
+    first = [name for name in calls if name.endswith('.input_layernorm.weight')
+             and name.replace('.weight', '.kai_second_norm.weight') in calls]
+    assert len(first) == 8
+
+
+def test_legacy_liger_scope_and_exact_resume_bridge():
+    from hashlib import sha256
+    from pathlib import Path
+    from kai_model import mtp
+    from kai_model.architecture import apply_architecture
+    from training.data_cache_compat import LIGER_OPS_COVERAGE, pre_cpt_tokens_match
+
+    old, new = LIGER_OPS_COVERAGE['kernels.py']
+    assert old == kernels.LEGACY_SOURCE and new == sha256(Path(kernels.__file__).read_bytes()).hexdigest()
+    model = apply_architecture(tiny(6), 'loop', loop_lora=True, loop_lora_rank=4)
+    model.config.mtp_num_hidden_layers, model.config.mtp_use_dedicated_embeddings = 1, False
+    model.mtp = mtp.Predictor(model.config)
+    legacy_counts = kernels._liger(model, NS(apply=None), NS(apply=None), scope=kernels.LIGER_LEGACY)
+    assert 'loop_first_visit_rms_norm' not in legacy_counts and 'mtp_rms_norm' not in legacy_counts
+    assert all('forward' not in vars(layer.input_layernorm) for layer in model.model.layers
+               if hasattr(layer.input_layernorm, 'kai_second_norm'))
+    assert 'forward' not in vars(model.mtp.layers[0].mlp)
+    old_sig = dict(stage='cpt', decoder_kernels=dict(fused_ops='liger', **legacy_counts),
+                   source_sha256={'kernels.py': old})
+    args = NS()
+    kernels.resolve(args, old_sig)
+    assert args._kai_liger_scope == kernels.LIGER_LEGACY
+    current = dict(old_sig, decoder_kernels=dict(old_sig['decoder_kernels'], liger_scope=kernels.LIGER_LEGACY),
+                   source_sha256={'kernels.py': new})
+    assert pre_cpt_tokens_match(old_sig, current)
+    kernels.resolve(args, current)
+    assert args._kai_liger_scope == kernels.LIGER_LEGACY
+    corrected = dict(current, decoder_kernels=dict(current['decoder_kernels'], liger_scope=kernels.LIGER_CURRENT))
+    assert not pre_cpt_tokens_match(old_sig, corrected)
+    assert not pre_cpt_tokens_match(old_sig, dict(current, source_sha256={'kernels.py': 'unreviewed'}))
+    kernels.resolve(args, None)
+    assert args._kai_liger_scope == kernels.LIGER_CURRENT
+    flash = dict(stage='cpt', decoder_kernels={'attention': 'flash_attention_2'}, source_sha256={'kernels.py': old})
+    assert pre_cpt_tokens_match(flash, dict(flash, source_sha256={'kernels.py': new}))
+
+
+def test_liger_loop_rmsnorm_bf16_keeps_gemma_cast_and_independent_parameters():
+    from kai_model.architecture import apply_architecture
+    from kai_model.loop_lora import _active_layer, LoopRMSNorm
+
+    model = apply_architecture(tiny(6), 'loop', loop_lora=True, loop_lora_rank=4).to(torch.bfloat16)
+    norm = next(layer.input_layernorm for layer in model.model.layers
+                if isinstance(layer.input_layernorm, LoopRMSNorm))
+    with torch.no_grad():
+        norm.weight.uniform_(-.25, .25)
+        norm.kai_second_norm.weight.uniform_(-.25, .25)
+    expected = []
+    x = torch.randn(2, 4, norm.weight.numel(), dtype=torch.bfloat16, requires_grad=True)
+    for second in (False, True):
+        token = _active_layer.set(norm.kai_layer_key if second else None)
+        try:
+            y = norm(x)
+            param = norm.kai_second_norm.weight if second else norm.weight
+            expected.append((y.detach(), torch.autograd.grad(y.float().square().mean(), (x, param))))
+        finally:
+            _active_layer.reset(token)
+
+    def rms(x, weight, eps, offset, casting, inplace):
+        assert (offset, casting, inplace) == (1., 'gemma', False)
+        hidden = x.float()
+        return (hidden * torch.rsqrt(hidden.square().mean(-1, keepdim=True) + eps)
+                * (1. + weight.float())).type_as(x)
+
+    calls = []
+    hook = norm.kai_second_norm.register_forward_hook(lambda *_: calls.append(True))
+    kernels._liger(model, NS(apply=rms), NS(apply=lambda a, b: F.silu(a) * b))
+    try:
+        for second in (False, True):
+            token = _active_layer.set(norm.kai_layer_key if second else None)
+            try:
+                y = norm(x)
+                selected = norm.kai_second_norm.weight if second else norm.weight
+                grads = torch.autograd.grad(y.float().square().mean(), (x, selected))
+                assert y.dtype == torch.bfloat16
+                torch.testing.assert_close((y, grads), expected[int(second)], rtol=0, atol=0)
+            finally:
+                _active_layer.reset(token)
+    finally:
+        hook.remove()
+    assert calls == [True]

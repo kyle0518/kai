@@ -53,6 +53,8 @@ class _Streamed(torch.autograd.Function):
                     else:
                         dw.copy_(grad.T @ x)
                 del logp, grad
+            if dx is not None:
+                dx._kai_offload_owned_activation = True
             ctx.save_for_backward(dx, dw)
             ctx.weight_dtype = weight.dtype
             return total
@@ -75,6 +77,92 @@ def streamed(head, rows, targets, size):
         return sum(F.cross_entropy(head(x).float(), y, reduction='sum', ignore_index=-100)
                    for x, y in zip(rows.split(size), targets.split(size), strict=True))
     return _Streamed.apply(rows, head.weight, targets, size, dtype)
+
+
+class _SharedStreamed(torch.autograd.Function):
+    """One summed, weighted LM-head derivative for all NTP/MTP objectives.
+
+    The raw NTP and aggregate auxiliary losses remain logging-only outputs.
+    Only the combined scalar participates in backward, so objective weights
+    can be applied before dW accumulation (the global scaler is still applied
+    by autograd). The tied parameter uses an ordinary autograd gradient, not
+    a manual .grad mutation, including during distributed accumulation.
+    """
+
+    @staticmethod
+    def forward(ctx, rows, weight, targets, lengths, coefficient, size, dtype):
+        with torch.autocast(rows.device.type, enabled=False):
+            matrix = weight.to(dtype)
+            dx = torch.empty_like(rows, dtype=torch.float32, memory_format=torch.contiguous_format) if ctx.needs_input_grad[0] else None
+            dw = torch.empty_like(matrix, dtype=torch.float32, memory_format=torch.contiguous_format) \
+                if ctx.needs_input_grad[1] else None
+            losses, offset, started = [], 0, False
+            for objective, length in enumerate(lengths):
+                alpha = 1. if objective == 0 else coefficient
+                total = rows.new_zeros((), dtype=torch.float32)
+                for start in range(offset, offset + length, size):
+                    part = slice(start, min(start + size, offset + length))
+                    x, y = rows[part].to(dtype), targets[part]
+                    logp = F.log_softmax(F.linear(x, matrix), dim=-1, dtype=torch.float32)
+                    total.add_(F.nll_loss(logp, y, ignore_index=-100, reduction='sum'))
+                    grad = logp.exp_()
+                    grad.scatter_add_(1, y.clamp_min(0)[:, None], grad.new_full((len(y), 1), -1))
+                    grad.masked_fill_(y.eq(-100)[:, None], 0)
+                    grad = grad.to(dtype)
+                    if dx is not None:
+                        if dx.dtype == dtype:
+                            torch.mm(grad, matrix, out=dx[part])
+                        else:
+                            dx[part].copy_(grad @ matrix)
+                        if alpha != 1.:
+                            dx[part].mul_(alpha)
+                    if dw is not None:
+                        if dtype == torch.float32:
+                            # GEMM epilogue accumulates directly into ONE FP32
+                            # buffer across tiles and horizons, without an
+                            # extra vocabulary-sized product or per-head dW.
+                            dw.addmm_(grad.T, x, beta=int(started), alpha=alpha)
+                        elif started:
+                            dw.add_(grad.T @ x, alpha=alpha)
+                        else:
+                            dw.copy_(grad.T @ x).mul_(alpha)
+                        started = True
+                    del logp, grad
+                losses.append(total)
+                offset += length
+            if dw is not None and not started:
+                dw.zero_()
+            auxiliary = sum(losses[1:], rows.new_zeros((), dtype=torch.float32))
+            components = torch.stack((losses[0], auxiliary))
+            if dx is not None:
+                dx._kai_offload_owned_activation = True
+            ctx.save_for_backward(dx, dw)
+            ctx.weight_dtype = weight.dtype
+            ctx.rows_dtype = rows.dtype
+            ctx.mark_non_differentiable(components)
+            return losses[0] + coefficient * auxiliary, components
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, scale, unused_components):
+        dx, dw = ctx.saved_tensors
+        # Preserve retained-graph semantics. Only ONE shared dW is scaled.
+        return (None if dx is None else (dx * scale).to(ctx.rows_dtype),
+                None if dw is None else (dw * scale).to(ctx.weight_dtype),
+                None, None, None, None, None)
+
+
+def shared_streamed(head, rows, targets, lengths, coefficient, size):
+    dtype = _compute_type(rows, head.weight)
+    if head.bias is not None or dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError('Streamed CE requires a bias-free FP32 or BF16 output projection')
+    if not torch.is_grad_enabled() or not (head.weight.requires_grad or rows.requires_grad):
+        parts = [streamed(head, x, y, size) if len(y) else
+                 F.cross_entropy(head(x).float(), y, reduction='sum', ignore_index=-100)
+                 for x, y in zip(rows.split(lengths), targets.split(lengths), strict=True)]
+        auxiliary = sum(parts[1:], rows.new_zeros((), dtype=torch.float32))
+        return parts[0] + coefficient * auxiliary, torch.stack((parts[0], auxiliary)).detach()
+    return _SharedStreamed.apply(rows, head.weight, targets, lengths, coefficient, size, dtype)
 
 
 @lru_cache(maxsize=1)
