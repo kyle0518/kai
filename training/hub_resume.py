@@ -1,44 +1,71 @@
 """Resolve a private Hub backup before the public KAI CLI starts training."""
 from pathlib import Path
-import re
+import sys
 
-from . import timebox
-
-
-ABSOLUTE_REVISION = re.compile(r'[0-9a-fA-F]{40}')
-
-
-def _source_file(repo, stage, api, revision):
-    """Find the stage's current backup without scanning other namespaces."""
-    latest = timebox.remote_path(stage)
-    current = api.get_paths_info(repo, [latest], revision=revision, repo_type='model')
-    if len(current) == 1 and current[0].path == latest:
-        return current[0]
-    raise ValueError(f'No {stage} checkpoint at {latest} in {repo}; '
-                     'choose the original training stage or a local checkpoint.')
+from . import timebox, hub_generation as gen
 
 
 def fetch_latest(repo, stage):
-    """Pin the repository before resolving and downloading a file, even if latest moves."""
+    """Pin every file in a backup generation before handing it to the trainer."""
     from huggingface_hub import hf_hub_download
     from huggingface_hub.errors import HfHubHTTPError
 
     try:
         api, info = timebox.private_api(repo, with_info=True)
-        revision = info.sha
-        if not isinstance(revision, str) or not ABSOLUTE_REVISION.fullmatch(revision):
-            raise ValueError(f'Cannot pin the latest commit in private Hub repo {repo}')
-        item = _source_file(repo, stage, api, revision)
-        path = Path(hf_hub_download(repo_id=repo, filename=item.path, revision=revision,
-                                    repo_type='model', token=True))
-        if not path.is_file() or path.stat().st_size != item.size:
-            raise OSError('Downloaded checkpoint did not match the recorded Hub file size')
+        revision = gen.pin(info.sha, repo)
+        latest = timebox.remote_path(stage)
+        remote = gen.remote_files(latest)
+        items = {item.path: item for item in api.get_paths_info(
+            repo, list(remote.values()), revision=revision, repo_type='model')}
+        if latest not in items:
+            raise ValueError(f'No {stage} checkpoint at {latest} in {repo}; '
+                             'choose the original training stage or a local checkpoint.')
+
+        def download(remote_path):
+            item = items.get(remote_path)
+            if item is None:
+                raise ValueError(f'Incomplete Hub checkpoint generation: {remote_path} is missing')
+            path = Path(hf_hub_download(repo_id=repo, filename=remote_path, revision=revision,
+                                        repo_type='model', token=True))
+            if not path.is_file() or path.stat().st_size != item.size:
+                raise OSError('Downloaded checkpoint did not match the recorded Hub file size')
+            return path
+
+        if remote[gen.MANIFEST] in items:
+            manifest = gen.parse_manifest(download(remote[gen.MANIFEST]), latest, stage)
+            # Check that every referenced file exists before downloading potentially
+            # multi-gigabyte checkpoints. Never fall back to another revision.
+            missing = [record['path'] for record in manifest['files'].values()
+                       if record['path'] not in items]
+            if missing:
+                raise ValueError(f'Incomplete Hub checkpoint generation: missing {", ".join(missing)}')
+            paths = {name: download(record['path']) for name, record in manifest['files'].items()}
+            gen.verify_restored(paths, manifest, stage)
+            path = paths[gen.PRIMARY]
+        else:
+            # Older backups saved only the ordinary checkpoint. They cannot
+            # supply an engine's referenced best checkpoint, even if another
+            # generation's best files happen to be present in the repository.
+            path = download(latest)
+            state = gen.load_checkpoint(path, stage)
+            extra = state.get('extra') or {}
+            if not isinstance(extra, dict):
+                raise ValueError('Invalid legacy checkpoint resume cursor')
+            validation = extra.get('validation')
+            if validation is not None and not isinstance(validation, dict):
+                raise ValueError('Invalid legacy checkpoint validation state')
+            if validation and validation.get('best_step') is not None:
+                raise ValueError('Legacy Hub backup records a validation best checkpoint '
+                                 'but has no generation manifest; resume from the original local '
+                                 'checkpoint with its matching best files or re-upload that run.')
+            print('KAI | Legacy Hub backup: size verified, no generation checksum or best pair.',
+                  file=sys.stderr, flush=True)
     except HfHubHTTPError as exc:
         status = getattr(getattr(exc, 'response', None), 'status_code', None)
         raise ValueError(f'Could not restore from {repo}'
                          + (f' (HTTP {status})' if status is not None else '')
                          + '; check hf auth login, repo access and the backup path.') from None
-    print(f'Resume checkpoint: {repo}@{revision}:{item.path}', flush=True)
+    print(f'Resume checkpoint: {repo}@{revision}:{latest}', flush=True)
     return path
 
 

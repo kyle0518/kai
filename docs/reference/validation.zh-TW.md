@@ -108,7 +108,7 @@ sum(rank LossSum) / sum(rank ValidTokens)
 
 只有完整、有限且協定可比較的 Full 結果符合資格。目標可選任何已設定資料集，使用 `loss` 或 `perplexity`，模式可為 `min` 或 `max`。Retention 限制會對照 Full 基準檢查。只有 Quick 基準時，可挑第一個無限制的 Full 結果；有限制的挑選必須有 Full 基準。
 
-Full 結果改善時會立即寫入 `checkpoint.best.pt`，並原子式發佈 `checkpoint.best.json` 校驗與分數旁檔。`--keep-best-previous` 會保留 `checkpoint.best.prev.pt` 及旁檔。最佳 checkpoint 包含有效驗證設定、資料集身分、排程、歷史、基準與已提升的最佳狀態，因此可直接 `--resume checkpoint.best.pt`。
+Full 結果改善時會立即寫入 `checkpoint.best.pt`，並原子式發佈 `checkpoint.best.json` 校驗與分數旁檔。最佳結果提升時（含非例行儲存步數的 Full 結果），以及例行儲存步數完成驗證時，都會更新一般 checkpoint。驗證引擎即使不指定 `--keep-best-previous`，仍保留 `checkpoint.best.prev.pt` 及旁檔，供輪轉的一般 checkpoint 找回其記錄的最佳結果。輪轉中斷時可能留下暫時的 `checkpoint.best.recovery.pt` 及旁檔，請勿在恢復前刪除。續訓依實際記錄的最佳步數與分數匹配檔案，不會直接採用較新的最佳檔。最佳 checkpoint 包含有效驗證設定、資料集身分、排程、歷史、基準與已提升的最佳狀態，因此可直接 `--resume checkpoint.best.pt`。
 
 `--best-loss-ema` 只適用舊版驗證。多資料集挑選一律使用 YAML 設定的原始目標分數。
 

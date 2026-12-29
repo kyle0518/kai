@@ -166,7 +166,8 @@ class LegacyVariableLengthResumeTests(unittest.TestCase):
         current_sources['engine/policy.py'] = data_cache_compat.LENGTH_BUCKETS['engine/policy.py'][1]
         current_sources['activations.py'] = data_cache_compat.NWAY_HELPERS['activations.py']
         for changes in (data_cache_compat.NWAY_MP, data_cache_compat.FSDP_POLICIES,
-                        data_cache_compat.LASTKV_OFF, data_cache_compat.CPT_EXECUTION):
+                        data_cache_compat.LASTKV_OFF, data_cache_compat.CPT_EXECUTION,
+                        data_cache_compat.CHECKPOINT_CONSISTENCY):
             for name in current_sources.keys() & changes.keys():
                 old, new = changes[name]
                 self.assertEqual(current_sources[name], old)
@@ -338,7 +339,7 @@ class TokenBatchingResumeTests(unittest.TestCase):
                     # Recreate the complete pre-bucketing source set (f73deb1).
                     # Replacing only the batching files mixes two releases.
                     sources = state['signature']['source_sha256']
-                    for changes in (compat.CPT_EXECUTION, compat.LASTKV_OFF, compat.FSDP_POLICIES,
+                    for changes in (compat.CHECKPOINT_CONSISTENCY, compat.CPT_EXECUTION, compat.LASTKV_OFF, compat.FSDP_POLICIES,
                                     compat.NWAY_MP, compat.LENGTH_BUCKETS):
                         for name in changes.keys() & sources.keys():
                             old, new = changes[name]

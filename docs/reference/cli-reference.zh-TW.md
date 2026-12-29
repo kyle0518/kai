@@ -13,6 +13,21 @@
 
 CPT 和 SFT 的計畫、驗證與訓練都能使用 `--kai`。例如 `./kai verify cpt --kai --focus combo --optimizer mix --repeats 3` 會保留完整架構和 LastKV，逐項驗證執行設定。只有 `--kai --focus lastkv` 會關閉對照組的 LastKV。
 
+### 區分模型架構與執行優化
+
+- **執行優化：** `./kai verify cpt --kai --checks ce checkpoint transfer packing kernels --json verify.json` 固定完整架構、初始權重和工作量，逐項比較訓練技術，核對 loss／梯度、顯存峰值及吞吐量。先看 `coverage`；跳過或未完成的對照不能證明有效。
+- **模型架構：** `bench-train` 兩組載入相同版本的模型，以相同種子、合成樣本、更新次數實測成本。對照組不加任何模型開關即為 Dense，`--kai` 與 `train cpt --kai` 使用同一套完整架構（包含 LastKV）。要重現結果可指定同一模型 SHA 或本機權重快照：
+
+```bash
+./kai bench-train --model Qwen/Qwen3.5-0.8B --stage cpt --kai \
+  --max-length 1024 --optimizer mix --mixed-precision auto --gdn-kernels off \
+  --gradient-accumulation 2 --warmup 1 --repeats 3 --json architecture.json
+```
+
+將 `--kai` 換成單項架構旗標即可與 Dense 比較。 只有一組啟用 MTP 時，兩組的預設 NTP 投影分塊均固定為 128；明確指定 baseline CE 設定則可另行比較。若要從完整 KAI 中逐項消融，使用 `--baseline-*` 在對照組保留其他功能，包括 `--baseline-ple`、`--baseline-mtp`、`--baseline-lastkv-chunk-size 256`。Loop LoRA 仍須搭配各組的 Loop 旗標。串行 MP 可加上 `--parallelism mp --mp-cuts N`（多切點用逗號分隔），沿用兩組都放得下的相同切點、GPU 和精度。JSON 的 `same_placement`、`same_gdn_backend` 或 `same_execution_settings` 若為 false，效能差異便同時受到分卡、核心或執行設定變動影響。`--gdn-kernels off` 固定參考路徑；若需測原生 GDN，可改用 `--require-gdn-kernels` 要求兩組都通過原生核心檢查。LastKV 建議輸入至少跨三個區塊，才會讀取較早的共用歷史。
+
+兩個工具都是合成資料短測，**不代表模型品質改善**。要判定架構有沒有學得更好，另以相同底模版本、訓練資料切分、種子、監督 token 預算、優化器／學習率策略及資料順序分別跑 Dense 與候選 CPT；再用同一份保留資料評估（例如 `./kai evaluate --checkpoint PATH --validation-config FILE --mode full`）。比較下一 token 的驗證 loss／困惑度及能力保留，不比較含 MTP 的訓練總 loss。固定 token 數時也記錄 GPU 時間；等算力是另一項對照。
+
 用 `--focus combo` 做[整套設定逐項消融](../guides/verify.zh-TW.md#整套設定逐項消融)。預設啟用 chunked CE 和隔層重算。等長合成樣本在 CUDA 上會先估算每組需要的顯存，整場固定分卡與長度。指定 `--parallelism` 可鎖定分卡方式。只有未指定分卡和 `--max-length` 時才會自動縮短合成樣本。需要只測部分項目時，加上 `--ablate checkpoint ce`。速度與顯存欄的正數都代表啟用該項有利。
 
 用 `./kai verify cpt --focus lastkv --lastkv-chunk-size 256` 分別比較 [LastKV](architecture-lab.zh-TW.md#lastkv) 的訓練速度、峰值顯存和評估時的 KV 用量。兩種架構各自檢查梯度，允許 loss 不同。
@@ -159,7 +174,7 @@ run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"]
 | `--calibration-method {median,ema}` | `median` | 自動校準的聚合方式。`ema` 使用固定 `0.5` 平滑係數；兩種方法都會等三次成功更新後才計算。 |
 | `--save-best` | 關閉 | `--save-best` 在選用的驗證分數改善時，寫入經寫入後核對的 `checkpoint.best.pt` 與原子式 `checkpoint.best.json` 校驗旁檔。須搭配 `--eval-every > 0` 或 `auto`；`summary.json` 記錄原始 `best_validation_loss`／`best_step` 與選用分數 `best_score`。最佳狀態只屬於本次輸出目錄。搭配驗證 YAML 時，只有完整、有限且可比較的 Full 結果符合資格，且必須有 `validation.selection`。 |
 | `--best-loss-ema ALPHA` | `0` | 搭配 `--save-best`，以驗證 loss 的 EMA 選 checkpoint。`0` 使用原始 loss，`1` 等同原始 loss；中間值只平滑挑選分數。最佳原始 loss 與步數仍以實際值為準。須搭配 `--save-best`。只適用舊版；多資料集挑選使用 YAML 設定的原始目標分數。 |
-| `--keep-best-previous` | 關閉 | 搭配 `--save-best`，把被替換的最佳 checkpoint 與旁檔輪轉為 `checkpoint.best.prev.pt`／`.json`。主檔損壞時可回退到前一份已核對的最佳結果。 |
+| `--keep-best-previous` | 關閉 | 搭配 `--save-best`，把被替換的最佳 checkpoint 與旁檔輪轉為 `checkpoint.best.prev.pt`／`.json`。主檔損壞時可回退到前一份已核對的最佳結果；多資料集驗證會自動保留前一份最佳結果，供一般 checkpoint 恢復。 |
 | `--restore-best PATH` | 未設定 | 從最佳權重開始新訓練，重設優化器、scaler 和資料游標。PLE 模型需加 `--ple` 並沿用原模型與架構。省略 `--ple-groups` 即沿用原群組。訓練器會還原並核對原始詞組索引，混合優化器使用已訓練 PLE 的學習率。實際載入的檔案、SHA-256 和步數記在 `run.json`。不可與 `--resume`、`--init-full` 或 `--dry-run` 同用。 |
 | `--kai` | 關閉 | 整套 KAI 架構包含 Loop、Loop LoRA、S₀、Block AttnRes、ESC、Gated Residual、PLE、MTP 和 LastKV。LastKV 預設每塊 256 個 token。 |
 | `--loop` | 關閉（Dense） | 開啟 Loop Transformer。 |

@@ -48,7 +48,7 @@ class EntryTests(unittest.TestCase):
     def test_training_benchmark_is_available(self):
         self.assertIn('bench-train', self.command('--help').stdout)
         help_text = self.command('bench-train', '--help').stdout
-        for term in ('bench-train', '--lengths', '--chunks'):
+        for term in ('bench-train', '--lengths', '--chunks', '--kai', '--lastkv-chunk-size', '--mp-cuts'):
             self.assertIn(term, help_text)
         for name in ('bench-forward', 'bench-generate', 'export'):
             result = self.command(name, '--help', success=False)
@@ -71,12 +71,32 @@ class EntryTests(unittest.TestCase):
             (('--mtp', '--mtp-depth', '2', '--stage', 'sft', '--max-length', '4'), 'supervised target at each MTP depth'),
             (('--ple', '--parallelism', 'mp-pipeline'), 'use --parallelism single or mp'),
             (('--mtp', '--parallelism', 'mp-pipeline'), 'use --parallelism single or mp'),
+            (('--kai', '--parallelism', 'mp-pipeline'), 'requires --parallelism single or mp'),
+            (('--kai', '--max-length', '128'), 'LastKV needs at least two chunks'),
+            (('--baseline-lastkv-chunk-size', '1'), '--lastkv-chunk-size must be at least 2'),
+            (('--baseline-ple', '--baseline-parallelism', 'mp-pipeline'), 'serial MP baseline'),
+            (('--baseline-mtp', '--chunks', '256'), 'Omit --baseline-* options'),
+            (('--mp-cuts', '12'), 'require --parallelism mp or mp-pipeline'),
+            (('--mp-cuts', '8,16', '--mp-size', '2', '--parallelism', 'mp'), 'one boundary'),
         ):
             with self.subTest(flags=flags):
                 result = self.command('bench-train', '--model', 'unused', *flags, success=False)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(error, result.stderr)
                 self.assertNotIn('Loading', result.stderr)
+
+    def test_benchmark_architecture_controls_keep_shared_defaults(self):
+        from evaluation.training_speed import parse_args
+
+        for flags, chunk in ((['--kai'], 128), (['--baseline-mtp'], 128),
+                             (['--kai', '--baseline-mtp'], None),
+                             (['--kai', '--baseline-loss-backend', 'standard'], None),
+                             (['--kai', '--logit-chunk-size', '64'], 64)):
+            with self.subTest(flags=flags):
+                args = parse_args(['--model', 'unused', *flags])
+                self.assertEqual(args.logit_chunk_size, chunk)
+        args = parse_args(['--model', 'unused', '--kai', '--parallelism', 'mp', '--mp-cuts', '12'])
+        self.assertEqual((args.mp_size, args.mp_cuts), (2, (12,)))
 
     def test_token_batching_flags_are_shared_and_validated(self):
         for prefix in (('train', 'cpt'), ('train', 'sft'), ('plan',), ('doctor',), ('bench-train',)):
@@ -172,7 +192,13 @@ class EntryTests(unittest.TestCase):
 
         def measure(_torch, measured, *_args, **_kwargs):
             policy = policy_from_args(measured, world=1)
+            rows = speed.synthetic_rows(config, measured, 0)
+            supervised = sum(len(row.target) for row in rows)
+            effective = sum(row.length - 1 for row in rows)
             return dict(effective_tokens_per_second=100, median_ms=1,
+                        supervised_tokens_per_update=supervised,
+                        effective_tokens_per_update=effective,
+                        hardware={'partitions': []}, peak_allocated_bytes_by_device={},
                         **({'batching': policy.record()} if policy else {}))
 
         with (patch.object(speed, 'benchmark_revision', return_value='a' * 40),
@@ -183,6 +209,18 @@ class EntryTests(unittest.TestCase):
         self.assertIsNone(measured.call_args_list[0].args[1].packing)
         self.assertEqual(measured.call_args_list[0].args[1].token_budget, 8)
         self.assertEqual(measured.call_args_list[1].args[1].packing, 'bfd')
+        self.assertFalse(report['same_execution_settings'])
+
+        def unmatched(_torch, measured, *_args, **_kwargs):
+            result = measure(_torch, measured, *_args, **_kwargs)
+            if measured.packing == 'bfd':
+                result['supervised_tokens_per_update'] -= 1
+            return result
+
+        with (patch.object(speed, 'benchmark_revision', return_value='a' * 40),
+              patch.object(speed, 'measure', side_effect=unmatched),
+              self.assertRaisesRegex(RuntimeError, 'Unmatched supervised_tokens_per_update')):
+            speed.run(args)
 
     def test_train_rejects_files_and_symlinks_as_output(self):
         checkpoint = self.work / 'checkpoint.pt'

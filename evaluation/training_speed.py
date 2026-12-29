@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 from kai_model import loss_config, mtp_config, ple_config
 from kai_model.architecture_config import add_residual_options, architecture_settings
-from training.model_flags import add_loop_option, add_loop_layers_option, check_loop_layers
+from training.model_flags import add_loop_option, add_loop_layers_option, add_lastkv_option, check_loop_layers, check_lastkv
 from .benchmark_utils import benchmark_revision, nonnegative, positive, synthetic_ple_index, timing_summary
 
 
@@ -23,6 +23,10 @@ def parser():
     add_loop_layers_option(p)
     add_loop_option(p, baseline=True, help='enable Loop on the comparison baseline too')
     add_loop_layers_option(p, baseline=True)
+    from training import model_preset
+    model_preset.add_option(p)
+    add_lastkv_option(p)
+    p.add_argument('--baseline-lastkv-chunk-size', type=int, metavar='N', help='also use LastKV on the baseline')
     add_residual_options(p)
     ple_config.add_options(p)
     mtp_config.add_options(p)
@@ -32,9 +36,13 @@ def parser():
     p.add_argument('--baseline-s0', action='store_true', help='also train initial GDN states on the baseline')
     p.add_argument('--baseline-esc', action='store_true', help='also use embedding skips on the baseline')
     p.add_argument('--baseline-gated-residual', action='store_true', help='also gate the baseline writebacks')
+    p.add_argument('--baseline-ple', action='store_true', help='also use PLE on the baseline, with the shared group option')
+    p.add_argument('--baseline-mtp', action='store_true', help='also train MTP on the baseline, with the shared depth and weight options')
     p.add_argument('--parallelism', choices=('single', 'mp', 'mp-pipeline'),
                    help='default: single, or mp for CUDA CE sweeps')
+    from training.mp_layout import parse_cuts
     p.add_argument('--mp-size', type=positive, help='visible GPU count to use for MP layouts')
+    p.add_argument('--mp-cuts', type=parse_cuts, help='fixed shared decoder boundaries for both MP arms, from Plan')
     p.add_argument('--baseline-parallelism', choices=('single', 'mp', 'mp-pipeline'),
                    help='omit to use --parallelism for the baseline too')
     p.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
@@ -125,6 +133,9 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     options = SimpleNamespace(**vars(args))
     options.revision = revision
     options.method = 'full'
+    options.architecture = architecture
+    options.gated_residual, options.esc, options.s0, options.block_attnres = gated_residual, esc, s0, block_attnres
+    options.loop_lora, options.loop_lora_rank = loop_lora, loop_lora_rank
     options.ple = ple_index is not None
     options._kai_ple_index = ple_index
     options.mtp = mtp
@@ -132,10 +143,13 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
     options.parallelism = parallelism
     options.split_model = split
     options.mp_pipeline = parallelism == 'mp-pipeline'
+    if not split:
+        options.mp_cuts = None
     options.loop_layers = loop_layers
     options.architecture_config = architecture_settings(
         architecture, gated_residual=gated_residual, esc=esc, s0=s0, block_attnres=block_attnres, loop_layers=loop_layers,
-        loop_lora=loop_lora, loop_lora_rank=loop_lora_rank)
+        loop_lora=loop_lora, loop_lora_rank=loop_lora_rank,
+        lastkv_chunk_size=getattr(options, 'lastkv_chunk_size', None))
     initializing = perf_counter()
     device, _, hw = train.configure_device(args.device)
     dtype = precision.runtime(torch, options, device, hw)
@@ -188,9 +202,9 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
             warmup_seconds += elapsed / 1000
         if i == 0:
             initial_loss = value
+        if not math.isfinite(value) or not math.isfinite(norm):
+            raise RuntimeError('non-finite benchmark update')
         if timed:
-            if not math.isfinite(value) or not math.isfinite(norm):
-                raise RuntimeError('non-finite benchmark update')
             samples.append(elapsed)
             loss.append(value)
             if depth is not None:
@@ -211,6 +225,7 @@ def measure(torch, args, revision, architecture, parallelism, *, gated_residual=
                 loop_lora_rank=options.architecture_config.get('loop_lora_rank'),
                 gated_residual=gated_residual, esc=esc, s0=s0, block_attnres=block_attnres, loop_lora=loop_lora, ple=hw.get('ple'),
                 mtp=mtp_config.from_args(args) if mtp else None,
+                lastkv_chunk_size=getattr(options, 'lastkv_chunk_size', None),
                 parallelism=parallelism, effective_tokens_per_update=valid,
                 setup_seconds=setup_seconds, warmup_seconds=warmup_seconds,
                 initial_loss=initial_loss, losses=loss, peak_allocated_bytes_by_device=peaks, hardware=hw,
@@ -241,25 +256,58 @@ def run(args):
         # A baseline Loop defaults to the candidate width for a matched comparison.
         baseline_width = args.loop_layers if args.architecture == 'loop' else None
     baseline_args = SimpleNamespace(**vars(args))
-    for name in ('packing', 'token_budget', 'token_budget_scope', 'packing_shuffle'):
+    baseline_args.architecture = args.baseline_architecture
+    baseline_args.loop_layers = baseline_width
+    for name in ('ple', 'mtp', 'lastkv_chunk_size', 'packing', 'token_budget', 'token_budget_scope', 'packing_shuffle'):
         setattr(baseline_args, name, getattr(args, 'baseline_' + name))
     if baseline_args.packing != 'bfd':
         baseline_args.varlen_gdn = baseline_args.varlen_attention = None
     if args.baseline_loss_backend is not None or args.baseline_logit_chunk_size is not None:
         baseline_args.loss_backend = args.baseline_loss_backend
         baseline_args.logit_chunk_size = args.baseline_logit_chunk_size
+    baseline_index = candidate_ple_index(baseline_args, revision) if baseline_args.ple else None
     baseline = measure(torch, baseline_args, revision, args.baseline_architecture,
                        args.baseline_parallelism or args.parallelism,
                        loop_lora=args.baseline_loop_lora, loop_lora_rank=args.baseline_loop_lora_rank,
                        s0=args.baseline_s0, block_attnres=args.baseline_block_attnres,
-                       gated_residual=args.baseline_gated_residual, esc=args.baseline_esc, loop_layers=baseline_width)
+                       gated_residual=args.baseline_gated_residual, esc=args.baseline_esc, loop_layers=baseline_width,
+                       ple_index=baseline_index, mtp=baseline_args.mtp)
     gc.collect()
     if args.device == 'cuda':
         torch.cuda.empty_cache()
     candidate = measure_candidate(torch, args, revision, ple_index)
+    for key in ('supervised_tokens_per_update', 'effective_tokens_per_update'):
+        if baseline[key] != candidate[key]:
+            raise RuntimeError(f'Unmatched {key}: cannot compare training costs')
     rate = candidate['effective_tokens_per_second'] / baseline['effective_tokens_per_second']
     ratio = candidate['median_ms'] / baseline['median_ms']
+    differences = ('architecture', 'loop_layers', 'loop_lora_rank', 'gated_residual', 'esc', 's0',
+                   'block_attnres', 'loop_lora', 'ple', 'mtp', 'lastkv_chunk_size')
+    changed_model = any(baseline.get(k) != candidate.get(k) for k in differences)
+
+    def placement(row):
+        return [(part.get('device'), part['first_layer'], part['end_layer'])
+                for part in row['hardware']['partitions']]
+    def gdn(row):
+        return [(part['device'], part['backend']) for part in row['hardware'].get('gdn_kernel_dispatch', ())]
+
+    def execution_settings(row):
+        hw = row['hardware']
+        return ([row.get(k) for k in ('parallelism', 'linear_ce', 'batching')],
+                [hw.get(k) for k in ('mixed_precision', 'tf32', 'attention_backend')],
+                {k: v['backend'] for k, v in hw.get('varlen', {}).items()})
+
+    same_placement = placement(baseline) == placement(candidate)
+    same_gdn = gdn(baseline) == gdn(candidate)
+    same_execution = execution_settings(baseline) == execution_settings(candidate)
+    base_peak, candidate_peak = (max(row['peak_allocated_bytes_by_device'].values(), default=0)
+                                 for row in (baseline, candidate))
+    saving = 100 * (1 - candidate_peak / base_peak) if base_peak and candidate_peak else None
     return dict(schema_version=1, workload='full optimizer updates on matched synthetic batches; sequential sessions',
+                comparison_scope='architecture-cost-only' if changed_model else 'training-cost-only',
+                same_placement=same_placement, same_gdn_backend=same_gdn,
+                same_execution_settings=same_execution,
+                peak_vram_saving_percent=saving,
                 model=args.model, revision=revision, stage=args.stage, optimizer=args.optimizer, seed=args.seed,
                 **({'optimizer_mix': args.optimizer_mix} if args.optimizer == 'mix' else {}),
                 torch=str(torch.__version__), cuda=torch.version.cuda, cpu_threads=torch.get_num_threads(),
@@ -280,11 +328,26 @@ def parse_args(argv):
         from .bench_ce import configure
         configure(p, args)
     else:
-        args.max_length = args.max_length or 128
+        args.max_length = args.max_length or (1024 if args.kai else 128)
         args.parallelism = args.parallelism or 'single'
         args.gradient_accumulation = args.gradient_accumulation or 16
     check_loop_layers(p, args)
     check_loop_layers(p, args, baseline=True)
+    check_lastkv(p, args)
+    base = SimpleNamespace(**vars(args))
+    base.parallelism = args.baseline_parallelism or args.parallelism
+    base.lastkv_chunk_size = args.baseline_lastkv_chunk_size
+    base.packing = args.baseline_packing
+    if base.packing != 'bfd':
+        base.varlen_attention = base.varlen_gdn = None
+    check_lastkv(p, base)
+    from training import mp_layout, kernels
+    kernels.check(p, base)
+    if args.mp_cuts:
+        mp = SimpleNamespace(parallelism=args.parallelism if args.parallelism != 'single' else base.parallelism,
+                             mp_cuts=args.mp_cuts, mp_size=args.mp_size)
+        mp_layout.check(p, mp)
+        args.mp_size = mp.mp_size
     check_token_batching_args(p, args)
     check_token_batching_args(p, args, prefix='baseline-')
     if (args.lengths or args.chunks) and any(
@@ -301,13 +364,23 @@ def parse_args(argv):
             (args.baseline_token_budget and (args.baseline_parallelism or args.parallelism) == 'mp-pipeline')):
         p.error('Token batching requires single or serial MP')
     check_attention_options(p, args)
+    candidate_mtp = args.mtp
+    args.mtp = candidate_mtp or args.baseline_mtp
     mtp_config.check_args(p, args)
+    args.mtp = candidate_mtp
     loss_config.check_args(p, args)
     loss_config.check_args(p, args, baseline=True)
-    if args.mtp and args.max_length - prompt_length(args) <= args.mtp_depth:
+    if (not args.lengths and args.mtp != args.baseline_mtp
+            and args.baseline_loss_backend is None and args.baseline_logit_chunk_size is None
+            and args.loss_backend in (None, 'auto', 'chunked', 'streamed')
+            and args.logit_chunk_size in (None, 'auto')):
+        # The trainer defaults to 128 with MTP and 256 without. Comparing the
+        # model feature should not also change the NTP projection chunk size.
+        args.logit_chunk_size = mtp_config.LOGIT_CHUNK
+    if (args.mtp or args.baseline_mtp) and args.max_length - prompt_length(args) <= args.mtp_depth:
         p.error('--max-length must provide at least one supervised target at each MTP depth')
-    if args.ple_groups is not None and not args.ple:
-        p.error('--ple-groups requires --ple')
+    if args.ple_groups is not None and not (args.ple or args.baseline_ple):
+        p.error('--ple-groups requires --ple or --baseline-ple')
     if args.ple_groups is not None:
         try:
             args.ple_groups = ple_config.groups(args.ple_groups)
@@ -317,8 +390,8 @@ def parse_args(argv):
         p.error('--baseline-block-attnres requires --baseline-parallelism single or mp')
     if args.parallelism == 'mp-pipeline' and args.block_attnres:
         p.error('--block-attnres requires --parallelism single or mp')
-    if args.baseline_esc and (args.baseline_parallelism or args.parallelism) == 'mp-pipeline':
-        p.error('--baseline-esc requires --baseline-parallelism single or mp')
+    if (args.baseline_esc or args.baseline_ple or args.baseline_mtp) and base.parallelism == 'mp-pipeline':
+        p.error('--baseline-esc, --baseline-ple and --baseline-mtp need a single-device or serial MP baseline')
     if args.parallelism == 'mp-pipeline' and (args.ple or args.mtp or args.esc):
         p.error('--esc, --ple and --mtp need single-device or serial MP training; use --parallelism single or mp')
     return args
@@ -336,6 +409,8 @@ def main(argv=None):
     for label in ('baseline', 'candidate'):
         row = report[label]
         features = ''.join(f'+{name}' for name in ('loop_lora', 'ple', 'gated_residual', 's0', 'block_attnres', 'esc', 'mtp') if row.get(name)).replace('_', '-')
+        if size := row.get('lastkv_chunk_size'):
+            features += f'+lastkv:{size}'
         ce = row['linear_ce']
         loss_name = ce['backend'] + (f"/{ce['chunk_size']}" if 'chunk_size' in ce else '')
         print(f"{label}: {row['architecture']}{features}/{row['parallelism']}: CE={loss_name}, {row['median_ms']:.2f} ms/step, "
@@ -347,6 +422,16 @@ def main(argv=None):
                   f"({batching['token_budget_scope']}), effective {batching['token_budget']:,}/microbatch; "
                   f"{metrics['packed_batches']:,} microbatches, padding {metrics['padding_ratio']:.1%}, "
                   f"packing utilization {metrics['packing_utilization']:.1%}.")
+    if report['comparison_scope'] == 'architecture-cost-only':
+        print('Architecture comparison | cost only; synthetic training loss (including MTP) is not quality evidence.')
+    if not report['same_placement']:
+        print('Placement differs between arms. For architecture attribution, use the same MP cuts and GPU count.')
+    if not report['same_gdn_backend']:
+        print('GDN backend differs between arms. The timing delta cannot be attributed to architecture alone.')
+    if not report['same_execution_settings'] and report['comparison_scope'] == 'architecture-cost-only':
+        print('Execution settings differ between arms. The timing delta cannot be attributed to architecture alone.')
+    if report['peak_vram_saving_percent'] is not None:
+        print(f"Maximum per-device peak VRAM saved: {report['peak_vram_saving_percent']:+.1f}%")
     print(f"Step time change: {report['step_time_delta_percent']:+.1f}% | "
           f"effective TPS change: {report['effective_tps_delta_percent']:+.1f}% (synthetic batches)")
     if args.json:

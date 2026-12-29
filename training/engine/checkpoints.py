@@ -228,6 +228,93 @@ def verify_best_checkpoint(path, *, step=None, loss=None, phase=None, signature=
     return state, digest, size
 
 
+def resume_signature_matches(previous, current, completed):
+    """Apply the ordinary resume compatibility rules to a saved signature.
+
+    The original best may predate a WSD extension or a reviewed source-only
+    change. Compare it at its own completed step, not the latest update's step.
+    """
+    from ..data_cache_compat import pre_cpt_tokens_match
+    from ..mp_pipeline import serial_resume
+
+    if not isinstance(previous, dict) or not isinstance(current, dict):
+        return False
+    normalized = wsd.compatible_signature(previous, current, completed) or previous
+    return (data_cache.resume_matches(normalized, current)
+            or pre_cpt_tokens_match(normalized, current)
+            or serial_resume(normalized, current, data_cache.resume_matches))
+
+
+def _best_recovery_path(path):
+    path = Path(path)
+    return path.with_name(f'{path.stem}.recovery{path.suffix}')
+
+
+def resolve_best_for_resume(path, *, step, loss, score, signature):
+    """Find the verified best *referenced* by a resumable ordinary checkpoint.
+
+    A newer, readable primary does not prove it belongs to an older ordinary
+    checkpoint. In particular a crash between best and ordinary publication
+    leaves the referenced best in the rotated slot. Never substitute a score,
+    step or incompatible training signature merely because the file is readable.
+    """
+    path = Path(path)
+    failures = []
+    for candidate in (path, previous_checkpoint(path), _best_recovery_path(path)):
+        if not candidate.is_file():
+            failures.append(f'{candidate}: missing')
+            continue
+        try:
+            state, digest, _ = verify_best_checkpoint(
+                candidate, step=step, loss=loss, require_optimizer=True)
+            if not resume_signature_matches(state.get('signature'), signature, state['step']):
+                raise ValueError('Best checkpoint signature mismatch')
+            if (state.get('extra') or {}).get('best_score') != score:
+                raise ValueError('Best checkpoint score does not match validation resume state')
+        except Exception as error:  # noqa: BLE001 - inspect the next retained candidate
+            failures.append(f'{candidate}: {error}')
+            continue
+        if path != candidate:
+            print(f'KAI | recovering referenced best checkpoint from {candidate}',
+                  file=sys.stderr, flush=True)
+        return candidate, state, digest
+    raise ValueError('No matching referenced best checkpoint; ' + '; '.join(failures))
+
+
+def _preserve_best_previous(path):
+    """Keep the older rotated best until ordinary publication commits the new best.
+
+    At this point the current and previous ordinary checkpoints can each refer
+    to a different best. The extra link survives abrupt termination during the
+    next rotation; on filesystems that lack hard links, use a durable copy.
+    """
+    previous, recovery = previous_checkpoint(path), _best_recovery_path(path)
+    if not previous.is_file():
+        return
+    for source, destination in ((previous, recovery),
+                                (best_metadata_path(previous), best_metadata_path(recovery))):
+        if destination.exists():
+            destination.unlink()
+        if source.is_file():
+            try:
+                os.link(source, destination)
+            except OSError:
+                _atomic_copy(source, destination)
+    _fsync_directory(Path(path).parent)
+
+
+def _discard_best_recovery(path):
+    """Remove the temporary old generation after the new ordinary save is durable."""
+    recovery = _best_recovery_path(path)
+    removed = False
+    for file in (recovery, best_metadata_path(recovery)):
+        if file.exists():
+            file.unlink()
+            removed = True
+    if removed:
+        _fsync_directory(Path(path).parent)
+
+
 def _resolve_best_checkpoint(path):
     """Verify the primary best checkpoint, falling back to its rotated copy if corrupt."""
     path = Path(path)
@@ -465,23 +552,16 @@ def resume(path, signature, model, optimizer, scaler, *, extra=None, tracking=No
     import torch
 
     state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
-    from ..data_cache_compat import pre_cpt_tokens_match
     from ..model_flags import check_resume_switches
 
-    check_resume_switches(state['signature'], signature)
-
-    from ..mp_pipeline import serial_resume
     previous = state['signature']
-    extended = wsd.compatible_signature(previous, signature, state['step'])
-    if extended is not None:
+    check_resume_switches(previous, signature)
+    if not resume_signature_matches(previous, signature, state['step']):
+        raise ValueError('Resume mismatch: model, data or training settings changed')
+    if wsd.compatible_signature(previous, signature, state['step']) is not None:
         print(f'KAI | resuming with a re-planned WSD horizon: '
               f'{previous["lr_schedule"]["planned_updates"]} -> '
               f'{signature["lr_schedule"]["planned_updates"]} updates', file=sys.stderr, flush=True)
-        previous = extended
-    if not (data_cache.resume_matches(previous, signature)
-            or pre_cpt_tokens_match(previous, signature)
-            or serial_resume(previous, signature, data_cache.resume_matches)):
-        raise ValueError('Resume mismatch: model, data or training settings changed')
     if signature.get('ple'):
         from kai_model.ple_config import from_checkpoint
 

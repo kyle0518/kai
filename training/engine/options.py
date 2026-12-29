@@ -92,7 +92,8 @@ def launch(argv, *, stage, prog, run):
                         'requires --eval-every > 0 or auto')
     p.add_argument('--keep-best-previous', action='store_true',
                    help='with --save-best, retain the replaced checkpoint as checkpoint.best.prev.pt '
-                        'with its metadata sidecar; default: replace without rotation')
+                        'with its metadata sidecar; legacy default: replace without rotation. '
+                        'Multi-dataset validation retains the previous best for resume recovery.')
     p.add_argument('--restore-best', type=Path, metavar='PATH',
                    help='start a fresh run from checkpoint.best.pt weights only; never restores optimizer, '
                         'scaler, cursor, or resume state (cannot be combined with --resume or --init-full)')

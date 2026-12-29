@@ -49,19 +49,16 @@ class FSDP2Tests(unittest.TestCase):
             budget.monotonic = lambda: now[0]
             os.environ[budget.ORIGIN] = '1000'
 
-            class Hub:
-                def upload_file(self, **kwargs):
+            from tests.fake_hub import Hub
+            class RankHub(Hub):
+                def create_commit(self, **kwargs):
                     assert os.environ['RANK'] == '0'
-                    self.checkpoint = Path(kwargs['path_or_fileobj'])
-                    if os.environ.get('FAIL_UPLOAD') == '1':
-                        raise ConnectionError('injected upload failure')
-                    self.checkpoint.with_name('unique-upload').open('x').close()
-                    return SimpleNamespace(oid='test')
+                    self.fail_upload = os.environ.get('FAIL_UPLOAD') == '1'
+                    result = super().create_commit(**kwargs)
+                    self.source.with_name('unique-upload').open('x').close()
+                    return result
 
-                def get_paths_info(self, repo, paths, **kwargs):
-                    return [SimpleNamespace(path=paths[0], size=self.checkpoint.stat().st_size)]
-
-            budget.private_api = lambda repo: Hub()
+            budget.private_api = RankHub().private_api
             update = train.update
             checkpoint = train.checkpoint
             portable_state = fsdp2.portable_state

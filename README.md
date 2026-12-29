@@ -83,6 +83,14 @@ For a portable training acceptance check on another GPU machine, run:
 
 This runs the environment preflight plus a tiny locally constructed Qwen3.5 forward/backward/optimizer update and checkpoint save/load/resume parity on every visible GPU. It does not download model weights, read datasets, use API keys, or access the network. Add `--check-ce` to include CE backend parity, or use `--gpu-smoke tiny` to skip the resume check. The command exits nonzero on failure and atomically writes the JSON report, including failed checks.
 
+Run the isolated hardware regression suite on the target GPU host separately from the smoke check:
+
+```bash
+./kai doctor --gpu-tests --budget-seconds 300 --json gpu-tests.json
+```
+
+It uses small local fixtures rather than model-weight downloads or a training dataset. Select only the relevant groups (for example, `--gpu-tests transfer ce parallel`) and allow more time for cold GDN compilation if needed. A `partial` result means some checks were skipped; it is **not** full GPU validation. Failures, timeouts, or no passed check exit nonzero. For matched loss/gradient, peak VRAM and throughput comparisons of the actual execution options, use `./kai verify cpt --checks ce transfer packing --json verify.json`. See the [Verify reference](docs/reference/cli-reference.md#verify).
+
 The acceptance tool itself can be self-tested on CPU:
 
 ```bash
@@ -483,10 +491,12 @@ Loop defaults to an 8-layer central core and adapts its position to the model co
 **Measure training cost:**
 
 ```bash
-./kai bench-train --model Qwen/Qwen3.5-2B --device cuda \
-  --loop --ple --gated-residual --mtp \
-  --max-length 128 --gradient-accumulation 2 --warmup 1 --repeats 3
+./kai bench-train --model Qwen/Qwen3.5-0.8B --device cuda --kai \
+  --max-length 1024 --optimizer mix --mixed-precision auto --gdn-kernels off \
+  --gradient-accumulation 2 --warmup 1 --repeats 3 --json architecture.json
 ```
+
+This compares Dense against full KAI using the same pinned model and synthetic training batches. For execution optimizations use `./kai verify cpt --kai`; neither result establishes model quality. See [architecture vs execution comparisons](docs/reference/cli-reference.md#verify).
 
 Compare standard projection with several [CE chunk sizes](docs/reference/cli-reference.md#vocabulary-projection-and-cross-entropy) on two GPUs.
 

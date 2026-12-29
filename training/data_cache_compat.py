@@ -1261,6 +1261,26 @@ def before_cpt_execution(current):
     return _before_source_change(current, CPT_EXECUTION)
 
 
+# Validation checkpoint consistency only changes publication/recovery. It
+# does not change the model, optimizer, data order or validation scoring.
+CHECKPOINT_CONSISTENCY = {
+    'train.py': (CPT_EXECUTION['train.py'][1],
+                 'f14f496f393b4678cd59241e881c15d06cfb48349eac6438b0e8e233fdb0aa61'),
+    'engine/checkpoints.py': (CPT_EXECUTION['engine/checkpoints.py'][1],
+                              '49431aca34240091c2036be25a6144e95943ddeb42ba0b9d46f9f89f8178293b'),
+    'engine/options.py': (CPT_EXECUTION['engine/options.py'][1],
+                          'e376810b261513e5ddc3a0abf0b9f054a40ce535824bbcd8a1e4d66d0ee84701'),
+}
+
+
+def before_checkpoint_consistency(current):
+    if current.get('stage') not in ('cpt', 'sft', 'qat', 'rl'):
+        return None
+    if not CHECKPOINT_CONSISTENCY.keys() <= current.get('source_sha256', {}).keys():
+        return None
+    return _before_source_change(current, CHECKPOINT_CONSISTENCY)
+
+
 def before_lastkv(current):
     """Only unchanged non-LastKV runs have a predecessor before chunked attention."""
     sources = current.get('source_sha256', {})
@@ -1358,6 +1378,9 @@ def _pre_cpt_tokens_match(previous, current):
             and current.get('source_sha256', {}).get('rl.py') == RL_ROLLOUT['rl.py']
             and previous.get('source_sha256', {}).get('rl.py') != RL_ROLLOUT['rl.py']):
         prior = before_rl_rollout(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
+    if current.get('source_sha256', {}).get('train.py') == CHECKPOINT_CONSISTENCY['train.py'][1]:
+        prior = before_checkpoint_consistency(current)
         return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if current.get('source_sha256', {}).get('engine/signature.py') == CPT_EXECUTION['engine/signature.py'][1]:
         prior = before_cpt_execution(current)

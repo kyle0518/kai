@@ -21,6 +21,7 @@ from .engine.checkpoints import (
     BEST_CHECKPOINT_FORMAT, _checkpoint_identity, _copy_best_checkpoint, _fsync_directory,
     _read_best_metadata, _resolve_best_checkpoint, _restore_best_metadata, _restore_best_previous,
     _restore_best_weights, _rotate_best_metadata, _synchronize_rank_error, best_metadata_path,
+    _preserve_best_previous, _discard_best_recovery, resolve_best_for_resume,
     CheckpointWriter, checkpoint, previous_checkpoint, resolve_checkpoint, restore_best, resume, verify_best_checkpoint,
     write_json,
 )
@@ -614,18 +615,12 @@ def train(args, stack):
         if resume_best:
             try:
                 source_best = args.resume.parent / 'checkpoint.best.pt'
-                if not source_best.is_file() and not previous_checkpoint(source_best).is_file():
-                    raise ValueError('Checkpoint records a best model but checkpoint.best.pt is missing')
-
-                best_path, best_state, _ = _resolve_best_checkpoint(source_best)
                 expected_loss = (validation_engine.best_result.target.loss
                                  if validation_engine.best_result is not None
                                  and validation_engine.best_result.target is not None else None)
-                verify_best_checkpoint(best_path, step=validation_engine.best_step, loss=expected_loss,
-                                       signature=signature, require_optimizer=True)
-                best_extra = best_state.get('extra') or {}
-                if best_extra.get('best_score') != validation_engine.best_score:
-                    raise ValueError('Best checkpoint score does not match validation resume state')
+                best_path, _, _ = resolve_best_for_resume(
+                    source_best, step=validation_engine.best_step, loss=expected_loss,
+                    score=validation_engine.best_score, signature=signature)
                 destination_best = out / 'checkpoint.best.pt'
                 if best_path.resolve() != destination_best.resolve():
                     _copy_best_checkpoint(best_path, destination_best)
@@ -682,6 +677,9 @@ def train(args, stack):
     calibration_validation_seconds = []
     calibration_resolved = False
     calibration_recalibrated = False
+    # A scheduled ordinary snapshot may have the correct update cursor but
+    # predate completed validation. Pause must not mistake it for current state.
+    validation_dirty = False
 
     def done():
         return attempt >= attempt_limit or step >= stop
@@ -696,8 +694,9 @@ def train(args, stack):
         return 0.
 
     def save_checkpoint(path, *, published=False, background=False):
-        nonlocal saved, checkpoint_seconds_estimate, checkpoint_seconds_total
+        nonlocal saved, checkpoint_seconds_estimate, checkpoint_seconds_total, validation_dirty
         if not (lead or sharded):
+            validation_dirty = False
             return 0.
         waited = flush_checkpoint()
         source_phase = cursor.get('phase')
@@ -724,6 +723,9 @@ def train(args, stack):
                 checkpoint_seconds_estimate = max(checkpoint_seconds_estimate, elapsed)
         if not queued:
             saved = (step, attempt, phase)
+            if lead and validation_engine is not None:
+                _discard_best_recovery(out / 'checkpoint.best.pt')
+        validation_dirty = False
         return waited + elapsed if lead else 0.
 
     def save_for_attempt(successful):
@@ -778,7 +780,11 @@ def train(args, stack):
         best_started = perf_counter()
         if lead:
             metadata_path = best_metadata_path(path)
-            keep_previous = getattr(args, 'keep_best_previous', False)
+            # A resumable validation engine may reference the old best from
+            # checkpoint.pt or checkpoint.prev.pt even if the user did not
+            # request a weights-only backup.
+            keep_previous = (getattr(args, 'keep_best_previous', False)
+                             or validation_engine is not None)
             rotated = keep_previous and path.exists()
             previous_metadata = None
             previous_identity = None
@@ -795,6 +801,8 @@ def train(args, stack):
                         rotated_metadata = _read_best_metadata(previous_checkpoint(path))
                     except ValueError:
                         rotated_metadata = None
+                if rotated and validation_engine is not None:
+                    _preserve_best_previous(path)
                 # Rotate/remove the old sidecar before replacing its checkpoint.
                 # A crash then leaves either a valid legacy checkpoint or a valid
                 # rotated pair, never new bytes paired with an old checksum.
@@ -961,7 +969,7 @@ def train(args, stack):
             # upload failures. Checkpoint-collective failures close the group so
             # peers fail instead of hanging in mismatched collectives.
             budget.pause(out, start, step, save_checkpoint,
-                         already_saved=saved == (step, attempt, 'train'),
+                         already_saved=saved == (step, attempt, 'train') and not validation_dirty,
                          group=group if sharded else None)
         return True
 
@@ -972,12 +980,15 @@ def train(args, stack):
     auto_eval_every = requested_eval_every == 'auto' and validation_engine is None
 
     def run_engine_validation(level, step, *, validation_budget=budget, train_loss=None):
+        nonlocal validation_dirty
         if validation_engine is None:
             return None
         from .validation.executor import ValidationInterrupted
 
         try:
-            return validation_engine.run(level, step=step, budget=validation_budget, train_loss=train_loss)
+            result = validation_engine.run(level, step=step, budget=validation_budget, train_loss=train_loss)
+            validation_dirty = True
+            return result
         except ValidationInterrupted:
             # The engine never appended history or published a partial result.
             return None
@@ -1131,7 +1142,7 @@ def train(args, stack):
                                          optimizer_step=step, attempt=attempt)
                         # Persist the latest successful state, but deliberately do not consume
                         # the offending attempt; it may be retried after investigating the cause.
-                        if saved != (step, attempt, 'train'):
+                        if saved != (step, attempt, 'train') or validation_dirty:
                             save_checkpoint(out / 'checkpoint.pt')
                         raise NonFiniteLoss(
                             f'{error} at attempt {next_attempt} (next optimizer step {step + 1}); '
@@ -1193,8 +1204,9 @@ def train(args, stack):
                         row['peak_allocated_per_gpu'] = group.numbers(row['peak_allocated_bytes'], device)
                     else:
                         row['peak_allocated_per_gpu'] = full.peaks(hardware)
-                # Stage the scheduled snapshot before validation changes the cursor.
-                # Validation, pause, finalization and publication all require durability.
+                # Keep a pre-validation recovery point in case evaluation is
+                # interrupted. Refresh it after successful validation below when
+                # this step is scheduled for saving or promotes a new best.
                 with update_stream.span('checkpoint'):
                     checkpoint_elapsed = save_for_attempt(True)
                 if auto_eval_every:
@@ -1339,6 +1351,7 @@ def train(args, stack):
                 best_decision = None
                 best_elapsed = 0.
                 if validation_engine is not None:
+                    previous_best_step = validation_engine.best_step
                     best_elapsed, best_deferred, best_decision = save_engine_best(
                         periodic_result, phase='train')
                     if best_decision is not None:
@@ -1355,6 +1368,17 @@ def train(args, stack):
                         best_elapsed = save_best_checkpoint(step, periodic_loss, score, phase='train')
                 if validation_engine is not None:
                     row['best_checkpoint_deferred'] = best_deferred
+                    # Persist both scheduler/history and promoted best before
+                    # the next optimizer update. Even an unscheduled Full
+                    # improvement needs a matching ordinary checkpoint.
+                    if validation_dirty and (step % args.save_every == 0
+                                             or validation_engine.best_step != previous_best_step):
+                        error = None
+                        try:
+                            checkpoint_elapsed += save_checkpoint(out / 'checkpoint.pt')
+                        except Exception as failure:
+                            error = failure
+                        _synchronize_rank_error(group, device, error)
                 if profiler:
                     update_stream.finish(profiler, n, rank_metrics)
                 row['checkpoint_seconds'] = checkpoint_elapsed + best_elapsed

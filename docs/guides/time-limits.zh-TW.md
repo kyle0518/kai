@@ -11,7 +11,7 @@ hf auth login
 export HF_CHECKPOINT_REPO=YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO
 ```
 
-CPT、SFT、RL 或 QAT 正常完成後，會上傳最後一份本機 `checkpoint.pt`。遠端路徑為 `kai-checkpoints/<stage>/latest/<stage>-checkpoint.pt`；每次只更新該階段的最新版本，收據的 commit 仍可取回舊版。本機檔名不變。可用 `--hf-repo OWNER/PRIVATE_MODEL_REPO` 指定目的地，也可加 `--no-hf-upload` 讓單次訓練略過環境變數所指定的 repo。僅登入不會啟用備份。KAI 在訓練前和上傳前都會確認目的地是已存在的私人模型 repo，且只傳 checkpoint，不傳語料或整個 run 目錄。定期 checkpoint 留在本機。
+CPT、SFT、RL 或 QAT 正常完成後，會將最後一份本機 `checkpoint.pt` 以單一原子 commit 發布至 Hub。遠端路徑為 `kai-checkpoints/<stage>/latest/<stage>-checkpoint.pt`，並附上記錄 SHA-256 與檔案大小的 `checkpoint.backup.json`。若 checkpoint 記有最佳模型，同一 commit 也包含相符且已核對的 `checkpoint.best.pt` 與 `checkpoint.best.json`；下一份無最佳模型的備份會移除最新目錄中先前的最佳檔案。收據保存 commit 和檔案路徑，仍可取回舊版。本機檔名不變。可用 `--hf-repo OWNER/PRIVATE_MODEL_REPO` 指定目的地，也可加 `--no-hf-upload` 讓單次訓練略過環境變數所指定的 repo。僅登入不會啟用備份。KAI 在訓練前和上傳前都會確認目的地是已存在的私人模型 repo，且只傳 checkpoint 及其必要旁檔，不傳語料或整個 run 目錄。定期 checkpoint 留在本機。
 
 ## 限定單次訓練時間
 
@@ -24,9 +24,9 @@ CPT、SFT、RL 或 QAT 正常完成後，會上傳最後一份本機 `checkpoint
 
 範例使用上一節的 repo；環境變數未設定時，改傳 `--hf-repo`。計時從啟動訓練指令開始，不是從第一次權重更新開始。另開指令完成的事前安裝不算在這個時限內，`--nproc` 則會將原始啟動時間傳給各訓練程序。支援 `7200`、`90s`、`20m`、`4h`、`1:30:00` 等格式；預設預留總時限 20% 或 15 分鐘，取較短者。
 
-接近預留時間時，KAI 不再開始新的工作，以原子方式儲存可續跑的 `checkpoint.pt`，再上傳一次。限時暫停不等於該階段完成；若提前正常跑完，則上傳最後的 checkpoint。DDP 只有 rank 0 儲存與上傳；FSDP2 則由所有 rank 一起匯集分片狀態，並等到 rank 0 完成寫入與上傳，再接收同步的上傳結果。若 checkpoint 集體通訊失敗，KAI 會關閉分散式程序群組，讓其他 rank 一起失敗而不是卡住。每個 rank 會在輸出目錄寫下 `pause-failure-<start>-<step>-rank-<rank>.json`，讓所有 rank 都能同時報告原始例外與本機的集體通訊錯誤。限時暫停看 `pause.json`，正常完成看 `backup.json`。KAI 只有在核對遠端 commit、檔案路徑和大小後，才會寫入 `remote` 欄位。
+接近預留時間時，KAI 不再開始新的工作，以原子方式儲存可續跑的 `checkpoint.pt`，再將該 checkpoint 世代一併發布。限時暫停不等於該階段完成；若提前正常跑完，則上傳最後的 checkpoint。DDP 只有 rank 0 儲存與上傳；FSDP2 則由所有 rank 一起匯集分片狀態，並等到 rank 0 完成寫入與上傳，再接收同步的上傳結果。若 checkpoint 集體通訊失敗，KAI 會關閉分散式程序群組，讓其他 rank 一起失敗而不是卡住。每個 rank 會在輸出目錄寫下 `pause-failure-<start>-<step>-rank-<rank>.json`，讓所有 rank 都能同時報告原始例外與本機的集體通訊錯誤。限時暫停看 `pause.json`，正常完成看 `backup.json`。KAI 只有在核對遠端 commit、所有檔案路徑與大小（及 Hub 有提供時的校驗碼）後，才會寫入 `remote` 欄位。
 
-正在運算的步驟、啟動或下載模型、以及很慢的磁碟作業，都不能安全強制中斷。KAI 在更新步驟之間（也在驗證批次或 RL 抽樣之間）檢查時限，並參考先前步驟的時間，避免太晚開始。如果第一次更新或上傳本身就比預留時間長，無法保證準時終了。建議先快取模型並實測上傳速率；以持續 100 Mbit/s 上傳 7 GiB，光傳輸約需十分鐘，還沒算存檔與驗證。
+正在運算的步驟、啟動或下載模型、以及很慢的磁碟作業，都不能安全強制中斷。KAI 在更新步驟之間（也在驗證批次或 RL 抽樣之間）檢查時限，並參考先前步驟的時間，避免太晚開始。如果第一次更新或上傳本身就比預留時間長，無法保證準時終了。建議先快取模型並實測上傳速率；以持續 100 Mbit/s 上傳 7 GiB，光傳輸約需十分鐘，還沒算存檔與驗證。有最佳 checkpoint 時，上傳量可能約加倍，使用 `--save-best` 時請多預留時間與下載快取的磁碟空間。
 
 選用的週期性驗證與最佳 checkpoint 寫入也會在所有 DDP／FSDP2 rank 一致檢查時間預算。若實測估計放不進去，KAI 會標成 `periodic_deferred` 或 `best_checkpoint_deferred` 並繼續訓練；只是估計放不進去，不會單獨造成暫停。在還沒有 checkpoint 寫入時間樣本前，選用的最佳 checkpoint 會先延後，不冒險猜測。一般與終端 checkpoint 儲存流程不變。最終驗證不屬於訓練時間預算的強制檢查範圍，但選用的最終最佳 checkpoint 寫入仍可延後。
 
@@ -38,7 +38,7 @@ CPT、SFT、RL 或 QAT 正常完成後，會上傳最後一份本機 `checkpoint
 ./kai upload-checkpoint --checkpoint runs/cpt-01/checkpoint.pt --hf-repo YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO
 ```
 
-重試時會從 checkpoint 旁的 `run.json` 判斷原始階段。如果移動了 checkpoint 卻沒有一起移動該檔案，請依原始階段加上 `--stage cpt`、`--stage sft`、`--stage rl` 或 `--stage qat`。既有備份會留在紀錄所指的路徑。
+重試時會從 checkpoint 旁的 `run.json` 判斷原始階段。如果移動了 checkpoint 卻沒有一起移動該檔案，請依原始階段加上 `--stage cpt`、`--stage sft`、`--stage rl` 或 `--stage qat`。移動或重試備份時，請將普通 checkpoint 所引用的最佳 checkpoint 和旁檔一起保留；缺檔或不相符時 KAI 會拒絕發布。
 
 開新的訓練時段時，先登入，沿用相同的 KAI Git 版本、切分好的資料及相容的裝置設定，並換新輸出目錄：
 
@@ -48,6 +48,6 @@ hf auth login
   --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
 ```
 
-`--resume` 的 repo 預設也是這次的備份目的地，不需重填 `--hf-repo`。它會先鎖定該 repo 的最新 commit，再抓對應訓練階段的檔案，讀出底模、架構、優化器與目前步數。`--max-steps` 是累計上限；原本的階段有父模型時，仍要提供相同的 `--init-full`。請選擇相容的裝置與 DDP／FSDP2 設定，並重填未記錄的自訂參數；設定不同時，KAI 會拒絕精確續訓。若本次有時限，再傳 `--time-limit`。不想更新 HF 可加 `--no-hf-upload`。
+`--resume` 的 repo 預設也是這次的備份目的地，不需重填 `--hf-repo`。它會先鎖定該 repo 的最新 commit，再從同一 commit 下載該階段的整組備份、核對 SHA-256 後讀出底模、架構、優化器與目前步數。`--max-steps` 是累計上限；原本的階段有父模型時，仍要提供相同的 `--init-full`。請選擇相容的裝置與 DDP／FSDP2 設定，並重填未記錄的自訂參數；設定不同時，KAI 會拒絕精確續訓。若本次有時限，再傳 `--time-limit`。不想更新 HF 可加 `--no-hf-upload`。
 
-要回到更早的備份，依收據的 `remote.repo`、`remote.path` 和 `remote.revision` 執行 `hf download OWNER/REPO CHECKPOINT_PATH --revision COMMIT --local-dir restored`，再用 `--resume LOCAL_CHECKPOINT`。請使用產生該 checkpoint 的程式版本。新版入口不會自動搜尋舊備份目錄。只使用信任的私人 repo；不會上傳語料或 Git 程式碼。
+要手動取回更早的備份，依收據的 `remote.repo`、`remote.revision`、`remote.files` 中每個路徑與 `remote.manifest` 執行 `hf download OWNER/REPO CHECKPOINT_PATH [BEST_PATH SIDECAR_PATH] MANIFEST_PATH --revision COMMIT --local-dir restored`；請以紀錄中的路徑取代預留文字，只有未包含最佳模型時才省略該兩個參數。保留同目錄的所有檔案，再以 `--resume LOCAL_CHECKPOINT` 指向普通 checkpoint。手動下載不經 KAI 的 Hub 世代驗證。舊版沒有 manifest 的備份若不需要驗證引擎的最佳模型狀態，仍可依檔案大小核對後續跑；若記有最佳模型，必須從原本本機 checkpoint 和相符最佳檔案重新備份，KAI 不會拿其他世代的最佳檔案替代。請使用產生該 checkpoint 的程式版本。新版入口不會自動搜尋舊備份目錄。只使用信任的私人 repo；不會上傳語料或 Git 程式碼。

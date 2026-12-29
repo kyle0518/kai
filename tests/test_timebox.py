@@ -17,17 +17,13 @@ from training import cli, hub_resume, timebox, train
 from .process_utils import run_command
 
 
-class Hub:
-    def __init__(self):
-        self.calls = []
-        self.source = None
-    def upload_file(self, **kwargs):
-        self.calls.append(kwargs)
-        self.source = Path(kwargs['path_or_fileobj'])
-        return SimpleNamespace(oid='fake-commit')
-    def get_paths_info(self, repo, paths, *, revision, repo_type):
-        assert revision == 'fake-commit' and repo_type == 'model'
-        return [SimpleNamespace(path=paths[0], size=self.source.stat().st_size)]
+from .fake_hub import Hub
+
+
+def fixture_checkpoint(path, stage):
+    import torch
+    torch.save(dict(signature=dict(stage=stage, method='full'), step=1, extra={}), path)
+    return path.read_bytes()
 
 
 class FinalizationModeTests(unittest.TestCase):
@@ -128,7 +124,7 @@ class BudgetTests(unittest.TestCase):
             with patch('huggingface_hub.HfApi') as api, self.assertRaisesRegex(ValueError,'PRIVATE'):
                 api.return_value.repo_info.return_value.private = False
                 timebox.upload(f, 'example/private', 'test/checkpoint.pt')
-            api.return_value.upload_file.assert_not_called()
+            api.return_value.create_commit.assert_not_called()
 
     def test_checkpoint_environment_name_and_precedence(self):
         from argparse import ArgumentParser
@@ -153,15 +149,15 @@ class BudgetTests(unittest.TestCase):
             root = Path(td)
             (root / 'run.json').write_text(json.dumps({'signature': {'stage': 'cpt'}}), encoding='utf-8')
             checkpoint = root / 'checkpoint.pt'
-            checkpoint.write_bytes(b'already-saved-checkpoint')
+            original = fixture_checkpoint(checkpoint, 'cpt')
             hub = Hub()
             budget = timebox.Budget(timebox.monotonic(), 120, 20, 'org/private')
-            with patch.object(timebox, 'private_api', return_value=hub):
+            with patch.object(timebox, 'private_api', side_effect=hub.private_api):
                 result = budget.pause(
                     root, 0, 2, lambda path: self.fail('already-saved checkpoint was rewritten'),
                     stage='cpt', already_saved=True)
             self.assertEqual((result['status'], result['step']), ('paused_uploaded', 2))
-            self.assertEqual(checkpoint.read_bytes(), b'already-saved-checkpoint')
+            self.assertEqual(checkpoint.read_bytes(), original)
             self.assertEqual(len(hub.calls), 1)
             self.assertEqual(hub.source, checkpoint)
 
@@ -176,11 +172,12 @@ class BudgetTests(unittest.TestCase):
             self.assertEqual((receipt['status'], receipt['stage']), ('upload_unverified', 'cpt'))
             self.assert_stage_path(receipt['remote_path'], 'cpt')
             hub=Hub()
-            with patch.object(timebox,'private_api',return_value=hub):
+            with patch.object(timebox,'private_api',side_effect=hub.private_api):
+                fixture_checkpoint(root/'checkpoint.pt', 'cpt')
                 cli.main(['upload-checkpoint','--checkpoint',str(root/'checkpoint.pt'),'--hf-repo','org/private','--stage','cpt'])
             self.assertEqual(len(hub.calls),1)
             receipt = json.loads((root/'checkpoint-upload.json').read_text())
-            self.assertEqual((receipt['revision'],receipt['stage']),('fake-commit','cpt'))
+            self.assertEqual((receipt['revision'],receipt['stage']),(hub.calls[0]['revision'],'cpt'))
             self.assert_stage_path(receipt['path'],'cpt')
 
     def test_completion_failure_keeps_summary_and_checkpoint(self):
@@ -205,16 +202,16 @@ class BudgetTests(unittest.TestCase):
             root = Path(td)
             hub = Hub()
             stack.enter_context(redirect_stdout(io.StringIO()))
-            stack.enter_context(patch.object(timebox,'private_api',return_value=hub))
+            stack.enter_context(patch.object(timebox,'private_api',side_effect=hub.private_api))
             for i, stage in enumerate(('cpt','sft','rl','qat','cpt')):
                 run = root/f'run-{i}'
                 run.mkdir()
-                (run/'checkpoint.pt').write_bytes(b'local checkpoint')
+                original = fixture_checkpoint(run/'checkpoint.pt', stage)
                 timebox.complete(run, 'org/private', 1, stage=stage)
                 receipt = json.loads((run/'backup.json').read_text())
                 self.assertEqual(receipt['stage'], stage)
                 self.assert_stage_path(receipt['remote']['path'], stage)
-                self.assertEqual((run/'checkpoint.pt').read_bytes(), b'local checkpoint')
+                self.assertEqual((run/'checkpoint.pt').read_bytes(), original)
             paths = [call['path_in_repo'] for call in hub.calls]
             self.assertEqual(len(paths),5)
             self.assertEqual(len(set(paths)),4)
@@ -223,13 +220,13 @@ class BudgetTests(unittest.TestCase):
     def test_retry_infers_stage_refuses_conflicts_and_requires_stage_when_detached(self):
         with TemporaryDirectory() as td, ExitStack() as stack:
             root = Path(td)
-            (root/'checkpoint.pt').write_bytes(b'checkpoint')
+            fixture_checkpoint(root/'checkpoint.pt', 'qat')
             command = ['upload-checkpoint','--checkpoint',str(root/'checkpoint.pt'),
                        '--hf-repo','org/private']
             hub = Hub()
             stack.enter_context(redirect_stdout(io.StringIO()))
             stack.enter_context(redirect_stderr(io.StringIO()))
-            stack.enter_context(patch.object(timebox,'private_api',return_value=hub))
+            stack.enter_context(patch.object(timebox,'private_api',side_effect=hub.private_api))
             with self.assertRaises(SystemExit):
                 cli.main(command)
             (root/'run.json').write_text(json.dumps({'signature':{'stage':'qat'}}), encoding='utf-8')
@@ -261,11 +258,11 @@ class BudgetTests(unittest.TestCase):
     def test_repo_fetch_is_pinned_to_the_stage_backup(self):
         with TemporaryDirectory() as td:
             local = Path(td) / 'checkpoint.pt'
-            local.write_bytes(b'checkpoint')
+            fixture_checkpoint(local, 'sft')
             revision = 'a' * 40
             api = unittest.mock.Mock()
             latest = timebox.remote_path('sft')
-            api.get_paths_info.return_value = [SimpleNamespace(path=latest, size=10)]
+            api.get_paths_info.return_value = [SimpleNamespace(path=latest, size=local.stat().st_size)]
             with (patch.object(timebox, 'private_api', return_value=(api, SimpleNamespace(sha=revision))),
                   patch('huggingface_hub.hf_hub_download', return_value=str(local)) as download,
                   redirect_stdout(io.StringIO())):
@@ -304,7 +301,7 @@ class BudgetTests(unittest.TestCase):
             base = ['train', 'sft', '--device', 'cpu', '--model', str(root/'tiny'),
                     '--data', str(root/'split'), '--gradient-accumulation', '1', '--max-steps', '1']
             hub = Hub()
-            api = stack.enter_context(patch.object(timebox, 'private_api', return_value=hub))
+            api = stack.enter_context(patch.object(timebox, 'private_api', side_effect=hub.private_api))
             cli.main([*base, '--output', str(root/'local')])
             self.assertFalse((root/'local/backup.json').exists())
             api.assert_not_called()
@@ -327,7 +324,7 @@ class BudgetTests(unittest.TestCase):
                 receipt = json.loads((run/'backup.json').read_text())
                 self.assertEqual((receipt['status'],receipt['step'],receipt['stage']), ('completed_uploaded',1,'sft'))
                 self.assert_stage_path(receipt['remote']['path'], 'sft')
-                self.assertEqual((receipt['remote']['repo'],receipt['remote']['revision']), (repo,'fake-commit'))
+                self.assertEqual((receipt['remote']['repo'],receipt['remote']['revision']), (repo, hub.heads[repo]))
                 self.assertEqual(receipt['remote']['bytes'], (run/'checkpoint.pt').stat().st_size)
                 checkpoint = torch.load(run/'checkpoint.pt', weights_only=True, map_location='cpu')
                 self.assertEqual(checkpoint['step'],1)
@@ -352,7 +349,7 @@ class BudgetTests(unittest.TestCase):
             update=train.update
             def after_update(*args,**kwargs):
                 result=update(*args,**kwargs);now[0]=1093.;return result
-            st.enter_context(patch.object(timebox,'private_api',return_value=hub))
+            st.enter_context(patch.object(timebox,'private_api',side_effect=hub.private_api))
             st.enter_context(patch.object(timebox,'monotonic',side_effect=lambda:now[0]))
             with patch.object(train,'update',side_effect=after_update):
                 cli.main([*base,'--output',str(stopped),'--time-limit','100s','--upload-buffer','10s',
@@ -410,7 +407,7 @@ class BudgetTests(unittest.TestCase):
                       '--init-full',str(root/'teacher'),'--hf-repo','org/private','--max-new-tokens','6',
                       '--group-size','64','--max-steps','1']
             hub = Hub()
-            stack.enter_context(patch.object(timebox,'private_api',return_value=hub))
+            stack.enter_context(patch.object(timebox,'private_api',side_effect=hub.private_api))
             cli.main([*common,'--output',str(root/'rl')])
             self.assertEqual(len(hub.calls),1)
             receipt = json.loads((root/'rl/backup.json').read_text())
@@ -443,7 +440,7 @@ class BudgetTests(unittest.TestCase):
                     '--data', str(root / 'split'), '--gradient-accumulation', '1']
             hub = Hub()
             now = [1000.]
-            stack.enter_context(patch.object(timebox, 'private_api', return_value=hub))
+            stack.enter_context(patch.object(timebox, 'private_api', side_effect=hub.private_api))
             stack.enter_context(patch.object(timebox, 'monotonic', side_effect=lambda: now[0]))
             real_update = train.update
 
@@ -657,7 +654,7 @@ class BudgetTests(unittest.TestCase):
 
             hub = Hub()
             now = [1000.]
-            stack.enter_context(patch.object(timebox, 'private_api', return_value=hub))
+            stack.enter_context(patch.object(timebox, 'private_api', side_effect=hub.private_api))
             stack.enter_context(patch.object(timebox, 'monotonic', side_effect=lambda: now[0]))
             real_policy = rl.policy_step
             def expire_after_policy(*args, **kwargs):
@@ -817,15 +814,14 @@ class BudgetTests(unittest.TestCase):
                 now = [1000.]
                 b.monotonic = lambda: now[0]
                 os.environ[b.ORIGIN] = '1000'
-                class Hub:
-                    def upload_file(self, **kw):
+                from tests.fake_hub import Hub
+                class RankHub(Hub):
+                    def create_commit(self, **kwargs):
                         assert os.environ['RANK'] == '0'
-                        self.checkpoint = Path(kw['path_or_fileobj'])
-                        self.checkpoint.with_name('unique-upload').open('x').close()
-                        return SimpleNamespace(oid='test')
-                    def get_paths_info(self, repo, paths, **kw):
-                        return [SimpleNamespace(path=paths[0],size=self.checkpoint.stat().st_size)]
-                b.private_api = lambda repo: Hub()
+                        result = super().create_commit(**kwargs)
+                        self.source.with_name('unique-upload').open('x').close()
+                        return result
+                b.private_api = RankHub().private_api
                 update = train.update
                 def clocked(*args, **kwargs):
                     result = update(*args, **kwargs)

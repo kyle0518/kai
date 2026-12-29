@@ -68,6 +68,7 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual([c['status'] for c in report['checks']], ['passed', 'skipped'] * 2)
         self.assertIn('not installed', self.terminal.getvalue())
         self.assertIn('2 passed | 0 failed | 2 skipped', self.terminal.getvalue())
+        self.assertIn('PARTIAL: skipped checks were not verified', self.terminal.getvalue())
 
     def test_default_order_and_budget_preserve_partial_results(self):
         def timeout(command, *, deadline):
@@ -81,6 +82,19 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(report['status'], 'failed')
         self.assertEqual(report['error']['type'], 'TimeoutError')
         self.assertIn('during next', self.terminal.getvalue())
+
+    def test_cleanup_failure_preserves_completed_hardware_checks(self):
+        def cleanup_failure(command, *, deadline):
+            Path(command[4]).write_text(json.dumps(dict(active='gdn', complete=False,
+                                                       checks=[dict(name='transfer', status='passed')])))
+            raise RuntimeError('Trial cleanup did not finish within 5s')
+
+        report = self.invoke(['transfer', 'gdn'], cleanup_failure, fails=True)
+        self.assertEqual(report['status'], 'failed')
+        self.assertFalse(report['complete'])
+        self.assertEqual(report['active'], 'gdn')
+        self.assertEqual(report['checks'][0], dict(name='transfer', status='passed'))
+        self.assertIn('cleanup did not finish', report['error']['message'])
 
     def test_failed_subtests_and_empty_evidence_cannot_pass(self):
         class Fixture(unittest.TestCase):

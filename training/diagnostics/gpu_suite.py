@@ -30,10 +30,14 @@ def execute(args, report):
         # The worker publishes after every case. A timeout must retain completed
         # checks and must never turn a half-finished suite into a pass.
         path = Path(directory) / 'progress.json'
-        status = process.run_live([sys.executable, '-u', '-m', 'tests.gpu', str(path), *groups], deadline=deadline)
-        if path.is_file():
-            progress = json.loads(path.read_text(encoding='utf-8'))
-            report.update(progress)
+        try:
+            status = process.run_live([sys.executable, '-u', '-m', 'tests.gpu', str(path), *groups], deadline=deadline)
+        finally:
+            # Cleanup can itself raise after several successful checks. Read the
+            # atomic progress snapshot even then, before the directory is removed.
+            if path.is_file():
+                progress = json.loads(path.read_text(encoding='utf-8'))
+                report.update(progress)
     active = report.get('active') or 'worker startup'
     if status == 124:
         print(f"GPU tests | {len(report['checks'])} completed | timeout during {active}", flush=True)
@@ -47,6 +51,8 @@ def execute(args, report):
     print(f'GPU tests | {passed} passed | {failed} failed | {skipped} skipped', flush=True)
     if failed or not passed:
         raise RuntimeError('Hardware regressions failed.' if failed else 'No hardware check completed.')
+    if skipped:
+        print('GPU tests | PARTIAL: skipped checks were not verified on this host.', flush=True)
     return 'partial' if skipped else 'passed'
 
 

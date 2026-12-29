@@ -251,12 +251,26 @@ class DualLoopTests(unittest.TestCase):
 
         out = self.root / 'bench-train-combined.json'
         result = self.invoke('bench-train', '--model', source, '--device', 'cpu', '--cpu-threads', '1',
-                             '--loop', '--ple', '--esc', '--gated-residual', '--s0', '--mtp', '--max-length', '12',
-                             '--loop-lora', '--loop-lora-rank', '16',
+                             '--kai', '--lastkv-chunk-size', '4', '--max-length', '12',
+                             '--loop-lora-rank', '16',
                              '--gradient-accumulation', '2', '--warmup', '1', '--repeats', '2', '--json', out)
         report = json.loads(out.read_text())
         base, candidate = report['baseline'], report['candidate']
         self.assertEqual(base['architecture'], 'dense')
+        self.assertEqual(report['comparison_scope'], 'architecture-cost-only')
+        self.assertTrue(report['same_placement'])
+        self.assertTrue(report['same_gdn_backend'])
+        self.assertTrue(report['same_execution_settings'])
+        self.assertEqual(base['linear_ce'], dict(backend='chunked', chunk_size=128))
+        self.assertEqual(base['linear_ce'], candidate['linear_ce'])
+        self.assertIsNone(report['peak_vram_saving_percent'])
+        self.assertIsNone(base['lastkv_chunk_size'])
+        self.assertEqual(candidate['lastkv_chunk_size'], 4)
+        self.assertEqual(candidate['hardware']['lastkv_chunk_size'], 4)
+        self.assertGreater(candidate['hardware']['lastkv_gate_parameters'], 0)
+        self.assertFalse(base['block_attnres'])
+        self.assertTrue(candidate['block_attnres'])
+        self.assertEqual(candidate['supervised_tokens_per_update'], base['supervised_tokens_per_update'])
         self.assertFalse(base['gated_residual'])
         self.assertFalse(base['esc'])
         self.assertTrue(candidate['esc'])
@@ -285,8 +299,26 @@ class DualLoopTests(unittest.TestCase):
         self.assertGreater(candidate['losses'][0], base['losses'][0])
         expected = candidate['effective_tokens_per_second'] / base['effective_tokens_per_second'] - 1
         self.assertAlmostEqual(report['effective_tps_delta_percent'], 100 * expected)
+        self.assertIn('Architecture comparison | cost only', result.stdout)
         self.assertIn('Step time change:', result.stdout)
         self.assertIn('effective TPS change:', result.stdout)
+
+        # A full-model one-feature ablation keeps PLE, MTP and the LastKV
+        # geometry on the baseline, rather than silently disabling all three.
+        flags = ['--baseline-loop', '--baseline-loop-lora', '--baseline-loop-lora-rank', '16',
+                 '--baseline-s0', '--baseline-block-attnres', '--baseline-esc',
+                 '--baseline-ple', '--baseline-mtp', '--baseline-lastkv-chunk-size', '4']
+        marginal = self.root / 'bench-train-residual.json'
+        self.invoke('bench-train', '--model', source, '--device', 'cpu', '--cpu-threads', '1',
+                    '--kai', '--lastkv-chunk-size', '4', '--max-length', '12', '--loop-lora-rank', '16',
+                    '--gradient-accumulation', '1', '--warmup', '1', '--repeats', '1', '--json', marginal, *flags)
+        pair = json.loads(marginal.read_text())
+        base, candidate = pair['baseline'], pair['candidate']
+        for key in ('architecture', 'loop_layers', 'loop_lora_rank', 'esc', 's0', 'block_attnres',
+                    'loop_lora', 'ple', 'mtp', 'lastkv_chunk_size', 'supervised_tokens_per_update'):
+            self.assertEqual(base[key], candidate[key], key)
+        self.assertFalse(base['gated_residual'])
+        self.assertTrue(candidate['gated_residual'])
 
     def test_public_benchmarks_pin_latest_for_an_unpinned_hub_model(self):
         from huggingface_hub import HfApi

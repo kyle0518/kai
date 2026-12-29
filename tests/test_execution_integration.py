@@ -126,6 +126,9 @@ def test_packed_checkpoint_source_changes_are_atomic():
         if name in c.CPT_EXECUTION:
             assert expected == c.CPT_EXECUTION[name][0]
             expected = c.CPT_EXECUTION[name][1]
+        if name in c.CHECKPOINT_CONSISTENCY:
+            assert expected == c.CHECKPOINT_CONSISTENCY[name][0]
+            expected = c.CHECKPOINT_CONSISTENCY[name][1]
         assert file_hash(path) == expected
 
 

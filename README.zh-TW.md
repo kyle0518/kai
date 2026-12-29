@@ -83,6 +83,14 @@ source .venv/bin/activate
 
 這個指令除了環境預檢，還會在每張可見 GPU 上用本機構建的小型 Qwen3.5 執行 forward／backward／optimizer update，以及 checkpoint 儲存／載入／resume 一致性檢查。不會下載模型權重、讀取資料集、使用 API key 或存取網路。加 `--check-ce` 可一併檢查 CE backend；只做基本 update 可用 `--gpu-smoke tiny`。失敗時會以非零狀態結束，並把包含失敗項目的 JSON 報告以原子方式寫入指定檔案。
 
+到目標 GPU 主機後，可另外執行獨立硬體回歸，不必跑正式訓練：
+
+```bash
+./kai doctor --gpu-tests --budget-seconds 300 --json gpu-tests.json
+```
+
+使用小型本機測試模型及合成資料，不下載模型權重或資料集。可以只選需要的群組（例如 `--gpu-tests transfer ce parallel`），GDN 首次編譯時間不足時可增加預算。`partial` 表示有測試被跳過，**不代表所有 GPU 測試通過**；失敗、逾時或完全沒有通過的測試會回傳非零。若要比較 CPT 執行優化的 loss、梯度、顯存峰值與吞吐量，使用 `./kai verify cpt --checks ce transfer packing --json verify.json`，詳見[限時消融指南](docs/guides/verify.zh-TW.md)。
+
 本機也可以用 CPU 驗證這個工具本身：
 
 ```bash
@@ -483,10 +491,12 @@ Loop 預設使用 8 層中央核心，並依模型 config 自動調整位置。`
 **量測訓練成本：**
 
 ```bash
-./kai bench-train --model Qwen/Qwen3.5-2B --device cuda \
-  --loop --ple --gated-residual --mtp \
-  --max-length 128 --gradient-accumulation 2 --warmup 1 --repeats 3
+./kai bench-train --model Qwen/Qwen3.5-0.8B --device cuda --kai \
+  --max-length 1024 --optimizer mix --mixed-precision auto --gdn-kernels off \
+  --gradient-accumulation 2 --warmup 1 --repeats 3 --json architecture.json
 ```
+
+這會用相同版本的權重及合成訓練樣本比較 Dense 與完整 KAI。執行優化另用 `./kai verify cpt --kai`。兩者都不能判定模型品質，詳見[架構與執行對照](docs/reference/cli-reference.zh-TW.md#verify)。
 
 在兩張 GPU 上比較完整投影與不同的 [CE 分塊大小](docs/reference/cli-reference.zh-TW.md#詞表投影與交叉熵)。
 

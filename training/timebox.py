@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 import os
@@ -101,15 +102,62 @@ def atomic_json(path, obj, *, allow_nan=True):
 
 
 def upload(checkpoint, repo, path_in_repo):
-    if checkpoint.is_symlink() or not checkpoint.is_file() or checkpoint.name != 'checkpoint.pt':
+    from . import hub_generation as gen
+    from huggingface_hub import CommitOperationAdd, CommitOperationDelete
+
+    if checkpoint.is_symlink() or not checkpoint.is_file() or checkpoint.name != gen.PRIMARY:
         raise ValueError('Select a local KAI checkpoint.pt, not a directory or symlink')
-    api = private_api(repo)  # Recheck access/visibility at delivery, not only at startup.
-    commit = api.upload_file(path_or_fileobj=checkpoint, path_in_repo=path_in_repo, repo_id=repo,
-                             repo_type='model', commit_message='Save resumable KAI training checkpoint')
-    files = api.get_paths_info(repo, [path_in_repo], revision=commit.oid, repo_type='model')
-    if len(files) != 1 or files[0].path != path_in_repo or files[0].size != checkpoint.stat().st_size:
-        raise RuntimeError('Hub did not verify the committed checkpoint path and file size')
-    return {'repo': repo, 'path': path_in_repo, 'revision': commit.oid, 'bytes': files[0].size}
+    api, info = private_api(repo, with_info=True)  # Recheck visibility at delivery.
+    parent = gen.pin(info.sha, repo)
+    stage = next((stage for stage in CHECKPOINT_STAGES if remote_path(stage) == path_in_repo), None)
+    if stage is None:
+        raise ValueError('Unknown stage checkpoint backup path')
+    sources, manifest = gen.prepare(checkpoint, path_in_repo, stage)
+    paths = gen.remote_files(path_in_repo)
+    operations = []
+    for name, source in sources.items():
+        operation = CommitOperationAdd(path_in_repo=paths[name], path_or_fileobj=source)
+        expected = manifest['files'].get(name)
+        if expected and (operation.upload_info.size != expected['bytes']
+                         or operation.upload_info.sha256.hex() != expected['sha256']):
+            raise RuntimeError(f'Local checkpoint changed while preparing its Hub backup: {name}')
+        operations.append(operation)
+    stale = [paths[name] for name in (gen.BEST, gen.SIDECAR) if name not in sources]
+    if stale:
+        existing = api.get_paths_info(repo, stale, revision=parent, repo_type='model')
+        operations.extend(CommitOperationDelete(path_in_repo=item.path, is_folder=False)
+                          for item in existing if item.path in stale)
+    # One commit publishes the ordinary checkpoint, its exact best pair (if
+    # referenced), and the manifest. A concurrent latest movement is a conflict,
+    # not permission to combine checkpoint files from different generations.
+    commit = api.create_commit(repo_id=repo, repo_type='model', operations=operations,
+                               parent_commit=parent,
+                               commit_message='Save resumable KAI checkpoint generation')
+    revision = gen.pin(commit.oid, repo)
+    expected = {paths[name]: (record['bytes'], record['sha256'])
+                for name, record in manifest['files'].items()}
+    manifest_bytes = sources[gen.MANIFEST]
+    expected[paths[gen.MANIFEST]] = (len(manifest_bytes), hashlib.sha256(manifest_bytes).hexdigest())
+    files = api.get_paths_info(repo, [*expected, *stale], revision=revision, repo_type='model')
+    actual = {item.path: item for item in files}
+    if set(actual) != set(expected) or any(actual[path].size != size for path, (size, _) in expected.items()):
+        raise RuntimeError('Hub did not verify all committed checkpoint generation paths and sizes')
+    for path, (_, digest) in expected.items():
+        # Large checkpoint files are LFS/Xet-backed. Compare the server's content
+        # digest when reported, in addition to the manifest's restore-time check.
+        lfs = getattr(actual[path], 'lfs', None)
+        if lfs is not None and getattr(lfs, 'sha256', None) != digest:
+            raise RuntimeError(f'Hub checkpoint checksum mismatch: {path}')
+        # The small JSON files normally use ordinary Git blobs instead of LFS.
+        source = next(sources[name] for name in sources if paths[name] == path)
+        blob_id = getattr(actual[path], 'blob_id', None)
+        if lfs is None and isinstance(source, bytes) and blob_id is not None:
+            git_digest = hashlib.sha1(f'blob {len(source)}\0'.encode() + source).hexdigest()
+            if blob_id != git_digest:
+                raise RuntimeError(f'Hub checkpoint metadata checksum mismatch: {path}')
+    return {'repo': repo, 'path': path_in_repo, 'revision': revision,
+            'bytes': expected[path_in_repo][0], 'manifest': paths[gen.MANIFEST],
+            'files': manifest['files']}
 
 
 def remote_path(stage):
