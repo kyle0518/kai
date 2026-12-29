@@ -397,15 +397,7 @@ def parse_args(argv):
     return args
 
 
-def main(argv=None):
-    args = parse_args(argv)
-    try:
-        if args.lengths:
-            from .bench_ce import sweep
-            return sweep(args)
-        report = run(args)
-    except (RuntimeError, ValueError, OSError) as error:
-        raise SystemExit(str(error)) from error
+def print_results(report):
     for label in ('baseline', 'candidate'):
         row = report[label]
         features = ''.join(f'+{name}' for name in ('loop_lora', 'ple', 'gated_residual', 's0', 'block_attnres', 'esc', 'mtp') if row.get(name)).replace('_', '-')
@@ -434,9 +426,22 @@ def main(argv=None):
         print(f"Maximum per-device peak VRAM saved: {report['peak_vram_saving_percent']:+.1f}%")
     print(f"Step time change: {report['step_time_delta_percent']:+.1f}% | "
           f"effective TPS change: {report['effective_tps_delta_percent']:+.1f}% (synthetic batches)")
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        if args.lengths:
+            from .bench_ce import sweep
+            return sweep(args)
+        report = run(args)
+    except (RuntimeError, ValueError, OSError) as error:
+        raise SystemExit(str(error)) from error
+    print_results(report)
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+    return report
 
 
 if __name__ == '__main__':

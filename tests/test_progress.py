@@ -529,5 +529,183 @@ class TrainingOutputTests(unittest.TestCase):
                 self.fail('unsupported output path was accepted')
 
 
+class ExperimentReportTests(unittest.TestCase):
+    def _view(self):
+        output = io.StringIO()
+        cleared = []
+
+        def clear(*, wait):
+            self.assertTrue(wait)
+            cleared.append(output.getvalue())
+            output.seek(0)
+            output.truncate()
+
+        return output, cleared, progress_style.NotebookView(output, str, None, clear_output=clear)
+
+    def _verify(self):
+        return dict(ok=True, focus='ce', model='fixture', elapsed_seconds=1.,
+                    runs=[dict(name='chunked', status='passed', control='standard',
+                               tokens_per_second=111., effective_tokens_per_second=222.,
+                               measured_peak_bytes=[2**30], first_loss=3., first_grad_norm=2.,
+                               comparison=dict(verdict='FASTER', speed_delta=.1, peak_saving=.2,
+                                               loss_abs=0., gradient_rel_l2=0.))])
+
+    def test_kernel_dispatch_reports_for_all_four_commands(self):
+        from training import container_runtime, plan_training, verify
+        from evaluation import training_speed
+        doc = dict(gpus=[], recommendation='single', spare_bytes=2**30, stage='cpt',
+                   recommended_usage='./kai train cpt --output fixture')
+        doctor = dict(status='partial', duration_seconds=3., options=dict(gpu_tests=['ce']),
+                      environment=dict(devices=['fixture GPU'], torch='fixture', cuda='fixture'),
+                      checks=[dict(name='one', status='passed'),
+                              dict(name='two', status='skipped', detail='kernel unavailable')])
+        arm = dict(architecture='dense', linear_ce=dict(backend='standard'), parallelism='single',
+                   median_ms=2., effective_tokens_per_second=100., supervised_tokens_per_second=99.,
+                   peak_allocated_bytes_by_device={})
+        bench = dict(model='fixture', baseline=arm, candidate=arm,
+                     comparison_scope='training-cost-only', same_placement=True, same_gdn_backend=True,
+                     same_execution_settings=True, peak_vram_saving_percent=None, step_time_delta_percent=0.,
+                     effective_tps_delta_percent=0.)
+        for command, module, name, result, expected in (
+            ('doctor', container_runtime, 'doctor', doctor, 'kernel unavailable'),
+            ('verify', verify, 'main', self._verify(), '111.0'),
+            ('plan', plan_training, 'main', doc, 'Recommended usage'),
+            ('bench-train', training_speed, 'main', bench, '99.0'),
+        ):
+            with self.subTest(command=command):
+                output, cleared, view = self._view()
+
+                def fixture(_argv):
+                    print('live stdout', flush=True)
+                    print('live stderr', file=sys.stderr, flush=True)
+                    return result
+
+                with (patch.dict(os.environ, {}, clear=True), redirect_stdout(output), redirect_stderr(output),
+                      patch.object(progress_style, 'notebook_view', return_value=view),
+                      patch.object(module, name, side_effect=fixture)):
+                    self.assertEqual(cli.main([command]), result)
+                self.assertEqual(len(cleared), 1)
+                self.assertIn('live stdout', cleared[0])
+                self.assertIn('live stderr', cleared[0])
+                self.assertNotIn('live ', output.getvalue())
+                self.assertIn('KAI | ', output.getvalue())
+                self.assertIn(expected, output.getvalue())
+
+    def test_verify_report_preserves_scoped_coverage_and_drift(self):
+        from training.experiment_report import render
+        doc = self._verify()
+        doc['coverage'] = dict(status='scoped_complete', matched=1, drift_measured=1,
+                               unavailable=1, deferred=1, pending=0, complete=True,
+                               all_requested_tested=False, scope='fixture scope')
+        doc['runs'].append(dict(name='float8', status='passed', control='standard',
+                                cost_comparison=dict(verdict='FASTER', speed_delta=.1,
+                                                     gradient_rel_l2=.1, loss_abs=.2)))
+        doc['checks'] = [dict(name='native', status='unavailable', reason='missing wheel'),
+                         dict(name='mp', status='deferred', reason='different layout',
+                              retry='./kai verify cpt --focus mp')]
+        text = render('verify', [], doc)
+        for expected in ('SCOPED COMPLETE', 'Drift measured: 1', 'Deferred: 1',
+                         'All requested tested: False', 'FP8 drift, not parity',
+                         'missing wheel', './kai verify cpt --focus mp'):
+            self.assertIn(expected, text)
+
+    def test_notebook_subprocess_waits_for_success_before_replacement(self):
+        from subprocess import CalledProcessError
+        fixture = """
+import sys
+from unittest.mock import patch
+from training import cli, verify
+def run(_argv):
+    print('child live stdout', flush=True)
+    print('child live stderr', file=sys.stderr, flush=True)
+    return %r
+with patch.object(verify, 'main', side_effect=run):
+    cli.main(['verify', 'cpt'])
+print('child cleanup', flush=True)
+sys.exit(int(sys.argv[1]))
+""" % self._verify()
+        for code in (0, 1):
+            with self.subTest(code=code):
+                output, cleared, view = self._view()
+                with (patch.dict(os.environ, {}, clear=True),
+                      patch.object(progress_style, 'notebook_view', return_value=view)):
+                    argv = [sys.executable, '-c', fixture, str(code)]
+                    if code:
+                        with self.assertRaises(CalledProcessError) as error:
+                            progress_style.run_in_notebook(argv)
+                        self.assertEqual(error.exception.returncode, 1)
+                    else:
+                        progress_style.run_in_notebook(argv)
+                if code:
+                    self.assertFalse(cleared)
+                    self.assertIn('child live stderr', output.getvalue())
+                    self.assertIn('diagnostic logs retained', output.getvalue())
+                else:
+                    self.assertEqual(len(cleared), 1)
+                    self.assertIn('child cleanup', cleared[0])
+                    self.assertIn('child live stdout', cleared[0])
+                    self.assertIn('child live stderr', cleared[0])
+                    self.assertNotIn('child ', output.getvalue())
+                    self.assertIn('Verification report', output.getvalue())
+                self.assertNotIn(NOTEBOOK_PREFIX, output.getvalue())
+
+    def test_plain_pipe_and_plan_json_and_no_recommendation_are_not_cleared(self):
+        from training import experiment_report
+        doc = dict(gpus=[], recommendation='single', spare_bytes=2**30, stage='cpt',
+                   recommended_usage='./kai train cpt --output fixture')
+        for flags, result, actual_kernel in (
+            ([], doc, False), (['--json'], doc, True),
+            ([], dict(gpus=[], recommendation=None, reason='no fitting layout'), True),
+        ):
+            with self.subTest(flags=flags, actual_kernel=actual_kernel):
+                output, cleared, view = self._view()
+
+                def run(_args):
+                    print('raw output', flush=True)
+                    return result
+
+                with (patch.dict(os.environ, {'TERM': 'xterm'}, clear=True),
+                      patch.object(progress_style, 'notebook_view', return_value=view if actual_kernel else None),
+                      redirect_stdout(output), redirect_stderr(output)):
+                    experiment_report.run_reported('plan', flags, run)
+                self.assertFalse(cleared)
+                self.assertEqual(output.getvalue(), 'raw output\n')
+
+    def test_real_terminal_uses_one_screen_clear_not_scrollback(self):
+        from training import experiment_report
+        output = io.StringIO()
+        with (patch.dict(os.environ, {'TERM': 'xterm'}, clear=True),
+              patch.object(progress_style, 'notebook_view', return_value=None),
+              patch.object(experiment_report, 'interactive_terminal', return_value=True),
+              redirect_stdout(output), redirect_stderr(output)):
+            def verify(_args):
+                print('live result')
+                return self._verify()
+            experiment_report.run_reported('verify', [], verify)
+        text = output.getvalue()
+        self.assertEqual(text.count('\x1b[2J\x1b[H'), 1)
+        self.assertNotIn('\x1b[3J', text)
+        self.assertIn('live result', text.split('\x1b[2J\x1b[H')[0])
+        self.assertIn('Verification report', text.split('\x1b[2J\x1b[H')[1])
+
+    def test_tty_detection_rejects_notebook_and_mixed_or_redirected_streams(self):
+        from training import experiment_report
+        for env, tty_result, names, expected in (
+            ({'TERM': 'xterm'}, [True, True], ['same', 'same'], True),
+            ({'TERM': 'xterm'}, [True, True], ['one', 'two'], False),
+            ({'TERM': 'xterm'}, [True, False], [], False),
+            ({'TERM': 'dumb'}, [], [], False),
+            ({'TERM': 'xterm', 'KAGGLE_KERNEL_RUN_TYPE': 'Interactive'}, [], [], False),
+        ):
+            with self.subTest(env=env, tty=tty_result, names=names):
+                with (patch.dict(os.environ, env, clear=True),
+                      patch.object(sys, 'stdout', io.StringIO()), patch.object(sys, 'stderr', io.StringIO()),
+                      patch.object(sys.stdout, 'fileno', return_value=1),
+                      patch.object(sys.stderr, 'fileno', return_value=2),
+                      patch.object(os, 'isatty', side_effect=tty_result),
+                      patch.object(os, 'ttyname', side_effect=names)):
+                    self.assertEqual(experiment_report.interactive_terminal(), expected)
+
+
 if __name__ == '__main__':
     unittest.main()

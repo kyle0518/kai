@@ -6,6 +6,8 @@ import subprocess
 import sys
 
 NOTEBOOK_PREFIX = 'KAI_NOTEBOOK_PROGRESS_V1\t'
+SUMMARY_CHANNEL = 'final-report'
+SUMMARY_LIMIT = 1024 * 1024
 
 
 def notebook_events():
@@ -34,13 +36,44 @@ def notebook_view(stream):
         from IPython.display import Pretty, display
     except ImportError:
         return None
-    return NotebookView(stream, Pretty, display)
+    # Clearing the cell requires its live kernel, not a child process's ANSI
+    # terminal. Preserve progress rendering if clear_output isn't available.
+    try:
+        from IPython.display import clear_output
+    except ImportError:
+        clear_output = None
+    return NotebookView(stream, Pretty, display, clear_output=clear_output)
 
 
 class NotebookView:
-    def __init__(self, stream, pretty, display):
+    def __init__(self, stream, pretty, display, *, clear_output=None):
         self.stream, self.pretty, self.display = stream, pretty, display
+        self.clear_output = clear_output
         self.handles = {}
+        self.request_summary = False
+        self.summary = None
+
+    def finish_report(self, text):
+        """Replace cell output only after a completed command; otherwise retain the logs."""
+        if self.clear_output is None:
+            return
+        try:
+            self.stream.flush()
+            self.clear_output(wait=True)
+        except Exception:
+            # If the frontend rejects clearing, do not try terminal escapes.
+            print('Could not clear notebook output; diagnostics retained.', file=self.stream, flush=True)
+        self.handles.clear()
+        print(text, end='' if text.endswith('\n') else '\n', file=self.stream, flush=True)
+
+    def finish_relay(self, code):
+        if not self.request_summary:
+            return
+        if code:
+            print(f'KAI command failed (exit {code}); diagnostic logs retained above.',
+                  file=self.stream, flush=True)
+        elif self.summary is not None:
+            self.finish_report(self.summary)
 
     def update(self, channel, line):
         if self.display is not None:
@@ -67,6 +100,10 @@ class NotebookView:
             try:
                 data = json.loads(raw[len(NOTEBOOK_PREFIX):])
                 channel, line = data['channel'], data['line']
+                if (channel == SUMMARY_CHANNEL and self.request_summary and isinstance(line, str)
+                        and 0 < len(line) <= SUMMARY_LIMIT):
+                    self.summary = line
+                    return
                 if channel not in ('prepare', 'training', 'plan', 'doctor') or not isinstance(line, str) or len(line) > 4096:
                     raise ValueError('Invalid progress record')
             except (ValueError, KeyError, TypeError):
@@ -84,16 +121,25 @@ def progress_update(stream, view, channel, line):
         view.update(channel, line)
 
 
-def relay_notebook(argv, view):
+def relay_notebook(argv, view, *, summarize=False):
     """Stream complete child records and return its exit status, even on error."""
     env = dict(os.environ, KAI_NOTEBOOK_PROGRESS='events', PYTHONUNBUFFERED='1')
+    # Only a live-kernel caller that owns this cell may erase output. Ordinary
+    # process relays (including distributed train) retain their existing behavior.
+    view.request_summary = summarize and callable(view.clear_output)
+    view.summary = None
+    env.pop('KAI_NOTEBOOK_SUMMARY', None)
+    if view.request_summary:
+        env['KAI_NOTEBOOK_SUMMARY'] = 'enabled'
     session = os.name == 'posix'
     with subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           encoding='utf-8', errors='replace', bufsize=1, start_new_session=session) as child:
         try:
             for line in child.stdout:
                 view.relay(line)
-            return child.wait()
+            code = child.wait()
+            view.finish_relay(code)
+            return code
         except BaseException:
             def stop(sig):
                 try:
@@ -115,9 +161,9 @@ def relay_notebook(argv, view):
 
 
 def run_in_notebook(argv):
-    """Run a CLI (including a separate .venv) from a Python notebook cell."""
+    """Run a CLI in a dedicated Python cell; successful experiments replace their logs."""
     view = notebook_view(sys.stdout)
-    code = relay_notebook(argv, view) if view is not None else subprocess.run(argv, check=False).returncode
+    code = relay_notebook(argv, view, summarize=True) if view is not None else subprocess.run(argv, check=False).returncode
     if code:
         raise subprocess.CalledProcessError(code, argv)
 

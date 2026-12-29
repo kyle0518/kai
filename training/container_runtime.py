@@ -109,30 +109,28 @@ def doctor(argv):
 
     args.gpu_smoke = args.gpu_smoke or 'tiny'
     smoke = args.gpu_smoke != 'off'
-    report = acceptance.new_report(args, argv) if args.output or smoke else None
+    report = acceptance.new_report(args, argv)
     try:
         with CommandProgress('Doctor', 5 if smoke else 4) as progress:
             environment = check_environment(args, progress, report=report)
-            if report is not None:
-                acceptance.environment_passed(report)
+            acceptance.environment_passed(report)
             if smoke:
                 progress.stage(5, 'Training acceptance', 'Checking full KAI on a tiny hybrid model')
                 acceptance.run(args, environment, progress, report)
-        if report is not None:
-            acceptance.finish(report, 'passed')
-            if args.output:
+        acceptance.finish(report, 'passed')
+        if args.output:
+            acceptance.write_report(args.output, report)
+            print(f'Doctor report: {args.output}', flush=True)
+        return report
+    except Exception as error:
+        acceptance.record_failure(report, error)
+        acceptance.finish(report, 'failed')
+        if args.output:
+            try:
                 acceptance.write_report(args.output, report)
                 print(f'Doctor report: {args.output}', flush=True)
-    except Exception as error:
-        if report is not None:
-            acceptance.record_failure(report, error)
-            acceptance.finish(report, 'failed')
-            if args.output:
-                try:
-                    acceptance.write_report(args.output, report)
-                    print(f'Doctor report: {args.output}', flush=True)
-                except OSError as write_error:
-                    p.exit(1, f'{error}\nCould not write doctor report: {write_error}\n')
+            except OSError as write_error:
+                p.exit(1, f'{error}\nCould not write doctor report: {write_error}\n')
         p.exit(1, f'{error}\n')
 
 

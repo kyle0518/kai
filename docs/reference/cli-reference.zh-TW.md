@@ -123,14 +123,20 @@ CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`�
 <a id="train"></a>
 ## 訓練：`./kai train`
 
-在 Jupyter，`!./kai plan …` 執行時會即時更新一列進度，顯示推薦指令時清掉該列。若 Notebook 前端不支援 shell 原地更新，可用 Notebook 核心的 Python 直接呼叫 `training.cli.main([...])`，或在 Python cell 使用專案的獨立環境：
+在 Jupyter／Kaggle，若希望實驗執行時即時輸出 log，完成後清掉整個 cell 的過程輸出並保留結構化報告，請使用既有的 Python Notebook 輔助函式，並讓該指令獨佔一個 Python cell：
 
 ```python
 from training.progress_style import run_in_notebook
-run_in_notebook([".venv/bin/python", "kai", "plan", "cpt", "--data", "data/cpt"])
+run_in_notebook(["./kai", "verify", "cpt"])
+# 其他實驗：["./kai", "doctor"]、["./kai", "plan", "cpt", "--data", "data/cpt"]、
+# 或 ["./kai", "bench-train", "--model", "Qwen/Qwen3.5-0.8B"]
 ```
 
-這也適用於 `doctor` 和 `train`；FSDP2／DDP 只由 rank 0 發送進度。終端機和 Notebook 的 shell cell 中，`clean`、`prepare`、`train` 都使用同一種進度條格式並原地更新，顯示階段、完成數和百分比。訓練以 `CPT | Training`（或目前的訓練階段）為標籤，並保留訓練指標和最終摘要。重導向時改用間隔顯示的純文字進度。用 `--log-format json` 保留原始訓練日誌，`metrics.jsonl` 不受進度顯示影響。
+輔助函式執行的是同一個 CLI（含獨立的 `.venv`，也可明確指定 `.venv/bin/python` 後接 `kai`）。Doctor、Verify、有推薦結果的 Plan、Bench-train 成功完成後，才清掉 cell 輸出、顯示報告。失敗時保留診斷 log；退出狀態和指定的 JSON 檔案皆不受影響。也可用 Notebook 本身的 Python 直接呼叫 `result = training.cli.main([...])`，請以變數接住回傳值，避免 IPython 額外印出原始字典。
+
+真正的互動終端機亦會在成功完成同樣實驗後清掉可見畫面（保留 scrollback），再顯示相同結構化報告。pipe、重導向、非互動終端機與失敗指令不會清畫面。
+
+一般 `!./kai …` shell 指令仍會即時輸出 log；前端支援時可原地更新一列進度，但 shell 子程序無法可靠清掉整個 cell。需要完整清理時請用上述 Python 輔助函式。 `plan --json` 仍維持原始 JSON 輸出。輔助函式也支援 `train`（含 FSDP2／DDP，只有 rank 0 發送進度），不會清掉訓練 log。`clean`、`prepare`、`train` 原有進度條、摘要與指標保留；`--log-format json` 與 `metrics.jsonl` 不受影響。
 
 要開始新的全量 CPT／SFT，可用 `plan` 給的指令；手動執行時請指定底模和輸出路徑。若輸出目錄已存在，新訓練會另外建立 `run-NNNN/` 子目錄。接上一階段或續訓時，請保留原本的模型來源。 若在 DDP／FSDP2 沿用輸出目錄，請讓 KAI 啟動各進程；直接用 `torchrun` 時，請傳入尚未使用的輸出路徑。
 

@@ -138,13 +138,18 @@ def main(argv=None, *, started=None):
             parser.error('token batching cannot be combined with --global-batch-size')
     if command in ('setup', 'doctor'):
         from . import container_runtime
-        return getattr(container_runtime, command)(tail)
+        if command == 'doctor':
+            from .experiment_report import run_reported
+            return run_reported(command, tail, container_runtime.doctor)
+        return container_runtime.setup(tail)
     if command == 'verify':
         from . import verify
-        return verify.main(tail)
+        from .experiment_report import run_reported
+        return run_reported(command, tail, verify.main)
     if command == 'plan':
         from . import plan_training
-        return plan_training.main(tail)
+        from .experiment_report import run_reported
+        return run_reported(command, tail, plan_training.main)
     if command == 'upload-checkpoint':
         from .timebox import retry
         return retry(tail)
@@ -200,7 +205,11 @@ def main(argv=None, *, started=None):
     target = {'clean': 'training.clean_text', 'eval': 'evaluation.sft',
               'evaluate': 'training.evaluate',
               'bench-train': 'evaluation.training_speed'}
-    return import_module(target[command]).main(tail)
+    main_command = import_module(target[command]).main
+    if command == 'bench-train':
+        from .experiment_report import run_reported
+        return run_reported(command, tail, main_command)
+    return main_command(tail)
 
 
 if __name__ == '__main__':
