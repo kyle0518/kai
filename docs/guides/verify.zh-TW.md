@@ -192,6 +192,17 @@ Qwen3.5 Dense 解碼層的 `mlp` 使用共享的 fullgraph 純張量 SwiGLU（�
 
 `--repeats N` 明確要求完整固定次數（原始測量及原預設工作量），例如 `./kai verify cpt --checks packing --examples 4 --repeats 5`。有實際語料時用 `--data DIR`，重要微幅收益用相同硬體獨立重跑。`--examples N` 保留指定樣本數。
 
+## 看效益診斷，而不只看 PASSED
+
+最終報告第一部分是 Optimization benefit diagnosis，依每項技術的預期目標（吞吐、GPU 顯存，或兩者）及其自己的 matched control，列出：
+
+- **PRIORITY REVIEW**：實測方向退步且沒有實質補償；先查核心、工作區與執行路徑，並不表示確定有程式錯誤。
+- **NO MATERIAL BENEFIT**：正確性可能通過，但此工作量看不到具實用性的目標收益。
+- **UNCERTAIN / NOT VERIFIED**：SCREEN 僅兩次初測、時間抖動、不同方向或沒有執行該路徑（如 Bucket 分組完全相同），不能下效益結論。
+- **TRADEOFF / MEETS EXPECTED TARGET**：例如減少重算會多用顯存、CPU offload 可用速度換取顯存；顯示實測幅度，由實際資源限制決定是否值得。
+
+報告用至少 5% 且方向一致的速度差、至少 5% 或 256 MiB 的實測顯存省量作為實用判讀門檻，而非統計顯著性保證。顯存負的 saved 表示用更多顯存。`standard` 和 `torch-gdn` 是原路徑參考時，摘要將同一配對方向反轉以評估 chunked CE / native GDN；不會跨不同 GPU lane 比較。FP8 只量測成本與偏差，不是品質驗證。JSON 的 `benefit_diagnostics` 保留分類、目標、對照、配對更新數、原始方向及數字，不額外啟動任何測試。
+
 ## 依問題分配時間
 
 預設 `--focus all` 先比較兩種 CE 的單卡與可用的 DDP 配置。若有明顯加速，會依已完成組別的耗時估算反序複測所需時間，縮短後續分組與原生核心實驗可用的預算。時間不夠會略過部分實驗。下列命令可分開執行，每次各有自己的時間預算。

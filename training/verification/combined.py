@@ -130,6 +130,8 @@ def measure(report, recipe, controls, trial, skip, failures, cost, remaining):
         row.pop('gradients', None)
     matched = sum(bool(e.get('parity')) for e in report['effects'])
     report.update(matched=matched, failed=failures, ok=not failures and matched > 0)
+    from .benefits import print_summary
+    print_summary(report)
     _print_summary(report)
     if failures:
         print('Verification failed | ' + ', '.join(failures))

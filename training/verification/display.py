@@ -106,6 +106,8 @@ def comparison(row, packed):
 
 
 def summary(experiment, report):
+    from .benefits import print_summary
+    print_summary(report)
     focus, baseline_name = experiment.focus, experiment.baseline
     packed_gdn = focus == 'packed-gdn'
     baseline_key = 'vs_' + baseline_name

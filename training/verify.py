@@ -39,6 +39,9 @@ def main(argv=None):
         with setup_budget(end_time(args), clock=perf_counter):
             import torch
         result = run(args, torch)
+        if 'benefit_diagnostics' not in result:
+            from .verification.benefits import print_summary
+            print_summary(result)
         if args.json:
             args.json.parent.mkdir(parents=True, exist_ok=True)
             with args.json.open('x', encoding='utf-8') as file:

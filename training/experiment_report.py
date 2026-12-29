@@ -129,6 +129,8 @@ def _verify(report):
                str(coverage['status']).replace('_', ' ').upper() if coverage and 'status' in coverage
                else 'COMPLETED')
     print(f"Status: {outcome} | elapsed {_number(report.get('elapsed_seconds'), '.1f')}s")
+    from .verification.benefits import print_summary
+    print_summary(report)
     print('\nConfiguration')
     _items(report, [('model', 'Model'), ('revision', 'Revision'), ('stage', 'Stage'), ('focus', 'Focus'),
                     ('precision', 'Precision'), ('optimizer', 'Optimizer'), ('devices', 'Devices'),
