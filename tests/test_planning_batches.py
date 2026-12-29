@@ -86,7 +86,7 @@ def test_stratification_keeps_supervision_pairs():
     assert sorted(zip(*subset)) == [(5, 2)] * 4 + [(100, 20)] * 4
 
 
-def plan(tmp_path, monkeypatch, rates, *flags):
+def plan(tmp_path, monkeypatch, rates, *flags, search='thorough'):
     from .test_plan_training import PlanTests, card
 
     (tmp_path / 'train.jsonl').touch()
@@ -114,7 +114,7 @@ def plan(tmp_path, monkeypatch, rates, *flags):
         return dict(status='passed', tokens_per_second=rate, varlen=paths)
 
     monkeypatch.setattr(plan_benchmark, 'worker_command', run)
-    doc = cli.main(['plan', 'cpt', '--goal', 'throughput', '--json', '--data', str(tmp_path),
+    doc = cli.main(['plan', 'cpt', '--goal', 'throughput', *(['--search',search] if search else []), '--json', '--data', str(tmp_path),
                     '--max-length', '64', '--optimizer', 'adafactor', *flags])
     assert all(rows == workloads[0] for rows in workloads)
     assert doc['training_time']['status'] == 'estimated'

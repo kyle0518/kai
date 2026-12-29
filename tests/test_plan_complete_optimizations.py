@@ -58,7 +58,7 @@ class CompleteOptimizations(unittest.TestCase):
                                                            peak_staged_tensor_bytes=64)
                 return result
 
-            defaults = {'--float8': 'auto', '--compile':'off', '--loss-backend':'standard',
+            defaults = {'--search':'thorough', '--float8': 'auto', '--compile':'off', '--loss-backend':'standard',
                         '--activation-checkpointing':'full', '--h2d-prefetch':'off',
                         '--fused-ops':'torch', '--attention-backend':'sdpa', '--prefetch-depth':'0',
                         '--async-checkpoint-mib':'0', '--batch-size':'1', '--max-steps':'10',

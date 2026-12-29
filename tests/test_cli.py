@@ -709,7 +709,10 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(ce_probe.call_count, 2)
         for index, call in enumerate(ce_probe.call_args_list):
             self.assertEqual(call.args, (torch, f'cuda:{index}', 'float32'))
-            self.assertEqual(call.kwargs, dict(requested=None, chunk_size=256))
+            # The CE probe explicitly forwards the optional Liger tile
+            # and mode controls; unset controls preserve automatic defaults.
+            self.assertEqual(call.kwargs, dict(requested=None, chunk_size=256,
+                                               liger_chunk_mem_const=None, liger_ce_mode=None))
         self.assertIn('CE standard=ok; chunked=ok; fused=unavailable', stdout.getvalue())
         self.assertIn('CE checks passed', stdout.getvalue())
         self.assertIn('probe dtype float32', stdout.getvalue())

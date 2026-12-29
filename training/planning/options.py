@@ -47,6 +47,9 @@ def parser_for_plan():
                         help='auto uses throughput with benchmarks, otherwise fit. '
                              'Fit favors fewer GPUs. Throughput compares eligible CE backends '
                              'across eligible GPU layouts by aggregate tokens/s')
+    parser.add_argument('--search', choices=('quick','thorough'), default='quick',
+                        help='throughput search policy: quick selects a few measured representatives (default); '
+                             'thorough explores the wider staged shortlist')
     parser.add_argument('--compare-fused', action=argparse.BooleanOptionalAction, default=None,
                         help='include installed Liger fused CE and BF16 Cut CE in throughput trials '
                              '(default: automatic for unpinned CPT with BF16 or FP32)')
@@ -107,6 +110,7 @@ def parser_for_plan():
 def parse(argv):
     parser = parser_for_plan()
     args = parser.parse_args(argv)
+    args._compile_explicit = any(x == '--compile' or x.startswith('--compile=') for x in argv)
     if args.goal == 'auto':
         args.goal = 'fit' if args.no_benchmark else 'throughput'
     # An automatic FP8 request must not restrict ordinary BF16 layouts.

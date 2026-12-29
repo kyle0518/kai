@@ -48,9 +48,9 @@ Plan 與訓練支援 `--varlen-attention`、`--varlen-gdn`，可選 `auto`、`na
 
 CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`，預設關閉。續跑時要繼續編譯就再帶一次旗標。不同模式可互讀權重與優化器狀態，浮點結果可能有微小差異。
 
-`plan --goal throughput` 預設用 `--compile auto`。會對決選配置測試編譯；有資料或指定 `--max-steps` 可估算訓練量時才推薦自動編譯，時長未知則仍回報穩定速度與回本步數。重算、預取、FSDP2 通訊和編譯共用整體測速預算。推薦新設定需保留逐卡顯存餘裕，且穩定加速能抵銷額外暖機時間。
+`plan --goal throughput` 預設採 `--search quick`，優先取得可用的實測建議，不主動遍歷編譯與其他可選執行變體。指定 `--search thorough` 或明確指定 `--compile auto` 會實測編譯；有資料或指定 `--max-steps` 可估算訓練量時才推薦自動編譯，時長未知則仍回報穩定速度與回本步數。重算、預取、FSDP2 通訊和編譯共用整體測速預算。推薦新設定需保留逐卡顯存餘裕，且穩定加速能抵銷額外暖機時間。
 
-CPT 吞吐量規劃會在不更改使用者指定架構及手動固定設定的前提下，實測相容的執行優化：standard／chunked／streamed 與已安裝的 fused／cut CE、原生／PyTorch GDN、可用的 FlashAttention 與 Liger 解碼核心、支援裝置上的 FP8 tensorwise／rowwise（Plan 專用 `--float8 auto`）、TF32、選擇性重算、DDP／FSDP2 通訊（含兩種預取深度及主機 RAM 足夠時 AdamW CPU 訓練狀態 offload）、H2D 與依準備資料長度測試 CPU 預取。CPU 預取計時包含相同合成 token 的快取解碼，不代表實際語料的磁碟吞吐。若預計有週期 checkpoint、主機 RAM、輸出磁碟及剩餘時間足夠，另實測完整同步／背景儲存及後續更新。`--prefetch-depth 0`、`--async-checkpoint-mib 0`、`--float8 off` 可固定關閉，原訓練預設不變。輸出的 `train` 指令固定已完成且通過檢查的實測最佳組合，非估算或全域最佳保證。精度與優化器的安全選擇規則仍獨立於執行加速，不會為了速度擅自把較安全的精度換成 FP16。
+CPT 吞吐量的完整搜尋（`--search thorough`）會在不更改使用者指定架構及手動固定設定的前提下，實測相容的執行優化：standard／chunked／streamed 與已安裝的 fused／cut CE、原生／PyTorch GDN、可用的 FlashAttention 與 Liger 解碼核心、支援裝置上的 FP8 tensorwise／rowwise（Plan 專用 `--float8 auto`）、TF32、選擇性重算、DDP／FSDP2 通訊（含兩種預取深度及主機 RAM 足夠時 AdamW CPU 訓練狀態 offload）、H2D 與依準備資料長度測試 CPU 預取。CPU 預取計時包含相同合成 token 的快取解碼，不代表實際語料的磁碟吞吐。若預計有週期 checkpoint、主機 RAM、輸出磁碟及剩餘時間足夠，另實測完整同步／背景儲存及後續更新。`--prefetch-depth 0`、`--async-checkpoint-mib 0`、`--float8 off` 可固定關閉，原訓練預設不變。輸出的 `train` 指令固定已完成且通過檢查的實測最佳組合，非估算或全域最佳保證。精度與優化器的安全選擇規則仍獨立於執行加速，不會為了速度擅自把較安全的精度換成 FP16。
 
 顯存篩選會先組合 loss、activation 儲存、相容注意力核心、packing、模型分割位置與 DDP 卡數，再評估能否運行。例如較小 CE chunk 可解鎖更多 DDP GPU，FlashAttention 可與 activation offload 合用或解鎖不重算。若常駐訓練狀態可放入顯存，但核心的暫存顯存無法可靠估算，仍可在預算內啟動明確配置的隔離實測。必須完整通過 forward、backward、optimizer update 與逐卡實測餘裕才可推薦，估算未通過本身不會被當成可運行。
 
@@ -113,6 +113,7 @@ CPT 吞吐量規劃會在不更改使用者指定架構及手動固定設定的�
 | `--warmup` | 關閉 | 建議訓練指令會帶上自動學習率 warmup，不會改變測速暖身。 |
 | `--wsd` | 關閉 | 在建議訓練指令帶上自動 WSD 排程。 |
 | `--seed N` | `42` | 有步數上限而只跑部分 epoch 時，按此種子模擬正式訓練的資料順序。 |
+| `--search {quick,thorough}` | `quick` | 先取得少數有實測支持的可用配置；完整搜尋則較廣地比較批次、CE 與執行變體。兩者不保證全域最佳。 |
 | `--budget-seconds N` | 不限總時間 | 選填全部測速程序的總秒數上限，含啟動、暖身、重試、複測和編譯。每組獨立逾時保護仍保留。 |
 | `--fsdp-policy` | 自動 | 指定 `--parallelism fsdp2` 可固定為 `full`、`keep`、`accumulate` 或 `keep-accumulate`。 |
 | `--no-benchmark` | 關閉 | 只估顯存，略過所有合成短測。 |

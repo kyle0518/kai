@@ -418,7 +418,7 @@ class PlanTests(unittest.TestCase):
                   patch.object(plan, 'layouts', side_effect=lambda *a, **_kw: iter(modes)),
                   patch.object(plan_benchmark, 'worker_command', side_effect=responses) as worker,
                   redirect_stdout(stdout)):
-                cli.main(['plan', 'cpt', '--goal', 'throughput', '--optimizer', 'adafactor',
+                cli.main(['plan', 'cpt', '--goal', 'throughput', '--search', 'thorough', '--optimizer', 'adafactor',
                           '--batch-size', '1', '--max-length', '128', '--json', *tail])
             return json.loads(stdout.getvalue()), worker.call_args_list
 
@@ -1389,7 +1389,9 @@ class RealModelPlan(unittest.TestCase):
         doc = self.dual_t4_plan(2048, measure, *flags)
         self.assertEqual(doc['recommendation'], 'single')
         self.assertEqual(doc['layout_options'][0]['status'], 'incompatible_batch')
-        self.assertEqual(doc['gradient_accumulation'], 3)
+        # Batch is not pinned; quick may measure a filled batch of 3 or
+        # accumulate 3 single-example microbatches. The global work is fixed.
+        self.assertEqual(doc['gradient_accumulation'] * doc['batch_size'], 3)
         self.assertIn('--logit-chunk-size 192', doc['recommended_usage'])
         rejected = self.dual_t4_plan(2048, AssertionError('unexpected trial'), '--parallelism', 'ddp', *flags)
         self.assertIsNone(rejected['recommendation'])
@@ -1604,7 +1606,7 @@ class RealModelPlan(unittest.TestCase):
                   patch.object(plan_benchmark, 'worker_command', side_effect=measure),
                   patch.object(qwen, 'load_model', side_effect=AssertionError('ETA loaded weights')),
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
-                return cli.main(['plan','cpt','--goal','throughput','--json',*flags])
+                return cli.main(['plan','cpt','--goal','throughput','--search','thorough','--json',*flags])
 
         first = run()
         self.assertFalse(destination.exists())

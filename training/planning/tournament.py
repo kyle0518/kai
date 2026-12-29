@@ -23,6 +23,9 @@ def _shortlist(profiles, rows, args=None):
     if not different:
         different = [i for i in alternatives if placement(profiles[i]) != placement(profiles[first])]
     selected = [first, *(different or alternatives)[:1]]
+    from .quick_search import enabled
+    if args is not None and enabled(args):
+        return selected
     # A slower eager layout can be the only one supporting an optimization.
     # Let a compatible measured representative challenge rather than silently
     # excluding FP8 just because two sharded layouts won the eager screen.
@@ -81,7 +84,48 @@ def _tune(pair, clock, progress):
         pending = again
 
 
+
+def _tune_quick(active, clock, progress):
+    """Tune the measured leader, plus one informative close-rival variant."""
+    if not active:
+        return
+    leader = active[0]
+    for i,p in enumerate(active):
+        proposals = p.quick_changes()
+        close = (i == 0 or (i == 1 and p.row['tokens_per_second'] >= .9*leader.row['tokens_per_second']
+                               and strategy(p.layout) != strategy(leader.layout)))
+        axes = ('saved activations','FSDP communication','gradient copies','FP8')
+        tested = []
+        start = clock.launched
+        for axis,change in proposals:
+            unique_fp8 = (i == 1 and axis == 'FP8' and not leader.float8
+                          and p.row['tokens_per_second'] >= .65*leader.row['tokens_per_second'])
+            if (not close and not unique_fp8) or (i and axis not in axes) or clock.launched-start >= (3 if i==0 else 1):
+                continue
+            before = clock.launched
+            p.attempt(dict(p.best_settings(),**change),clock,progress,clock.deadline)
+            if clock.launched>before:
+                tested.append(axis)
+        # An explicit --compile auto asks to compare compiler scopes. The
+        # default quick plan does not spend minutes compiling unsolicited
+        # optional graphs; thorough mode retains that measurement.
+        if i==0 and p.explicit_compile_auto:
+            for scope in p.scopes:
+                before=clock.launched
+                p.attempt(dict(p.best_settings(),compile_mode=scope),clock,progress,clock.deadline)
+                if clock.launched>before:
+                    tested.append('compile '+scope)
+        deferred = [axis for axis,_ in proposals if axis not in tested]
+        deferred += ['compile '+scope for scope in p.scopes if 'compile '+scope not in tested]
+        if p.async_checkpoint:
+            deferred.append('periodic checkpoint staging')
+        p.report['quick_runtime'] = dict(tested=tested,deferred=deferred,
+                                         reason='quick search: optional unmeasured execution variants held for thorough search')
+
+
 def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot, prepared=None, *, recover=None, allow_full=True):
+    from .quick_search import enabled
+    quick = enabled(args)
     rows = comparison['runs']
     indices = _shortlist(profiles, rows, args)
     pair = [Finalist(args, i, profiles[i], rows[i], recipes[id(profiles[i])], reuse_snapshot=reuse_snapshot)
@@ -130,7 +174,10 @@ def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot, pr
         comparison['recheck'] = 'fallback_after_recheck'
         return plan_search.select_trial(profiles, rows)
     active = sorted((p for p in pair if p.control), key=lambda p: -plan_search.score(p.row))
-    _tune(active, clock, progress)
+    if quick:
+        _tune_quick(active, clock, progress)
+    else:
+        _tune(active, clock, progress)
     for p in active:
         if p.best:
             profiles[p.index] = p.commit()
@@ -141,7 +188,7 @@ def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot, pr
     if recover and recover():
         comparison['recovery_after_tuning'] = True
         return winner, decision
-    if chosen:
+    if chosen and not quick:
         if chosen.control and winner:
             from .checkpoint_trials import compare
             if checkpoint := compare(args, chosen, winner, clock, progress):

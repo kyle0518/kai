@@ -110,6 +110,7 @@ class Finalist:
         self.accumulation_options(args)
         mode = getattr(args, 'compile_mode', 'off')
         self.scopes = ['mlp', 'block'] if mode == 'auto' else []
+        self.explicit_compile_auto = mode == 'auto' and getattr(args, '_compile_explicit', False)
         if layout.mode in ('cp', 'cp-fsdp2'):
             self.scopes = []
         if self.tokens is None and mode == 'auto':
@@ -296,6 +297,53 @@ class Finalist:
                     r.get('comparison',{}).get('verdict') in ('SIMILAR','SLOWER') for r in controls):
                 return 'both communication changes measured no stable gain; combined policy deferred'
         return None
+
+    def quick_changes(self):
+        """One high-information proposal per mechanism, not depth sweeps.
+
+        These are optional experiments after a safe measured eager control.
+        The caller may defer a proposal; that is not a performance claim.
+        """
+        from ..activations import offload_enabled, split_policy
+        order = ('off','mixer','alternate','mlp','full')
+        changes = []
+        if self.float8:
+            # Native FP8 can materially change matrix throughput. One
+            # compatible recipe is a useful first comparison.
+            changes.append(('FP8',dict(float8_recipe=self.float8[0])))
+        if self.storage:
+            base = self.settings()['activation_checkpointing']
+            alternatives = [mode for mode in self.storage if
+                            (offload_enabled(mode),order.index(split_policy(mode)[0]))
+                            < (offload_enabled(base),order.index(split_policy(base)[0]))]
+            if alternatives:
+                mode = min(alternatives,key=lambda m:(offload_enabled(m),order.index(split_policy(m)[0])))
+                changes.append(('saved activations',dict(activation_checkpointing=mode)))
+        if self.sharding:
+            # Prefer delaying repeated gradient sync when an update
+            # accumulates. If it cannot fit, keep-reshard is independent.
+            alternatives = [m for m in ('accumulate','keep','keep-accumulate') if m in self.sharding]
+            settings = self.best_settings()
+            fit = [m for m in alternatives if self.configured(dict(settings,fsdp_policy=m)).spare >= 0]
+            changes.append(('FSDP communication',dict(fsdp_policy=(fit or alternatives)[0])))
+        if self.attentions:
+            changes.append(('attention kernel',dict(attention_backend=self.attentions[0])))
+        if self.liger:
+            changes.append(('decoder kernels',dict(fused_ops='liger')))
+        if self.batched_copy:
+            changes.append(('gradient copies',dict(ddp_batched_grad_copy=True)))
+        if self.gdn_reference:
+            changes.append(('reference GDN',dict(gdn_kernels='off',varlen_gdn='segmented'
+                           if self.payload.get('varlen_gdn')=='native' else self.payload.get('varlen_gdn'))))
+        if self.lookahead:
+            changes.append(('FSDP lookahead',dict(fsdp_prefetch_depth=1)))
+        if self.prefetch:
+            changes.append(('H2D overlap',dict(h2d_prefetch='on')))
+        if self.cpu_prefetch:
+            changes.append(('CPU prefetch',dict(prefetch_depth=1)))
+        if self.tf32_compare:
+            changes.append(('TF32 off',dict(tf32=False)))
+        return changes
 
     def best_settings(self):
         settings = self.settings()

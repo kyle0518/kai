@@ -67,10 +67,24 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     shortlist = Shortlist(profiles, budget, matched, args) if goal == 'throughput' else None
     if shortlist:
         profiles = shortlist.shortlisted
+    from .quick_search import QuickSearch, enabled as quick_enabled
     sample = batch_search.TrialSample(args, matched, trial_units)
+    quick = None
+    if shortlist and quick_enabled(args):
+        # Use one shared matched workload from the start. Do not pay for a
+        # pilot worker and immediately discard its timing/reinitialize it.
+        sample.rows, sample.pending = sample.full, False
+        quick = QuickSearch(shortlist, sample.rows,args)
     calibration = gdn_fallback = None
     first_pass = first_comparison = None
-    if shortlist:
+    if quick:
+        # Only one initially admitted worker; the next layout depends on
+        # actual pass/failure evidence, never an entire pre-filled queue.
+        shortlist.hierarchy_pending.update(id(p) for p in profiles)
+        shortlist.deferred.update((id(p), 'held for quick representative or evidence-based rescue') for p in profiles)
+        choice = quick.next([], [])
+        first, later = ([choice[0]] if choice else []), []
+    elif shortlist:
         first, later = batch_search.screen(sorted(profiles, key=lambda p: p.probe_only))
         shortlist.round('initial', first)
         shortlist.hierarchy_pending.update(id(p) for p in later)
@@ -79,7 +93,9 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
         first, later = batch_search.interleave(profiles, batch_search.placement), []
     pending, profiles = deque(first), []
     round_index = 0
-    if progress and shortlist:
+    if progress and quick:
+        progress.update(f'Quick search | {len(shortlist.all)} fitting candidates; one representative at a time')
+    elif progress and shortlist:
         progress.update(f'Estimated {len(estimates)} configurations, {len(shortlist.all)} fit, '
                         f'{len(first)} initial controls across {len(set(map(batch_search.strategy, first)))} strategies; '
                         f'{len(later)} held for capacity/refinement')
@@ -100,11 +116,11 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                          else trial_workload.synthetic_lengths(args, full_examples))
         while pending:
             deadline = clock.screen_deadline() if goal == 'throughput' and not recovery else clock.deadline
-            if shortlist and not recovery and reports and not getattr(args, 'parallelism', None):
+            if shortlist and not quick and not recovery and reports and not getattr(args, 'parallelism', None):
                 from .full_update import prioritize_unproven
 
                 prioritize_unproven(pending, profiles, reports)
-            if shortlist and not recovery and not overrides and len(reports) >= 2:
+            if shortlist and not quick and not recovery and not overrides and len(reports) >= 2:
                 from .full_update import prioritize_retries, reserve_for_finalists
                 if (getattr(args, 'stage', None) == 'cpt' and not getattr(args, 'parallelism', None)
                         and any(r['status'] == 'passed' for r in reports)):
@@ -170,7 +186,10 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
             phase = ('fallback/recheck' if recovery or shortlist and id(layout) in shortlist.used else
                      ('initial', 'capacity', 'capacity', 'refinement')[round_index])
             phase_kind = ('rescue' if phase == 'fallback/recheck' else phase)
-            if shortlist and not recovery and phase != 'fallback/recheck':
+            if quick and not recovery:
+                phase_kind = quick.planned.get(id(layout), 'additional challenger')
+                phase = f'quick {phase_kind}'
+            elif shortlist and not recovery and phase != 'fallback/recheck':
                 enrolled = shortlist.rounds.get(phase, set())
                 phase = (f'{phase} {len(enrolled & shortlist.attempted)}/{len(enrolled)}'
                          if id(layout) in enrolled else 'additional matched challenger')
@@ -257,6 +276,8 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                     if fallback:
                         alternatives.append(fallback)
                 for keys in alternatives:
+                    if quick and not quick.kernel_challenger(layout,keys):
+                        continue
                     challenger = copy(layout)
                     overrides[id(challenger)] = dict.fromkeys(keys, 'segmented')
                     pending.append(challenger)
@@ -308,30 +329,40 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                 waiting = [p for p in pending if not shortlist.retry_redundant(p)]
                 pending.clear()
                 pending.extend(waiting)
+                restored = []
                 if rescue := shortlist.rescue(layout, timing['status']):
-                    pending.append(rescue)
-                restored = shortlist.restore(layout, timing, phase='recovery' if recovery else 'screen')
+                    restored.append(rescue)
+                restored.extend(shortlist.restore(layout, timing, phase='recovery' if recovery else 'screen'))
                 restored.extend(shortlist.restore_slow_replica(profiles, reports))
-                pending.extendleft(reversed(restored))
-            while shortlist and not recovery and not pending and round_index < 3:
+                if quick:
+                    quick.offer(restored)
+                else:
+                    pending.extendleft(reversed(restored))
+            if quick and not pending and (not recovery or not any(r['status']=='passed' for r in reports)):
+                choice = quick.next(profiles,reports)
+                if choice:
+                    pending.append(choice[0])
+                    if progress:
+                        progress.update('Quick search | '+choice[2])
+            while shortlist and not quick and not recovery and not pending and round_index < 3:
                 round_index += 1
                 next_round = shortlist.narrow(later, profiles, reports, sample.rows, refine=round_index == 3, reopen=round_index == 2)
                 pending.extend(next_round)
                 admitted = {id(p) for p in next_round}
                 later = [p for p in later if id(p) not in admitted and id(p) not in shortlist.attempted]
-            if shortlist and not recovery and not pending and not challenged_recompute:
+            if shortlist and not quick and not recovery and not pending and not challenged_recompute:
                 pending.extend(shortlist.challenge_recompute(profiles, reports))
                 challenged_recompute = True
-            if shortlist and not pending and not any(r['status'] == 'passed' for r in reports):
+            if shortlist and not quick and not pending and not any(r['status'] == 'passed' for r in reports):
                 if fallback := shortlist.fallback(sample.rows):
                     pending.append(fallback)
 
     screen()
     winner, decision = plan_search.select_trial(profiles, reports)
     selected_run = next((r for r in reports if r.get('selected')), None)
-    measurement_timeout = max(r['measurement_timeout'] for r in reports)
+    measurement_timeout = max((r['measurement_timeout'] for r in reports), default=plan_benchmark.TIMEOUT)
     comparison = dict(runs=reports, warmup_steps=plan_benchmark.WARMUP, timed_steps=plan_benchmark.SAMPLES,
-                      microbatches_per_step=max(r['microbatches_per_step'] for r in reports), startup_timeout=startup_timeout,
+                      microbatches_per_step=max((r['microbatches_per_step'] for r in reports), default=0), startup_timeout=startup_timeout,
                       measurement_timeout=measurement_timeout, per_layout_timeout=startup_timeout + measurement_timeout)
     if selected_run and args.goal == 'throughput' and selected_run.get('step_seconds'):
         from . import tournament
@@ -371,6 +402,16 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                                                            rules={dominance.CE_SPLIT, dominance.REPLICA,
                                                                   dominance.CONTEXT, dominance.DDP_SERIAL,
                                                                   dominance.SERIAL}))
+                if quick:
+                    quick.offer(recovered)
+                    recovered.clear()
+                    # A failed optional variant does not invalidate a safe
+                    # completed control. Do not reopen a whole tournament
+                    # merely to try an unneeded automatic optimization.
+                    if not any(r['status']=='passed' and not r.get('screening_only') for r in reports):
+                        if choice := quick.next(profiles,reports):
+                            recovered.append(choice[0])
+                    return bool(recovered)
                 return bool(recovered)
 
             winner, decision = tournament.run(args, profiles, comparison, recipes, clock, progress,
@@ -433,8 +474,12 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
         if reserved:
             comparison['reserved_full_update_seconds'] = reserved
         comparison['screening'] = [shortlist.explain(p) for p in estimates]
-        comparison['search'] = dict(shortlist.report(), estimated=len(estimates), initial_trials=len(first),
-                                    measured=len(reports), completed=sum(r['status'] == 'passed' for r in reports))
+        comparison['search'] = dict(shortlist.report(), estimated=len(estimates),
+                                    initial_trials=len(shortlist.rounds.get('initial', ())),
+                                    measured=len(reports), completed=sum(r['status'] == 'passed' for r in reports),
+                                    policy='quick' if quick else 'thorough', exhaustive=False)
+        if quick:
+            comparison['search']['quick'] = quick.report(winner is not None)
     if first_pass is not None:
         comparison['first_completed_trial'] = first_pass
     if first_comparison is not None:

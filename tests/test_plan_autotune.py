@@ -47,7 +47,7 @@ def plan(tmp_path, monkeypatch, speed, *flags, devices=2, lengths=None, seconds=
         return {**row, **changes}
 
     monkeypatch.setattr(plan_benchmark, 'worker_command', worker)
-    defaults = {'--compile': 'off', '--activation-checkpointing': 'full', '--h2d-prefetch': 'off',
+    defaults = {'--search': 'thorough', '--compile': 'off', '--activation-checkpointing': 'full', '--h2d-prefetch': 'off',
                 '--loss-backend': 'standard', '--prefetch-depth': '0', '--async-checkpoint-mib': '0',
                 '--tf32': 'on'}
     base = [item for key, value in defaults.items() if key not in flags for item in (key, value)]

@@ -14,7 +14,7 @@ from training.planning.shortlist import Shortlist
 from .test_plan_training import card
 
 
-def t4_plan(tmp_path, monkeypatch, kai=False, fail=False):
+def t4_plan(tmp_path, monkeypatch, kai=False, fail=False, search='thorough'):
     cards = [plan_training.GPU(i, 'Tesla T4', int(14.46*GIB), int(14.56*GIB),
                                False, True, False, 40, ()) for i in range(2)]
     (tmp_path / 'train.jsonl').touch()
@@ -49,7 +49,7 @@ def t4_plan(tmp_path, monkeypatch, kai=False, fail=False):
     monkeypatch.setattr(plan_benchmark, 'worker_command', worker)
     doc = cli.main(['plan','cpt','--data',str(tmp_path),'--model','Qwen/Qwen3.5-0.8B',
                     '--optimizer','mix','--max-length','1024','--goal','throughput','--json',
-                    *(['--kai'] if kai else [])])
+                    *(['--kai'] if kai else []), *(['--search',search] if search else [])])
     return doc, calls
 
 

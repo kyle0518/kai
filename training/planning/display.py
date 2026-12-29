@@ -144,6 +144,8 @@ def print_scaling(benchmark):
 
 def print_search(benchmark, details):
     if search := benchmark.get('search'):
+        if search.get('policy') == 'quick':
+            print('Quick search | measured recommendation; untested alternatives remain (use --search thorough to explore more)')
         print(f"Search | {search['estimated']} estimated | {search['eligible']} eligible for trials | "
               f"{search['shortlisted']} shortlisted for staged search (not all launched) | {search['rescued']} fallback | "
               f"{search['completed']}/{search['measured']} measured recipe trials passed")
@@ -192,6 +194,10 @@ def print_search(benchmark, details):
                   "excluded from ranking")
     if probe := benchmark.get('gdn_fallback'):
         print(f"  GDN probe timed out after {probe['worker_seconds']:.1f}s including setup | PyTorch GDN only")
+    deferred_runtime = sorted({axis for row in benchmark.get('finalists', ())
+                               for axis in row.get('quick_runtime',{}).get('deferred',())})
+    if deferred_runtime:
+        print('  Quick search left optional runtime comparisons unmeasured | ' + ', '.join(deferred_runtime))
     if benchmark.get('selection_scope') == 'best_completed_measurement':
         print('  Best completed measurement | not an exhaustive global optimum')
     if benchmark.get('budget_limited'):
@@ -389,7 +395,7 @@ def print_report(result, *, details=False, default_data=False):
         if warning := result['benchmark'].get('workload_warning'):
             print('Warning: ' + warning)
         print_search(result['benchmark'], details)
-        kind = result['benchmark']['runs'][0].get('workload', 'fixed-synthetic')
+        kind = next(iter(result['benchmark']['runs']),{}).get('workload', 'fixed-synthetic')
         print(f'Synthetic trials (* recommended) | {kind} | random weights and token IDs')
         if sample := result['benchmark'].get('sample'):
             title = ('Screening rows' if result['benchmark'].get('full_update', {}).get('status') == 'measured'
