@@ -707,5 +707,57 @@ sys.exit(int(sys.argv[1]))
                     self.assertEqual(experiment_report.interactive_terminal(), expected)
 
 
+class NotebookMagicTests(unittest.TestCase):
+    def test_magic_preserves_cli_arguments_and_prefers_checkout_venv(self):
+        from training import notebook
+        checkout = Path(self.enterContext(TemporaryDirectory(prefix='kai magic ')))
+        line = 'verify cpt --kai --data "a b" --json=report.json'
+        expected = ['verify', 'cpt', '--kai', '--data', 'a b', '--json=report.json']
+        self.assertEqual(notebook._argv(line, checkout), [sys.executable, str(checkout / 'kai'), *expected])
+        venv_python = checkout / '.venv' / 'bin' / 'python'
+        venv_python.parent.mkdir(parents=True)
+        venv_python.touch()
+        (checkout / '.venv' / 'pyvenv.cfg').write_text('home = fixture', encoding='utf-8')
+        self.assertEqual(notebook._argv(line, checkout), [str(venv_python), str(checkout / 'kai'), *expected])
+        # Shell operators and quoted metacharacters are literal argv, not shell code.
+        self.assertEqual(notebook._argv('verify --data "literal; name" --json "x y"', checkout)[2:],
+                         ['verify', '--data', 'literal; name', '--json', 'x y'])
+
+    def test_magic_registers_and_uses_only_existing_notebook_helper(self):
+        from subprocess import CalledProcessError
+        from training import notebook
+        magics = {'line': {}}
+
+        def register(func, *, magic_kind, magic_name):
+            magics[magic_kind][magic_name] = func
+
+        shell = SimpleNamespace(magics_manager=SimpleNamespace(magics=magics), register_magic_function=register)
+        notebook.load_ipython_extension(shell)
+        self.assertIn('kai', magics['line'])
+        with patch.object(notebook, 'run_in_notebook') as relay:
+            self.assertIsNone(magics['line']['kai']('verify cpt --kai'))
+            argv = relay.call_args.args[0]
+            self.assertEqual(argv[2:], ['verify', 'cpt', '--kai'])
+            self.assertEqual(Path(argv[1]), Path(notebook.__file__).resolve().parents[1] / 'kai')
+            relay.side_effect = CalledProcessError(2, argv)
+            with self.assertRaises(CalledProcessError) as error:
+                magics['line']['kai']('verify cpt --bad-option')
+            self.assertEqual(error.exception.returncode, 2)
+        notebook.unload_ipython_extension(shell)
+        self.assertNotIn('kai', magics['line'])
+        notebook.load_ipython_extension(shell)
+        self.assertIs(magics['line']['kai'], notebook.kai)
+
+    def test_extension_does_not_overwrite_another_magic(self):
+        from training import notebook
+        existing = lambda line: None
+        magics = {'line': {'kai': existing}}
+        shell = SimpleNamespace(magics_manager=SimpleNamespace(magics=magics))
+        with self.assertRaisesRegex(RuntimeError, 'already registered'):
+            notebook.load_ipython_extension(shell)
+        notebook.unload_ipython_extension(shell)
+        self.assertIs(magics['line']['kai'], existing)
+
+
 if __name__ == '__main__':
     unittest.main()

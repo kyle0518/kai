@@ -126,20 +126,25 @@ CPT 吞吐量規劃會在不更改使用者指定架構及手動固定設定的�
 <a id="train"></a>
 ## 訓練：`./kai train`
 
-在 Jupyter／Kaggle，若希望實驗執行時即時輸出 log，完成後清掉整個 cell 的過程輸出並保留結構化報告，請使用既有的 Python Notebook 輔助函式，並讓該指令獨佔一個 Python cell：
+在 Jupyter／Kaggle，先進入 KAI checkout，每次啟動 Notebook 核心只需初始化一次：
 
 ```python
-from training.progress_style import run_in_notebook
-run_in_notebook(["./kai", "verify", "cpt"])
-# 其他實驗：["./kai", "doctor"]、["./kai", "plan", "cpt", "--data", "data/cpt"]、
-# 或 ["./kai", "bench-train", "--model", "Qwen/Qwen3.5-0.8B"]
+%load_ext training.notebook
 ```
 
-輔助函式執行的是同一個 CLI（含獨立的 `.venv`，也可明確指定 `.venv/bin/python` 後接 `kai`）。Doctor、Verify、有推薦結果的 Plan、Bench-train 成功完成後，才清掉 cell 輸出、顯示報告。失敗時保留診斷 log；退出狀態和指定的 JSON 檔案皆不受影響。也可用 Notebook 本身的 Python 直接呼叫 `result = training.cli.main([...])`，請以變數接住回傳值，避免 IPython 額外印出原始字典。
+之後每個指令都可直接用原本的 CLI 參數，將 `!./kai` 換成 `%kai`，並讓指令獨佔一個 cell：
+
+```python
+%kai verify cpt --kai
+```
+
+其他範例：`%kai doctor`、`%kai plan cpt --data data/cpt`、`%kai bench-train --model Qwen/Qwen3.5-0.8B`。
+
+`%kai` 使用既有的 Notebook 輔助函式執行同一個 CLI，優先使用 KAI checkout 的 `.venv`，若沒有則使用 Notebook 核心的 Python。執行時即時輸出 log；Doctor、Verify、有推薦結果的 Plan、Bench-train 成功完成後才清掉 cell、顯示結構化報告。失敗時保留診斷 log，退出狀態與指定的 JSON 檔案皆不受影響。需要從 Python 程式呼叫時，仍可使用 `training.progress_style.run_in_notebook([...])`。
 
 真正的互動終端機亦會在成功完成同樣實驗後清掉可見畫面（保留 scrollback），再顯示相同結構化報告。pipe、重導向、非互動終端機與失敗指令不會清畫面。
 
-一般 `!./kai …` shell 指令仍會即時輸出 log；前端支援時可原地更新一列進度，但 shell 子程序無法可靠清掉整個 cell。需要完整清理時請用上述 Python 輔助函式。 `plan --json` 仍維持原始 JSON 輸出。輔助函式也支援 `train`（含 FSDP2／DDP，只有 rank 0 發送進度），不會清掉訓練 log。`clean`、`prepare`、`train` 原有進度條、摘要與指標保留；`--log-format json` 與 `metrics.jsonl` 不受影響。
+一般 `!./kai …` shell 指令仍會即時輸出 log；前端支援時可原地更新一列進度，但 shell 子程序無法可靠清掉整個 cell。需要完整清理時請用 `%kai`。`plan --json` 仍維持原始 JSON 輸出。`%kai` 也支援 `train`（含 FSDP2／DDP，只有 rank 0 發送進度），不會清掉訓練 log。`clean`、`prepare`、`train` 原有進度條、摘要與指標保留；`--log-format json` 與 `metrics.jsonl` 不受影響。
 
 要開始新的全量 CPT／SFT，可用 `plan` 給的指令；手動執行時請指定底模和輸出路徑。若輸出目錄已存在，新訓練會另外建立 `run-NNNN/` 子目錄。接上一階段或續訓時，請保留原本的模型來源。 若在 DDP／FSDP2 沿用輸出目錄，請讓 KAI 啟動各進程；直接用 `torchrun` 時，請傳入尚未使用的輸出路徑。
 

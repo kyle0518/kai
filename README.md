@@ -69,6 +69,8 @@ source .venv/bin/activate
 ./kai doctor
 ```
 
+In Jupyter/Kaggle, from the KAI checkout, run `%load_ext training.notebook` once per kernel, then use `%kai doctor` or `%kai verify cpt --kai` in a cell. The same CLI arguments apply, with live logs replaced by the final report on success. See the [notebook CLI instructions](docs/reference/cli-reference.md#train).
+
 Continue after `GPU environment checks passed`. To require working Gated DeltaNet acceleration:
 
 ```bash

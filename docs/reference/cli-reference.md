@@ -125,20 +125,25 @@ The generated answers are intended for `./kai train rl --verifier json`. Keep th
 <a id="train"></a>
 ## Train: `./kai train`
 
-In Jupyter/Kaggle, use the existing notebook helper in a dedicated Python cell to see live logs while an experiment runs, then replace the cell output with a structured final report:
+In Jupyter/Kaggle, from the KAI checkout, initialize the notebook extension once per kernel:
 
 ```python
-from training.progress_style import run_in_notebook
-run_in_notebook(["./kai", "verify", "cpt"])
-# Other commands: ["./kai", "doctor"], ["./kai", "plan", "cpt", "--data", "data/cpt"],
-# or ["./kai", "bench-train", "--model", "Qwen/Qwen3.5-0.8B"]
+%load_ext training.notebook
 ```
 
-The helper runs the same CLI (including its separate `.venv`, or an explicit `.venv/bin/python` followed by `kai`). It clears output only after a successful Doctor, Verify, Plan with a recommendation, or Bench-train and renders the report. Failed commands retain their diagnostic output; exit codes and requested JSON files are unchanged. A direct kernel call such as `result = training.cli.main([...])` also supports reports; use an assignment to avoid IPython displaying the returned dictionary.
+Then use the same CLI arguments in dedicated cells (replace `!./kai` with `%kai`):
+
+```python
+%kai verify cpt --kai
+```
+
+Other examples: `%kai doctor`, `%kai plan cpt --data data/cpt`, or `%kai bench-train --model Qwen/Qwen3.5-0.8B`.
+
+The magic uses the existing notebook helper to launch the normal CLI in the checkout's `.venv` if available (otherwise the kernel's Python). It streams logs while running, then clears the cell and renders the report after successful Doctor, Verify, Plan with a recommendation, or Bench-train. Failures retain their diagnostic output; exit codes and requested JSON files are unchanged. For Python code, the underlying helper remains available as `run_in_notebook([...])` from `training.progress_style`.
 
 A real interactive terminal also replaces the visible screen with the same final report on success, without erasing scrollback. Pipes, redirected output, noninteractive terminals, and failed commands are never cleared.
 
-Ordinary `!./kai …` shell cells still stream live logs; they can update a progress row when the frontend supports it, but a shell subprocess cannot reliably clear the whole cell. Use the Python helper when full cell replacement is desired. `plan --json` remains raw JSON. The helper also supports `train`, including FSDP2 / DDP (rank 0 supplies progress), without clearing its training logs. `clean`, `prepare` and `train` keep the same progress bars, final summaries and metrics; `--log-format json` and `metrics.jsonl` are unaffected.
+Ordinary `!./kai …` shell cells still stream live logs; they can update a progress row when the frontend supports it, but a shell subprocess cannot reliably clear the whole cell. Use `%kai` for full cell replacement. `plan --json` remains raw JSON. The magic also supports `train`, including FSDP2 / DDP (rank 0 supplies progress), without clearing its training logs. `clean`, `prepare` and `train` keep the same progress bars, final summaries and metrics; `--log-format json` and `metrics.jsonl` are unaffected.
 
 For a fresh full-weight CPT or SFT run, copy the planner's command. If you build the command yourself, specify a model and an output path. If the output directory already exists, a fresh run uses a new `run-NNNN/` child. When resuming or starting from an earlier stage, keep the recorded model source. To reuse an existing output with DDP or FSDP2, let KAI launch the workers. With an external `torchrun`, pass an unused output path.
 

@@ -69,6 +69,8 @@ source .venv/bin/activate
 ./kai doctor
 ```
 
+在 Jupyter／Kaggle 的 KAI checkout 中，每次啟動 Notebook 核心只需執行一次 `%load_ext training.notebook`，之後 cell 可直接用 `%kai doctor` 或 `%kai verify cpt --kai`。CLI 參數相同，執行中保留即時 log，成功後改成結構化報告。詳見 [Notebook CLI 說明](docs/reference/cli-reference.zh-TW.md#train)。
+
 看到 `GPU environment checks passed` 再繼續。若要驗證 Gated DeltaNet 加速核心也能實際運作：
 
 ```bash
