@@ -15,7 +15,12 @@ def header(experiment, report):
     if settings := report.get('architecture'):
         print('Architecture | ' + architecture_label(dict(settings, ple=report['ple_groups'],
                                                           mtp=report.get('mtp'), lastkv=settings.get('lastkv_chunk_size'))))
-    if layout_kind == 'mp':
+    if report.get('lanes'):
+        print('Auto sweep | disjoint single-GPU lanes; multi-GPU phases run exclusively', flush=True)
+        for lane in report['lanes']:
+            print(f"  {lane['id']} | cuda {lane['cuda_indices']} | {lane['precision']} | "
+                  f"{lane['max_length']} tokens | {', '.join(lane['groups'])}", flush=True)
+    elif layout_kind == 'mp':
         label = args.parallelism if combo else 'MP serial vs pipeline'
         print(f'{label} | {args.mp_size} GPUs | cuts {args.mp_cuts}', flush=True)
     elif combo:
@@ -97,8 +102,10 @@ def summary(experiment, report):
     packed_gdn = focus == 'packed-gdn'
     baseline_key = 'vs_' + baseline_name
     hide_baseline = packed_gdn or focus in ('compile', 'kernels', *GROUP_FOCUS)
-    baseline_header = '' if hide_baseline else f'vs {baseline_name:<8}   '
-    print(f'\nAblation             CE         Control             tok/s   vs ctrl   {baseline_header}Peak saved    Result')
+    grouped = bool(report.get('lanes'))
+    baseline_header = '' if hide_baseline else ('vs local      ' if grouped else f'vs {baseline_name:<8}   ')
+    lane_header = 'GPU(s)     ' if grouped else ''
+    print(f'\nAblation             {lane_header}CE         Control             tok/s   vs ctrl   {baseline_header}Peak saved    Result')
     for row in report['runs']:
         check = row.get('comparison')
         if not check or row['name'].startswith('repeat-'):
@@ -107,7 +114,8 @@ def summary(experiment, report):
         delta = f"{check['speed_delta']:+.1%}" if row['control'] else '-'
         baseline = f"{row[baseline_key]:+.1%}" if baseline_key in row else '-'
         net = '' if hide_baseline else f' {baseline:>13}'
-        print(f"{row['name']:<20} {row['policy']['backend']:<10} {row['control'] or '-':<16} "
+        lane = (f"{','.join(map(str, row.get('cuda_indices', ()))):<10} " if grouped else '')
+        print(f"{row['name']:<20} {lane}{row['policy']['backend']:<10} {row['control'] or '-':<16} "
               f"{row['tokens_per_second']:>8.1f} {delta:>9}{net} {memory:>12}    {check['verdict']}")
     incomplete = [r for r in report['runs'] if r['status'] != 'passed']
     if incomplete:

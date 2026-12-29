@@ -7,6 +7,9 @@ GROUP_FOCUS = ('fsdp2', 'ddp', *CONTEXT_MODES)
 
 MP = ('mp', 'mp-pipeline')
 CHECKS = ('ce', 'checkpoint', 'transfer', 'kernels', 'parallel', 'packing', 'compile')
+# Plan chooses mature distributed layouts; Verify's default scope is the
+# execution optimizations. Keep the multi-card strategy group explicitly opt-in.
+DEFAULT_CHECKS = tuple(group for group in CHECKS if group != 'parallel')
 FEATURES = ('compile', 'checkpoint', 'ce', 'pipeline', 'packing', 'h2d', 'attention', 'fused-ops',
             'grad-copy', 'fsdp-keep', 'fsdp-accumulate', 'fsdp-prefetch')
 

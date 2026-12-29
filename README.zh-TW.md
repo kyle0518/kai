@@ -91,7 +91,7 @@ source .venv/bin/activate
 ./kai doctor --gpu-tests --json gpu-tests.json
 ```
 
-使用小型本機測試模型及合成資料，不下載模型權重或資料集。Doctor GPU tests 與 Verify 預設沒有總時間上限，會嘗試所有相容項目。可以只選需要的群組（例如 `--gpu-tests transfer ce parallel`），也可以選填 `--budget-seconds N` 明確限制總時間。獨立的 `--timeout N` 無進度保護會停止卡住的程序（預設 900 秒）。`partial` 表示有測試被跳過，**不代表所有 GPU 測試通過**；失敗、逾時或完全沒有通過的測試會回傳非零。若要比較 CPT 執行優化的 loss、梯度、顯存峰值與吞吐量，使用 `./kai verify cpt --json verify.json`（預設自動測所有相容群組，只要單測部分才加 `--checks`），詳見[消融驗證指南](docs/guides/verify.zh-TW.md)。
+使用小型本機測試模型及合成資料，不下載模型權重或資料集。Doctor GPU tests 與 Verify 預設沒有總時間上限，會嘗試預設範圍內的相容項目。可以只選需要的群組（例如 `--gpu-tests transfer ce parallel`），也可以選填 `--budget-seconds N` 明確限制總時間。獨立的 `--timeout N` 無進度保護會停止卡住的程序（預設 900 秒）。`partial` 表示有測試被跳過，**不代表所有 GPU 測試通過**；失敗、逾時或完全沒有通過的測試會回傳非零。若要比較 CPT 執行優化的 loss、梯度、顯存峰值與吞吐量，使用 `./kai verify cpt --json verify.json`（預設測相容執行優化；獨立多卡策略需選用 `--checks parallel`），詳見[消融驗證指南](docs/guides/verify.zh-TW.md)。
 
 本機也可以用 CPU 驗證這個工具本身：
 

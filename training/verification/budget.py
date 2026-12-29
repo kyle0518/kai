@@ -49,7 +49,8 @@ def launch_window(experiment, arm, remaining_costs, pair, *, repeat, now, option
     reserve = (optional or arm.packed or arm.grouped) and not repeat and experiment.focus not in ('combo', 'packing')
     # Default whole-scope coverage takes priority over a reverse-order speed
     # confirmation. Focused checks retain their existing confirmation reserve.
-    if getattr(experiment.args, 'sweep', False) and not getattr(experiment.args, 'checks', None):
+    if getattr(experiment.args, 'sweep', False) and (not getattr(experiment.args, 'checks', None)
+                                                      or getattr(experiment.args, '_whole_sweep', False)):
         reserve = False
     if reserve and pair:
         deadline -= 1.05 * sum(map(cost, pair))

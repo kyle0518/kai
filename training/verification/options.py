@@ -4,7 +4,7 @@ from pathlib import Path
 
 from .. import activations, fsdp2, kernels
 from ..arguments import CONTEXT_MODES
-from .recipe import CHECKS, FEATURES, GROUP_FOCUS, MP, SINGLE_SEQUENCE, fixed_layout, layout, modified_backbone
+from .recipe import CHECKS, DEFAULT_CHECKS, FEATURES, GROUP_FOCUS, MP, SINGLE_SEQUENCE, fixed_layout, layout, modified_backbone
 
 
 def add_options(parser):
@@ -64,7 +64,7 @@ def check_combination(parser, args):
             return
         if args.compile_mode is not None:
             parser.error('Use --checks compile for both modes, or --focus compile for one scope')
-        if args.token_budget is not None and not (args.data or 'packing' in (args.checks or CHECKS)):
+        if args.token_budget is not None and not (args.data or 'packing' in (args.checks or DEFAULT_CHECKS)):
             parser.error('Use --checks packing with --token-budget for mixed-length synthetic data')
         # A parallel-only request still prefers FSDP2 where it fits, but a
         # single visible GPU can report unsupported comparisons normally.
@@ -155,7 +155,7 @@ def parse(argv, *, started, description):
     p.add_argument('--data', help='prepared KAI data directory for real length and supervision shapes')
     p.add_argument('--device', choices=['cuda', 'cpu'], default='cuda')
     p.add_argument('--parallelism', choices=['auto', 'single', 'ddp', 'fsdp2', *MP], default='auto',
-                   help='auto compares single and DDP, or fits one layout across all fixed combo arms')
+                   help='auto schedules independent sweep groups on fitting GPUs; combo keeps one common layout')
     from ..mp_layout import parse_cuts
     p.add_argument('--nproc', type=int)
     p.add_argument('--mp-size', type=int, help='number of visible stages for --focus mp')
@@ -173,7 +173,7 @@ def parse(argv, *, started, description):
     p.add_argument('--dense', action='store_true',
                    help='test the unmodified backbone. Default CPT --focus all uses full KAI')
     p.add_argument('--checks', nargs='+', choices=CHECKS,
-                   help='optional subset of verification groups, in order (default: all compatible groups)')
+                   help='optional verification groups in order (default excludes parallel; use --checks parallel to test distributed strategies)')
     add_lastkv_option(p)
     add_options(p)
     add_model_options(p)

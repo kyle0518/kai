@@ -44,7 +44,7 @@ def machine(monkeypatch):
     return run, free, calls
 
 
-def test_bare_cpt_sweep_pins_backbone_and_fits_the_whole_control_pair(machine, capsys):
+def test_bare_cpt_sweep_fits_each_group_and_pins_backbone(machine, capsys):
     _, _, calls = machine
     report = verify.main(['cpt'])
     anchor = calls[0]
@@ -55,14 +55,28 @@ def test_bare_cpt_sweep_pins_backbone_and_fits_the_whole_control_pair(machine, c
     assert report['optimizer'] == 'mix' and anchor['linear_ce']['backend'] == 'chunked'
     assert anchor['ple_groups'] and anchor['mtp_depth'] == 2
     assert report['coverage']['matched'] >= 8
+    assert {group for lane in report['lanes'] for group in lane['groups']} == set(report['sweep_groups'])
+    assert report['max_concurrent_lanes'] == 2
+    assert any(len(lane['cuda_indices']) == 1 for lane in report['lanes'])
+    assert 'parallel' not in report['sweep_groups']
+    assert any(len(lane['cuda_indices']) == 2 for lane in report['lanes'])  # model/arm memory needs placement
+    assert all(p.get('fsdp_policy', 'full') == 'full' and not p.get('fsdp_prefetch_depth')
+               and not p.get('mp_pipeline') and not p.get('ddp_batched_grad_copy') for p in calls)
     for trial in calls:
         for key in ('architecture_config', 'ple_groups', 'mtp_depth', 'mtp_min_depth', 'optimizer_mix',
-                    'mp_size', 'mp_cuts', 'lastkv_chunk_size'):
+                    'lastkv_chunk_size'):
             assert trial[key] == anchor[key]
-        for key in ('supervised_tokens', 'effective_tokens', 'examples'):
-            assert trial['workload'][key] == anchor['workload'][key]
-        assert sorted(row[0] for rank in trial['workload']['ranks'] for batch in rank for row in batch) == list(range(4))
+        assert sorted(row[0] for rank in trial['workload']['ranks'] for batch in rank for row in batch) == list(range(trial['workload']['examples']))
         assert trial['verify_combo'] and trial['activation_checkpointing']
+    by_name = {row['name']: row for row in report['runs']}
+    for row in report['runs']:
+        if row.get('comparison') and row.get('control'):
+            control = by_name[row['control']]
+            assert row['lane'] == control['lane']
+            assert row['cuda_indices'] == control['cuda_indices']
+            assert row['precision'] == control['precision']
+            assert row['supervised_tokens'] == control['supervised_tokens']
+            assert row['effective_tokens'] == control['effective_tokens']
     assert {trial['compile_mode'] for trial in calls} == {'off', 'block', 'mlp'}
     assert {trial['activation_checkpointing'] for trial in calls} == {
         'alternate', 'full', 'mixer', 'mlp', 'off', 'offload'}

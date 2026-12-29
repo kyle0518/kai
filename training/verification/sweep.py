@@ -2,7 +2,7 @@
 from dataclasses import dataclass, replace
 
 from .. import fsdp2, kernels
-from .recipe import CHECKS, modified_backbone
+from .recipe import DEFAULT_CHECKS, modified_backbone
 from .request import Arm
 
 
@@ -180,16 +180,21 @@ def retry_command(exp, options):
     return join([*map(str, command), *split(options)])
 
 
-def measure(runner):
+def baseline_arm(exp):
+    world = len(exp.indices) if exp.layout in ('fsdp2', 'ddp') else 1
+    return Arm(policy=dict(backend='chunked', chunk_size=exp.args.chunk_size), world=world, dense_attention='sdpa')
+
+
+def measure(runner, *, planned=None):
     exp, report = runner.experiment, runner.report
     args = exp.args
-    world = len(exp.indices) if exp.layout in ('fsdp2', 'ddp') else 1
-    base = Arm(policy=dict(backend='chunked', chunk_size=args.chunk_size), world=world, dense_attention='sdpa')
+    base = baseline_arm(exp)
     spec = base.workload(exp)
     if not all(spec['ranks']):
         raise ValueError('Increase --examples to supply each rank with a microbatch')
-    selected = list(args.checks or CHECKS)
-    tests = ordered(list(candidates(exp, base)), selected, bool(args.checks))
+    selected = list(args.checks or DEFAULT_CHECKS)
+    tests = ordered(list(candidates(exp, base)) if planned is None else planned, selected,
+                    bool(args.checks) and not getattr(args, '_whole_sweep', False))
     report.update(parallelism=args.parallelism, batch_size=args.batch_size, workload=spec,
                   sweep_groups=selected, checks=[])
     print(f"Execution sweep | {', '.join(selected)} | chunked/{args.chunk_size} + full checkpoint control",
@@ -263,7 +268,8 @@ def coverage(report):
                               pending=len(pending), complete=complete, pending_groups=remaining,
                               all_requested_tested=bool(complete and not excluded and not deferred),
                               status=label.lower().replace(' ', '_'),
-                              scope='selected layout, workload, architecture and precision')
+                              scope=('each scheduled lane: fixed layout, workload, architecture and precision' if report.get('lanes')
+                                     else 'selected layout, workload, architecture and precision'))
     report['ok'] = complete
     print(f"Coverage | {label} | {matched} matched, {drift} drift measured / {eligible} eligible comparisons | "
           f"{excluded} unavailable | {deferred} deferred outside this layout/workload | "

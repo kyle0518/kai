@@ -128,6 +128,8 @@ class Runner:
         try:
             if getattr(exp.args, 'sweep', False):
                 validate(row, self.report)
+                if row['cuda_indices'] != ref['cuda_indices']:
+                    raise ValueError('unmatched device placement')
                 info = row.get('compile') or {}
                 if arm.compile_mode != 'off' and (info.get('mode') != arm.compile_mode or not info.get('graphs')):
                     raise ValueError('missing compiled graphs')

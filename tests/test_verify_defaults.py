@@ -58,14 +58,14 @@ class VerificationDefaultTests(unittest.TestCase):
                 (['--loop', '--ple'], 'dualloop', True)):
             with self.subTest(flags=flags):
                 report, calls = self.invoke(flags)
-                self.assertEqual(tuple(report['sweep_groups']), recipe.CHECKS)
+                self.assertEqual(tuple(report['sweep_groups']), recipe.DEFAULT_CHECKS)
                 self.assertIsNone(report['budget_seconds'])
                 self.assertEqual(report['idle_timeout_seconds'], 900)
                 self.assertTrue(all(p['end_by'] is None and p['progress_timeout'] for p in calls))
                 self.assertEqual(report['architecture']['architecture'], architecture)
                 self.assertGreaterEqual(report['examples'], 4)
                 self.assertEqual(report['shapes'], 'synthetic mixed lengths')
-                self.assertEqual({row['group'] for row in report['checks']}, set(recipe.CHECKS))
+                self.assertEqual({row['group'] for row in report['checks']}, set(recipe.DEFAULT_CHECKS))
                 self.assertTrue(any(p['workload']['packing'] == 'bfd' for p in calls))
                 self.assertTrue(any(p['activation_checkpointing'] == 'alternate' for p in calls))
                 self.assertTrue(all(p['architecture_config'] == calls[0]['architecture_config']
@@ -73,6 +73,8 @@ class VerificationDefaultTests(unittest.TestCase):
                 self.assertTrue(all(p['workload']['effective_tokens'] == calls[0]['workload']['effective_tokens']
                                     and p['workload']['supervised_tokens'] == calls[0]['workload']['supervised_tokens']
                                     for p in calls))
+                self.assertNotIn('parallel', report['sweep_groups'])
+                self.assertFalse(any(p['mode'] in ('ddp', 'fsdp2', 'split', 'cp', 'cp-fsdp2') for p in calls))
                 self.assertGreater(report['coverage']['matched'], 0)
                 self.assertGreater(report['coverage']['unavailable'], 0)
                 self.assertTrue(report['coverage']['deferred'])  # CPU compile needs a focused test.
@@ -131,6 +133,132 @@ class VerificationDefaultTests(unittest.TestCase):
         self.assertEqual(report['coverage']['unavailable'], 1)
         self.assertEqual(report['coverage']['pending'], 1)
         self.assertFalse(report['ok'])
+
+    def test_auto_gpu_groups_run_independently_and_multi_gpu_phase_is_exclusive(self):
+        import os
+        from threading import Barrier, Lock
+        from transformers import Qwen3_5TextConfig
+        import torch
+        from kai_model import ce
+        from training import kernels, precision
+        from training.experiment_report import render
+
+        cfg = Qwen3_5TextConfig(vocab_size=128, hidden_size=32, intermediate_size=64,
+                               num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1,
+                               head_dim=16, linear_key_head_dim=8, linear_value_head_dim=8,
+                               linear_num_key_heads=2, linear_num_value_heads=2,
+                               layer_types=['linear_attention'] * 3 + ['full_attention'])
+        active, first, calls = set(), set(), []
+        lock, rendezvous = Lock(), Barrier(2, timeout=10)
+        overlap, concurrent = [False], [True]
+
+        def worker(layout, visible, *, payload, **_):
+            cards = tuple(layout.cards)
+            with lock:
+                self.assertFalse(active.intersection(cards), 'overlapping GPU workers')
+                active.update(cards)
+                calls.append((cards, visible, payload.copy()))
+                wait = concurrent[0] and len(cards) == 1 and cards[0] not in first
+                if wait:
+                    first.add(cards[0])
+                if len(active) == 2 and len(cards) == 1:
+                    overlap[0] = True
+            try:
+                if wait:
+                    rendezvous.wait()
+                spec = payload['workload']
+                # Different device speeds are intentional: only the local
+                # control may be used for the relative effect.
+                rate = 100. * (cards[0] + 1)
+                if payload['linear_ce']['backend'] != 'chunked' or payload['activation_checkpointing'] != 'full':
+                    rate *= 1.2
+                row = dict(status='passed', gradients=[.1, .2], first_loss=4., first_grad_norm=3.,
+                           tokens_per_second=rate, effective_tokens_per_second=rate,
+                           measured_peak_bytes=[100] * len(cards), gdn_dispatch=['torch'],
+                           supervised_tokens=spec['supervised_tokens'], effective_tokens=spec['effective_tokens'],
+                           step_seconds=[spec['supervised_tokens'] / rate] * payload['samples'], warmup_seconds=.1)
+                if payload.get('snapshot_path') and not payload.get('reuse_snapshot'):
+                    row.update(snapshot_status='saved', initialization_seconds=.01)
+                if payload.get('activation_checkpointing') == 'offload':
+                    row['offloaded_bytes'] = 256
+                return row
+            finally:
+                with lock:
+                    active.difference_update(cards)
+
+        missing = dict(installed=False, reason='not installed', version=None)
+        with TemporaryDirectory() as folder, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            target = Path(folder) / 'verify.json'
+            flags = ['verify', 'cpt', '--dense', '--model', 'fixture', '--max-length', '32', '--examples', '4',
+                     '--checks', 'ce', 'checkpoint', 'parallel', '--budget-seconds', '60', '--json', str(target),
+                     '--gdn-kernels', 'off']
+            with (patch.dict(os.environ, CUDA_VISIBLE_DEVICES='GPU-a,GPU-b'),
+                  patch.object(torch.cuda, 'device_count', return_value=2),
+                  patch.object(torch.cuda, 'get_device_name', side_effect=lambda i: f'fixture-{i}'),
+                  patch.object(torch.cuda, 'mem_get_info', return_value=(48 << 30, 48 << 30)) as memory,
+                  patch.object(precision, 'capable', side_effect=lambda _t, i: NS(bf16=i == 1, fp16=True)),
+                  patch.object(torch.distributed, 'is_nccl_available', return_value=True),
+                  patch.object(hardware, 'model_revision', return_value='fixture-revision'),
+                  patch.object(qwen, 'config_for_model', return_value=cfg),
+                  patch.object(ce, 'fused_availability', return_value=missing),
+                  patch.object(ce, 'cut_availability', return_value=missing),
+                  patch.object(kernels, 'for_model', return_value=()),
+                  patch.object(kernels, 'installed', return_value=False),
+                  patch.object(weights, 'snapshot', return_value=nullcontext('/private/fixture')),
+                  patch.object(plan_benchmark, 'worker_command', side_effect=worker)):
+                report = cli.main(flags)
+                original_calls = list(calls)
+                self.assertEqual(json.loads(target.read_text())['coverage'], report['coverage'])
+                # A GPU that cannot fit any arm must not be given work even
+                # though it is visible and native/FP32 precision is available.
+                concurrent[0] = False
+                calls.clear()
+                memory.side_effect = lambda i: ((1 << 20) if i == 0 else (48 << 30), 48 << 30)
+                smaller = cli.main(['verify', 'cpt', '--dense', '--model', 'fixture', '--max-length', '32',
+                                    '--checks', 'ce', 'checkpoint', '--gdn-kernels', 'off'])
+                self.assertEqual(smaller['max_concurrent_lanes'], 1)
+                self.assertEqual(smaller['cuda_indices'], [1])
+                self.assertTrue(all(cards == (1,) for cards, _, _ in calls))
+                calls[:] = original_calls
+        self.assertTrue(overlap[0])
+        self.assertFalse(active)
+        self.assertEqual(report['max_concurrent_lanes'], 2)
+        self.assertEqual(set(report['cuda_indices']), {0, 1})
+        self.assertEqual(report['sweep_groups'], ['ce', 'checkpoint', 'parallel'])
+        self.assertTrue(any(len(cards) == 2 for cards, _, _ in calls))
+        multi_start = next(i for i, (cards, _, _) in enumerate(calls) if len(cards) == 2)
+        self.assertTrue(all(len(cards) == 1 for cards, _, _ in calls[:multi_start]))
+        self.assertTrue(all(len(cards) == 2 for cards, _, _ in calls[multi_start:]))
+        self.assertTrue(all(visible == ','.join(('GPU-a', 'GPU-b')[i] for i in cards)
+                            or visible is None and cards == (0, 1) for cards, visible, _ in calls))
+        # Optional arms may reserve time for a local reverse recheck, but
+        # no lane starts a new total budget.
+        deadline = calls[0][2]['end_by']
+        self.assertTrue(all(p['end_by'] <= deadline for _, _, p in calls))
+        self.assertEqual(calls[multi_start][2]['end_by'], deadline)
+        self.assertTrue(all(p['progress_timeout'] for _, _, p in calls))
+        self.assertEqual(sum(bool(p.get('snapshot_path') and not p.get('reuse_snapshot')) for _, _, p in calls), 1)
+        by_name = {row['name']: row for row in report['runs']}
+        for row in report['runs']:
+            if row.get('control') and row.get('comparison'):
+                control = by_name[row['control']]
+                self.assertEqual(row['cuda_indices'], control['cuda_indices'])
+                self.assertEqual(row['precision'], control['precision'])
+                self.assertEqual(row['lane'], control['lane'])
+                self.assertAlmostEqual(row['comparison']['speed_delta'],
+                                       row['tokens_per_second'] / control['tokens_per_second'] - 1)
+        self.assertIn('GPU lanes', render('verify', [], report))
+
+    def test_explicit_device_layout_never_enables_extra_verify_lanes(self):
+        from training.verification.parallel import eligible
+        for flags in (['--parallelism', 'single'], ['--parallelism', 'fsdp2'],
+                      ['--parallelism', 'ddp'], ['--parallelism', 'mp', '--mp-size', '2']):
+            _, args = options.parse(['cpt', '--dense', *flags], started=0, description='')
+            spec = NS(cpu=False, count=2, args=NS(_verify_model_budget=(None, {'shape': True})))
+            self.assertFalse(eligible(args, spec))
+        _, args = options.parse(['cpt', '--dense'], started=0, description='')
+        spec = NS(cpu=True, count=2, args=NS(_verify_model_budget=(None, {'shape': True})))
+        self.assertFalse(eligible(args, spec))
 
     def test_selected_layout_and_architecture_gate_candidates(self):
         from kai_model import ce

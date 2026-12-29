@@ -25,7 +25,11 @@ def run(args, torch):
         return gdn.run(args, torch, worker=plan_benchmark.worker_command, clock=perf_counter)
     with snapshot() as path:
         spec, report = experiment.prepare(args, torch, clock=perf_counter)
-        return suite.run(Runner(spec, report, plan_benchmark.worker_command, perf_counter, path))
+        runner = Runner(spec, report, plan_benchmark.worker_command, perf_counter, path)
+        from .verification import parallel
+        if parallel.eligible(args, spec):
+            return parallel.run(runner, args, torch)
+        return suite.run(runner)
 
 
 def main(argv=None):

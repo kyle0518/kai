@@ -75,7 +75,12 @@ def cuda_setup(args, torch, count):
 
     print('Checking per-GPU memory before allocating synthetic weights', flush=True)
     options = SimpleNamespace(**{'architecture': 'dense', **vars(args)})
-    revision, model = hardware.model_budget(options, torch)
+    cached = getattr(args, '_verify_model_budget', None)
+    revision, model = cached if cached is not None else hardware.model_budget(options, torch)
+    if getattr(args, 'sweep', False) and getattr(args, '_combo_auto', False):
+        # The allocation-free shape inventory is independent of test group and
+        # reused when the automatic scheduler fits each group's placement.
+        args._verify_model_budget = revision, model
     if recipe.fixed_layout(args):
         from . import fit as fitting
         if fit := fitting.choose(args, torch, count, model):

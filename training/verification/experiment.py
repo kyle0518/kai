@@ -79,7 +79,7 @@ def prepare(args, torch, *, clock):
             from kai_model.context_parallel import validate_config
             validate_config(config, len(indices))
         sweep = getattr(args, 'sweep', False)
-        selected = getattr(args, 'checks', None) or recipe.CHECKS
+        selected = getattr(args, 'checks', None) or recipe.DEFAULT_CHECKS
         varied = sweep and 'packing' in selected
         if combo and args.examples is None:
             ranks = len(indices) if layout_kind in ('ddp', 'fsdp2') else 1

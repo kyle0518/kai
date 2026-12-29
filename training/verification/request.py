@@ -111,7 +111,9 @@ def launch(worker, clock, experiment, arm, spec, payload, *, name, control, rema
     reserved = f' | {end_by-deadline:.0f}s reserved for recheck' if deadline < end_by else ''
     label = f'{name:<20}' if focus == 'combo' else f'{name:<20} vs {control or "base":<16}'
     available = 'no total time limit' if math.isinf(remaining) else f'{remaining:.0f}s available'
-    print(f'{label} | {available}{reserved} | {args.timeout}s without progress', flush=True)
+    lane = getattr(args, '_verify_lane', '')
+    tag = f'[{lane}] ' if lane else ''
+    print(f'{tag}{label} | {available}{reserved} | {args.timeout}s without progress', flush=True)
     batches = sum(map(len, spec['ranks']))
     physical = spec['effective_tokens'] if arm.packed else padded_positions(spec)
     padding = 1 - spec['effective_tokens'] / physical
@@ -129,7 +131,7 @@ def launch(worker, clock, experiment, arm, spec, payload, *, name, control, rema
             done, total, unit = count
             message += f' | {done}/{total} {unit}'
         left = '' if math.isinf(deadline) else f' | {max(0, deadline - clock()):.0f}s left'
-        print(f'  {message}{left}', flush=True)
+        print(f'  {tag}{message}{left}', flush=True)
     row = worker(layout, visible, payload=payload, timeout=args.timeout, startup_timeout=args.timeout,
                  show_progress=progress)
     if 'warmup_limit' in payload:

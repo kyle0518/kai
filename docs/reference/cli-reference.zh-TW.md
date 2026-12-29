@@ -7,7 +7,9 @@
 <a id="verify"></a>
 ## GPU 消融實驗 `./kai verify`
 
-直接執行 `./kai verify cpt` 預設在完整 KAI、`mix` 和自動估算的共同分卡上，使用變長樣本、暖機一次、計時三次，自動嘗試所有相容的執行優化群組。用 `--dense` 測原始模型或自行指定架構開關，仍會自動測試且固定原架構。只有需要單測部分群組時才指定 `--checks ce checkpoint transfer kernels parallel packing compile`。覆蓋率分別列出數值匹配、FP8 偏差量測、不相容、其他布局待測和時間不足的項目。預算不足不算完成。Plan 和 Train 只開啟自行指定的架構功能，單項 `--focus` 也須指定 `--kai` 才套用整組架構。
+直接執行 `./kai verify cpt` 預設在完整 KAI、`mix` 和自動估算的各群組分卡上，使用變長樣本、暖機一次、計時三次，自動嘗試相容的執行優化群組。用 `--dense` 測原始模型或自行指定架構開關，仍會自動測試且固定原架構。預設群組是 `ce checkpoint transfer kernels packing compile`。獨立 DDP／FSDP2／MP／CP 多卡策略消融預設不跑，由 Plan 選擇多卡布局；需要時再指定 `--checks parallel` 或對應的 `--focus`。其他群組仍可在單卡放不下時使用多卡布局。覆蓋率分別列出數值匹配、FP8 偏差量測、不相容、其他布局待測和時間不足的項目。預算不足不算完成。Plan 和 Train 只開啟自行指定的架構功能，單項 `--focus` 也須指定 `--kai` 才套用整組架構。
+
+自動布局偵測到多張 CUDA GPU、且有多個驗證群組時，會依每組的顯存估算及核心相容性，把可單卡執行的獨立群組分派到不同 GPU 同時測量。每條測試路徑在同一卡、同精度及同工作量上測自己的對照組，不拿異質卡的結果算加速。需要多卡的群組（包含明確指定的 `parallel`）會單獨安排階段，等其他測試結束釋放 GPU 再啟動。明確指定 `--parallelism single|ddp|fsdp2|mp|mp-pipeline` 或單項 `--focus` 時，仍沿用指定布局。報告會標示各路徑的 GPU、精度、長度及本地對照。並行短測仍會共用 CPU、I/O，重要的效能結論建議再單獨複測。
 
 Verify 預設沒有總時間上限，會嘗試所有相容的選定比較。只有需要限制整場（含程序啟動、編譯與暖機）時才加 `--budget-seconds N`。`--timeout N` 是獨立的無進度保護（預設 900 秒），有實際進度的程序不受固定單組總時長限制。選填 `--json FILE` 保存量測。用 `--focus ce` 測單卡與 DDP 的一般及分塊 CE，`--focus long-ce` 測單卡一條完整合成序列（預設 2048），`--focus packing` 測單卡分組與原生核心。各組比較相同工作量的訓練更新，並核對首步 loss 與梯度。詳見[消融驗證實驗](../guides/verify.zh-TW.md)。
 

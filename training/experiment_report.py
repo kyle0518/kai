@@ -136,6 +136,13 @@ def _verify(report):
                     ('max_length', 'Max length'), ('examples', 'Examples/update'), ('samples', 'Timed updates'),
                     ('shapes', 'Workload'), ('gdn_kernels', 'GDN kernels'), ('mtp_depths', 'MTP depths')])
     _time_limits(report)
+    if lanes := report.get('lanes'):
+        print('\nGPU lanes | matched controls remain local to each lane')
+        _table(('Lane', 'GPU indices', 'Layout', 'Precision', 'Max length', 'Groups'),
+               [[lane['id'], ','.join(map(str, lane['cuda_indices'])), lane['parallelism'],
+                 lane['precision'], str(lane['max_length']), ', '.join(lane['groups'])] for lane in lanes])
+        print(f"At most {report.get('max_concurrent_lanes', 1)} independent lanes ran at once; multi-GPU phases were exclusive.")
+        print('For stable speed estimates, repeat important comparisons in isolation.')
     if architecture := report.get('architecture'):
         from .planning.display import architecture_label
         print('  Architecture: ' + architecture_label(dict(architecture, ple=report.get('ple_groups'),
@@ -144,12 +151,12 @@ def _verify(report):
     print('\nMeasurements')
     rows = []
     for run in report.get('runs', ()):
-        rows.append([run['name'], run['status'].upper(), run.get('control') or '-',
+        rows.append([run['name'], *([run.get('lane', '-')] if lanes else []), run['status'].upper(), run.get('control') or '-',
                      _number(run.get('tokens_per_second'), ',.1f'),
                      _number(run.get('effective_tokens_per_second'), ',.1f'),
                      _peak(run.get('measured_peak_bytes')), _number(run.get('first_loss')),
                      _number(run.get('first_grad_norm')), _number(run.get('probe_seconds'), '.2f')])
-    _table(('Trial', 'Status', 'Control', 'Supervised tok/s', 'Valid tok/s', 'Peak GiB',
+    _table(('Trial', *(['Lane'] if lanes else []), 'Status', 'Control', 'Supervised tok/s', 'Valid tok/s', 'Peak GiB',
             'First loss', 'Grad norm', 'Probe s'), rows)
     for run in report.get('runs', ()):
         if reason := run.get('error') or run.get('reason'):
