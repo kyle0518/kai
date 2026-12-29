@@ -13,10 +13,15 @@ def _depths(exp, report):
         model_options = exp.model_options
         high = model_options['mtp_depth']
         warmup = getattr(exp.args, 'warmup_updates', 1)
-        depths = [mtp_config.depth_at(model_options['seed'], step, model_options['mtp_min_depth'], high)
-                  for step in range(warmup + exp.args.repeats)]
+        if getattr(exp.args, 'quick_verify', False):
+            from .screen import depths as quick_depths
+            depths = quick_depths(model_options, warmup, exp.args.repeats)
+        else:
+            depths = [mtp_config.depth_at(model_options['seed'], step, model_options['mtp_min_depth'], high)
+                      for step in range(warmup + exp.args.repeats)]
         report['mtp_depths'] = depths
-        print(f'MTP | warmup depths {depths[:warmup]} | timed depths {depths[warmup:]}', flush=True)
+        suffix = ' (quick screen may use the first two)' if getattr(exp.args, 'quick_verify', False) else ''
+        print(f'MTP | warmup depths {depths[:warmup]} | timed depths {depths[warmup:]}{suffix}', flush=True)
 
 
 def _combined(runner):

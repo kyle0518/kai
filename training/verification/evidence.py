@@ -14,7 +14,11 @@ def compare(reference, candidate, precision):
     loss_error = abs(candidate['first_loss'] - reference['first_loss'])
     loss_tol, grad_tol = ((1e-4, 1e-3) if precision == 'off' else (0.03, 0.08))
     from ..planning.timing import compare_speed
-    timing = compare_speed(reference, candidate)
+    if reference.get('quick_verify') and candidate.get('quick_verify'):
+        from .screen import compare as quick_compare
+        timing = quick_compare(reference, candidate)
+    else:
+        timing = compare_speed(reference, candidate)
     same = all(candidate[k] == reference[k] for k in ('effective_tokens', 'supervised_tokens'))
     ok = same and loss_error <= loss_tol and max(grad_error, norm_error) <= grad_tol
     if not ok:
@@ -33,7 +37,10 @@ def validate(row, report):
     for key in ('effective_tokens', 'supervised_tokens'):
         if row[key] != report['workload'][key]:
             raise ValueError(f'unmatched {key}')
-    if len(row['step_seconds']) != report['samples'] or not all(
+    count = len(row['step_seconds'])
+    early = (report.get('quick_verify') and row.get('quick_verify') and count == 2
+             and row.get('screen_stop') in ('SCREEN_SIMILAR', 'SCREEN_SLOWER'))
+    if (count != report['samples'] and not early) or not all(
             isfinite(x) and x > 0 for x in row['step_seconds']):
         raise ValueError('invalid step timings')
     if not row['gradients'] or not all(map(isfinite, row['gradients'])) or not any(row['gradients']):

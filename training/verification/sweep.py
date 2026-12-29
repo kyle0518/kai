@@ -221,6 +221,9 @@ def measure(runner, *, planned=None):
                   sweep_groups=selected, checks=[])
     print(f"Execution sweep | {', '.join(selected)} | chunked/{args.chunk_size} + full checkpoint control",
           flush=True)
+    # A downstream control is measured completely once, even if its own
+    # speed effect is uninteresting. This includes no-recompute and BFD paths.
+    runner.full_controls = {case.control for case in tests if not case.unavailable}
     if any(not case.unavailable for case in tests):
         runner.run('chunked', None, base)
     for case in tests:
@@ -258,7 +261,7 @@ def measure(runner, *, planned=None):
 def coverage(report):
     """Report measured parity, drift, exclusions and unfinished work separately."""
     rows = {row['name']: row for row in report['runs']}
-    matched, drift = 0, 0
+    matched, drift, screened = 0, 0, 0
     pending = []
     for item in report['checks']:
         if item.get('status') in ('unavailable', 'deferred'):
@@ -267,6 +270,8 @@ def coverage(report):
         check = row.get('comparison', {})
         if check.get('parity') and row['status'] == 'passed':
             matched += 1
+            if check['verdict'].startswith('SCREEN_'):
+                screened += 1
             item.update(status='matched', verdict=check['verdict'])
         elif row.get('cost_comparison') is not None:
             drift += 1
@@ -293,6 +298,13 @@ def coverage(report):
                               status=label.lower().replace(' ', '_'),
                               scope=('each scheduled lane: fixed layout, workload, architecture and precision' if report.get('lanes')
                                      else 'selected layout, workload, architecture and precision'))
+    if report.get('quick_verify'):
+        avoided = sum(max(0, report['samples'] - len(row['step_seconds'])) for row in rows.values()
+                      if row.get('screen_stop') and 'step_seconds' in row)
+        report['coverage'].update(screened=screened, full_timing_matches=matched-screened,
+                                  timed_updates_avoided=avoided)
+        print(f"Quick timing evidence | {screened} preliminary screens, {matched-screened} full matched measurements "
+              f"| {avoided} timed update(s) avoided", flush=True)
     report['ok'] = complete
     print(f"Coverage | {label} | {matched} matched, {drift} drift measured / {eligible} eligible comparisons | "
           f"{excluded} unavailable | {deferred} deferred outside this layout/workload | "
@@ -309,4 +321,4 @@ def coverage(report):
     if any(item.get('reason') == 'uniform lengths, no padding to remove' for item in report['checks']):
         print('Mixed lengths | use --checks packing or provide representative --data')
     print('Each parity match checks numerical agreement. Drift is not parity. '
-          'Only FASTER or CONFIRMED indicates a speed gain.')
+          'SCREEN results are two-update negative/similar screens. Only FASTER or CONFIRMED indicates a speed gain.')

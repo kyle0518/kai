@@ -37,7 +37,13 @@ def header(experiment, report):
         print('Selected ' + ', '.join(f'cuda:{i}' for i in indices) + f' | single-GPU control on cuda:{indices[0]}')
     print(f"{report['shapes']} | max length {args.max_length} | random weights & token IDs | "
           f"{len(rows)} example{'s' if len(rows) != 1 else ''}/update | "
-          f"{report.get('warmup', 1)} warmup + {args.repeats} timed updates | no timing cache", flush=True)
+          f"{report.get('warmup', 1)} warmup + "
+          f"{'2–' if report.get('quick_verify') else ''}{args.repeats} timed updates | no timing cache", flush=True)
+    if report.get('quick_verify'):
+        print('Quick sweep | shared full controls; clearly similar/slower candidates stop after two matched updates. '
+              'Positive or uncertain candidates continue in the same worker. SCREEN is preliminary.', flush=True)
+        if ratios := report.get('quick_shape_ratios'):
+            print('Synthetic decoder row-length ratios | ' + ', '.join(ratios))
     if size := report.get('lastkv_chunk_size'):
         chunks = report['max_sample_chunks']
         print(f"LastKV | {size} tokens/chunk | up to {chunks} chunks per sample"
@@ -92,10 +98,11 @@ def comparison(row, packed):
         print('  Decoder | ' + str(row['decoder_kernels']), flush=True)
     peaks = ', '.join(f'{b / 2**30:.2f}' for b in row['measured_peak_bytes']) or 'n/a'
     memory = '' if check['peak_saving'] is None else f" saved {check['peak_saving']:+.1%}"
+    measured = f" | {check['matched_updates']} paired updates" if 'matched_updates' in check else ''
     print(f"  {check['verdict']} | {row['tokens_per_second']:,.1f} supervised tok/s "
           f"({check['speed_delta']:+.1%}) | {row['effective_tokens_per_second']:,.1f} valid tok/s "
           f"| peak GiB [{peaks}]{memory} | loss Δ {check['loss_abs']:.3g} "
-          f"| gradient sample rel-L2 {check['gradient_rel_l2']:.3g}", flush=True)
+          f"| gradient sample rel-L2 {check['gradient_rel_l2']:.3g}{measured}", flush=True)
 
 
 def summary(experiment, report):
@@ -132,4 +139,7 @@ def summary(experiment, report):
     elif not report['ok']:
         print('Insufficient evidence | requested comparisons incomplete' if report.get('coverage')
               else 'Insufficient evidence | no complete matched pair')
+    if report.get('quick_verify'):
+        print('SCREEN means two matched updates only, not confirmed lack of benefit; '
+              'use --repeats 5 (and --examples as needed) for full measurement.')
     print('FASTER is provisional. CONFIRMED won both runs in reverse order. FALLBACK did not test a native kernel.')

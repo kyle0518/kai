@@ -68,7 +68,15 @@ def _single_options(initial, original, torch, model):
         args._combo_auto = False
         args._combo_indices = (index,)
         args._whole_sweep = not original.checks
-        exp = replace(initial, args=args, indices=[index], layout='single', precision=mixed)
+        rows = initial.rows
+        if getattr(args, '_quick_shape_ranks', 1) > 1:
+            from .workload import shapes
+
+            # A group that fits a single card need not inherit replicated
+            # rows from the initial multi-rank memory fit.
+            args._quick_shape_ranks, args.examples = 1, 4
+            rows = shapes(args, initial.revision)
+        exp = replace(initial, args=args, indices=[index], layout='single', precision=mixed, rows=rows)
         base = sweep.baseline_arm(exp)
         tests = list(sweep.candidates(exp, base))
         base_required = _required(exp, model, caps.bf16, base)
@@ -87,6 +95,18 @@ def _single_options(initial, original, torch, model):
     for group in has_runnable:
         candidates[group] = [option for option in candidates[group] if option[2]]
     return candidates
+
+
+def _same_control(a, b):
+    if (a.layout, a.precision, a.indices, a.revision, a.model_options, a.config) != (
+            b.layout, b.precision, b.indices, b.revision, b.model_options, b.config):
+        return False
+    fields = ('parallelism', 'mp_size', 'mp_cuts', 'optimizer', 'gdn_kernels',
+              'activation_offload_mib', 'warmup_updates', 'repeats', 'quick_verify')
+    if any(getattr(a.args, field, None) != getattr(b.args, field, None) for field in fields):
+        return False
+    left, right = sweep.baseline_arm(a), sweep.baseline_arm(b)
+    return left == right and left.workload(a) == right.workload(b)
 
 
 def plan(initial, original, torch, *, clock):
@@ -147,7 +167,15 @@ def plan(initial, original, torch, *, clock):
             args._whole_sweep = not original.checks
             exp = replace(initial, args=args)
             report = experiment._metadata(exp, torch, [], None)
-        phases.append([Lane(exp, report, list(sweep.candidates(exp, sweep.baseline_arm(exp))), [group])])
+        cases = [case for case in sweep.candidates(exp, sweep.baseline_arm(exp)) if case.group == group]
+        # Consecutive compatible fitted groups can share the same control
+        # and snapshot; never reuse a timing after a different phase/device.
+        if phases and len(phases[-1]) == 1 and _same_control(phases[-1][0].spec, exp):
+            lane = phases[-1][0]
+            lane.groups.append(group)
+            lane.tests.extend(cases)
+        else:
+            phases.append([Lane(exp, report, cases, [group])])
     flush()
     for phase_number, phase in enumerate(phases, 1):
         used = set()

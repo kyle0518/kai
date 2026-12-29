@@ -42,6 +42,9 @@ def diagnostic_defaults(parser, args):
                 and all(getattr(args, flag) for flag in model_preset.SWITCHES))
     args.sweep = args.focus == 'all' and (args.stage == 'cpt' or complete)
     args.optimizer = args.optimizer or ('mix' if args.sweep and complete else 'adafactor')
+    # An explicit repeat count requests the old full measurement, including
+    # the original synthetic workload. Quick is the default broad sweep only.
+    args.quick_verify = args.sweep and args.repeats is None
     if args.repeats is None:
         args.repeats = 3 if args.sweep else 5
     if args.checks:
@@ -214,7 +217,7 @@ def parse(argv, *, started, description):
                    help='use off to compare with PyTorch GDN without the local CUDA probe')
     p.add_argument('--gdn-probe-seconds', type=int,
                    help='optional hard CUDA GDN probe limit, separate from the progress watchdog')
-    p.add_argument('--repeats', type=int, help='timed updates per arm (3 for the KAI sweep, otherwise 5)')
+    p.add_argument('--repeats', type=int, help='fixed timed updates per arm; omit for adaptive 2–3 update CPT sweep (otherwise 5)')
     p.add_argument('--json', type=Path, metavar='FILE', help='also save measurements to a new JSON file')
     args = p.parse_args(argv)
     args.started = started

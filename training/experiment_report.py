@@ -137,6 +137,10 @@ def _verify(report):
                     ('samples', 'Timed updates'),
                     ('shapes', 'Workload'), ('gdn_kernels', 'GDN kernels'), ('mtp_depths', 'MTP depths')])
     _time_limits(report)
+    if report.get('quick_verify'):
+        print('  Quick sweep: 2–3 paired timed updates, common full controls; SCREEN is preliminary.')
+        if ratios := report.get('quick_shape_ratios'):
+            print('  Synthetic row-length ratios: ' + ', '.join(ratios))
     if lanes := report.get('lanes'):
         print('\nGPU lanes | matched controls remain local to each lane')
         _table(('Lane', 'GPU indices', 'Layout', 'Precision', 'Max length', 'Groups'),
@@ -184,6 +188,8 @@ def _verify(report):
                 print('    Eager: ' + '; '.join(info['eager_boundary']))
             if info.get('excluded_targets'):
                 print('    Unsupported/custom targets left eager: ' + str(info['excluded_targets']))
+        if run.get('screen_stop'):
+            print(f"  {run['name']}: {run['screen_stop']} | {len(run['step_seconds'])} matched updates only")
         if 'break_even_updates' in run:
             count = run['break_even_updates']
             print(f"  {run['name']} compile break-even: " +
@@ -206,7 +212,9 @@ def _verify(report):
         print(f"  Full Attention KV saved: {report['eval_kv_saving']:+.1%} (excludes GDN and training state)")
     if coverage := report.get('coverage'):
         print('\nCoverage')
-        _items(coverage, [('scope', 'Scope'), ('matched', 'Parity matched'), ('drift_measured', 'Drift measured'),
+        _items(coverage, [('scope', 'Scope'), ('matched', 'Parity matched'), ('screened', 'Preliminary speed screens'),
+                          ('full_timing_matches', 'Full timing matches'), ('timed_updates_avoided', 'Timed updates avoided'),
+                          ('drift_measured', 'Drift measured'),
                           ('unavailable', 'Unavailable'), ('deferred', 'Deferred'),
                           ('pending', 'Pending'), ('complete', 'Complete'),
                           ('all_requested_tested', 'All requested tested')])

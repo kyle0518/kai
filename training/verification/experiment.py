@@ -80,7 +80,7 @@ def prepare(args, torch, *, clock):
             validate_config(config, len(indices))
         sweep = getattr(args, 'sweep', False)
         selected = getattr(args, 'checks', None) or recipe.DEFAULT_CHECKS
-        varied = sweep and 'packing' in selected
+        varied = sweep and ('packing' in selected or getattr(args, 'synthetic_shapes', None) == 'mixed')
         if combo and args.examples is None:
             ranks = len(indices) if layout_kind in ('ddp', 'fsdp2') else 1
             if sweep:
@@ -88,6 +88,11 @@ def prepare(args, torch, *, clock):
                 # reductions. Keep the default short on single/serial layouts.
                 pair = 'transfer' in selected or 'parallel' in selected or layout_kind in ('ddp', 'fsdp2')
                 args.examples = (4 if varied or args.data else 2 if pair else 1) * ranks
+                if (getattr(args, 'quick_verify', False) and varied and not args.data
+                        and getattr(args, 'synthetic_shapes', None) != 'fixed' and args.batch_size == 1):
+                    # Keep distinct Bucket, physical-padded BFD, matched
+                    # padding-free and true BFD groups at the original context.
+                    args._quick_shape_ranks = ranks
             elif args.kai and args._combo_auto and not args.data and args.packing != 'bfd':
                 args.examples = args.batch_size * ranks * (2 if args.h2d_prefetch == 'on' else 1)
             else:
@@ -139,7 +144,10 @@ def _metadata(experiment, torch, inventory, minimum):
                                        'fixed full-length sequences' if fixed else
                                        'single full-length sequence' if long_ce else
                                        'sampled prepared lengths' if args.data else 'synthetic mixed lengths'), seed=319,
-                  samples=args.repeats, warmup=getattr(args, 'warmup_updates', 1), runs=[])
+                  samples=args.repeats, warmup=getattr(args, 'warmup_updates', 1),
+                  quick_verify=getattr(args, 'quick_verify', False), runs=[])
+    if getattr(args, '_quick_shape_ranks', None):
+        report['quick_shape_ratios'] = ['1', '3/8', '1/3', '1/8']
     if args.optimizer == 'mix':
         report['optimizer_mix'] = args.optimizer_mix
     if fit := getattr(args, '_memory_fit', None):

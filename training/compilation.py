@@ -348,7 +348,12 @@ def describe(info):
 
 def break_even(reference, candidate):
     """Estimate how many timed updates amortize extra first-update time."""
-    saving = median(reference['step_seconds']) - median(candidate['step_seconds'])
+    if reference.get('quick_verify') and candidate.get('quick_verify'):
+        from statistics import mean
+        n = min(len(reference['step_seconds']), len(candidate['step_seconds']))
+        saving = mean(reference['step_seconds'][:n]) - mean(candidate['step_seconds'][:n])
+    else:
+        saving = median(reference['step_seconds']) - median(candidate['step_seconds'])
     if saving <= 0:
         return None
     extra = candidate['warmup_seconds'] - reference['warmup_seconds']

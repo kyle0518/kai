@@ -21,6 +21,7 @@ class Runner:
     workloads: dict = field(default_factory=dict, init=False)
     arms: dict[str, Arm] = field(default_factory=dict, init=False)
     costs: list[float] = field(default_factory=list, init=False)
+    full_controls: set[str] = field(default_factory=set, init=False)
     reuse_snapshot: bool = field(default=False, init=False)
     gdn_mode: str = field(init=False)
 
@@ -72,6 +73,11 @@ class Runner:
             self.arms[name] = arm
         payload = payload_for(exp, arm, name, spec, deadline=deadline, gdn_mode=self.gdn_mode,
                               snapshot=self.snapshot, reuse_snapshot=self.reuse_snapshot)
+        if (payload.get('quick_verify') and control and not repeat and name not in self.full_controls
+                and arm.fp8 == 'off'):
+            ref = self.results[control]
+            if len(ref['step_seconds']) == exp.args.repeats and ref.get('quick_verify'):
+                payload['screen_reference'] = ref['step_seconds']
         row = launch(self.worker, self.clock, exp, arm, spec, payload, name=name, control=control, remaining=remaining)
         packed_gdn = exp.focus == 'packed-gdn'
         if (row.get('timeout_phase') == 'gdn_probe' and self.gdn_mode == 'auto'

@@ -36,7 +36,11 @@ def shapes(args, revision):
         return [[i, n, t] for i, (n, t) in enumerate(picked)]
     result = []
     for i in range(args.examples):
-        length = max(4, args.max_length * (4, 3, 1, 2)[i % 4] // 4)
+        if ranks := getattr(args, '_quick_shape_ranks', None):
+            num, den = ((1, 1), (3, 8), (1, 3), (1, 8))[(i // ranks) % 4]
+            length = max(4, args.max_length * num // den)
+        else:
+            length = max(4, args.max_length * (4, 3, 1, 2)[i % 4] // 4)
         result.append([i, length, length - 1 if args.stage == 'cpt' else length // 2])
     return result
 

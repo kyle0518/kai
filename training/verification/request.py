@@ -67,6 +67,8 @@ def payload_for(experiment, arm, name, spec, *, deadline, gdn_mode, snapshot, re
                    gdn_compile_workers=getattr(args, 'gdn_compile_workers', None),
                    probe_seconds=experiment.probe_seconds if not experiment.cpu and gdn_mode == 'auto' else None)
     payload.update(experiment.model_options)
+    if getattr(args, 'quick_verify', False):
+        payload['quick_verify'] = True
     if layout_kind in ('fsdp2', 'cp-fsdp2'):
         payload.update(fsdp_policy=arm.fsdp_policy, fsdp_prefetch_depth=arm.fsdp_depth)
     elif mode == 'ddp' and (layout_kind == 'ddp' or arm.batched_copy):

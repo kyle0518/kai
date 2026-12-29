@@ -197,7 +197,8 @@ def wait_for_trial(worker, stop_worker, *, started, startup_timeout, timeout, sh
         name = bounded_detail(current['name']) if current else 'Waiting for the worker to start'
         done = current.get('completed') if current else None
         key = name, done
-        if show_progress is None or (final and done != warmup_steps + samples):
+        if show_progress is None or (final and done != warmup_steps + samples
+                                     and not name.startswith('Collecting trial results | screen')):
             return
         if key == last_printed and (final or now - last_notice < HEARTBEAT_SECONDS):
             return
@@ -444,8 +445,10 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
                 if (ce_backend in ('fused', 'cut', 'streamed') and not result.get('measured_peak_bytes')
                         and payload.get('device', 'cuda') != 'cpu'):
                     return failed_trial('failed', f'{ce_backend.capitalize()} CE trial returned no measured VRAM peak.', output)
-                if all(math.isfinite(t) and t > 0 for t in result['step_seconds']) and len(result['step_seconds']) == payload.get('samples', SAMPLES):
-                    rate = result['tokens_per_step'] / statistics.median(result['step_seconds'])
+                from .verification.screen import allowed_result
+                if allowed_result(payload, result, payload.get('samples', SAMPLES)):
+                    average = statistics.mean if payload.get('quick_verify') else statistics.median
+                    rate = result['tokens_per_step'] / average(result['step_seconds'])
                     if rate > 0 and math.isfinite(rate):
                         return dict(status='passed', tokens_per_second=rate, **result)
             except (TypeError, ValueError, KeyError):
@@ -505,6 +508,14 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     if type(warmup_steps) is not int or not 1 <= warmup_steps <= 10:
         raise ValueError('Warmup updates must be between 1 and 10')
     checks = {}
+    quick = payload.get('quick_verify', False)
+    if quick:
+        from .verification import screen
+
+        if not payload.get('verify') or samples < 3:
+            raise ValueError('Quick screening requires verification and at least three available updates')
+        quick_depths = screen.depths(payload, warmup_steps, samples)
+        checks['quick_verify'] = True
     is_fsdp = mode in ('fsdp2', 'cp-fsdp2')
     microbatches = payload.get('microbatches', MICROBATCHES)
     saved_architecture = payload.get('architecture_config')
@@ -792,7 +803,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             else:
                 rows = list(train.batches(examples, count)) if group and not spec else examples
             high = payload.get('mtp_depth')
-            depth = (mtp_config.depth_at(payload.get('seed', 42), step, payload.get('mtp_min_depth', high), high)
+            depth = (quick_depths[step] if quick and high else
+                     mtp_config.depth_at(payload.get('seed', 42), step, payload.get('mtp_min_depth', high), high)
                      if high else None)
             if not step and payload.get('verify_lastkv_gates'):
                 from .benchmarking.lastkv import HistoryGradients
@@ -835,8 +847,25 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 elapsed = perf_counter() - start
             if step >= warmup_steps:
                 times.append(elapsed)
+                if quick and len(times) == screen.MIN_SAMPLES:
+                    # Match peak memory over exactly the timed screening
+                    # prefix even though the shared control may run longer.
+                    if device.type == 'cuda':
+                        checks['screen_peak_bytes'] = memory_snapshot(
+                            torch.cuda, local_devices, group, device)['peak_bytes']
+                    else:
+                        checks['screen_peak_bytes'] = []
+                    reason = screen.stop_reason(payload.get('screen_reference') or (), times)
+                    if reason:
+                        checks['screen_stop'] = reason
+                        phase(f'Screen {reason} after {len(times)} timed updates', completed=step+1)
+                        break
+                    if payload.get('screen_reference'):
+                        phase('Quick screen needs another measured update', completed=step+1)
             else:
                 warmup_elapsed += elapsed
+        if quick:
+            checks['mtp_depths'] = quick_depths[:warmup_steps + len(times)]
         if checkpoint_trial:
             # Charge any unfinished background write to this probe; never
             # report a staged snapshot as a completed checkpoint.
@@ -905,7 +934,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                     checks['eval_cache'] = measure_cache(model, device, length)
                 except torch.OutOfMemoryError:
                     checks['eval_cache_error'] = 'Out of memory during evaluation'
-            phase('Collecting trial results', completed=warmup_steps + samples)
+            phase('Collecting trial results | screen completed' if checks.get('screen_stop')
+                  else 'Collecting trial results', completed=warmup_steps + (len(times) if quick else samples))
             if hit:
                 times, peaks = hit['step_seconds'], hit['measured_peak_bytes']
             elif handle:
@@ -913,7 +943,8 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             effective = spec['effective_tokens'] if spec else tokens
             print(MARKER + json.dumps(dict(
                 step_seconds=times, tokens_per_step=tokens, supervised_tokens=tokens,
-                effective_tokens=effective, effective_tokens_per_second=effective / statistics.median(times),
+                effective_tokens=effective, effective_tokens_per_second=effective / (
+                    statistics.mean(times) if quick else statistics.median(times)),
                 measured_peak_bytes=peaks, cache=cache_status, setup_seconds=setup_elapsed,
                 gdn_dispatch=[r['backend'] for r in hw.get('gdn_kernel_dispatch', ())],
                 warmup_seconds=warmup_elapsed, varlen=hw.get('varlen'), **checks)), flush=True)
