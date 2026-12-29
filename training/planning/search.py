@@ -3,7 +3,7 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Callable
 
-from .. import execution, kernels, plan_eta, plan_search
+from .. import execution, float8_training, kernels, plan_eta, plan_search
 from ..arguments import CONTEXT_MODES
 from . import batch_search, choices as plan_choices
 from .batching import batching_policy, bucket_row_limit
@@ -61,6 +61,32 @@ class SearchSpace:
         self.goal = 'throughput' if self.args.parallelism == 'ddp' else self.args.goal
         # Keep capability decisions local to this model and hardware inventory.
         self.local_flash = lru_cache(maxsize=None)(self._flash)
+        self.float8_recipes = ()
+        # CPU state offload is a distinct measured placement. Do not change
+        # the user's optimizer just to obtain this alternative.
+        from .checkpoint_trials import available_host_bytes
+
+        self.cpu_offload = bool(
+            'adamw' in self.allowed and
+            (getattr(self.args, 'fsdp_cpu_offload', False) or getattr(self.args, '_auto_fsdp_cpu_offload', False))
+            and self.args.parallelism in (None, 'fsdp2')
+            and getattr(self.args, 'fsdp_policy', None) in (None, 'full')
+            and not getattr(self.args, 'fsdp_prefetch_depth', None)
+            and self.args.mixed_precision != 'fp16'
+            and self.nccl and len(self.cards) > 1 and self.metadata.get('parameters', 0) > 0
+            and available_host_bytes() >= self.metadata.get('parameters', 0) * (32 + 4 * (self.args.nproc or len(self.cards)))
+        )
+        if (getattr(self.args, '_auto_float8', False) and self.args.stage == 'cpt'
+                and self.args.mixed_precision in ('auto', 'bf16')
+                and any(g.float8 for g in self.cards) and kernels.installed('torchao')):
+            recipes = []
+            for recipe in float8_training.RECIPES:
+                try:
+                    float8_training.validate_config(self.metadata.get('config') or {}, recipe)
+                except (ValueError, AttributeError):
+                    continue
+                recipes.append(recipe)
+            self.float8_recipes = tuple(recipes)
 
     def _flash(self, mixed, indices):
         return kernels.for_model(self.metadata.get('config') or {}, mixed, indices)
@@ -117,8 +143,15 @@ class SearchSpace:
                     continue
                 units = args.global_batch_size // batch
             def project(policy, *, modes=None, kind=kind, units=units):
-                profile = dict(budgets[kind], linear_ce=policy, global_units=units)
-                return self.project(args, profile, modes, kind, batch, length, token_shape if token_batching else None)
+                profile = dict(budgets[kind], linear_ce=policy, global_units=units,
+                               float8_recipes=self.float8_recipes)
+                shape = token_shape if token_batching else None
+                if not getattr(args, 'fsdp_cpu_offload', False):
+                    yield from self.project(args, profile, modes, kind, batch, length, shape)
+                if self.cpu_offload and kind == 'adamw':
+                    if modes is None or 'fsdp2' in modes:
+                        yield from self.project(args, dict(profile, fsdp_cpu_offload=True),
+                                                {'fsdp2'}, kind, batch, length, shape)
 
             choices = plan_search.policies(args, budgets[kind].get('linear_ce'), policy_length, policy_batch)
             for layout in plan_search.ce_layouts(args, choices, project):

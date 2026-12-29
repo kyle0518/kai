@@ -125,6 +125,8 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
         name = option_name(layout.mode, layout.mp_pipeline)
         if layout.mode == 'split':
             name += f' x{len(indices)}'
+        if layout.fsdp_cpu_offload:
+            name += ' CPU offload'
         if policy and args.goal == 'throughput':
             name += f' {plan_search.label(policy)}'
         if matched:
@@ -201,6 +203,13 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                 challenger = copy(layout)
                 overrides[id(challenger)] = dict.fromkeys(keys, 'segmented')
                 pending.append(challenger)
+        # Persist actual requested runtime controls even when no finalist recheck fits.
+        for key in ('compile_mode', 'fused_ops', 'attention_backend', 'gdn_kernels', 'require_gdn_kernels',
+                    'ddp_batched_grad_copy', 'prefetch_depth'):
+            timing.setdefault(key, payload.get(key, 'off' if key == 'compile_mode' else 0 if key == 'prefetch_depth' else False))
+        timing.setdefault('fsdp_cpu_offload', layout.fsdp_cpu_offload)
+        if payload.get('float8') not in (None, 'off'):
+            timing.setdefault('float8_recipe', payload['float8'])
         reports.append(dict(mode=layout.mode, mixed_precision=layout.mixed_precision, tf32=layout.tf32,
                             gpus=list(indices), mp_pipeline=layout.mp_pipeline, linear_ce=policy,
                             mp_cuts=list(layout.cuts), activation_checkpointing=layout.activation_checkpointing,
@@ -262,4 +271,6 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                                     mean_length=sum(lengths) / len(lengths), supervised_tokens=sum(targets))
     if shape_error:
         comparison['workload_warning'] = 'Could not read prepared lengths, using fixed synthetic rows: ' + shape_error
+    # A bounded tournament has not proven a global optimum.
+    comparison['selection_scope'] = 'best_completed_measurement' if winner is not None else 'no_completed_measurement'
     return winner, dict(comparison, decision=decision, **clock.summary())

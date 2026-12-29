@@ -8,7 +8,7 @@ from .full_update import FullUpdate
 from .timing import compare_speed
 
 
-def _shortlist(profiles, rows):
+def _shortlist(profiles, rows, args=None):
     passing = sorted((i for i, row in enumerate(rows) if row['status'] == 'passed'),
                      key=lambda i: -rows[i]['tokens_per_second'])
     if not passing:
@@ -20,7 +20,23 @@ def _shortlist(profiles, rows):
                     and (rows[i]['tokens_per_second'] >= .6 * rows[first]['tokens_per_second']
                          or rows[first].get('cache') == 'hit')]
     different = [i for i in alternatives if placement(profiles[i]) != placement(profiles[first])]
-    return [first, *(different or alternatives)[:1]]
+    selected = [first, *(different or alternatives)[:1]]
+    # A slower eager layout can be the only one supporting an optimization.
+    # Let a compatible measured representative challenge rather than silently
+    # excluding FP8 just because two sharded layouts won the eager screen.
+    specialized = [lambda p: bool(getattr(p, 'float8_recipes', ()))]
+    if args is not None:
+        if getattr(args, 'ddp_batched_grad_copy', None) is None:
+            specialized.append(lambda p: p.mode in ('ddp','cp'))
+        specialized.append(lambda p: getattr(p, 'fsdp_cpu_offload', False))
+        if getattr(args, 'fsdp_policy', None) is None or getattr(args, 'fsdp_prefetch_depth', None) is None:
+            specialized.append(lambda p: p.mode == 'fsdp2')
+    for supports in specialized:
+        if not any(supports(profiles[i]) for i in selected):
+            extra = next((i for i in passing if supports(profiles[i])), None)
+            if extra is not None:
+                selected.append(extra)
+    return selected
 
 
 def _diagnosis(pair):
@@ -64,22 +80,28 @@ def _tune(pair, clock, progress):
 
 def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot, prepared=None):
     rows = comparison['runs']
-    indices = _shortlist(profiles, rows)
+    indices = _shortlist(profiles, rows, args)
     pair = [Finalist(args, i, profiles[i], rows[i], recipes[id(profiles[i])], reuse_snapshot=reuse_snapshot)
             for i in indices]
     if len(pair) == 1 and not pair[0].has_variants and pair[0].row.get('cache') != 'hit':
         comparison['recheck'] = 'single_finalist'
         return plan_search.select_trial(profiles, rows)
-    order = sorted(pair, key=lambda p: -p.index)
+    primary = pair[:2]
+    order = sorted(primary, key=lambda p: -p.index)
     comparison['recheck_order'] = [p.index for p in order]
     comparison['finalists'] = [p.report for p in pair]
-    full = FullUpdate.plan(args, pair, comparison, prepared, clock)
+    full = FullUpdate.plan(args, primary, comparison, prepared, clock)
     if not full or not full.run(order, comparison, clock, progress):
         full = None
         for p in order:
             if p.row['status'] == 'passed':
                 p.repeat(clock, progress, clock.deadline)
-    comparison['recheck'] = _diagnosis(pair)
+    for extra in pair[2:]:
+        if full:
+            full.challenge(extra, clock, progress)
+        else:
+            extra.repeat(clock, progress, clock.deadline)
+    comparison['recheck'] = _diagnosis(primary)
     # A noisy initial leader can fall behind a third result. Give that
     # challenger one fresh run before spending time on optional variants.
     for p in pair:
@@ -99,14 +121,18 @@ def run(args, profiles, comparison, recipes, clock, progress, reuse_snapshot, pr
         challenger.commit()
         pair.append(challenger)
     active = sorted((p for p in pair if p.control), key=lambda p: -plan_search.score(p.row))
-    _tune(active[:2], clock, progress)
-    for p in active[:2]:
+    _tune(active, clock, progress)
+    for p in active:
         if p.best:
             profiles[p.index] = p.commit()
     winner, decision = plan_search.select_trial(profiles, rows)
     chosen = next((p for p in pair if p.row.get('selected')), None)
     if chosen:
         comparison['compilation'] = chosen.report
+        if chosen.control and winner:
+            from .checkpoint_trials import compare
+            if checkpoint := compare(args, chosen, winner, clock, progress):
+                comparison['checkpoint_trial'] = checkpoint
     if winner and not (chosen and chosen.control):
         comparison['winner_unrechecked'] = True
     return winner, decision

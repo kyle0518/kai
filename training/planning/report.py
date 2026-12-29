@@ -76,6 +76,20 @@ def report(args, torch, *, progress=None, hooks=None):
                             layouts=h.layouts, memory_shape=h.batching_memory_shape)
     search.batching_policy_fn = h.batching_policy
     search.bucket_row_limit_fn = h.bucket_row_limit
+    if getattr(args, '_auto_float8', False):
+        recipes = getattr(search, 'float8_recipes', ())
+        result['float8_candidates'] = list(recipes)
+        if not recipes:
+            if not any(g.float8 for g in cards):
+                result['notes'].append('FP8 unavailable: no eligible NVIDIA SM90+ BF16 device.')
+            elif args.mixed_precision not in ('auto','bf16'):
+                result['notes'].append('FP8 unavailable at the pinned training precision.')
+            else:
+                result['notes'].append('FP8 unavailable for this stage, local torchao installation or model projections.')
+
+    if getattr(args, 'fsdp_cpu_offload', False) and not search.cpu_offload:
+        result['reason'] = 'FSDP2 CPU state offload requires NCCL, compatible AdamW and sufficient verified host RAM.'
+        return result
     decision = search.select()
     candidates_at = search.candidates_at
     budgets = search.budgets
@@ -95,7 +109,7 @@ def report(args, torch, *, progress=None, hooks=None):
     layout = best.layout if best else None
     if args.goal == 'throughput' and winner_or_closest:
         result['ce_candidates'] = [
-            dict(mode=x.mode, mp_pipeline=x.mp_pipeline, linear_ce=x.linear_ce,
+            dict(mode=x.mode, mp_pipeline=x.mp_pipeline, fsdp_cpu_offload=x.fsdp_cpu_offload, linear_ce=x.linear_ce,
                  batching=x.batches.label if x.batches else None, gpus=[g.index for g in x.cards],
                  mixed_precision=x.mixed_precision, tf32=x.tf32, required_bytes=[p.required for p in x.peaks],
                  spare_bytes=x.spare, status='eligible' if x.spare >= 0 else 'insufficient_vram')
@@ -197,9 +211,28 @@ def report(args, torch, *, progress=None, hooks=None):
         'activation_checkpointing', layout.activation_checkpointing if layout else args.activation_checkpointing)
     args.h2d_prefetch = result['h2d_prefetch'] = chosen.get('h2d_prefetch', 'on' if args.h2d_prefetch == 'on' else 'off')
     if layout is not None and layout.mode == 'fsdp2':
+        args.fsdp_cpu_offload = result['fsdp_cpu_offload'] = layout.fsdp_cpu_offload
         args.fsdp_policy = result['fsdp_policy'] = layout.fsdp_policy
         args.fsdp_prefetch_depth = result['fsdp_prefetch_depth'] = layout.fsdp_prefetch_depth
-    args.compile_mode = result['compile_mode'] = chosen.get('compile_mode', 'off')
+    args.compile_mode = result['compile_mode'] = chosen.get(
+        'compile_mode', getattr(args, 'compile_mode', 'off') if getattr(args, 'compile_mode', 'off') != 'auto' else 'off')
+    if chosen.get('gdn_kernels') in ('auto', 'off'):
+        args.gdn_kernels = chosen['gdn_kernels']
+        result['gdn_kernels'] = args.gdn_kernels
+        paths = chosen.get('gdn_dispatch') or ()
+        # Pin actual measured native execution instead of allowing a later
+        # startup to silently fall back to a different recipe.
+        if args.gdn_kernels == 'auto' and paths and all(path == 'fla+causal-conv1d' for path in paths):
+            args.require_gdn_kernels = True
+        elif (args.gdn_kernels == 'auto' and paths and all(path == 'torch' for path in paths)
+              and getattr(args, 'varlen_gdn', None) != 'native'):
+            args.gdn_kernels = result['gdn_kernels'] = 'off'
+    args.prefetch_depth = result['prefetch_depth'] = chosen.get('prefetch_depth', getattr(args, 'prefetch_depth', 0))
+    if comparison and (checkpoint := comparison.get('checkpoint_trial')):
+        args.async_checkpoint_mib = result['async_checkpoint_mib'] = checkpoint['selected_mib']
+    if chosen.get('float8_recipe') not in (None, 'off'):
+        args.float8 = chosen['float8_recipe']
+        result['float8'] = chosen.get('float8') or dict(recipe=args.float8)
     args.attention_backend = result['attention_backend'] = chosen.get(
         'attention_backend', (layout and layout.required_attention) or getattr(args, 'attention_backend', 'auto'))
     fused_ops = getattr(args, 'fused_ops', 'auto')

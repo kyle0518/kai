@@ -41,6 +41,9 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
     uses_muon = budget.get('requires_muon', optimizer == 'muon')
 
     def make(mode, cards):
+        cpu_offload = bool(budget.get('fsdp_cpu_offload'))
+        if cpu_offload and mode != 'fsdp2':
+            return
         if budget.get('float8') and mode not in ('single', 'ddp'):
             return
         if modes is not None and mode not in modes:
@@ -65,6 +68,11 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
             state = (fsdp_state if fsdp_state_fn is None else fsdp_state_fn)(
                 budget['shapes'], len(cards), optimizer, muon_masks=budget.get('muon_masks'),
                 optimizer_methods=budget.get('optimizer_methods'), muon_compute_dtype=muon_compute_dtype)
+            if cpu_offload:
+                # Sharded master parameters, gradients and AdamW moments stay
+                # on CPU. Keep one largest FP32 shard transfer allowance on
+                # GPU in addition to estimate()'s gathered weights/grad buffers.
+                state = (4 * max(shape.shared_elements, max(shape.layer_elements)), 0)
             states = (state,) * len(cards)
         elif mode == 'split':
             states = profile['split']
@@ -110,7 +118,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
 
                 from ..fsdp2 import workspace_bytes
                 depth = (fsdp_prefetch_depth or 0) if mode == 'fsdp2' else 0
-                prefetch_slot = (workspace_bytes(shape, 1, mixed) if mode == 'fsdp2' and
+                prefetch_slot = (workspace_bytes(shape, 1, mixed) if mode == 'fsdp2' and not cpu_offload and
                                  not shape.dual_cores and not shape.lastkv_chunk_size else 0)
 
                 def forecast(name):
@@ -154,11 +162,16 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                         host = forecast('offload')
                         if safe(host):
                             policy, peaks = 'offload', host
+                recipes = (budget.get('float8_recipes', ()) if mode in ('single', 'ddp')
+                           and mixed == 'bf16' and all(g.float8 for g in cards) else ())
+                fp8_workspace = (float8_training.workspace_bytes(shape, layout_batch_size * layout_max_length)
+                                 if recipes else 0)
                 yield Layout(mode, cards, peaks, mixed, enabled, pipelined, muon_compute_dtype,
                              budget.get('linear_ce'), cuts=cuts, activation_checkpointing=policy,
                              activation_options=alternatives, fsdp_policy=sharding,
                              fsdp_prefetch_depth=depth, fsdp_prefetch_slot=prefetch_slot,
-                             required_attention=required_attention)
+                             required_attention=required_attention, float8_recipes=recipes, float8_workspace=fp8_workspace,
+                             fsdp_cpu_offload=cpu_offload)
 
     def usable(card):
         if budget.get('float8') and not card.float8:
@@ -178,7 +191,7 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
         # CP shards a single logical batch over ranks, independent of its
         # divisibility. Avoid all-to-all on short contexts in auto mode.
         if (nccl and stage == 'cpt' and not token_batching and not mtp_depth
-                and (parallelism in CONTEXT_MODES or (not requested and context and max_length >= 4096))):
+                and (parallelism in CONTEXT_MODES or (not requested and context))):
             from kai_model.context_parallel import validate_config
             counts = (nproc,) if nproc else range(2, len(compatible) + 1)
             for count in counts:

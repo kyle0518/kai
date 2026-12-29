@@ -13,9 +13,10 @@ _PROJECTIONS = ('mlp.up_proj', 'mlp.down_proj', 'linear_attn.in_proj_qkv',
 
 
 def add_options(parser, *, planner=False):
-    parser.add_argument('--float8', choices=('off', *RECIPES), default='off' if planner else None,
+    parser.add_argument('--float8', choices=(('auto',) if planner else ()) + ('off', *RECIPES), default='auto' if planner else None,
                         help='opt in to torchao FP8 decoder projections for dense CPT on NVIDIA SM90+ '
-                             'with BF16 AMP (single GPU or DDP, default off)')
+                             'with BF16 AMP (single GPU or DDP)'
+                             + ('; auto compares eligible recipes' if planner else ', default off'))
 
 
 def _require(args, recipe):

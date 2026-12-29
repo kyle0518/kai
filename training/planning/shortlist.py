@@ -115,10 +115,13 @@ class Shortlist:
             links = sum(b.index in a.peers for a, b in zip(p.cards, (*p.cards[1:], p.cards[0])))
             work = stage_work[devices] / (1 - padding)
             self.estimates[id(p)] = Estimate(work, links, padding, (bins + p.replicas - 1) // p.replicas)
-            groups[placement(p), p.batches, ce.family(p.linear_ce)].append(p)
+            family = ce.family(p.linear_ce)
+            if getattr(args, 'stage', None) == 'cpt' and _ce(p) == 'chunked':
+                family = 'chunked'
+            groups[placement(p), p.batches, family].append(p)
 
         by_placement = defaultdict(list)
-        if not getattr(args, 'compare_streamed', False):
+        if getattr(args, 'compare_streamed', None) is False or getattr(args, 'stage', None) != 'cpt':
             for place, batches, backend in tuple(groups):
                 if backend != 'streamed':
                     continue
@@ -127,6 +130,8 @@ class Shortlist:
                     # A full projection fits. Keep streamed CE in reserve for
                     # OOM or fewer recomputed layers, without an extra launch.
                     regular.extend(groups.pop((place, batches, backend)))
+        # With an explicit request to disable streamed CE, it cannot become a
+        # separate family. Other unpinned CE kernels retain independent arms.
         for group in groups.values():
             best, *others = sorted(group, key=_preference)
             by_placement[placement(best)].append(best)
@@ -161,15 +166,7 @@ class Shortlist:
             # at the baseline size. Extra capacity matters most on the
             # parallel strategies, where throughput can scale with it.
             baseline = [p for p in group if not p.batches or p.batches.size == 1] or group
-            if key[0] in ('cp', 'cp-fsdp2') and replicated and all(
-                    any(len(d.cards) >= len(p.cards) and _ce(d) == _ce(p)
-                        and not (d.batches and d.batches.budget)
-                        and (d.batches.size if d.batches else 1) * d.replicas >= (p.batches.size if p.batches else 1)
-                        and _storage(d) <= _storage(p) and _preference(d)[:2] <= _preference(p)[:2]
-                        and self.estimates[id(d)].work <= self.estimates[id(p)].work
-                        for d in replicated) for p in group):
-                reason = 'DDP fits the same work without per-layer sequence transfers'
-            elif family == ('split', False) and single and all(
+            if family == ('split', False) and single and all(
                     any(s.batches == p.batches and _preference(s)[:3] <= _preference(p)[:3]
                         and self.estimates[id(s)].work <= self.estimates[id(p)].work
                         for s in single) for p in baseline):

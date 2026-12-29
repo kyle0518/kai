@@ -42,7 +42,10 @@ Plan 與訓練支援 `--varlen-attention`、`--varlen-gdn`，可選 `auto`、`na
 
 CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`，預設關閉。續跑時要繼續編譯就再帶一次旗標。不同模式可互讀權重與優化器狀態，浮點結果可能有微小差異。
 
-`plan --goal throughput` 預設用 `--compile auto`。有資料或指定 `--max-steps` 可估算訓練量時，才對決選配置測試編譯。重算、預取、FSDP2 通訊和編譯共用整體測速預算。推薦新設定需保留逐卡顯存餘裕，且穩定加速能抵銷額外暖機時間。
+`plan --goal throughput` 預設用 `--compile auto`。會對決選配置測試編譯；有資料或指定 `--max-steps` 可估算訓練量時才推薦自動編譯，時長未知則仍回報穩定速度與回本步數。重算、預取、FSDP2 通訊和編譯共用整體測速預算。推薦新設定需保留逐卡顯存餘裕，且穩定加速能抵銷額外暖機時間。
+
+CPT 吞吐量規劃會在不更改使用者指定架構及手動固定設定的前提下，實測相容的執行優化：standard／chunked／streamed 與已安裝的 fused／cut CE、原生／PyTorch GDN、可用的 FlashAttention 與 Liger 解碼核心、支援裝置上的 FP8 tensorwise／rowwise（Plan 專用 `--float8 auto`）、TF32、選擇性重算、DDP／FSDP2 通訊（含兩種預取深度及主機 RAM 足夠時 AdamW CPU 訓練狀態 offload）、H2D 與依準備資料長度測試 CPU 預取。CPU 預取計時包含相同合成 token 的快取解碼，不代表實際語料的磁碟吞吐。若預計有週期 checkpoint、主機 RAM、輸出磁碟及剩餘時間足夠，另實測完整同步／背景儲存及後續更新。`--prefetch-depth 0`、`--async-checkpoint-mib 0`、`--float8 off` 可固定關閉，原訓練預設不變。輸出的 `train` 指令固定已完成且通過檢查的實測最佳組合，非估算或全域最佳保證。精度與優化器的安全選擇規則仍獨立於執行加速，不會為了速度擅自把較安全的精度換成 FP16。
+
 
 ### 工具分工與記憶體設定
 

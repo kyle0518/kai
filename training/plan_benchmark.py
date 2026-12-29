@@ -291,7 +291,7 @@ def _unconfirmed(payload, result, ranks):
             return 'FP8'
     if payload.get('mode') in CONTEXT_MODES and (result.get('context_parallel') or {}).get('world_size') != ranks:
         return 'context parallelism'
-    for setting in ('ddp_batched_grad_copy', 'fsdp_prefetch_depth'):
+    for setting in ('ddp_batched_grad_copy', 'fsdp_prefetch_depth', 'fsdp_cpu_offload'):
         if payload.get(setting) and result.get(setting) != payload[setting]:
             return setting
 
@@ -518,6 +518,7 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
     args.optimizer_mix = payload.get('optimizer_mix')
     args.linear_ce = payload.get('linear_ce')
     args.fsdp_policy = payload.get('fsdp_policy')
+    args.fsdp_cpu_offload = payload.get('fsdp_cpu_offload', False)
     args.fsdp_prefetch_depth = payload.get('fsdp_prefetch_depth')
     args.mp_size = payload.get('mp_size')
     args.mp_cuts = payload.get('mp_cuts')
@@ -613,7 +614,11 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         parallel = None
         if group:
             if is_fsdp:
-                fsdp2.wrap(model, device, group, dtype, False)
+                fsdp2.wrap(model, device, group, dtype, args.fsdp_cpu_offload)
+                if args.fsdp_cpu_offload:
+                    if not all(p.to_local().device.type == 'cpu' for p in model.parameters()):
+                        raise RuntimeError('FSDP2 CPU state offload was not applied')
+                    checks['fsdp_cpu_offload'] = True
                 wrapper = model
             else:
                 options = dict(batched_grad_copy=True) if args.ddp_batched_grad_copy else {}
@@ -632,6 +637,17 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             local_devices = ()
         handle = hit = None
         cache_status = 'off'
+        cpu_queue = None
+        if spec and 'prefetch_depth' in payload:
+            cpu_queue = stack.enter_context(trial_workload.update_queue(
+                spec, replica, config.vocab_size, payload['prefetch_depth'],
+                payload.get('prefetch_mib', 256), WARMUP + samples))
+        checkpoint_trial = payload.get('checkpoint_trial')
+        writer = None
+        if checkpoint_trial and not rank and checkpoint_trial['mib']:
+            from .engine.checkpoints import CheckpointWriter
+            writer = CheckpointWriter(checkpoint_trial['mib'])
+            stack.callback(writer.close)
         setup_elapsed = perf_counter() - started
         warmup_elapsed = 0.
         for step in range(WARMUP + samples):
@@ -666,7 +682,29 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
             if step >= WARMUP:
                 phase('Measuring', completed=step, timing=step == WARMUP)
             start = perf_counter()
-            rows = list(train.batches(examples, count)) if group and not spec else examples
+            if step == WARMUP and checkpoint_trial:
+                from .engine.checkpoints import checkpoint
+
+                phase('Measuring periodic checkpoint and following optimizer updates', completed=step)
+                signature = dict(distribution='fsdp2' if is_fsdp else 'replicated',
+                                 ple=True if requested_ple else None)
+                path = Path(checkpoint_trial['path'])
+                if not rank or is_fsdp:
+                    checkpoint(path, signature, step, model, optimizer, scaler, lead=not rank,
+                               extra=dict(attempt=step, phase='train'), rotate=False, writer=writer)
+            if cpu_queue is not None:
+                from .prefetch import coordinate_prefetch_error
+
+                error = None
+                try:
+                    rows, local_fallback = cpu_queue.take().value
+                except Exception as exc:
+                    error = exc
+                coordinate_prefetch_error(error, group=group, device=device)
+                if group:
+                    parallel = (group, wrapper, tokens, local_fallback)
+            else:
+                rows = list(train.batches(examples, count)) if group and not spec else examples
             high = payload.get('mtp_depth')
             depth = (mtp_config.depth_at(payload.get('seed', 42), step, payload.get('mtp_min_depth', high), high)
                      if high else None)
@@ -713,6 +751,27 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
                 times.append(elapsed)
             else:
                 warmup_elapsed += elapsed
+        if checkpoint_trial:
+            # Charge any unfinished background write to this probe; never
+            # report a staged snapshot as a completed checkpoint.
+            wait_started = perf_counter()
+            if writer:
+                writer.drain()
+                checks['checkpoint_writer'] = writer.report()
+                if not checks['checkpoint_writer']['completed'] or checks['checkpoint_writer']['synchronous_fallbacks']:
+                    raise RuntimeError('Asynchronous checkpoint trial fell back to synchronous saving')
+            wait = perf_counter() - wait_started
+            if group:
+                wait = max(group.numbers(round(wait * 1e6), device)) / 1e6
+            if not rank:
+                checks['checkpoint_cycle_seconds'] = sum(times) + wait
+                checks['checkpoint_bytes'] = Path(checkpoint_trial['path']).stat().st_size
+        if cpu_queue is not None:
+            from dataclasses import asdict
+            stats = asdict(cpu_queue.stats())
+            checks['cpu_prefetch'] = dict(stats, source='cached-synthetic-token-bytes')
+            if payload['prefetch_depth'] and not stats['background_fetches']:
+                raise RuntimeError('CPU prefetch did not execute a background read')
         if 'compile' in hw:
             checks['compile'] = hw['compile']
             stable = hw['compile']['graphs'] == graphs

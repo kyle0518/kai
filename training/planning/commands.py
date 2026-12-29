@@ -76,7 +76,7 @@ def command(args, revision, layout, count, original_visibility):
     if args.optimizer == 'mix' and getattr(args, 'optimizer_config', None) is not None:
         flags.extend(('--optimizer-config', str(args.optimizer_config)))
     for name, default in (('gdn_compile_workers', None), ('epochs', 1), ('max_steps', None), ('gradient_accumulation', None),
-                          ('seed', plan_eta.TRAIN_SEED)):
+                          ('seed', plan_eta.TRAIN_SEED), ('save_every', 50)):
         value = getattr(args, name, default)
         if value != default:
             flags.extend(('--' + name.replace('_', '-'), str(value)))
@@ -87,6 +87,8 @@ def command(args, revision, layout, count, original_visibility):
     if getattr(args, 'eval_batch_size', None) is not None:
         flags.extend(('--eval-batch-size', str(args.eval_batch_size)))
     flags.extend(execution.flags(args))
+    if getattr(args, 'fsdp_cpu_offload', False):
+        flags.append('--fsdp-cpu-offload')
     if getattr(args, 'gdn_kernels', 'auto') == 'off':
         flags.extend(('--gdn-kernels', 'off'))
     if getattr(args, 'require_gdn_kernels', False):

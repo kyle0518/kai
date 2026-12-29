@@ -29,6 +29,8 @@ def parser_for_plan():
     add_lastkv_option(parser)
     add_residual_options(parser)
     ple_config.add_options(parser)
+    parser.add_argument('--fsdp-cpu-offload', action=argparse.BooleanOptionalAction, default=None,
+                        help='AdamW FSDP2 CPU state offload; compare when compatible and host RAM permits')
     parser.add_argument('--nproc', type=int, metavar='N',
                         help='fix the number of GPUs for --parallelism ddp, cp, cp-fsdp2 or fsdp2')
     parser.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B (Instruct)')
@@ -65,6 +67,8 @@ def parser_for_plan():
                         help='prepared directory for trainee command and time estimate (default: data/<stage>)')
     parser.add_argument('--epochs', type=int, default=1, metavar='N', help='full passes in the estimate (default: 1)')
     parser.add_argument('--max-steps', type=int, metavar='N', help='cap optimizer updates in the estimate and command')
+    parser.add_argument('--save-every', type=int, default=50, metavar='N',
+                        help='periodic checkpoint interval for the training command and I/O trial')
     wsd.add_options(parser)
     batches = parser.add_mutually_exclusive_group()
     batches.add_argument('--gradient-accumulation', type=int, metavar='N',
@@ -104,6 +108,22 @@ def parse(argv):
     args = parser.parse_args(argv)
     if args.goal == 'auto':
         args.goal = 'fit' if args.no_benchmark else 'throughput'
+    # An automatic FP8 request must not restrict ordinary BF16 layouts.
+    # The two recipes become independent measured challengers.
+    args._auto_float8 = args.float8 == 'auto' and args.goal == 'throughput' and not args.no_benchmark
+    if args.float8 == 'auto':
+        args.float8 = 'off'
+    args._auto_cpu_prefetch = args.prefetch_depth is None and args.goal == 'throughput' and not args.no_benchmark
+    args._auto_async_checkpoint = args.async_checkpoint_mib is None and args.goal == 'throughput' and not args.no_benchmark
+    args.prefetch_depth = args.prefetch_depth or 0
+    args.async_checkpoint_mib = args.async_checkpoint_mib or 0
+    args._auto_fsdp_cpu_offload = (args.fsdp_cpu_offload is None and args.goal == 'throughput' and not args.no_benchmark)
+    if args.fsdp_cpu_offload:
+        if args.parallelism not in (None, 'fsdp2') or args.optimizer not in ('auto', 'adamw'):
+            parser.error('--fsdp-cpu-offload requires --parallelism fsdp2 and --optimizer adamw')
+        args.parallelism = 'fsdp2'
+        if args.optimizer == 'auto':
+            args.optimizer = 'adamw'
     args._auto_activations = args.activation_checkpointing == 'auto'
     if args._auto_activations:
         args.activation_checkpointing = 'full'
@@ -159,8 +179,8 @@ def parse(argv):
         parser.error('PLE uses Dense or Loop, with serial MP rather than MP pipeline')
     if args.benchmark_startup_timeout < 1 or (args.benchmark_timeout is not None and args.benchmark_timeout < 1):
         parser.error('benchmark timeout settings must be at least one second')
-    if any(x is not None and x < 1 for x in (args.epochs, args.max_steps, args.gradient_accumulation)):
-        parser.error('--epochs, --max-steps and --gradient-accumulation must be positive')
+    if any(x is not None and x < 1 for x in (args.epochs, args.max_steps, args.gradient_accumulation, args.save_every)):
+        parser.error('--epochs, --max-steps, --gradient-accumulation and --save-every must be positive')
     if args.gradient_accumulation == 1 and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):
         parser.error('MP pipeline requires at least two microbatches per update')
     if args.mtp and (args.parallelism == 'mp-pipeline' or args.mp_pipeline is True):

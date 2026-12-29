@@ -1,5 +1,7 @@
 """Measure execution variants against the same fresh eager control on one finalist."""
+from dataclasses import replace
 from statistics import median
+import os
 from time import perf_counter
 
 from .. import compilation, fsdp2, kernels, plan_benchmark, plan_eta
@@ -10,12 +12,21 @@ def _paths(row):
     return (row.get('gdn_dispatch'), {k: v['backend'] for k, v in (row.get('varlen') or {}).items()})
 
 
-def assess(layout, control, candidate, tokens, *, compiled=True):
+def assess(layout, control, candidate, tokens, *, compiled=True, gdn_changed=False):
     """Check timing stability, matched work, headroom and warmup payback."""
     if candidate['status'] != 'passed':
         return candidate['status']
     graphs = candidate.get('compile', {}).get('graphs', 0)
-    if (compiled and not graphs) or _paths(control) != _paths(candidate):
+    before, after = _paths(control), _paths(candidate)
+    if gdn_changed:
+        # Switching to the reference GDN is intentional, but changing the
+        # packed attention path or silently retaining the native GDN is not.
+        matches = (bool(after[0]) and all(x == 'torch' for x in after[0])
+                   and after[1].get('gdn', 'segmented') == 'segmented'
+                   and before[1].get('attention') == after[1].get('attention'))
+    else:
+        matches = before == after
+    if (compiled and not graphs) or not matches:
         return 'unmatched backend'
     if not enough_memory(layout, candidate):
         return 'insufficient VRAM headroom'
@@ -65,11 +76,26 @@ class Finalist:
                            initial_tokens_per_second=row['tokens_per_second'], runs=[])
         self.storage = [name for name, _ in layout.activation_options]
         self.attentions = ()
-        if base.get('attention_backend', 'auto') == 'auto' and base.get('stage') in ('cpt', 'sft'):
+        if getattr(args, 'attention_backend', 'auto') == 'auto' and base.get('stage') in ('cpt', 'sft'):
             self.attentions = kernels.for_model(
                 base.get('config') or {}, layout.mixed_precision, [g.index for g in layout.cards],
                 packed=(base.get('workload') or {}).get('packing') == 'bfd',
                 lastkv=bool(getattr(args, 'lastkv_chunk_size', None)))
+            self.attentions = tuple(a for a in self.attentions if a != base.get('attention_backend'))
+        self.float8 = getattr(layout, 'float8_recipes', ())
+        self.tf32_compare = (getattr(args, 'tf32', None) == 'auto' and getattr(layout, 'tf32', False)
+                             and os.environ.get('TORCH_ALLOW_TF32_CUBLAS_OVERRIDE') != '1')
+        self.async_checkpoint = (getattr(args, '_auto_async_checkpoint', False)
+                                 and ((getattr(args, 'max_steps', None) or 0) > getattr(args, 'save_every', 50)
+                                      or (self.tokens is not None and self.tokens >
+                                          row.get('supervised_tokens', 1) * getattr(args, 'save_every', 50))))
+        self.cpu_prefetch = (getattr(args, '_auto_cpu_prefetch', False)
+                             and (base.get('workload') or {}).get('kind') == 'prepared-lengths')
+        self.gdn_reference = (base.get('gdn_kernels') == 'auto'
+                              and not base.get('require_gdn_kernels')
+                              and getattr(args, 'varlen_gdn', None) != 'native'
+                              and (any(x != 'torch' for x in (row.get('gdn_dispatch') or ()))
+                                   or (row.get('varlen') or {}).get('gdn', {}).get('backend') == 'native'))
         self.liger = (getattr(args, 'fused_ops', None) == 'auto' and base.get('stage') in ('cpt', 'sft')
                       and (base.get('config') or {}).get('model_type') == 'qwen3_5_text'
                       and kernels.installed('liger-kernel'))
@@ -79,35 +105,36 @@ class Finalist:
                              and 'ddp_batched_grad_copy' in vars(args))
         self.accumulation_options(args)
         mode = getattr(args, 'compile_mode', 'off')
-        self.scopes = ['mlp', 'block'] if mode == 'auto' else [mode] if mode != 'off' else []
+        self.scopes = ['mlp', 'block'] if mode == 'auto' else []
         if layout.mode in ('cp', 'cp-fsdp2'):
             self.scopes = []
-        if self.tokens is None:
-            # Plain eager variants have no Inductor start-up cost. No
-            # automatic compile recommendation without a known duration.
-            self.scopes = []
-            if mode != 'off':
-                self.report['compile_skip'] = 'supply prepared data or --max-steps to estimate compile payback'
+        if self.tokens is None and mode == 'auto':
+            self.report['compile_skip'] = 'training duration unknown; measure speed and break-even, but do not auto-select compiled execution'
 
     def accumulation_options(self, args):
         """Re-evaluate choices when a one-microbatch screen becomes a full update."""
         accumulates = min(self.payload['microbatches'], self.row['gradient_accumulation']) > 1
         self.prefetch = getattr(args, 'h2d_prefetch', None) == 'auto' and not self.layout.mp_pipeline and accumulates
         self.sharding = []
-        if self.layout.mode == 'fsdp2' and not getattr(args, 'fsdp_policy', None):
+        if (self.layout.mode == 'fsdp2' and not getattr(self.layout, 'fsdp_cpu_offload', False)
+                and not getattr(args, 'fsdp_policy', None)):
             self.sharding = [p for p in fsdp2.POLICIES[1:] if accumulates or not fsdp2.delay_sync(p)]
 
     @property
     def has_variants(self):
         return bool(self.storage or self.sharding or self.prefetch or self.scopes or self.attentions
-                    or self.liger or self.batched_copy or self.lookahead)
+                    or self.liger or self.batched_copy or self.lookahead or self.float8 or self.gdn_reference or self.cpu_prefetch or self.async_checkpoint or self.tf32_compare)
 
     def settings(self):
         return dict(activation_checkpointing=self.layout.activation_checkpointing,
                     attention_backend=self.payload.get('attention_backend', 'auto'),
                     fused_ops=self.payload.get('fused_ops', 'torch'),
                     ddp_batched_grad_copy=self.payload.get('ddp_batched_grad_copy', False),
-                    h2d_prefetch=self.payload['h2d_prefetch'], compile_mode='off',
+                    h2d_prefetch=self.payload['h2d_prefetch'], compile_mode=self.payload.get('compile_mode', 'off'),
+                    float8_recipe=self.payload.get('float8', 'off'),
+                    gdn_kernels=self.payload.get('gdn_kernels', 'auto'),
+                    varlen_gdn=self.payload.get('varlen_gdn'), tf32=getattr(self.layout, 'tf32', False),
+                    prefetch_depth=self.payload.get('prefetch_depth', 0),
                     fsdp_prefetch_depth=self.layout.fsdp_prefetch_depth, fsdp_policy=self.layout.fsdp_policy)
 
     def measure(self, settings, clock, progress, deadline):
@@ -116,6 +143,7 @@ class Finalist:
         if not clock.can_start(deadline, estimate=estimate):
             clock.skipped += 1
             self.report['reason'] = 'trial budget reached'
+            self.report.setdefault('unmeasured', []).append(dict(settings, reason='trial budget reached'))
             return None
         label = (f"{self.layout.mode} {self.row['batching']} | checkpoint {settings['activation_checkpointing']} "
                  f"| H2D {settings['h2d_prefetch']} | compile {settings['compile_mode']}")
@@ -125,6 +153,10 @@ class Finalist:
             label += ' | FSDP2 ' + settings['fsdp_policy'] + f" | prefetch {settings['fsdp_prefetch_depth']}"
         if settings['ddp_batched_grad_copy']:
             label += ' | batched gradient copies'
+        if settings['float8_recipe'] != 'off':
+            label += ' | FP8 ' + settings['float8_recipe']
+        if settings['gdn_kernels'] == 'off':
+            label += ' | GDN torch'
         if settings['attention_backend'] in kernels.FLASH or settings['fused_ops'] == 'liger':
             label += f" | {settings['attention_backend']} | {settings['fused_ops']}"
 
@@ -135,10 +167,20 @@ class Finalist:
         if callback:
             show('Starting matched trial')
         trial = dict(self.payload, **settings, end_by=min(deadline, clock.deadline))
+        if 'prefetch_depth' not in self.payload:
+            trial.pop('prefetch_depth', None)
+        recipe = trial.pop('float8_recipe')
+        if recipe != 'off':
+            trial['float8'] = recipe
+        else:
+            trial.pop('float8', None)
         if self.layout.mode != 'fsdp2':
             trial.pop('fsdp_policy')
         row = plan_benchmark.worker_command(self.layout, self.visible, payload=trial, show_progress=callback)
         row.update(settings)
+        if (row['status'] == 'passed' and settings['prefetch_depth']
+                and not (row.get('cpu_prefetch') or {}).get('background_fetches')):
+            row.update(status='failed', error='Worker did not exercise CPU prefetch')
         if self.full_update:
             row['full_update_examples'] = trial['workload']['examples']
         self.report['runs'].append(row)
@@ -169,32 +211,33 @@ class Finalist:
         self.report['repeat_tokens_per_second'] = repeat['tokens_per_second']
 
     def variants(self):
-        """Change one dimension at a time and retain only measured improvements."""
-        initial = self.settings()
-        for mode in self.storage:
-            if self.best and self.best['activation_checkpointing'] == 'off':
-                # A full no-recompute pass fit with headroom and won. The
-                # intermediate storage policy would add recomputation.
-                break
-            yield dict(initial, activation_checkpointing=mode)
-        settings = self.best_settings()
-        for policy in self.sharding:
-            yield dict(settings, fsdp_policy=policy)
-        if self.lookahead:
-            for depth in (2, 1):
-                variant = dict(self.best_settings(), fsdp_prefetch_depth=depth)
-                if self.configured(variant).spare >= 0:
-                    yield variant
-                    break
-        if self.batched_copy:
-            yield dict(self.best_settings(), ddp_batched_grad_copy=True)
-        if self.prefetch:
-            yield dict(self.best_settings(), h2d_prefetch='on')
-        settings = self.best_settings()
-        for attention in self.attentions:
-            yield dict(settings, attention_backend=attention)
-        if self.liger:
-            yield dict(self.best_settings(), fused_ops='liger')
+        """One challenger per execution family before finer refinements.
+
+        A small budget should not be consumed by several recomputation modes
+        before GDN, FP8, prefetch or independent decoder kernels get a turn.
+        Every trial starts from the latest measured best settings.
+        """
+        from itertools import zip_longest
+
+        families = [
+            [dict(activation_checkpointing=mode) for mode in self.storage],
+            [dict(fsdp_policy=policy) for policy in self.sharding],
+            [dict(fsdp_prefetch_depth=depth) for depth in (1, 2)] if self.lookahead else [],
+            [dict(ddp_batched_grad_copy=True)] if self.batched_copy else [],
+            [dict(h2d_prefetch='on')] if self.prefetch else [],
+            [dict(prefetch_depth=depth) for depth in (1, 2)] if self.cpu_prefetch else [],
+            [dict(tf32=False)] if self.tf32_compare else [],
+            [dict(gdn_kernels='off', varlen_gdn='segmented'
+                  if self.payload.get('varlen_gdn') == 'native' else self.payload.get('varlen_gdn'))]
+                if self.gdn_reference else [],
+            [dict(float8_recipe=recipe) for recipe in self.float8],
+            [dict(attention_backend=backend) for backend in self.attentions],
+            [dict(fused_ops='liger')] if self.liger else [],
+        ]
+        for wave in zip_longest(*families):
+            for change in wave:
+                if change is not None:
+                    yield dict(self.best_settings(), **change)
         settings = self.best_settings()
         for scope in self.scopes:
             yield dict(settings, compile_mode=scope)
@@ -204,8 +247,10 @@ class Finalist:
         return {k: self.best[k] for k in settings} if self.best else settings
 
     def configured(self, settings):
-        return self.layout.execution(settings['activation_checkpointing'], settings['fsdp_policy'],
-                                     self.payload['parameters'], settings['fsdp_prefetch_depth'])
+        configured = self.layout.execution(settings['activation_checkpointing'], settings['fsdp_policy'],
+                                           self.payload['parameters'], settings['fsdp_prefetch_depth'],
+                                           float8=settings['float8_recipe'] != 'off')
+        return replace(configured, tf32=settings['tf32'])
 
     def attempt(self, settings, clock, progress, deadline):
         candidate = self.configured(settings)
@@ -217,8 +262,13 @@ class Finalist:
             return
         # For eager changes without a duration, score the measured steady
         # state. Compilation requires a real amortization horizon.
-        tokens = self.tokens or self.control['supervised_tokens']
-        row['decision'] = assess(candidate, self.control, row, tokens, compiled=settings['compile_mode'] != 'off')
+        tokens = (self.tokens if settings['compile_mode'] != 'off' and self.settings()['compile_mode'] == 'off'
+                  else self.tokens or self.control['supervised_tokens'])
+        # Unknown duration still permits measured eager speed rankings;
+        # Inductor must demonstrate payback unless explicitly pinned.
+        row['decision'] = assess(candidate, self.control, row, tokens,
+                                 compiled=settings['compile_mode'] != 'off',
+                                 gdn_changed=settings['gdn_kernels'] != self.settings()['gdn_kernels'])
         if row['decision'] != 'eligible':
             return
         if self.best:

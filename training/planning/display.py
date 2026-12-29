@@ -160,6 +160,8 @@ def print_search(benchmark, details):
                   "excluded from ranking")
     if probe := benchmark.get('gdn_fallback'):
         print(f"  GDN probe timed out after {probe['worker_seconds']:.1f}s including setup | PyTorch GDN only")
+    if benchmark.get('selection_scope') == 'best_completed_measurement':
+        print('  Best completed measurement | not an exhaustive global optimum')
     if benchmark.get('budget_limited'):
         print('  Time limited | some trials did not run to completion')
     if benchmark.get('sample_limited'):
@@ -180,6 +182,11 @@ def print_search(benchmark, details):
             print(f"  Full update {full['status']} | {reason} | speed projected from shorter trials")
     if reason := benchmark.get('recheck'):
         print('  Eager recheck | ' + reason.replace('_', ' '))
+    if checkpoint := benchmark.get('checkpoint_trial'):
+        if checkpoint['status'] == 'measured':
+            print(f"  Periodic checkpoint | measured save + updates | staging {checkpoint['selected_mib']} MiB")
+        elif details:
+            print('  Periodic checkpoint | ' + checkpoint.get('reason', 'not tested'))
     if benchmark.get('winner_unrechecked'):
         print('  Provisional | the selected recipe did not complete a fresh recheck')
 
@@ -202,13 +209,23 @@ def print_tuning(benchmark, details):
         for key in ('reason', 'compile_skip'):
             if reason := report.get(key):
                 print('  ' + reason)
+        if details:
+            for key in ('skipped', 'unmeasured'):
+                if count := len(report.get(key, ())):
+                    print(f"  {count} execution variants {key} (VRAM or trial budget)")
         for row in report.get('runs', []):
             label = (f"checkpoint {row.get('activation_checkpointing', 'full')} | "
-                     f"H2D {row.get('h2d_prefetch', 'off')} | compile {row['compile_mode']}")
+                     f"H2D {row.get('h2d_prefetch', 'off')} | compile {row['compile_mode']} | TF32 {'on' if row.get('tf32') else 'off'}")
             if row.get('fsdp_policy') and run and run['mode'] == 'fsdp2':
                 label += ' | FSDP2 ' + row['fsdp_policy'] + f" | prefetch {row.get('fsdp_prefetch_depth', 0)}"
             if row.get('ddp_batched_grad_copy'):
                 label += ' | batched gradient copies'
+            if row.get('prefetch_depth'):
+                label += f" | CPU prefetch {row['prefetch_depth']}"
+            if row.get('float8_recipe', 'off') != 'off':
+                label += ' | FP8 ' + row['float8_recipe']
+            if row.get('gdn_kernels') == 'off':
+                label += ' | GDN torch'
             if row.get('attention_backend', 'auto') != 'auto' or row.get('fused_ops') == 'liger':
                 label += f" | {row.get('attention_backend', 'auto')} | {row.get('fused_ops', 'torch')}"
             if row['status'] != 'passed':
@@ -247,7 +264,8 @@ def print_report(result, *, details=False, default_data=False):
         if result.get('mp_size'):
             print(f"MP | {result['mp_size']} GPUs {result['selected_gpus']} | layer cuts {result['mp_cuts']}")
         if result.get('fsdp_policy'):
-            print('FSDP2 communication | ' + result['fsdp_policy'])
+            print('FSDP2 communication | ' + result['fsdp_policy']
+                  + (' | CPU state offload' if result.get('fsdp_cpu_offload') else ''))
         if lastkv := result.get('lastkv'):
             print(f"LastKV | {lastkv['chunk_size']} tokens/chunk | up to {lastkv['chunks']} chunks | "
                   f"{lastkv['full_attention_layers']} Full Attention layers | trained history blending")

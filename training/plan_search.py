@@ -86,7 +86,7 @@ def ce_layouts(args, choices, estimate):
     def key(layout):
         # DDP can enlarge its replica group once the projection shrinks.
         width = None if layout.mode == 'ddp' else len(layout.cards)
-        return layout.mode, layout.mp_pipeline, width, layout.mixed_precision, layout.tf32, ce.family(layout.linear_ce)
+        return layout.mode, layout.mp_pipeline, width, layout.mixed_precision, layout.tf32, getattr(layout, 'fsdp_cpu_offload', False), ce.family(layout.linear_ce)
 
     blocked, fits = set(), set()
     for choice in choices:
@@ -163,7 +163,7 @@ def representatives(candidates, selected, goal):
                 continue
             if layout.mode != selected.mode and (selected.mode == 'single' or layout.mp_pipeline):
                 continue
-        key = layout.mode, layout.mp_pipeline, len(layout.cards), label(layout.linear_ce), layout.batches
+        key = layout.mode, layout.mp_pipeline, len(layout.cards), label(layout.linear_ce), layout.batches, getattr(layout, 'fsdp_cpu_offload', False)
         if key not in groups or placement_score(layout) > placement_score(groups[key]):
             groups[key] = layout
     return groups.values()

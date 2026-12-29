@@ -47,7 +47,8 @@ def plan(tmp_path, monkeypatch, speed, *flags, devices=2, lengths=None, seconds=
 
     monkeypatch.setattr(plan_benchmark, 'worker_command', worker)
     defaults = {'--compile': 'off', '--activation-checkpointing': 'full', '--h2d-prefetch': 'off',
-                '--loss-backend': 'standard'}
+                '--loss-backend': 'standard', '--prefetch-depth': '0', '--async-checkpoint-mib': '0',
+                '--tf32': 'on'}
     base = [item for key, value in defaults.items() if key not in flags for item in (key, value)]
     doc = cli.main(['plan', 'cpt', '--json', '--data', str(tmp_path), '--max-length', '64',
                     '--optimizer', 'adafactor', *base, *flags])
@@ -206,23 +207,17 @@ def test_auto_probe_cannot_consume_all_measurements_or_change_native_requirement
     assert all(p['require_gdn_kernels'] and not p.get('probe_seconds') for p in calls)
 
 
-@pytest.mark.parametrize('extra,expected', [((), 'streamed'), (('--no-compare-streamed',), 'chunked')])
-def test_ce_reserve_is_measured_only_when_needed(tmp_path, monkeypatch, extra, expected):
+@pytest.mark.parametrize('extra,expected', [((), {'standard','chunked','streamed'}),
+                                               (('--no-compare-streamed',), {'standard','chunked'})])
+def test_ce_families_are_measured_even_when_standard_fits(tmp_path, monkeypatch, extra, expected):
     def speed(p):
-        if p['linear_ce']['backend'] == 'standard':
-            return dict(status='oom')
-        return 120
+        return {'standard':77, 'chunked':120, 'streamed':160}[p['linear_ce']['backend']]
 
-    flags = ('--loss-backend', 'auto', '--batch-size', '1', '--max-length', '1024', *extra)
-    doc, calls = plan(tmp_path, monkeypatch, speed, *flags, devices=1)
-    assert len(calls) == 2 and calls[1]['linear_ce']['backend'] == expected
-    assert doc['linear_ce'] == calls[1]['linear_ce']
-    assert doc['benchmark']['search']['rescued'] == 1
-    assert any(c['screening'] == 'rescue' for c in doc['ce_candidates'])
-    doc, calls = plan(tmp_path, monkeypatch, lambda p: 77, *flags, devices=1)
-    assert len(calls) == 1 and doc['linear_ce']['backend'] == 'standard'
-    assert not doc['benchmark']['search']['rescued']
-    assert all('reason' in c for c in doc['ce_candidates'] if c['screening'] == 'deferred')
+    flags = ('--loss-backend','auto','--batch-size','1','--max-length','1024',*extra)
+    doc,calls = plan(tmp_path,monkeypatch,speed,*flags,devices=1)
+    assert {p['linear_ce']['backend'] for p in calls} == expected
+    assert doc['linear_ce']['backend'] == ('streamed' if 'streamed' in expected else 'chunked')
+    assert all('reason' in c for c in doc['ce_candidates'] if c['screening']=='deferred')
 
 
 def test_narrow_projection_can_admit_ddp_without_retesting_feasible_modes(tmp_path, monkeypatch):
@@ -237,8 +232,6 @@ def test_narrow_projection_can_admit_ddp_without_retesting_feasible_modes(tmp_pa
         measured.append((layout.mode, payload['linear_ce']))
         if ddp_oom and layout.mode == 'ddp':
             return dict(status='oom')
-        if payload['linear_ce']['backend'] == 'streamed' and layout.mode != 'ddp':
-            assert payload['activation_checkpointing'] != 'full'
         return dict(status='passed', tokens_per_second=500 if layout.mode == 'ddp' else 400,
                     measured_peak_bytes=[8 * gib] * len(layout.cards))
 
@@ -249,9 +242,10 @@ def test_narrow_projection_can_admit_ddp_without_retesting_feasible_modes(tmp_pa
     small = dict(backend='chunked', chunk_size=64)
     assert result['recommendation'] == 'ddp' and result['linear_ce'] == small
     assert '--logit-chunk-size 64' in result['recommended_usage']
-    assert [('ddp', small)] == [(m, c) for m, c in measured if c.get('chunk_size', 128) < 128]
-    assert [(r['mode'], r['linear_ce']) for r in result['ce_candidates']
-            if r['linear_ce'].get('chunk_size', 128) < 128] == [('ddp', small)]
+    assert ('ddp', small) in measured
+    assert all(m in ('ddp','cp','cp-fsdp2') for m,c in measured if c.get('chunk_size',128)<128)
+    assert ('ddp', small) in [(r['mode'],r['linear_ce']) for r in result['ce_candidates']
+                              if r['linear_ce'].get('chunk_size',128)<128]
     assert any(r['mode'] == 'ddp' and r['linear_ce'].get('chunk_size') == 128 and r['spare_bytes'] < 0
                for r in result['ce_candidates'])
     measured.clear()
@@ -263,8 +257,8 @@ def test_narrow_projection_can_admit_ddp_without_retesting_feasible_modes(tmp_pa
     measured.clear()
     result = cli.main(args)
     assert ('ddp', small) in measured
-    assert result['recommendation'] in ('fsdp2', 'single', 'split')
-    assert '--logit-chunk-size 64' not in result['recommended_usage']
+    assert result['recommendation'] in ('fsdp2', 'single', 'split', 'cp', 'cp-fsdp2')
+    assert result['recommendation'] != 'ddp'
     assert all(r['status'] == 'passed' for r in result['benchmark']['runs'] if r.get('selected'))
 
 

@@ -54,12 +54,16 @@ def worker_payload(args, layout, budget, spec, *, microbatches, startup_timeout,
                    measurement_timeout=measurement_timeout)
     if layout.mode == 'fsdp2':
         payload['fsdp_policy'] = layout.fsdp_policy
+        if layout.fsdp_cpu_offload:
+            payload['fsdp_cpu_offload'] = True
         if layout.fsdp_prefetch_depth:
             payload['fsdp_prefetch_depth'] = layout.fsdp_prefetch_depth
     if layout.mode == 'split':
         payload.update(mp_size=len(indices), mp_cuts=layout.cuts or None)
     payload['startup_peak'] = True
     payload['activation_checkpointing'] = layout.activation_checkpointing
+    if getattr(args, 'compile_mode', 'off') in ('mlp', 'block'):
+        payload['compile_mode'] = args.compile_mode
     payload['fused_ops'] = 'liger' if getattr(args, 'fused_ops', None) == 'liger' else 'torch'
     if getattr(args, 'float8', None) not in (None, 'off'):
         payload['float8'] = args.float8
@@ -67,6 +71,10 @@ def worker_payload(args, layout, budget, spec, *, microbatches, startup_timeout,
         payload['ddp_batched_grad_copy'] = True
     payload['activation_offload_mib'] = getattr(args, 'activation_offload_mib', 1024)
     payload['h2d_prefetch'] = 'on' if getattr(args, 'h2d_prefetch', None) == 'on' else 'off'
+    if (getattr(args, '_auto_cpu_prefetch', False) and spec['kind'] == 'prepared-lengths'
+            or getattr(args, 'prefetch_depth', 0)):
+        payload.update(prefetch_depth=getattr(args, 'prefetch_depth', 0),
+                       prefetch_mib=getattr(args, 'prefetch_mib', 256))
     if snapshot_path:
         payload.update(snapshot_path=snapshot_path, reuse_snapshot=reuse_snapshot)
     if policy:

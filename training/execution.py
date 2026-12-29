@@ -25,10 +25,10 @@ def add_options(parser, *, runtime=False, planner=False):
                             default='auto' if planner else 'off',
                             help='torch.compile training forwards with dynamic shapes'
                                  + (' (auto benchmarks throughput finalists)' if planner else ' (default off)'))
-        parser.add_argument('--prefetch-depth', type=int, default=0, choices=range(0, 9),
+        parser.add_argument('--prefetch-depth', type=int, default=None if planner else 0, choices=range(0, 9),
                             help='ordered CPU updates to prepare ahead (0 disables the worker)')
         parser.add_argument('--prefetch-mib', type=int, default=256, help='CPU queue budget in MiB')
-        parser.add_argument('--async-checkpoint-mib', type=int, default=0, metavar='N',
+        parser.add_argument('--async-checkpoint-mib', type=int, default=None if planner else 0, metavar='N',
                             help='host tensor budget for one background periodic checkpoint (0 disables)')
         parser.add_argument('--profile', choices=('off', 'summary', 'trace'), default='off',
                             help='sample training phases and print a bounded terminal summary')

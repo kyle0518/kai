@@ -64,14 +64,14 @@ def synthetic_targets(index, length, vocab_size):
     return [rng.randrange(1, vocab_size) for _ in range(length - 1)]
 
 
-def materialize(spec, rank, vocab_size, *, ple=False):
+def materialize(spec, rank, vocab_size, *, ple=False, reader=None):
     from ..engine.examples import Example
 
     def generate(record):
         index, length, targets = record
         if not 1 <= targets < length:
             raise ValueError('Invalid supervision shape in training trial')
-        tokens = [1] + synthetic_targets(index, length, vocab_size)
+        tokens = reader(index) if reader is not None else [1] + synthetic_targets(index, length, vocab_size)
         return Example(tokens[:-targets], tokens[-targets:])
 
     shards = spec['ranks']
@@ -90,3 +90,40 @@ def materialize(spec, rank, vocab_size, *, ple=False):
     if ple:
         lookup = [generate(item) for item in sorted(item for shard in shards for b in shard for item in b)]
     return rows, fallback, lookup
+
+
+def cached_reader(spec, vocab_size):
+    """Read the same synthetic sample from compact cached token bytes.
+
+    Mirrors cached CPT's array-to-list decode; no user data or artificial RNG
+    generation is included in the timed update. This represents a warm token
+    cache, not a measurement of the user's storage device.
+    """
+    from array import array
+
+    data = {}
+    for shard in spec['ranks']:
+        for batch in shard:
+            for index, length, _ in batch:
+                data[index] = array('I', [1] + synthetic_targets(index, length, vocab_size)).tobytes()
+
+    def read(index):
+        tokens = array('I')
+        tokens.frombytes(data[index])
+        return tokens.tolist()
+
+    return read
+
+
+def update_queue(spec, rank, vocab_size, depth, mib, updates):
+    """Use the actual trainer's ordered bounded CPU prefetch implementation."""
+    from ..prefetch import Prefetcher, PrefetchRequest
+
+    reader = cached_reader(spec, vocab_size)
+    bins = tuple(tuple(item[0] for item in b) for b in spec['ranks'][rank])
+    indices = tuple(i for b in bins for i in b)
+    reserve = 8192 + 256 * sum(item[1] for b in spec['ranks'][rank] for item in b)
+    requests = [PrefetchRequest(0, step, rank, indices, bins, reserve_bytes=reserve)
+                for step in range(updates)]
+    return Prefetcher(requests, lambda _: materialize(spec, rank, vocab_size, reader=reader)[:2],
+                      depth=depth, max_bytes=mib << 20)

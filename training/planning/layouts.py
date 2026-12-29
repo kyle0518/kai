@@ -34,8 +34,11 @@ class Layout:
     fsdp_prefetch_depth: int = 0
     fsdp_prefetch_slot: int = 0
     required_attention: str | None = None
+    float8_recipes: tuple = ()
+    float8_workspace: int = 0
+    fsdp_cpu_offload: bool = False
 
-    def execution(self, activation, fsdp_policy, parameters, prefetch_depth=None):
+    def execution(self, activation, fsdp_policy, parameters, prefetch_depth=None, float8=False):
         """Start from a measured base. Include both storage and communication costs."""
         peaks = self.peaks if activation == self.activation_checkpointing else dict(self.activation_options)[activation]
         if fsdp_policy != self.fsdp_policy:
@@ -50,6 +53,9 @@ class Layout:
             if not self.fsdp_prefetch_slot or self.fsdp_prefetch_depth:
                 raise ValueError('Cannot override a fixed FSDP2 prefetch depth')
             peaks = add_workspace(peaks, prefetch_depth * self.fsdp_prefetch_slot)
+        if float8 and self.float8_workspace:
+            from ..plan_memory import add_workspace
+            peaks = add_workspace(peaks, self.float8_workspace)
         return replace(self, activation_checkpointing=activation, fsdp_policy=fsdp_policy, peaks=peaks,
                        fsdp_prefetch_depth=prefetch_depth)
 
@@ -95,7 +101,7 @@ def layout_report(layout):
     return dict(mode=layout.mode, parallelism=LAYOUT_PARALLELISMS.get((layout.mode, layout.mp_pipeline)),
                 **(dict(required_attention=layout.required_attention) if layout.required_attention else {}),
                 **({'muon_compute_dtype': muon_dtype} if muon_dtype else {}),
-                **(dict(fsdp_policy=layout.fsdp_policy) if layout.mode == 'fsdp2' else {}),
+                **(dict(fsdp_policy=layout.fsdp_policy, fsdp_cpu_offload=layout.fsdp_cpu_offload) if layout.mode == 'fsdp2' else {}),
                 selected_gpus=[g.index for g in layout.cards],
                 **(dict(mp_size=len(layout.cards), mp_cuts=list(layout.cuts)) if layout.mode == 'split' else {}),
                 mixed_precision=layout.mixed_precision, tf32=layout.tf32, mp_pipeline=layout.mp_pipeline,
