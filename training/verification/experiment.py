@@ -80,13 +80,14 @@ def prepare(args, torch, *, clock):
             from kai_model.context_parallel import validate_config
             validate_config(config, len(indices))
         sweep = getattr(args, 'sweep', False)
-        varied = sweep and 'packing' in (args.checks or ())
+        selected = getattr(args, 'checks', None) or recipe.CHECKS
+        varied = sweep and 'packing' in selected
         if combo and args.examples is None:
             ranks = len(indices) if layout_kind in ('ddp', 'fsdp2') else 1
             if sweep:
                 # A second microbatch lets H2D overlap compute and tests delayed
                 # reductions. Keep the default short on single/serial layouts.
-                pair = 'transfer' in (args.checks or ()) or layout_kind in ('ddp', 'fsdp2')
+                pair = 'transfer' in selected or 'parallel' in selected or layout_kind in ('ddp', 'fsdp2')
                 args.examples = (4 if varied or args.data else 2 if pair else 1) * ranks
             elif args.kai and args._combo_auto and not args.data and args.packing != 'bfd':
                 args.examples = args.batch_size * ranks * (2 if args.h2d_prefetch == 'on' else 1)

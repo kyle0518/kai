@@ -135,8 +135,23 @@ class Runner:
                     raise ValueError('no activation checkpoints were offloaded')
                 if ref.get('stage_ends') != row.get('stage_ends'):
                     raise ValueError('unmatched MP cuts')
+                if arm.packed:
+                    for kind in ('attention', 'gdn'):
+                        requested = 'native' if getattr(arm, kind) in ('auto', 'native') else 'segmented'
+                        if (row.get('varlen') or {}).get(kind, {}).get('backend') != requested:
+                            raise ValueError(f'missing {requested} packed {kind} evidence')
+                if arm.fp8 != 'off':
+                    # FP8 changes numeric precision. Measure speed and drift
+                    # against the fixed BF16 control, not same-precision parity.
+                    from .float8 import compare_cost
+                    stats = compare_cost(dict(self.report, float8=arm.fp8), ref, row)
+                    row['cost_comparison'] = stats
+                    print(f"  FP8 drift (not parity) | speed {stats['speed_delta']:+.1%} | "
+                          f"loss Δ {stats['loss_abs']:.3g} | gradient rel-L2 {stats['gradient_rel_l2']:.3g}",
+                          flush=True)
+                    return row
             check = row['comparison'] = compare(ref, row, exp.precision)
-        except (ValueError, KeyError, TypeError) as exc:
+        except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
             self.failures.append(name)
             row.update(status='mismatch', error=str(exc))
             print(f'  MISMATCH | {exc}', flush=True)

@@ -68,12 +68,12 @@ def payload_for(experiment, arm, name, spec, *, deadline, gdn_mode, snapshot, re
     payload.update(experiment.model_options)
     if layout_kind in ('fsdp2', 'cp-fsdp2'):
         payload.update(fsdp_policy=arm.fsdp_policy, fsdp_prefetch_depth=arm.fsdp_depth)
-    elif focus == 'float8':
-        payload['float8'] = arm.fp8
     elif mode == 'ddp' and (layout_kind == 'ddp' or arm.batched_copy):
         payload['ddp_batched_grad_copy'] = arm.batched_copy
     elif layout_kind == 'mp':
         payload.update(mp_size=args.mp_size, mp_cuts=args.mp_cuts, mp_pipeline=arm.pipeline)
+    if focus == 'float8' or arm.fp8 != 'off':
+        payload['float8'] = arm.fp8
     if fixed_layout(args):
         payload['verify_combo'] = True
     if focus == 'execution' or fixed_layout(args):

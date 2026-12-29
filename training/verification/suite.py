@@ -204,7 +204,7 @@ def run(runner: Runner):
     report.update(elapsed_seconds=runner.clock() - args.started, gdn_kernels=runner.gdn_mode,
                   failed=runner.failures, ok=not runner.failures and any(
                       row.get('control') and row.get('comparison', {}).get('parity') for row in report['runs']))
-    display.summary(exp, report)
     if getattr(args, 'sweep', False):
         sweep.coverage(report)
+    display.summary(exp, report)
     return report

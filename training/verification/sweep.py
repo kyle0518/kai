@@ -1,8 +1,8 @@
-"""Bounded KAI ablations on one fitted layout, with explicit coverage per group."""
+"""Bounded, architecture-preserving execution ablations with explicit coverage."""
 from dataclasses import dataclass, replace
 
-from .. import fsdp2
-from .recipe import CHECKS
+from .. import fsdp2, kernels
+from .recipe import CHECKS, modified_backbone
 from .request import Arm
 
 
@@ -13,10 +13,14 @@ class Candidate:
     arm: Arm
     control: str = 'chunked'
     unavailable: str | None = None
+    deferred: bool = False
+    retry: str | None = None
 
 
 def candidates(exp, base):
     from kai_model import ce
+    from .. import float8_training
+
     args = exp.args
     precision = exp.precision
     multiple = min(map(len, base.workload(exp)['ranks'])) >= 2
@@ -26,11 +30,14 @@ def candidates(exp, base):
     cut = ce.cut_availability()
     valid = 'requires FP32 or BF16' if precision == 'fp16' else None
     varied = len({n for _, n, _ in exp.rows}) > 1
+    lastkv = bool(getattr(args, 'lastkv_chunk_size', None))
+    custom = modified_backbone(args) or lastkv
+    repeated = args.architecture == 'loop' or lastkv
+    multi = not exp.cpu and exp.count >= 2
 
-    def case(group, name, reason=None, *, control='chunked', **diff):
-        return Candidate(group, name, replace(base, **diff), control, reason)
+    def case(group, name, reason=None, *, control='chunked', deferred=False, retry=None, **diff):
+        return Candidate(group, name, replace(base, **diff), control, reason, deferred, retry)
 
-    # Cover one speed and one memory trade-off before exploring alternatives.
     yield case('ce', 'standard', policy=dict(backend='standard'))
     yield case('checkpoint', 'alternate', checkpointing='alternate')
     yield case('ce', 'streamed', valid, policy=dict(backend='streamed', chunk_size=args.chunk_size))
@@ -39,24 +46,83 @@ def candidates(exp, base):
     yield case('ce', 'cut', cuda or ('requires BF16 on SM80+' if precision != 'bf16' else cut['reason']),
                policy=dict(backend='cut', cce_version=cut['version']))
     yield case('kernels', 'liger-ops', cuda or liger['reason'] or (
-        'requires a Dense Qwen3.5 backbone' if exp.config['model_type'] != 'qwen3_5_text' else None),
+        'requires a Qwen3.5 text decoder' if exp.config['model_type'] != 'qwen3_5_text' else None),
         fused_ops='liger')
-    yield case('kernels', 'torch-gdn', cuda or ('native GDN disabled' if args.gdn_kernels == 'off' else None),
+    has_gdn = 'linear_attention' in exp.config.get('layer_types', ('linear_attention',))
+    yield case('kernels', 'torch-gdn', cuda or (
+        'model has no Gated DeltaNet layers' if not has_gdn else
+        'native GDN disabled' if args.gdn_kernels == 'off' else None),
                reference_gdn=True)
-    yield case('kernels', 'flash-attention', 'LastKV uses SDPA')
-    yield case('kernels', 'float8', 'FP8 conversion currently requires the unmodified backbone')
-    if exp.layout == 'fsdp2':
-        for policy in fsdp2.POLICIES[1:]:
-            yield case('parallel', 'fsdp-' + policy, overlap if fsdp2.delay_sync(policy) else None,
-                       fsdp_policy=policy)
-        yield case('parallel', 'fsdp-prefetch', 'repeated decoder visits preclude FSDP prefetch')
-    elif exp.layout == 'ddp':
-        yield case('parallel', 'batched-copy', overlap, batched_copy=True)
-    else:
-        yield case('parallel', 'communication',
-                   'select --parallelism fsdp2 or ddp' if exp.count >= 2 else 'requires multiple devices')
-    yield case('parallel', 'mp-pipeline', 'ESC, Block AttnRes, PLE and MTP require serial MP')
-    yield case('parallel', 'cp', 'context parallelism requires the unmodified backbone')
+    flash = () if exp.cpu or lastkv else kernels.for_model(exp.config, precision, exp.indices,
+                                                           lastkv=lastkv)
+    for backend in kernels.FLASH:
+        reason = ('LastKV uses segmented SDPA' if lastkv else cuda or
+                  ('requires CUDA BF16/FP16' if precision not in ('bf16', 'fp16') else
+                   None if backend in flash else
+                   f'requires compatible local {kernels.FLASH[backend]} on all selected GPUs'))
+        yield case('kernels', backend, reason, dense_attention=backend)
+
+    # FP8 has its own drift evidence; it is not a same-precision parity claim.
+    fp8_reason = ('FP8 diagnostic requires the unmodified Dense backbone' if custom else
+                  'FP8 requires CPT' if args.stage != 'cpt' else cuda)
+    fp8_deferred = False
+    if fp8_reason is None:
+        if not kernels.installed('torchao'):
+            fp8_reason = 'torchao is not installed'
+        else:
+            import torch
+
+            if not all(float8_training.supported(torch, i) for i in exp.indices):
+                fp8_reason = 'requires compatible NVIDIA SM90+ CUDA on selected GPUs'
+            elif exp.layout not in ('single', 'ddp'):
+                fp8_reason, fp8_deferred = 'FP8 requires single GPU or DDP, not the selected layout', True
+            elif precision != 'bf16':
+                fp8_reason, fp8_deferred = 'FP8 compares against a BF16 control, not the selected precision', True
+    for fp8 in float8_training.RECIPES:
+        reason = fp8_reason
+        if reason is None:
+            try:
+                float8_training.validate_config(exp.config, fp8)
+            except ValueError as error:
+                reason = str(error)
+        yield case('kernels', 'float8-' + fp8, reason, fp8=fp8, deferred=fp8_deferred,
+                   retry=f'--focus float8 --float8 {fp8}' if fp8_deferred else None)
+
+    # Keep the selected model and fitted placement fixed. A different layout
+    # needs its own reference; never time it against an unrelated control.
+    fsdp_reason = (None if exp.layout == 'fsdp2' else
+                   'different layout: select FSDP2' if multi else 'requires multiple CUDA devices')
+    fsdp_deferred = fsdp_reason is not None and multi
+    for policy in fsdp2.POLICIES[1:]:
+        yield case('parallel', 'fsdp-' + policy,
+                   fsdp_reason or (overlap if fsdp2.delay_sync(policy) else None),
+                   fsdp_policy=policy, deferred=fsdp_deferred,
+                   retry='--checks parallel --parallelism fsdp2' if fsdp_deferred else None)
+    for depth in (1, 2):
+        yield case('parallel', 'fsdp-prefetch' if depth == 2 else 'fsdp-prefetch-1',
+                   'repeated decoder visits preclude FSDP prefetch' if repeated else fsdp_reason,
+                   fsdp_depth=depth, deferred=fsdp_deferred and not repeated,
+                   retry='--checks parallel --parallelism fsdp2' if fsdp_deferred and not repeated else None)
+    ddp_reason = (None if exp.layout == 'ddp' else
+                  'different layout: select DDP' if multi else 'requires multiple CUDA devices')
+    yield case('parallel', 'batched-copy', ddp_reason or overlap,
+               batched_copy=True, deferred=ddp_reason is not None and multi,
+               retry='--checks parallel --parallelism ddp' if ddp_reason and multi else None)
+    pipeline_block = ('ESC, Block AttnRes, PLE and MTP require serial MP'
+                      if args.esc or args.block_attnres or args.ple or args.mtp else None)
+    mp_reason = (None if exp.layout == 'mp' else
+                 'different layout: select serial MP to compare with pipeline' if multi else 'requires multiple CUDA devices')
+    yield case('parallel', 'mp-pipeline', pipeline_block or mp_reason or overlap,
+               pipeline=True, deferred=not pipeline_block and mp_reason is not None and multi,
+               retry='--checks parallel --parallelism mp' if not pipeline_block and mp_reason and multi else None)
+    for focus in ('cp', 'cp-fsdp2'):
+        reason = ('context parallel verification requires the unmodified Dense backbone' if custom else
+                  'context parallel verification requires CPT' if args.stage != 'cpt' else
+                  'requires multiple CUDA devices' if not multi else
+                  'requires its own fixed-sequence workload and layout control')
+        deferred = not custom and args.stage == 'cpt' and multi
+        yield case('parallel', focus, reason, deferred=deferred,
+                   retry=f'--focus {focus}' if deferred else None)
     yield case('transfer', 'h2d-prefetch', cuda or overlap, h2d='on')
     for name in ('mixer', 'mlp', 'off'):
         yield case('checkpoint', 'no-recompute' if name == 'off' else name, checkpointing=name)
@@ -65,10 +131,53 @@ def candidates(exp, base):
     yield case('packing', 'bucket', fixed, bucket=True)
     yield case('packing', 'bfd-padded', fixed, grouped=True)
     yield case('packing', 'padding-free', fixed, control='bfd-padded', packed=True)
-    yield case('packing', 'native-varlen', 'LastKV needs independent histories and segmented execution')
+    segmented = 'LastKV needs independent histories and segmented execution' if lastkv else None
+    attention_reason = fixed or segmented or cuda or ('requires CUDA BF16/FP16' if precision == 'off' else None)
+    gdn_reason = fixed or segmented or cuda or (
+        'model has no Gated DeltaNet layers' if not has_gdn else
+        'native GDN disabled' if args.gdn_kernels == 'off' else None)
+    yield case('packing', 'native-attention', attention_reason, control='padding-free',
+               packed=True, attention='auto')
+    yield case('packing', 'native-gdn', gdn_reason, control='padding-free',
+               packed=True, gdn='auto')
+    yield case('packing', 'native-varlen', attention_reason or gdn_reason, control='native-attention',
+               packed=True, attention='native', gdn='native')
     for scope in ('mlp', 'block'):
-        yield case('compile', 'compile-' + scope, 'use --focus compile for CPU Inductor' if exp.cpu else None,
+        yield case('compile', 'compile-' + scope, 'CPU Inductor uses a dedicated focused run' if exp.cpu else None,
+                   deferred=exp.cpu, retry='--focus compile --compile ' + scope if exp.cpu else None,
                    compile_mode=scope)
+
+
+def ordered(tests, selected, explicit):
+    """Keep explicit group order; otherwise give each group a chance before more options."""
+    groups = [[c for c in tests if c.group == group] for group in selected]
+    if explicit:
+        return [c for group in groups for c in group]
+    # Unavailable alternatives are still reported but should not displace the
+    # first eligible candidate in a group under a short shared deadline.
+    groups = [sorted(group, key=lambda c: (bool(c.unavailable),)) for group in groups]
+    from itertools import zip_longest
+    return [c for layer in zip_longest(*groups) for c in layer if c is not None]
+
+
+def retry_command(exp, options):
+    from copy import copy
+    from shlex import join, split
+    from ..planning.commands import model_flags
+
+    args = copy(exp.args)
+    if isinstance(args.ple_groups, (tuple, list)):
+        args.ple_groups = ','.join(map(str, args.ple_groups))
+    flags = model_flags(args) or ['--dense']
+    command = ['./kai', 'verify', args.stage, '--model', args.model, *flags,
+               '--device', args.device, '--optimizer', args.optimizer,
+               '--max-length', str(args.max_length),
+               '--mixed-precision', 'bf16' if '--focus float8' in options else exp.precision]
+    if exp.revision is not None:
+        command.extend(('--revision', exp.revision))
+    if args.data and '--focus' not in options:
+        command.extend(('--data', args.data))
+    return join([*map(str, command), *split(options)])
 
 
 def measure(runner):
@@ -80,63 +189,95 @@ def measure(runner):
     if not all(spec['ranks']):
         raise ValueError('Increase --examples to supply each rank with a microbatch')
     selected = list(args.checks or CHECKS)
-    tests = [case for case in candidates(exp, base) if case.group in selected]
-    if args.checks:
-        tests.sort(key=lambda case: selected.index(case.group))
+    tests = ordered(list(candidates(exp, base)), selected, bool(args.checks))
     report.update(parallelism=args.parallelism, batch_size=args.batch_size, workload=spec,
                   sweep_groups=selected, checks=[])
-    print(f"KAI sweep | {', '.join(selected)} | chunked/{args.chunk_size} + full checkpoint control",
+    print(f"Execution sweep | {', '.join(selected)} | chunked/{args.chunk_size} + full checkpoint control",
           flush=True)
     if any(not case.unavailable for case in tests):
         runner.run('chunked', None, base)
     for case in tests:
         record = dict(group=case.group, name=case.name, control=case.control)
         report['checks'].append(record)
+        if case.retry:
+            record['retry'] = retry_command(exp, case.retry)
         reason = case.unavailable
         if not reason and case.arm.reference_gdn and 'chunked' in runner.results:
             if set(runner.results['chunked'].get('gdn_dispatch', ())) != {'fla+causal-conv1d'}:
                 reason = 'no all-native GDN control'
+        if not reason and case.arm.gdn == 'auto' and 'padding-free' in runner.results:
+            if (runner.gdn_mode == 'off'
+                    or set(runner.results['padding-free'].get('gdn_dispatch', ())) != {'fla+causal-conv1d'}):
+                reason = 'no all-native GDN control for packed rows'
         if not reason and (case.arm.grouped or case.arm.bucket or case.arm.packed):
             if not all(case.arm.workload(exp)['ranks']):
                 reason = 'too few packed groups to supply all ranks'
+        if not reason and case.name == 'native-varlen':
+            missing = [name for name in ('native-attention', 'native-gdn') if name not in runner.results]
+            excluded = {row['name'] for row in report['checks'] if row.get('status') == 'unavailable'}
+            excluded.update(row['name'] for row in report['runs'] if row['status'] == 'fallback')
+            if set(missing) & excluded:
+                reason = 'both native packed backends are required'
+            elif missing:
+                runner.skip(case.name, 'no completed native backend control: ' + ', '.join(missing))
+                continue
         if reason:
-            record.update(status='unavailable', reason=reason)
+            record.update(status='deferred' if case.deferred else 'unavailable', reason=reason)
             runner.skip(case.name, reason)
         else:
             runner.run(case.name, case.control, case.arm, optional=True)
 
 
 def coverage(report):
-    """Keep ineligible cases separate from incomplete work and numerical failures."""
+    """Report measured parity, drift, exclusions and unfinished work separately."""
     rows = {row['name']: row for row in report['runs']}
-    matched = 0
+    matched, drift = 0, 0
     pending = []
     for item in report['checks']:
-        if item.get('status') == 'unavailable':
+        if item.get('status') in ('unavailable', 'deferred'):
             continue
         row = rows[item['name']]
         check = row.get('comparison', {})
-        if check.get('parity'):
+        if check.get('parity') and row['status'] == 'passed':
             matched += 1
             item.update(status='matched', verdict=check['verdict'])
+        elif row.get('cost_comparison') is not None:
+            drift += 1
+            item.update(status='drift-measured', verdict=row['cost_comparison']['verdict'])
         elif row.get('reason') == 'identical groups, reusing the control':
             item.update(status='unavailable', reason=row['reason'])
+        elif row['status'] == 'fallback':
+            item.update(status='unavailable', reason=row.get('error') or 'requested native backend fell back')
         else:
             pending.append(item['group'])
             item.update(status='mismatch' if check else row['status'],
                         reason=row.get('reason') or row.get('error') or check.get('verdict'))
-    excluded = len(report['checks']) - matched - len(pending)
+    excluded = sum(item['status'] == 'unavailable' for item in report['checks'])
+    deferred = sum(item['status'] == 'deferred' for item in report['checks'])
     remaining = list(dict.fromkeys(pending))
-    complete = bool(matched and not pending and not report['failed'])
-    report['coverage'] = dict(matched=matched, unavailable=excluded, pending=len(pending),
-                              complete=complete, pending_groups=remaining)
-    label = 'FAILED' if report['failed'] else 'COMPLETE' if complete else 'PARTIAL'
-    print(f"Coverage | {label} | {matched}/{matched + len(pending)} eligible comparisons matched | "
-          f"{excluded} unavailable for this configuration | scope: {', '.join(report['sweep_groups'])}")
+    eligible = matched + drift + len(pending)
+    complete = bool(matched + drift and not pending and not report['failed'])
+    label = ('FAILED' if report['failed'] else 'SCOPED COMPLETE' if complete and deferred
+             else 'COMPLETE' if complete else 'PARTIAL')
+    report['coverage'] = dict(matched=matched, drift_measured=drift, unavailable=excluded, deferred=deferred,
+                              pending=len(pending), complete=complete, pending_groups=remaining,
+                              all_requested_tested=bool(complete and not excluded and not deferred),
+                              status=label.lower().replace(' ', '_'),
+                              scope='selected layout, workload, architecture and precision')
+    report['ok'] = complete
+    print(f"Coverage | {label} | {matched} matched, {drift} drift measured / {eligible} eligible comparisons | "
+          f"{excluded} unavailable | {deferred} deferred outside this layout/workload | "
+          f"scope: {', '.join(report['sweep_groups'])}")
     if remaining:
         print('Pending groups | retry with --checks ' + ' '.join(remaining))
+    retries = list(dict.fromkeys(item['retry'] for item in report['checks'] if item.get('retry')))
+    if retries:
+        print('Separate comparisons (preserve your model flags and options):')
+        for retry in retries:
+            print('  ' + retry)
     if any(item.get('reason') == 'requires two microbatches per rank' for item in report['checks']):
-        print('Overlap | use --checks transfer or provide at least two microbatches per rank')
+        print('Overlap | provide at least two microbatches per rank')
     if any(item.get('reason') == 'uniform lengths, no padding to remove' for item in report['checks']):
         print('Mixed lengths | use --checks packing or provide representative --data')
-    print('Each match checks numerical agreement. Only FASTER or CONFIRMED indicates a speed gain.')
+    print('Each parity match checks numerical agreement. Drift is not parity. '
+          'Only FASTER or CONFIRMED indicates a speed gain.')

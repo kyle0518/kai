@@ -7,7 +7,7 @@
 <a id="verify"></a>
 ## GPU 消融實驗 `./kai verify`
 
-直接執行 `./kai verify cpt` 會用完整 KAI、`mix` 和自動估算的共同分卡，暖機一次、計時三次。可用 `--checks ce checkpoint transfer kernels parallel packing compile` 挑選群組。覆蓋率只計入當次分卡、樣本和後端能跑的項目。用 `--dense` 測原始模型。Plan 和 Train 只開啟自行指定的架構功能，單項 `--focus` 也須指定 `--kai` 才套用整組架構。
+直接執行 `./kai verify cpt` 預設在完整 KAI、`mix` 和自動估算的共同分卡上，使用變長樣本、暖機一次、計時三次，自動嘗試所有相容的執行優化群組。用 `--dense` 測原始模型或自行指定架構開關，仍會自動測試且固定原架構。只有需要單測部分群組時才指定 `--checks ce checkpoint transfer kernels parallel packing compile`。覆蓋率分別列出數值匹配、FP8 偏差量測、不相容、其他布局待測和時間不足的項目。預算不足不算完成。Plan 和 Train 只開啟自行指定的架構功能，單項 `--focus` 也須指定 `--kai` 才套用整組架構。
 
 預設總預算五分鐘，含程序啟動、編譯與暖機。可加 `--budget-seconds N` 或 `--json FILE`。用 `--focus ce` 測單卡與 DDP 的一般及分塊 CE，`--focus long-ce` 測單卡一條完整合成序列（預設 2048），`--focus packing` 測單卡分組與原生核心。各組比較相同工作量的訓練更新，並核對首步 loss 與梯度。詳見[限時消融實驗](../guides/verify.zh-TW.md)。
 
@@ -15,7 +15,7 @@ CPT 和 SFT 的計畫、驗證與訓練都能使用 `--kai`。例如 `./kai veri
 
 ### 區分模型架構與執行優化
 
-- **執行優化：** `./kai verify cpt --kai --checks ce checkpoint transfer packing kernels --json verify.json` 固定完整架構、初始權重和工作量，逐項比較訓練技術，核對 loss／梯度、顯存峰值及吞吐量。先看 `coverage`；跳過或未完成的對照不能證明有效。
+- **執行優化：** `./kai verify cpt --kai --json verify.json` 固定完整架構、初始權重和工作量，逐項比較訓練技術，核對 loss／梯度、顯存峰值及吞吐量。先看 `coverage`；跳過或未完成的對照不能證明有效。
 - **模型架構：** `bench-train` 兩組載入相同版本的模型，以相同種子、合成樣本、更新次數實測成本。對照組不加任何模型開關即為 Dense，`--kai` 與 `train cpt --kai` 使用同一套完整架構（包含 LastKV）。要重現結果可指定同一模型 SHA 或本機權重快照：
 
 ```bash

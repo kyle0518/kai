@@ -108,7 +108,9 @@ def _layouts(args, model, devices, nccl):
             if width <= len(devices):
                 yield args.parallelism, devices[:width]
         return
-    yield 'single', devices[:1]
+    prefer_parallel = getattr(args, '_prefer_parallel', False)
+    if not prefer_parallel:
+        yield 'single', devices[:1]
     for width in range(2, len(devices) + 1):
         # DDP does not shard state. Keep it an explicit choice in combo.
         needed = ((2 if args.h2d_prefetch == 'on' else 1) * width - 1) * args.batch_size + 1
@@ -116,6 +118,8 @@ def _layouts(args, model, devices, nccl):
             yield 'fsdp2', devices[:width]
         if width < len(model['mp_costs'].boundaries):
             yield 'mp', devices[:width]
+    if prefer_parallel:
+        yield 'single', devices[:1]
 
 
 def choose(args, torch, count, model):

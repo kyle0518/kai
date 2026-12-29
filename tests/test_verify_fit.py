@@ -25,6 +25,9 @@ def machine(monkeypatch):
             info['compile'] = dict(mode=payload['compile_mode'], graphs=2)
         if payload.get('activation_checkpointing') == 'offload':
             info['offloaded_bytes'] = 256
+        if spec['packing'] == 'bfd':
+            info['varlen'] = {kind: dict(backend='segmented', reason='fixture')
+                              for kind in ('attention', 'gdn')}
         return dict(status='passed', gradients=[.1], first_loss=1., first_grad_norm=3., **info,
                     tokens_per_second=100., effective_tokens_per_second=100., gdn_dispatch=['torch'],
                     supervised_tokens=spec['supervised_tokens'], effective_tokens=spec['effective_tokens'],
@@ -46,15 +49,19 @@ def test_bare_cpt_sweep_pins_backbone_and_fits_the_whole_control_pair(machine, c
     report = verify.main(['cpt'])
     anchor = calls[0]
     assert report['memory_fit']['mode'] == 'mp'
-    assert report['max_sample_chunks'] >= 3 and report['examples'] == 1
+    assert report['max_sample_chunks'] >= 3 and report['examples'] == 4
+    assert report['shapes'] == 'synthetic mixed lengths'
     assert report['mtp_depths'] == [1, 1, 1, 2]
     assert report['optimizer'] == 'mix' and anchor['linear_ce']['backend'] == 'chunked'
     assert anchor['ple_groups'] and anchor['mtp_depth'] == 2
     assert report['coverage']['matched'] >= 8
     for trial in calls:
         for key in ('architecture_config', 'ple_groups', 'mtp_depth', 'mtp_min_depth', 'optimizer_mix',
-                    'workload', 'mp_size', 'mp_cuts', 'lastkv_chunk_size'):
+                    'mp_size', 'mp_cuts', 'lastkv_chunk_size'):
             assert trial[key] == anchor[key]
+        for key in ('supervised_tokens', 'effective_tokens', 'examples'):
+            assert trial['workload'][key] == anchor['workload'][key]
+        assert sorted(row[0] for rank in trial['workload']['ranks'] for batch in rank for row in batch) == list(range(4))
         assert trial['verify_combo'] and trial['activation_checkpointing']
     assert {trial['compile_mode'] for trial in calls} == {'off', 'block', 'mlp'}
     assert {trial['activation_checkpointing'] for trial in calls} == {

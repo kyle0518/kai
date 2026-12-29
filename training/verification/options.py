@@ -38,13 +38,13 @@ def diagnostic_defaults(parser, args):
         model_preset.enable(args)
     complete = (args.architecture == 'loop' and args.lastkv_chunk_size is not None
                 and all(getattr(args, flag) for flag in model_preset.SWITCHES))
-    args.sweep = args.focus == 'all' and complete
-    args.optimizer = args.optimizer or ('mix' if args.sweep else 'adafactor')
+    args.sweep = args.focus == 'all' and (args.stage == 'cpt' or complete)
+    args.optimizer = args.optimizer or ('mix' if args.sweep and complete else 'adafactor')
     if args.repeats is None:
         args.repeats = 3 if args.sweep else 5
     if args.checks:
         if not args.sweep:
-            parser.error('--checks selects groups in full KAI verification. Use --focus all --kai')
+            parser.error('--checks selects verification groups with --focus all (CPT or full KAI SFT)')
         if len(set(args.checks)) != len(args.checks):
             parser.error('Choose each --checks group once')
 
@@ -64,10 +64,13 @@ def check_combination(parser, args):
             return
         if args.compile_mode is not None:
             parser.error('Use --checks compile for both modes, or --focus compile for one scope')
-        if args.token_budget is not None and not (args.data or 'packing' in (args.checks or ())):
+        if args.token_budget is not None and not (args.data or 'packing' in (args.checks or CHECKS)):
             parser.error('Use --checks packing with --token-budget for mixed-length synthetic data')
-        if args.checks == ['parallel'] and args.parallelism == 'auto':
-            args.parallelism = 'fsdp2'
+        # A parallel-only request still prefers FSDP2 where it fits, but a
+        # single visible GPU can report unsupported comparisons normally.
+        args._prefer_parallel = args.checks == ['parallel'] and args.parallelism == 'auto'
+        if args._prefer_parallel and args.nproc is not None:
+            args.parallelism = 'fsdp2'  # Explicit rank count still means sharded verification.
 
     args._combo_auto = args.parallelism == 'auto'
     if args._combo_auto:
@@ -160,7 +163,7 @@ def parse(argv, *, started, description):
     p.add_argument('--activation-offload-mib', type=int, default=1024)
     p.add_argument('--mixed-precision', choices=['auto', 'off', 'bf16', 'fp16'], default='auto')
     p.add_argument('--optimizer', choices=['adafactor', 'adamw', 'lion', 'muon', 'mix'],
-                   help='default mix in the KAI sweep, adafactor in focused comparisons')
+                   help='default mix for full KAI, adafactor for Dense, custom and focused comparisons')
     optimizer_mix.add_option(p)
     float8_training.add_options(p)
     p.add_argument('--compile', dest='compile_mode', choices=('off', 'block', 'mlp'), help='scope for compile (block) or combo (off)')
@@ -170,7 +173,7 @@ def parse(argv, *, started, description):
     p.add_argument('--dense', action='store_true',
                    help='test the unmodified backbone. Default CPT --focus all uses full KAI')
     p.add_argument('--checks', nargs='+', choices=CHECKS,
-                   help='run selected groups of the KAI sweep in order, with one shared time budget')
+                   help='optional subset of verification groups, in order (default: all compatible groups)')
     add_lastkv_option(p)
     add_options(p)
     add_model_options(p)
@@ -262,7 +265,7 @@ def parse(argv, *, started, description):
         p.error('--streamed and --cut require --focus ce, long-ce or all')
     args._auto_length = args.max_length is None
     if args.max_length is None:
-        args.max_length = 2048 if long_ce or args.focus == 'cp-fsdp2' else 1024 if args.kai or args.sweep else 512
+        args.max_length = 2048 if long_ce or args.focus == 'cp-fsdp2' else 1024 if args.kai or (args.sweep and args.lastkv_chunk_size is not None) else 512
     if args.focus == 'lastkv' and args.lastkv_chunk_size is None:
         args.lastkv_chunk_size = model_preset.LASTKV_CHUNK_SIZE
     if args.lastkv_chunk_size is not None and args.focus not in (

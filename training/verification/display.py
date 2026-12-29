@@ -117,5 +117,6 @@ def summary(experiment, report):
     if failures:
         print('Verification failed | ' + ', '.join(failures))
     elif not report['ok']:
-        print('Insufficient evidence | no complete matched pair')
+        print('Insufficient evidence | requested comparisons incomplete' if report.get('coverage')
+              else 'Insufficient evidence | no complete matched pair')
     print('FASTER is provisional. CONFIRMED won both runs in reverse order. FALLBACK did not test a native kernel.')

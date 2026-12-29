@@ -7,7 +7,7 @@ These tables cover commonly used options. Use `./kai --help`, `./kai plan --help
 <a id="verify"></a>
 ## GPU ablations with `./kai verify`
 
-Bare `./kai verify cpt` runs the full KAI sweep with `mix`, a fitted layout, one warmup and three measured updates per arm. Select groups with `--checks ce checkpoint transfer kernels parallel packing compile`. Coverage is scoped to the chosen layout, workload and available backends. Use `--dense` for the original model. Plan and Train only enable explicitly requested model options. Targeted `--focus` experiments need `--kai` to use the entire backbone.
+Bare `./kai verify cpt` automatically tries every compatible execution group on full KAI with `mix`, a fitted layout, mixed-length samples, one warmup and three measured updates per arm. Use `--dense` for the original model or explicit architecture flags for a custom model; the same automatic sweep preserves that architecture. Specify `--checks ce checkpoint transfer kernels parallel packing compile` only to choose a subset. Coverage separates measured matches, FP8 drift, unsupported options, other-layout deferred comparisons, and unfinished comparisons. Time-budget exhaustion does not pass the requested scope. Plan and Train only enable explicitly requested model options. Targeted `--focus` experiments need `--kai` to use the entire backbone.
 
 Run `./kai verify` for a five-minute budget including worker setup and warmup. Add `--budget-seconds N` or `--json FILE` as needed. Use `--focus ce` for standard and chunked CE on single GPU and eligible DDP layouts, `--focus long-ce` for one full synthetic sequence on one GPU (default length 2048), or `--focus packing` for grouping and native kernels on one GPU. It measures matched random-weight training updates and checks first-step loss and gradients. CONFIRMED requires a second win with reversed run order. See the [verification guide in Traditional Chinese](../guides/verify.zh-TW.md).
 
@@ -15,7 +15,7 @@ Use `--kai` with CPT or SFT in Plan, Verify and Train. For example, `./kai verif
 
 ### Architecture cost vs execution optimizations
 
-- **Execution:** `./kai verify cpt --kai --checks ce checkpoint transfer packing kernels --json verify.json` keeps the full architecture and its initial weights fixed, compares one training technique at a time, and checks loss/gradient parity alongside peak VRAM and throughput. Inspect `coverage`; skips or incomplete pairs are not evidence of an improvement.
+- **Execution:** `./kai verify cpt --kai --json verify.json` keeps the full architecture and its initial weights fixed, compares one training technique at a time, and checks loss/gradient parity alongside peak VRAM and throughput. Inspect `coverage`; skips or incomplete pairs are not evidence of an improvement.
 - **Architecture:** `bench-train` loads the same model revision for both arms and runs the same seeded synthetic examples and optimizer-update counts. Omit all baseline model switches for Dense. `--kai` activates the same complete model as `train cpt --kai`, including LastKV. Use an explicit model SHA or unchanged local snapshot for reproducible pairs:
 
 ```bash

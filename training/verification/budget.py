@@ -35,6 +35,10 @@ def launch_window(experiment, arm, remaining_costs, pair, *, repeat, now, option
     """A reverse pair has priority over speculative packing or extra trials."""
     deadline = experiment.deadline
     reserve = (optional or arm.packed or arm.grouped) and not repeat and experiment.focus not in ('combo', 'packing')
+    # Default whole-scope coverage takes priority over a reverse-order speed
+    # confirmation. Focused checks retain their existing confirmation reserve.
+    if getattr(experiment.args, 'sweep', False) and not getattr(experiment.args, 'checks', None):
+        reserve = False
     if reserve and pair:
         deadline -= 1.05 * sum(map(cost, pair))
     remaining = deadline - now

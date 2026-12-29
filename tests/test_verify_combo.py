@@ -1,6 +1,7 @@
 """Fixed workload, attribution direction, independent controls and real recipe wiring."""
 from contextlib import nullcontext
 import json
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
@@ -13,13 +14,15 @@ from training.planning.display import architecture_label
 
 
 @pytest.fixture
-def simulate(monkeypatch):
+def simulate(monkeypatch, tmp_path):
     clock = [0.]
     monkeypatch.setattr(verify, 'perf_counter', lambda: clock[0])
     monkeypatch.setattr(verify_weights, 'snapshot', lambda: nullcontext(None))
     monkeypatch.setattr(hardware, 'model_revision', lambda *args: 'rev')
     config = dict(num_hidden_layers=24, max_position_embeddings=4096, model_type='qwen3_5_text')
     monkeypatch.setattr(qwen, 'config_for_model', lambda *_: NS(to_dict=lambda: config))
+
+    attempts = [0]
 
     def run(*options, rates=(), changes=None, elapsed=10, device='cpu', expect_failure=False):
         calls = []
@@ -43,9 +46,15 @@ def simulate(monkeypatch):
         command = ['cpt', '--model', 'local', '--device', device, '--mixed-precision', 'off',
                    '--focus', 'combo', '--optimizer', 'mix', '--max-length', '32', *options]
         if expect_failure:
+            attempts[0] += 1
+            if '--json' in command:
+                path = Path(command[command.index('--json') + 1])
+            else:
+                path = tmp_path / f'failure-{attempts[0]}.json'
+                command.extend(('--json', str(path)))
             with pytest.raises(SystemExit):
                 verify.main(command)
-            return None, calls
+            return json.loads(path.read_text()) if path.exists() else None, calls
         return verify.main(command), calls
     return run
 
@@ -217,10 +226,10 @@ def test_combined_worker_must_execute_the_selected_features():
 
 def test_sweep_marks_budget_exhaustion_partial_and_rejects_missing_evidence(simulate):
     args = ['--focus', 'all', '--kai', '--lastkv-chunk-size', '8', '--checks', 'checkpoint', 'ce']
-    report, calls = simulate(*args, '--budget-seconds', '25')
+    report, calls = simulate(*args, '--budget-seconds', '25', expect_failure=True)
     assert len(calls) == 2 and calls[1]['activation_checkpointing'] == 'alternate'
     assert report['coverage']['matched'] == 1 and not report['coverage']['complete']
     assert report['coverage']['pending_groups'] == ['checkpoint', 'ce']
-    assert report['ok']
+    assert not report['ok']
     _, calls = simulate(*args, changes={1: dict(gradients=[])}, expect_failure=True)
     assert calls

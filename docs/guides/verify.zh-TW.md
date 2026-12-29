@@ -29,16 +29,16 @@
 
 預設 `./kai verify cpt` 使用 Qwen3.5-0.8B、完整 KAI、`mix`、一輪暖機和三輪計時。預設最長 1024，必要時在合成測試中縮短，指定 `--max-length` 可固定。未指定布局時，為共同對照估算單卡、FSDP2、串行 MP 的顯存。這個選擇只用來讓對照組放得下。正式訓練的布局由 Plan 測速選擇。
 
-綜合實驗以 chunked CE 和完整重算為基準。每一列只換一個執行選項，固定模型功能與權重。用 `--checks` 選擇想補測的群組，依參數順序執行。每次命令各有一份總預算。
+綜合實驗以 chunked CE 和完整重算為基準。每一列只換一個執行選項，固定模型功能與權重。省略 `--checks` 會自動嘗試所有群組，為 packing 使用變長樣本、為重疊及通訊測試預留足夠微批；只有想測部分群組時才指定 `--checks`，依參數順序執行。每次命令各有一份總預算。
 
 | 群組 | 執行內容 |
 | --- | --- |
 | `ce` | standard、streamed 和相容的 Liger fused、Cut CE |
 | `checkpoint` | 隔層、mixer、MLP、關閉重算 |
-| `transfer` | CUDA 預取與卸載，指定此群組會預留兩個微批 |
-| `kernels` | Liger 解碼器操作、原生 GDN 與 PyTorch GDN 的對照，列出 FlashAttention、FP8 的限制 |
-| `parallel` | FSDP2 保留權重與延後同步，或 DDP 批次複製梯度 |
-| `packing` | 分桶、BFD、同分組的 padding-free，指定此群組時用混合長度 |
+| `transfer` | CUDA 預取與卸載，預設綜合驗證會預留兩個以上微批 |
+| `kernels` | Liger 解碼器操作、原生 GDN 與 PyTorch GDN、相容的 FlashAttention；Dense BF16 的可用 FP8 另報速度與數值偏差，不當作 parity |
+| `parallel` | 在所選布局比較 FSDP2 保留權重、延後同步與相容的預取，DDP 批次複製梯度，或相容的 MP pipeline；其他布局列為待另測 |
+| `packing` | 分桶、BFD、同分組的 padding-free 與相容的原生 packed attention/GDN，預設使用混合長度 |
 | `compile` | CUDA 上分別編譯 MLP 或整個區塊，記錄實際產生的圖和暖機成本 |
 
 ```bash
@@ -48,7 +48,7 @@
 ./kai verify cpt --checks compile --budget-seconds 600
 ```
 
-全開 KAI 的 LastKV 需要分段注意力和獨立歷史，部分原生核心與管線模式不適用。**Coverage 只計算本次環境、布局和工作量下可執行的選項**。比較對照和反向複測會共用預算。結果中的 `COMPLETE` 也只代表當次列出的範圍。分卡或樣本改變時，請以新一輪的對照為準。
+全開 KAI 的 LastKV 需要分段注意力和獨立歷史，部分原生核心與管線模式不適用。**Coverage 只計算本次環境、布局和工作量下可執行的選項**。比較對照和反向複測會共用預算。預設優先首輪覆蓋各群組，剩餘時間才反向複測。報告區分 `matched`（數值匹配）、`drift-measured`（FP8 偏差量測）、`unavailable`（硬體或架構等不相容）、`deferred`（需另一布局或專項工作量）及未完成比較。`SCOPED COMPLETE` 表示當次可執行的範圍完整，但其他布局仍未測，報告會列出補測指令。時間不足、數值失敗或無任何有效對照都不會回傳成功。分卡或樣本改變時，請以新一輪的對照為準。
 
 `--dense` 可改測原始模型。個別模型開關只測指定功能。選擇特定 `--focus` 時，請明確加上 `--kai` 以測試全開架構。專門診斷原始模型的模式會拒絕不相容的組合。
 

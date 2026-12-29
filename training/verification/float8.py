@@ -29,7 +29,7 @@ def _validate(row):
         raise ValueError('missing GPU peak')
 
 
-def _compare(report, control, candidate):
+def compare_cost(report, control, candidate):
     for row in (control, candidate):
         _validate(row)
     if report.get('precision', 'bf16') != 'bf16' or control.get('float8') not in (None, 'off'):
@@ -67,6 +67,9 @@ def _compare(report, control, candidate):
     return timing
 
 
+_compare = compare_cost  # Existing focused callers use the same evidence contract.
+
+
 def _public(value):
     """Exclude raw gradient vectors and keep failed measurements valid for strict JSON."""
     if isinstance(value, dict):
@@ -85,7 +88,7 @@ def finish(report, control, candidate):
     result['quality_warning'] = ('First-update drift only. Check training stability and held-out loss '
                                  'on matched checkpoints before adopting FP8.')
     try:
-        stats = _compare(report, control, candidate)
+        stats = compare_cost(report, control, candidate)
     except (ValueError, ArithmeticError) as error:
         result.update(ok=False, inconclusive=str(error))
         print(f'No FP8 comparison | {error}')
