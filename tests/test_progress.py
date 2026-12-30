@@ -356,6 +356,61 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(values, ['first', 'second', 'third'])
         self.assertIn('worker diagnostic', out.getvalue())
 
+    def test_relay_keeps_training_at_tail_during_diagnostics_and_other_progress(self):
+        out = io.StringIO()
+        slots = []
+
+        def display(value, *, display_id):
+            self.assertTrue(display_id)
+            index = len(slots)
+            slots.append(value)
+            return SimpleNamespace(update=lambda value: slots.__setitem__(index, value))
+
+        view = progress_style.NotebookView(out, str, display)
+
+        def emit(channel, line):
+            view.relay(NOTEBOOK_PREFIX + json.dumps(dict(channel=channel, line=line)) + '\n')
+
+        view.relay('launcher diagnostic\n')
+        emit('training', 'CPT 0/447')
+        view.relay('rank 1 startup\n')
+        self.assertEqual(slots, ['rank 1 startup', 'CPT 0/447'])
+        emit('prepare', 'Prepare 3/10')
+        self.assertEqual(slots, ['rank 1 startup', 'Prepare 3/10', 'CPT 0/447'])
+        emit('prepare', 'Prepare 10/10')
+        emit('training', 'CPT 72/447')
+        view.relay('periodic validation\n')
+        self.assertEqual(slots, ['rank 1 startup', 'Prepare 10/10',
+                                 'periodic validation', 'CPT 72/447'])
+        view.relay('checkpoint saved\n')
+        emit('training', 'CPT 73/447')
+        self.assertEqual(slots, ['rank 1 startup', 'Prepare 10/10', 'periodic validation',
+                                 'checkpoint saved', 'CPT 73/447'])
+        self.assertEqual(out.getvalue(), 'launcher diagnostic\n')
+        # A dismissed footer must not be resurrected after later diagnostics.
+        emit('training', '')
+        view.relay('after dismissal\n')
+        self.assertEqual(slots[-1], '')
+        self.assertEqual(out.getvalue(), 'launcher diagnostic\nafter dismissal\n')
+
+    def test_relay_keeps_log_when_creating_new_training_footer_fails(self):
+        out = io.StringIO()
+        slot = []
+
+        def display(value, *, display_id):
+            if slot:
+                raise RuntimeError('display unavailable')
+            slot.append(value)
+            return SimpleNamespace(update=lambda value: slot.__setitem__(0, value))
+
+        view = progress_style.NotebookView(out, str, display)
+        view.update('training', 'CPT 72/447')
+        view.relay('warning from rank 1\n')
+        view.update('training', 'CPT 73/447')
+        view.relay('final diagnostic\n')
+        self.assertEqual(slot, ['warning from rank 1'])
+        self.assertEqual(out.getvalue(), 'CPT 72/447\nCPT 73/447\nfinal diagnostic\n')
+
     def test_notebook_display_error_falls_back_without_stopping_work(self):
         out = io.StringIO()
         def error(*_a, **_kw):

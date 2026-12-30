@@ -50,6 +50,7 @@ class NotebookView:
         self.stream, self.pretty, self.display = stream, pretty, display
         self.clear_output = clear_output
         self.handles = {}
+        self.training_line = None
         self.request_summary = False
         self.summary = None
 
@@ -64,6 +65,7 @@ class NotebookView:
             # If the frontend rejects clearing, do not try terminal escapes.
             print('Could not clear notebook output; diagnostics retained.', file=self.stream, flush=True)
         self.handles.clear()
+        self.training_line = None
         print(text, end='' if text.endswith('\n') else '\n', file=self.stream, flush=True)
 
     def finish_relay(self, code):
@@ -75,17 +77,36 @@ class NotebookView:
         elif self.summary is not None:
             self.finish_report(self.summary)
 
+    def _take_training_slot(self, line):
+        """Commit text in the live training slot without leaving an empty output."""
+        # display_id updates replace an output in place; they do not move it.
+        # Reuse that output for the new diagnostic, then append a fresh footer.
+        handle = self.handles['training']
+        handle.update(self.pretty(line))
+        return self.handles.pop('training')
+
+    def _training_at_tail(self):
+        return self.display is not None and self.training_line and 'training' in self.handles
+
     def update(self, channel, line):
         if self.display is not None:
             try:
                 value = self.pretty(line)
                 if channel in self.handles:
                     self.handles[channel].update(value)
+                elif channel != 'training' and self._training_at_tail():
+                    # A new preparation/status channel must not bury the
+                    # training row either. Its future updates can stay in place.
+                    self.handles[channel] = self._take_training_slot(line)
+                    self.update('training', self.training_line)
                 else:
+                    self.stream.flush()
                     handle = self.display(value, display_id=True)
                     if handle is None:
                         raise RuntimeError('Notebook does not support display updates')
                     self.handles[channel] = handle
+                if channel == 'training':
+                    self.training_line = line
                 return
             except Exception:
                 # Display errors must not stop a running job.
@@ -94,6 +115,19 @@ class NotebookView:
         # Keep the final report and errors readable even without a display.
         if channel != 'plan':
             print(line, file=self.stream, flush=True)
+
+    def _relay_log(self, raw):
+        if self._training_at_tail():
+            try:
+                self._take_training_slot(raw.removesuffix('\n'))
+            except Exception:
+                self.display = None
+            else:
+                # The diagnostic is already committed. If publishing a new
+                # footer fails, update() falls back to a plain progress line.
+                self.update('training', self.training_line)
+                return
+        print(raw, end='' if raw.endswith('\n') else '\n', file=self.stream, flush=True)
 
     def relay(self, raw):
         if raw.startswith(NOTEBOOK_PREFIX):
@@ -111,7 +145,7 @@ class NotebookView:
             else:
                 self.update(channel, line)
                 return
-        print(raw, end='' if raw.endswith('\n') else '\n', file=self.stream, flush=True)
+        self._relay_log(raw)
 
 
 def progress_update(stream, view, channel, line):
