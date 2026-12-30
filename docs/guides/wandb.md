@@ -17,7 +17,9 @@ export WANDB_PROJECT=YOUR_PRIVATE_PROJECT
 
 You can instead pass `--wandb-project YOUR_PRIVATE_PROJECT` and `--wandb-entity YOUR_TEAM` for one run. With no project configured, a new run writes only the local `metrics.jsonl`. Monitoring sends loss, gradient magnitude, throughput and validation summaries to W&B. DDP logs only from the main process. KAI does not send the corpus or checkpoint to W&B; model backups go separately to Hugging Face.
 
-Validation charts include `validation_loss`, `validation_tokens`, `validation_tokens_per_second`, `validation_seconds`, `checkpoint_seconds`, `wall_seconds` and `validation_overhead_fraction` when available. Run summaries add total validation/checkpoint time, overhead fraction, calibration inputs, deferral counts and best-checkpoint score/step. The terminal ETA uses wall time, so validation and checkpoint work is not hidden from the projected finish.
+The compact CPT/SFT/QAT dashboard plots total loss, NTP/MTP loss (when active), periodic validation loss, learning rate, gradient norm, supervised tokens/s and peak device memory in GiB (the highest allocated peak across GPUs, not just rank 0). RL plots policy loss, rollout exact/ended rates, validation rates, learning rate, gradient norm and device memory. The existing metric names are retained for the loss and throughput curves. `optimizer_step` is a hidden X-axis for the training curves; skip counters and active MTP depth are hidden metadata. Epoch, row indices, token counts, calibration and per-step timing diagnostics remain in the local `metrics.jsonl`, not separate online charts. Run summaries still record initial/final validation, total validation/checkpoint time, overhead fraction, calibration inputs, deferrals and best-checkpoint score/step. The terminal ETA still uses wall time.
+
+The SDK's hidden setting prevents automatic plots for those metrics. Existing panels already saved in a W&B workspace may need to be hidden manually; KAI does not delete historical metrics or alter the workspace. Existing runs retain their run ID and previous history.
 
 ## Resume the same chart
 

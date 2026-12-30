@@ -7,6 +7,53 @@ from uuid import uuid4
 
 _FIELDS = ('project', 'entity', 'id')
 
+# Keep the familiar names so an existing run's main loss/throughput history
+# remains continuous. Do not send every numeric field from metrics.jsonl:
+# calibration, raw counts, epoch/cursors and timings are useful diagnostics,
+# but they do not each need a W&B chart.
+_TRAIN_CURVES = ('loss', 'ntp_loss', 'mtp_loss', 'validation_loss',
+                 'learning_rate', 'grad_norm', 'supervised_tokens_per_second')
+_RL_CURVES = ('policy_loss', 'exact', 'ended', 'validation_exact', 'validation_ended',
+              'learning_rate', 'grad_norm')
+_MEMORY_CURVES = ('peak_vram_gib', 'peak_tpu_gib')
+_HIDDEN_TRAIN = ('optimizer_step', 'skipped', 'skipped_batches_total', 'mtp_depth')
+# Recognize old cursor metrics when resuming; don't emit them as new history.
+_LEGACY_CURSORS = ('epoch', 'attempt', 'attempts', 'train_row', 'sampled_at_step')
+
+
+def _numeric(row, keys):
+    return {key: row[key] for key in keys if type(row.get(key)) in (int, float)}
+
+
+def _memory(row):
+    # An FSDP2 or MP rank-0 peak alone can hide the real memory bottleneck.
+    # Report one curve, in GiB, using the highest peak across devices.
+    peaks = row.get('peak_allocated_per_gpu')
+    if isinstance(peaks, (list, tuple)) and peaks:
+        if all(type(value) in (int, float) for value in peaks):
+            return {'peak_vram_gib': max(peaks) / 2**30}
+    if type(row.get('peak_allocated_bytes')) in (int, float):
+        return {'peak_vram_gib': row['peak_allocated_bytes'] / 2**30}
+    if type(row.get('peak_allocated_tpu_bytes')) in (int, float):
+        return {'peak_tpu_gib': row['peak_allocated_tpu_bytes'] / 2**30}
+    return {}
+
+
+def _define_curves(run, stage):
+    # The SDK supports hidden axes/counters: keep their history without
+    # asking the workspace to auto-create separate panels.
+    for name in _LEGACY_CURSORS:
+        run.define_metric(name, hidden=True)
+    if stage in ('cpt', 'sft', 'qat'):
+        for name in _HIDDEN_TRAIN:
+            run.define_metric(name, hidden=True)
+        for name in (*_TRAIN_CURVES, *_MEMORY_CURVES):
+            run.define_metric(name, step_metric='optimizer_step', hidden=False)
+    else:
+        for name in (*_RL_CURVES, *_MEMORY_CURVES):
+            run.define_metric(name, hidden=False)
+
+
 
 def add_options(parser):
     parser.add_argument('--wandb-project', help='log metrics to this W&B project (or WANDB_PROJECT)')
@@ -49,8 +96,8 @@ def _warn(error):
 
 
 class Monitor:
-    def __init__(self, run=None, identity=None):
-        self.run, self.identity = run, identity
+    def __init__(self, run=None, identity=None, stage='cpt'):
+        self.run, self.identity, self.stage = run, identity, stage
         self.next_step = 0
 
     def log(self, row):
@@ -65,16 +112,19 @@ class Monitor:
         if step < self.next_step:
             return
         try:
-            metrics = {k: v for k, v in row.items() if type(v) in (int, float) and k != 'step'}
             if type(attempt) is int:
                 skipped = row.get('skipped') is True
-                metrics.update(optimizer_step=row['step'], skipped=int(skipped))
-                if skipped:
-                    # A skipped attempt has no successful LR/MTP/token measurement;
-                    # do not plot its planned values against the previous optimizer step.
-                    for key in ('learning_rate', 'mtp_depth', 'supervised_tokens'):
-                        if key in metrics:
-                            metrics['attempt_'+key] = metrics.pop(key)
+                metrics = dict(optimizer_step=row['step'], skipped=int(skipped))
+                metrics.update(_numeric(row, ('skipped_batches_total',)))
+                if not skipped:
+                    metrics.update(_numeric(row, (*_TRAIN_CURVES, 'mtp_depth')))
+                    metrics.update(_memory(row))
+                # Failed attempts still advance the remote history cursor, but
+                # do not add misleading loss/LR/token points. Their full detail
+                # is already retained in the local metrics.jsonl.
+            else:
+                metrics = _numeric(row, _RL_CURVES if self.stage == 'rl' else _TRAIN_CURVES)
+                metrics.update(_memory(row))
             self.run.log(metrics, step=step, commit=True)
             self.next_step = step + 1
         except Exception as exc:
@@ -100,7 +150,7 @@ class Monitor:
 def start(args, out, stage, saved, stack):
     """Return a metadata-only monitor if disabled or unavailable; never create a replacement on resume."""
     project, entity, run_id = _target(args, saved)
-    monitor = Monitor(identity=saved)
+    monitor = Monitor(identity=saved, stage=stage)
     if not project or getattr(args, 'no_wandb', False):
         return monitor
     try:
@@ -124,12 +174,7 @@ def start(args, out, stage, saved, stack):
                 or (entity is not None and actual['entity'] != entity) or actual['id'] != run_id):
             raise RuntimeError('W&B returned a different run identity')
         monitor.identity = actual
-        if stage in ('cpt', 'sft', 'qat'):
-            # W&B's history index follows attempts, but training objective curves
-            # still use actual optimizer updates. Skip counters retain the attempt axis.
-            run.define_metric('optimizer_step')
-            for metric in ('loss', 'ntp_loss', 'mtp_loss', 'grad_norm', 'learning_rate', 'supervised_tokens_per_second'):
-                run.define_metric(metric, step_metric='optimizer_step')
+        _define_curves(run, stage)
         # The SDK's .step is a synchronous RPC; read starting_step once instead.
         monitor.next_step = run.starting_step
         stack.callback(monitor.finish)

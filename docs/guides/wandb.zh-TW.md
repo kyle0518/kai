@@ -17,7 +17,9 @@ export WANDB_PROJECT=YOUR_PRIVATE_PROJECT
 
 也可單次加 `--wandb-project YOUR_PRIVATE_PROJECT` 與 `--wandb-entity YOUR_TEAM`。不指定專案，新的訓練只寫本機 `metrics.jsonl`。啟用後會將每次權重更新的 loss、梯度大小、吞吐量等數值和驗證摘要傳到 W&B。DDP 只由主程序寫一次。KAI 不會把語料或 checkpoint 傳給 W&B，模型備份仍獨立走 Hugging Face。
 
-驗證圖表會視情況包含 `validation_loss`、`validation_tokens`、`validation_tokens_per_second`、`validation_seconds`、`checkpoint_seconds`、`wall_seconds` 與 `validation_overhead_fraction`。Run 摘要另記驗證／checkpoint 總時間、額外開銷比例、校準輸入、延後次數與最佳 checkpoint 分數／步數。終端機 ETA 使用 wall time，不會把驗證與 checkpoint 工作從預計完成時間中隱藏。
+CPT／SFT／QAT 的精簡圖表只呈現總 loss、NTP／MTP loss（有啟用時）、定期驗證 loss、學習率、梯度範數、每秒監督 token 數，以及裝置峰值記憶體（GiB，多卡取最大的 allocated peak，不只 rank 0）。RL 則呈現 policy loss、rollout 正確率／結束率、驗證率、學習率、梯度範數及裝置記憶體。主要 loss／吞吐量沿用原指標名稱。`optimizer_step` 保留為隱藏的橫軸，跳批計數與 MTP 深度也只保留為隱藏資訊。Epoch、資料列、token 計數、校準及詳細時間診斷仍完整保留於本機 `metrics.jsonl`，不另外自動產生線上圖表。Run 摘要仍記錄初始／最終驗證、驗證與 checkpoint 總時間、額外開銷、校準、延後次數與最佳 checkpoint 分數／步數。終端 ETA 仍採 wall time。
+
+W&B SDK 的 hidden 設定會阻止自動產生這些指標的圖表；既有 workspace 已建立的圖表可能需手動隱藏。KAI 不刪除歷史指標、不修改 workspace，續訓仍沿用原 run ID。
 
 ## 續接同一張圖
 

@@ -29,6 +29,7 @@ class FakeRun:
         self.config = {}
         self.summary = {}
         self.finished = False
+        self.definitions = {}
 
     def log(self, metrics, step=None, **kwargs):
         if self.finished:
@@ -38,8 +39,8 @@ class FakeRun:
         self.service.events.append((self.id, step, dict(metrics)))
         self.step = step + 1
 
-    def define_metric(self, *args, **kwargs):
-        pass
+    def define_metric(self, name, **kwargs):
+        self.definitions[name] = dict(kwargs)
 
     def finish(self, **kwargs):
         self.finished = True
@@ -104,10 +105,53 @@ class WandbEnvironmentTests(unittest.TestCase):
         skipped = fake.events[1][2]
         self.assertNotIn('learning_rate', skipped)
         self.assertNotIn('supervised_tokens', skipped)
-        self.assertEqual((skipped['attempt_learning_rate'],skipped['attempt_supervised_tokens'],
-                          skipped['attempt_mtp_depth']), (.01, 8, 2))
+        self.assertEqual(skipped, dict(optimizer_step=1, skipped=1, skipped_batches_total=1))
         monitor.log(dict(step=1, attempt=2, skipped=True))
         self.assertEqual(len(fake.events), 3)
+
+    def test_compact_dashboard_only_logs_curves_and_hidden_metadata(self):
+        fake = FakeWandb()
+        run = fake.init(project='p', id='compact', resume='never')
+        wandb_monitor._define_curves(run, 'cpt')
+        monitor = wandb_monitor.Monitor(run)
+        source = dict(step=1, attempt=1, epoch=1, loss=2., ntp_loss=1.2, mtp_loss=1.4,
+                      mtp_depth=2, validation_loss=1.6, learning_rate=.01, grad_norm=.2,
+                      supervised_tokens_per_second=321., peak_allocated_per_gpu=[2**30, 3*2**30],
+                      peak_allocated_bytes=2**30, supervised_tokens=10, seconds=.1,
+                      calibration_update_estimate=999., validation_seconds=.3, checkpoint_seconds=.6,
+                      wall_seconds=1., best_score=1.5, unknown_numeric=7)
+        original = dict(source)
+        monitor.log(source)
+        self.assertEqual(source, original)  # local diagnostics remain untouched
+        metrics = fake.events[0][2]
+        visible = {name for name in metrics if not run.definitions[name].get('hidden')}
+        self.assertEqual(visible, {'loss', 'ntp_loss', 'mtp_loss', 'validation_loss',
+                                  'learning_rate', 'grad_norm', 'supervised_tokens_per_second',
+                                  'peak_vram_gib'})
+        self.assertEqual(metrics['peak_vram_gib'], 3.)
+        self.assertEqual(metrics['optimizer_step'], 1)
+        self.assertEqual(metrics['mtp_depth'], 2)
+        self.assertNotIn('epoch', metrics)
+        self.assertTrue(run.definitions['epoch']['hidden'])
+        self.assertTrue(run.definitions['optimizer_step']['hidden'])
+        self.assertTrue(run.definitions['mtp_depth']['hidden'])
+        self.assertTrue(all(run.definitions[name]['step_metric'] == 'optimizer_step' for name in visible))
+
+    def test_memory_and_rl_curves(self):
+        fake = FakeWandb()
+        run = fake.init(project='p', id='rl', resume='never')
+        wandb_monitor._define_curves(run, 'rl')
+        monitor = wandb_monitor.Monitor(run, stage='rl')
+        monitor.log(dict(step=1, attempts=4, epoch=2, policy_loss=.25, exact=.5, ended=.75,
+                         validation_exact=.6, validation_ended=.9, learning_rate=.01, grad_norm=.3,
+                         peak_allocated_tpu_bytes=4*2**30, sampled_tokens=30, unique_samples=3,
+                         train_row=5, seconds=.1))
+        self.assertEqual(fake.events[0][2], dict(policy_loss=.25, exact=.5, ended=.75,
+                                                validation_exact=.6, validation_ended=.9,
+                                                learning_rate=.01, grad_norm=.3, peak_tpu_gib=4.))
+        self.assertTrue(run.definitions['attempts']['hidden'])
+        self.assertEqual(wandb_monitor._memory({'peak_allocated_bytes': 4*2**30}), {'peak_vram_gib': 4.})
+        self.assertEqual(wandb_monitor._memory({}), {})
 
     def test_standard_names_and_flag_precedence(self):
         args = SimpleNamespace()
@@ -192,6 +236,37 @@ class WandbTrainingTests(unittest.TestCase):
                       self.assertRaises((ValueError,SystemExit))):
                     self.train('bad-'+key,2,'--resume',str(first),'--wandb-'+key,value)
             self.assertEqual(len(fake.calls),2)
+
+    def test_real_cpt_compact_dashboard_keeps_local_diagnostics(self):
+        fake = FakeWandb()
+        from .resume_helpers import prepare_fixture
+        root = self.root / 'cpt-fixture'
+        root.mkdir()
+        prepare_fixture(root, layer_types=(['linear_attention'] * 3 + ['full_attention']) * 6)
+        out = root / 'run'
+        argv = ['train','cpt','--model',str(root/'tiny'),'--data',str(root/'cpt'),
+                '--output',str(out),'--device','cpu','--max-length','16','--max-steps','2',
+                '--gradient-accumulation','1','--eval-every','1','--validation-windows','1',
+                '--no-data-cache','--no-hf-upload','--wandb-project','kai-example',
+                '--kai','--lastkv-chunk-size','4','--mtp-depth','1']
+        with patch.dict(sys.modules,wandb=fake):
+            cli.main(argv)
+        rows = [json.loads(line) for line in (out/'metrics.jsonl').read_text().splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([step for _,step,_ in fake.events], [1,2])
+        for local, (_, _, remote) in zip(rows, fake.events, strict=True):
+            self.assertIn('epoch', local)
+            self.assertIn('wall_seconds', local)
+            self.assertIn('supervised_tokens', local)
+            self.assertNotIn('epoch', remote)
+            self.assertNotIn('wall_seconds', remote)
+            self.assertNotIn('supervised_tokens', remote)
+            self.assertEqual(remote['loss'], local['loss'])
+            self.assertEqual(remote['ntp_loss'], local['ntp_loss'])
+            self.assertEqual(remote['mtp_loss'], local['mtp_loss'])
+            self.assertEqual(remote['optimizer_step'], local['step'])
+        self.assertIn('validation_loss', fake.events[0][2])
+        self.assertTrue(fake.run.definitions['optimizer_step']['hidden'])
 
     def test_resuming_older_weights_does_not_overwrite_newer_remote_steps(self):
         fake = FakeWandb()
