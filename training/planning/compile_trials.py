@@ -6,6 +6,7 @@ from time import perf_counter
 
 from .. import compilation, fsdp2, kernels, plan_benchmark, plan_eta
 from .timing import compare_speed, enough_memory
+from .trial_progress import worker_view
 
 
 def _paths(row):
@@ -67,7 +68,6 @@ class Finalist:
         self.visible, base = recipe
         self.payload = dict(base, startup_peak=True, samples=3)
         self.payload.pop('benchmark_cache', None)
-        self.payload.pop('probe_seconds', None)
         if reuse_snapshot and self.payload.get('snapshot_path'):
             self.payload['reuse_snapshot'] = True
         for kind, info in (row.get('varlen') or {}).items():
@@ -165,12 +165,6 @@ class Finalist:
         if settings['attention_backend'] in kernels.FLASH or settings['fused_ops'] == 'liger':
             label += f" | {settings['attention_backend']} | {settings['fused_ops']}"
 
-        def show(message, *, count=None):
-            progress.update(f'{label} | {clock.remaining_label()} | {message}', count=count)
-
-        callback = show if progress and progress.enabled else None
-        if callback:
-            show('Starting matched trial')
         trial = dict(self.payload, **settings, end_by=clock.worker_deadline(deadline))
         if 'prefetch_depth' not in self.payload:
             trial.pop('prefetch_depth', None)
@@ -188,7 +182,11 @@ class Finalist:
                 settings['compile_mode'] != 'off' or settings['float8_recipe'] != 'off'):
             self.report.setdefault('skipped', []).append(dict(settings, reason='activation offload requires eager non-FP8'))
             return None
-        row = plan_benchmark.worker_command(self.layout, self.visible, payload=trial, show_progress=callback)
+        view = worker_view(clock, progress, label, phase, started=start, payload=trial)
+        if view:
+            view.show('Starting matched trial')
+        row = plan_benchmark.worker_command(self.layout, self.visible, payload=trial,
+                                            show_progress=view.show if view else None)
         row.update(settings)
         if (row['status'] == 'passed' and offload_enabled(settings['activation_checkpointing'])
                 and not row.get('offloaded_bytes')):
@@ -202,6 +200,8 @@ class Finalist:
         if row.get('snapshot_status') == 'saved':
             self.payload['reuse_snapshot'] = True
         clock.record(start, row, phase=phase)
+        if view:
+            view.finish('Worker returned: ' + row['status'], status='OK' if row['status'] == 'passed' else 'WARN')
         return row
 
     def repeat(self, clock, progress, deadline):

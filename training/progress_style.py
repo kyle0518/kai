@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import sys
+import textwrap
 
 NOTEBOOK_PREFIX = 'KAI_NOTEBOOK_PROGRESS_V1\t'
 SUMMARY_CHANNEL = 'final-report'
@@ -285,6 +286,7 @@ class CommandProgress:
         self.stages = stages
         self.label = self.short_label = command
         self.active = False
+        self.active_lines = 0
         self.transient = enabled and transient
         self.milestones = [] if self.transient and not self.notebook else None
 
@@ -310,9 +312,10 @@ class CommandProgress:
         if self.notebook_row is not None:
             self.notebook_row.clear()
         elif self.active:
-            self.stream.write('\r\x1b[2K')
+            self.stream.write('\r\x1b[2K' + '\x1b[1A\r\x1b[2K' * (self.active_lines - 1))
             self.stream.flush()
             self.active = False
+            self.active_lines = 0
 
     def stage(self, number, name, detail):
         self._stage(number, name)
@@ -326,8 +329,24 @@ class CommandProgress:
         if self.notebook:
             progress_update(self.stream, self.view, self.command.lower(), line)
         elif self.notebook_row is not None:
-            self.notebook_row.show(line, fresh=True)
+            # A notebook bang cell can reliably overwrite one stream row,
+            # not a multi-line dashboard. The %kai kernel relay supports both.
+            self.notebook_row.show(line.replace('\n', ' | '), fresh=True)
         elif self.live:
+            if '\n' in line:
+                # Wrap explicitly rather than leave a hidden physical line when
+                # a candidate exceeds the terminal width. Only dashboards use
+                # this branch; ordinary command progress remains one row.
+                lines = [part for row in line.splitlines() for part in
+                         textwrap.wrap(row, width=max(1, columns - 1)) or ['']]
+                self.clear()
+                self.stream.write('\r\x1b[2K' + self.style.accent('\n'.join(lines)))
+                self.stream.flush()
+                self.active = True
+                self.active_lines = len(lines)
+                return
+            if self.active_lines > 1:
+                self.clear()
             if len(line) >= columns:
                 line = self._line(detail, count, columns, compact=True)
             if len(line) >= columns:
@@ -335,6 +354,7 @@ class CommandProgress:
             self.stream.write('\r\x1b[2K' + self.style.accent(line))
             self.stream.flush()
             self.active = True
+            self.active_lines = 1
         elif not self.transient:
             print(line, file=self.stream, flush=True)
 

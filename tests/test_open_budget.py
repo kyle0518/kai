@@ -42,7 +42,7 @@ class TrialProgressTests(unittest.TestCase):
         self.assertEqual(now, 46.)
         self.assertIsNone(failure)
         self.assertFalse(stopped)
-        # Existing Plan behavior is untouched by the Verify-only mode.
+        # Explicit fixed-window callers retain their existing policy.
         now, failure, stopped = self.simulate(events, finish=46., progress_timeout=False)
         self.assertEqual(now, 10.)
         self.assertEqual(failure['timeout_phase'], 'startup')
@@ -105,6 +105,25 @@ class TrialProgressTests(unittest.TestCase):
         with patch.object(gdn, '_stacks', return_value='fixture'):
             trace.monitor(NS(wait=wait))
         self.assertEqual(events, [False, True, False])
+
+
+    def test_plan_probe_trace_wraps_real_probe_and_restores_hooks(self):
+        import sys
+        from training import qwen, triton_warmup
+
+        events = []
+        kernel = lambda *_a, **_kw: 'native'
+        def probe(*_a, **_kw):
+            return qwen.probe_gdn_kernels()
+        with (patch.object(qwen, 'probe_gdn_kernels', kernel),
+              patch.object(triton_warmup, 'probe', probe),
+              patch.dict(sys.modules, {'triton': None})):
+            with gdn.plan_probe_trace(lambda name, **kw: events.append((name, kw)), None):
+                self.assertEqual(triton_warmup.probe(), 'native')
+            self.assertIs(triton_warmup.probe, probe)
+            self.assertIs(qwen.probe_gdn_kernels, kernel)
+        self.assertTrue(any('native forward/backward' in name and kw['progress'] for name, kw in events))
+        self.assertEqual(events[-1][0], 'Gated DeltaNet probe completed; building model')
 
 
 class ExternalWatchdogTests(unittest.TestCase):

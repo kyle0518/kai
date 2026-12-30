@@ -7,12 +7,13 @@ from time import perf_counter
 from .. import plan_eta, plan_search
 from . import batch_search, workload as trial_workload
 from .batching import batching_lengths
-from .budget import TrialBudget
+from .budget import TrialBudget, STARTUP_IDLE_SECONDS
 from .hardware import selected_visibility
 from .recipes import worker_payload
 from .shortlist import Shortlist
 from .timing import enough_memory
 from .layouts import option_name
+from .trial_progress import TrialDisplay, worker_view
 
 
 def compare_layouts(args, selected, candidates, budget, count, *, progress=None):
@@ -60,7 +61,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
             shape_error = str(error)
     workloads = {}
     reports = []
-    startup_timeout = getattr(args, 'benchmark_startup_timeout', plan_benchmark.STARTUP_TIMEOUT)
+    startup_timeout = getattr(args, 'benchmark_startup_timeout', STARTUP_IDLE_SECONDS)
     trial_units = plan_search.trial_units(args, profiles, plan_benchmark.MICROBATCHES)
     matched = batch_search.matched_rows(args, profiles, prepared, trial_units, plan_benchmark.MICROBATCHES)
     synthetic = prepared is None
@@ -112,6 +113,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     overrides = {}
     recipes = {}
     clock = TrialBudget(getattr(args, 'budget_seconds', None))
+    clock.display = TrialDisplay(clock, progress, reports)
     reserved = None
     def screen(*, recovery=False, full=None):
         nonlocal later, reserved, challenged_recompute, reuse_snapshot, calibration, gdn_fallback, round_index
@@ -202,10 +204,6 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                          if id(layout) in enrolled else 'additional matched challenger')
                 if id(layout) not in enrolled:
                     phase_kind = 'additional challenger'
-            trial = f'{name} | {phase} | worker #{clock.launched + 1} | {clock.remaining_label()}'
-
-            def show_trial(detail, *, count=None):
-                progress.update(f'{trial}: {detail}', count=count)
             payload = worker_payload(options, layout, budget, spec, microbatches=microbatches,
                                      startup_timeout=startup_timeout, measurement_timeout=measurement_timeout,
                                      snapshot_path=snapshot_path, reuse_snapshot=reuse_snapshot)
@@ -216,17 +214,18 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                 payload.pop('benchmark_cache', None)
             if gdn_fallback and not payload['require_gdn_kernels'] and payload['varlen_gdn'] != 'native':
                 payload['gdn_kernels'] = 'off'
-            elif (shortlist and payload['gdn_kernels'] == 'auto' and not payload['require_gdn_kernels']
-                  and payload['varlen_gdn'] != 'native' and not clock.success_times):
-                # Bound the cold native probe even without a total Plan cap.
-                payload['probe_seconds'] = clock.probe_seconds(startup_timeout)
+            if payload['gdn_kernels'] != 'off':
+                payload['plan_gdn_progress'] = True
+                if probe_limit := getattr(args, 'gdn_probe_seconds', None):
+                    payload['probe_seconds'] = probe_limit
             recipes[id(layout)] = visible, payload
             start = perf_counter()
-            if progress is None or not progress.enabled:
+            view = worker_view(clock, progress, name, phase, queued=lambda: len(pending), started=start, payload=payload)
+            if view is None:
                 timing = plan_benchmark.worker_command(layout, visible, payload=payload)
             else:
-                show_trial('Starting synthetic worker')
-                timing = plan_benchmark.worker_command(layout, visible, payload=payload, show_progress=show_trial)
+                view.show('Starting synthetic worker')
+                timing = plan_benchmark.worker_command(layout, visible, payload=payload, show_progress=view.show)
             if (timing['status'] == 'passed' and layout.probe_only and offload_enabled(layout.activation_checkpointing)
                     and (not timing.get('activation_offload_exercised') or not timing.get('offloaded_bytes')
                          or not timing.get('activation_offload_timed', {}).get('moved_bytes'))):
@@ -235,7 +234,9 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                     and not enough_memory(layout, timing)):
                 timing.update(status='insufficient_vram', error='Measured peak leaves too little VRAM headroom.')
             clock.record(start, timing, phase=phase_kind)
-            if progress is not None and progress.enabled:
+            def show_result():
+                if view is None:
+                    return
                 status = timing['status']
                 summary = (f'{timing["tokens_per_second"]:,.0f} supervised tokens/s'
                            if status == 'passed' else {
@@ -243,11 +244,13 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                                'timeout': 'Timed out', 'nonfinite': 'Non-finite values',
                                'terminated': 'Worker terminated', 'skipped': 'Worker could not start',
                            }.get(status, 'Trial failed'))
-                progress.finish(f'{trial}: {summary}.', status='OK' if status == 'passed' else 'WARN',
-                                count=(plan_benchmark.SAMPLES, plan_benchmark.SAMPLES, 'timed updates')
-                                if progress.animated and status == 'passed' else None)
-            if (timing.get('timeout_phase') == 'gdn_probe' and payload.get('probe_seconds')
-                    and not gdn_fallback and clock.remaining > 0):
+                view.finish(f'Worker returned: {summary}.', status='OK' if status == 'passed' else 'WARN')
+            if (timing.get('timeout_phase') == 'gdn_probe'
+                    and payload['gdn_kernels'] == 'auto' and not payload['require_gdn_kernels']
+                    and payload['varlen_gdn'] != 'native'
+                    and not timing.get('budget_exhausted') and not gdn_fallback
+                    and not clock.success_times and clock.remaining > 0):
+                show_result()
                 gdn_fallback = timing
                 pending.appendleft(layout)
                 if progress:
@@ -258,6 +261,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
             if not recovery and sample.expand(timing, clock.remaining, len(first)):
                 # The pilot used fewer rows. Re-run its recipe on the common
                 # workload before allowing it to compete.
+                show_result()
                 calibration = dict(examples=spec['examples'], worker_seconds=timing['worker_seconds'],
                                    tokens_per_second=timing['tokens_per_second'])
                 workloads.clear()
@@ -331,6 +335,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                 # Never let an unmatched short fallback outrank a measured full
                 # training update just because its screening tokens/s looks fast.
                 reports[-1]['screening_only'] = True
+            show_result()
             if shortlist and not override:
                 shortlist.observe(layout, timing)
                 waiting = [p for p in pending if not shortlist.retry_redundant(p)]
@@ -370,7 +375,8 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     measurement_timeout = max((r['measurement_timeout'] for r in reports), default=plan_benchmark.TIMEOUT)
     comparison = dict(runs=reports, warmup_steps=plan_benchmark.WARMUP, timed_steps=plan_benchmark.SAMPLES,
                       microbatches_per_step=max((r['microbatches_per_step'] for r in reports), default=0), startup_timeout=startup_timeout,
-                      measurement_timeout=measurement_timeout, per_layout_timeout=startup_timeout + measurement_timeout)
+                      measurement_timeout=measurement_timeout, per_layout_timeout=None, progress_timeout=True,
+                      gdn_probe_seconds=getattr(args, 'gdn_probe_seconds', None))
     if selected_run and args.goal == 'throughput' and selected_run.get('step_seconds'):
         from . import tournament
 
@@ -476,7 +482,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     if selected_run:
         comparison['microbatches_per_step'] = selected_run['microbatches_per_step']
         measurement_timeout = max(r['measurement_timeout'] for r in reports)
-        comparison.update(measurement_timeout=measurement_timeout, per_layout_timeout=startup_timeout + measurement_timeout)
+        comparison.update(measurement_timeout=measurement_timeout)
     if shortlist:
         if reserved:
             comparison['reserved_full_update_seconds'] = reserved

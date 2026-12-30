@@ -117,6 +117,9 @@ CPT 吞吐量的完整搜尋（`--search thorough`）會在不更改使用者指
 | `--seed N` | `42` | 有步數上限而只跑部分 epoch 時，按此種子模擬正式訓練的資料順序。 |
 | `--search {quick,thorough}` | `quick` | 先取得少數有實測支持的可用配置；完整搜尋則較廣地比較批次、CE 與執行變體。兩者不保證全域最佳。 |
 | `--budget-seconds N` | 不限總時間 | 選填全部測速程序的總秒數上限，含啟動、暖身、重試、複測和編譯。每組獨立逾時保護仍保留。 |
+| `--benchmark-startup-timeout N` | `900` | 建立模型／暖機階段無實際進度時的保護秒數。 |
+| `--benchmark-timeout N` | `120`，依梯度累積調整 | 正式更新測速無實際進度時的保護秒數。 |
+| `--gdn-probe-seconds N` | 無硬時限 | 明確限制 Gated DeltaNet 探測秒數，獨立於無進度保護。 |
 | `--fsdp-policy` | 自動 | 指定 `--parallelism fsdp2` 可固定為 `full`、`keep`、`accumulate` 或 `keep-accumulate`。 |
 | `--no-benchmark` | 關閉 | 只估顯存，略過所有合成短測。 |
 | `--details` | 關閉 | 顯示顯存估算、各候選配置與測試診斷。 |
@@ -124,6 +127,8 @@ CPT 吞吐量的完整搜尋（`--search thorough`）會在不更改使用者指
 | `-h`／`--help` | 關閉 | 只顯示說明，不探測 GPU。 |
 
 啟用 token batching 且 `--data` 下有備好的 `train.jsonl` 時，JSON 規劃也會包含 `batching`（解析後的政策）與 `batching_metrics`（第 0 輪的 `packed_batches`、`valid_tokens`、`padding_ratio`、`packing_utilization`）。建議指令會保留原始預算、範圍與 shuffle 設定。Token batching 不支援 MP pipeline，請用單卡、DDP、FSDP2 或串行 MP；隔離與驗證細節見[變長序列打包](variable-length.zh-TW.md)。
+
+在 Layout trials（第 4 階段）中，即時儀表會顯示各階段已完成的測試程序數、目前排入的候選數（後續候選依實測結果調整）、暫定領先配置，以及當前測試與步驟耗時。只有本次測速的更新次數有固定分母，整體搜尋不顯示虛假的百分比。終端機或 Notebook 執行成功後，會清除進度儀表並保留最終報告。
 
 <a id="rl-data"></a>
 ## RL 任務資料：`./kai rl-data`

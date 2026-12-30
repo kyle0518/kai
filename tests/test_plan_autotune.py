@@ -199,7 +199,7 @@ def test_auto_probe_cannot_consume_all_measurements_or_change_native_requirement
             return dict(status='timeout', timeout_phase='gdn_probe', error='cold probe')
         return 150 if p['mode'] == 'ddp' else 110
 
-    doc, calls = plan(tmp_path, monkeypatch, rate, '--budget-seconds', '180', '--batch-size', '1', seconds=10)
+    doc, calls = plan(tmp_path, monkeypatch, rate, '--budget-seconds', '180', '--gdn-probe-seconds', '60', '--batch-size', '1', seconds=10)
     assert calls[0]['probe_seconds'] == 60 and calls[1]['mode'] == calls[0]['mode']
     assert all(p['gdn_kernels'] == 'off' for p in calls[1:])
     assert doc['benchmark']['gdn_fallback']['timeout_phase'] == 'gdn_probe'

@@ -279,9 +279,9 @@ class QuickSearch:
                 micro = ceil(len(self.sample[0])/(target*p.replicas))
                 watchdog = (getattr(self.args,'benchmark_timeout',None)
                             or plan_benchmark.TIMEOUT*max(1.,micro/plan_benchmark.MICROBATCHES))
-                measured = sum(row['step_seconds'])
+                measured = max(row['step_seconds'])
                 # Even granting a 2x gain to the optional challenger,
-                # the known matched work must plausibly fit its watchdog.
+                # each matched update must plausibly fit its inactivity watchdog.
                 if measured/2>watchdog:
                     self.capacity_checked.add(key)
                     self.capacity_deferred['measured work exceeds optional trial allowance'] += 1

@@ -102,11 +102,14 @@ def parser_for_plan():
                         help='use VRAM estimates only; skip synthetic training trials')
     parser.add_argument('--budget-seconds', type=parse_positive_int, metavar='SECONDS',
                         help='optional total trial budget including worker startup, warm-up and rechecks (default: no total limit)')
-    from ..plan_benchmark import STARTUP_TIMEOUT, TIMEOUT
-    parser.add_argument('--benchmark-startup-timeout', type=int, default=STARTUP_TIMEOUT, metavar='SECONDS',
-                        help=f'per-layout setup and warm-up limit (default: {STARTUP_TIMEOUT}s)')
+    from ..plan_benchmark import TIMEOUT
+    from .budget import STARTUP_IDLE_SECONDS
+    parser.add_argument('--benchmark-startup-timeout', type=int, default=STARTUP_IDLE_SECONDS, metavar='SECONDS',
+                        help=f'maximum seconds without setup/warm-up progress (default: {STARTUP_IDLE_SECONDS}s)')
     parser.add_argument('--benchmark-timeout', type=int, metavar='SECONDS',
-                        help=f'per-layout timed updates limit (default: {TIMEOUT}s, scaled for accumulation)')
+                        help=f'maximum seconds without timed update progress (default: {TIMEOUT}s, scaled for accumulation)')
+    parser.add_argument('--gdn-probe-seconds', type=parse_positive_int, metavar='SECONDS',
+                        help='optional hard CUDA GDN probe limit, separate from the inactivity watchdog')
     display = parser.add_mutually_exclusive_group()
     display.add_argument('--details', action='store_true', help='show per-GPU estimates and notes after the summary')
     display.add_argument('--json', action='store_true', help='print a machine-readable plan')

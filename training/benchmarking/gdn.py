@@ -215,3 +215,36 @@ def packed_trace(phase, checks):
         yield
     checks.update(packed_layer_seconds=durations, packed_tuning_seconds=trace.tuning_seconds)
     trace.emit(f'packed GDN | {len(durations)} layers checked | tuning {trace.tuning_seconds:.2f}s | {trace.counts}')
+
+
+@contextmanager
+def plan_probe_trace(phase, limit):
+    """Observe the actual native probe of a Plan worker, not a second test.
+
+    Use the existing autotuner witnesses to renew an inactivity watchdog only
+    when a real operation/candidate advances. Stack/CPU heartbeats alone do
+    not prove progress. Hooks never survive the probe or touch timed updates.
+    """
+    from .. import qwen, triton_warmup
+
+    trace = Trace(phase, limit)
+    probe = triton_warmup.probe
+
+    @wraps(probe)
+    def traced_probe(*args, **kwargs):
+        with trace.observe(), ExitStack() as stack:
+            try:
+                from triton.runtime.autotuner import Autotuner
+            except (ImportError, OSError, AttributeError, RuntimeError):
+                # Missing native packages keep their existing fallback.
+                pass
+            else:
+                trace.instrument(stack, Autotuner, triton_warmup)
+            stack.enter_context(patch.object(qwen, 'probe_gdn_kernels',
+                                             trace.timed(qwen.probe_gdn_kernels, 'native forward/backward')))
+            result = probe(*args, **kwargs)
+        phase('Gated DeltaNet probe completed; building model')
+        return result
+
+    with patch.object(triton_warmup, 'probe', traced_probe):
+        yield

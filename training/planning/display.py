@@ -175,8 +175,12 @@ def print_search(benchmark, details):
     if phases := benchmark.get('workers_by_phase'):
         print('  Worker launches | ' + ' | '.join(f'{name}: {count}' for name,count in phases.items()))
     if 'startup_timeout' in benchmark and 'measurement_timeout' in benchmark:
-        print(f"  Per-worker limits | startup/warm-up {benchmark['startup_timeout']:g}s | "
+        kind = 'without progress' if benchmark.get('progress_timeout') else 'limits'
+        print(f"  Per-worker {kind} | startup/warm-up {benchmark['startup_timeout']:g}s | "
               f"measurement up to {benchmark['measurement_timeout']:g}s")
+    if benchmark.get('progress_timeout'):
+        cap = benchmark.get('gdn_probe_seconds')
+        print(f'  GDN probe hard limit: {cap:g}s' if cap else '  GDN probe: no separate time limit')
     if not search:
         if benchmark.get('budget_limited'):
             print('  Time limited | some trials did not run to completion')

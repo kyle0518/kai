@@ -51,7 +51,7 @@ def worker_payload(args, layout, budget, spec, *, microbatches, startup_timeout,
                    batch_size=args.batch_size, mode=layout.mode, mixed_precision=layout.mixed_precision,
                    tf32=layout.tf32, mp_pipeline=layout.mp_pipeline, microbatches=microbatches,
                    startup_timeout=startup_timeout,
-                   measurement_timeout=measurement_timeout)
+                   measurement_timeout=measurement_timeout, progress_timeout=True)
     if layout.mode == 'fsdp2':
         payload['fsdp_policy'] = layout.fsdp_policy
         if layout.fsdp_cpu_offload:

@@ -372,7 +372,7 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
                                progress_path=payload['progress_path'],
                                idle_timeout=max(startup_timeout, timeout) + 2)
         else:
-            # Preserve Plan's existing absolute watchdog.
+            # Explicitly fixed-window diagnostic callers retain the absolute watchdog.
             limit = started + max(startup_timeout, payload.get('warmup_limit', 0)) + timeout
             if payload.get('end_by') is not None:
                 limit = min(limit, payload['end_by'])
@@ -664,7 +664,12 @@ def train_trial(payload, *, phase=lambda _name, **_state: None):
         if target == 'cuda' and args.gdn_kernels != 'off':
             phase('Probing Gated DeltaNet forward/backward (may compile Triton)',
                   probe_seconds=payload.get('probe_seconds'))
-        with patch.object(qwen, 'load_model', random_backbone):
+        with ExitStack() as startup:
+            if target == 'cuda' and args.gdn_kernels != 'off' and payload.get('plan_gdn_progress'):
+                from .benchmarking.gdn import plan_probe_trace
+
+                startup.enter_context(plan_probe_trace(phase, payload.get('probe_seconds')))
+            startup.enter_context(patch.object(qwen, 'load_model', random_backbone))
             model = train.create_model(args, dtype, device, hw)
         kind = payload.get('probe_kind')
         with ExitStack() as probes:

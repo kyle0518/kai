@@ -11,6 +11,7 @@ from time import perf_counter
 
 from .. import plan_benchmark, plan_eta
 from .timing import enough_memory
+from .trial_progress import worker_view
 
 
 def available_host_bytes():
@@ -94,13 +95,19 @@ def compare(args, finalist, layout, clock, progress):
                     payload.pop('fsdp_policy', None)
                 if 'prefetch_depth' not in finalist.payload:
                     payload.pop('prefetch_depth', None)
-                if progress and progress.enabled:
-                    progress.update('Testing ' + ('background' if limit else 'synchronous') + ' periodic checkpoint')
                 started = perf_counter()
-                measured = plan_benchmark.worker_command(layout, finalist.visible, payload=payload)
+                view = worker_view(clock, progress, ('background' if limit else 'synchronous') + ' periodic checkpoint',
+                                   'checkpoint pair', queued=0 if limit else 1, started=started, payload=payload)
+                if view:
+                    view.show('Starting matched trial')
+                measured = plan_benchmark.worker_command(layout, finalist.visible, payload=payload,
+                                                         **({'show_progress': view.show} if view else {}))
                 clock.record(started, measured, phase='checkpoint pair')
                 if measured['status'] == 'passed' and not enough_memory(layout, measured):
                     measured.update(status='insufficient_vram', error='Checkpoint probe exceeded GPU headroom')
+                if view:
+                    view.finish('Worker returned: ' + measured['status'],
+                                status='OK' if measured['status'] == 'passed' else 'WARN')
                 results.append(dict(measured, staging_mib=limit))
                 if measured['status'] != 'passed':
                     report['reason'] = 'Checkpoint probe failed or exceeded GPU headroom'

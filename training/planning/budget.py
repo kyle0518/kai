@@ -5,10 +5,9 @@ from statistics import median
 from time import perf_counter
 
 
-# Preserve the former default automatic GDN probe allowance independently
-# of the optional *whole-plan* limit. A cold kernel probe must still finish
-# or fall back; removing the total deadline does not remove safeguards.
-GDN_PROBE_SECONDS = 200
+# A cold compile can take longer than the old absolute startup limit.
+# This is an inactivity watchdog only, renewed by genuine worker progress.
+STARTUP_IDLE_SECONDS = 900
 
 
 class TrialBudget:
@@ -50,9 +49,6 @@ class TrialBudget:
         # Worker requests must not serialize it or mistake it for a real cap.
         bound = min(self.deadline, self.deadline if deadline is None else deadline)
         return bound if isfinite(bound) else None
-
-    def probe_seconds(self, startup_timeout):
-        return min(startup_timeout, self.seconds / 3 if self.limited else GDN_PROBE_SECONDS)
 
     @property
     def typical(self):

@@ -116,6 +116,9 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `--seed N` | `42` | Match the training shuffle when estimating a capped, partial epoch. |
 | `--search {quick,thorough}` | `quick` | Prioritize a usable measured recommendation; thorough compares a broader batch, CE and runtime shortlist. Neither proves a global optimum. |
 | `--budget-seconds N` | no total limit | Optional total worker seconds including startup, warmup, retries, rechecks and compilation. Independent per-worker timeouts remain. |
+| `--benchmark-startup-timeout N` | `900` | Maximum seconds without genuine setup/warm-up progress. |
+| `--benchmark-timeout N` | `120`, scaled for accumulation | Maximum seconds without timed update progress. |
+| `--gdn-probe-seconds N` | no hard probe limit | Explicit hard Gated DeltaNet probe cap, independent of the inactivity watchdog. |
 | `--fsdp-policy` | Automatic | With `--parallelism fsdp2`, pin `full`, `keep`, `accumulate` or `keep-accumulate`. |
 | `--no-benchmark` | Off | Estimate VRAM and skip all synthetic trials. |
 | `--details` | Off | Show memory estimates, candidate layouts, and trial diagnostics. |
@@ -123,6 +126,8 @@ The planner picks a layout for the available GPUs and respects an explicit optim
 | `-h` / `--help` | Off | Show help without probing GPUs. |
 
 With token batching enabled and a prepared `train.jsonl` under `--data`, the JSON plan also includes `batching` (the resolved policy) and `batching_metrics` (`packed_batches`, `valid_tokens`, `padding_ratio`, and `packing_utilization` for epoch 0). The suggested command keeps the requested budget, scope, and shuffle setting. Token batching excludes MP pipeline; use one GPU, DDP, FSDP2, or serial MP. See [variable-length packing](variable-length.md) for isolation and validation details.
+
+During Layout trials (stage 4), the live dashboard shows completed worker attempts by phase, the currently queued count (future candidates are adaptive), the provisional measured leader, and the current worker and step elapsed time. Only timed update counts have a known denominator; the search has no fixed overall percentage. A successful terminal or Notebook run removes the dashboard and leaves the final report.
 
 <a id="rl-data"></a>
 ## RL task data: `./kai rl-data`
