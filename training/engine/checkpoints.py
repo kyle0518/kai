@@ -15,6 +15,21 @@ def previous_checkpoint(path):
     return path.with_name(f'{path.stem}.prev{path.suffix}')
 
 
+def ordinary_previous(path, index):
+    if index == 1:
+        return previous_checkpoint(path)
+    return path.with_name(f'{path.stem}.prev.{index}{path.suffix}')
+
+
+def _ordinary_history(path):
+    import re
+
+    path = Path(path)
+    pattern = re.compile(re.escape(path.stem) + r'\.prev(?:\.([2-9]|[1-9][0-9]+))?' + re.escape(path.suffix) + '$')
+    return sorted((int(match.group(1) or 1), item) for item in path.parent.iterdir()
+                  if (match := pattern.fullmatch(item.name)) and item.is_file())
+
+
 def _fsync_directory(path):
     try:
         descriptor = os.open(path, os.O_RDONLY)
@@ -116,13 +131,15 @@ def resolve_checkpoint(path):
         torch.load(path, map_location='cpu', weights_only=True, mmap=True)
         return path
     except Exception as error:  # noqa: BLE001 - a truncated archive raises many types
-        fallback = previous_checkpoint(path)
-        if not fallback.is_file():
-            raise
-        print(f'KAI | {path} is unreadable ({type(error).__name__}: {error}); '
-              f'falling back to {fallback}', file=sys.stderr, flush=True)
-        torch.load(fallback, map_location='cpu', weights_only=True, mmap=True)
-        return fallback
+        for _, fallback in _ordinary_history(path) if path.parent.is_dir() else ():
+            try:
+                torch.load(fallback, map_location='cpu', weights_only=True, mmap=True)
+            except Exception:  # A rotated archive may itself be truncated.
+                continue
+            print(f'KAI | {path} is unreadable ({type(error).__name__}: {error}); '
+                  f'falling back to {fallback}', file=sys.stderr, flush=True)
+            return fallback
+        raise
 
 
 BEST_CHECKPOINT_FORMAT = 'kai-best-checkpoint-v1'
@@ -501,51 +518,103 @@ class CheckpointWriter:
                     background_write_seconds=self.writing, wait_seconds=self.waiting)
 
 
+def _rank0_result(group, error, result):
+    """All ranks call only after any state-gather collectives have finished."""
+    if group is None:
+        if error is not None:
+            raise error
+        return result
+    import torch.distributed as dist
+
+    message = None
+    if error is not None:
+        message = f'{type(error).__name__}: {error}'
+        cause = error.__cause__ or error.__context__
+        if isinstance(cause, OSError):
+            message += f' (underlying {type(cause).__name__}: {cause})'
+    shared = [(message, result)]
+    dist.broadcast_object_list(shared, src=0)
+    failure, result = shared[0]
+    if failure is not None:
+        raise RuntimeError(f'Distributed checkpoint operation failed: {failure}') from error
+    return result
+
+
 def checkpoint(path, signature, step, model, optimizer, scaler, *, extra=None, wandb=None, lead=True,
-               rotate=True, writer=None):
+               rotate=True, writer=None, group=None):
     import torch
 
     if signature.get('distribution') == 'fsdp2':
         from ..fsdp2 import portable_state
+        # A failed gather may leave peers in a different collective. Never
+        # catch it and enter a new broadcast; torchrun tears down a failed rank.
         weights, state = portable_state(model, optimizer, lead)
-        if not lead:
-            return
-        weights = {'full': weights}
-    else:
-        state = optimizer.state_dict()
-        # Keep one copy of tied weights and repeated layers on disk.
-        weights = {'full': {k: p.detach() for k, p in full.weights(model).items()}}
-    ple = getattr(getattr(model, 'model', None), 'kai_ple', None)
-    if (ple is None) != (signature.get('ple') is None):
-        raise ValueError('KAI PLE checkpoint signature and module disagree')
-    payload = dict(signature=signature, step=step, **weights,
-                   optimizer=state, scaler=scaler.state_dict(), extra=extra,
-                   **({'ple_index': ple.index} if ple is not None else {}),
-                   **({'wandb': wandb} if wandb is not None else {}))
-    if writer and writer.submit(path, payload, rotate):
-        return True
-    if signature.get('distribution') != 'fsdp2':
-        state['state'] = {
-            key: {k: v.cpu() if torch.is_tensor(v) else v for k, v in values.items()}
-            for key, values in state['state'].items()}
-    _publish_checkpoint(path, payload, rotate)
+    error = None
+    queued = None
+    if lead:
+        try:
+            if signature.get('distribution') != 'fsdp2':
+                state = optimizer.state_dict()
+                weights = {k: p.detach() for k, p in full.weights(model).items()}
+            ple = getattr(getattr(model, 'model', None), 'kai_ple', None)
+            if (ple is None) != (signature.get('ple') is None):
+                raise ValueError('KAI PLE checkpoint signature and module disagree')
+            payload = dict(signature=signature, step=step, full=weights,
+                           optimizer=state, scaler=scaler.state_dict(), extra=extra,
+                           **({'ple_index': ple.index} if ple is not None else {}),
+                           **({'wandb': wandb} if wandb is not None else {}))
+            if writer and writer.submit(path, payload, rotate):
+                queued = True
+            else:
+                if signature.get('distribution') != 'fsdp2':
+                    state['state'] = {
+                        key: {k: v.cpu() if torch.is_tensor(v) else v for k, v in values.items()}
+                        for key, values in state['state'].items()}
+                _publish_checkpoint(path, payload, rotate)
+        except Exception as failure:
+            error = failure
+    return _rank0_result(group, error, queued)
 
 
 def _publish_checkpoint(path, payload, rotate):
     import torch
+    from ..checkpoint_storage import require_write_space
 
+    path = Path(path)
+    # bool is the legacy rotate control for best checkpoints and callers of
+    # the low-level API; integer N is the total ordinary retention policy.
+    keep = (2 if rotate else 1) if type(rotate) is bool else rotate
+    if type(keep) is not int or keep < 1:
+        raise ValueError('Checkpoint retention must be positive')
     tmp = path.with_suffix('.tmp')
-    # Flush the new file before it replaces the old one: rename(2) is atomic, but the
-    # data is only durable after fsync and a host crash otherwise leaves a truncated file.
-    with tmp.open('wb') as handle:
-        torch.save(payload, handle)
-        handle.flush()
-        os.fsync(handle.fileno())
-    rotated = previous_checkpoint(path)
-    if rotate and path.exists():
-        os.replace(path, rotated)
-    os.replace(tmp, path)
-    _fsync_directory(path.parent)
+    require_write_space(path, payload)
+    # Open exclusively: do not overwrite or clean a temp owned by another
+    # publisher. The fresh-output contract normally guarantees no such file.
+    handle = tmp.open('xb')
+    try:
+        with handle:
+            torch.save(payload, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if keep > 1 and path.exists():
+            for index, old in reversed(_ordinary_history(path)):
+                if index < keep - 1:
+                    os.replace(old, ordinary_previous(path, index + 1))
+            os.replace(path, previous_checkpoint(path))
+        os.replace(tmp, path)
+        if type(rotate) is not bool:
+            for index, old in _ordinary_history(path):
+                if index >= keep:
+                    old.unlink()
+        _fsync_directory(path.parent)
+    finally:
+        # This invocation successfully opened the temp itself. On ENOSPC it
+        # can safely remove the incomplete file, not any previous checkpoint.
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                print(f'KAI | Could not remove incomplete checkpoint {tmp}', file=sys.stderr, flush=True)
 
 
 def resume(path, signature, model, optimizer, scaler, *, extra=None, tracking=None, lead=True):

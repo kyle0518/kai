@@ -19,7 +19,7 @@ from kai_model.architecture_config import RECURRENT, architecture_settings, stor
 from .engine import options
 from .engine.checkpoints import (
     BEST_CHECKPOINT_FORMAT, _checkpoint_identity, _copy_best_checkpoint, _fsync_directory,
-    _read_best_metadata, _resolve_best_checkpoint, _restore_best_metadata, _restore_best_previous,
+    _read_best_metadata, _resolve_best_checkpoint, _restore_best_metadata, _restore_best_previous, _rank0_result,
     _restore_best_weights, _rotate_best_metadata, _synchronize_rank_error, best_metadata_path,
     _preserve_best_previous, _discard_best_recovery, resolve_best_for_resume,
     CheckpointWriter, checkpoint, previous_checkpoint, resolve_checkpoint, restore_best, resume, verify_best_checkpoint,
@@ -295,6 +295,9 @@ def train(args, stack):
         args.validation_config_obj = replace(
             args.validation_config_obj,
             quick=replace(args.validation_config_obj.quick, max_tokens=validation_tokens_override))
+    if args.keep_checkpoints > 2 and args.save_best and args.validation_config_obj is not None:
+        raise ValueError('Validation-selected best recovery supports --keep-checkpoints up to 2; '
+                         'older ordinary snapshots can reference a best file no longer retained')
     if args.save_best:
         if args.eval_every == 0 and args.validation_config_obj is None:
             raise ValueError('--save-best requires --eval-every > 0 or auto')
@@ -504,6 +507,22 @@ def train(args, stack):
         args._kai_ple_index = ple_config.resolve(args, train, tokenizer, parent, group, best_index=best_index)
     torch.manual_seed(args.seed)
     model = create_model(args, dtype, device, hardware)
+    # Portable checkpoints hold a full model and optimizer regardless of the
+    # GPU split. Check the destination before any optimizer update/validation.
+    from . import checkpoint_storage
+    storage = None
+    storage_error = None
+    if lead:
+        try:
+            storage = checkpoint_storage.capacity(
+                args.output, checkpoint_storage.model_bytes(model, args), args.keep_checkpoints,
+                best=args.save_best or bool(args.resume and args.validation_config_obj),
+                best_previous=args.keep_best_previous, validation_config=args.validation_config_obj is not None)
+            print(checkpoint_storage.describe(storage), flush=True)
+            checkpoint_storage.require_capacity(storage)
+        except Exception as failure:
+            storage_error = failure
+    _synchronize_rank_error(group, device, storage_error)
     hardware['prefetch_depth'] = getattr(args, 'prefetch_depth', 0)
     packed_report = execution.configure(model, args, dtype, device, hardware, group=group, saved=saved)
     if lead and packed_report:
@@ -643,7 +662,7 @@ def train(args, stack):
                 keep_best_previous=getattr(args, 'keep_best_previous', False),
                 best_loss_ema=getattr(args, 'best_loss_ema', 0.),
                 calibration_method=getattr(args, 'calibration_method', 'median'),
-                eval_batch_size=args.eval_batch_size,
+                eval_batch_size=args.eval_batch_size, keep_checkpoints=args.keep_checkpoints,
                 **({'validation_config': args.validation_config_obj.to_dict()} if validation_engine is not None else {}),
                 **restore_info,
                 versions={name: version(name) for name in ('torch', 'transformers', 'accelerate')})
@@ -652,8 +671,11 @@ def train(args, stack):
     if batching_policy is not None:
         info['batching'] = batching_policy.record()
         info['batching_metrics'] = plan_for_epoch.epoch_zero_metrics
+    from .timebox import PeriodicBackup
+    periodic_backup = PeriodicBackup.configured(args, backup_repo)
     if backup_repo:
         info['hf_backup_repo'] = backup_repo
+        info['hf_upload_every'] = periodic_backup.every if periodic_backup else 0
     if monitor.identity is not None:
         info['wandb'] = monitor.identity
     staging_mib = getattr(args, 'async_checkpoint_mib', 0)
@@ -662,6 +684,7 @@ def train(args, stack):
         stack.callback(writer.close)
         info['async_checkpoint_mib'] = staging_mib
     if lead:
+        info['checkpoint_storage'] = storage
         write_json(out / 'run.json', info)
         print(json.dumps(hardware), flush=True)
     # DDP validates only on the unwrapped rank-0 replica. FSDP2 validation
@@ -684,24 +707,36 @@ def train(args, stack):
     # A scheduled ordinary snapshot may have the correct update cursor but
     # predate completed validation. Pause must not mistake it for current state.
     validation_dirty = False
+    pending_write = False
 
     def done():
         return attempt >= attempt_limit or step >= stop
 
     def flush_checkpoint(*, wait=True):
-        nonlocal saved, checkpoint_seconds_estimate, checkpoint_seconds_total
-        if writer and (completed := writer.drain(wait=wait)):
+        nonlocal saved, pending_write, checkpoint_seconds_estimate, checkpoint_seconds_total
+        if not pending_write:
+            return 0.
+        completed = None
+        error = None
+        if writer:
+            try:
+                completed = writer.drain(wait=wait)
+            except Exception as failure:
+                error = failure
+        # Every rank tracks the same pending state. A background failure is
+        # observed on the next update boundary, before another collective.
+        completed = _rank0_result(group, error, completed)
+        if completed:
             saved, blocked, duration = completed
-            checkpoint_seconds_total += blocked
-            checkpoint_seconds_estimate = max(checkpoint_seconds_estimate, duration)
-            return blocked
+            pending_write = False
+            if lead:
+                checkpoint_seconds_total += blocked
+                checkpoint_seconds_estimate = max(checkpoint_seconds_estimate, duration)
+                return blocked
         return 0.
 
     def save_checkpoint(path, *, published=False, background=False):
-        nonlocal saved, checkpoint_seconds_estimate, checkpoint_seconds_total, validation_dirty
-        if not (lead or sharded):
-            validation_dirty = False
-            return 0.
+        nonlocal saved, pending_write, checkpoint_seconds_estimate, checkpoint_seconds_total, validation_dirty
         waited = flush_checkpoint()
         source_phase = cursor.get('phase')
         eligible = step > start or (finalize_only and step > 0
@@ -719,16 +754,24 @@ def train(args, stack):
         options = dict(writer=writer) if background and writer and phase == 'train' else {}
         try:
             queued = checkpoint(path, signature, step, model, optimizer, scaler,
-                                extra=extra, wandb=monitor.identity, lead=lead, **options)
+                                extra=extra, wandb=monitor.identity, lead=lead,
+                                rotate=args.keep_checkpoints, group=group, **options)
         finally:
             elapsed = perf_counter() - started
             if lead:
                 checkpoint_seconds_total += elapsed
                 checkpoint_seconds_estimate = max(checkpoint_seconds_estimate, elapsed)
+        pending_write = bool(queued)
         if not queued:
             saved = (step, attempt, phase)
-            if lead and validation_engine is not None:
-                _discard_best_recovery(out / 'checkpoint.best.pt')
+            if validation_engine is not None:
+                cleanup_error = None
+                if lead:
+                    try:
+                        _discard_best_recovery(out / 'checkpoint.best.pt')
+                    except Exception as failure:
+                        cleanup_error = failure
+                _synchronize_rank_error(group, device, cleanup_error)
         validation_dirty = False
         return waited + elapsed if lead else 0.
 
@@ -890,6 +933,15 @@ def train(args, stack):
             validation_engine.commit_best(validation_result, validation_score)
         return best_elapsed if lead else 0.
 
+    def upload_periodic():
+        if (periodic_backup is None or done() or not periodic_backup.due(
+                step, args.save_every, budget=budget, group=group, device=device)):
+            return 0., None
+        # A scheduled save may have used the bounded asynchronous writer.
+        # Complete its publication before reading and hashing its files.
+        blocked = flush_checkpoint()
+        return blocked, periodic_backup.publish(out, step, group=group)
+
     def best_write_deferred_by_budget():
         if budget is None:
             return False
@@ -959,22 +1011,12 @@ def train(args, stack):
             estimate += checkpoint_seconds_estimate
         if not budget or not budget.requested(group, device, estimate=estimate):
             return False
-        if staging_mib:
-            error = None
-            try:
-                flush_checkpoint()
-            except Exception as failure:
-                error = failure
-            _synchronize_rank_error(group, device, error)
-        if lead or sharded:
-            # DDP can leave non-leads immediately because rank 0 owns a complete
-            # replica. FSDP2 must gather its sharded state on every rank; Budget
-            # keeps the workers alive through rank-0 publication and synchronizes
-            # upload failures. Checkpoint-collective failures close the group so
-            # peers fail instead of hanging in mismatched collectives.
-            budget.pause(out, start, step, save_checkpoint,
-                         already_saved=saved == (step, attempt, 'train') and not validation_dirty,
-                         group=group if sharded else None)
+        flush_checkpoint()
+        # Both DDP and FSDP2 keep peers alive through the coordinated save
+        # and publication, rather than letting a non-writing rank race ahead.
+        budget.pause(out, start, step, save_checkpoint,
+                     already_saved=saved == (step, attempt, 'train') and not validation_dirty,
+                     group=group)
         return True
 
     requested_eval_every = args.eval_every
@@ -1087,7 +1129,7 @@ def train(args, stack):
             for index, indices, read in stream:
                 if done():
                     break
-                if writer:
+                if pending_write:
                     flush_checkpoint(wait=False)
                 if pause_if_due(longest_update):
                     return
@@ -1213,6 +1255,15 @@ def train(args, stack):
                 # this step is scheduled for saving or promotes a new best.
                 with update_stream.span('checkpoint'):
                     checkpoint_elapsed = save_for_attempt(True)
+                # The legacy best path can replace a referenced best during
+                # validation without refreshing the pre-validation ordinary
+                # checkpoint. Back up before that replacement. The validation
+                # engine refreshes its ordinary snapshot after validation.
+                if validation_engine is None:
+                    blocked, backup_event = upload_periodic()
+                    checkpoint_elapsed += blocked
+                    if backup_event is not None:
+                        row['hub_backup'] = backup_event
                 if auto_eval_every:
                     calibration_updates.append(seconds)
                     update_estimate = calibration_seconds(
@@ -1377,12 +1428,11 @@ def train(args, stack):
                     # improvement needs a matching ordinary checkpoint.
                     if validation_dirty and (step % args.save_every == 0
                                              or validation_engine.best_step != previous_best_step):
-                        error = None
-                        try:
-                            checkpoint_elapsed += save_checkpoint(out / 'checkpoint.pt')
-                        except Exception as failure:
-                            error = failure
-                        _synchronize_rank_error(group, device, error)
+                        checkpoint_elapsed += save_checkpoint(out / 'checkpoint.pt')
+                    blocked, backup_event = upload_periodic()
+                    checkpoint_elapsed += blocked
+                    if backup_event is not None:
+                        row['hub_backup'] = backup_event
                 if profiler:
                     update_stream.finish(profiler, n, rank_metrics)
                 row['checkpoint_seconds'] = checkpoint_elapsed + best_elapsed
@@ -1506,6 +1556,7 @@ def train(args, stack):
         reported_eval_every = requested_eval_every
         reported_eval_interval = eval_every if isinstance(eval_every, int) else None
     summary = dict(start_step=start, step=step, start_attempt=start_attempt, attempt=attempt,
+                   keep_checkpoints=args.keep_checkpoints,
                    skipped_batches_this_run=(attempt - start_attempt) - (step - start),
                    skipped_batches_total=attempt-step, consecutive_bad_batches=streak,
                    stop_reason='epoch_limit' if attempt >= attempt_limit else 'max_steps',
@@ -1547,6 +1598,8 @@ def train(args, stack):
                    **({'best_loss_ema': getattr(args, 'best_loss_ema', 0.)} if args.save_best else {}))
     if writer:
         summary['async_checkpoint'] = writer.report()
+    if periodic_backup:
+        summary['periodic_hub_backup'] = periodic_backup.report()
     accounted_seconds = training_seconds_total + validation_seconds_total + checkpoint_seconds_total
     summary['validation_overhead_fraction'] = (
         validation_seconds_total / accounted_seconds if accounted_seconds > 0 else 0.)

@@ -52,6 +52,8 @@ CPT、SFT 和 QAT 的 `train` 在 CPU 或 CUDA 可用 `--compile off|mlp|block`�
 
 CPT 吞吐量的完整搜尋（`--search thorough`）會在不更改使用者指定架構及手動固定設定的前提下，實測相容的執行優化：standard／chunked／streamed 與已安裝的 fused／cut CE、原生／PyTorch GDN、可用的 FlashAttention 與 Liger 解碼核心、支援裝置上的 FP8 tensorwise／rowwise（Plan 專用 `--float8 auto`）、TF32、選擇性重算、DDP／FSDP2 通訊（含兩種預取深度及主機 RAM 足夠時 AdamW CPU 訓練狀態 offload）、H2D 與依準備資料長度測試 CPU 預取。CPU 預取計時包含相同合成 token 的快取解碼，不代表實際語料的磁碟吞吐。若預計有週期 checkpoint、主機 RAM、輸出磁碟及剩餘時間足夠，另實測完整同步／背景儲存及後續更新。`--prefetch-depth 0`、`--async-checkpoint-mib 0`、`--float8 off` 可固定關閉，原訓練預設不變。輸出的 `train` 指令固定已完成且通過檢查的實測最佳組合，非估算或全域最佳保證。精度與優化器的安全選擇規則仍獨立於執行加速，不會為了速度擅自把較安全的精度換成 FP16。
 
+即使使用 `--no-benchmark`，Plan 也會顯示實際輸出磁碟剩餘空間；估計無法容納存檔尖峰時，不推薦訓練指令。可用 `--keep-checkpoints N` 指定更多普通存檔，或更換 `--output` 磁碟。寫入失敗時僅清除此次不完整的暫存檔，保留上一份完整存檔，並讓所有分散式 rank 收到錯誤。可用空間估計不保證配額或其他程序不會同時占用磁碟；best 存檔另需空間，多資料集最佳模型選擇最多支援兩份普通存檔，以保留對應 best 恢復點。
+
 顯存篩選會先組合 loss、activation 儲存、相容注意力核心、packing、模型分割位置與 DDP 卡數，再評估能否運行。例如較小 CE chunk 可解鎖更多 DDP GPU，FlashAttention 可與 activation offload 合用或解鎖不重算。若常駐訓練狀態可放入顯存，但核心的暫存顯存無法可靠估算，仍可在預算內啟動明確配置的隔離實測。必須完整通過 forward、backward、optimizer update 與逐卡實測餘裕才可推薦，估算未通過本身不會被當成可運行。
 
 
@@ -194,6 +196,7 @@ CPT 吞吐量的完整搜尋（`--search thorough`）會在不更改使用者指
 | `--max-consecutive-bad-batches N` | `3` | 連續第 N 次異常時停止，須搭配 `--skip-bad-batch`。 |
 | `--max-bad-batch-ratio R` | `0.05` | 若包含本次的累積跳過數超過 R × max(20, 含本次的總嘗試次數)，即停止；須搭配 `--skip-bad-batch`，R 介於 (0, 1]。 |
 | `--save-every` | 每 `50` 次權重更新 | `--save-every 100` 改為每 100 次更新存一次。訓練結束仍會存。 |
+| `--keep-checkpoints N` | `1` 份 | CPT/SFT/QAT 保留 N 份普通完成存檔（含 `checkpoint.pt`）；寫入還需一份暫存空間。Plan 實測前檢查目標磁碟，Train 開始更新前及每次寫入時重新檢查。 |
 | `--validation-windows N` | `128` | CPT、SFT 與 QAT 的最多驗證列數。新訓練依監督目標長度分四位群，以 SHA-256 排序並按最大餘數法配置比例，最後恢復原始順序分批。上限、seed、分層、所選列 ID 摘要與所選監督 token 數都會進入續跑簽章。舊 CPT 續跑保留原本前綴；舊 SFT 續跑保留完整切分。 |
 | `--validation-config PATH` | 未設定（舊版驗證） | 用 YAML 啟用[多層級、多資料集驗證](validation.zh-TW.md)。資料集路徑以 YAML 所在目錄為基準；Quick 預設週期性成本上限 3%，Full 為 2%。 |
 | `--validation-tokens N` | YAML 的 Quick 設定 | Quick 驗證的監督 token 硬上限。須搭配 `--validation-config` 或可續跑的驗證 checkpoint。超過剩餘預算的整列會跳過。 |
@@ -225,6 +228,7 @@ CPT 吞吐量的完整搜尋（`--search thorough`）會在不更改使用者指
 | `--fsdp-prefetch-depth {0,1,2}` | `0` | 0 沿用 PyTorch 預設，1 或 2 在一般 Dense FSDP2 額外預取指定層數，會多占顯存。 |
 | `--nproc N` | 多程序預設 2 | 指定 DDP、FSDP2 或 CP 的本機程序數量。MP 以單一程序使用至少兩張卡，可用 `--mp-size N` 限定卡數。 |
 | `--hf-repo` | 用 `HF_CHECKPOINT_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
+| `--hf-upload-every N` | 啟用備份時預設 1 | 每 N 次排程存檔上傳；0 表示只在完成或限時暫停時上傳。 |
 | `--wandb-project PROJECT` | 新訓練用 `WANDB_PROJECT`；未設定則不監控 | `--wandb-project kai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
 | `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `HF_CHECKPOINT_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](../guides/time-limits.zh-TW.md)。 |
 | `--upload-buffer` | 有設限時時，取 `15m` 和總時間 `20%` 中較短者 | `--upload-buffer 20m` 會預留最後 20 分鐘存檔與上傳。 |

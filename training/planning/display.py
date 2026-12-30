@@ -395,6 +395,9 @@ def print_report(result, *, details=False, default_data=False):
                       'compatible model with --model and omit --loop, then re-run plan.')
         else:
             print(result['reason'])
+    if (storage := result.get('checkpoint_storage')) and storage['status'] == 'ok':
+        from ..checkpoint_storage import describe
+        print(describe(storage))
     if (fused := result.get('fused_ce')) and not fused['installed'] and not details:
         print(f"Liger fused CE skipped | {fused['reason']}")
     if result.get('goal') == 'throughput' and result.get('benchmark'):

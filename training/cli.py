@@ -90,7 +90,7 @@ def smoke(argv):
                            '--attention-backend', args.attention_backend, '--gdn-kernels', args.gdn_kernels,
                            *(['--gdn-compile-workers', str(args.gdn_compile_workers)] if args.gdn_compile_workers else []),
                            *(['--require-gdn-kernels'] if args.require_gdn_kernels else []),
-                           *[part for key in ('time_limit', 'upload_buffer', 'hf_repo') if getattr(args, key) is not None
+                           *[part for key in ('time_limit', 'upload_buffer', 'hf_repo', 'hf_upload_every') if getattr(args, key) is not None
                              for part in ('--'+key.replace('_','-'), str(getattr(args, key)))],
                            *(mtp_config.flags(args) if args.mtp else []),
                            *loss_config.flags(args),

@@ -136,7 +136,7 @@ def test_packed_checkpoint_source_changes_are_atomic():
             assert expected == c.LIGER_WORKSPACE[name][0]
             expected = c.LIGER_WORKSPACE[name][1]
         for changes in (c.PLAN_PREFETCH_DEFAULTS, c.INDEPENDENT_OFFLOAD, c.SHARED_CE, c.LASTKV_COMPILE_SEAM,
-                        c.LIGER_OPS_COVERAGE, c.PACKING_RUNTIME, c.HYBRID_CE, c.PACKED_PROJECTION_BATCH):
+                        c.LIGER_OPS_COVERAGE, c.PACKING_RUNTIME, c.HYBRID_CE, c.PACKED_PROJECTION_BATCH, c.CHECKPOINT_STORAGE):
             if name in changes:
                 assert expected == changes[name][0]
                 expected = changes[name][1]

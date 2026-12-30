@@ -11,7 +11,7 @@ hf auth login
 export HF_CHECKPOINT_REPO=YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO
 ```
 
-CPT、SFT、RL 或 QAT 正常完成後，會將最後一份本機 `checkpoint.pt` 以單一原子 commit 發布至 Hub。遠端路徑為 `kai-checkpoints/<stage>/latest/<stage>-checkpoint.pt`，並附上記錄 SHA-256 與檔案大小的 `checkpoint.backup.json`。若 checkpoint 記有最佳模型，同一 commit 也包含相符且已核對的 `checkpoint.best.pt` 與 `checkpoint.best.json`；下一份無最佳模型的備份會移除最新目錄中先前的最佳檔案。收據保存 commit 和檔案路徑，仍可取回舊版。本機檔名不變。可用 `--hf-repo OWNER/PRIVATE_MODEL_REPO` 指定目的地，也可加 `--no-hf-upload` 讓單次訓練略過環境變數所指定的 repo。僅登入不會啟用備份。KAI 在訓練前和上傳前都會確認目的地是已存在的私人模型 repo，且只傳 checkpoint 及其必要旁檔，不傳語料或整個 run 目錄。定期 checkpoint 留在本機。
+啟用私人 Hub 備份後，CPT、SFT、RL 或 QAT 會在每次排程存檔成功、正常完成或限時暫停時，將可續跑的本機 `checkpoint.pt` 以單一原子 commit 發布至 Hub。遠端路徑為 `kai-checkpoints/<stage>/latest/<stage>-checkpoint.pt`，並附上記錄 SHA-256 與檔案大小的 `checkpoint.backup.json`。若 checkpoint 記有最佳模型，同一 commit 也包含相符且已核對的 `checkpoint.best.pt` 與 `checkpoint.best.json`；下一份無最佳模型的備份會移除最新目錄中先前的最佳檔案。收據保存 commit 和檔案路徑，仍可取回舊版。本機檔名不變。可用 `--hf-repo OWNER/PRIVATE_MODEL_REPO` 指定目的地，也可加 `--no-hf-upload` 讓單次訓練略過環境變數所指定的 repo。僅登入不會啟用備份。KAI 在訓練前和上傳前都會確認目的地是已存在的私人模型 repo，且只傳 checkpoint 及其必要旁檔，不傳語料或整個 run 目錄。預設每次排程存檔都上傳；`--hf-upload-every 2` 改為每兩次排程存檔上傳（`--save-every 50` 時即每 100 步），`--hf-upload-every 0` 只在完成或限時暫停時上傳。多卡等 rank 0 完成上傳，不額外複製一份大型存檔。定期上傳失敗會保留本機 checkpoint，提示警告並在下次排程備份重試；若有先前已確認的遠端版本，仍可從該版本續跑。最新成功的定期備份收據是 `backup.periodic.json`，最近一次嘗試為 `backup.periodic-attempt.json`。限時暫停預留時間不會被可選的定期上傳使用。
 
 ## 限定單次訓練時間
 

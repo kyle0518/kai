@@ -76,10 +76,14 @@ def command(args, revision, layout, count, original_visibility):
     if args.optimizer == 'mix' and getattr(args, 'optimizer_config', None) is not None:
         flags.extend(('--optimizer-config', str(args.optimizer_config)))
     for name, default in (('gdn_compile_workers', None), ('epochs', 1), ('max_steps', None), ('gradient_accumulation', None),
-                          ('seed', plan_eta.TRAIN_SEED), ('save_every', 50)):
+                          ('seed', plan_eta.TRAIN_SEED), ('save_every', 50), ('keep_checkpoints', 1)):
         value = getattr(args, name, default)
         if value != default:
             flags.extend(('--' + name.replace('_', '-'), str(value)))
+    if getattr(args, 'save_best', False):
+        flags.append('--save-best')
+    if getattr(args, 'keep_best_previous', False):
+        flags.append('--keep-best-previous')
     if getattr(args, 'validation_config', None) is not None:
         flags.extend(('--validation-config', str(args.validation_config)))
     if getattr(args, 'validation_tokens', None) is not None:

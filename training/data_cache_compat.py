@@ -1586,6 +1586,19 @@ def before_packed_projection_batch(current):
     return _before_source_change(current, PACKED_PROJECTION_BATCH, anchor=next(iter(changed)))
 
 
+# Checkpoint storage and periodic Hub publication change no model, optimizer or update semantics.
+CHECKPOINT_STORAGE = {
+    'train.py': ('8883e7521ba878900bae1eb3c5d7247d64923cdc336349ddf74ee5bdecd4378c',
+                 '7797ec0093c72b0f3f926d615052ae932cd7fbb75825d2727d5065729c511ad8'),
+    'engine/checkpoints.py': ('49431aca34240091c2036be25a6144e95943ddeb42ba0b9d46f9f89f8178293b',
+                              '7d93aea4918143ec0300c4e9b52efbc78626d4b7a3284659e476dd0eb536f5c2'),
+    'engine/options.py': ('e376810b261513e5ddc3a0abf0b9f054a40ce535824bbcd8a1e4d66d0ee84701',
+                          'c2a542ae6f9e5913bf67083ee50512864d45a5521532be7693cb0c02039429de'),
+    'rl.py': ('6009456a5250dbc22bb360724c9b64977594e342729141def6f370a5d4193c37',
+              '0f6c319f3008ff5b1f9f04c684a888db1014c9ef29697d2fcf96588ed32e0091'),
+}
+
+
 def pre_cpt_tokens_match(previous, current):
     """Match resume signatures without accepting a missing execution pin."""
     if not isinstance(current, dict) or not _plan_storage_pin_matches(current):
@@ -1599,6 +1612,11 @@ def _pre_cpt_tokens_match(previous, current):
     if not isinstance(previous, dict):
         return False
     sources, old = current.get('source_sha256', {}), previous.get('source_sha256', {})
+    if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
+           for name, pair in CHECKPOINT_STORAGE.items()):
+        anchor = 'train.py' if 'train.py' in sources else 'engine/checkpoints.py'
+        prior = _before_source_change(current, CHECKPOINT_STORAGE, anchor=anchor)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
            for name, pair in PACKED_PROJECTION_BATCH.items()):
         prior = before_packed_projection_batch(current)

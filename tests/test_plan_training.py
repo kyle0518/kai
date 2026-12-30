@@ -1016,6 +1016,7 @@ print('result-marker', flush=True)
         def recommended(stage, *opts):
             out = io.StringIO()
             with (chdir(root), patched_torch(fake_torch),
+                  patch('training.checkpoint_storage.shutil.disk_usage', return_value=SimpleNamespace(free=100*GIB)),
                   patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0'}), redirect_stdout(out),
                   patch.object(plan, 'detect', return_value=(gpu, 1, False, [])),
                   patch.object(plan, 'model_budget', return_value=(

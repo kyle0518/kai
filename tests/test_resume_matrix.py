@@ -266,7 +266,7 @@ class ResumeMatrixTests(unittest.TestCase):
     def test_corrupt_primary_resumes_previous_in_a_fresh_process(self):
         outputs = self.root / 'corrupt-resume'
         outputs.mkdir()
-        flags = ['--epochs', '2', '--packing', 'bfd', '--token-budget', '24']
+        flags = ['--epochs', '2', '--packing', 'bfd', '--token-budget', '24', '--keep-checkpoints', '2']
         reference = run_worker(self.request('corrupt-resume-a', sft_argv(
             self.root, outputs / 'a', *flags, '--max-steps', '3')), outputs / 'a.trace.json')
         run_worker(self.request('corrupt-resume-b', sft_argv(
@@ -410,7 +410,7 @@ class ResumeMatrixTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, 'injected'):
                 train.checkpoint(path, {}, 2, model, optimizer, scaler, extra={'attempt': 2})
         self.assertEqual(path.read_bytes(), old)
-        self.assertTrue(path.with_suffix('.tmp').exists())  # Partial temp is never published.
+        self.assertFalse(path.with_suffix('.tmp').exists())  # An abandoned temp is removed, not published.
         self.assertEqual(torch.load(path, weights_only=True)['step'], 1)
         # A failed first write cannot invent a fallback.
         fresh = path.parent / 'fresh.pt'

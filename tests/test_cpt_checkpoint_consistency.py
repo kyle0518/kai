@@ -18,13 +18,11 @@ HAS_TRAINING_DEPS = all(find_spec(name) for name in ('torch', 'transformers', 't
 
 class CheckpointCompatibilityTests(unittest.TestCase):
     def test_checkpoint_consistency_bridge_checks_all_reviewed_source_pins(self):
-        from hashlib import sha256
         from training.data_cache_compat import (
             CHECKPOINT_CONSISTENCY, before_checkpoint_consistency, pre_cpt_tokens_match)
 
-        root = Path(__file__).resolve().parents[1] / 'training'
-        sources = {name: sha256((root / name).read_bytes()).hexdigest()
-                   for name in CHECKPOINT_CONSISTENCY}
+        # Exercise this historical transition with its exact reviewed source pins.
+        sources = {name: pair[1] for name, pair in CHECKPOINT_CONSISTENCY.items()}
         current = dict(stage='cpt', data={'train': 'same'}, source_sha256=sources)
         previous = dict(current, source_sha256={name: pair[0]
                                                 for name, pair in CHECKPOINT_CONSISTENCY.items()})
@@ -73,7 +71,7 @@ class CPTCheckpointConsistencyTests(unittest.TestCase):
             '--stage', 'cpt', '--model', str(self.model), '--data', str(self.data),
             '--device', 'cpu', '--batch-size', '1', '--gradient-accumulation', '1',
             '--epochs', '20', '--max-steps', str(steps), '--save-every', str(save_every),
-            '--validation-config', str(self.config), '--save-best', '--wsd',
+            '--validation-config', str(self.config), '--save-best', '--wsd', '--keep-checkpoints', '2',
             '--no-data-cache', '--no-wandb', '--no-hf-upload', '--output', str(self.root / name),
             *extra,
         ])

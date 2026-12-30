@@ -107,6 +107,34 @@ def report(args, torch, *, progress=None, hooks=None):
             result['notes'].append('Experimental Liger CE uses a conservative full projection allowance.')
     candidates = [item.layout for item in decision.candidates if item.optimizer == args.optimizer]
     layout = best.layout if best else None
+    # Disk is a prerequisite, not a timed optimization. Check the actual
+    # destination even for --no-benchmark / final-only checkpoint schedules.
+    if layout is not None:
+        from .. import checkpoint_storage
+
+        checkpoint_bytes = checkpoint_storage.estimated_bytes(
+            budget.get('shapes', ()), args.optimizer, methods=budget.get('optimizer_methods'),
+            muon_masks=budget.get('muon_masks'), parameters=budget.get('parameters'))
+        output = h.unused_output(args.output, args.stage)
+        try:
+            storage = checkpoint_storage.capacity(
+                output, checkpoint_bytes, getattr(args, 'keep_checkpoints', 1),
+                best=getattr(args, 'save_best', False), best_previous=getattr(args, 'keep_best_previous', False),
+                validation_config=getattr(args, 'validation_config', None) is not None)
+        except OSError as error:
+            result['reason'] = f'Could not verify checkpoint destination storage: {error}'
+            return result
+        result['checkpoint_storage'] = storage
+        if storage['status'] != 'ok':
+            try:
+                checkpoint_storage.require_capacity(storage)
+            except OSError as error:
+                result['reason'] = str(error)
+            if progress is not None:
+                progress.finish('Destination disk does not fit checkpoint retention.', status='WARN')
+                progress.finish('Resolve checkpoint disk space before timing layouts.', status='SKIP',
+                                stage=(4, 'Layout trials'))
+            return result
     if args.goal == 'throughput' and winner_or_closest:
         result['ce_candidates'] = [
             dict(mode=x.mode, mp_pipeline=x.mp_pipeline, fsdp_cpu_offload=x.fsdp_cpu_offload, linear_ce=x.linear_ce,

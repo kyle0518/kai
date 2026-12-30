@@ -393,8 +393,9 @@ def train(args, stack):
     if (start, offset) != (start_step, start_attempt):
         raise ValueError('RL checkpoint progress changed during preflight')
     at_stop = offset >= attempt_limit or start >= args.max_steps
-    from .timebox import finalization_mode
+    from .timebox import PeriodicBackup, finalization_mode
     finalize_only = finalization_mode(args, cursor, at_stop)
+    periodic_backup = PeriodicBackup.configured(args, backup_repo)
     out.mkdir(parents=True)
     monitor = wandb_monitor.start(args, out, 'rl', tracking.get('wandb'), stack)
     sft.write_json(out / 'run.json', dict(
@@ -402,7 +403,9 @@ def train(args, stack):
         max_steps=args.max_steps, start_attempt=offset, attempt_limit=attempt_limit,
         eval_every=args.eval_every,
         finalize_only=finalize_only, manifest=manifest, **({'budget': budget.info()} if budget else {}),
-        **({'hf_backup_repo': backup_repo} if backup_repo else {}),
+        **({'hf_backup_repo': backup_repo,
+            'hf_upload_every': periodic_backup.every if periodic_backup else 0}
+           if backup_repo else {}),
         **({'wandb': monitor.identity} if monitor.identity is not None else {}), versions={
             name: version(name) for name in ('torch', 'transformers', 'accelerate')}))
     attempts, skipped, tokens, longest_attempt = offset, 0, 0, 0.
@@ -487,6 +490,9 @@ def train(args, stack):
                 if (('policy_loss' in current and step % args.save_every == 0)
                         or (done() and step > start)):
                     save_checkpoint(out / 'checkpoint.pt')
+                    if periodic_backup and not done() and periodic_backup.due(
+                            step, args.save_every, budget=budget):
+                        current['hub_backup'] = periodic_backup.publish(out, step)
                 if ('policy_loss' in current and args.eval_every and step % args.eval_every == 0
                         and not done()):
                     validation_start = perf_counter()
@@ -549,6 +555,8 @@ def train(args, stack):
                   periodic_validations=periodic_validations,
                   **({'finalize_only': True} if finalize_only else {}),
                   validation_before=before, validation_after=after, **artifact)
+    if periodic_backup:
+        result['periodic_hub_backup'] = periodic_backup.report()
     sft.write_json(out / 'summary.json', result)
     monitor.mark(validation_after=after)
     if backup_repo:
@@ -622,7 +630,7 @@ def main(argv=None, *, prog=None):
     if not args.output and not (args.dry_run or args.probe_groups):
         p.error('--output is required unless --dry-run or --probe-groups')
     if any(value <= 0 or not math.isfinite(value) for key, value in vars(args).items()
-           if type(value) in (int, float) and key not in ('seed', 'warmup_steps', 'eval_every')):
+           if type(value) in (int, float) and key not in ('seed', 'warmup_steps', 'eval_every', 'hf_upload_every')):
         p.error('Training sizes and learning rate must be positive and finite')
     return run(args)
 

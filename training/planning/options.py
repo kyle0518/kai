@@ -84,6 +84,12 @@ def parser_for_plan():
                         help='training shuffle seed (default: 42)')
     from ..engine.policy import parse_eval_batch_size, parse_positive_int
 
+    parser.add_argument('--keep-checkpoints', type=parse_positive_int, default=1, metavar='N',
+                        help='ordinary completed checkpoints to retain, including checkpoint.pt (default: 1)')
+    parser.add_argument('--save-best', action='store_true',
+                        help='include the separate best-checkpoint files in disk capacity and the training command')
+    parser.add_argument('--keep-best-previous', action='store_true',
+                        help='with --save-best retain a previous best checkpoint as well')
     parser.add_argument('--validation-config', type=Path, metavar='PATH',
                         help='YAML multi-dataset validation config to forward to kai train')
     parser.add_argument('--validation-tokens', type=parse_positive_int, metavar='N',
@@ -142,6 +148,10 @@ def parse(argv):
     args._fixed_batch = args.batch_size is not None
     if not args._fixed_batch:
         args.batch_size = 1
+    if args.save_best and args.validation_config is not None and args.keep_checkpoints > 2:
+        parser.error('Validation-selected best recovery supports --keep-checkpoints up to 2')
+    if args.keep_best_previous and not args.save_best:
+        parser.error('--keep-best-previous requires --save-best')
     if args.validation_tokens is not None and args.validation_config is None:
         parser.error('--validation-tokens requires --validation-config')
     check_token_batching_args(parser, args)

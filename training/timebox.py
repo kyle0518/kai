@@ -38,6 +38,9 @@ def add_options(p):
     p.add_argument('--upload-buffer', type=seconds, metavar='15m', help='reserve for saving and uploading (default: min(15m, 20%% of limit))')
     p.add_argument('--hf-repo', metavar='OWNER/PRIVATE_MODEL_REPO',
                    help='back up to this private Hugging Face model repo (overrides HF_CHECKPOINT_REPO)')
+    p.add_argument('--hf-upload-every', type=int, metavar='N',
+                   help='upload every N scheduled local checkpoints (default 1 with a private repo; '
+                        '0 uploads only at completion or a timed pause)')
     p.add_argument('--no-hf-upload', action='store_true',
                    help='ignore HF_CHECKPOINT_REPO and do not back up this run')
 
@@ -56,6 +59,12 @@ def configure(p, args, started):
         repo = args.hf_repo if args.hf_repo is not None else (os.environ.get(REPO_ENV) or None)
     if repo is not None and not REPO.fullmatch(repo):
         p.error('expected OWNER/PRIVATE_MODEL_REPO in --hf-repo or HF_CHECKPOINT_REPO')
+    cadence = getattr(args, 'hf_upload_every', None)
+    if cadence is not None:
+        if cadence < 0:
+            p.error('--hf-upload-every must be nonnegative')
+        if cadence > 0 and not repo:
+            p.error('--hf-upload-every requires an enabled private Hub backup repo')
     if args.time_limit is None:
         if args.upload_buffer is not None:
             p.error('--upload-buffer requires --time-limit')
@@ -213,6 +222,99 @@ def complete(out, repo, step, *, stage=None):
     """Back up a completed run without changing its local summary or resume state."""
     return _publish(out, repo, 'backup.json', dict(step=step, hf_repo=repo),
                     stage=stage, uploaded_status='completed_uploaded')
+
+
+@dataclass
+class PeriodicBackup:
+    """Upload only published snapshots, with no extra model-sized disk copy.
+
+    While rank zero reads the checkpoint, no rank starts its next update (or
+    rotates a best checkpoint). The same hash-checked, pinned atomic generation
+    used for terminal backups is the remote recovery point.
+    """
+
+    repo: str
+    every: int
+    completed: int = 0
+    failed: int = 0
+    seconds: float = 0.
+    last_duration: float = 0.
+    last_success_step: int | None = None
+
+    @classmethod
+    def configured(cls, args, repo):
+        every = getattr(args, 'hf_upload_every', None)
+        every = 1 if every is None else every
+        return cls(repo, every) if repo and every > 0 else None
+
+    def due(self, step, save_every, *, budget=None, group=None, device=None):
+        if step <= 0 or step % (save_every * self.every) != 0:
+            return False
+        # Never spend the reserved final upload window on an optional
+        # intermediate upload. Use at least the configured upload reserve as
+        # its estimate until actual upload times are known.
+        if budget and budget.requested(
+                group, device, estimate=max(budget.reserve, self.last_duration)):
+            return False
+        return True
+
+    def publish(self, out, step, *, group=None, stage=None):
+        """All ranks call only after the ordinary snapshot is fully durable.
+
+        Periodic upload errors are recoverable: keep the local checkpoint and
+        warn that the remote point may be older. Retry on the next due save.
+        The final and timed-pause upload paths retain their strict semantics.
+        """
+        outcome = None
+        if group is None or group.rank == 0:
+            started = monotonic()
+            try:
+                from . import hub_generation as gen
+
+                # Guard against a staging bug uploading a prior snapshot while
+                # its receipt claims a later optimizer update.
+                resolved = _resolve_stage(out, stage)
+                state = gen.load_checkpoint(out / gen.PRIMARY, resolved)
+                if state['step'] != step or (state.get('extra') or {}).get('phase') != 'train':
+                    raise RuntimeError('Periodic backup requires the durable checkpoint for this update')
+                del state
+                receipt = _publish(out, self.repo, 'backup.periodic-attempt.json',
+                                   dict(step=step, hf_repo=self.repo), stage=resolved,
+                                   uploaded_status='periodic_uploaded')
+                # Separately retain the most recent confirmed receipt, so an
+                # unverified subsequent attempt does not erase its revision.
+                atomic_json(out / 'backup.periodic.json', receipt)
+                outcome = True
+            except Exception as error:
+                outcome = False
+                print(f'Warning: periodic Hub backup at step {step} was not confirmed '
+                      f'({type(error).__name__}). Kept the local checkpoint; '
+                      'training continues and will retry at the next due save. '
+                      'Any previously verified Hub revision remains a recovery point.',
+                      flush=True)
+            outcome = (outcome, max(0., monotonic() - started))
+        if group is not None:
+            import torch.distributed as dist
+
+            # This runs exclusively after successful checkpoint publication;
+            # there is no possibility of entering a mismatched FSDP gather here.
+            shared = [outcome]
+            dist.broadcast_object_list(shared, src=0)
+            outcome = shared[0]
+        success, duration = outcome
+        self.seconds += duration
+        self.last_duration = max(self.last_duration, duration)
+        if success:
+            self.completed += 1
+            self.last_success_step = step
+        else:
+            self.failed += 1
+        return dict(step=step, status='periodic_uploaded' if success else 'upload_unverified',
+                    seconds=duration)
+
+    def report(self):
+        return dict(every=self.every, completed=self.completed, failed=self.failed,
+                    seconds=self.seconds, last_success_step=self.last_success_step)
 
 
 _PAUSE_FAILURE_WAIT_SECONDS = 5.

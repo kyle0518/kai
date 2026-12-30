@@ -76,6 +76,8 @@ def launch(argv, *, stage, prog, run):
                           ('batch-size', 1), ('gradient-accumulation', 16),
                           ('save-every', 50)]:
         p.add_argument('--' + name, type=int, default=default)
+    p.add_argument('--keep-checkpoints', type=parse_positive_int, default=1, metavar='N',
+                   help='keep N ordinary completed checkpoints, including checkpoint.pt (default: 1); staging needs one extra file')
     add_token_batching_options(p)
     execution.add_options(p, runtime=True)
     p.add_argument('--eval-every', type=parse_eval_every, default=None, metavar='N|auto',
@@ -254,7 +256,7 @@ def launch(argv, *, stage, prog, run):
     if any(value <= 0 or not math.isfinite(value) for key, value in vars(args).items()
            if type(value) in (int, float) and key not in (
                 'seed', 'warmup_steps', 'eval_every', 'best_loss_ema', 'prefetch_depth', 'fsdp_prefetch_depth',
-                'async_checkpoint_mib')):
+                'async_checkpoint_mib', 'hf_upload_every')):
         p.error('Training sizes and learning rate must be positive and finite')
     try:
         args.architecture_config = architecture_settings(

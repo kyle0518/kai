@@ -93,7 +93,7 @@ def cpt(tmp_path):
     def run(name, *args):
         return sft.main(['--model', str(model), '--device', 'cpu', '--stage', 'cpt',
                          '--data', str(tmp_path / 'data'), '--batch-size', '1', '--gradient-accumulation', '1',
-                         '--max-steps', '3', '--optimizer', 'mix', '--save-every', '1', '--no-data-cache',
+                         '--max-steps', '3', '--optimizer', 'mix', '--save-every', '1', '--keep-checkpoints', '2', '--no-data-cache',
                          '--no-hf-upload', '--no-wandb', '--output', str(tmp_path / name), *args])
     return run
 
