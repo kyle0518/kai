@@ -349,12 +349,16 @@ uv pip install -r training/requirements-chat.txt
 ./kai chat --checkpoint runs/sft-01/checkpoint.best.pt --device cpu --port 7861
 ```
 
-指令可接 checkpoint 檔案或 run 目錄；傳目錄時優先使用 `checkpoint.pt`，其次才是 `checkpoint.best.pt`。它會重建記錄中的架構、PLE index 與 MTP 模組，還原 FP32 checkpoint 權重，且不建立 optimizer。模型設定與 tokenizer 檔案仍需要原底層 snapshot 或已 pin 的 Hub revision。checkpoint 若有記錄本地 snapshot 與 chat template 雜湊，載入時也會檢查。
+指令可接 checkpoint 檔案或 run 目錄；傳目錄時優先使用 `checkpoint.pt`，其次才是 `checkpoint.best.pt`。它會重建記錄中的架構、PLE index 與 MTP 模組，直接將完整 FP32 checkpoint 權重載入選定的推論儲存精度，且不建立 optimizer。模型設定與 tokenizer 檔案仍需要原底層 snapshot 或已 pin 的 Hub revision。checkpoint 若有記錄本地 snapshot 與 chat template 雜湊，載入時也會檢查。
 
 | 參數 | 預設 | 用途 |
 | --- | --- | --- |
 | `--checkpoint PATH` | 必填 | Checkpoint 檔案或 run 目錄。 |
-| `--device {auto,cpu,cuda}` | `auto` | 有 CUDA 時使用 CUDA，否則使用 CPU。多 GPU 主機可用 `CUDA_VISIBLE_DEVICES` 選一張卡。 |
+| `--device {auto,cpu,cuda}` | `auto` | 有 CUDA 時使用 CUDA，否則使用 CPU。可用 `CUDA_VISIBLE_DEVICES` 控制可見 GPU。 |
+| `--dtype {auto,fp32,fp16,bf16}` | `auto` | 支援 BF16 的 CUDA GPU 使用 BF16，其餘 CUDA GPU 使用 FP16，CPU 使用 FP32。QAT 使用 FP32。 |
+| `--attention-backend {sdpa,eager}` | `sdpa` | 注意力後端。 |
+| `--parallelism {single,dual,auto}` | `single` | 單卡；可選雙 CUDA GPU 分片 Dense MLP 與詞彙輸出。auto 實測生成、僅在確認更快時選雙卡。 |
+| `--no-prefix-cache` | 關 | 停用同一瀏覽器 session 的精確前綴快取重用。 |
 | `--host HOST` | `127.0.0.1` | 綁定位址；預設只在本機提供，`0.0.0.0` 請只在可信網路使用。 |
 | `--port N` | `7860` | HTTP port。 |
 | `--share` | 關 | 建立公開 Gradio 連結；只在可信環境使用。 |
@@ -364,7 +368,7 @@ uv pip install -r training/requirements-chat.txt
 | `--top-p P` | `0.9` | UI 預設 nucleus sampling 機率，範圍 `[0.05, 1]`。 |
 | `--seed N` | `42` | 每次生成前設定 seed，讓請求可重現。 |
 
-對話請使用 SFT checkpoint。載入器會在選定裝置上保留 FP32 master 權重並重現訓練記錄的 CUDA autocast，以正確性為先，不是最低顯存的部署路徑。CPU 執行主要用於小型本機測試。
+對話請使用 SFT checkpoint。回答會邊生成邊顯示，啟動終端會記錄第一個實際生成 token 的延遲、解碼 tok/s 與重用的提示 token 數。短的首次提示直接走原生生成以避免額外 prefill；較長的對話才建立已完成訊息的快取。只有同一瀏覽器 session 內完全相符的 token 前綴才可重用；編輯、重試、切換 session 或取消時，不相容的狀態會捨棄。`--parallelism auto` 會在終端與介面顯示實際選擇；若完成兩組實測也會顯示單、雙卡的端到端與解碼 tok/s；只有 cached logits／greedy argmax 一致、兩組速率均有至少 5% 且不被試次雜訊掩蓋的增益，auto 才選雙卡。明確選擇雙卡同樣會檢查 logits，但不保證較快，目前仍須先在主卡放得下完整模型。CPU 主要用於本機測試。
 
 ## 評估與人工發版
 

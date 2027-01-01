@@ -348,12 +348,16 @@ uv pip install -r training/requirements-chat.txt
 ./kai chat --checkpoint runs/sft-01/checkpoint.best.pt --device cpu --port 7861
 ```
 
-The command accepts a checkpoint file or run directory. A directory prefers `checkpoint.pt` over `checkpoint.best.pt`. It reconstructs the recorded architecture, PLE index and MTP modules, restores the FP32 checkpoint weights, and never creates an optimizer. The original base snapshot or pinned Hub revision must remain available for configuration and tokenizer files. Local snapshot and chat-template hashes are checked when recorded by the checkpoint.
+The command accepts a checkpoint file or run directory. A directory prefers `checkpoint.pt` over `checkpoint.best.pt`. It reconstructs the recorded architecture, PLE index and MTP modules, restores complete FP32 checkpoint weights directly into the selected inference storage precision, and never creates an optimizer. The original base snapshot or pinned Hub revision must remain available for configuration and tokenizer files. Local snapshot and chat-template hashes are checked when recorded by the checkpoint.
 
 | Option | Default | What it controls |
 | --- | --- | --- |
 | `--checkpoint PATH` | Required | Checkpoint file or run directory. |
-| `--device {auto,cpu,cuda}` | `auto` | Use CUDA when available, otherwise CPU. Select one GPU with `CUDA_VISIBLE_DEVICES` on multi-GPU hosts. |
+| `--device {auto,cpu,cuda}` | `auto` | Use CUDA when available, otherwise CPU. Use `CUDA_VISIBLE_DEVICES` to control which GPUs are visible. |
+| `--dtype {auto,fp32,fp16,bf16}` | `auto` | BF16 on supported CUDA GPUs, FP16 on older CUDA GPUs, FP32 on CPU. QAT uses FP32. |
+| `--attention-backend {sdpa,eager}` | `sdpa` | Attention backend. |
+| `--parallelism {single,dual,auto}` | `single` | Single GPU; optionally shard Dense MLP and vocabulary output across two CUDA GPUs. Auto benchmarks actual generation and selects dual only on a confirmed gain. |
+| `--no-prefix-cache` | Off | Disable exact-prefix reuse across turns of the same browser session. |
 | `--host HOST` | `127.0.0.1` | Bind address. The default keeps the UI local; use `0.0.0.0` only on a trusted network. |
 | `--port N` | `7860` | HTTP port. |
 | `--share` | Off | Create a public Gradio share link; enable only for trusted use. |
@@ -363,7 +367,7 @@ The command accepts a checkpoint file or run directory. A directory prefers `che
 | `--top-p P` | `0.9` | Default UI nucleus sampling probability in `[0.05, 1]`. |
 | `--seed N` | `42` | Seed applied before each generation for reproducible requests. |
 
-Use an SFT checkpoint for dialogue. The loader keeps FP32 master weights on the selected device and replays recorded CUDA autocast; it is correctness-oriented rather than the lowest-memory deployment path. CPU execution is intended for small local tests.
+Use an SFT checkpoint for dialogue. Responses stream while generating; the launch terminal reports time to first generated token, decode tokens/s and exact reused prompt tokens. Short cold prompts go directly through native generation without an extra prefill; longer conversations retain a completed-message prefix. A request can reuse only an exactly matching token prefix from its own browser session; edits, retry, session switches and cancellation discard incompatible state. With `--parallelism auto` the launch terminal and UI report the selected mode and measured single/dual end-to-end and decode rates if both completed. Auto requires cached-logit and greedy-argmax parity, plus at least 5% improvement with non-overlapping measured trials for both rates. Explicit dual still checks logits but is not a speed guarantee, and the current implementation must first fit the full model on the primary GPU. CPU execution is intended for local tests.
 
 ## Evaluation and reviewed release
 

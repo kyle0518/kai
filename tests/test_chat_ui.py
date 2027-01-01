@@ -197,7 +197,7 @@ class ChatCLITests(unittest.TestCase):
                                 env={**os.environ, "HF_HUB_OFFLINE": "1"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for flag in ("--checkpoint", "--device", "--host", "--port", "--share",
-                     "--system-prompt", "--max-new-tokens", "--temperature", "--top-p", "--seed"):
+                     "--system-prompt", "--max-new-tokens", "--temperature", "--top-p", "--seed", "--no-prefix-cache", "--parallelism"):
             self.assertIn(flag, result.stdout)
         root = subprocess.run([str(ENTRY), "--help"], text=True, capture_output=True,
                               env={**os.environ, "HF_HUB_OFFLINE": "1"})
@@ -262,12 +262,16 @@ main(['chat', '--help'])
             def __init__(self, **kwargs):
                 self.kwargs = kwargs
 
-        fake = SimpleNamespace(Slider=Slider, ChatInterface=Interface)
-        session = SimpleNamespace(reply=lambda *args: "reply", checkpoint=Path("run/checkpoint.pt"),
+        fake = SimpleNamespace(Slider=Slider, ChatInterface=Interface, Request=type("Request", (), {}))
+        session = SimpleNamespace(stream_reply=lambda *args, **kwargs: iter(("r", "reply")), checkpoint=Path("run/checkpoint.pt"),
                                   step=7, model_id="tiny", device="cpu")
         with patch("training.chat.gradio_module", return_value=fake):
             interface = chat.build_ui(session, max_new_tokens=32, temperature=.4, top_p=.8)
-        self.assertIs(interface.kwargs["fn"], session.reply)
+        import inspect
+        fn = interface.kwargs["fn"]
+        self.assertTrue(inspect.isgeneratorfunction(fn))
+        self.assertIs(fn.__annotations__["request"], fake.Request)
+        self.assertEqual(list(fn("hello", [], 32, .4, .8, SimpleNamespace(session_hash="s"))), ["r", "reply"])
         self.assertNotIn("type", interface.kwargs)
         self.assertEqual(interface.kwargs["concurrency_limit"], 1)
         self.assertFalse(interface.kwargs["analytics_enabled"])
@@ -389,6 +393,15 @@ class ChatIntegrationTests(unittest.TestCase):
         self.assertIn(result.stop, ("eos", "limit"))
         self.assertEqual(session.step, 7)
         self.assertEqual(sha256(self.checkpoint.read_bytes()).hexdigest(), before)
+
+    def test_cpu_auto_parallelism_reports_single_and_dual_rejects(self):
+        session = chat.load_chat(self.checkpoint, "cpu", parallelism="auto")
+        self.assertEqual(session.parallel_report["selected"], "single")
+        self.assertEqual(session.parallel_report["reason"], "two_cuda_gpus_unavailable")
+        result = session.generate("hello", [], max_new_tokens=2, temperature=0)
+        self.assertGreaterEqual(result.generated_tokens, 1)
+        with self.assertRaisesRegex(ValueError, "two visible CUDA GPUs"):
+            chat.load_chat(self.checkpoint, "cpu", parallelism="dual")
 
     def test_checkpoint_only_chat_needs_no_original_weights(self):
         import shutil
