@@ -17,7 +17,7 @@ COMMANDS = {
     'prepare': 'prepare or verify a split: prepare {cpt,sft,rl,qat} [options]',
     'sft-data': 'generate and review multi-turn SFT dialogues with external API credentials',
     'rl-data': 'generate or check offline zh-TW code-update tasks for RLVR',
-    'smoke': 'run one full SFT update using synthetic examples',
+    'smoke': 'run one full SFT update using synthetic or prepared examples',
     'train': 'train a stage: train {cpt,sft,rl,qat} --data DIR --output NEW_DIR [options]',
     'eval': 'compare a completed run against the base model',
     'evaluate': 'run quick or full multi-dataset validation on a saved checkpoint',
@@ -25,7 +25,46 @@ COMMANDS = {
     'release': 'verify or approve a reviewed SFT Studio canary/release chain',
     'bench-train': 'compare full training updates or sweep CE chunk sizes and sequence lengths',
     'upload-checkpoint': 'retry one checkpoint backup to an explicitly named private Hugging Face repo',
+    'restore-run': 'restore a completed stage from a private Hub backup for the next stage',
 }
+
+
+def _lastkv_smoke_seed(args, scratch, tokenizer):
+    """Create a reviewed synthetic split that actually crosses the requested chunk seam."""
+    import json
+    from . import prepare_sft
+    from .engine.examples import encode
+
+    rows = json.loads(prepare_sft.SEED.read_text(encoding='utf-8'))
+    minimum = args.lastkv_chunk_size + 2
+    for index, row in enumerate(rows):
+        turns = row['messages']
+        example = encode(tokenizer, turns)
+        # Each source remains distinct; extend the supervised answer rather than
+        # adding ignored padding so the first update must use shared history.
+        suffix = f'測試段落{index + 1}：'
+        while example.length < minimum:
+            before = turns[-1]['content']
+            count = max(1, min(32, (minimum - example.length) // 8))
+            while True:
+                turns[-1]['content'] = before + suffix * count
+                candidate = encode(tokenizer, turns)
+                if candidate.length <= args.max_length:
+                    break
+                if count == 1:
+                    # Fall back to a single neutral token-like character at a tight boundary.
+                    turns[-1]['content'] = before + '。'
+                    candidate = encode(tokenizer, turns)
+                    break
+                count = max(1, count // 2)
+            if candidate.length <= example.length or candidate.length > args.max_length:
+                raise ValueError('Could not construct a LastKV smoke example within --max-length; supply --data')
+            example = candidate
+        if example.length > args.max_length:
+            raise ValueError('Default smoke examples exceed --max-length; supply --data or increase the length')
+    source = Path(scratch) / 'lastkv-seed.json'
+    source.write_text(json.dumps(rows, ensure_ascii=False), encoding='utf-8')
+    return source
 
 
 def smoke(argv):
@@ -33,6 +72,9 @@ def smoke(argv):
     from kai_model import loss_config, mtp_config, ple_config
     from kai_model.architecture_config import add_residual_options
     from .model_flags import add_loop_option, add_loop_layers_option, check_loop_layers, loop_flags
+    from .model_flags import add_lastkv_option, check_lastkv
+    from . import model_preset
+    from .engine.options import LOCAL_MAX_LENGTH
     from .arguments import (add_attention_options, add_model_split, add_parallelism_option,
                             check_attention_options, check_model_split)
     from .progress import add_options as add_log_options
@@ -44,8 +86,13 @@ def smoke(argv):
     add_parallelism_option(p)
     add_attention_options(p)
     p.add_argument('--output', type=Path, required=True, help='new directory on persistent storage')
-    p.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B; or a local snapshot')
+    p.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-0.8B; or a local snapshot')
     p.add_argument('--revision')
+    p.add_argument('--data', type=Path, help='optional existing reviewed SFT split instead of synthetic rows')
+    p.add_argument('--max-length', type=int, default=LOCAL_MAX_LENGTH)
+    p.set_defaults(stage='sft')
+    add_lastkv_option(p)
+    model_preset.add_option(p)
     add_loop_option(p)
     add_loop_layers_option(p)
     add_residual_options(p)
@@ -59,6 +106,9 @@ def smoke(argv):
     ple_config.add_options(p)
     args = p.parse_args(argv)
     check_loop_layers(p, args)
+    if args.max_length < 2:
+        p.error('--max-length must be at least two')
+    check_lastkv(p, args)
     mtp_config.check_args(p, args)
     loss_config.check_args(p, args)
     optimizer_mix.check_args(p, args)
@@ -73,10 +123,19 @@ def smoke(argv):
     if args.output.exists() or args.output.is_symlink():
         p.error('choose a new output directory')
     with TemporaryDirectory(prefix='kai-smoke-') as scratch:
-        data = Path(scratch) / 'seed'
-        prepare_sft.main(['--output', str(data)])
-        return train.main(['--data', str(data), '--output', str(args.output),
+        data = args.data or Path(scratch) / 'seed'
+        if args.data is None:
+            preparation = ['--output', str(data)]
+            if args.lastkv_chunk_size is not None:
+                args.revision = qwen.training_revision(args.model, args.revision)
+                tokenizer = qwen.load_tokenizer(args.model, args.revision)
+                source = _lastkv_smoke_seed(args, scratch, tokenizer)
+                preparation += ['--input', str(source), '--reviewed']
+            prepare_sft.main(preparation)
+        result = train.main(['--data', str(data), '--output', str(args.output),
                            '--model', args.model, '--device', args.device, '--max-steps', '1',
+                           '--max-length', str(args.max_length),
+                           *(['--lastkv-chunk-size', str(args.lastkv_chunk_size)] if args.lastkv_chunk_size is not None else []),
                            *(['--optimizer', args.optimizer] if args.optimizer else []),
                            *(['--optimizer-config', str(args.optimizer_config)] if args.optimizer_config else []),
                            *(['--wsd'] if args.wsd else []),
@@ -106,6 +165,14 @@ def smoke(argv):
                            *(['--nproc', str(args.nproc)] if args.nproc is not None else []),
                            *(['--revision', args.revision] if args.revision else [])],
                           stage='sft', prog='kai smoke')
+        if args.lastkv_chunk_size is not None:
+            import torch
+
+            saved = torch.load(args.output / 'checkpoint.pt', map_location='cpu', mmap=True, weights_only=True)
+            gates = [p for name, p in saved['full'].items() if name.endswith('.kai_lastkv_gate')]
+            if not gates or not any(bool(p.abs().max().item()) for p in gates):
+                raise RuntimeError('Smoke did not update any LastKV blending gate; use data spanning multiple chunks')
+        return result
 
 
 def main(argv=None, *, started=None):
@@ -151,6 +218,8 @@ def main(argv=None, *, started=None):
         from . import plan_training
         from .experiment_report import run_reported
         return run_reported(command, tail, plan_training.main)
+    if command == 'restore-run':
+        return import_module('training.hub_resume').restore_main(tail)
     if command == 'upload-checkpoint':
         from .timebox import retry
         return retry(tail)

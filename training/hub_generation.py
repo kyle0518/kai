@@ -8,6 +8,9 @@ import re
 from .prepare_sft import file_hash
 
 FORMAT = 'kai-hub-generation-v1'
+COMPLETED_FORMAT = 'kai-hub-generation-v2'
+RUN = 'run.json'
+SUMMARY = 'summary.json'
 PRIMARY = 'checkpoint.pt'
 BEST = 'checkpoint.best.pt'
 SIDECAR = 'checkpoint.best.json'
@@ -16,9 +19,10 @@ ABSOLUTE_REVISION = re.compile(r'[0-9a-fA-F]{40}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 
 
-def remote_files(latest):
+def remote_files(latest, *, completed=False):
     folder = PurePosixPath(latest).parent
-    return {PRIMARY: latest, **{name: str(folder / name) for name in (BEST, SIDECAR, MANIFEST)}}
+    names = (BEST, SIDECAR, MANIFEST, RUN, SUMMARY) if completed else (BEST, SIDECAR, MANIFEST)
+    return {PRIMARY: latest, **{name: str(folder / name) for name in names}}
 
 
 def pin(revision, repo):
@@ -93,13 +97,38 @@ def _json_bytes(value):
     return (json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, indent=2) + '\n').encode('utf-8')
 
 
+def completed_metadata(state, run, summary, digest):
+    """Validate the handoff metadata against the actual published checkpoint."""
+    if not isinstance(run, dict) or run.get('signature') != state['signature']:
+        raise ValueError('Completed backup run.json does not match the checkpoint signature')
+    if (not isinstance(summary, dict) or summary.get('format') != 'kai-full-text-v1'
+            or summary.get('training_complete') is not True or summary.get('step') != state['step']
+            or state['step'] <= 0 or summary.get('checkpoint_sha256') != digest
+            or (state.get('extra') or {}).get('phase') != 'publish'):
+        raise ValueError('Completed backup summary does not match a published checkpoint')
+    extra = state.get('extra') or {}
+    attempt_key = 'attempts' if state['signature']['stage'] == 'rl' else 'attempt'
+    attempt = summary.get(attempt_key)
+    if type(attempt) is not int or attempt < state['step'] or extra.get(attempt_key) != attempt:
+        raise ValueError('Completed backup summary progress does not match its published checkpoint')
+    start = summary.get('start_step')
+    if type(start) is not int or not 0 <= start <= state['step']:
+        raise ValueError('Invalid completed backup start step')
+    if start == state['step'] and summary.get('finalize_only') is not True:
+        raise ValueError('Completed backup recorded no successful updates')
+    # Do not upload the full source-data manifest or paths from run.json.
+    # The exact signature is already present in the uploaded checkpoint and
+    # contains everything required for verified stage transfer.
+    return {'signature': run['signature']}, summary
+
+
 def prepare(checkpoint, latest, stage):
     """Select exactly the files referenced by the ordinary checkpoint, never a newer unrelated best."""
     _checkpoint_file(checkpoint)
     primary_identity = _identity(checkpoint)
     state = load_checkpoint(checkpoint, stage)
     reference = best_reference(state)
-    remote = remote_files(latest)
+    remote = remote_files(latest, completed=True)
     sources = {PRIMARY: checkpoint}
     records = {PRIMARY: _record(checkpoint, remote[PRIMARY])}
     if _identity(checkpoint) != primary_identity:
@@ -141,7 +170,22 @@ def prepare(checkpoint, latest, stage):
                 phase=(best.get('extra') or {}).get('phase')))
             sources[SIDECAR] = _json_bytes(metadata)
         records[SIDECAR] = _record(sources[SIDECAR], remote[SIDECAR])
-    manifest = dict(format=FORMAT, stage=stage, step=state['step'],
+    # A successfully completed run can be handed to the next stage without
+    # reloading the original session. Ordinary periodic/pause generations
+    # remain checkpoint-only, and legacy standalone uploads remain readable.
+    run_path, summary_path = checkpoint.with_name(RUN), checkpoint.with_name(SUMMARY)
+    completed = False
+    if (state.get('extra') or {}).get('phase') == 'publish' and run_path.is_file() and summary_path.is_file():
+        for path in (run_path, summary_path):
+            _checkpoint_file(path)
+        run, summary = completed_metadata(
+            state, json.loads(run_path.read_text(encoding='utf-8')),
+            json.loads(summary_path.read_text(encoding='utf-8')), records[PRIMARY]['sha256'])
+        for name, value in ((RUN, run), (SUMMARY, summary)):
+            sources[name] = _json_bytes(value)
+            records[name] = _record(sources[name], remote[name])
+        completed = True
+    manifest = dict(format=COMPLETED_FORMAT if completed else FORMAT, stage=stage, step=state['step'],
                     best_step=reference['step'] if reference else None, files=records)
     sources[MANIFEST] = _json_bytes(manifest)
     return sources, manifest
@@ -152,15 +196,19 @@ def parse_manifest(path, latest, stage):
         value = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError) as error:
         raise ValueError('Unreadable Hub checkpoint generation manifest') from error
-    if not isinstance(value, dict) or value.get('format') != FORMAT or value.get('stage') != stage:
+    if (not isinstance(value, dict) or value.get('format') not in (FORMAT, COMPLETED_FORMAT)
+            or value.get('stage') != stage):
         raise ValueError('Invalid Hub checkpoint generation format or stage')
     step, best = value.get('step'), value.get('best_step')
     if ('best_step' not in value or type(step) is not int or step < 0 or
             (best is not None and (type(best) is not int or not 0 <= best <= step))):
         raise ValueError('Invalid Hub checkpoint generation step')
-    remote = remote_files(latest)
+    completed = value['format'] == COMPLETED_FORMAT
+    remote = remote_files(latest, completed=completed)
     files = value.get('files')
     required = {PRIMARY, BEST, SIDECAR} if best is not None else {PRIMARY}
+    if completed:
+        required |= {RUN, SUMMARY}
     if not isinstance(files, dict) or set(files) != required:
         raise ValueError('Incomplete Hub checkpoint generation files')
     for name, record in files.items():
@@ -185,6 +233,12 @@ def verify_restored(paths, manifest, stage):
     reference = best_reference(state)
     if state['step'] != manifest['step'] or (reference['step'] if reference else None) != manifest['best_step']:
         raise ValueError('Checkpoint does not match its Hub generation manifest')
+    if manifest['format'] == COMPLETED_FORMAT:
+        for name in (RUN, SUMMARY):
+            check_file(paths[name], records[name])
+        completed_metadata(state, json.loads(paths[RUN].read_text(encoding='utf-8')),
+                           json.loads(paths[SUMMARY].read_text(encoding='utf-8')),
+                           records[PRIMARY]['sha256'])
     if reference is not None:
         from .engine.checkpoints import resolve_best_for_resume
 

@@ -122,7 +122,7 @@ def upload(checkpoint, repo, path_in_repo):
     if stage is None:
         raise ValueError('Unknown stage checkpoint backup path')
     sources, manifest = gen.prepare(checkpoint, path_in_repo, stage)
-    paths = gen.remote_files(path_in_repo)
+    paths = gen.remote_files(path_in_repo, completed=True)
     operations = []
     for name, source in sources.items():
         operation = CommitOperationAdd(path_in_repo=paths[name], path_or_fileobj=source)
@@ -131,7 +131,7 @@ def upload(checkpoint, repo, path_in_repo):
                          or operation.upload_info.sha256.hex() != expected['sha256']):
             raise RuntimeError(f'Local checkpoint changed while preparing its Hub backup: {name}')
         operations.append(operation)
-    stale = [paths[name] for name in (gen.BEST, gen.SIDECAR) if name not in sources]
+    stale = [paths[name] for name in (gen.BEST, gen.SIDECAR, gen.RUN, gen.SUMMARY) if name not in sources]
     if stale:
         existing = api.get_paths_info(repo, stale, revision=parent, repo_type='model')
         operations.extend(CommitOperationDelete(path_in_repo=item.path, is_folder=False)

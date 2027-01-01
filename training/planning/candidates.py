@@ -67,6 +67,15 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                 envelope['padded_rows'] = rows[0]
         sharded = mode in ('fsdp2', 'cp-fsdp2')
         if sharded:
+            from .. import host_memory, checkpoint_storage
+            available = budget.get('host_available_bytes')
+            if available is not None:
+                checkpoint_bytes = checkpoint_storage.estimated_bytes(
+                    budget['shapes'], optimizer, methods=budget.get('optimizer_methods'),
+                    muon_masks=budget.get('muon_masks'), parameters=budget['parameters'])
+                if host_memory.required_bytes(budget['parameters'], len(cards), checkpoint_bytes=checkpoint_bytes,
+                                              cpu_offload=cpu_offload) > available:
+                    return
             state = (fsdp_state if fsdp_state_fn is None else fsdp_state_fn)(
                 budget['shapes'], len(cards), optimizer, muon_masks=budget.get('muon_masks'),
                 optimizer_methods=budget.get('optimizer_methods'), muon_compute_dtype=muon_compute_dtype)

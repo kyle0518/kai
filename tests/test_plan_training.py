@@ -1272,24 +1272,33 @@ print('result-marker', flush=True)
 
 @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'requires training dependencies')
 class RealModelPlan(unittest.TestCase):
+    def setUp(self):
+        # These tests substitute hypothetical GPUs; isolate GPU feasibility
+        # from the actual CI host's RAM. Host RAM has its own real-model test.
+        self.enterContext(patch('training.host_memory.available_bytes', return_value=64*GIB))
+
     def test_both_pinned_models_are_constructed_on_meta_offline(self):
         import torch
         from transformers import AutoConfig, Qwen3_5ForCausalLM
 
-        for model, pin in ((qwen.MODEL_ID, qwen.MODEL_REVISION), (qwen.BASE_ID, qwen.BASE_REVISION)):
-            args = SimpleNamespace(model=model, revision=None, max_length=128,
+        for size, expected, low, high, mode in (
+                ('0.8B', 752393024, 6, 8, 'single'), ('2B', 1881825088, 14, 17, 'split')):
+            for suffix in ('', '-Base'):
+                model = f'Qwen/Qwen3.5-{size}{suffix}'
+                pin = qwen.REVISIONS[model]
+                args = SimpleNamespace(model=model, revision=None, max_length=128,
                                    architecture='dense', optimizer='adafactor')
-            with (self.subTest(model=model),
-                  patch.object(AutoConfig, 'from_pretrained', side_effect=AssertionError('network/cache read')),
-                  patch.object(Qwen3_5ForCausalLM, 'from_pretrained', side_effect=AssertionError('weight load'))):
-                revision, budget = plan.model_budget(args, torch)
-                self.assertEqual(revision, pin)
-                self.assertEqual(budget['parameters'], 1881825088)
-                self.assertTrue(14*GIB < sum(budget['single']) < 17*GIB)
-                gpu = [plan.GPU(i, 'Tesla T4', int(14.5*GIB), 16*GIB, False) for i in range(2)]
-                selected = plan.recommend(gpu, budget, goal='fit', optimizer='adafactor', max_length=128,
-                                          batch_size=1, nccl=True)
-                self.assertEqual(selected.mode, 'split')
+                with (self.subTest(model=model),
+                      patch.object(AutoConfig, 'from_pretrained', side_effect=AssertionError('network/cache read')),
+                      patch.object(Qwen3_5ForCausalLM, 'from_pretrained', side_effect=AssertionError('weight load'))):
+                    revision, budget = plan.model_budget(args, torch)
+                    self.assertEqual(revision, pin)
+                    self.assertEqual(budget['parameters'], expected)
+                    self.assertTrue(low*GIB < sum(budget['single']) < high*GIB)
+                    gpu = [plan.GPU(i, 'Tesla T4', int(14.5*GIB), 16*GIB, False) for i in range(2)]
+                    selected = plan.recommend(gpu, budget, goal='fit', optimizer='adafactor', max_length=128,
+                                              batch_size=1, nccl=True)
+                    self.assertEqual(selected.mode, mode)
 
     def dual_t4_plan(self, length, measure, *flags):
         cards = [plan.GPU(i, 'Tesla T4', int(14.46*GIB), int(14.56*GIB), False) for i in range(2)]
@@ -1407,7 +1416,7 @@ class RealModelPlan(unittest.TestCase):
         # The hardware observation used the full, unchunked vocabulary projection.
         def run(length, batch=1, json_output=True, loss=('--loss-backend', 'standard')):
             out = io.StringIO()
-            flags = ['plan', 'cpt', '--data', 'data/cpt', '--goal', 'throughput', *loss,
+            flags = ['plan', 'cpt', '--model', 'Qwen/Qwen3.5-2B', '--data', 'data/cpt', '--goal', 'throughput', *loss,
                      '--optimizer', 'adafactor', '--max-length', str(length), '--batch-size', str(batch), '--no-benchmark']
             with (patch.object(plan, 'detect', return_value=(cards, 2, True, [])),
                   patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0,1'}), redirect_stdout(out)):
@@ -1748,8 +1757,8 @@ class RealModelPlan(unittest.TestCase):
     def test_public_plan_builds_a_real_model_config_for_the_trials(self):
         cards = [plan.GPU(i, 'Tesla T4', int(14.46*GIB), int(14.56*GIB), False) for i in range(2)]
         out = io.StringIO()
-        rates = {('split', False):130, ('split', True):180, ('fsdp2', False):110,
-                 ('cp', False):90, ('cp-fsdp2', False):80}
+        rates = {('single', False):100, ('ddp', False):125, ('split', False):130,
+                 ('split', True):180, ('fsdp2', False):110, ('cp', False):90, ('cp-fsdp2', False):80}
         def simulate(layout, visibility, *, payload):
             self.assertEqual(payload['config']['vocab_size'], 248320)
             self.assertEqual(payload['config']['num_hidden_layers'], 24)
@@ -1759,14 +1768,17 @@ class RealModelPlan(unittest.TestCase):
               patch.object(plan_benchmark, 'worker_command', side_effect=simulate) as worker,
               patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0,1'}),
               redirect_stdout(out), redirect_stderr(io.StringIO())):
-            cli.main(['plan', 'cpt', '--goal', 'throughput', '--max-length', '128', '--json'])
+            # The expected split winner was calibrated against the larger
+            # 2B model. Explicitly select it now that the default is 0.8B.
+            cli.main(['plan', 'cpt', '--model', 'Qwen/Qwen3.5-2B', '--goal', 'throughput',
+                      '--max-length', '128', '--json'])
         doc = json.loads(out.getvalue())
         self.assertGreaterEqual(worker.call_count, 2)
         self.assertEqual(doc['recommendation'], 'split')
         self.assertTrue(doc['mp_pipeline'])
-        self.assertEqual((doc['model'], doc['revision']), (qwen.MODEL_ID, qwen.MODEL_REVISION))
+        self.assertEqual((doc['model'], doc['revision']), ('Qwen/Qwen3.5-2B', qwen.REVISIONS['Qwen/Qwen3.5-2B']))
         argv = shlex.split(doc['recommended_usage'])
-        self.assertEqual(argv[argv.index('--model') + 1], qwen.MODEL_ID)
+        self.assertEqual(argv[argv.index('--model') + 1], 'Qwen/Qwen3.5-2B')
         self.assertNotIn('--revision', argv)
         self.assertEqual(argv[argv.index('--parallelism') + 1], 'mp-pipeline')
         self.assertNotIn('--mp-pipeline', argv)

@@ -62,7 +62,8 @@ def loss_sum(model, batch, pad, device, *, track_components=False, mtp_depth=Non
         right_padded = not packed and prepared.layout == 'right-padded'
         if packed and prepared.layout == 'packed' and getattr(decoder, '_kai_equal_lastkv_rows', False):
             model_inputs['_kai_canonical_packed_rows'] = True
-        if right_padded and weight is None and hasattr(decoder, 'kai_lastkv_chunk_size'):
+        if (right_padded and weight is None and hasattr(decoder, 'kai_lastkv_chunk_size')
+                and getattr(decoder, '_kai_right_padding_causal', False)):
             # The KAI collator only pads on the right and assigns no loss to
             # these positions. Causal mixing cannot affect any earlier token.
             # Keep SDPA on its lower-right bias path without a GPU mask scan.
@@ -317,7 +318,7 @@ def train(args, stack):
     if getattr(args, 'ddp_batched_grad_copy', None) is None:
         args.ddp_batched_grad_copy = (saved or {}).get('ddp_batched_grad_copy', False)
     optimizer_mix.resolve_training(args, saved)
-    if args.stage == 'qat' and not args.init_full:
+    if args.stage == 'qat' and not (args.init_full or args.resume):
         raise ValueError('QAT needs an SFT or RL --init-full')
     if args.stage == 'cpt':
         from . import cpt, cpt_tokens, prepare_stage
@@ -377,7 +378,13 @@ def train(args, stack):
             args._kai_architecture_resolved = True
         else:
             full.resolve_architecture(args, args._kai_depth)
-    parent = full.resolve(args, tokenizer, local_files)
+    # A same-stage checkpoint contains every parameter and its original
+    # parent identity. The predecessor's weights are not needed again.
+    # When explicitly supplied, still verify the actual parent's lineage.
+    parent = (saved.get('parent') if saved is not None and not args.init_full
+              else full.resolve(args, tokenizer, local_files))
+    if args.stage == 'qat' and not parent:
+        raise ValueError('QAT requires a recorded SFT or RL parent')
     settings = args.architecture_config
     if settings.get('block_attnres'):
         if args.stage not in ('cpt', 'sft') or args.device not in ('cpu', 'cuda'):
@@ -505,6 +512,18 @@ def train(args, stack):
         if lead and best_index is None and not args.resume and not (parent and parent.get('ple')):
             print('Building exact PLE bigram/trigram keys from the training split', flush=True)
         args._kai_ple_index = ple_config.resolve(args, train, tokenizer, parent, group, best_index=best_index)
+    # Check shared RAM once, before any rank starts reading FP32 replicas.
+    # All ranks receive the same decision; never race against another rank's
+    # allocations while evaluating a node-wide capacity prerequisite.
+    if sharded:
+        from . import host_memory
+        host_error = None
+        if lead:
+            try:
+                hardware['fsdp_host_memory'] = host_memory.check_training(args, world)
+            except Exception as error:
+                host_error = error
+        _synchronize_rank_error(group, device, host_error)
     torch.manual_seed(args.seed)
     model = create_model(args, dtype, device, hardware)
     # Portable checkpoints hold a full model and optimizer regardless of the
@@ -530,7 +549,7 @@ def train(args, stack):
     from . import mp_pipeline
 
     mp_pipeline.configure(model, args, hardware)
-    if parent:
+    if parent and not args.resume:
         full.initialize(model, args.init_full, parent)
     if best_state is not None:
         # This is a fresh run initialized from weights only. It must not inherit the

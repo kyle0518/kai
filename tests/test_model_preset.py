@@ -32,10 +32,16 @@ def test_cpt_verify_defaults_are_isolated_from_plan_and_targeted_checks(monkeypa
     full, plain, partial, gdn, sft, override = captured
     assert full.kai and full.sweep and full.optimizer == 'mix' and full.repeats == 3
     assert full.max_length == 1024 and full.lastkv_chunk_size == 256 and full.mtp and full.ple
-    assert all(not opt.kai and not opt.sweep for opt in (plain, partial, gdn, sft))
-    assert partial.ple and not partial.mtp
+    # Explicit Dense/custom CPT still use the documented broad execution
+    # sweep; only the automatic model preset is disabled. Targeted GDN and
+    # plain SFT are not broad CPT sweeps.
+    assert all(not opt.kai and opt.sweep for opt in (plain, partial))
+    assert all(not opt.kai and not opt.sweep for opt in (gdn, sft))
+    assert partial.ple and not partial.mtp and plain.architecture == 'dense'
     assert override.sweep and override.optimizer == 'lion'
-    for bad in (['--kai', '--dense'], ['--dense', '--checks', 'ce'], ['--checks', 'ce', 'ce']):
+    verify.main(['--dense', '--checks', 'ce'])
+    assert captured[-1].sweep and not captured[-1].kai and captured[-1].checks == ['ce']
+    for bad in (['--kai', '--dense'], ['--checks', 'ce', 'ce']):
         with pytest.raises(SystemExit):
             verify.main(bad)
 
@@ -78,8 +84,20 @@ def test_kai_real_cpt_resume_and_eval(tmp_path):
     direct = run('direct', 2, '--loop', '--loop-lora', '--s0', '--esc', '--block-attnres', '--gated-residual',
                  '--mtp', '--ple', '--lastkv-chunk-size', '4')
     torch.testing.assert_close(resumed['full'], direct['full'], atol=0, rtol=0)
-    model = evaluate.load_evaluation_model(resumed, torch.device('cpu'))
+    # A portable full checkpoint needs pinned configuration/tokenizer files,
+    # not the original base safetensors (including the MTP branch).
+    for original in (tmp_path / 'tiny').glob('*.safetensors'):
+        original.unlink()
+    model = evaluate.load_evaluation_model(resumed, torch.device('cpu'), attention_backend='sdpa')
     assert model.model.kai_lastkv_chunk_size == 4
+    assert model.lm_head.weight is model.model.embed_tokens.weight
+    for name, weight in model.named_parameters():
+        torch.testing.assert_close(weight, resumed['full'][name], atol=0, rtol=0)
+    ids = torch.arange(1, 11).unsqueeze(0)
+    with torch.no_grad():
+        cached = model.generate(ids, max_new_tokens=2, do_sample=False, use_cache=True, pad_token_id=0)
+        uncached = model.generate(ids, max_new_tokens=2, do_sample=False, use_cache=False, pad_token_id=0)
+    assert torch.equal(cached, uncached)
 
 
 def test_kai_v1_mix_checkpoint_preserves_optimizer_layout_on_resume(tmp_path):

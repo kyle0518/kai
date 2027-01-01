@@ -356,6 +356,11 @@ class Finalist:
         return replace(configured, tf32=settings['tf32'])
 
     def attempt(self, settings, clock, progress, deadline, *, allow_rescue=True):
+        # A near-fit probe only certifies its exact measured recipe. Runtime
+        # tuning uses the shorter throughput specimen, not the capacity witness.
+        if self.layout.original_required_bytes:
+            self.report.setdefault('skipped', []).append(dict(settings, reason='requires a new full capacity witness'))
+            return
         candidate = self.configured(settings)
         if candidate.spare < 0:
             # A communication/FP8/etc. optimization may need a previously
@@ -444,6 +449,10 @@ class Finalist:
                     measured[key] = [reduce(a, b) for a, b in zip(original[key], measured[key], strict=True)]
         else:
             self.report.pop('pooled_steps', None)
+        if original.get('capacity_witness'):
+            from .capacity import merge_memory
+            measured = dict(measured)
+            merge_memory(measured, original)
         original.update(measured, timed_steps=len(measured['step_seconds']))
         if self.layout.mode != 'fsdp2':
             original.pop('fsdp_policy', None)

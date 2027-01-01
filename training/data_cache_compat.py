@@ -1599,6 +1599,45 @@ CHECKPOINT_STORAGE = {
 }
 
 
+# Default-model selection is resolved before loading a recorded checkpoint.
+# Host-RAM preflight and using a recorded parent lineage do not change any
+# optimizer update. LastKV padding changes are inference-only; the non-MTP safety guard alters
+# training only for configurations whose right-padding fast path was unsafe.
+MODEL_RUNTIME_FIXES = {
+    'qwen.py': ('219722b7dd238310b916839e20b039f77df933d9115be3467035dad9d13b6036',
+        '216d8f74668e80a3fb1a5681928e2c5898b777197a270645777637c4fa71b08b'),
+    'train.py': ('7797ec0093c72b0f3f926d615052ae932cd7fbb75825d2727d5065729c511ad8',
+        'e4f5e2e35bdb0258372100876576ea7913852737fddc163cd04fc50fc7baf51c'),
+    'lastkv.py': ('73a68bed4533b04473be079e8972aca212d3eb7ebfde3a01623b650bc40d542a',
+        '13897bf020f48dd63f5db5d470872fc384f5cb89bb7e82a652df94cc431ea431'),
+    'rl.py': ('0f6c319f3008ff5b1f9f04c684a888db1014c9ef29697d2fcf96588ed32e0091',
+        'e2d26d1cd35ee2ab789218d9c3ae29eb8afc1790d631a3b9e99bb8e1dd738284'),
+}
+
+
+def before_model_runtime_fixes(current):
+    sources = current.get('source_sha256', {})
+    used = sources.keys() & MODEL_RUNTIME_FIXES.keys()
+    required = {'qwen.py', 'train.py'}
+    if current.get('stage') == 'rl':
+        required.add('rl.py')
+    if (current.get('architecture') or {}).get('lastkv_chunk_size'):
+        required.add('lastkv.py')
+    if not required <= used or any(sources[name] != MODEL_RUNTIME_FIXES[name][1] for name in used):
+        return None
+    if (current.get('architecture') or {}).get('lastkv_chunk_size') and not current.get('mtp'):
+        from .qwen import REVISIONS
+
+        # Without MTP the previous trainer ignored this mask guard. Preserve
+        # old resumes only when the exact official, zero-dropout SDPA config
+        # proves the new guard would have been true; otherwise use old code.
+        model = current.get('model')
+        if (current.get('float8') or current.get('attention_backend') != 'sdpa'
+                or model not in REVISIONS or current.get('revision') != REVISIONS[model]):
+            return None
+    return _before_source_change(current, MODEL_RUNTIME_FIXES, anchor='qwen.py')
+
+
 # The new fresh-run rates add groups only for config v2. Explicit v1 configs
 # retain the exact previous assignments, rates and optimizer state layout.
 MIX_ADAPTATION_RATES = {
@@ -1633,6 +1672,10 @@ def _pre_cpt_tokens_match(previous, current):
     if not isinstance(previous, dict):
         return False
     sources, old = current.get('source_sha256', {}), previous.get('source_sha256', {})
+    if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
+           for name, pair in MODEL_RUNTIME_FIXES.items()):
+        prior = before_model_runtime_fixes(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
            for name, pair in MIX_ADAPTATION_RATES.items()):
         prior = before_mix_adaptation_rates(current)

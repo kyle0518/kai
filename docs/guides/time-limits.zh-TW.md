@@ -11,7 +11,7 @@ hf auth login
 export HF_CHECKPOINT_REPO=YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO
 ```
 
-啟用私人 Hub 備份後，CPT、SFT、RL 或 QAT 會在每次排程存檔成功、正常完成或限時暫停時，將可續跑的本機 `checkpoint.pt` 以單一原子 commit 發布至 Hub。遠端路徑為 `kai-checkpoints/<stage>/latest/<stage>-checkpoint.pt`，並附上記錄 SHA-256 與檔案大小的 `checkpoint.backup.json`。若 checkpoint 記有最佳模型，同一 commit 也包含相符且已核對的 `checkpoint.best.pt` 與 `checkpoint.best.json`；下一份無最佳模型的備份會移除最新目錄中先前的最佳檔案。收據保存 commit 和檔案路徑，仍可取回舊版。本機檔名不變。可用 `--hf-repo OWNER/PRIVATE_MODEL_REPO` 指定目的地，也可加 `--no-hf-upload` 讓單次訓練略過環境變數所指定的 repo。僅登入不會啟用備份。KAI 在訓練前和上傳前都會確認目的地是已存在的私人模型 repo，且只傳 checkpoint 及其必要旁檔，不傳語料或整個 run 目錄。預設每次排程存檔都上傳；`--hf-upload-every 2` 改為每兩次排程存檔上傳（`--save-every 50` 時即每 100 步），`--hf-upload-every 0` 只在完成或限時暫停時上傳。多卡等 rank 0 完成上傳，不額外複製一份大型存檔。定期上傳失敗會保留本機 checkpoint，提示警告並在下次排程備份重試；若有先前已確認的遠端版本，仍可從該版本續跑。最新成功的定期備份收據是 `backup.periodic.json`，最近一次嘗試為 `backup.periodic-attempt.json`。限時暫停預留時間不會被可選的定期上傳使用。
+啟用私人 Hub 備份後，CPT、SFT、RL 或 QAT 會在每次排程存檔成功、正常完成或限時暫停時，將可續跑的本機 `checkpoint.pt` 以單一原子 commit 發布至 Hub。遠端路徑為 `kai-checkpoints/<stage>/latest/<stage>-checkpoint.pt`，並附上記錄 SHA-256 與檔案大小的 `checkpoint.backup.json`。若 checkpoint 記有最佳模型，同一 commit 也包含相符且已核對的 `checkpoint.best.pt` 與 `checkpoint.best.json`；下一份無最佳模型的備份會移除最新目錄中先前的最佳檔案。收據保存 commit 和檔案路徑，仍可取回舊版。本機檔名不變。可用 `--hf-repo OWNER/PRIVATE_MODEL_REPO` 指定目的地，也可加 `--no-hf-upload` 讓單次訓練略過環境變數所指定的 repo。僅登入不會啟用備份。KAI 在訓練前和上傳前都會確認目的地是已存在的私人模型 repo，且只傳 checkpoint 及其必要旁檔，不傳語料或整個 run 目錄。正常完成時同一個 commit 也會發布已核對的訓練 signature（精簡版 `run.json`）與 `summary.json`，原始工作階段消失後仍可接續下一階段。預設每次排程存檔都上傳；`--hf-upload-every 2` 改為每兩次排程存檔上傳（`--save-every 50` 時即每 100 步），`--hf-upload-every 0` 只在完成或限時暫停時上傳。多卡等 rank 0 完成上傳，不額外複製一份大型存檔。定期上傳失敗會保留本機 checkpoint，提示警告並在下次排程備份重試；若有先前已確認的遠端版本，仍可從該版本續跑。最新成功的定期備份收據是 `backup.periodic.json`，最近一次嘗試為 `backup.periodic-attempt.json`。限時暫停預留時間不會被可選的定期上傳使用。
 
 ## 限定單次訓練時間
 
@@ -48,6 +48,21 @@ hf auth login
   --data data/cpt --output runs/cpt-02 --epochs 2 --max-steps 200
 ```
 
-`--resume` 的 repo 預設也是這次的備份目的地，不需重填 `--hf-repo`。它會先鎖定該 repo 的最新 commit，再從同一 commit 下載該階段的整組備份、核對 SHA-256 後讀出底模、架構、優化器與目前步數。`--max-steps` 是累計上限；原本的階段有父模型時，仍要提供相同的 `--init-full`。請選擇相容的裝置與 DDP／FSDP2 設定，並重填未記錄的自訂參數；設定不同時，KAI 會拒絕精確續訓。若本次有時限，再傳 `--time-limit`。不想更新 HF 可加 `--no-hf-upload`。
+`--resume` 的 repo 預設也是這次的備份目的地，不需重填 `--hf-repo`。它會先鎖定該 repo 的最新 commit，再從同一 commit 下載該階段的整組備份、核對 SHA-256 後讀出底模、架構、優化器與目前步數。`--max-steps` 是累計上限；同階段續訓時，checkpoint 已包含原父模型的 lineage，不必再載入原父模型權重；如果明確指定 `--init-full`，仍須符合原記錄。省略時會還原已記錄的明確 CUDA 混合精度與 TF32 設定。請選擇相容的裝置與 DDP／FSDP2 設定，並重填未記錄的自訂參數；設定不同時，KAI 會拒絕精確續訓。若本次有時限，再傳 `--time-limit`。不想更新 HF 可加 `--no-hf-upload`。
 
-要手動取回更早的備份，依收據的 `remote.repo`、`remote.revision`、`remote.files` 中每個路徑與 `remote.manifest` 執行 `hf download OWNER/REPO CHECKPOINT_PATH [BEST_PATH SIDECAR_PATH] MANIFEST_PATH --revision COMMIT --local-dir restored`；請以紀錄中的路徑取代預留文字，只有未包含最佳模型時才省略該兩個參數。保留同目錄的所有檔案，再以 `--resume LOCAL_CHECKPOINT` 指向普通 checkpoint。手動下載不經 KAI 的 Hub 世代驗證。舊版沒有 manifest 的備份若不需要驗證引擎的最佳模型狀態，仍可依檔案大小核對後續跑；若記有最佳模型，必須從原本本機 checkpoint 和相符最佳檔案重新備份，KAI 不會拿其他世代的最佳檔案替代。請使用產生該 checkpoint 的程式版本。新版入口不會自動搜尋舊備份目錄。只使用信任的私人 repo；不會上傳語料或 Git 程式碼。
+## 還原已完成的階段以銜接下一階段
+
+若原工作階段消失，將已完成的私人備份還原成新的本機 run 目錄：
+
+```bash
+mkdir -p runs
+./kai restore-run --repo YOUR_ACCOUNT/YOUR_PRIVATE_MODEL_REPO --stage cpt --output runs/cpt-restored
+
+./kai train sft --data data/sft --init-full runs/cpt-restored --output runs/sft-01
+```
+
+加上 `--revision COMMIT` 即可指定收據中已完成的確切版本。還原會核對 manifest、必要 metadata 與 checkpoint 校驗碼，再整體發布新目錄。定期 checkpoint 或限時暫停不等於完成階段；舊版僅有 checkpoint 的備份仍可續訓，但沒有原 metadata 無法還原成經驗證的完成 run。請預留下載快取與還原檔案的磁碟空間。
+
+FSDP2 除顯存外，還需要足夠的主機 RAM：CUDA 分片前每個 rank 先載入完整 FP32 文字模型，儲存可移植 checkpoint 的匯集過程也需 host RAM。Plan 會排除估計不足的配置，Train 在各 rank 開始載入權重前會再檢查。
+
+要手動取回更早的備份，依收據的 `remote.repo`、`remote.revision`、`remote.files` 中每個路徑與 `remote.manifest` 執行 `hf download OWNER/REPO CHECKPOINT_PATH [BEST_PATH SIDECAR_PATH] [RUN_PATH SUMMARY_PATH] MANIFEST_PATH --revision COMMIT --local-dir restored`；請以紀錄中的路徑取代預留文字，只有未包含最佳模型時才省略該兩個參數。保留同目錄的所有檔案，再以 `--resume LOCAL_CHECKPOINT` 指向普通 checkpoint。手動下載不經 KAI 的 Hub 世代驗證。舊版沒有 manifest 的備份若不需要驗證引擎的最佳模型狀態，仍可依檔案大小核對後續跑；若記有最佳模型，必須從原本本機 checkpoint 和相符最佳檔案重新備份，KAI 不會拿其他世代的最佳檔案替代。請使用產生該 checkpoint 的程式版本。新版入口不會自動搜尋舊備份目錄。只使用信任的私人 repo；不會上傳語料或 Git 程式碼。

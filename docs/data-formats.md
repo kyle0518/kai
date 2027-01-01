@@ -40,7 +40,7 @@ KAI compares paragraph fingerprints after NFKC normalization, case folding and r
 
 `prepare cpt` groups explicit volume suffixes such as `書名. 上`, `書名. 下`, and `書名. 2`. It also groups detected pairs with at least 50% shorter-document coverage or a continuous match of 1,500 normalized characters. The split check recomputes cross-split matches. Assign the same `family_id` to related works with different titles or rewritten content that these rules may miss.
 
-This example pins prior validation rows and keeps old training documents and detected related versions out of validation. Omit `--keep-validation` on the first split.
+This example pins prior validation rows and keeps old training documents and detected related versions out of validation. New CPT manifests retain hashed family, document and volume-series aliases, including historical training families omitted from later inputs. A legacy reference without lineage can still be read; if its original training rows are absent, the existing validation rows are preserved but its validation cannot safely be enlarged. Rebuild that reference from its original inputs before enlarging the holdout. Omit `--keep-validation` on the first split.
 
 ```bash
 ./kai clean --input data/zh-tw/raw --containment-mode auto \

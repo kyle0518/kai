@@ -86,7 +86,7 @@ def doctor(argv):
     add_loop_option(p, help='also probe the Loop gate and its configured schedule')
     add_loop_layers_option(p, allow_lora=False)
     p.add_argument('--model', default=qwen.MODEL_ID,
-                   help='model whose native GDN shape to probe (default: pinned Qwen3.5-2B)')
+                   help='model whose native GDN shape to probe (default: pinned Qwen3.5-0.8B)')
     p.add_argument('--revision', help='Hub revision for --model; built-in Qwen pins are automatic')
     args = p.parse_args(argv)
     check_loop_layers(p, args)

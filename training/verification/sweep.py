@@ -197,6 +197,21 @@ def retry_command(exp, options, *, trial_name=None):
                '--device', args.device, '--optimizer', args.optimizer,
                '--max-length', str(args.max_length),
                '--mixed-precision', 'bf16' if '--focus float8' in options else exp.precision]
+    if getattr(args, 'optimizer_config', None) is not None:
+        command.extend(('--optimizer-config', str(args.optimizer_config)))
+    if getattr(args, 'gdn_kernels', 'auto') != 'auto':
+        command.extend(('--gdn-kernels', args.gdn_kernels))
+    if getattr(args, 'gdn_probe_seconds', None) is not None:
+        command.extend(('--gdn-probe-seconds', str(args.gdn_probe_seconds)))
+    if getattr(args, 'gdn_compile_workers', None) is not None:
+        command.extend(('--gdn-compile-workers', str(args.gdn_compile_workers)))
+    if '--focus' not in options:
+        # Sweep has an automatic layout-specific batch size, and synthetic
+        # token-budget packing is not relevant to a dedicated parallel arm.
+        if getattr(args, 'chunk_size', None) is not None:
+            command.extend(('--chunk-size', str(args.chunk_size)))
+        if args.data and getattr(args, 'token_budget', None) is not None:
+            command.extend(('--token-budget', str(args.token_budget)))
     if '--focus compile' in options:
         command.extend(('--examples', str(len(exp.rows)), '--repeats', str(args.repeats),
                         '--warmup-updates', str(getattr(args, 'warmup_updates', 1))))

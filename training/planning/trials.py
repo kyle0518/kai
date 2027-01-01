@@ -5,7 +5,7 @@ import os
 from time import perf_counter
 
 from .. import plan_eta, plan_search
-from . import batch_search, workload as trial_workload
+from . import batch_search, capacity, workload as trial_workload
 from .batching import batching_lengths
 from .budget import TrialBudget, STARTUP_IDLE_SECONDS
 from .hardware import selected_visibility
@@ -268,11 +268,66 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                 pending.appendleft(layout)
                 continue
             if layout.probe_only and timing['status'] == 'passed':
-                estimated = layout
-                layout = layout.confirm_memory_probe(timing)
-                recipes[id(layout)] = recipes[id(estimated)]
-                timing['memory_probe_measured'] = True
-                timing['original_required_bytes'] = list(layout.original_required_bytes)
+                witness = capacity.workload(options, layout, prepared, train_accumulation)
+                if witness is None:
+                    timing.update(status='insufficient_vram', error='No single legal workload covers the token-batching capacity envelope; retaining the conservative VRAM estimate.')
+                    timing['capacity_witness'] = dict(status='unverified', reason=timing['error'])
+                elif capacity.covers(spec, witness, payload):
+                    timing['capacity_witness'] = dict(status='passed', scope='representative update covers full capacity envelope',
+                                                       examples=witness['examples'], microbatches=witness['microbatches'])
+                elif not clock.can_start(clock.deadline, estimate=clock.typical):
+                    timing.update(status='insufficient_vram', error='Trial budget reached before the full capacity witness.')
+                    clock.skipped += 1
+                    timing['capacity_witness'] = dict(status='unverified', reason=timing['error'])
+                else:
+                    show_result()
+                    view = None  # The next worker has its own, newer dashboard entry.
+                    # Throughput ranking stays matched. Only the safety gate sees
+                    # this intentionally worst-case full optimizer update.
+                    capacity_payload = dict(payload, workload=witness, microbatches=train_accumulation,
+                                            startup_peak=True, samples=1, end_by=clock.worker_deadline(),
+                                            measurement_timeout=(getattr(args, 'benchmark_timeout', None)
+                                                or plan_benchmark.TIMEOUT * max(1., train_accumulation / plan_benchmark.MICROBATCHES)))
+                    capacity_payload.pop('benchmark_cache', None)
+                    if reuse_snapshot and capacity_payload.get('snapshot_path'):
+                        capacity_payload['reuse_snapshot'] = True
+                    if capacity_payload.get('mtp_depth'):
+                        capacity_payload['mtp_min_depth'] = capacity_payload['mtp_depth']
+                    # Do not witness a different automatically selected backend.
+                    for kind, info in (timing.get('varlen') or {}).items():
+                        capacity_payload['varlen_' + kind] = info['backend']
+                    cstart = perf_counter()
+                    cview = worker_view(clock, progress, name, 'capacity witness', queued=lambda: len(pending),
+                                        started=cstart, payload=capacity_payload)
+                    if cview is not None:
+                        cview.show('Checking full training capacity envelope')
+                    measured = plan_benchmark.worker_command(layout, visible, payload=capacity_payload,
+                        **({'show_progress': cview.show} if cview is not None else {}))
+                    if measured['status'] == 'passed' and (not enough_memory(layout, measured)
+                            or measured.get('gdn_dispatch') != timing.get('gdn_dispatch')
+                            or {k: v.get('backend') for k, v in (measured.get('varlen') or {}).items()} !=
+                               {k: v.get('backend') for k, v in (timing.get('varlen') or {}).items()}
+                            or offload_enabled(layout.activation_checkpointing) and not (
+                                measured.get('activation_offload_exercised') and measured.get('offloaded_bytes')
+                                and measured.get('activation_offload_timed', {}).get('moved_bytes'))):
+                        measured.update(status='insufficient_vram', error='Full capacity witness lacks VRAM headroom or matching execution evidence.')
+                    clock.record(cstart, measured, phase='capacity witness')
+                    if cview is not None:
+                        cview.finish('Capacity witness: ' + measured['status'], status='OK' if measured['status'] == 'passed' else 'WARN')
+                    timing['capacity_witness'] = dict(measured, scope='full conservative optimizer update',
+                                                     examples=witness['examples'], microbatches=witness['microbatches'])
+                    if measured['status'] != 'passed':
+                        timing.update(status=measured['status'], error=measured.get('error', 'Full capacity witness did not pass.'))
+                    else:
+                        capacity.merge_memory(timing, measured)
+                        if not enough_memory(layout, timing):
+                            timing.update(status='insufficient_vram', error='Combined timing and capacity peaks exceed verified headroom.')
+                if timing['status'] == 'passed':
+                    estimated = layout
+                    layout = layout.confirm_memory_probe(timing)
+                    recipes[id(layout)] = recipes[id(estimated)]
+                    timing['memory_probe_measured'] = True
+                    timing['original_required_bytes'] = list(layout.original_required_bytes)
             profiles.append(layout)
             if not override and goal == 'throughput' and spec['packing'] == 'bfd':
                 native = [key for key in ('varlen_attention', 'varlen_gdn')

@@ -129,6 +129,21 @@ def eligible_optimizers(args, torch, cards, nccl, result):
 def compatible_model(args, metadata, cards, result):
     if result.get('float8') and metadata.get('float8'):
         result['float8'].update(metadata['float8'])
+    if args.parallelism in ('fsdp2', 'cp-fsdp2') and metadata.get('host_available_bytes') is not None:
+        from .. import host_memory, checkpoint_storage
+        world = args.nproc or 2
+        budgets = metadata.get('by_optimizer') or {args.optimizer: metadata}
+        checkpoint_bytes = min(checkpoint_storage.estimated_bytes(
+            budget.get('shapes', ()), kind, methods=budget.get('optimizer_methods'),
+            muon_masks=budget.get('muon_masks'), parameters=budget['parameters'])
+            for kind, budget in budgets.items())
+        info = host_memory.report(metadata['parameters'], world, available=metadata['host_available_bytes'],
+                                  checkpoint_bytes=checkpoint_bytes,
+                                  cpu_offload=getattr(args, 'fsdp_cpu_offload', False))
+        result['fsdp_host_memory'] = info
+        if info['status'] == 'insufficient':
+            result['reason'] = host_memory.describe(info) + '. Use fewer ranks/a smaller model or a host with more RAM.'
+            return False
     if args.parallelism in CONTEXT_MODES:
         from kai_model.context_parallel import validate_config
         # A smaller world can be valid even if the largest one is not.

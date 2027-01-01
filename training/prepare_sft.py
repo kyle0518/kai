@@ -414,14 +414,13 @@ def raw_size(item):
 
 
 def _prompt_checks(reserved, turns):
-    # Compare the same opening across raw chat and Studio wrappers. Still scan
-    # the full JSON for copied benchmark material in the card or setting.
-    users = [t['content'] for t in turns if t['role'] == 'user']
-    opening = opening_text(users[0])
-    prompts = [key(text) for text in users]
-    if opening != users[0]:
-        prompts.insert(0, key(opening))
-    return prompts[0], reserved.overlaps(prompts)
+    # Family identity remains the first user opening. The entire model-visible
+    # conversation is training input/target, including system role cards,
+    # historical replies and the final supervised answer. Scan all of it.
+    first = next(t['content'] for t in turns if t['role'] == 'user')
+    opening = key(opening_text(first))
+    visible = [opening, *(key(t['content']) for t in turns)]
+    return opening, reserved.overlaps(visible)
 
 
 def screen_dialogue(reserved, item):
@@ -676,7 +675,8 @@ def main(argv=None):
     p.add_argument('--reviewed', action='store_true', help='--input rows were reviewed for safety and quality')
     p.add_argument('--sample-size', type=int, help='sample this many raw rows per file before filtering')
     p.add_argument('--max-length', type=int, help='optional Qwen prompt + target token filter')
-    p.add_argument('--tokenizer', default='Qwen/Qwen3.5-2B', help='local path or pinned official tokenizer')
+    from .qwen import MODEL_ID
+    p.add_argument('--tokenizer', default=MODEL_ID, help='local path or pinned official tokenizer')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--validation-fraction', type=float, default=.1, help='fraction of independent families')
     prep_workers.job_count(p)

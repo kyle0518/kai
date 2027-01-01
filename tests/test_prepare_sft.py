@@ -100,6 +100,25 @@ class PrepareTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'independent families'):
             prep.split(rows[:1], 42, .1)
 
+    def test_held_out_prompt_in_system_or_assistant_is_never_training_data(self):
+        reserved = next(cases())[0]['turns'][0]
+        system = dict(messages=[dict(role='system', content='角色卡：' + reserved),
+                                dict(role='user', content='請回答卡片上的題目'),
+                                dict(role='assistant', content='答案是六十五。')], family_id='copied')
+        history = dict(messages=[dict(role='user', content='我們來練習找錢。'),
+                                 dict(role='assistant', content='試著回答：' + reserved),
+                                 dict(role='user', content='我算好了。'),
+                                 dict(role='assistant', content='你的答案正確。')])
+        rows, meta = prep.collect([self.source([system, history, pair('一般問題', family_id='copied'),
+                                                pair('如何讀書'), pair('如何搭車')])], None, 42)
+        self.assertEqual(meta['counts']['held_out'], 2)
+        self.assertEqual(meta['counts']['held_out_family'], 1)
+        self.assertEqual(len(rows), 2)
+        turns = prep.messages(system)
+        contaminated = dict(id=prep.digest(turns), family_id='x', source=0, row=1, messages=turns)
+        with self.assertRaisesRegex(ValueError, 'held-out'):
+            prep.verify_dialogue(prep.Holdout(), json.dumps(contaminated))
+
     def test_external_review_and_provenance(self):
         path = self.source([pair('甲'), pair('乙'), pair('丙')])
         with path.open('a', encoding='utf-8') as stream:

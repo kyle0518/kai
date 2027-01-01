@@ -3,16 +3,16 @@ import os
 from pathlib import Path
 import re
 
-MODEL_ID = 'Qwen/Qwen3.5-2B'
-MODEL_REVISION = '15852e8c16360a2fea060d615a32b45270f8a8fc'
-BASE_ID = 'Qwen/Qwen3.5-2B-Base'
-BASE_REVISION = 'b1485b2fa6dfa1287294f269f5fb618e03d52d7c'
+MODEL_ID = 'Qwen/Qwen3.5-0.8B'
+MODEL_REVISION = '2fc06364715b967f1860aea9cf38778875588b17'
+BASE_ID = 'Qwen/Qwen3.5-0.8B-Base'
+BASE_REVISION = 'dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68'
 
 
 # Official training snapshots. Resolve only explicit overrides through the Hub.
 REVISIONS = {
-    'Qwen/Qwen3.5-0.8B': '2fc06364715b967f1860aea9cf38778875588b17',
-    'Qwen/Qwen3.5-0.8B-Base': 'dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68',
+    'Qwen/Qwen3.5-2B': '15852e8c16360a2fea060d615a32b45270f8a8fc',
+    'Qwen/Qwen3.5-2B-Base': 'b1485b2fa6dfa1287294f269f5fb618e03d52d7c',
     'Qwen/Qwen3.5-122B-A10B': 'dc4d348443bc740c68e2d77492492c11606384d5',
     'Qwen/Qwen3.5-27B': '81a287ca484a5e71148f5beb7f367bb5286d70f9',
     'Qwen/Qwen3.5-35B-A3B': '2508b2437e382c605eb0fc52b83f5545960f6b4a',

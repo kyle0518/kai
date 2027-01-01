@@ -45,7 +45,7 @@ KAI 以[官方 Qwen3.5](https://huggingface.co/collections/Qwen/qwen35) 的文�
 
 LastKV 是 `--kai` 整套架構的一部分。CPT 與 SFT 的 Plan、Verify 和 Train 預設以每塊 256 個解碼器輸入 token 運行這套架構。可用 `--lastkv-chunk-size N` 覆寫大小或單獨研究 LastKV。若未指定架構旗標則維持 Dense。新訓練、續訓和 CPT 轉 SFT 都要沿用相同的區塊大小。
 
-KAI 採用 [LastKV 作者的 reusekv 方法](https://zefancai.com/en/blog/lastkv/)。目前區塊照常做各層的因果注意力。上一個完整區塊會混合本層與最後一層的 KV，每層每個 KV 頭有一個可訓練閘門，兩者初始各占一半。更早的區塊只讀最後一層已套用 RoPE 的 K 和對應的 V。Gated DeltaNet 的卷積尾端和遞迴狀態依執行順序分開保存，梯度會穿過區塊邊界。不同樣本的歷史彼此隔離。打包資料會分段執行，請勿強制使用原生 VarLen 核心。
+KAI 採用 [LastKV 作者的 reusekv 方法](https://zefancai.com/en/blog/lastkv/)。目前區塊照常做各層的因果注意力。上一個完整區塊會混合本層與最後一層的 KV，每層每個 KV 頭有一個可訓練閘門，兩者初始各占一半。更早的區塊只讀最後一層已套用 RoPE 的 K 和對應的 V。Gated DeltaNet 的卷積尾端和遞迴狀態依執行順序分開保存，梯度會穿過區塊邊界。不同樣本的歷史彼此隔離。打包資料會分段執行，請勿強制使用原生 VarLen 核心。評估及生成時，每列獨立排除遮罩標記的 padding token（包含左側 padding），避免污染 LastKV／GDN 狀態。可用 `./kai smoke --kai --optimizer mix`（Notebook 使用 `%kai smoke --kai --optimizer mix`）執行完整架構的一次優化器更新並跨越真實 LastKV 區塊邊界；只有 LastKV 閘門確實更新才算通過，但不代表模型品質已獲驗證。
 
 以單卡、每層 KV 大小相同、剛好填滿區塊為例，令 F 為 Full Attention 的執行次數、T 為總長度、C 為區塊大小。推論快取從 `F × T` 降至 `T + (F − 1) × C` 份 KV。正在填的區塊另有各層的局部 KV。此式不含 GDN、權重、跨卡副本和訓練反向傳播所需的中間張量。長上下文仍需讀取所有歷史位置。
 

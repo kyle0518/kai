@@ -205,6 +205,64 @@ class PrepareStageTests(unittest.TestCase):
             stage.prepare('cpt', self.root / 'impossible', [self.source], keep=held, validation_families=4,
                           previous_train=first / 'train.jsonl')
 
+    def test_prior_training_volume_alias_survives_absent_books_and_next_generation(self):
+        seed = stage.SEEDS['cpt']
+        old_book = dict(doc_id='霧海 第1冊', text=seed[0]['text'] * 3)
+        pinned = dict(doc_id='雨夜短篇', text=seed[1]['text'])
+        new_book = dict(doc_id='霧海 第2冊', text=seed[2]['text'] * 3)
+        independent = dict(doc_id='另一長篇', text=seed[3]['text'] * 5)
+        first = self.root / 'old'
+        self.write([old_book, pinned])
+        stage.prepare('cpt', first, [self.source], budget=stage.tokens(pinned['text']))
+        kept = stage.previous_validation(first, 'cpt')
+        self.assertEqual(set(kept), {stage.identity('cpt', pinned)})
+        self.write([pinned, new_book, independent])
+        with self.assertRaisesRegex(ValueError, 'Cannot fit'):
+            stage.prepare('cpt', self.output, [self.source], keep=kept, validation_families=2,
+                          budget=stage.tokens(pinned['text']) + stage.tokens(new_book['text']),
+                          previous_train=first / 'train.jsonl')
+        stage.prepare('cpt', self.output, [self.source], keep=kept, validation_families=2,
+                      budget=1000, previous_train=first / 'train.jsonl')
+        retained = stage.previous_validation(self.output, 'cpt')
+        self.assertEqual(set(retained), {stage.identity('cpt', a) for a in (pinned, independent)})
+        self.assertIn(stage.audit.digest(['volume_series', '霧海']),
+                      stage.verify(self.output, 'cpt')['historical_train_aliases'])
+        # Remove the entire series in an intermediate release, not just one volume.
+        middle = self.root / 'middle'
+        other = dict(doc_id='新書', text=seed[5]['text'] * 5)
+        self.write([pinned, independent, other])
+        stage.prepare('cpt', middle, [self.source], keep=retained, validation_families=2,
+                      budget=2000, previous_train=self.output / 'train.jsonl')
+        self.assertIn(stage.audit.digest(['volume_series', '霧海']),
+                      stage.verify(middle, 'cpt')['historical_train_aliases'])
+        later = self.root / 'later'
+        volume3 = dict(doc_id='霧海 第3冊', text=seed[4]['text'] * 3)
+        independent2 = dict(doc_id='不同題材', text=seed[0]['text'] + seed[4]['text'] + '故事於此結束。')
+        # Use fresh, unrelated prose; no shared paragraphs with earlier volumes.
+        self.write([pinned, independent, volume3, other, independent2])
+        stage.prepare('cpt', later, [self.source], keep=retained, validation_families=3,
+                      budget=2000, previous_train=middle / 'train.jsonl')
+        self.assertNotIn(stage.identity('cpt', volume3), stage.previous_validation(later, 'cpt'))
+
+    def test_legacy_prior_missing_book_cannot_enlarge_validation(self):
+        first = self.root / 'legacy'
+        rows = stage.SEEDS['cpt'][:3]
+        self.write(rows)
+        stage.prepare('cpt', first, [self.source], fraction=1/3)
+        kept = stage.previous_validation(first, 'cpt')
+        manifest = stage.verify(first, 'cpt')
+        for key in ('family_lineage', 'historical_train_aliases', 'legacy_prior_lineage_incomplete'):
+            manifest.pop(key)
+        (first / 'manifest.json').write_text(json.dumps(manifest))
+        still = [r for r in rows if stage.identity('cpt', r) in kept]
+        self.write(still + stage.SEEDS['cpt'][3:])
+        with self.assertRaisesRegex(ValueError, 'Legacy CPT reference lacks family lineage'):
+            stage.prepare('cpt', self.output, [self.source], keep=kept, validation_families=2,
+                          previous_train=first / 'train.jsonl')
+        stage.prepare('cpt', self.output, [self.source], keep=kept, previous_train=first / 'train.jsonl')
+        self.assertEqual(set(stage.previous_validation(self.output, 'cpt')), set(kept))
+        self.assertTrue(stage.verify(self.output, 'cpt')['legacy_prior_lineage_incomplete'])
+
     def test_budget_holds_out_whole_books_up_to_the_trainer_limit(self):
         seeds = [row['text'] for row in stage.SEEDS['cpt']]
         self.write([dict(doc_id=f'doc{i}', text=t) for i, t in enumerate(seeds)])

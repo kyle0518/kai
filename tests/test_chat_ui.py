@@ -303,7 +303,7 @@ main(['chat', '--help'])
             session = chat.load_chat("input", "cpu", system_prompt="persona", seed=9)
         resolve.assert_called_once_with("input")
         device.assert_called_once_with("cpu")
-        load.assert_called_once_with(state, torch.device("cpu"))
+        load.assert_called_once_with(state, torch.device("cpu"), dtype="auto", attention_backend="sdpa")
         load_tokenizer.assert_called_once_with("tiny", None)
         self.assertIs(session.model, model)
         self.assertEqual(session.step, 3)
@@ -389,6 +389,22 @@ class ChatIntegrationTests(unittest.TestCase):
         self.assertIn(result.stop, ("eos", "limit"))
         self.assertEqual(session.step, 7)
         self.assertEqual(sha256(self.checkpoint.read_bytes()).hexdigest(), before)
+
+    def test_checkpoint_only_chat_needs_no_original_weights(self):
+        import shutil
+        from training import evaluate
+
+        snapshot = self.root / 'metadata-only'
+        shutil.copytree(self.snapshot, snapshot, ignore=shutil.ignore_patterns('*.safetensors'))
+        state = evaluate.load_checkpoint(self.checkpoint)
+        state['signature']['model'] = str(snapshot)
+        path = self.root / 'metadata-only.pt'
+        self.torch.save(state, path)
+        with patch('training.qwen.load_model', side_effect=AssertionError('base weights must not be loaded')):
+            session = chat.load_chat(path, 'cpu', seed=1)
+        self.assertIs(session.model.lm_head.weight, session.model.model.embed_tokens.weight)
+        result = session.generate('hello', [], max_new_tokens=2, temperature=0)
+        self.assertGreaterEqual(result.generated_tokens, 1)
 
 
 if __name__ == "__main__":

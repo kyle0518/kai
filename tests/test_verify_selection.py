@@ -24,6 +24,22 @@ class TrialSelectionTests(unittest.TestCase):
         self.assertIn('fused-deferred', output.getvalue())
         self.assertIn('fused-1', output.getvalue())
 
+    def test_deferred_retry_round_trips_custom_optimizer_and_kernel_settings(self):
+        from pathlib import Path
+        from shlex import split
+        from training.verification import sweep
+        config = Path(__file__).resolve().parents[1] / 'training' / 'optimizer_mix.json'
+        args = self.parse('--optimizer', 'mix', '--optimizer-config', str(config), '--gdn-kernels', 'off',
+                          '--gdn-probe-seconds', '200', '--gdn-compile-workers', '2', '--chunk-size', '128',
+                          '--checks', 'parallel')
+        exp = NS(args=args, precision='off', revision=None)
+        retry = split(sweep.retry_command(exp, '--checks parallel --parallelism fsdp2'))
+        parsed = options.parse(retry[2:], started=0, description='')[1]
+        self.assertEqual(parsed.optimizer_mix, args.optimizer_mix)
+        self.assertEqual(parsed.optimizer_config, config)
+        self.assertEqual((parsed.gdn_kernels, parsed.gdn_probe_seconds, parsed.gdn_compile_workers, parsed.chunk_size),
+                         ('off', 200, 2, 128))
+
     def test_checks_constrain_scope_and_dependencies_are_transitive(self):
         args = self.parse('--trials', 'native-varlen', 'offload-no-recompute', 'compile-block')
         selected = args._trial_selection

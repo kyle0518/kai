@@ -78,6 +78,10 @@ def build_parser():
                         help="checkpoint.pt, checkpoint.best.pt, or a run directory")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto",
                         help="inference device; auto uses CUDA when available (default: auto)")
+    parser.add_argument("--dtype", choices=("auto", "fp32", "fp16", "bf16"), default="auto",
+                        help="inference weight storage; auto uses native BF16 or FP16 on CUDA, FP32 on CPU")
+    parser.add_argument("--attention-backend", choices=("sdpa", "eager"), default="sdpa",
+                        help="inference attention backend (default: sdpa)")
     parser.add_argument("--host", default="127.0.0.1",
                         help="interface bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=_port, default=7860,
@@ -135,11 +139,48 @@ def _history_messages(history):
     return messages
 
 
+def generation_memory_bytes(model, prompt_tokens, total_tokens):
+    """Estimate cache plus eager prefill score storage, excluding weights already loaded."""
+    cfg = model.config
+    decoder = model.model
+    visits = getattr(decoder, 'schedule', tuple(range(len(cfg.layer_types))))
+    full = sum(cfg.layer_types[i] == 'full_attention' for i in visits)
+    delta = len(visits) - full
+    element = decoder.embed_tokens.weight.element_size()
+    chunk = getattr(decoder, 'kai_lastkv_chunk_size', None)
+    if chunk and total_tokens >= chunk:
+        positions = total_tokens + (full - 1) * (chunk + total_tokens % chunk)
+    else:
+        positions = total_tokens * full
+    kv = positions * cfg.num_key_value_heads * cfg.head_dim * element * 2
+    recurrent = delta * cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim * 4
+    tail = delta * (cfg.linear_conv_kernel_dim - 1) * (
+        2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim + cfg.linear_num_value_heads * cfg.linear_value_head_dim) * element
+    scores = 0
+    if cfg._attn_implementation == 'eager':
+        width = min(prompt_tokens, chunk) if chunk else prompt_tokens
+        scores = cfg.num_attention_heads * width * prompt_tokens * 4
+    return kv + recurrent + tail + scores
+
+
+def _check_generation_memory(model, device, prompt_tokens, total_tokens):
+    import torch
+
+    if device.type != 'cuda':
+        return
+    need = generation_memory_bytes(model, prompt_tokens, total_tokens)
+    free = torch.cuda.mem_get_info(device)[0]
+    free += max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+    if need >= free:
+        raise ValueError(f'Estimated generation cache/workspace {need / 2**30:.2f} GiB exceeds the available '
+                         f'{free / 2**30:.2f} GiB. Shorten history or the token limit, choose SDPA or lower --dtype.')
+
+
 class CheckpointChat:
     """Serial generation boundary shared by the CLI, UI and CPU tests."""
 
     def __init__(self, model, tokenizer, *, device, system_prompt=None, seed=42,
-                 checkpoint=None, step=None, model_id=None):
+                 checkpoint=None, step=None, model_id=None, trained_context=None):
         self.model = model
         self.tokenizer = tokenizer
         self.device = device
@@ -148,6 +189,7 @@ class CheckpointChat:
         self.checkpoint = checkpoint
         self.step = step
         self.model_id = model_id
+        self.trained_context = trained_context
         self._lock = threading.Lock()
 
     def _messages(self, message, history):
@@ -193,6 +235,7 @@ class CheckpointChat:
                     f"Prompt ({prompt_tokens:,} tokens) plus max new tokens ({max_new_tokens:,}) "
                     f"exceeds the model context ({context:,}); shorten the history or lower the limit")
 
+            _check_generation_memory(self.model, self.device, prompt_tokens, prompt_tokens + max_new_tokens)
             stops = [self.tokenizer.eos_token_id, self.tokenizer.pad_token_id]
             config_options = dict(
                 max_new_tokens=max_new_tokens,
@@ -209,10 +252,14 @@ class CheckpointChat:
                 config_options.update(temperature=temperature, top_k=0, top_p=top_p)
             config = GenerationConfig(**config_options)
             torch.manual_seed(self.seed)
-            with torch.inference_mode(), full.precision(self.model):
-                output = self.model.generate(
-                    input_ids=inputs["input_ids"], attention_mask=inputs["attention_mask"],
-                    generation_config=config)
+            try:
+                with torch.inference_mode(), full.precision(self.model):
+                    output = self.model.generate(
+                        input_ids=inputs["input_ids"], attention_mask=inputs["attention_mask"],
+                        generation_config=config)
+            except torch.cuda.OutOfMemoryError as error:
+                raise RuntimeError('Not enough GPU memory for this conversation. Shorten history or the generation '
+                                   'limit, choose SDPA or a lower --dtype.') from error
             generated = output[0, prompt_tokens:].tolist()
             stop = "eos" if generated and generated[-1] in stops else "limit"
             text = self.tokenizer.decode(generated, skip_special_tokens=True).strip()
@@ -225,32 +272,19 @@ class CheckpointChat:
 
 
 def _verify_tokenizer(signature, tokenizer):
-    expected = signature.get("template_sha256")
-    if expected:
-        from .lineage import template_hash
+    from .evaluate import verify_tokenizer
 
-        if template_hash(tokenizer) != expected:
-            raise ValueError("Checkpoint was trained with a different chat template")
+    verify_tokenizer(signature, tokenizer)
 
 
 def _verify_local_snapshot(signature):
-    """Reject a replaced local base snapshot before using its config/tokenizer."""
-    expected = signature.get("snapshots")
-    if not expected:
-        return
-    source = Path(signature["model"]).expanduser()
-    if not source.is_dir():
-        return
-    from .prepare_sft import file_hash
+    from .evaluate import verify_snapshot_metadata
 
-    actual = {path.name: file_hash(path) for path in source.iterdir()
-              if path.suffix in {".json", ".safetensors", ".jinja"}}
-    if actual != expected:
-        raise ValueError("Checkpoint was trained with a different local model snapshot")
+    verify_snapshot_metadata(signature)
 
 
-def load_chat(checkpoint, device="auto", *, system_prompt=None, seed=42):
-    """Load checkpoint weights and reconstruct the recorded KAI architecture."""
+def load_chat(checkpoint, device="auto", *, system_prompt=None, seed=42, dtype="auto", attention_backend="sdpa"):
+    """Load only checkpoint weights and the pinned configuration/tokenizer."""
     from . import evaluate, qwen
 
     checkpoint = evaluate.resolve_checkpoint(checkpoint)
@@ -260,9 +294,11 @@ def load_chat(checkpoint, device="auto", *, system_prompt=None, seed=42):
     tokenizer = qwen.load_tokenizer(signature["model"], signature.get("revision"))
     _verify_tokenizer(signature, tokenizer)
     device = evaluate.resolve_device(device)
-    model = evaluate.load_evaluation_model(state, device)
+    model = evaluate.load_evaluation_model(state, device, dtype=dtype, attention_backend=attention_backend)
+    trained_context = signature.get('max_length') or (signature.get('validation') or {}).get('max_length')
     return CheckpointChat(model, tokenizer, device=device, system_prompt=system_prompt, seed=seed,
-                          checkpoint=checkpoint, step=state["step"], model_id=signature["model"])
+                          checkpoint=checkpoint, step=state["step"], model_id=signature["model"],
+                          trained_context=trained_context)
 
 
 def gradio_module():
@@ -282,10 +318,12 @@ def build_ui(chat, *, max_new_tokens=256, temperature=0.7, top_p=0.9):
     source = chat.checkpoint.name if chat.checkpoint is not None else "checkpoint"
     step = f" · step {chat.step}" if chat.step is not None else ""
     model = f" · {chat.model_id}" if chat.model_id else ""
+    trained = getattr(chat, 'trained_context', None)
+    context_note = f' · training window {trained:,} tokens (longer context not validated)' if trained else ''
     return gr.ChatInterface(
         fn=chat.reply,
         title="KAI Checkpoint Chat",
-        description=f"`{source}`{step}{model} · {chat.device}",
+        description=f"`{source}`{step}{model} · {chat.device}{context_note}",
         additional_inputs=[limit, temp, nucleus],
         examples=[["你好，請用臺灣繁體中文簡短介紹自己。", max_new_tokens, temperature, top_p]],
         concurrency_limit=1,
@@ -297,7 +335,8 @@ def build_ui(chat, *, max_new_tokens=256, temperature=0.7, top_p=0.9):
 
 def run(args, *, checkpoint):
     gradio_module()  # Fail before downloading or allocating model weights.
-    chat = load_chat(checkpoint, args.device, system_prompt=args.system_prompt, seed=args.seed)
+    chat = load_chat(checkpoint, args.device, system_prompt=args.system_prompt, seed=args.seed,
+                     dtype=args.dtype, attention_backend=args.attention_backend)
     interface = build_ui(chat, max_new_tokens=args.max_new_tokens,
                          temperature=args.temperature, top_p=args.top_p)
     print(f"KAI chat | checkpoint={chat.checkpoint} step={chat.step} "

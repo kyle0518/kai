@@ -5,16 +5,16 @@ import sys
 from . import timebox, hub_generation as gen
 
 
-def fetch_latest(repo, stage):
+def fetch_latest(repo, stage, *, revision=None, require_completed=False):
     """Pin every file in a backup generation before handing it to the trainer."""
     from huggingface_hub import hf_hub_download
     from huggingface_hub.errors import HfHubHTTPError
 
     try:
         api, info = timebox.private_api(repo, with_info=True)
-        revision = gen.pin(info.sha, repo)
+        revision = gen.pin(info.sha if revision is None else revision, repo)
         latest = timebox.remote_path(stage)
-        remote = gen.remote_files(latest)
+        remote = gen.remote_files(latest, completed=True)
         items = {item.path: item for item in api.get_paths_info(
             repo, list(remote.values()), revision=revision, repo_type='model')}
         if latest not in items:
@@ -33,6 +33,9 @@ def fetch_latest(repo, stage):
 
         if remote[gen.MANIFEST] in items:
             manifest = gen.parse_manifest(download(remote[gen.MANIFEST]), latest, stage)
+            if require_completed and manifest['format'] != gen.COMPLETED_FORMAT:
+                raise ValueError('This Hub generation is not a completed stage. '
+                                 'Select its completed revision or resume training first.')
             # Check that every referenced file exists before downloading potentially
             # multi-gigabyte checkpoints. Never fall back to another revision.
             missing = [record['path'] for record in manifest['files'].values()
@@ -46,6 +49,8 @@ def fetch_latest(repo, stage):
             # Older backups saved only the ordinary checkpoint. They cannot
             # supply an engine's referenced best checkpoint, even if another
             # generation's best files happen to be present in the repository.
+            if require_completed:
+                raise ValueError('This legacy Hub backup has no verified completed-stage metadata')
             path = download(latest)
             state = gen.load_checkpoint(path, stage)
             extra = state.get('extra') or {}
@@ -112,6 +117,18 @@ def _defaults(path, stage, argv):
     for key, flag in [('seed', '--seed'), ('lr', '--learning-rate'),
                       ('max_length', '--max-length'), ('attention_backend', '--attention-backend')]:
         set_if_omitted(flag, sig.get(key))
+    # Plan-generated CUDA checkpoints record explicit precision in the
+    # signature. Leaving these flags out selects the legacy runtime defaults
+    # instead (on T4, even FP16), and drops the TF32 signature fields.
+    if 'tf32' in sig:
+        mode = {'torch.float32': 'off', 'torch.float16': 'fp16',
+                'torch.bfloat16': 'bf16'}.get(sig.get('dtype'))
+        set_if_omitted('--mixed-precision', mode)
+        tf32 = sig['tf32']
+        if isinstance(tf32, dict):
+            enabled = tf32.get('matmul')
+            if type(enabled) is bool and tf32.get('convolution') is enabled:
+                set_if_omitted('--tf32', 'on' if enabled else 'off')
     if sig.get('optimizer') in OPTIMIZER_IDS.values():
         set_if_omitted('--optimizer', {v:k for k,v in OPTIMIZER_IDS.items()}[sig['optimizer']])
     if stage == 'rl':
@@ -166,9 +183,6 @@ def _defaults(path, stage, argv):
         import os
         if 'LOCAL_RANK' not in os.environ and not _has(argv, '--ddp'):
             set_if_omitted('--nproc', sig.get('world_size'))
-    if sig.get('parent') and not _has(argv, '--init-full'):
-        raise ValueError('This checkpoint inherited a previous stage. Supply the same '
-                         '--init-full parent as the original training.')
     return extra
 
 
@@ -199,3 +213,69 @@ def prepare_cli(stage, argv):
     if not output_repo and '--no-hf-upload' not in argv:
         flags.extend(('--hf-repo', repo))
     return flags
+
+
+def restore_completed_run(repo, stage, output, *, revision=None):
+    """Restore a verified completed backup as a canonical local --init-full directory."""
+    import os
+    import shutil
+    from tempfile import TemporaryDirectory
+
+    from .engine.checkpoints import _atomic_copy, _fsync_directory
+
+    output = Path(output)
+    if output.exists() or output.is_symlink():
+        raise FileExistsError('Choose a new restore output directory')
+    if not output.parent.is_dir():
+        raise ValueError('Create the restore output parent directory first')
+    source = fetch_latest(repo, stage, revision=revision, require_completed=True)
+    latest = timebox.remote_path(stage)
+    manifest = gen.parse_manifest(source.with_name(gen.MANIFEST), latest, stage)
+    sources = {name: source if name == gen.PRIMARY else source.with_name(name) for name in manifest['files']}
+    gen.verify_restored(sources, manifest, stage)
+    required = sum(record['bytes'] for record in manifest['files'].values())
+    if shutil.disk_usage(output.parent).free < required:
+        raise OSError('Insufficient disk space to restore the completed run; '
+                      'choose persistent storage with capacity for the checkpoint generation')
+    # Copy out of the HF cache rather than making the user depend on cache
+    # lifetime, mutating cached files, or exposing an incomplete run.
+    with TemporaryDirectory(prefix='.kai-restore-', dir=output.parent) as folder:
+        temporary = Path(folder)
+        for name, path in sources.items():
+            target = temporary / name
+            _atomic_copy(path, target)
+            gen.check_file(target, manifest['files'][name])
+        _atomic_copy(source.with_name(gen.MANIFEST), temporary / gen.MANIFEST)
+        _fsync_directory(temporary)
+        # Reserve the destination exclusively, then publish the whole verified
+        # directory atomically. An interrupted copy cannot expose a run.
+        output.mkdir()
+        try:
+            os.replace(temporary, output)
+        except BaseException:
+            try:
+                output.rmdir()  # Remove only our still-empty reservation.
+            except OSError:
+                pass
+            raise
+        _fsync_directory(output.parent)
+    return output
+
+
+def restore_main(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(prog='kai restore-run', description='Restore a completed private Hub run for stage transfer.')
+    parser.add_argument('--repo', required=True, metavar='OWNER/PRIVATE_REPO')
+    parser.add_argument('--stage', choices=timebox.CHECKPOINT_STAGES, required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--revision', metavar='COMMIT', help='immutable completed backup revision (default: repo head)')
+    args = parser.parse_args(argv)
+    if not timebox.REPO.fullmatch(args.repo):
+        parser.error('--repo requires OWNER/PRIVATE_REPO')
+    try:
+        path = restore_completed_run(args.repo, args.stage, args.output, revision=args.revision)
+    except (ValueError, OSError, RuntimeError) as error:
+        parser.error(str(error))
+    print(f'Restored completed {args.stage} run: {path}; use --init-full {path}', flush=True)
+    return path

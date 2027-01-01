@@ -144,6 +144,8 @@ def model_budget(args, torch):
         from ..optimizers import hidden_matrices
 
         matrices = hidden_matrices(model)
+    from ..host_memory import available_bytes
+    host_available = available_bytes()
     by_optimizer = {}
     for kind in choices:
         mix_config = getattr(args, 'optimizer_mix', None)
@@ -167,6 +169,7 @@ def model_budget(args, torch):
                                   optimizer_methods=tuple(methods[id(p)] for p in params) if methods else None,
                                   requires_muon=uses_muon, fp32_muon=fp32,
                                   config=config.to_dict(), parameters=sum(p.numel() for p in params),
+                                  host_available_bytes=host_available,
                                   context_limit=config.max_position_embeddings,
                                   architecture=settings, ple_groups=selected_groups,
                                   linear_ce=linear_ce, float8=fp8,

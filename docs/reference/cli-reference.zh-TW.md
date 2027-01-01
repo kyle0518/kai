@@ -64,6 +64,9 @@ CPT 吞吐量的完整搜尋（`--search thorough`）會在不更改使用者指
 - `doctor --gpu-tests` 在獨立程序執行實體 GPU 回歸，預設沒有總時間上限，選填 `--budget-seconds N` 可限制整場；`--timeout N` 是無進度保護（預設 900 秒）。終端直接列出每個結果。可按順序選 `transfer`（非同步搬移）、`ce`（梯度與峰值）、`parallel`（雙卡 DDP 和管線）、`attention`、`resume`（原生 BF16 續跑）和 `gdn`。各組使用小型本地模型和合成資料。缺少硬體或選用套件會列為跳過。發生錯誤、逾時或完全沒有結果時回傳非零。需要留存結果時加 `--json FILE`。此模式與 `--gpu-smoke` 分開執行。
 - `verify --focus execution` 比較重算、預取與 CPU 卸載，`verify --focus mp` 比較相同切點的串行與流水線 MP。變更硬體、精度、核心版本或程式路徑後，可針對該項重新驗證。
 - `plan` 實際執行訓練更新，量測吞吐、每卡顯存與暖機成本。保留訓練本身的非有限值防護和必要的核心探測。跨配置的 loss 與梯度抽樣對照由 `verify` 執行。
+- `smoke --kai --model MODEL --output DIR` 採用完整 KAI 預設（含 LastKV），實際跑一次全參數 SFT 更新。用 `--data DIR` 改採已審核的備妥切分，而非合成範例。
+- `restore-run --repo OWNER/PRIVATE_REPO --stage cpt --output DIR` 將已完成的私人 Hub 備份驗證後還原，供 `--init-full DIR` 使用；詳見[限時與恢復](../guides/time-limits.zh-TW.md#還原已完成的階段以銜接下一階段)。
+- `evaluate --dtype auto --attention-backend sdpa` 可減少已訓練模型的驗證記憶體用量。預設仍是 FP32 權重與 eager attention；比較 loss 時須沿用相同設定。非預設數值路徑不套用舊 baseline 差異，另行執行的能力 benchmark 使用自己的設定。
 - `train` 預設 `--activation-checkpointing full`。選 `alternate` 每隔一層重算，`mixer` 只重算注意力或 GDN，`mlp` 只重算前饋層，`off` 關閉解碼層重算。`--activation-offload on` 可獨立將符合條件的 saved activation 搬至 CPU pinned memory；搭配 `--activation-checkpointing off --activation-offload on` 則不重算解碼層、改搬移保留的 activation。舊 `--activation-checkpointing offload` 等同 full 重算＋offload。`--activation-offload-mib` 預設每個程序最多保留 1024 MiB 的有效卸載資料；參數儲存、view、不支援及超過預算的張量留在 GPU。上限不是 pinned allocator cache 或整體 RSS 的保證。`--h2d-prefetch on` 用獨立 CUDA stream 預先搬移下一個微批，MP 流水線自行處理輸入。續跑時要保留這些設定，請再傳入旗標。
 - Activation offload 目前支援 eager 單卡、DDP 與 serial MP；不支援 FSDP2／CP、MP pipeline、FP8 或 torch.compile 同時啟用。Plan 會實測有需要且可能可行的組合，純估算不計入 offload 節省。以 `--activation-offload off` 固定關閉。Verify 分別比較 full＋offload、no-recompute＋offload 與相同 checkpoint control，報告實際搬移／恢復量、pinned 峰值及回退。
 
@@ -77,7 +80,7 @@ CPT 吞吐量的完整搜尋（`--search thorough`）會在不更改使用者指
 | `cpt` 或 `sft` | `cpt` | 選擇要新開的全量訓練階段。做 CPT 可省略。 |
 | `--data DIR` | `data/cpt` 或 `data/sft` | 設定備好的資料路徑；各配置短測成功後，依這裡的實際監督 token 數估算訓練更新時間。 |
 | `--output DIR` | `runs/cpt-01` 或 `runs/sft-01` | 未指定時依序找未使用的編號。有指定且尚未存在就保留該路徑；已存在時，規劃 `kai train` 會使用的 `run-NNNN` 子目錄。 |
-| `--model MODEL` | 固定版 `Qwen/Qwen3.5-2B`（指令版） | 要從 Base 起跑可指定 `Qwen/Qwen3.5-2B-Base`，也可選其他相容的 Qwen3.5 Hub 模型或本機權重。 |
+| `--model MODEL` | 固定版 `Qwen/Qwen3.5-0.8B`（指令版） | 要從 Base 起跑可指定 `Qwen/Qwen3.5-0.8B-Base`，也可選其他相容的 Qwen3.5 Hub 模型或本機權重。 |
 | `--revision REF` | 內建模型沿用固定版本；其他 Hub 模型用預設分支最新 commit | 可用 Hub commit、標籤或分支覆寫；建議指令會帶入解析後的 SHA。本機權重不用填。 |
 | `--kai` | 關閉 | 整套 KAI 架構包含 Loop、Loop LoRA、S₀、Block AttnRes、ESC、Gated Residual、PLE、MTP 和 LastKV。LastKV 預設每塊 256 個 token。 |
 | `--loop` | 關閉（Dense） | 規劃並產生採用 Loop 中間雙核心的訓練指令。 |

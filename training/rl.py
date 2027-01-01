@@ -295,7 +295,10 @@ def train(args, stack):
     args.model, args.revision = lineage.training_model(args, 'rl')
     tok = qwen.load_tokenizer(args.model, args.revision)
     snaps = lineage.snapshot(args.model)
-    parent = full.inspect(args.init_full, 'rl', args.model, args.revision, tok, snaps)
+    parent = (saved.get('parent') if saved is not None and not args.init_full else
+              full.inspect(args.init_full, 'rl', args.model, args.revision, tok, snaps))
+    if not isinstance(parent, dict) or parent.get('stage') != 'sft':
+        raise ValueError('RL requires a completed SFT parent in its training lineage')
     args.architecture_config = parent['architecture']
     def verify_data():
         return prepare_stage.verify(data, 'rl')
@@ -347,7 +350,8 @@ def train(args, stack):
     model.generation_config = GenerationConfig()  # no inherited sampling processors
     if getattr(model.config, 'attention_dropout', 0):
         raise ValueError('On-policy re-scoring requires disabled dropout')
-    full.initialize(model, args.init_full, parent)
+    if not args.resume:
+        full.initialize(model, args.init_full, parent)
     signature = dict(stage='rl', objective=f'rloo-{args.verifier}-v1', parent=parent, model=args.model,
                      revision=args.revision, dtype=str(dtype), snapshots=snaps,
                      template_sha256=lineage.template_hash(tok), data=manifest['files'],
@@ -574,7 +578,8 @@ def main(argv=None, *, prog=None):
 
     p = argparse.ArgumentParser(prog=prog, description=__doc__, allow_abbrev=False)
     p.add_argument('--data', type=Path, required=True)
-    p.add_argument('--init-full', type=Path, required=True, help='completed full Dense SFT run directory')
+    p.add_argument('--init-full', type=Path,
+                   help='completed full Dense SFT run directory (required for fresh RL)')
     add_runtime(p)
     data_cache.add_options(p)
     p.add_argument('--optimizer', choices=('adafactor', 'lion'))
@@ -596,6 +601,8 @@ def main(argv=None, *, prog=None):
     p.add_argument('--eval-every', type=int, default=0, metavar='N',
                    help='greedy validation every N successful updates (default 0, only before and after)')
     args = p.parse_args(argv)
+    if not (args.init_full or args.resume):
+        p.error('Fresh RL requires --init-full with a completed SFT run')
     if args.eval_every < 0:
         p.error('--eval-every must be non-negative')
     if args.probe_groups is not None:

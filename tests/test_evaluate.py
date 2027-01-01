@@ -33,7 +33,8 @@ class EvaluateCLITests(unittest.TestCase):
                                 env={**os.environ, 'HF_HUB_OFFLINE': '1'})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for flag in ('--checkpoint', '--validation-config', '--mode', '--output',
-                     '--batch-size', '--benchmark', '--data-cache-dir', '--no-data-cache'):
+                     '--batch-size', '--benchmark', '--data-cache-dir', '--no-data-cache',
+                     '--dtype', '--attention-backend'):
             self.assertIn(flag, result.stdout)
 
     def test_invalid_batch_size_fails_before_loading_checkpoint(self):
@@ -164,6 +165,21 @@ class EvaluateIntegrationTests(unittest.TestCase):
         self.assertTrue((output / 'evaluation.json').is_file())
         self.assertEqual(sha256(self.checkpoint.read_bytes()).hexdigest(), before)
         self.assertEqual(sorted(path.name for path in self.checkpoint.parent.iterdir()), run_files)
+
+    def test_explicit_evaluation_dtype_and_sdpa_use_public_cli(self):
+        output = self.root / 'explicit-sdpa'
+        with redirect_stdout(io.StringIO()):
+            summary = cli.main(['evaluate', '--checkpoint', str(self.checkpoint),
+                                '--validation-config', str(self.config), '--mode', 'quick',
+                                '--output', str(output), '--device', 'cpu', '--no-data-cache',
+                                '--dtype', 'auto', '--attention-backend', 'sdpa'])
+        self.assertEqual(summary['storage_dtype'], 'float32')
+        self.assertEqual(summary['compute_dtype'], 'float32')
+        self.assertEqual(summary['attention_backend'], 'sdpa')
+        self.assertEqual(json.loads((output/'evaluation.json').read_text()), summary)
+        with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            self.run_evaluate('quick', self.root/'invalid-fp16-cpu', '--dtype', 'fp16')
+        self.assertIn('Reduced-precision inference requires CUDA', stderr.getvalue())
 
     def test_full_validation_uses_the_complete_dataset(self):
         output = self.root / 'full-report'

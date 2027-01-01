@@ -127,6 +127,55 @@ def prior_training(path, index):
     return ids
 
 
+def prior_lineage(path, groups=None):
+    """Recover stable hashed family aliases, even for absent earlier volumes.
+
+    Old v1 manifests predate this metadata. They remain readable, but absent
+    training rows cannot establish safe new evaluation-family membership.
+    """
+    if path is None:
+        return set(), False, False
+    folder = path.parent
+    manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
+    lineage = manifest.get('family_lineage')
+    historical = set(manifest.get('historical_train_aliases', ()))
+    old_train = set(historical)
+    for split in ('train', 'validation'):
+        with (folder / f'{split}.jsonl').open(encoding='utf-8') as source:
+            for row in map(json.loads, source):
+                uid, family = row['id'], row['family_id']
+                aliases = lineage[family] if lineage is not None else (uid, family)
+                if split == 'train':
+                    old_train.update(aliases)
+                if groups is not None:
+                    for alias in aliases:
+                        groups.link(uid, alias)
+    return old_train, lineage is None, bool(manifest.get('legacy_prior_lineage_incomplete'))
+
+
+def checked_lineage(manifest, family_rows):
+    """Validate the persisted alias index independently of preparation."""
+    lineage = manifest.get('family_lineage')
+    if lineage is None:
+        return None  # Read compatibility for splits made before the alias index.
+    if not isinstance(lineage, dict) or set(lineage) != set(family_rows):
+        raise ValueError('CPT family lineage does not cover the saved families')
+    seen = set()
+    for group, aliases in lineage.items():
+        if (not isinstance(aliases, list) or not aliases
+                or any(not isinstance(alias, str) or not re.fullmatch('[0-9a-f]{64}', alias) for alias in aliases)
+                or aliases != sorted(set(aliases)) or group != aliases[0]
+                or not family_rows[group] <= set(aliases) or seen.intersection(aliases)):
+            raise ValueError('Invalid or overlapping CPT family lineage')
+        seen.update(aliases)
+    history = manifest.get('historical_train_aliases', [])
+    if (not isinstance(history, list)
+            or any(not isinstance(alias, str) or not re.fullmatch('[0-9a-f]{64}', alias) for alias in history)
+            or history != sorted(set(history))):
+        raise ValueError('Invalid historical CPT training lineage')
+    return lineage
+
+
 def spool(stage, inputs, tmp, reserved, jobs=None, *, progress=False, previous_train=None):
     # Keep text on disk. Linked documents, aliases, duplicate prompts and declared
     # near-duplicate families cannot bridge the two splits.
@@ -174,8 +223,13 @@ def spool(stage, inputs, tmp, reserved, jobs=None, *, progress=False, previous_t
                 dest.write(json.dumps(record, ensure_ascii=False) + '\n')
     links = []
     previous = set()
+    historical, legacy = set(), False
     if overlaps is not None:
         previous = prior_training(previous_train, overlaps)
+        historical, missing_aliases, inherited_incomplete = prior_lineage(previous_train, groups)
+        # A legacy reference missing its original training rows has no reliable
+        # alias index. Never let that uncertainty enlarge the old holdout.
+        legacy = inherited_incomplete or missing_aliases and bool(previous.difference(seen))
         for match in overlaps.matches:
             if containment.related(match):
                 groups.link(match['shorter'], match['longer'])
@@ -190,9 +244,20 @@ def spool(stage, inputs, tmp, reserved, jobs=None, *, progress=False, previous_t
     counts.update(accepted=len(kept), held_out_family=len(seen) - len(kept))
     manifest = dict(counts=dict(counts), sources=sources)
     if overlaps is not None:
+        # Persist every stable node (document ID, volume-series ID, declared
+        # family ID, row ID and inherited aliases) for each retained root.
+        active = set(kept.values())
+        lineage = {g: [] for g in active}
+        for alias in list(groups.parent):
+            g = groups.root(alias)
+            if g in active:
+                lineage[g].append(alias)
         manifest.update(overlap_links=links, containment_sha256=audit.file_hash(Path(containment.__file__)),
-                        previous_train_sha256=audit.file_hash(previous_train) if previous_train else None)
-    return kept, weight, manifest, {groups.root(uid) for uid in previous}
+                        previous_train_sha256=audit.file_hash(previous_train) if previous_train else None,
+                        family_lineage={g: sorted(aliases) for g, aliases in sorted(lineage.items())},
+                        historical_train_aliases=sorted(historical | previous),
+                        legacy_prior_lineage_incomplete=legacy)
+    return kept, weight, manifest, {groups.root(uid) for uid in previous | historical}
 
 
 def verify_row(stage, reserved, line):
@@ -215,6 +280,7 @@ def verify(folder, stage, *, previous_ids=(), previous_train=None, jobs=None, pr
     ids, groups = set(), set()
     overlaps = containment.ContainmentIndex() if stage == 'cpt' else None
     validation = set()
+    family_rows, validation_groups = {}, set()
     missing = set(previous_ids)
     for split in ['train', 'validation']:
         file = folder / f'{split}.jsonl'
@@ -233,11 +299,13 @@ def verify(folder, stage, *, previous_ids=(), previous_train=None, jobs=None, pr
                 if uid in ids:
                     raise ValueError('Unexpected fields, duplicate or held-out example')
                 families.add(family)
+                family_rows.setdefault(family, set()).add(uid)
                 ids.add(uid)
                 if overlaps is not None:
                     overlaps.add(uid, keys)
                 if split == 'validation':
                     validation.add(uid)
+                    validation_groups.add(family)
                     missing.discard(uid)
         if groups & families or n != metadata['rows'] or not n:
             raise ValueError('Train/validation leakage, empty split or wrong row count')
@@ -254,6 +322,15 @@ def verify(folder, stage, *, previous_ids=(), previous_train=None, jobs=None, pr
             a, b = match['shorter'], match['longer']
             if (a in validation) != (b in validation) and containment.related(match):
                 raise ValueError(f'Cross-split document overlap: {a} and {b}')
+        lineage = checked_lineage(manifest, family_rows)
+        history, missing_aliases, inherited_incomplete = prior_lineage(previous_train)
+        if lineage is not None:
+            history.update(manifest.get('historical_train_aliases', ()))
+            if any(history.intersection(lineage[g]) for g in validation_groups):
+                raise ValueError('Previously trained CPT family in validation')
+        if inherited_incomplete or missing_aliases and previous.difference(ids):
+            if validation.difference(previous_ids):
+                raise ValueError('Legacy CPT reference lacks family lineage; cannot safely enlarge validation')
     return manifest
 
 
@@ -387,6 +464,12 @@ def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, bu
         pinned = {kept[uid] for uid in previous_ids}
         if pinned & excluded:
             raise ValueError('Previous training and validation now overlap in one family')
+        if manifest.get('legacy_prior_lineage_incomplete'):
+            if any(g in pinned and uid not in previous_ids for uid, g in kept.items()):
+                raise ValueError('Legacy CPT reference lacks family lineage; cannot safely enlarge validation')
+            if validation_families is not None and validation_families != len(pinned):
+                raise ValueError('Legacy CPT reference lacks family lineage; rebuild the prior split from its original inputs before enlarging validation')
+            excluded.update(set(groups) - pinned)
         eligible = [g for g in groups if g not in excluded]
         if tokenizer is not None:
             from . import qwen

@@ -409,15 +409,27 @@ def test_eval_kv_storage_generation_beams_and_reset(hybrid, backend):
     from training.benchmarking.lastkv import cache_bytes
 
     base = load(hybrid, backend).eval()
-    model = apply_architecture(deepcopy(base), lastkv_chunk_size=3)
+    model = apply_architecture(deepcopy(base), lastkv_chunk_size=3, s0=True)
+    # Learned S0 must not decay through fake prefix positions during batched inference.
+    for layer in model.model.layers:
+        if layer.block_type == 'linear_attention':
+            layer.linear_attn.kai_s0.fill_(.125)
     ids = torch.tensor([[2, 7, 4, 8, 6, 3, 1, 12, 11, 5],
                         [0, 0, 9, 4, 7, 5, 9, 10, 15, 6]])
     mask = ids.ne(0).long()
     positions = (mask.cumsum(-1) - 1).clamp_min(0)
     expected = model(ids, attention_mask=mask, position_ids=positions, use_cache=False).logits
-    # Two full layers with one KV head each. A completed chunk shares its
-    # deepest tensors with the archive. The open chunk is still layer-local.
-    per_layer_token = ids.size(0) * 2 * 16 * 4
+    # Actual logical tokens in each row, not physical left-padding positions,
+    # determine both attention semantics and cache storage.
+    for row in range(ids.size(0)):
+        valid = mask[row].bool()
+        isolated = model(ids[row:row + 1, valid], use_cache=False).logits
+        torch.testing.assert_close(expected[row:row + 1, valid], isolated, rtol=1e-4, atol=2e-5)
+    per_row_token = 2 * 16 * 4
+    per_layer_token = ids.size(0) * per_row_token
+
+    def retained(tokens):
+        return tokens + min(tokens, 3) + (tokens % 3 if tokens >= 3 else 0)
     stock = base(ids[:, :9], use_cache=True).cache
     assert cache_bytes(stock) == 2 * 9 * per_layer_token
     start, cache = 0, None
@@ -427,11 +439,11 @@ def test_eval_kv_storage_generation_beams_and_reset(hybrid, backend):
         cache = out.cache
         torch.testing.assert_close(out.logits[:, -1], expected[:, end-1], rtol=1e-4, atol=2e-5)
         assert cache.get_seq_length() == end
-        assert cache_bytes(cache) == (end + min(end, 3) + (end % 3 if end >= 3 else 0)) * per_layer_token
+        assert cache_bytes(cache) == sum(retained(int(n)) for n in mask[:, :end].sum(1)) * per_row_token
         start = end
     order = torch.tensor([1, 1, 0])
     cache.reorder_cache(order)
-    assert cache_bytes(cache) == 12 * per_layer_token * 3 // 2
+    assert cache_bytes(cache) == sum(retained(int(n)) for n in mask[order, :9].sum(1)) * per_row_token
     output = model(ids[order, 9:], attention_mask=mask[order], position_ids=positions[order, 9:],
                    cache=cache, use_cache=True)
     torch.testing.assert_close(output.logits[:, -1], expected[order, -1], rtol=1e-4, atol=2e-5)
@@ -447,6 +459,32 @@ def test_eval_kv_storage_generation_beams_and_reset(hybrid, backend):
     options = dict(max_new_tokens=3, do_sample=False, pad_token_id=0, attention_mask=mask)
     assert torch.equal(model.generate(ids, use_cache=True, **options),
                        model.generate(ids, use_cache=False, **options))
+
+
+@torch.no_grad()
+def test_lastkv_cached_padding_beam_divergence_and_implicit_positions(hybrid):
+    model = apply_architecture(load(hybrid).eval(), lastkv_chunk_size=3, s0=True)
+    for layer in model.model.layers:
+        if layer.block_type == 'linear_attention':
+            layer.linear_attn.kai_s0.fill_(.125)
+    ids = torch.tensor([[0, 0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 0, 0]])
+    mask = ids.ne(0).long()
+    prefill = model(ids, attention_mask=mask, use_cache=True)
+    order = torch.tensor([0, 0, 1])
+    prefill.cache.reorder_cache(order)
+    new_ids = torch.tensor([[11, 12], [13, 14], [15, 16]])
+    # The caller may omit the new all-valid mask after masked prefill; the
+    # physical generation length and each row's logical length both advance.
+    output = model(new_ids, cache=prefill.cache, use_cache=True)
+    assert output.cache.get_seq_length() == 9
+    for row, original in enumerate(order):
+        valid = ids[original, mask[original].bool()]
+        isolated = model(torch.cat((valid, new_ids[row]))[None], use_cache=False).logits
+        torch.testing.assert_close(output.logits[row], isolated[0, -2:], rtol=1e-4, atol=2e-5)
+    # Reject rewriting a past padding mask: it would change chunk history.
+    with pytest.raises(ValueError, match='padding mask'):
+        model(torch.ones((3, 1), dtype=torch.long), attention_mask=torch.ones((3, 10), dtype=torch.long),
+              cache=output.cache, use_cache=True)
 
 
 @pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16])

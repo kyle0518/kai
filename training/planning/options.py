@@ -33,7 +33,7 @@ def parser_for_plan():
                         help='AdamW FSDP2 CPU state offload; compare when compatible and host RAM permits')
     parser.add_argument('--nproc', type=int, metavar='N',
                         help='fix the number of GPUs for --parallelism ddp, cp, cp-fsdp2 or fsdp2')
-    parser.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-2B (Instruct)')
+    parser.add_argument('--model', default=qwen.MODEL_ID, help='default: pinned Qwen3.5-0.8B (Instruct)')
     parser.add_argument('--revision', metavar='REF',
                         help='Hub commit, tag or branch; omitted: pinned built-ins, latest for other Hub models, '
                              'no revision for local folders')

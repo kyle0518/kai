@@ -217,6 +217,68 @@ class _Chunk:
         return hidden
 
 
+def _row_positions(position_ids, row, indices):
+    if position_ids is None:
+        return None
+    if position_ids.ndim == 2:
+        index = 0 if position_ids.size(0) == 1 else row
+        selected = position_ids[index:index + 1]
+    elif position_ids.ndim == 3:
+        index = 0 if position_ids.size(1) == 1 else row
+        selected = position_ids[:, index:index + 1]
+    else:
+        raise ValueError('LastKV position_ids must be 2D or 3D')
+    return selected.index_select(-1, indices.to(position_ids.device))
+
+
+def _masked_rows(decoder, input_ids, inputs_embeds, valid, position_ids, kwargs, cache):
+    """Anchor chunk boundaries to real tokens in every padded inference row.
+
+    Caching keeps a physical batch length for the generation API, but each
+    independent request uses its own logical token count and KV history.
+    Padded positions have no causal state and return zero hidden states.
+    """
+    inputs = input_ids if input_ids is not None else inputs_embeds
+    batch, width = inputs.shape[:2]
+    offset = cache.length if cache is not None else 0
+    if cache is not None:
+        rows = cache.separate_rows(batch, inputs.device)
+        if valid is not None:
+            if not torch.equal(cache.row_mask, valid[:, :offset].to(cache.row_mask.device)):
+                raise ValueError('LastKV continuation cannot change the previously cached padding mask')
+            current = valid[:, offset:]
+        else:
+            current = torch.ones((batch, width), dtype=torch.bool, device=inputs.device)
+        cache_mask = torch.cat((cache.row_mask, current.to(cache.row_mask.device)), dim=1)
+    else:
+        rows = (None,) * batch
+        current = valid
+    pieces, template = [], None
+    for row, child in enumerate(rows):
+        indices = current[row].nonzero(as_tuple=False).flatten()
+        out = None
+        if indices.numel():
+            def select(x):
+                return None if x is None else x[row:row + 1].index_select(1, indices.to(x.device))
+
+            out = run_chunks(decoder, select(input_ids), select(inputs_embeds), None,
+                             _row_positions(position_ids, row, indices), dict(kwargs), child)
+            template = out
+        pieces.append((indices, out))
+    if cache is not None:
+        cache.row_mask = cache_mask
+        cache.length, cache.batch = offset + width, batch
+    if template is None:
+        template = decoder.norm.weight.new_zeros(1, 0, decoder.config.hidden_size)
+    result = []
+    for indices, value in pieces:
+        padded = template.new_zeros(1, width, decoder.config.hidden_size)
+        if value is not None:
+            padded = padded.index_copy(1, indices.to(padded.device), value.to(padded.device))
+        result.append(padded)
+    return torch.cat(result, dim=0)
+
+
 def run_chunks(decoder, input_ids, inputs_embeds, mask, position_ids, kwargs, cache=None):
     from .varlen import _packed_arguments
 
@@ -236,6 +298,27 @@ def run_chunks(decoder, input_ids, inputs_embeds, mask, position_ids, kwargs, ca
         mask = None
     if mask is not None and (packed or mask.shape != (inputs.size(0), inputs.size(1) + offset)):
         raise ValueError('LastKV requires one padding mask value per input token')
+    if not packed and not decoder.training:
+        # Only eval/generation needs arbitrary left padding. CPT/SFT use
+        # canonical right padding and packed-document boundaries; leave their
+        # hot path and FSDP-aligned chunk schedule untouched.
+        if cache is not None and cache.rows is not None:
+            return _masked_rows(decoder, input_ids, inputs_embeds, None if mask is None else mask.bool(),
+                                position_ids, kwargs, cache)
+        if mask is not None:
+            valid = mask.bool()
+            if cache is not None:
+                if not bool(valid.all()):
+                    if offset and not bool(valid[:, :offset].all()):
+                        raise ValueError('LastKV continuation cannot change the previously cached padding mask')
+                    return _masked_rows(decoder, input_ids, inputs_embeds, valid, position_ids, kwargs, cache)
+                # In the ordinary unpadded cached path, the all-valid mask is
+                # equivalent to None and keeps SDPA's lower-right fast path.
+                mask = None
+            elif bool((valid[:, 1:] & ~valid[:, :-1]).any()):
+                if getattr(decoder, '_kai_align_chunks', None) is not None:
+                    raise ValueError('LastKV sharded evaluation requires right-padded or packed rows')
+                return _masked_rows(decoder, input_ids, inputs_embeds, valid, position_ids, kwargs, None)
     ranges = packed[1] if packed else ((0, inputs.size(1)),)
     if packed and position_ids is None:
         position_ids = torch.cat([torch.arange(b - a, device=inputs.device) for a, b in ranges])[None]

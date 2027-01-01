@@ -262,7 +262,7 @@ class PLETests(unittest.TestCase):
     def test_planner_meta_shape_and_memory(self):
         from training import plan_training, plan_memory
 
-        config = dict(model=qwen.MODEL_ID, revision=None, max_length=256, architecture='dualloop',
+        config = dict(model='Qwen/Qwen3.5-2B', revision=None, max_length=256, architecture='dualloop',
                       optimizer='adafactor', ple_groups=None)
         _, stock = plan_training.model_budget(SimpleNamespace(**config, ple=False), torch)
         _, added = plan_training.model_budget(SimpleNamespace(**config, ple=True), torch)
