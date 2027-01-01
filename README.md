@@ -4,7 +4,7 @@
 
 **English** · [繁體中文](README.zh-TW.md) · [Documentation](docs/README.md) · [Setup and shared options](#setup-and-shared-options) · [CPT](#cpt) · [SFT](#sft) · [Chat](#chat) · [RL](#rl) · [Model switches](#model-switches) · [Guides](#guides)
 
-KAI is an open-source training toolkit built on the text backbone of the [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B). CPT, SFT and RL cover language adaptation. For 4-bit deployment, [QAT](docs/guides/training-stages.md#qat) is an optional follow-up stage.
+KAI is an open-source training toolkit for adapting Qwen3.5 instruction models through their text backbone. CPT, SFT and RL cover language adaptation. For 4-bit deployment, [QAT](docs/guides/training-stages.md#qat) is an optional follow-up stage.
 
 | Stage | Best for | Input data | Prerequisite |
 | --- | --- | --- | --- |
@@ -140,6 +140,7 @@ The examples below use:
 
 ```bash
 D="$PWD/work"
+MODEL="Qwen/Qwen3.5-0.8B" # Example; choose a supported model or local snapshot.
 mkdir -p "$D/data" "$D/runs"
 ```
 
@@ -217,15 +218,15 @@ CPT defaults to 2,048-token windows. Long documents are split into consecutive w
 ./kai prepare cpt --check --output "$D/data/cpt"
 
 ./kai train cpt --dry-run --data "$D/data/cpt" \
-  --model Qwen/Qwen3.5-2B --no-hf-upload
+  --model "$MODEL" --no-hf-upload
 ```
 
 ### 1.3 Plan and train
 
 ```bash
-./kai plan cpt --data "$D/data/cpt"
+./kai plan cpt --model "$MODEL" --data "$D/data/cpt"
 
-./kai train cpt --model Qwen/Qwen3.5-2B \
+./kai train cpt --model "$MODEL" \
   --data "$D/data/cpt" \
   --output "$D/runs/cpt" \
   --epochs 1
@@ -346,7 +347,7 @@ The first real canary is exactly **2 human-approved conversations from 2 indepen
 
 ```bash
 ./kai train sft --dry-run --data "$D/data/sft" \
-  --model Qwen/Qwen3.5-2B --no-hf-upload
+  --model "$MODEL" --no-hf-upload
 ```
 
 For SFT Studio data, replace `--data` with `$D/data/sft-canary`.
@@ -356,13 +357,13 @@ For SFT Studio data, replace `--data` with `$D/data/sft-canary`.
 Keep at least two versions when possible: a direct-SFT baseline and an optional CPT+SFT run.
 
 ```bash
-./kai plan sft --data "$D/data/sft"
+./kai plan sft --model "$MODEL" --data "$D/data/sft"
 ```
 
 **Direct SFT:**
 
 ```bash
-./kai train sft --model Qwen/Qwen3.5-2B \
+./kai train sft --model "$MODEL" \
   --data "$D/data/sft" \
   --output "$D/runs/sft-direct" \
   --max-length 2048 --epochs 1

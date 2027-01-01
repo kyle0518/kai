@@ -4,7 +4,7 @@
 
 [English](README.md) · **繁體中文** · [文件索引](docs/README.md) · [安裝與共通設定](#安裝與共通設定) · [CPT](#cpt) · [SFT](#sft) · [對話](#chat) · [RL](#rl) · [模型開關](#model-switches) · [詳細指南](#詳細指南)
 
-KAI 是開源的語言模型訓練工具，以 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹為起點。下表列出三種能力訓練方式。若要部署 4-bit 模型，可再進行獨立的 [QAT 量化感知訓練](docs/guides/training-stages.zh-TW.md#qat)。
+KAI 是開源的語言模型訓練工具，以 Qwen3.5 系列指令模型的文字主幹為起點。下表列出三種能力訓練方式。若要部署 4-bit 模型，可再進行獨立的 [QAT 量化感知訓練](docs/guides/training-stages.zh-TW.md#qat)。
 
 | 階段 | 適合解決的問題 | 輸入資料 | 是否需要前置階段 |
 | --- | --- | --- | --- |
@@ -118,6 +118,7 @@ export WANDB_PROJECT=YOUR_PROJECT
 
 ```bash
 D="$PWD/work"
+MODEL="Qwen/Qwen3.5-0.8B" # 範例；可換成你選擇的支援模型或本機 snapshot。
 mkdir -p "$D/data" "$D/runs"
 ```
 
@@ -195,15 +196,15 @@ CPT 預設每段 2,048 tokens；長文會切成接續視窗，不跨視窗保留
 ./kai prepare cpt --check --output "$D/data/cpt"
 
 ./kai train cpt --dry-run --data "$D/data/cpt" \
-  --model Qwen/Qwen3.5-2B --no-hf-upload
+  --model "$MODEL" --no-hf-upload
 ```
 
 ### 1.3 規劃與訓練
 
 ```bash
-./kai plan cpt --data "$D/data/cpt"
+./kai plan cpt --model "$MODEL" --data "$D/data/cpt"
 
-./kai train cpt --model Qwen/Qwen3.5-2B \
+./kai train cpt --model "$MODEL" \
   --data "$D/data/cpt" \
   --output "$D/runs/cpt" \
   --epochs 1
@@ -324,7 +325,7 @@ Provider 暴露的 reasoning 文字／摘要與 reasoning token 數會另存到 
 
 ```bash
 ./kai train sft --dry-run --data "$D/data/sft" \
-  --model Qwen/Qwen3.5-2B --no-hf-upload
+  --model "$MODEL" --no-hf-upload
 ```
 
 若使用 SFT Studio 資料，把 `--data` 換成 `$D/data/sft-canary`。
@@ -334,13 +335,13 @@ Provider 暴露的 reasoning 文字／摘要與 reasoning token 數會另存到 
 建議至少保留兩個版本：直接 SFT 對照，以及選擇性的 CPT＋SFT。
 
 ```bash
-./kai plan sft --data "$D/data/sft"
+./kai plan sft --model "$MODEL" --data "$D/data/sft"
 ```
 
 **直接 SFT：**
 
 ```bash
-./kai train sft --model Qwen/Qwen3.5-2B \
+./kai train sft --model "$MODEL" \
   --data "$D/data/sft" \
   --output "$D/runs/sft-direct" \
   --max-length 2048 --epochs 1
