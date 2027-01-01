@@ -1,4 +1,5 @@
 """KAI is one architecture at every entry point, including checkpoint resume."""
+import json
 import shlex
 
 import pytest
@@ -62,8 +63,13 @@ def test_kai_real_cpt_resume_and_eval(tmp_path):
     first = run('first', 1, '--kai', '--lastkv-chunk-size', '4')
     check_settings(first['signature']['architecture'], 4)
     assert first['signature']['ple'] and first['signature']['mtp']
+    assert first['signature']['optimizer_mix']['version'] == 2
+    groups = {g['kai_role']: g['kai_peak_lr'] for g in first['optimizer']['param_groups']}
+    assert groups['gates_norm_bias'] == 5e-6
+    assert groups['lastkv_gates'] == 3e-4
+    assert groups['architecture_gates'] == groups['s0_state'] == groups['loop_adapters'] == groups['ple_readers'] == 1e-4
     gates = [v for k, v in first['full'].items() if k.endswith('.kai_lastkv_gate')]
-    assert len(gates) == 5 and all(gate.abs().sum() > 0 for gate in gates)
+    assert len(gates) == 5 and all(gate.abs().max() > 5e-6 for gate in gates)
     path = tmp_path / 'first' / 'checkpoint.pt'
     hub_resume._defaults(path, 'cpt', ['--lastkv-chunk-size=4', '--kai'])
     with pytest.raises(ValueError, match='lastkv-chunk-size 4'):
@@ -74,6 +80,44 @@ def test_kai_real_cpt_resume_and_eval(tmp_path):
     torch.testing.assert_close(resumed['full'], direct['full'], atol=0, rtol=0)
     model = evaluate.load_evaluation_model(resumed, torch.device('cpu'))
     assert model.model.kai_lastkv_chunk_size == 4
+
+
+def test_kai_v1_mix_checkpoint_preserves_optimizer_layout_on_resume(tmp_path):
+    from training import data_cache_compat as compat
+    from .resume_helpers import prepare_fixture
+    from .test_mixed_optimizer import legacy_config
+
+    prepare_fixture(tmp_path, layer_types=(['linear_attention'] * 3 + ['full_attention']) * 6)
+    settings = tmp_path / 'legacy_mix.json'
+    settings.write_text(json.dumps(legacy_config()))
+    flags = ['train', 'cpt', '--model', str(tmp_path / 'tiny'), '--data', str(tmp_path / 'cpt'),
+             '--device', 'cpu', '--max-length', '16', '--gradient-accumulation', '1',
+             '--kai', '--lastkv-chunk-size', '4', '--eval-every', '0', '--validation-windows', '1',
+             '--no-data-cache', '--no-hf-upload', '--no-wandb']
+
+    def run(name, steps, *extra):
+        folder = tmp_path / name
+        cli.main([*flags, '--output', str(folder), '--max-steps', str(steps), *extra])
+        return torch.load(folder / 'checkpoint.pt', weights_only=True, map_location='cpu')
+
+    first = run('legacy_first', 1, '--optimizer', 'mix', '--optimizer-config', str(settings))
+    # Confirm this checkpoint has the exact v1 group order and update rules, and
+    # simulate the reviewed source fingerprints of a pre-v2 checkpoint.
+    assert first['signature']['optimizer_mix'] == legacy_config()
+    peaks = {g['kai_role']: g['kai_peak_lr'] for g in first['optimizer']['param_groups']}
+    assert peaks['gates_norm_bias'] == 5e-6 and 'lastkv_gates' not in peaks
+    assert peaks['ple_readers'] == 2e-5
+    for name, (before, after) in compat.MIX_ADAPTATION_RATES.items():
+        assert first['signature']['source_sha256'][name] == after
+        first['signature']['source_sha256'][name] = before
+    checkpoint = tmp_path / 'legacy_v1.pt'
+    torch.save(first, checkpoint)
+    resumed = run('legacy_resume', 2, '--resume', str(checkpoint))
+    direct = run('legacy_direct', 2, '--optimizer', 'mix', '--optimizer-config', str(settings))
+    torch.testing.assert_close(resumed['full'], direct['full'], atol=0, rtol=0)
+    torch.testing.assert_close(resumed['optimizer']['state'], direct['optimizer']['state'], atol=0, rtol=0)
+    assert resumed['optimizer']['param_groups'] == direct['optimizer']['param_groups']
+    assert resumed['signature']['optimizer_mix'] == direct['signature']['optimizer_mix'] == legacy_config()
 
 
 @pytest.mark.parametrize('options, size', [

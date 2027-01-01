@@ -4,8 +4,11 @@ from math import isfinite
 from pathlib import Path
 
 DEFAULT_CONFIG = Path(__file__).with_name('optimizer_mix.json')
-MATRIX_ROLES = ('attention', 'mlp', 'mtp', 'ple_readers')
-ROLES = (*MATRIX_ROLES, 'token_embedding_head', 'ple_ngrams', 'gates_norm_bias', 'conv1d')
+LEGACY_MATRIX_ROLES = ('attention', 'mlp', 'mtp', 'ple_readers')
+LEGACY_ROLES = (*LEGACY_MATRIX_ROLES, 'token_embedding_head', 'ple_ngrams', 'gates_norm_bias', 'conv1d')
+MATRIX_ROLES = (*LEGACY_MATRIX_ROLES, 'loop_adapters')
+ROLES = (*LEGACY_ROLES, 'loop_adapters', 'architecture_gates', 'lastkv_gates', 's0_state')
+VERSION = 2
 METHODS = ('muon', 'lion', 'adamw', 'adafactor')
 ID = 'kai-mixed-optimizer-fp32-v1'
 
@@ -53,13 +56,14 @@ def _rates(value, location):
 
 def validate(config):
     if not isinstance(config, dict) or set(config) != {'version', 'groups'} or (
-            type(config['version']) is not int or config['version'] != 1):
-        raise ValueError('expected an object with version 1 and groups')
+            type(config['version']) is not int or config['version'] not in (1, VERSION)):
+        raise ValueError('expected an object with version 1 or 2 and groups')
+    roles = roles_for(config)
     groups = config['groups']
-    if not isinstance(groups, dict) or set(groups) != set(ROLES):
-        raise ValueError('groups must contain exactly: ' + ', '.join(ROLES))
+    if not isinstance(groups, dict) or set(groups) != set(roles):
+        raise ValueError('groups must contain exactly: ' + ', '.join(roles))
     normalized = {}
-    for name in ROLES:
+    for name in roles:
         group = groups[name]
         required = {'optimizer', 'weight_decay'}
         lr_fields = {'learning_rate'} | ({'trained_learning_rate'} if name == 'ple_ngrams' else set())
@@ -80,7 +84,17 @@ def validate(config):
             rates = _rates(group[key], f'{name}.{key}')
             if rates:
                 normalized[name][key] = rates
-    return dict(version=1, groups=normalized)
+    return dict(version=config['version'], groups=normalized)
+
+
+def roles_for(config):
+    # The tuple order is part of the optimizer state-dict layout. A saved v1
+    # config must preserve both its routes and the original group order.
+    if config['version'] == 1:
+        return LEGACY_ROLES
+    if config['version'] == VERSION:
+        return ROLES
+    raise ValueError('Unknown mixed optimizer config version')
 
 
 def load(path=None):
@@ -140,8 +154,10 @@ def apply_schedule(optimizer, target, schedule, completed):
     return metrics
 
 
-def parameter_roles(model):
+def parameter_roles(model, *, version=VERSION):
     """One role per trainable parameter, including only one copy of tied weights."""
+    if version not in (1, VERSION):
+        raise ValueError('Unknown mixed optimizer config version')
     from torch import nn
 
     names = {id(p): name for name, p in model.named_parameters() if p.requires_grad}
@@ -167,9 +183,24 @@ def parameter_roles(model):
                     roles[key] = 'attention'
                 elif '.mlp.' in name:
                     roles[key] = 'mlp'
+    if version == VERSION:
+        # Only new, exactly named KAI parameters receive faster adaptation
+        # rates. Pretrained Qwen A_log/dt_bias, norms/bias and cloned second-
+        # visit RMSNorms keep their conservative original rate.
+        for key, name in names.items():
+            if name.endswith('.kai_lastkv_gate'):
+                roles[key] = 'lastkv_gates'
+            elif name.endswith('.linear_attn.kai_s0'):
+                roles[key] = 's0_state'
+            elif (name == 'model.kai_esc' or name.startswith(('model.loop_gates.', 'model.kai_block_attnres.'))
+                  or name.endswith(('.kai_attn_residual.gain', '.kai_attn_residual.bias',
+                                    '.kai_mlp_residual.gain', '.kai_mlp_residual.bias'))):
+                roles[key] = 'architecture_gates'
+            elif name.endswith(('.kai_lora_a.weight', '.kai_lora_b.weight')):
+                roles[key] = 'loop_adapters'
     return roles
 
 
 def methods_for(model, config):
     config = load() if config is None else config
-    return {key: config['groups'][role]['optimizer'] for key, role in parameter_roles(model).items()}
+    return {key: config['groups'][role]['optimizer'] for key, role in parameter_roles(model, version=config['version']).items()}

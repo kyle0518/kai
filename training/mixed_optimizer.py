@@ -2,7 +2,7 @@
 import torch
 
 from .lion import Lion
-from .optimizer_mix import METHODS, ROLES, load, parameter_roles, peak_rate
+from .optimizer_mix import METHODS, load, parameter_roles, peak_rate, roles_for
 
 
 class MixedOptimizer(torch.optim.Optimizer):
@@ -11,8 +11,8 @@ class MixedOptimizer(torch.optim.Optimizer):
     def __init__(self, model, *, lr, stage, reference_lr, config=None, sharded=False, pretrained_ple=False,
                  muon_compute_dtype='bf16'):
         config = load() if config is None else config
-        roles = parameter_roles(model)
-        groups = {role: [] for role in ROLES}
+        roles = parameter_roles(model, version=config['version'])
+        groups = {role: [] for role in roles_for(config)}
         for param in model.parameters():
             if param.requires_grad:
                 groups[roles[id(param)]].append(param)

@@ -30,14 +30,20 @@ Muon 支援 CPU／CUDA 的全量 CPT、SFT、QAT。只要有一張選用的 CUDA
 | Attention、DeltaNet 線性矩陣 | Muon | 0.1 | `2e-5` | `1e-5` |
 | MLP 矩陣 | Muon | 0.1 | `2e-5` | `1e-5` |
 | MTP 內部線性矩陣 | Muon | 0.1 | `2e-5` | `1e-5` |
-| PLE Gate、Writeback 矩陣 | Muon | 0.1 | `2e-5` | `1e-5` |
+| PLE Gate、Writeback 矩陣 | Muon | 0.1 | `1e-4` | `5e-5` |
+| Loop LoRA 矩陣 | Muon | 0.1 | `1e-4` | `5e-5` |
 | Token Embedding、LM Head | Lion | 0 | `5e-6` | `3e-6` |
 | PLE Bigram、Trigram（新初始化） | Lion | 0 | `2.5e-5` | `1.5e-5` |
 | PLE Bigram、Trigram（繼承已訓練的表） | Lion | 0 | `5e-6` | `3e-6` |
-| Loop Gate、Norm、Bias（含 Gated Residual 與其餘非矩陣參數） | Lion | 0 | `5e-6` | `3e-6` |
+| 預訓練 Norm、Bias、GDN 動力參數及其餘參數 | Lion | 0 | `5e-6` | `3e-6` |
+| Loop Gate、Gated Residual、ESC、Block AttnRes | Lion | 0 | `1e-4` | `5e-5` |
+| LastKV 混合 Gate 的 logit | Lion | 0 | `3e-4` | `1e-4` |
+| S0 初始循環狀態 | Lion | 0 | `1e-4` | `5e-5` |
 | Conv1D | Lion | 0 | `5e-6` | `3e-6` |
 
 預設讀取 [`training/optimizer_mix.json`](../../training/optimizer_mix.json)。複製一份 JSON 後，修改每組的 `optimizer`、`weight_decay` 或各階段 `learning_rate`，並加 `--optimizer-config 路徑.json`。`ple_ngrams.trained_learning_rate` 只在 `--init-full` 繼承已有 PLE 的前一階段時使用。未設定某階段的組別 LR 時，以該階段的全域 LR 為準。另傳 `--learning-rate` 會按相對於階段預設的比例等比縮放所有組別，warmup 和 WSD 也保留組間比例。每組峰值 LR 寫入 `run.json`，續跑使用 checkpoint 裡的配置，不必保留原始 JSON。
+
+新的混合優化器訓練預設使用第 2 版配置。零／恆等初始化的新 KAI 參數獨立分組，加快適應速度；預訓練參數（含複製的 Loop 第二次 RMSNorm）保留較保守的 LR。LastKV 的 logit 初值為零，混合比為 50/50；Lion 讓每個座標最多移動有效 LR 的總和。這些數值是可直接使用的初始配置，並非經過完整資料訓練證實的最優解。既有第 1 版 JSON 與 checkpoint 保留原始分組、LR 與順序，不會在續訓時靜默升級；以預設配置開始新階段則使用第 2 版。
 
 `plan`、`bench-train` 也接受相同兩個旗標。未加 `--optimizer mix` 時，原有的預設不變。`mix` 裡的 Muon 組別也會自動回退到 FP32，所以 T4 不必換掉 Muon。規劃器會計入額外的暫存顯存。混合模式不支援 TPU、RL 或 FSDP CPU offload，也不會自動啟用任何模型功能。
 

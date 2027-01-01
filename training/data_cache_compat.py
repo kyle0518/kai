@@ -1599,6 +1599,27 @@ CHECKPOINT_STORAGE = {
 }
 
 
+# The new fresh-run rates add groups only for config v2. Explicit v1 configs
+# retain the exact previous assignments, rates and optimizer state layout.
+MIX_ADAPTATION_RATES = {
+    'optimizer_mix.py': ('adebddb16e350e1223aa85063a0d04c11139f433f0b1db9093a7814b03c446d4',
+        'd8168a602fd2b8e834177014f9fc297c566167fd97a487b063dddf708b84b21f'),
+    'mixed_optimizer.py': ('1533fff26b5545854a229386b077b29fc7e7063b33cb7ba7b8edcce16df2e9e8',
+        '6b0cf590d8d2d2e8541f4fab874ce977c6de6034ff3c83c2b2744a869f18b0ae'),
+}
+
+
+def before_mix_adaptation_rates(current):
+    config = current.get('optimizer_mix')
+    sources = current.get('source_sha256', {})
+    if (current.get('optimizer') != 'kai-mixed-optimizer-fp32-v1'
+            or not isinstance(config, dict) or config.get('version') != 1
+            or any(sources.get(name) != pair[1] for name, pair in MIX_ADAPTATION_RATES.items())):
+        return None
+    return dict(current, source_sha256={
+        **sources, **{name: pair[0] for name, pair in MIX_ADAPTATION_RATES.items()}})
+
+
 def pre_cpt_tokens_match(previous, current):
     """Match resume signatures without accepting a missing execution pin."""
     if not isinstance(current, dict) or not _plan_storage_pin_matches(current):
@@ -1612,6 +1633,10 @@ def _pre_cpt_tokens_match(previous, current):
     if not isinstance(previous, dict):
         return False
     sources, old = current.get('source_sha256', {}), previous.get('source_sha256', {})
+    if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
+           for name, pair in MIX_ADAPTATION_RATES.items()):
+        prior = before_mix_adaptation_rates(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
            for name, pair in CHECKPOINT_STORAGE.items()):
         anchor = 'train.py' if 'train.py' in sources else 'engine/checkpoints.py'

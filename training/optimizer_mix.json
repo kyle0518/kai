@@ -1,72 +1,108 @@
 {
-  "version": 1,
+  "version": 2,
   "groups": {
     "attention": {
       "optimizer": "muon",
       "weight_decay": 0.1,
       "learning_rate": {
-        "cpt": 0.00002,
-        "sft": 0.00001
+        "cpt": 2e-05,
+        "sft": 1e-05
       }
     },
     "mlp": {
       "optimizer": "muon",
       "weight_decay": 0.1,
       "learning_rate": {
-        "cpt": 0.00002,
-        "sft": 0.00001
+        "cpt": 2e-05,
+        "sft": 1e-05
       }
     },
     "mtp": {
       "optimizer": "muon",
       "weight_decay": 0.1,
       "learning_rate": {
-        "cpt": 0.00002,
-        "sft": 0.00001
+        "cpt": 2e-05,
+        "sft": 1e-05
       }
     },
     "ple_readers": {
       "optimizer": "muon",
       "weight_decay": 0.1,
       "learning_rate": {
-        "cpt": 0.00002,
-        "sft": 0.00001
+        "cpt": 0.0001,
+        "sft": 5e-05
       }
     },
     "token_embedding_head": {
       "optimizer": "lion",
       "weight_decay": 0,
       "learning_rate": {
-        "cpt": 0.000005,
-        "sft": 0.000003
+        "cpt": 5e-06,
+        "sft": 3e-06
       }
     },
     "ple_ngrams": {
       "optimizer": "lion",
       "weight_decay": 0,
       "learning_rate": {
-        "cpt": 0.000025,
-        "sft": 0.000015
+        "cpt": 2.5e-05,
+        "sft": 1.5e-05
       },
       "trained_learning_rate": {
-        "cpt": 0.000005,
-        "sft": 0.000003
+        "cpt": 5e-06,
+        "sft": 3e-06
       }
     },
     "gates_norm_bias": {
       "optimizer": "lion",
       "weight_decay": 0,
       "learning_rate": {
-        "cpt": 0.000005,
-        "sft": 0.000003
+        "cpt": 5e-06,
+        "sft": 3e-06
       }
     },
     "conv1d": {
       "optimizer": "lion",
       "weight_decay": 0,
       "learning_rate": {
-        "cpt": 0.000005,
-        "sft": 0.000003
+        "cpt": 5e-06,
+        "sft": 3e-06
+      }
+    },
+    "loop_adapters": {
+      "optimizer": "muon",
+      "weight_decay": 0.1,
+      "learning_rate": {
+        "cpt": 0.0001,
+        "sft": 5e-05,
+        "qat": 1e-05
+      }
+    },
+    "architecture_gates": {
+      "optimizer": "lion",
+      "weight_decay": 0,
+      "learning_rate": {
+        "cpt": 0.0001,
+        "sft": 5e-05,
+        "qat": 1e-05
+      }
+    },
+    "lastkv_gates": {
+      "optimizer": "lion",
+      "weight_decay": 0,
+      "learning_rate": {
+        "cpt": 0.0003,
+        "sft": 0.0001,
+        "qat": 3e-05
+      }
+    },
+    "s0_state": {
+      "optimizer": "lion",
+      "weight_decay": 0,
+      "learning_rate": {
+        "cpt": 0.0001,
+        "sft": 5e-05,
+        "qat": 1e-05
       }
     }
   }

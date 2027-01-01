@@ -17,14 +17,34 @@ from training import optimizer_mix as rules
 ENTRY = Path(__file__).resolve().parents[1] / 'kai'
 
 
+def legacy_config():
+    config = rules.load()
+    config['version'] = 1
+    config['groups'] = {name: config['groups'][name] for name in rules.LEGACY_ROLES}
+    config['groups']['ple_readers']['learning_rate'] = dict(cpt=2e-5, sft=1e-5)
+    return rules.validate(config)
+
+
 class MixConfig(unittest.TestCase):
     def test_defaults_and_validation(self):
-        groups = rules.load()['groups']
-        for name in rules.MATRIX_ROLES:
+        config = rules.load()
+        self.assertEqual(config['version'], 2)
+        groups = config['groups']
+        for name in ('attention', 'mlp', 'mtp'):
             self.assertEqual(groups[name], dict(optimizer='muon', weight_decay=.1,
                                                 learning_rate=dict(cpt=2e-5, sft=1e-5)))
-        for name in rules.ROLES[4:]:
+        for name in ('ple_readers', 'loop_adapters'):
+            self.assertEqual(groups[name]['optimizer'], 'muon')
+            self.assertEqual(groups[name]['weight_decay'], .1)
+            self.assertEqual(groups[name]['learning_rate']['cpt'], 1e-4)
+            self.assertEqual(groups[name]['learning_rate']['sft'], 5e-5)
+        for name in set(rules.ROLES) - set(rules.MATRIX_ROLES):
             self.assertEqual((groups[name]['optimizer'], groups[name]['weight_decay']), ('lion', 0.))
+        self.assertEqual(groups['gates_norm_bias']['learning_rate'], dict(cpt=5e-6, sft=3e-6))
+        for name in ('architecture_gates', 's0_state'):
+            self.assertEqual(groups[name]['learning_rate']['cpt'], 1e-4)
+            self.assertEqual(groups[name]['learning_rate']['sft'], 5e-5)
+        self.assertEqual(groups['lastkv_gates']['learning_rate'], dict(cpt=3e-4, sft=1e-4, qat=3e-5))
         for mutation in (
             lambda c: c['groups'].pop('attention'),
             lambda c: c['groups']['conv1d'].update(optimizer='muon'),
@@ -43,6 +63,28 @@ class MixConfig(unittest.TestCase):
         for name in rules.MATRIX_ROLES:
             custom['groups'][name]['optimizer'] = 'lion'
         self.assertFalse(rules.requires_muon('mix', rules.validate(custom)))
+        legacy = legacy_config()
+        self.assertEqual(tuple(legacy['groups']), rules.LEGACY_ROLES)
+        self.assertEqual(rules.roles_for(legacy), rules.LEGACY_ROLES)
+        for bad in (dict(legacy, version=2), dict(config, version=1), dict(config, version=True)):
+            with self.assertRaises(ValueError):
+                rules.validate(bad)
+
+    def test_legacy_compatibility_checks_exact_sources_and_config(self):
+        from training import data_cache_compat as compat
+        pins = compat.MIX_ADAPTATION_RATES
+        latest = {name: pair[1] for name, pair in pins.items()}
+        old = {name: pair[0] for name, pair in pins.items()}
+        current = dict(stage='cpt', optimizer=rules.ID, optimizer_mix=legacy_config(), source_sha256=latest)
+        previous = dict(current, source_sha256=old)
+        self.assertTrue(compat.pre_cpt_tokens_match(previous, current))
+        for name in latest:
+            self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, source_sha256={**latest, name: 'unknown'})))
+            self.assertFalse(compat.pre_cpt_tokens_match(dict(previous, source_sha256={**old, name: 'unknown'}), current))
+        self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, optimizer_mix=rules.load())))
+        changed_config = legacy_config()
+        changed_config['groups']['gates_norm_bias']['learning_rate']['cpt'] = 3e-4
+        self.assertFalse(compat.pre_cpt_tokens_match(previous, dict(current, optimizer_mix=changed_config)))
 
 
 @unittest.skipUnless(all(find_spec(p) for p in ('torch', 'transformers')), 'requires training dependencies')
@@ -73,7 +115,8 @@ class MixedOptimizerTests(unittest.TestCase):
                                   layer_types=(['linear_attention']*3 + ['full_attention'])*6,
                                   tie_word_embeddings=True, mtp_num_hidden_layers=1,
                                   mtp_use_dedicated_embeddings=False)
-        settings = architecture_settings('dualloop', gated_residual=True)
+        settings = architecture_settings('dualloop', gated_residual=True, esc=True, s0=True,
+                                         loop_lora=True, block_attnres=True, lastkv_chunk_size=4)
         index = dict(version=ple_config.VERSION, groups=[1, 3, 5], excluded=[], bigram=[], trigram=[])
         with patch.dict(ple_config.ROWS_BY_VERSION, {ple_config.VERSION: 16}):
             model = Qwen3_5ForCausalLM(config)
@@ -90,8 +133,14 @@ class MixedOptimizerTests(unittest.TestCase):
                 'model.layers.0.linear_attn.A_log': 'gates_norm_bias',
                 'model.layers.3.self_attn.q_proj.weight': 'attention',
                 'model.layers.0.mlp.gate_proj.weight': 'mlp',
-                'model.layers.0.kai_attn_residual.gain': 'gates_norm_bias',
-                'model.loop_gates.0.bias': 'gates_norm_bias',
+                'model.layers.0.kai_attn_residual.gain': 'architecture_gates',
+                'model.loop_gates.0.bias': 'architecture_gates',
+                'model.kai_esc': 'architecture_gates',
+                'model.kai_block_attnres.query': 'architecture_gates',
+                'model.layers.3.kai_lastkv_gate': 'lastkv_gates',
+                'model.layers.0.linear_attn.kai_s0': 's0_state',
+                'model.layers.8.linear_attn.in_proj_qkv.kai_lora_b.weight': 'loop_adapters',
+                'model.layers.8.input_layernorm.kai_second_norm.weight': 'gates_norm_bias',
                 'model.kai_ple.readers.0.gate.weight': 'ple_readers',
                 'model.kai_ple.readers.0.writeback.weight': 'ple_readers',
                 'model.kai_ple.bigram.weight': 'ple_ngrams',
@@ -106,8 +155,24 @@ class MixedOptimizerTests(unittest.TestCase):
 
         grouped = {g['kai_role']: g for g in opt.param_groups}
         self.assertEqual(grouped['ple_ngrams']['lr'], 2.5e-5)
+        self.assertEqual(grouped['gates_norm_bias']['lr'], 5e-6)
+        self.assertEqual(grouped['architecture_gates']['lr'], 1e-4)
+        self.assertEqual(grouped['s0_state']['lr'], 1e-4)
+        self.assertEqual(grouped['lastkv_gates']['lr'], 3e-4)
+        self.assertEqual(grouped['loop_adapters']['lr'], 1e-4)
+        self.assertEqual(grouped['ple_readers']['lr'], 1e-4)
+        legacy = full.optimizer(model, 2e-5, 'mix', stage='cpt', mix_config=legacy_config())
+        legacy_roles = rules.parameter_roles(model, version=1)
+        for key in ('model.layers.0.kai_attn_residual.gain', 'model.loop_gates.0.bias',
+                    'model.kai_esc', 'model.kai_block_attnres.query', 'model.layers.3.kai_lastkv_gate',
+                    'model.layers.0.linear_attn.kai_s0'):
+            self.assertEqual(legacy_roles[id(names[key])], 'gates_norm_bias')
+        self.assertEqual(legacy_roles[id(names['model.layers.8.linear_attn.in_proj_qkv.kai_lora_b.weight'])], 'attention')
+        self.assertEqual([g['kai_role'] for g in legacy.param_groups], list(rules.LEGACY_ROLES))
+        self.assertEqual(next(g['lr'] for g in legacy.param_groups if g['kai_role'] == 'gates_norm_bias'), 5e-6)
         transferred = full.optimizer(model, 2e-5, 'mix', stage='sft', pretrained_ple=True)
         self.assertEqual(next(g['lr'] for g in transferred.param_groups if g['kai_role'] == 'ple_ngrams'), 6e-6)
+        self.assertEqual(next(g['lr'] for g in transferred.param_groups if g['kai_role'] == 'lastkv_gates'), 2e-4)
         schedule = wsd.plan(10)
         rules.apply_schedule(opt, 2e-5, schedule, 0)
         for group in opt.param_groups:

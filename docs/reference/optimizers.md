@@ -30,14 +30,20 @@ Muon is available for full CPT, SFT and QAT on CPU and CUDA. If any selected CUD
 | Attention and DeltaNet linear matrices | Muon | 0.1 | `2e-5` | `1e-5` |
 | MLP matrices | Muon | 0.1 | `2e-5` | `1e-5` |
 | MTP internal linear matrices | Muon | 0.1 | `2e-5` | `1e-5` |
-| PLE gate and writeback matrices | Muon | 0.1 | `2e-5` | `1e-5` |
+| PLE gate and writeback matrices | Muon | 0.1 | `1e-4` | `5e-5` |
+| Loop LoRA matrices | Muon | 0.1 | `1e-4` | `5e-5` |
 | Token embeddings and LM head | Lion | 0 | `5e-6` | `3e-6` |
 | PLE bigram and trigram tables (new) | Lion | 0 | `2.5e-5` | `1.5e-5` |
 | PLE bigram and trigram tables (transferred) | Lion | 0 | `5e-6` | `3e-6` |
-| Loop gates, norms, biases, residual gates and remaining parameters | Lion | 0 | `5e-6` | `3e-6` |
+| Pretrained norms, biases, GDN dynamics and remaining parameters | Lion | 0 | `5e-6` | `3e-6` |
+| Loop / residual gates, ESC, Block AttnRes | Lion | 0 | `1e-4` | `5e-5` |
+| LastKV blending logits | Lion | 0 | `3e-4` | `1e-4` |
+| S0 recurrent initial states | Lion | 0 | `1e-4` | `5e-5` |
 | Conv1D | Lion | 0 | `5e-6` | `3e-6` |
 
 Copy [`training/optimizer_mix.json`](../../training/optimizer_mix.json), set each group's `optimizer`, `weight_decay`, and stage-specific `learning_rate`, then pass `--optimizer-config path.json`. The optional `ple_ngrams.trained_learning_rate` is selected only when `--init-full` carries over an existing PLE table. Missing stage rates use the stage's global rate. An explicit `--learning-rate` scales the group peaks by its ratio to the stage's default global rate. Warmup and WSD preserve the group ratios. The run records every active group's peak rate, and the checkpoint stores the effective config so resuming does not require the original JSON.
+
+Fresh mixed-optimizer runs use config version 2. New zero/identity-initialized KAI parameters have their own adaptation groups; pretrained parameters (including cloned second-visit RMSNorms) retain conservative rates. A LastKV logit initialized at zero blends 50/50, and Lion can move it by at most the sum of effective learning rates. These are practical starting rates, not an experimentally established optimum. Version 1 custom JSON and checkpoints retain their original roles, rates and group order; resume never silently upgrades them. For a new stage using the default config, version 2 applies.
 
 `plan` and `bench-train` accept the same flags. The normal default is unchanged. The same FP32 fallback applies to Muon groups in `mix`, including on T4. Planner budgets the extra temporary VRAM without changing the optimizer. Mix does not support TPU, RL or FSDP CPU offload. It does not enable model features.
 
