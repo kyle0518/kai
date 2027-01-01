@@ -76,6 +76,45 @@ printf '| NVIDIA-SMI 570.00  Driver Version: 570.00   CUDA Version: %s |\\n' "$C
         self.assertIn('not --cpu', failed.stderr)
         self.assertEqual(self.trace.read_text(), before)
 
+    @unittest.skipUnless(sys.version_info[:2] == (3, 12), 'installer targets Python 3.12')
+    def test_cuda_base_then_explicit_wheel_reuses_identical_environment(self):
+        wheel = self.bin / 'my causal wheel.whl'
+        wheel.touch()
+        prepared = self.run_setup('13.2', '--skip-kernels')
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        self.assertIn('GPU kernel setup was skipped', prepared.stdout)
+        self.assertIn('.venv/bin/python -m training.build_causal_conv1d_wheel', prepared.stdout)
+        first = self.trace.read_text().splitlines()
+        self.assertEqual(len(first), 2)
+        self.assertEqual(first[0], 'venv --python 3.12 .venv')
+        self.assertIn('--torch-backend=cu130', first[1])
+        self.assertTrue(first[1].endswith('+cu130'))
+        self.assertFalse(any('gpu-kernels' in line for line in first))
+        complete = self.run_setup('13.2', '--causal-wheel', wheel.name)
+        self.assertEqual(complete.returncode, 0, complete.stderr)
+        calls = self.trace.read_text().splitlines()
+        self.assertEqual(calls[:2], first)
+        self.assertEqual(calls[2], first[1])
+        self.assertEqual(calls[3], f'gpu-kernels --uv --causal-wheel {wheel}')
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(self.trace.read_text().count('venv --python 3.12 .venv'), 1)
+
+    def test_skip_kernels_conflicts_fail_before_install(self):
+        wheel = self.bin / 'ready.whl'
+        wheel.touch()
+        for flags in (('--cpu', '--skip-kernels'),
+                      ('--skip-kernels', '--causal-wheel', wheel.name),
+                      ('--causal-wheel', wheel.name, '--skip-kernels')):
+            with self.subTest(flags=flags):
+                result = self.run_setup('12.8', *flags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('--skip-kernels', result.stderr)
+                self.assertFalse(self.trace.exists())
+        help_result = self.run_setup('fail', '--help')
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.assertIn('--skip-kernels', help_result.stdout)
+        self.assertIn('.venv/bin/python -m training.build_causal_conv1d_wheel', help_result.stdout)
+
     def test_gpu_failures_and_broken_venv_do_not_install_anything(self):
         for driver, msg in [('12.5', 'CUDA 12.6 or newer'), ('N/A', 'did not report a CUDA version'),
                             ('fail', 'Cannot see an NVIDIA GPU')]:

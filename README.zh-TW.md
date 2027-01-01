@@ -55,7 +55,7 @@ git clone https://github.com/kyle0518/kai.git
 cd kai
 ```
 
-**安裝二選一：**有 causal-conv1d wheel 就走 A；沒有 wheel、想直接安裝就走 B。
+**安裝三選一：**有 causal-conv1d wheel 就走 A；想直接安裝走 B；想先自行編譯 wheel 則走 C。
 
 #### A. 用預編譯 wheel 安裝
 
@@ -73,24 +73,57 @@ bash training/setup-uv.sh
 
 腳本會建立 Python 3.12 的 `.venv`、選擇 CUDA PyTorch 並安裝依賴，包含供選用的融合 CE 與解碼器 kernel 使用的固定版本 Liger Kernel，並偵測相容的外部 FlashAttention 後端。如果找不到相容的官方 wheel，會用本機 `nvcc` 編譯 causal-conv1d，可能要等較久。
 
-需要先自行編譯 wheel 時，在編譯機的 KAI 目錄執行：
+若某項 CUDA 必裝套件失敗，安裝器仍會嘗試不依賴該項目的其他套件，最後逐項顯示 READY、FAILED 或 SKIPPED。causal-conv1d 編譯失敗也不會阻擋 FLA 與 Liger 安裝。成功的套件會保留；所有必裝套件通過版本及匯入檢查前，setup 仍會以非零狀態結束。
+
+#### C. 先自行編譯 wheel，再安裝 CUDA 核心
+
+先建立相同的 Python 3.12、固定版本 CUDA PyTorch 環境，**不安裝或編譯 GPU 核心**：
 
 ```bash
-python -m training.build_causal_conv1d_wheel --output wheelhouse
+bash training/setup-uv.sh --skip-kernels
 ```
 
-`--jobs N` 可限制並行編譯數；記憶體吃緊時用 `--jobs 1`。將匯出的 `.whl` 與 `.whl.json` 一起存到持久儲存，再複製到訓練機的 `wheelhouse/`。
+從原始碼編譯需要真正安裝含相容 `nvcc` 的 CUDA 工具組和 C++ 編譯器。`nvidia-smi` 顯示的 CUDA 版本是驅動支援版本，不代表本機已安裝該版本的編譯工具。編譯前確認實際環境：
 
-#### 安裝後檢查
+```bash
+nvidia-smi
+command -v nvcc && nvcc --version
+.venv/bin/python -c 'import torch; from torch.utils.cpp_extension import CUDA_HOME; print("PyTorch CUDA:", torch.version.cuda); print("CUDA_HOME:", CUDA_HOME)'
+```
+
+若 PyTorch 是 CUDA 13.0 版，需要 CUDA 13 工具組；必要時將 `CUDA_HOME` 指向實際安裝的工具組目錄。若沒有編譯工具，可以改用相容的預編譯 wheel。
+
+用剛建立的 Python 執行編譯，不要使用系統或 Notebook 的 Python：
+
+```bash
+.venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse
+```
+
+最後使用匯出的 wheel 完成安裝（下列萬用字元只適用於恰好有一個符合的 wheel，否則請指定確切檔名）：
+
+```bash
+bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
+```
+
+這一步沿用已建立的固定 PyTorch，安裝其餘 CUDA 套件，不會重新編譯 causal-conv1d。`--jobs N` 可限制並行編譯數；記憶體吃緊時用 `--jobs 1`。將匯出的 `.whl` 與 `.whl.json` 一起存到持久儲存，需要時再複製到相符的訓練環境。
+
+#### 啟用環境
+
+每次開新的 Bash 終端機時啟用一次。若 Notebook 每行指令都另開 shell，則直接使用 `.venv/bin/python`。
 
 ```bash
 source .venv/bin/activate
+```
+
+#### 選用：檢查環境
+
+```bash
 ./kai doctor
 ```
 
 在 Jupyter／Kaggle 的 KAI checkout 中，每次啟動 Notebook 核心只需執行一次 `%load_ext training.notebook`，之後 cell 可直接用 `%kai doctor` 或 `%kai verify cpt --kai`。CLI 參數相同，執行中保留即時 log，成功後改成結構化報告。詳見 [Notebook CLI 說明](docs/reference/cli-reference.zh-TW.md#train)。
 
-看到 `GPU environment checks passed` 再繼續。若要驗證 Gated DeltaNet 加速核心也能實際運作：
+若執行 Doctor，看到 `GPU environment checks passed` 代表環境預檢通過。若要驗證 Gated DeltaNet 加速核心也能實際運作：
 
 ```bash
 ./kai doctor --require-gdn-kernels
@@ -136,12 +169,12 @@ export WANDB_PROJECT=YOUR_PROJECT
 以下範例統一使用：
 
 ```bash
-D="$PWD/work"
+WORK_DIR="$PWD/work"
 MODEL="Qwen/Qwen3.5-0.8B" # 快速驗證範例；可換成相容的 Dense 模型或本機 snapshot。
-mkdir -p "$D/data" "$D/runs"
+mkdir -p "$WORK_DIR/data/raw" "$WORK_DIR/private" "$WORK_DIR/runs"
 ```
 
-請把 `D` 換成有足夠空間的持久路徑。只使用有訓練許可的資料，並保留來源、版本與審核紀錄。
+請把 `WORK_DIR` 換成有足夠空間的持久路徑。CPT 原始 TXT 放在 `$WORK_DIR/data/raw`，清理與準備產物放在 `$WORK_DIR/data` 下，SFT／RL 私有原始資料放在 `$WORK_DIR/private`，訓練產物放在 `$WORK_DIR/runs`。只使用有訓練許可的資料，並保留來源、版本與審核紀錄。
 
 三個階段都依同一個節奏進行：
 
@@ -168,8 +201,8 @@ mkdir -p "$D/data" "$D/runs"
 | `--epochs N`／`--max-steps N` | 資料輪數或累計更新步數上限 |
 | `--eval-every N|auto` | 週期性驗證間隔；`auto` 自動校準到約 5% 額外開銷，`0` 只保留初始／最終驗證 |
 | `--save-best` | 保留已核對的最佳 checkpoint；可用 `--best-loss-ema` 平滑挑選 |
-| `--resume CHECKPOINT` | 續跑同一個階段，保留 optimizer 狀態 |
-| `--init-full RUN_DIR` | 接續另一個階段的模型權重，建立新的 optimizer |
+| `--resume CHECKPOINT` | 續跑相同階段與已準備資料，保留 optimizer 狀態 |
+| `--init-full RUN_DIR` | 從完成的模型權重開始新階段或新一批 CPT 資料，建立新的 optimizer |
 
 完整預設值與參數見[命令參考](docs/reference/cli-reference.zh-TW.md)。
 
@@ -189,15 +222,15 @@ mkdir -p "$D/data" "$D/runs"
 
 ### 1.1 準備正文資料
 
-每個 UTF-8 TXT 放一本書或一篇文章，檔名唯一，至少準備兩個獨立來源家族。已有 JSONL 時，每行提供不重複的 `doc_id` 與 `text`；同一本書的章節要共用 `family_id`。
+每個 UTF-8 TXT 放一本書或一篇文章，存入 `$WORK_DIR/data/raw`，檔名唯一，至少準備兩個獨立來源家族。清理指令明確指定這個原始目錄，將清理後的語料與 manifest 寫到目錄外。已有 JSONL 時，每行提供不重複的 `doc_id` 與 `text`；同一本書的章節要共用 `family_id`。
 
 ```bash
-./kai clean --input "/path/to/your/txt-folder" \
-  --output "$D/data/books.jsonl" \
-  --manifest "$D/data/books-clean.json" --preview
+./kai clean --input "$WORK_DIR/data/raw" \
+  --output "$WORK_DIR/data/corpus.jsonl" \
+  --manifest "$WORK_DIR/data/corpus-clean.json" --preview
 
-./kai prepare cpt --input "$D/data/books.jsonl" \
-  --output "$D/data/cpt" --preview
+./kai prepare cpt --input "$WORK_DIR/data/corpus.jsonl" \
+  --output "$WORK_DIR/data/cpt" --preview
 ```
 
 - `clean --preview`：檢查清理掉哪些非正文內容。
@@ -212,24 +245,31 @@ CPT 預設每段 2,048 tokens；長文會切成接續視窗，不跨視窗保留
 ### 1.2 預檢
 
 ```bash
-./kai prepare cpt --check --output "$D/data/cpt"
+./kai prepare cpt --check --output "$WORK_DIR/data/cpt"
 
-./kai train cpt --dry-run --data "$D/data/cpt" \
+./kai train cpt --dry-run --kai --data "$WORK_DIR/data/cpt" \
   --model "$MODEL" --no-hf-upload
 ```
 
 ### 1.3 規劃與訓練
 
 ```bash
-./kai plan cpt --model "$MODEL" --data "$D/data/cpt"
-
-./kai train cpt --model "$MODEL" \
-  --data "$D/data/cpt" \
-  --output "$D/runs/cpt" \
-  --epochs 1
+./kai plan cpt --kai --model "$MODEL" \
+  --data "$WORK_DIR/data/cpt" --output "$WORK_DIR/runs/cpt"
 ```
 
-優先採用 `plan` 印出的建議命令。`plan` 會依可見 GPU 的剩餘顯存與資料量，估計可用的訓練配置。
+Plan 最後印出 **Recommended usage** 時，直接複製其完整的 `./kai train cpt ...` 指令執行即可。如果有 `CUDA_VISIBLE_DEVICES` 前綴也一併複製，保留選定的模型、架構、optimizer、精度、batch、累積及其他執行設定。Plan 已包含指定的資料及輸出路徑（輸出目錄若已存在，會選擇新的子目錄）；後續階段使用實際印出的 run 路徑。若想改訓練量或會影響測速的設定，先在 Plan 指定，而非直接改掉實測結果。
+
+已在前面設定 `HF_CHECKPOINT_REPO`、`WANDB_PROJECT` 時，訓練會讀取這些環境變數，不必在 Plan 產生的指令中重複填寫。需要時可附加明確的 `--hf-repo OWNER/PRIVATE_MODEL_REPO` 或 `--wandb-project PROJECT`；若改實測配置請重新 Plan。
+
+**CPT 續訓：** 相同資料中斷後，沿用原本 train 指令，加上 `--resume` 與其 checkpoint。若換一批準備好的 CPT 資料，prepare 時保留既有驗證切分，並用 `--init-full` 指向前一個已完成的 run，繼承其架構及權重，重新建立 optimizer 與資料游標。例如已備妥 `$WORK_DIR/data/cpt-next` 後：
+
+```bash
+./kai train cpt --data "$WORK_DIR/data/cpt-next" \
+  --init-full "$WORK_DIR/runs/cpt" --output "$WORK_DIR/runs/cpt-next"
+```
+
+續訓時使用實際前一輪 run 路徑及相容的實測執行設定，不要另加架構預設來覆寫 checkpoint。
 
 ### 1.4 驗收與交給 SFT
 
@@ -245,12 +285,12 @@ checkpoint.pt
 備好 SFT 資料後，若要接著做 SFT，使用實際完成的 CPT run 目錄：
 
 ```bash
-./kai train sft --data "$D/data/sft" \
-  --init-full "$D/runs/cpt" \
-  --output "$D/runs/sft-from-cpt"
+./kai train sft --data "$WORK_DIR/data/sft" \
+  --init-full "$WORK_DIR/runs/cpt" \
+  --output "$WORK_DIR/runs/sft-from-cpt"
 ```
 
-`--init-full` 用於切換階段；同階段續跑才使用 `--resume`。同時保留直接 SFT 對照，才能判斷 CPT 是否真的帶來增益。
+`--init-full` 用於新階段或新一批 CPT 資料；相同階段與相同已準備資料才使用 `--resume`。同時保留直接 SFT 對照，才能判斷 CPT 是否真的帶來增益。
 
 更多細節見 [CPT 階段說明](docs/guides/training-stages.zh-TW.md#cpt)與[資料格式](docs/data-formats.zh-TW.md)。
 
@@ -285,10 +325,10 @@ checkpoint.pt
 ### 2.2 資料路線 A：使用自有對話
 
 ```bash
-./kai prepare sft --input "$D/private/dialogues.jsonl" \
-  --reviewed --output "$D/data/sft" --preview
+./kai prepare sft --input "$WORK_DIR/private/dialogues.jsonl" \
+  --reviewed --output "$WORK_DIR/data/sft" --preview
 
-./kai prepare sft --check --output "$D/data/sft"
+./kai prepare sft --check --output "$WORK_DIR/data/sft"
 ```
 
 `--reviewed` 代表你已完成人工審核，不是自動審核。來源、版本與使用許可請另行記錄。
@@ -322,8 +362,8 @@ SFT Studio 可搭配 OpenAI、Mistral 或 Gemini，以 KAI 人設及選用的 Si
 
 ./kai prepare sft \
   --input "$HOME/.local/share/kai/sft-studio/approved.jsonl" \
-  --reviewed --output "$D/data/sft-canary"
-./kai prepare sft --check --output "$D/data/sft-canary"
+  --reviewed --output "$WORK_DIR/data/sft-canary"
+./kai prepare sft --check --output "$WORK_DIR/data/sft-canary"
 ```
 
 角色卡匯入：
@@ -343,58 +383,46 @@ Provider 暴露的 reasoning 文字／摘要與 reasoning token 數會另存到 
 ### 2.4 預檢
 
 ```bash
-./kai train sft --dry-run --data "$D/data/sft" \
+./kai train sft --dry-run --kai --data "$WORK_DIR/data/sft" \
   --model "$MODEL" --no-hf-upload
 ```
 
-若使用 SFT Studio 資料，把 `--data` 換成 `$D/data/sft-canary`。
+若使用 SFT Studio 資料，把 `--data` 換成 `$WORK_DIR/data/sft-canary`。
 
 ### 2.5 規劃與訓練
 
 建議至少保留兩個版本：直接 SFT 對照，以及選擇性的 CPT＋SFT。
 
-```bash
-./kai plan sft --model "$MODEL" --data "$D/data/sft"
-```
-
 **直接 SFT：**
 
 ```bash
-./kai train sft --model "$MODEL" \
-  --data "$D/data/sft" \
-  --output "$D/runs/sft-direct" \
-  --max-length 2048 --epochs 1
+./kai plan sft --kai --model "$MODEL" \
+  --data "$WORK_DIR/data/sft" --output "$WORK_DIR/runs/sft-direct"
 ```
 
-**CPT＋SFT：**
+直接複製並執行 Plan 最後的完整 **Recommended usage** 指令，包含可能出現的 GPU 選擇前綴與實測設定；Plan 已帶入選定的資料與輸出路徑。選用的 HF／W&B 設定可由環境變數讀取，或按照 CPT 段落所述附加。
+
+**CPT＋SFT（繼承已完成的 checkpoint）：**
 
 ```bash
-./kai train sft --data "$D/data/sft" \
-  --init-full "$D/runs/cpt" \
-  --output "$D/runs/sft-from-cpt" \
+./kai train sft --data "$WORK_DIR/data/sft" \
+  --init-full "$WORK_DIR/runs/cpt" \
+  --output "$WORK_DIR/runs/sft-from-cpt" \
   --max-length 2048 --epochs 1
 ```
 
 ### 2.6 續跑與評估
 
-同階段續跑要保持資料、底模、架構與超參數一致，並傳入上一輪的 `checkpoint.pt`：
-
-```bash
-./kai train sft --data "$D/data/sft" \
-  --init-full "$D/runs/cpt" \
-  --output "$D/runs/sft-resumed" \
-  --resume "$D/runs/sft-from-cpt/checkpoint.pt" \
-  --max-length 2048 --epochs 2
-```
+同階段續跑要保持資料、底模、架構與相容的超參數一致。沿用中斷前的實際 train 指令，加上 `--resume "$WORK_DIR/runs/sft-from-cpt/checkpoint.pt"`（替換成實際 checkpoint 路徑），需要時將 `--output` 換成新的 run 目錄。在記錄的排程允許下才增加總 epochs 或 steps，保留原架構及執行設定。
 
 評估：
 
 ```bash
-./kai eval --device cuda --full-run "$D/runs/sft-direct" \
-  --output "$D/runs/eval-sft-direct"
+./kai eval --device cuda --full-run "$WORK_DIR/runs/sft-direct" \
+  --output "$WORK_DIR/runs/eval-sft-direct"
 
-./kai eval --device cuda --full-run "$D/runs/sft-from-cpt" \
-  --output "$D/runs/eval-sft-from-cpt"
+./kai eval --device cuda --full-run "$WORK_DIR/runs/sft-from-cpt" \
+  --output "$WORK_DIR/runs/eval-sft-from-cpt"
 ```
 
 以相同題目與解碼設定比較原版、直接 SFT 與 CPT＋SFT，並進行人工盲評；不要只看訓練 loss。
@@ -402,11 +430,11 @@ Provider 暴露的 reasoning 文字／摘要與 reasoning token 數會另存到 
 Studio canary 要先封存 protocol，並綁定實際的 prepared 資料：
 
 ```bash
-./kai eval --write-seal "$D/runs/eval-canary-seal.json" --profile quick
-./kai eval --device cuda --full-run "$D/runs/sft-canary" \
-  --prepared-data "$D/data/sft-canary" \
-  --seal "$D/runs/eval-canary-seal.json" --profile quick \
-  --output "$D/runs/eval-sft-canary"
+./kai eval --write-seal "$WORK_DIR/runs/eval-canary-seal.json" --profile quick
+./kai eval --device cuda --full-run "$WORK_DIR/runs/sft-canary" \
+  --prepared-data "$WORK_DIR/data/sft-canary" \
+  --seal "$WORK_DIR/runs/eval-canary-seal.json" --profile quick \
+  --output "$WORK_DIR/runs/eval-sft-canary"
 ```
 
 填完 `review.jsonl` 的所有 labels 後，用 `--report-only` 更新報表，再以 `./kai release` 驗證並核准產物鏈。
@@ -421,7 +449,7 @@ Studio canary 要先封存 protocol，並綁定實際的 prepared 資料：
 
 ```bash
 uv pip install -r training/requirements-chat.txt
-./kai chat --checkpoint "$D/runs/sft-direct" --device cuda
+./kai chat --checkpoint "$WORK_DIR/runs/sft-direct" --device cuda
 ```
 
 開啟 `http://127.0.0.1:7860`。預設只綁定 loopback；`--share` 會明確建立公開的 Gradio 連結。`--host 0.0.0.0` 會將 UI 暴露到 loopback 之外，請只在可信網路使用。`--checkpoint` 可接 checkpoint 檔案或 run 目錄；傳目錄時優先使用 `checkpoint.pt`，要與最佳存檔對話請明確傳入 `checkpoint.best.pt`。
@@ -456,28 +484,28 @@ uv pip install -r training/requirements-chat.txt
 
 ### 3.2 切分、檢查與預檢
 
-RL 沒有 `plan` 子命令；`--init-full` 必須指向完成的全參數 Dense SFT run。
+RL 沒有 `plan` 子命令；`--init-full` 必須指向完成的全參數 Dense SFT run，而非前面 KAI 的直接 SFT checkpoint。若需要另外準備相容的 Dense SFT 對照，SFT Plan **不加** `--kai`，將輸出指定為 `--output "$WORK_DIR/runs/sft-dense"`，再直接執行 Recommended usage 指令。RL 使用實際完成的 Dense run。
 
 ```bash
-./kai prepare rl --input "$D/private/rl.jsonl" \
-  --output "$D/data/rl" --preview
+./kai prepare rl --input "$WORK_DIR/private/rl.jsonl" \
+  --output "$WORK_DIR/data/rl" --preview
 
-./kai prepare rl --check --output "$D/data/rl"
+./kai prepare rl --check --output "$WORK_DIR/data/rl"
 
-./kai train rl --dry-run --data "$D/data/rl" \
-  --init-full "$D/runs/sft-direct" --no-hf-upload
+./kai train rl --dry-run --data "$WORK_DIR/data/rl" \
+  --init-full "$WORK_DIR/runs/sft-dense" --no-hf-upload
 ```
 
 需要離線繁體中文代號更新題時，可先產生 JSON 答案並用反向重播檢查，再切分：
 
 ```bash
-./kai rl-data generate --output "$D/private/rl-code.jsonl" \
+./kai rl-data generate --output "$WORK_DIR/private/rl-code.jsonl" \
   --families 40 --variants 2
-./kai rl-data check --input "$D/private/rl-code.jsonl"
-./kai prepare rl --input "$D/private/rl-code.jsonl" --output "$D/data/rl-code"
+./kai rl-data check --input "$WORK_DIR/private/rl-code.jsonl"
+./kai prepare rl --input "$WORK_DIR/private/rl-code.jsonl" --output "$WORK_DIR/data/rl-code"
 
-./kai train rl --dry-run --data "$D/data/rl-code" \
-  --init-full "$D/runs/sft-direct" --verifier json \
+./kai train rl --dry-run --data "$WORK_DIR/data/rl-code" \
+  --init-full "$WORK_DIR/runs/sft-dense" --verifier json \
   --max-length 512 --max-new-tokens 32 --group-size 4 \
   --rollout-batch-size 4 --no-hf-upload
 ```
@@ -487,9 +515,9 @@ RL 沒有 `plan` 子命令；`--init-full` 必須指向完成的全參數 Dense 
 ### 3.3 小步驟試跑
 
 ```bash
-./kai train rl --data "$D/data/rl" \
-  --init-full "$D/runs/sft-direct" \
-  --output "$D/runs/rl" \
+./kai train rl --data "$WORK_DIR/data/rl" \
+  --init-full "$WORK_DIR/runs/sft-dense" \
+  --output "$WORK_DIR/runs/rl" \
   --max-steps 20 --group-size 4 \
   --rollout-batch-size 4 --eval-every 5
 ```
@@ -499,8 +527,8 @@ RL 沒有 `plan` 子命令；`--init-full` 必須指向完成的全參數 Dense 
 ### 3.4 評估與退回條件
 
 ```bash
-./kai eval --device cuda --full-run "$D/runs/rl" \
-  --output "$D/runs/eval-rl"
+./kai eval --device cuda --full-run "$WORK_DIR/runs/rl" \
+  --output "$WORK_DIR/runs/eval-rl"
 ```
 
 分別以相同題目與解碼設定評估 SFT 和 RL，比較未見家族的正確率、格式與人工盲評，並保留同預算的 SFT 對照。

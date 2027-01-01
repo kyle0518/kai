@@ -33,7 +33,17 @@ CUDA 安裝流程在 PyTorch 裝好後，會安裝固定版本的 `flash-linear-
 
 ```bash
 bash training/setup-uv.sh
+```
+
+在終端機另外啟用環境：
+
+```bash
 source .venv/bin/activate
+```
+
+選用的環境檢查：
+
+```bash
 ./kai doctor
 ```
 
@@ -43,17 +53,39 @@ source .venv/bin/activate
 
 若這次必須要快路徑，可加 `--require-gdn-kernels`，任何參與的 GPU 未通過都直接報錯。若要做慢路徑對照，或遇到 CUDA 核心讓當前程序無法繼續，用 `--gdn-kernels off` 在新程序停用選用核心，不影響完整注意力的 SDPA。DDP 各 rank 檢查自己的 GPU，並採用共同可用路徑；`--split-model` 檢查兩張卡。`run.json` 記錄每張卡的路徑、理由和套件版本。完整注意力與 GDN 核心都要保持原設定和相同套件版本才適合精確續跑。
 
+固定版本 FLA 0.6.2 的 CUDA extra 不依賴 causal-conv1d（該依賴屬另一個 conv1d extra）。KAI 分別安裝 causal-conv1d、FLA CUDA 與基礎版 Liger；causal 編譯失敗不會阻擋另外兩項，套件依賴解析也不能偷裝未驗證的 causal-conv1d wheel。安裝器逐項回報、保留成功套件；必裝套件有任一未通過就以非零狀態結束。
+
 ### 預先編譯與匯出 causal-conv1d wheel
 
-在有 CUDA PyTorch 和相容編譯工具的 Linux 機器上，啟用與目標訓練機相符的 Python 環境。可以在開訓前先編譯一次：
+在 Linux GPU 主機先建立目標 Python 3.12 與固定版本的 CUDA PyTorch，不安裝或編譯 GPU 核心：
 
 ```bash
-python -m training.build_causal_conv1d_wheel --output wheelhouse
+bash training/setup-uv.sh --skip-kernels
+```
+
+檢查實際 CUDA 工具組。`nvidia-smi` 顯示驅動支援版本；`nvcc --version` 顯示實際安裝的編譯器版本；`torch.version.cuda` 則是 PyTorch 的 CUDA 版本。CUDA 13.0 PyTorch 需要 CUDA 13 工具組；若缺少就先安裝，並將 `CUDA_HOME` 指向實際工具組目錄。
+
+```bash
+nvidia-smi
+command -v nvcc && nvcc --version
+.venv/bin/python -c 'import torch; from torch.utils.cpp_extension import CUDA_HOME; print("PyTorch CUDA:", torch.version.cuda); print("CUDA_HOME:", CUDA_HOME)'
+```
+
+使用剛建立的 Python 編譯（若已有另外一套相符的 CUDA 環境，則使用該環境的 Python 3.11 以上）：
+
+```bash
+.venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse
+```
+
+使用匯出的 wheel 完成安裝；例如 wheelhouse 只有一個符合的 wheel：
+
+```bash
+bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
 腳本會核對 PyPI 原始碼的 SHA-256，再用目前的 PyTorch 編譯。產出包括真正的 `.whl` 和一份 JSON，記錄 Python、PyTorch、CUDA、C++ ABI 及 wheel 雜湊。不會開始訓練，也不會更換 PyTorch。若已備妥固定版原始碼壓縮檔，可用 `--source-archive PATH`；用 `--jobs N` 可指定編譯並行數。
 
-不同目標環境請分開放。把 wheel 和 JSON 複製到環境相符的 Linux 訓練機，用 `bash training/setup-uv.sh --causal-wheel PATH_TO_WHEEL` 指定 wheel。若已裝好 CUDA PyTorch，可改用 `./kai setup --causal-wheel PATH_TO_WHEEL`。安裝會確認 wheel 與目標環境相容，其他依賴照常安裝；最後跑 `./kai doctor --require-gdn-kernels`。這支腳本只匯出 causal-conv1d；若要完全離線用 `./kai setup --wheelhouse ...`，還要準備 FLA 和其他依賴。
+不同目標環境請分開放。把 wheel 和 JSON 複製到環境相符的 Linux 訓練機，用 `bash training/setup-uv.sh --causal-wheel PATH_TO_WHEEL` 指定 wheel。若已裝好 CUDA PyTorch，可改用 `./kai setup --causal-wheel PATH_TO_WHEEL`。安裝會確認 wheel 與目標環境相容，其他依賴照常安裝；可另外用 `./kai doctor --require-gdn-kernels` 檢查 GPU 核心。這支腳本只匯出 causal-conv1d；若要完全離線用 `./kai setup --wheelhouse ...`，還要準備 FLA 和其他依賴。
 
 [FLA 安裝說明](https://github.com/fla-org/flash-linear-attention/blob/v0.6.2/INSTALL.md) · [causal-conv1d 專案與 wheel](https://github.com/Dao-AILab/causal-conv1d) · [Transformers 的本機核心選擇](https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/integrations/hub_kernels.py)
 

@@ -56,7 +56,7 @@ git clone https://github.com/kyle0518/kai.git
 cd kai
 ```
 
-**Choose one install route.** Use A when you have a causal-conv1d wheel. Use B for a direct install without a wheel.
+**Choose one install route.** Use A when you have a causal-conv1d wheel, B for direct installation, or C to build your own wheel first.
 
 #### A. Install with a prebuilt wheel
 
@@ -74,24 +74,57 @@ bash training/setup-uv.sh
 
 Setup creates a Python 3.12 `.venv`, selects the CUDA PyTorch build, and installs dependencies, including pinned Liger Kernel for the optional fused CE and decoder kernels, and detects compatible optional FlashAttention backends. If no compatible official wheel is available, it compiles causal-conv1d with local `nvcc`, which can take a while.
 
-To build the wheel first, run this in the KAI checkout on the build machine:
+If one required CUDA package fails, setup still attempts the independent packages and reports each as READY, FAILED or SKIPPED. A failing causal-conv1d build does not stop FLA or Liger installation. Successful packages remain installed; setup exits nonzero until every required package passes its import/version check.
+
+#### C. Build your own wheel before installing CUDA kernels
+
+Prepare the same pinned Python 3.12 and CUDA PyTorch environment **without** installing or compiling GPU kernels:
 
 ```bash
-python -m training.build_causal_conv1d_wheel --output wheelhouse
+bash training/setup-uv.sh --skip-kernels
 ```
 
-Use `--jobs N` to limit parallel compiler processes; use `--jobs 1` when RAM is tight. Save the `.whl` and `.whl.json` on persistent storage, then copy both to the training machine's `wheelhouse/`.
+A source build needs a real CUDA toolkit with a compatible `nvcc` and C++ compiler. The CUDA version in `nvidia-smi` is driver compatibility, not proof that the local toolkit is installed. Check the actual environment before compiling:
 
-#### Check the environment
+```bash
+nvidia-smi
+command -v nvcc && nvcc --version
+.venv/bin/python -c 'import torch; from torch.utils.cpp_extension import CUDA_HOME; print("PyTorch CUDA:", torch.version.cuda); print("CUDA_HOME:", CUDA_HOME)'
+```
+
+For CUDA 13.0 PyTorch, you need a CUDA 13 toolkit; point `CUDA_HOME` to the actual installed toolkit if necessary. Use a compatible prebuilt wheel instead if you do not have a compiler.
+
+Build with the prepared interpreter, not the system or notebook Python:
+
+```bash
+.venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse
+```
+
+Finish setup using the exported wheel (the glob below requires exactly one matching wheel; otherwise specify its exact filename):
+
+```bash
+bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
+```
+
+This reuses the existing pinned PyTorch and installs the remaining CUDA packages without rebuilding causal-conv1d. Use `--jobs N` to limit parallel compiler processes; use `--jobs 1` when RAM is tight. Save the `.whl` and `.whl.json` on persistent storage and copy both to a matching training environment if needed.
+
+#### Activate the environment
+
+In a Bash terminal, activate the prepared environment once per shell. If notebook commands run in separate shells, use `.venv/bin/python` explicitly instead.
 
 ```bash
 source .venv/bin/activate
+```
+
+#### Optional: check the environment
+
+```bash
 ./kai doctor
 ```
 
 In Jupyter/Kaggle, from the KAI checkout, run `%load_ext training.notebook` once per kernel, then use `%kai doctor` or `%kai verify cpt --kai` in a cell. The same CLI arguments apply, with live logs replaced by the final report on success. See the [notebook CLI instructions](docs/reference/cli-reference.md#train).
 
-Continue after `GPU environment checks passed`. To require working Gated DeltaNet acceleration:
+If you run Doctor, `GPU environment checks passed` confirms the preflight. To require working Gated DeltaNet acceleration:
 
 ```bash
 ./kai doctor --require-gdn-kernels
@@ -137,12 +170,12 @@ export WANDB_PROJECT=YOUR_PROJECT
 The examples below use:
 
 ```bash
-D="$PWD/work"
+WORK_DIR="$PWD/work"
 MODEL="Qwen/Qwen3.5-0.8B" # Example for rapid validation; select a compatible Dense model or local snapshot.
-mkdir -p "$D/data" "$D/runs"
+mkdir -p "$WORK_DIR/data/raw" "$WORK_DIR/private" "$WORK_DIR/runs"
 ```
 
-Replace `D` with persistent storage that has enough space. Use only data you are authorized to train on, and retain source, version, and review records.
+Replace `WORK_DIR` with persistent storage that has enough space. Put original CPT TXT files in `$WORK_DIR/data/raw`, cleaned and prepared outputs under `$WORK_DIR/data`, private SFT/RL source data in `$WORK_DIR/private`, and training outputs under `$WORK_DIR/runs`. Use only data you are authorized to train on, and retain source, version, and review records.
 
 All three stages follow the same rhythm:
 
@@ -169,8 +202,8 @@ Shared options:
 | `--epochs N` / `--max-steps N` | Full passes through the data or a cap on total optimizer updates |
 | `--eval-every N|auto` | Periodic validation interval; `auto` calibrates to about 5% overhead, `0` keeps only initial/final validation |
 | `--save-best` | Keep a verified best checkpoint; optionally smooth selection with `--best-loss-ema` |
-| `--resume CHECKPOINT` | Continue the same stage with optimizer state |
-| `--init-full RUN_DIR` | Continue from another stage's weights with a fresh optimizer |
+| `--resume CHECKPOINT` | Continue the same stage and prepared data with optimizer state |
+| `--init-full RUN_DIR` | Start a new stage or a new CPT data batch from completed weights with a fresh optimizer |
 
 See the [command reference](docs/reference/cli-reference.md) for defaults and all options.
 
@@ -190,15 +223,15 @@ If the goal is only to improve dialogue behavior, start with direct SFT instead.
 
 ### 1.1 Prepare the text data
 
-Use one UTF-8 TXT file per book or article, with unique filenames and at least two independent source families. Existing JSONL can instead provide a unique `doc_id` and `text` on each line. Chapters from the same book must share a `family_id`.
+Put one UTF-8 TXT file per book or article in `$WORK_DIR/data/raw`, with unique filenames and at least two independent source families. The cleaning command reads that explicit folder and writes the cleaned corpus and manifest outside it. Existing JSONL can instead provide a unique `doc_id` and `text` on each line. Chapters from the same book must share a `family_id`.
 
 ```bash
-./kai clean --input "/path/to/your/txt-folder" \
-  --output "$D/data/books.jsonl" \
-  --manifest "$D/data/books-clean.json" --preview
+./kai clean --input "$WORK_DIR/data/raw" \
+  --output "$WORK_DIR/data/corpus.jsonl" \
+  --manifest "$WORK_DIR/data/corpus-clean.json" --preview
 
-./kai prepare cpt --input "$D/data/books.jsonl" \
-  --output "$D/data/cpt" --preview
+./kai prepare cpt --input "$WORK_DIR/data/corpus.jsonl" \
+  --output "$WORK_DIR/data/cpt" --preview
 ```
 
 - `clean --preview`: inspect what was removed from the source text.
@@ -213,24 +246,31 @@ CPT defaults to 2,048-token windows. Long documents are split into consecutive w
 ### 1.2 Preflight
 
 ```bash
-./kai prepare cpt --check --output "$D/data/cpt"
+./kai prepare cpt --check --output "$WORK_DIR/data/cpt"
 
-./kai train cpt --dry-run --data "$D/data/cpt" \
+./kai train cpt --dry-run --kai --data "$WORK_DIR/data/cpt" \
   --model "$MODEL" --no-hf-upload
 ```
 
 ### 1.3 Plan and train
 
 ```bash
-./kai plan cpt --model "$MODEL" --data "$D/data/cpt"
-
-./kai train cpt --model "$MODEL" \
-  --data "$D/data/cpt" \
-  --output "$D/runs/cpt" \
-  --epochs 1
+./kai plan cpt --kai --model "$MODEL" \
+  --data "$WORK_DIR/data/cpt" --output "$WORK_DIR/runs/cpt"
 ```
 
-Prefer the command printed by `plan`. The planner uses visible GPU memory and the prepared data to estimate viable training configurations.
+When Plan prints **Recommended usage**, copy its entire generated `./kai train cpt ...` command into the terminal and run it. Keep the `CUDA_VISIBLE_DEVICES` prefix if present, and the chosen model, architecture, optimizer, precision, batch, accumulation and other runtime flags. Plan already includes your data and output paths (and selects a new child if the output exists). Use the actual printed output directory for subsequent stages. Set desired training duration or other measured options on Plan rather than overwriting its measured configuration afterwards.
+
+If you configured `HF_CHECKPOINT_REPO` and `WANDB_PROJECT` above, training reads those environment variables; they need not appear in the generated command. You may append an explicit `--hf-repo OWNER/PRIVATE_MODEL_REPO` or `--wandb-project PROJECT` if needed; do not change the measured training flags without replanning.
+
+**CPT continuation:** to continue the same data after interruption, reuse the original train command and supply `--resume` with its checkpoint. For a new prepared CPT data batch, keep the previous validation split when preparing it and use `--init-full` with the completed previous run; this inherits its architecture and weights but starts a fresh optimizer and data cursor. For example, after preparing `$WORK_DIR/data/cpt-next`:
+
+```bash
+./kai train cpt --data "$WORK_DIR/data/cpt-next" \
+  --init-full "$WORK_DIR/runs/cpt" --output "$WORK_DIR/runs/cpt-next"
+```
+
+For a continuation, use the actual prior run path and its compatible measured runtime settings; do not add a new architecture preset just to override a checkpoint.
 
 ### 1.4 Validate and hand off to SFT
 
@@ -246,12 +286,12 @@ checkpoint.pt
 Once the SFT dataset is ready, pass the actual completed CPT run directory:
 
 ```bash
-./kai train sft --data "$D/data/sft" \
-  --init-full "$D/runs/cpt" \
-  --output "$D/runs/sft-from-cpt"
+./kai train sft --data "$WORK_DIR/data/sft" \
+  --init-full "$WORK_DIR/runs/cpt" \
+  --output "$WORK_DIR/runs/sft-from-cpt"
 ```
 
-Use `--init-full` when changing stages. Use `--resume` only to continue the same stage. Keep a direct-SFT baseline so you can tell whether CPT actually helps.
+Use `--init-full` for a new stage (or new CPT data batch). Use `--resume` only for the same stage and prepared data. Keep a direct-SFT baseline so you can tell whether CPT actually helps.
 
 See the [CPT stage guide](docs/guides/training-stages.md#cpt) and [data formats](docs/data-formats.md) for details.
 
@@ -286,10 +326,10 @@ Notes:
 ### 2.2 Data route A: use your own conversations
 
 ```bash
-./kai prepare sft --input "$D/private/dialogues.jsonl" \
-  --reviewed --output "$D/data/sft" --preview
+./kai prepare sft --input "$WORK_DIR/private/dialogues.jsonl" \
+  --reviewed --output "$WORK_DIR/data/sft" --preview
 
-./kai prepare sft --check --output "$D/data/sft"
+./kai prepare sft --check --output "$WORK_DIR/data/sft"
 ```
 
 `--reviewed` means that you performed human review; it is not an automatic review. Record sources, versions, and usage permission separately.
@@ -323,8 +363,8 @@ SFT Studio generates multi-turn conversations with OpenAI, Mistral, or Gemini, u
 
 ./kai prepare sft \
   --input "$HOME/.local/share/kai/sft-studio/approved.jsonl" \
-  --reviewed --output "$D/data/sft-canary"
-./kai prepare sft --check --output "$D/data/sft-canary"
+  --reviewed --output "$WORK_DIR/data/sft-canary"
+./kai prepare sft --check --output "$WORK_DIR/data/sft-canary"
 ```
 
 Import a character card:
@@ -344,58 +384,46 @@ The first real canary is exactly **2 human-approved conversations from 2 indepen
 ### 2.4 Preflight
 
 ```bash
-./kai train sft --dry-run --data "$D/data/sft" \
+./kai train sft --dry-run --kai --data "$WORK_DIR/data/sft" \
   --model "$MODEL" --no-hf-upload
 ```
 
-For SFT Studio data, replace `--data` with `$D/data/sft-canary`.
+For SFT Studio data, replace `--data` with `$WORK_DIR/data/sft-canary`.
 
 ### 2.5 Plan and train
 
 Keep at least two versions when possible: a direct-SFT baseline and an optional CPT+SFT run.
 
-```bash
-./kai plan sft --model "$MODEL" --data "$D/data/sft"
-```
-
 **Direct SFT:**
 
 ```bash
-./kai train sft --model "$MODEL" \
-  --data "$D/data/sft" \
-  --output "$D/runs/sft-direct" \
-  --max-length 2048 --epochs 1
+./kai plan sft --kai --model "$MODEL" \
+  --data "$WORK_DIR/data/sft" --output "$WORK_DIR/runs/sft-direct"
 ```
 
-**CPT + SFT:**
+Copy and run Plan's complete **Recommended usage** command, including any device-visibility prefix and the measured flags. Plan already includes the selected paths. Optional HF/W&B settings are read from the environment or can be appended as described in CPT.
+
+**CPT + SFT (inherit the completed checkpoint):**
 
 ```bash
-./kai train sft --data "$D/data/sft" \
-  --init-full "$D/runs/cpt" \
-  --output "$D/runs/sft-from-cpt" \
+./kai train sft --data "$WORK_DIR/data/sft" \
+  --init-full "$WORK_DIR/runs/cpt" \
+  --output "$WORK_DIR/runs/sft-from-cpt" \
   --max-length 2048 --epochs 1
 ```
 
 ### 2.6 Resume and evaluate
 
-Same-stage resumption requires the same data, base model, architecture, and hyperparameters. Pass the previous `checkpoint.pt`:
-
-```bash
-./kai train sft --data "$D/data/sft" \
-  --init-full "$D/runs/cpt" \
-  --output "$D/runs/sft-resumed" \
-  --resume "$D/runs/sft-from-cpt/checkpoint.pt" \
-  --max-length 2048 --epochs 2
-```
+Same-stage resumption requires the same data, base model, architecture, and compatible hyperparameters. Reuse the actual train command for the interrupted run, add `--resume "$WORK_DIR/runs/sft-from-cpt/checkpoint.pt"` (replace this path with the actual checkpoint), and optionally replace `--output` with a new run directory. Keep the existing architecture and execution settings; extend the total epochs or steps only where appropriate for the recorded schedule.
 
 Evaluate:
 
 ```bash
-./kai eval --device cuda --full-run "$D/runs/sft-direct" \
-  --output "$D/runs/eval-sft-direct"
+./kai eval --device cuda --full-run "$WORK_DIR/runs/sft-direct" \
+  --output "$WORK_DIR/runs/eval-sft-direct"
 
-./kai eval --device cuda --full-run "$D/runs/sft-from-cpt" \
-  --output "$D/runs/eval-sft-from-cpt"
+./kai eval --device cuda --full-run "$WORK_DIR/runs/sft-from-cpt" \
+  --output "$WORK_DIR/runs/eval-sft-from-cpt"
 ```
 
 Compare the stock model, direct SFT, and CPT+SFT with identical prompts and decoding settings, followed by human blind review. Training loss alone is not acceptance.
@@ -403,11 +431,11 @@ Compare the stock model, direct SFT, and CPT+SFT with identical prompts and deco
 For a Studio canary, preregister the protocol and bind evaluation to the exact prepared data:
 
 ```bash
-./kai eval --write-seal "$D/runs/eval-canary-seal.json" --profile quick
-./kai eval --device cuda --full-run "$D/runs/sft-canary" \
-  --prepared-data "$D/data/sft-canary" \
-  --seal "$D/runs/eval-canary-seal.json" --profile quick \
-  --output "$D/runs/eval-sft-canary"
+./kai eval --write-seal "$WORK_DIR/runs/eval-canary-seal.json" --profile quick
+./kai eval --device cuda --full-run "$WORK_DIR/runs/sft-canary" \
+  --prepared-data "$WORK_DIR/data/sft-canary" \
+  --seal "$WORK_DIR/runs/eval-canary-seal.json" --profile quick \
+  --output "$WORK_DIR/runs/eval-sft-canary"
 ```
 
 Complete all labels in `review.jsonl`, rerun with `--report-only`, then verify and approve the artifact chain with `./kai release`.
@@ -422,7 +450,7 @@ Install the optional Gradio UI, then serve an SFT checkpoint directly:
 
 ```bash
 uv pip install -r training/requirements-chat.txt
-./kai chat --checkpoint "$D/runs/sft-direct" --device cuda
+./kai chat --checkpoint "$WORK_DIR/runs/sft-direct" --device cuda
 ```
 
 Open `http://127.0.0.1:7860`. The interface stays on loopback by default; `--share` explicitly creates a public Gradio link. `--host 0.0.0.0` exposes the UI beyond loopback and should only be used on a trusted network. `--checkpoint` accepts a checkpoint file or run directory. A directory prefers `checkpoint.pt`; pass `checkpoint.best.pt` explicitly to chat with the best saved weights.
@@ -457,28 +485,28 @@ Related variants share a family, and evaluation questions must not enter trainin
 
 ### 3.2 Split, check, and preflight
 
-RL has no `plan` subcommand. `--init-full` must point to a completed full-parameter Dense SFT run.
+RL has no `plan` subcommand. `--init-full` must point to a completed full-parameter Dense SFT run, not the KAI direct-SFT checkpoint above. If needed, create a separate compatible Dense SFT reference run: plan SFT **without** `--kai`, using `--output "$WORK_DIR/runs/sft-dense"`, then copy its Recommended usage command. Use that actual completed run for RL.
 
 ```bash
-./kai prepare rl --input "$D/private/rl.jsonl" \
-  --output "$D/data/rl" --preview
+./kai prepare rl --input "$WORK_DIR/private/rl.jsonl" \
+  --output "$WORK_DIR/data/rl" --preview
 
-./kai prepare rl --check --output "$D/data/rl"
+./kai prepare rl --check --output "$WORK_DIR/data/rl"
 
-./kai train rl --dry-run --data "$D/data/rl" \
-  --init-full "$D/runs/sft-direct" --no-hf-upload
+./kai train rl --dry-run --data "$WORK_DIR/data/rl" \
+  --init-full "$WORK_DIR/runs/sft-dense" --no-hf-upload
 ```
 
 For offline zh-TW code-update tasks with JSON answers, generate and replay-audit the source before splitting:
 
 ```bash
-./kai rl-data generate --output "$D/private/rl-code.jsonl" \
+./kai rl-data generate --output "$WORK_DIR/private/rl-code.jsonl" \
   --families 40 --variants 2
-./kai rl-data check --input "$D/private/rl-code.jsonl"
-./kai prepare rl --input "$D/private/rl-code.jsonl" --output "$D/data/rl-code"
+./kai rl-data check --input "$WORK_DIR/private/rl-code.jsonl"
+./kai prepare rl --input "$WORK_DIR/private/rl-code.jsonl" --output "$WORK_DIR/data/rl-code"
 
-./kai train rl --dry-run --data "$D/data/rl-code" \
-  --init-full "$D/runs/sft-direct" --verifier json \
+./kai train rl --dry-run --data "$WORK_DIR/data/rl-code" \
+  --init-full "$WORK_DIR/runs/sft-dense" --verifier json \
   --max-length 512 --max-new-tokens 32 --group-size 4 \
   --rollout-batch-size 4 --no-hf-upload
 ```
@@ -488,9 +516,9 @@ Use `--probe-groups N` to sample distinct training prompts from frozen SFT weigh
 ### 3.3 Start with a small run
 
 ```bash
-./kai train rl --data "$D/data/rl" \
-  --init-full "$D/runs/sft-direct" \
-  --output "$D/runs/rl" \
+./kai train rl --data "$WORK_DIR/data/rl" \
+  --init-full "$WORK_DIR/runs/sft-dense" \
+  --output "$WORK_DIR/runs/rl" \
   --max-steps 20 --group-size 4 \
   --rollout-batch-size 4 --eval-every 5
 ```
@@ -500,8 +528,8 @@ This example caps updates at 20 and samples four answers per prompt. `--rollout-
 ### 3.4 Evaluate and know when to roll back
 
 ```bash
-./kai eval --device cuda --full-run "$D/runs/rl" \
-  --output "$D/runs/eval-rl"
+./kai eval --device cuda --full-run "$WORK_DIR/runs/rl" \
+  --output "$WORK_DIR/runs/eval-rl"
 ```
 
 Evaluate SFT and RL separately with identical prompts and decoding settings. Compare unseen-family accuracy, formatting, and human blind review, and retain an equal-budget SFT control.

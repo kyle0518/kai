@@ -1,6 +1,6 @@
 """Test required CUDA package installation without contacting indexes or starting CUDA."""
 from base64 import urlsafe_b64encode
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
 import io
 import json
@@ -21,14 +21,29 @@ class KernelInstallTests(unittest.TestCase):
     def calls(self, *, wheelhouse=None, wheel='https://official.example/package.whl', uv=False,
               published=False, download_returncode=0):
         calls = []
+        installed = {'torch': '2.12.0+cu126', 'triton': '3.7.0'}
+
+        def release(name):
+            if name not in installed:
+                raise kernels.PackageNotFoundError(name)
+            return installed[name]
 
         def fake_run(argv, **kwargs):
             calls.append((list(argv), kwargs))
             if '-c' in argv:
                 self.assertEqual(Path(argv[argv.index('-c') + 1]).read_text(), 'torch===2.12.0+cu126\n')
-            return SimpleNamespace(returncode=download_returncode if wheel in argv else 0)
+            code = download_returncode if wheel in argv else 0
+            if not code and (wheel in argv or 'causal-conv1d==1.7.0' in argv):
+                installed['causal-conv1d'] = kernels.CAUSAL
+            if 'flash-linear-attention[cuda]==0.6.2' in argv:
+                installed['flash-linear-attention'] = installed['fla-core'] = kernels.FLA
+                required = Path(argv[[i for i, a in enumerate(argv) if a == '-c'][1]+1]).read_text()
+                self.assertIn('causal-conv1d===1.7.0', required)
+            if 'liger-kernel==0.8.7' in argv:
+                installed['liger-kernel'] = kernels.LIGER
+            return SimpleNamespace(returncode=code)
 
-        with (patch.object(kernels, 'version', return_value='2.12.0+cu126'),
+        with (patch.object(kernels, 'version', side_effect=release),
               patch.object(kernels, 'upstream_wheel', return_value=wheel) as upstream,
               patch.object(kernels, 'wheel_published', return_value=published) as catalog,
               patch.object(kernels.subprocess, 'run', side_effect=fake_run),
@@ -44,7 +59,8 @@ class KernelInstallTests(unittest.TestCase):
         self.assertFalse(any(wheel in cmd for cmd, _ in calls))
         upstream.assert_called_once_with(self.torch, '2.12.0+cu126')
         compiler.assert_called_once_with('12.6')
-        self.assertTrue(all('--torch-backend=cu126' in cmd for cmd, _ in calls[:-1]))
+        installs = [cmd for cmd, _ in calls if 'install' in cmd]
+        self.assertTrue(all('--torch-backend=cu126' in cmd for cmd in installs))
         builds = [(cmd, kwargs) for cmd, kwargs in calls if '--no-build-isolation' in cmd]
         self.assertEqual(len(builds), 1)
         cmd, kwargs = builds[0]
@@ -53,27 +69,33 @@ class KernelInstallTests(unittest.TestCase):
         self.assertIn('--no-cache', cmd)
         self.assertEqual(kwargs['env']['CAUSAL_CONV1D_FORCE_BUILD'], 'TRUE')
         self.assertEqual(kwargs['env']['CAUSAL_CONV1D_SKIP_CUDA_BUILD'], 'FALSE')
-        self.assertIn('flash-linear-attention[cuda]==0.6.2', calls[-2][0])
-        self.assertIn('liger-kernel==0.8.7', calls[-2][0])
+        fla = next(cmd for cmd in installs if 'flash-linear-attention[cuda]==0.6.2' in cmd)
+        liger = next(cmd for cmd in installs if 'liger-kernel==0.8.7' in cmd)
+        self.assertNotIn('liger-kernel==0.8.7', fla)
+        self.assertNotIn('flash-linear-attention[cuda]==0.6.2', liger)
         self.assertFalse(any('liger-kernel[' in arg or 'liger-cute-kernels' in arg
                              for cmd, _ in calls for arg in cmd))
-        self.assertEqual(calls[-1][0][-3:], ['--check', '--expect-torch', '2.12.0+cu126'])
+        checks = [cmd[-4:] for cmd, _ in calls if '--check-package' in cmd]
+        self.assertEqual(checks, [['--check-package', name, '--expect-torch', '2.12.0+cu126']
+                                  for name in ('causal-conv1d', 'flash-linear-attention', 'liger-kernel')])
 
     def test_wheelhouse_has_no_network_or_source_fallback(self):
         calls, upstream, compiler, catalog = self.calls(wheelhouse=Path('/staged/wheels'))
         upstream.assert_not_called()
         catalog.assert_not_called()
         compiler.assert_not_called()
-        for cmd, kwargs in calls[:-1]:
+        installs = [(cmd, kwargs) for cmd, kwargs in calls if 'install' in cmd]
+        for cmd, kwargs in installs:
             self.assertIn('--no-index', cmd)
             self.assertIn('/staged/wheels', cmd)
             self.assertIn('--only-binary=:all:', cmd)
             self.assertNotIn('--no-build-isolation', cmd)
             self.assertTrue(kwargs['check'])
         self.assertIn('causal-conv1d==1.7.0', calls[0][0])
-        self.assertIn('flash-linear-attention[cuda]==0.6.2', calls[1][0])
-        self.assertIn('liger-kernel==0.8.7', calls[1][0])
-        self.assertEqual(calls[-1][0][-3:], ['--check', '--expect-torch', '2.12.0+cu126'])
+        self.assertIn('flash-linear-attention[cuda]==0.6.2', installs[1][0])
+        self.assertIn('liger-kernel==0.8.7', installs[2][0])
+        self.assertEqual([cmd[-3] for cmd, _ in calls if '--check-package' in cmd],
+                         ['causal-conv1d', 'flash-linear-attention', 'liger-kernel'])
 
     def test_only_a_published_wheel_is_fetched_and_success_skips_compilation(self):
         for download_code in (0, 1):
@@ -158,7 +180,16 @@ class KernelInstallTests(unittest.TestCase):
                 self.assertEqual(staged.read_bytes(), source_bytes)
             return SimpleNamespace(returncode=0)
 
-        with (patch.object(kernels, 'version', return_value=installed),
+        def release(name):
+            versions = {'torch': installed,
+                        'causal-conv1d': f'{kernels.CAUSAL}+{kernels.causal_build_tag(torch, installed)}',
+                        'flash-linear-attention': kernels.FLA, 'fla-core': kernels.FLA,
+                        'liger-kernel': kernels.LIGER, 'triton': '3.7.0'}
+            if name not in versions:
+                raise kernels.PackageNotFoundError(name)
+            return versions[name]
+
+        with (patch.object(kernels, 'version', side_effect=release),
               patch.object(kernels, 'wheel_published') as catalog,
               patch.object(kernels, 'check_compiler') as compiler,
               patch.object(kernels.subprocess, 'run', side_effect=run) as installer):
@@ -166,11 +197,13 @@ class KernelInstallTests(unittest.TestCase):
         catalog.assert_not_called()
         compiler.assert_not_called()
         calls = [c.args[0] for c in installer.call_args_list]
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 6)
         self.assertIn('--no-deps', calls[0])
         self.assertIn('flash-linear-attention[cuda]==0.6.2', calls[1])
-        self.assertIn('liger-kernel==0.8.7', calls[1])
+        self.assertIn('liger-kernel==0.8.7', calls[2])
         self.assertTrue(all('--no-index' not in c and '--no-build-isolation' not in c for c in calls))
+        self.assertEqual([c[-3] for c in calls if '--check-package' in c],
+                         ['causal-conv1d', 'flash-linear-attention', 'liger-kernel'])
         self.assertFalse(staged.exists())
         self.assertEqual(list(wheel.parent.iterdir()), [wheel])
         self.assertEqual(wheel.read_bytes(), source_bytes)
@@ -243,15 +276,149 @@ class KernelInstallTests(unittest.TestCase):
                                 _C=SimpleNamespace(_GLIBCXX_USE_CXX11_ABI=True))
         installed = '2.12.0+cu130'
         wheel, _ = self.fixture_wheel(torch, installed)
+        calls = []
+
+        def invoke(argv, **kwargs):
+            calls.append(argv)
+            if '--force-reinstall' in argv:
+                raise kernels.subprocess.CalledProcessError(1, argv)
+            return SimpleNamespace(returncode=0)
+
         with (patch.object(kernels, 'version', return_value=installed),
               patch.object(kernels, 'wheel_published') as catalog,
               patch.object(kernels, 'check_compiler') as compiler,
-              patch.object(kernels.subprocess, 'run', side_effect=kernels.subprocess.CalledProcessError(1, 'pip')) as run,
-              self.assertRaises(kernels.subprocess.CalledProcessError)):
+              patch.object(kernels.subprocess, 'run', side_effect=invoke),
+              redirect_stdout(io.StringIO()) as out,
+              self.assertRaisesRegex(RuntimeError, 'CUDA setup incomplete: causal-conv1d')):
             kernels.install(torch, causal_wheel=wheel)
-        run.assert_called_once()
         compiler.assert_not_called()
         catalog.assert_not_called()
+        self.assertEqual(sum('--force-reinstall' in c for c in calls), 1)
+        self.assertFalse(any('--no-build-isolation' in c for c in calls))
+        self.assertTrue(any('flash-linear-attention[cuda]==0.6.2' in c for c in calls))
+        self.assertTrue(any('liger-kernel==0.8.7' in c for c in calls))
+        self.assertEqual([c[-3] for c in calls if '--check-package' in c],
+                         ['flash-linear-attention', 'liger-kernel'])
+        self.assertIn('causal-conv1d: FAILED', out.getvalue())
+        self.assertIn('flash-linear-attention: READY', out.getvalue())
+        self.assertIn('liger-kernel: READY', out.getvalue())
+
+    def test_nvcc_failure_still_installs_independent_fla_and_liger(self):
+        installed = '2.12.0+cu130'
+        torch = SimpleNamespace(version=SimpleNamespace(cuda='13.0'))
+        calls = []
+
+        def release(name):
+            if name == 'torch':
+                return installed
+            if name == 'triton':
+                return '3.7.0'
+            raise kernels.PackageNotFoundError(name)
+
+        def invoke(argv, **kwargs):
+            calls.append(argv)
+            if 'install' in argv:
+                protected = Path(argv[[i for i,a in enumerate(argv) if a == '-c'][1]+1]).read_text()
+                self.assertIn('causal-conv1d<0', protected)
+                self.assertIn('fla-core==0.6.2', protected)
+                self.assertIn('triton===3.7.0', protected)
+                self.assertFalse(any('[conv1d]' in item for item in argv))
+            return SimpleNamespace(returncode=0)
+
+        with (patch.object(kernels, 'version', side_effect=release),
+              patch.object(kernels, 'upstream_wheel', return_value='https://example/wheel.whl'),
+              patch.object(kernels, 'wheel_published', return_value=False),
+              patch.object(kernels, 'check_compiler', side_effect=RuntimeError('CUDA toolkit / nvcc missing')) as compiler,
+              patch.object(kernels.subprocess, 'run', side_effect=invoke),
+              patch.dict(sys.modules, torch=torch),
+              redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err,
+              self.assertRaises(SystemExit) as caught):
+            kernels.main(['--uv'])
+        self.assertEqual(caught.exception.code, 1)
+        self.assertIn('CUDA setup incomplete: causal-conv1d', err.getvalue())
+        self.assertNotIn('Traceback', err.getvalue())
+        compiler.assert_called_once_with('13.0')
+        self.assertEqual(len(calls), 4)
+        self.assertIn('flash-linear-attention[cuda]==0.6.2', calls[0])
+        self.assertIn('liger-kernel==0.8.7', calls[1])
+        self.assertEqual([cmd[-3] for cmd in calls[2:]], ['flash-linear-attention', 'liger-kernel'])
+        self.assertIn('causal-conv1d: FAILED (CUDA toolkit / nvcc missing)', out.getvalue())
+        self.assertIn('flash-linear-attention: READY', out.getvalue())
+        self.assertIn('liger-kernel: READY', out.getvalue())
+        self.assertNotIn('CUDA packages ready:', out.getvalue())
+
+    def test_fla_install_or_verification_failure_does_not_hide_liger(self):
+        versions = {'torch': '2.12.0+cu126', 'causal-conv1d': '1.7.0', 'triton': '3.7.0'}
+        def release(name):
+            if name not in versions:
+                raise kernels.PackageNotFoundError(name)
+            return versions[name]
+
+        for failure in ('install', 'verify'):
+            calls = []
+            def invoke(argv, **kwargs):
+                calls.append(argv)
+                if ((failure == 'install' and 'flash-linear-attention[cuda]==0.6.2' in argv)
+                        or (failure == 'verify' and '--check-package' in argv and argv[-3] == 'flash-linear-attention')):
+                    raise kernels.subprocess.CalledProcessError(1, argv)
+                return SimpleNamespace(returncode=0)
+            with (self.subTest(failure=failure),
+                  patch.object(kernels, 'version', side_effect=release),
+                  patch.object(kernels.subprocess, 'run', side_effect=invoke),
+                  redirect_stdout(io.StringIO()) as out,
+                  self.assertRaisesRegex(RuntimeError, 'CUDA setup incomplete: flash-linear-attention')):
+                kernels.install(self.torch)
+            self.assertTrue(any('liger-kernel==0.8.7' in c for c in calls))
+            self.assertTrue(any('--check-package' in c and c[-3] == 'liger-kernel' for c in calls))
+            self.assertIn('causal-conv1d: READY', out.getvalue())
+            self.assertIn('flash-linear-attention: FAILED', out.getvalue())
+            self.assertIn('liger-kernel: READY', out.getvalue())
+
+    def test_unexpected_torch_change_skips_dependent_packages(self):
+        versions = {'torch': '2.12.0+cu126'}
+        def release(name):
+            if name not in versions:
+                raise kernels.PackageNotFoundError(name)
+            return versions[name]
+        calls = []
+        def invoke(argv, **kwargs):
+            calls.append(argv)
+            versions['torch'] = '2.12.0+cpu'
+            versions['causal-conv1d'] = kernels.CAUSAL
+            return SimpleNamespace(returncode=0)
+        with (patch.object(kernels, 'version', side_effect=release),
+              patch.object(kernels.subprocess, 'run', side_effect=invoke),
+              redirect_stdout(io.StringIO()) as out,
+              self.assertRaisesRegex(RuntimeError, 'CUDA setup incomplete')):
+            kernels.install(self.torch, wheelhouse=Path('/staged/wheels'))
+        self.assertEqual(len(calls), 1)
+        self.assertIn('flash-linear-attention: SKIPPED', out.getvalue())
+        self.assertIn('liger-kernel: SKIPPED', out.getvalue())
+        self.assertNotIn('CUDA packages ready:', out.getvalue())
+
+    def test_compiler_errors_distinguish_driver_and_toolkit(self):
+        with (patch.dict(sys.modules, {'torch.utils.cpp_extension': SimpleNamespace(CUDA_HOME=None)}),
+              patch.object(kernels.subprocess, 'check_output') as invoke,
+              self.assertRaisesRegex(RuntimeError, 'PyTorch CUDA 13.0') as missing):
+            kernels.check_compiler('13.0')
+        invoke.assert_not_called()
+        message = str(missing.exception)
+        self.assertIn('nvidia-smi reports driver CUDA compatibility', message)
+        self.assertIn('nvcc --version', message)
+        self.assertIn(sys.executable, message)
+        self.assertIn('CUDA_HOME: not found', message)
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root/'bin').mkdir()
+            (root/'bin/nvcc').touch()
+            with (patch.dict(sys.modules, {'torch.utils.cpp_extension': SimpleNamespace(CUDA_HOME=folder)}),
+                  patch.object(kernels.subprocess, 'check_output', return_value='Cuda tools, release 12.6, V12.6') as nvcc,
+                  self.assertRaisesRegex(RuntimeError, r'12.6.*does not match PyTorch CUDA 13.0')):
+                kernels.check_compiler('13.0')
+            nvcc.assert_called_once_with([str(root/'bin/nvcc'), '--version'], text=True)
+            with (patch.dict(sys.modules, {'torch.utils.cpp_extension': SimpleNamespace(CUDA_HOME=folder)}),
+                  patch.object(kernels.subprocess, 'check_output', return_value='Cuda tools, release 13.0, V13.0')):
+                self.assertEqual(kernels.check_compiler('13.0'), '13.0')
 
     def test_cpu_cannot_install_cuda_requirements(self):
         with (patch.object(kernels.subprocess, 'run') as run,

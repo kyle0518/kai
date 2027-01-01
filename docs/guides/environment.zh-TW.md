@@ -5,13 +5,26 @@
 先照 [README 安裝 uv](../../README.zh-TW.md#1-安裝環境)，再到 KAI 目錄的 Bash 終端機執行下列指令。主機要能看見 NVIDIA GPU；安裝時可自動備妥 Python。若沒有相容的 causal-conv1d 官方 wheel，可使用相符的預編譯 wheel；如要從原始碼編譯，需要含 `nvcc` 的 CUDA 工具組。
 
 ```bash
-bash training/setup-uv.sh && source .venv/bin/activate && ./kai doctor
+bash training/setup-uv.sh
+```
+
+每個 Bash 終端機分開啟用一次：
+
+```bash
+source .venv/bin/activate
+```
+
+選用的環境檢查（與啟用環境獨立）：
+
+```bash
+./kai doctor
 ```
 
 腳本會建立專案專用的 Python 3.12 環境，只選用 PyTorch 已發布的 wheel：`nvidia-smi` 回報 CUDA 13.0 以上就裝 CUDA 13.0 版；回報 12.6 至 12.9 就裝 CUDA 12.6 版。若回報 12.5 或更舊，請先更新驅動。安裝不會默默改成 CPU 版。[PyTorch 官方套件對照表](https://pytorch.org/get-started/previous-versions/#v2120)
 
 - **用了錯的 Python：** `./kai doctor` 會印出 Python 路徑。啟用後應指向 `.venv/bin`，版本為 3.12。開新終端機就再跑 `source .venv/bin/activate`。若筆記本每行指令都另開 shell，可直接執行 `.venv/bin/python kai doctor`。
 - **舊或已損壞的 `.venv`：** 用 `mv .venv .venv-old` 保留舊目錄，再重新安裝。不會替換系統的 Python 或 PyTorch。
+- **先自行編譯 causal-conv1d：** 用 `bash training/setup-uv.sh --skip-kernels` 建立 Python 3.12 及固定版本 CUDA PyTorch，略過核心安裝程式。有相容的實際 CUDA 工具組／編譯器後，用 `.venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse` 編譯，再帶 `--causal-wheel PATH_TO_WHEEL` 完成 setup。`nvidia-smi` 顯示驅動支援版本，不代表已安裝 `nvcc`。
 - **另外已有可用的 CUDA 環境：** 啟用該環境後，在 KAI 專案內用 `./kai setup` 安裝訓練套件，不替換已有的 PyTorch。這個替代方式需要 Python 3.11 以上與可用的 pip；使用標準 uv 流程後不需要再執行。
 - **只在 CPU 開發：** 使用 `bash training/setup-uv.sh --cpu`，啟用 `.venv` 後可跑 `./kai --help` 或離線測試；`./kai doctor` 仍會要求 GPU。
 

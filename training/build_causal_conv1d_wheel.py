@@ -1,4 +1,22 @@
 """Precompile the pinned causal-conv1d source against the active CUDA PyTorch."""
+import sys
+
+UV_PREBUILD_HINT = (
+    'For the standard KAI uv environment, run from the checkout:\n'
+    '  bash training/setup-uv.sh --skip-kernels\n'
+    '  .venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse'
+)
+
+# Check before importing hashlib.file_digest (introduced in Python 3.11)
+# or the CUDA installer, including when launched as python -m on Python 3.10.
+if sys.version_info[:2] < (3, 11):
+    found = '.'.join(str(n) for n in sys.version_info[:3])
+    message = (f'Python {found} ({sys.executable}) is too old: causal-conv1d export requires '
+               f'Python 3.11 or newer. The standard KAI uv setup uses Python 3.12.\n{UV_PREBUILD_HINT}')
+    if __name__ == '__main__':
+        raise SystemExit(message)
+    raise ImportError(message)
+
 import argparse
 from email.parser import BytesParser
 from hashlib import file_digest, sha256
@@ -10,7 +28,6 @@ from pathlib import Path, PurePosixPath
 import platform
 import shutil
 import subprocess
-import sys
 import tarfile
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
@@ -57,7 +74,7 @@ def wheel_metadata(wheel, expected):
 
 def build(output, torch, *, archive=None, jobs=None):
     if not torch.version.cuda:
-        raise ValueError('Activate the target CUDA-enabled PyTorch environment first')
+        raise ValueError(f'Activate the target CUDA-enabled PyTorch environment first.\n{UV_PREBUILD_HINT}')
     installed = version('torch')
     compiler = gpu_kernels.check_compiler(torch.version.cuda)
     abi = int(torch._C._GLIBCXX_USE_CXX11_ABI)
@@ -111,7 +128,8 @@ def build(output, torch, *, archive=None, jobs=None):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, epilog=UV_PREBUILD_HINT,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--output', type=Path, default=Path('wheelhouse'), help='export directory (default: wheelhouse)')
     p.add_argument('--source-archive', type=Path, help='use a local copy of the exact pinned PyPI source archive')
     p.add_argument('--jobs', type=int, help='limit compiler process count (default: 2 unless MAX_JOBS is set)')
@@ -122,7 +140,9 @@ def main(argv=None):
         p.error('--jobs must be positive')
     try:
         import torch
-
+    except (ImportError, OSError, RuntimeError) as exc:
+        p.exit(1, f'Could not import the active Python environment’s PyTorch: {exc}\n{UV_PREBUILD_HINT}\n')
+    try:
         wheel = build(args.output, torch, archive=args.source_archive, jobs=args.jobs)
     except FileExistsError as exc:
         p.exit(1, f'Export destination already exists; use another directory: {exc}\n')

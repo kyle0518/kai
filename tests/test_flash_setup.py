@@ -145,6 +145,8 @@ class FlashSetupTests(unittest.TestCase):
                 constraints = [Path(argv[i+1]).read_text() for i, token in enumerate(argv) if token == '-c']
                 self.assertIn('torch===2.12.0+cu126', constraints[0])
                 self.assertIn('triton===3.7.0', constraints[1])
+                self.assertIn('causal-conv1d===1.7.0', constraints[1])
+                self.assertIn('fla-core==0.6.2', constraints[1])
                 self.assertIn('transformers==5.27.1', constraints[2])
                 self.assertIn('--no-index', argv)
                 self.assertIn('--only-binary=:all:', argv)
@@ -158,7 +160,9 @@ class FlashSetupTests(unittest.TestCase):
               patch.object(flash, 'published_fa2_wheel') as online):
             kernels.install(torch, uv=True, wheelhouse=Path('/offline'))
         self.assertEqual(sum(str(wheel) in call for call in calls), 1)
-        self.assertEqual(calls[-1][-3:], ['--check', '--expect-torch', '2.12.0+cu126'])
+        self.assertEqual([cmd[-4:] for cmd in calls if '--check-package' in cmd],
+                         [['--check-package', name, '--expect-torch', '2.12.0+cu126']
+                          for name in ('causal-conv1d', 'flash-linear-attention', 'liger-kernel')])
         probe.assert_called_once_with(2)
         online.assert_not_called()
 

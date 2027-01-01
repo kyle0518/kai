@@ -33,7 +33,17 @@ New `--fused-ops liger` jobs use Liger RMSNorm on both Loop visits and Liger Swi
 
 ```bash
 bash training/setup-uv.sh
+```
+
+Activate the environment separately in your terminal:
+
+```bash
 source .venv/bin/activate
+```
+
+Optional environment verification:
+
+```bash
 ./kai doctor
 ```
 
@@ -43,17 +53,39 @@ With an existing CUDA PyTorch environment, use `./kai setup` instead. The instal
 
 If this run requires the accelerated path, add `--require-gdn-kernels` to fail when any participating GPU does not pass the probe. To compare the reference path, or after a CUDA kernel leaves the current process unable to continue, use `--gdn-kernels off` in a new process. This does not affect SDPA for full attention. DDP ranks probe their own GPUs and choose a common usable path; `--split-model` probes both GPUs. `run.json` records the path, reason and package versions per GPU. Exact resumption requires the same full-attention and GDN settings and package versions.
 
+The pinned FLA 0.6.2 CUDA extra does not depend on causal-conv1d (that dependency belongs to its separate conv1d extra). KAI attempts causal-conv1d, FLA CUDA and plain Liger individually; a failed causal build does not prevent installing the other two, and dependency resolution cannot implicitly replace causal-conv1d with an unverified wheel. Setup reports each result, retains successful packages, and exits nonzero if a required package did not pass.
+
 ### Prebuild and export the causal-conv1d wheel
 
-On a Linux machine with CUDA PyTorch and a matching compiler already available, activate the same Python environment you intend to use for training. Build once before starting a GPU job:
+On a Linux GPU machine, prepare the target Python 3.12 and pinned CUDA PyTorch without installing or compiling the kernels:
 
 ```bash
-python -m training.build_causal_conv1d_wheel --output wheelhouse
+bash training/setup-uv.sh --skip-kernels
+```
+
+Check the actual CUDA toolkit. `nvidia-smi` reports driver compatibility; `nvcc --version` reports the installed compiler, and `torch.version.cuda` reports the PyTorch build. For CUDA 13.0 PyTorch, install a CUDA 13 toolkit if it is missing and point `CUDA_HOME` to its actual installation directory.
+
+```bash
+nvidia-smi
+command -v nvcc && nvcc --version
+.venv/bin/python -c 'import torch; from torch.utils.cpp_extension import CUDA_HOME; print("PyTorch CUDA:", torch.version.cuda); print("CUDA_HOME:", CUDA_HOME)'
+```
+
+Build with the prepared Python (or use the active Python in a separate compatible CUDA environment, Python 3.11 or newer):
+
+```bash
+.venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse
+```
+
+Finish installation with the exported wheel, for example, when the wheelhouse contains one matching wheel:
+
+```bash
+bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
 The script builds the checksum-verified PyPI source against the active PyTorch. It exports a compiled `.whl` and a JSON file with the exact Python, PyTorch, CUDA, C++ ABI and wheel checksum. It does not start training or replace PyTorch. Use `--source-archive PATH` to supply your own copy of the pinned source tarball, and `--jobs N` to set compiler parallelism.
 
-Keep one wheelhouse per target environment. Copy the wheel and JSON to a matching Linux environment, and pass the `.whl` path to `bash training/setup-uv.sh --causal-wheel PATH_TO_WHEEL`, or use `./kai setup --causal-wheel PATH_TO_WHEEL` when CUDA PyTorch is already installed. Setup validates the wheel against the active ABI and installs the remaining dependencies normally; finish with `./kai doctor --require-gdn-kernels`. The exported wheel is **only** causal-conv1d; a fully offline `./kai setup --wheelhouse ...` also needs FLA and the other dependencies.
+Keep one wheelhouse per target environment. Copy the wheel and JSON to a matching Linux environment, and pass the `.whl` path to `bash training/setup-uv.sh --causal-wheel PATH_TO_WHEEL`, or use `./kai setup --causal-wheel PATH_TO_WHEEL` when CUDA PyTorch is already installed. Setup validates the wheel against the active ABI and installs the remaining dependencies normally; optionally validate the GPU kernels with `./kai doctor --require-gdn-kernels`. The exported wheel is **only** causal-conv1d; a fully offline `./kai setup --wheelhouse ...` also needs FLA and the other dependencies.
 
 [FLA installation](https://github.com/fla-org/flash-linear-attention/blob/v0.6.2/INSTALL.md) · [causal-conv1d project and wheels](https://github.com/Dao-AILab/causal-conv1d) · [Transformers local kernel selection](https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/integrations/hub_kernels.py)
 

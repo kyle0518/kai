@@ -2,6 +2,8 @@
 from hashlib import sha256
 import io
 import json
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 import tarfile
@@ -28,6 +30,33 @@ class WheelExportTests(unittest.TestCase):
             entry.size = len(text)
             source.addfile(entry, io.BytesIO(text))
         return archive
+
+    def test_legacy_python_exits_before_loading_hashlib_file_digest(self):
+        # Exercise the actual module entry point and force the 3.10 version
+        # guard without requiring a second interpreter on every CPU CI runner.
+        code = ("import runpy, sys; sys.version_info = (3, 10, 14); "
+                "sys.argv = ['training.build_causal_conv1d_wheel', '--output', 'unused']; "
+                "runpy.run_module('training.build_causal_conv1d_wheel', run_name='__main__')")
+        result = subprocess.run([sys.executable, '-c', code],
+                                cwd=Path(__file__).resolve().parents[1],
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Python 3.10.14', result.stderr)
+        self.assertIn('Python 3.11 or newer', result.stderr)
+        self.assertIn('Python 3.12', result.stderr)
+        self.assertIn('bash training/setup-uv.sh --skip-kernels', result.stderr)
+        self.assertIn('.venv/bin/python -m training.build_causal_conv1d_wheel', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn('file_digest', result.stderr)
+
+    def test_module_help_shows_the_two_stage_workflow(self):
+        result = subprocess.run([sys.executable, '-m', 'training.build_causal_conv1d_wheel', '--help'],
+                                cwd=Path(__file__).resolve().parents[1],
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--source-archive', result.stdout)
+        self.assertIn('--skip-kernels', result.stdout)
+        self.assertIn('.venv/bin/python -m training.build_causal_conv1d_wheel', result.stdout)
 
     def test_pinned_archive_is_checked_before_extraction(self):
         archive = self.archive()
