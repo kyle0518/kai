@@ -21,6 +21,12 @@ CPT／SFT／QAT 的精簡圖表只呈現總 loss、NTP／MTP loss（有啟用時
 
 W&B SDK 的 hidden 設定會阻止自動產生這些指標的圖表；既有 workspace 已建立的圖表可能需手動隱藏。KAI 不刪除歷史指標、不修改 workspace，續訓仍沿用原 run ID。
 
+## Mix 的學習率
+
+每次成功更新都會記錄 `learning_rate`，即使未啟用 warmup 或 WSD。Mix 的這個數值是參考學習率，不代表各組都使用相同數值。各實際啟用的參數組在排程套用後的學習率也會寫入本機 `metrics.jsonl` 的 `learning_rate_groups`，並以 `learning_rate_group/<role>` 上傳至 W&B，例如 `learning_rate_group/attention`、`learning_rate_group/lastkv_gates`。未啟用的參數組不會有資料點，失敗或跳過的更新也不會上傳學習率資料點。
+
+各組數值預設不自動建立獨立圖表。若要在同一張圖查看各組學習率，請在 W&B workspace 編輯既有 Learning Rate 線圖（或新增一張線圖），橫軸選 `optimizer_step`，Y 值同時選取所需的 `learning_rate_group/...` 指標；也可保留 `learning_rate` 當參考線。這是一次性的 workspace 設定，KAI 不會修改已儲存的配置。參閱 [W&B workspace 文件](https://docs.coreweave.com/products/wandb/track/workspaces)。舊有未記錄這些指標的資料點不會補登。
+
 ## 續接同一張圖
 
 同一階段用 `--resume OWNER/PRIVATE_MODEL_REPO` 或 `--resume runs/cpt-01/checkpoint.pt`，換新的輸出目錄，沿用同一份資料、訓練設定和 KAI 版本。換機時安裝 W&B 套件並登入有權限的帳號；原專案和 run ID 已寫在 checkpoint，不必重填。

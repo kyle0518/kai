@@ -97,7 +97,8 @@ class WandbEnvironmentTests(unittest.TestCase):
         monitor = wandb_monitor.Monitor(run)
         monitor.log(dict(step=1, attempt=1, loss=2.))
         monitor.log(dict(step=1, attempt=2, skipped=True, skipped_batches_total=1,
-                         learning_rate=.01, supervised_tokens=8, mtp_depth=2))
+                         learning_rate=.01, learning_rate_groups={'attention': .0003},
+                         supervised_tokens=8, mtp_depth=2))
         monitor.log(dict(step=2, attempt=3, loss=1., skipped_batches_total=1))
         self.assertEqual([step for _,step,_ in fake.events], [1,2,3])
         self.assertEqual([m['optimizer_step'] for _,_,m in fake.events], [1,1,2])
@@ -230,6 +231,10 @@ class WandbTrainingTests(unittest.TestCase):
             steps = [step for _,step,_ in fake.events]
             self.assertTrue(all(isinstance(step,int) for step in steps),steps)
             self.assertEqual([step for step in steps if step > 0],[1,2,3])
+            expected = checkpoint['signature']['lr']
+            self.assertEqual([metrics['learning_rate'] for _,_,metrics in fake.events], [expected]*3)
+            self.assertEqual([json.loads(line)['learning_rate'] for name in ('first','resumed')
+                              for line in (self.root/name/'metrics.jsonl').read_text().splitlines()], [expected]*3)
 
             for key,value in [('project','other-project'),('entity','other-user')]:
                 with (self.subTest(conflict=key), redirect_stderr(io.StringIO()),
@@ -264,9 +269,55 @@ class WandbTrainingTests(unittest.TestCase):
             self.assertEqual(remote['loss'], local['loss'])
             self.assertEqual(remote['ntp_loss'], local['ntp_loss'])
             self.assertEqual(remote['mtp_loss'], local['mtp_loss'])
+            self.assertEqual(remote['learning_rate'], local['learning_rate'])
             self.assertEqual(remote['optimizer_step'], local['step'])
         self.assertIn('validation_loss', fake.events[0][2])
         self.assertTrue(fake.run.definitions['optimizer_step']['hidden'])
+
+    def test_real_mix_group_rates_follow_constant_warmup_and_wsd(self):
+        from kai_model import ple_config
+        from training import optimizer_mix
+        from .resume_helpers import prepare_fixture
+
+        root = self.root / 'mix-fixture'
+        prepare_fixture(root, layer_types=(['linear_attention'] * 3 + ['full_attention']) * 6)
+        for name, flags, scalars in (
+                ('constant', [], (1., 1.)),
+                ('warmup', ['--warmup-steps', '3'], (1/3, 2/3, 1., 1.)),
+                ('wsd', ['--wsd'], (.5, 1., 1., .1))):
+            with self.subTest(schedule=name):
+                fake = FakeWandb()
+                out = root/name
+                argv = ['train','cpt','--model',str(root/'tiny'),'--data',str(root/'cpt'),
+                        '--output',str(out),'--device','cpu','--max-length','16',
+                        '--epochs','4','--max-steps',str(len(scalars)),
+                        '--gradient-accumulation','1','--eval-every','0','--validation-windows','1',
+                        '--no-data-cache','--no-hf-upload','--wandb-project','kai-example',
+                        '--kai','--lastkv-chunk-size','4','--mtp-depth','1','--optimizer','mix',*flags]
+                with (patch.dict(sys.modules, wandb=fake),
+                      patch.dict(ple_config.ROWS_BY_VERSION, {ple_config.VERSION: 256})):
+                    cli.main(argv)
+                import torch
+                saved = torch.load(out/'checkpoint.pt', map_location='cpu', weights_only=True)
+                reference = saved['signature']['lr']
+                groups = {g['kai_role']: g for g in saved['optimizer']['param_groups']}
+                self.assertEqual(set(groups), set(optimizer_mix.ROLES))
+                self.assertGreater(len({g['kai_peak_lr'] for g in groups.values()}), 1)
+                rows = [json.loads(line) for line in (out/'metrics.jsonl').read_text().splitlines()]
+                self.assertEqual([step for _,step,_ in fake.events], list(range(1, len(scalars)+1)))
+                for row, (_, _, remote), factor in zip(rows, fake.events, scalars, strict=True):
+                    self.assertAlmostEqual(row['learning_rate'], reference * factor)
+                    self.assertEqual(remote['learning_rate'], row['learning_rate'])
+                    self.assertEqual(remote['optimizer_step'], row['step'])
+                    self.assertEqual(set(row['learning_rate_groups']), set(groups))
+                    for role, group in groups.items():
+                        key = 'learning_rate_group/' + role
+                        self.assertAlmostEqual(row['learning_rate_groups'][role], group['kai_peak_lr'] * factor)
+                        self.assertEqual(remote[key], row['learning_rate_groups'][role])
+                        self.assertEqual(fake.run.definitions[key], dict(step_metric='optimizer_step', hidden=True))
+                    self.assertEqual({key for key in remote if key.startswith('learning_rate_group/')},
+                                     {'learning_rate_group/' + role for role in groups})
+                self.assertEqual(rows[-1]['learning_rate_groups'], {role: g['lr'] for role,g in groups.items()})
 
     def test_resuming_older_weights_does_not_overwrite_newer_remote_steps(self):
         fake = FakeWandb()

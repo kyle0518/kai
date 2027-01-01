@@ -4,6 +4,8 @@ import re
 import sys
 from uuid import uuid4
 
+from .optimizer_mix import ROLES as MIX_ROLES
+
 
 _FIELDS = ('project', 'entity', 'id')
 
@@ -16,6 +18,7 @@ _TRAIN_CURVES = ('loss', 'ntp_loss', 'mtp_loss', 'validation_loss',
 _RL_CURVES = ('policy_loss', 'exact', 'ended', 'validation_exact', 'validation_ended',
               'learning_rate', 'grad_norm')
 _MEMORY_CURVES = ('peak_vram_gib', 'peak_tpu_gib')
+_LR_GROUP_PREFIX = 'learning_rate_group/'
 _HIDDEN_TRAIN = ('optimizer_step', 'skipped', 'skipped_batches_total', 'mtp_depth')
 # Recognize old cursor metrics when resuming; don't emit them as new history.
 _LEGACY_CURSORS = ('epoch', 'attempt', 'attempts', 'train_row', 'sampled_at_step')
@@ -23,6 +26,13 @@ _LEGACY_CURSORS = ('epoch', 'attempt', 'attempts', 'train_row', 'sampled_at_step
 
 def _numeric(row, keys):
     return {key: row[key] for key in keys if type(row.get(key)) in (int, float)}
+
+
+def _group_rates(row):
+    groups = row.get('learning_rate_groups')
+    if not isinstance(groups, dict):
+        return {}
+    return {_LR_GROUP_PREFIX + role: value for role, value in _numeric(groups, MIX_ROLES).items()}
 
 
 def _memory(row):
@@ -49,6 +59,10 @@ def _define_curves(run, stage):
             run.define_metric(name, hidden=True)
         for name in (*_TRAIN_CURVES, *_MEMORY_CURVES):
             run.define_metric(name, step_metric='optimizer_step', hidden=False)
+        # Scalar per-role histories can be selected together in one line plot;
+        # do not auto-create a separate chart for every optimizer group.
+        for role in MIX_ROLES:
+            run.define_metric(_LR_GROUP_PREFIX + role, step_metric='optimizer_step', hidden=True)
     else:
         for name in (*_RL_CURVES, *_MEMORY_CURVES):
             run.define_metric(name, hidden=False)
@@ -119,6 +133,7 @@ class Monitor:
                 metrics.update(_numeric(row, ('skipped_batches_total',)))
                 if not skipped:
                     metrics.update(_numeric(row, (*_TRAIN_CURVES, 'mtp_depth')))
+                    metrics.update(_group_rates(row))
                     metrics.update(_memory(row))
                 # Failed attempts still advance the remote history cursor, but
                 # do not add misleading loss/LR/token points. Their full detail

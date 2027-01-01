@@ -130,13 +130,30 @@ class FullTests(unittest.TestCase):
         args = ['--device', 'cpu', '--model', str(self.model), '--init-full', str(self.root / 'teacher'),
                 '--data', str(self.root / 'rl'), '--max-new-tokens', '6', '--group-size', '64',
                 '--max-steps', '1']
-        result = rl.main([*args, '--output', str(self.root / 'student')])
+        import sys
+        from .test_wandb import FakeWandb
+
+        fake = FakeWandb()
+        with patch.dict(sys.modules, wandb=fake):
+            result = rl.main([*args, '--output', str(self.root / 'student'),
+                              '--wandb-project', 'test-rl-qat'])
+        rl_rows = [json.loads(line) for line in (self.root/'student/metrics.jsonl').read_text().splitlines()]
+        successful = [row for row in rl_rows if 'policy_loss' in row]
+        self.assertEqual(len(successful), 1)
+        self.assertEqual(successful[0]['learning_rate'], full.LR['rl'])
+        self.assertEqual([row['learning_rate'] for _,_,row in fake.events], [full.LR['rl']])
+        self.assertTrue(all('learning_rate' not in row for row in rl_rows if 'policy_loss' not in row))
         self.assertGreater(result['policy_tokens_this_run'], 0)
         a, b = self.load('teacher'), self.load('student')
         self.assertEqual(a['signature']['architecture'], b['signature']['architecture'])
         self.assertNotIn('adapter', b)
         self.assertTrue(any(not torch.equal(v, b['full'][k]) for k, v in a['full'].items()))
-        self.train('qat', 'quant', '--init-full', str(self.root / 'student'))
+        with patch.dict(sys.modules, wandb=fake):
+            self.train('qat', 'quant', '--init-full', str(self.root / 'student'),
+                       '--wandb-project', 'test-rl-qat')
+        qat_rows = [json.loads(line) for line in (self.root/'quant/metrics.jsonl').read_text().splitlines()]
+        self.assertEqual([row['learning_rate'] for row in qat_rows], [full.LR['qat']])
+        self.assertEqual(fake.events[-1][2]['learning_rate'], full.LR['qat'])
         c = self.load('quant')
         self.assertEqual(c['signature']['architecture'], a['signature']['architecture'])
         self.assertEqual(c['signature']['parent']['checkpoint_sha256'], result['checkpoint_sha256'])

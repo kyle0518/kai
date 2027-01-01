@@ -1180,6 +1180,12 @@ def train(args, stack):
                     n = token_count(examples)
                 apply_schedule = optimizer_mix.apply_schedule if args.optimizer == 'mix' else wsd.apply
                 lr_metrics = apply_schedule(optimizer, args.learning_rate, schedule, step)
+                # The disabled schedule still uses a constant reference LR.
+                # Capture the real group LRs after scheduling, before the update.
+                lr_metrics.setdefault('learning_rate', args.learning_rate)
+                if args.optimizer == 'mix':
+                    lr_metrics['learning_rate_groups'] = {
+                        group['kai_role']: float(group['lr']) for group in optimizer.param_groups}
                 mtp_depth = mtp_config.sample_depth(args, step)
                 objectives = {} if mtp_depth is not None else None
                 try:

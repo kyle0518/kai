@@ -51,7 +51,10 @@ def test_runtime_source_bridge_exact_and_refuses_changed_mask_arithmetic():
     # the later CPT continuation release advances only the trainer source pin.
     continuation = data_cache_compat.CPT_CONTINUATION_SOURCES['train.py']
     assert latest['train.py'] == continuation[0]
-    expected = {**latest, 'train.py': continuation[1]}
+    telemetry = data_cache_compat.LR_TELEMETRY
+    assert telemetry['train.py'][0] == continuation[1]
+    assert telemetry['rl.py'][0] == latest['rl.py']
+    expected = {**latest, **{name: pair[1] for name, pair in telemetry.items()}}
     assert expected == {name: sha256((root / ('kai_model' if name == 'lastkv.py' else 'training') / name).read_bytes()).hexdigest()
                         for name in expected}
     current = dict(stage='cpt', model=qwen.MODEL_ID, revision=qwen.MODEL_REVISION,
@@ -68,6 +71,16 @@ def test_runtime_source_bridge_exact_and_refuses_changed_mask_arithmetic():
     rl_old = {k: v for k,v in old.items() if k != 'lastkv.py'}
     rl_current = dict(stage='rl', architecture={'architecture':'dense'}, source_sha256=rl_new)
     assert data_cache_compat.pre_cpt_tokens_match(dict(rl_current, source_sha256=rl_old), rl_current)
+    rl_telemetry_current = dict(rl_current, source_sha256={
+        **rl_new, 'train.py': telemetry['train.py'][1], 'rl.py': telemetry['rl.py'][1]})
+    rl_pre_telemetry = dict(rl_current, source_sha256={**rl_new, 'train.py': continuation[1]})
+    assert data_cache_compat.pre_cpt_tokens_match(rl_pre_telemetry, rl_telemetry_current)
+    assert data_cache_compat.pre_cpt_tokens_match(dict(rl_current, source_sha256=rl_old), rl_telemetry_current)
+    for name in telemetry:
+        drift = dict(rl_telemetry_current, source_sha256={**rl_telemetry_current['source_sha256'], name: 'unknown'})
+        assert not data_cache_compat.pre_cpt_tokens_match(rl_pre_telemetry, drift)
+        missing = dict(rl_telemetry_current, source_sha256={k: v for k, v in rl_telemetry_current['source_sha256'].items() if k != name})
+        assert not data_cache_compat.pre_cpt_tokens_match(rl_pre_telemetry, missing)
     standalone = {k: v for k, v in current.items() if k != 'mtp'}
     assert data_cache_compat.pre_cpt_tokens_match(dict(standalone, source_sha256=old), standalone)
     for modified in (dict(standalone, float8={'recipe': 'tensorwise'}),

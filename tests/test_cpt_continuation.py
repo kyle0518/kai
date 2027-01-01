@@ -173,7 +173,8 @@ def test_source_bridge_preserves_same_data_only(version):
     # Check the source pins against the checkout, then exercise the complete
     # migration chain (not just train.py). RL and lineage.py are not recorded
     # by CPT's execution signature.
-    pairs = {**runtime, **mix, **continuation}
+    telemetry = compat.LR_TELEMETRY
+    pairs = {**runtime, **mix, **continuation, **telemetry}
     sources = {}
     for name, pair in pairs.items():
         folder = 'kai_model' if name == 'lastkv.py' else 'training'
@@ -193,10 +194,11 @@ def test_source_bridge_preserves_same_data_only(version):
             old[name] = changes[name][0]
         return dict(signature, source_sha256=old)
 
-    prior = before(current, continuation)
+    pre_telemetry = before(current, telemetry)
+    prior = before(pre_telemetry, continuation)
     pre_runtime = before(prior, runtime)
     historic = before(pre_runtime, mix)
-    candidates = [prior, pre_runtime]
+    candidates = [pre_telemetry, prior, pre_runtime]
     if version == 1:
         candidates.append(historic)
     else:

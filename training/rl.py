@@ -483,6 +483,7 @@ def train(args, stack):
                     current.update(skipped='equal_rewards')
                 else:
                     lr_metrics = wsd.apply(optimizer, args.learning_rate, schedule, step)
+                    lr_metrics.setdefault('learning_rate', args.learning_rate)
                     loss, norm = policy_step(model, optimizer, scaler, prompt, samples, rewards,
                                              tok.pad_token_id, device)
                     step += 1

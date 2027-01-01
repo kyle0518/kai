@@ -1673,6 +1673,23 @@ CPT_CONTINUATION_SOURCES = {
 }
 
 
+# Learning-rate telemetry only; schedule, optimizer updates and cursor are unchanged.
+LR_TELEMETRY = {
+    'train.py': ('9f0c40e4adfa5c081a8450397469ca82dd543694635e255e049893f385662fc7',
+        '4a5282218504a73373be78610c3349e919363ba94c5c4e928e30678e7733b916'),
+    'rl.py': ('e2d26d1cd35ee2ab789218d9c3ae29eb8afc1790d631a3b9e99bb8e1dd738284',
+        'c065b2193c1255db36aaddd584a3b593d278ee0ee1b17806d3acdf50162c19fb'),
+}
+
+
+def before_lr_telemetry(current):
+    sources = current.get('source_sha256', {})
+    required = {'train.py', 'rl.py'} if current.get('stage') == 'rl' else {'train.py'}
+    if not required <= sources.keys():
+        return None
+    return _before_source_change(current, LR_TELEMETRY)
+
+
 def pre_cpt_tokens_match(previous, current):
     """Match resume signatures without accepting a missing execution pin."""
     if not isinstance(current, dict) or not _plan_storage_pin_matches(current):
@@ -1686,6 +1703,10 @@ def _pre_cpt_tokens_match(previous, current):
     if not isinstance(previous, dict):
         return False
     sources, old = current.get('source_sha256', {}), previous.get('source_sha256', {})
+    if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
+           for name, pair in LR_TELEMETRY.items()):
+        prior = before_lr_telemetry(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
            for name, pair in CPT_CONTINUATION_SOURCES.items()):
         prior = _before_source_change(current, CPT_CONTINUATION_SOURCES, anchor='train.py')

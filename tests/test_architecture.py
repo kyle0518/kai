@@ -87,7 +87,7 @@ class PackageCompatibilityTests(unittest.TestCase):
                                                 MP_STREAM_OWNERSHIP, LIGER_WORKSPACE, SHARED_CE,
                                                 INDEPENDENT_OFFLOAD, PACKING_RUNTIME, LASTKV_COMPILE_SEAM,
                                                 LIGER_OPS_COVERAGE, PLAN_PREFETCH_DEFAULTS, HYBRID_CE, PACKED_PROJECTION_BATCH, CHECKPOINT_STORAGE,
-                                                MODEL_RUNTIME_FIXES, MIX_ADAPTATION_RATES, CPT_CONTINUATION_SOURCES)
+                                                MODEL_RUNTIME_FIXES, MIX_ADAPTATION_RATES, CPT_CONTINUATION_SOURCES, LR_TELEMETRY)
         for name, (old, current) in (*NWAY_MP.items(), *FSDP_POLICIES.items()):
             if 'training/' + name in expected:
                 self.assertEqual(old, expected['training/' + name])
@@ -99,7 +99,7 @@ class PackageCompatibilityTests(unittest.TestCase):
                                      *LASTKV_COMPILE_SEAM.items(), *LIGER_OPS_COVERAGE.items(),
                                      *PACKING_RUNTIME.items(), *HYBRID_CE.items(), *PACKED_PROJECTION_BATCH.items(),
                                      *CHECKPOINT_STORAGE.items(), *MODEL_RUNTIME_FIXES.items(),
-                                     *MIX_ADAPTATION_RATES.items(), *CPT_CONTINUATION_SOURCES.items()):
+                                     *MIX_ADAPTATION_RATES.items(), *CPT_CONTINUATION_SOURCES.items(), *LR_TELEMETRY.items()):
             model_sources = set(SHARED_CE) | set(LASTKV_COMPILE_SEAM)
             path = ('kai_model/' if 'kai_model/' + name in expected or name in model_sources else 'training/') + name
             if path in expected:
