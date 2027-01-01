@@ -86,7 +86,8 @@ class PackageCompatibilityTests(unittest.TestCase):
         from training.data_cache_compat import (FSDP_POLICIES, LASTKV_OFF, CPT_EXECUTION, CHECKPOINT_CONSISTENCY,
                                                 MP_STREAM_OWNERSHIP, LIGER_WORKSPACE, SHARED_CE,
                                                 INDEPENDENT_OFFLOAD, PACKING_RUNTIME, LASTKV_COMPILE_SEAM,
-                                                LIGER_OPS_COVERAGE, PLAN_PREFETCH_DEFAULTS, HYBRID_CE, PACKED_PROJECTION_BATCH, CHECKPOINT_STORAGE)
+                                                LIGER_OPS_COVERAGE, PLAN_PREFETCH_DEFAULTS, HYBRID_CE, PACKED_PROJECTION_BATCH, CHECKPOINT_STORAGE,
+                                                MODEL_RUNTIME_FIXES, MIX_ADAPTATION_RATES, CPT_CONTINUATION_SOURCES)
         for name, (old, current) in (*NWAY_MP.items(), *FSDP_POLICIES.items()):
             if 'training/' + name in expected:
                 self.assertEqual(old, expected['training/' + name])
@@ -96,7 +97,9 @@ class PackageCompatibilityTests(unittest.TestCase):
                                      *MP_STREAM_OWNERSHIP.items(), *LIGER_WORKSPACE.items(),
                                      *PLAN_PREFETCH_DEFAULTS.items(), *INDEPENDENT_OFFLOAD.items(), *SHARED_CE.items(),
                                      *LASTKV_COMPILE_SEAM.items(), *LIGER_OPS_COVERAGE.items(),
-                                     *PACKING_RUNTIME.items(), *HYBRID_CE.items(), *PACKED_PROJECTION_BATCH.items(), *CHECKPOINT_STORAGE.items()):
+                                     *PACKING_RUNTIME.items(), *HYBRID_CE.items(), *PACKED_PROJECTION_BATCH.items(),
+                                     *CHECKPOINT_STORAGE.items(), *MODEL_RUNTIME_FIXES.items(),
+                                     *MIX_ADAPTATION_RATES.items(), *CPT_CONTINUATION_SOURCES.items()):
             model_sources = set(SHARED_CE) | set(LASTKV_COMPILE_SEAM)
             path = ('kai_model/' if 'kai_model/' + name in expected or name in model_sources else 'training/') + name
             if path in expected:

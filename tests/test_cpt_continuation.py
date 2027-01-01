@@ -160,19 +160,55 @@ def test_full_kai_continuation_inherits_ple_index_and_every_architecture_part():
                       '--lastkv-chunk-size','16'])
 
 
-def test_source_bridge_preserves_same_data_only():
-    import hashlib
-    from training.data_cache_compat import CPT_CONTINUATION_SOURCES, pre_cpt_tokens_match
-    root=Path(__file__).resolve().parents[1]/'training'
-    for name,pair in CPT_CONTINUATION_SOURCES.items():
-        assert hashlib.sha256((root/name).read_bytes()).hexdigest()==pair[1]
-    current=dict(stage='cpt',data={'train':{'sha256':'data-a'}},
-                 source_sha256={k:v[1] for k,v in CPT_CONTINUATION_SOURCES.items() if k!='lineage.py'})
-    old=dict(current,source_sha256={k:v[0] for k,v in CPT_CONTINUATION_SOURCES.items() if k!='lineage.py'})
-    assert pre_cpt_tokens_match(old,current)
-    assert not pre_cpt_tokens_match(dict(old,data={'train':{'sha256':'data-b'}}),current)
-    drift=dict(current,source_sha256={**current['source_sha256'],'full.py':'not-reviewed'})
-    assert not pre_cpt_tokens_match(old,drift)
+@pytest.mark.parametrize('version', [1, 2])
+def test_source_bridge_preserves_same_data_only(version):
+    from training import data_cache_compat as compat, optimizer_mix
+    from .test_mixed_optimizer import legacy_config
+    from training.prepare_sft import file_hash
+
+    root = Path(__file__).resolve().parents[1]
+    continuation = compat.CPT_CONTINUATION_SOURCES
+    runtime = compat.MODEL_RUNTIME_FIXES
+    mix = compat.MIX_ADAPTATION_RATES
+    # Check the source pins against the checkout, then exercise the complete
+    # migration chain (not just train.py). RL and lineage.py are not recorded
+    # by CPT's execution signature.
+    pairs = {**runtime, **mix, **continuation}
+    sources = {}
+    for name, pair in pairs.items():
+        folder = 'kai_model' if name == 'lastkv.py' else 'training'
+        assert file_hash(root / folder / name) == pair[1]
+        if name not in ('lineage.py', 'rl.py'):
+            sources[name] = pair[1]
+    config = legacy_config() if version == 1 else optimizer_mix.load()
+    current = dict(stage='cpt', data={'train': {'sha256': 'data-a'}},
+                   architecture={'lastkv_chunk_size': 4}, mtp={'enabled': True},
+                   optimizer=optimizer_mix.ID, optimizer_mix=config,
+                   source_sha256=sources)
+
+    def before(signature, changes):
+        old = signature['source_sha256'].copy()
+        for name in old.keys() & changes.keys():
+            assert old[name] == changes[name][1]
+            old[name] = changes[name][0]
+        return dict(signature, source_sha256=old)
+
+    prior = before(current, continuation)
+    pre_runtime = before(prior, runtime)
+    historic = before(pre_runtime, mix)
+    candidates = [prior, pre_runtime]
+    if version == 1:
+        candidates.append(historic)
+    else:
+        assert not compat.pre_cpt_tokens_match(historic, current)
+    for old in candidates:
+        assert compat.pre_cpt_tokens_match(old, current)
+        assert not compat.pre_cpt_tokens_match(dict(old, data={'train': {'sha256': 'data-b'}}), current)
+        assert not compat.pre_cpt_tokens_match(dict(old, optimizer_mix=(
+            optimizer_mix.load() if version == 1 else legacy_config())), current)
+        for name in sources:
+            drift = dict(current, source_sha256={**sources, name: 'not-reviewed'})
+            assert not compat.pre_cpt_tokens_match(old, drift)
 
 
 def test_fixed_validation_blocks_absent_series_and_rejected_alias_in_next_dataset(tmp_path):

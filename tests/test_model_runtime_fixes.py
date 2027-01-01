@@ -47,8 +47,13 @@ def test_runtime_source_bridge_exact_and_refuses_changed_mask_arithmetic():
     old = {name: pair[0] for name, pair in pairs.items()}
     from hashlib import sha256
     root = Path(__file__).resolve().parents[1]
-    assert latest == {name: sha256((root / ('kai_model' if name == 'lastkv.py' else 'training') / name).read_bytes()).hexdigest()
-                      for name in latest}
+    # Keep this migration's historical endpoint for the compatibility checks;
+    # the later CPT continuation release advances only the trainer source pin.
+    continuation = data_cache_compat.CPT_CONTINUATION_SOURCES['train.py']
+    assert latest['train.py'] == continuation[0]
+    expected = {**latest, 'train.py': continuation[1]}
+    assert expected == {name: sha256((root / ('kai_model' if name == 'lastkv.py' else 'training') / name).read_bytes()).hexdigest()
+                        for name in expected}
     current = dict(stage='cpt', model=qwen.MODEL_ID, revision=qwen.MODEL_REVISION,
                    architecture={'lastkv_chunk_size': 256}, mtp={'depth': 2},
                    attention_backend='sdpa', source_sha256=latest)
