@@ -1,10 +1,14 @@
 """Fetch the immutable raw partition only, checking each HF LFS object."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import hashlib
 import json
 import shutil
 import subprocess
+
+if __package__:
+    from .stdlib_compat import file_digest
+else:
+    from stdlib_compat import file_digest
 
 ROOT = Path(__file__).resolve().parents[1] / 'data/zh-tw'
 RAW = ROOT / 'raw/agentlans'
@@ -14,7 +18,7 @@ REV = 'a21dc3bc082307161fde0a8e3c0432baf7d2e9be'
 
 def digest(path):
     with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+        return file_digest(stream, 'sha256').hexdigest()
 
 
 def fetch(url, dest):

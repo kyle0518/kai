@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from kai_model import varlen
+from kai_model.hf_compat import cache_kw, output_cache, enable_checkpointing
 from kai_model.architecture import apply_architecture
 from kai_model.architecture_config import architecture_settings
 from training import qwen, train
@@ -165,7 +166,7 @@ def test_packed_padded_and_distributed_dummy_match_isolated(hybrid):
     batch = VariableLengthBatch.from_examples([
         VariableLengthExample.from_example(ex, sample_index=i, document_index=i) for i, ex in enumerate(rows)])
     expected = gradients(model, sum(train.loss_sum(model, [row], 0, device) for row in rows))
-    model.activation_checkpointing_enable(activation_checkpointing_kwargs={'use_reentrant': False})
+    enable_checkpointing(model)
     for inputs in (rows, batch):
         result = gradients(model, train.loss_sum(model, inputs, 0, device))
         torch.testing.assert_close(result, expected, atol=4e-5, rtol=5e-5)
@@ -182,7 +183,7 @@ def test_loop_logical_visits_and_checkpoint_replay(tmp_path):
                                gated_residual=True, esc=True, lastkv_chunk_size=4)
     ids = torch.arange(1, 14).unsqueeze(0)
     plain = gradients(model, model.model(ids).last_hidden_state[0, -1, 3])
-    model.activation_checkpointing_enable(activation_checkpointing_kwargs={'use_reentrant': False})
+    enable_checkpointing(model)
     replay = gradients(model, model.model(ids).last_hidden_state[0, -1, 3])
     torch.testing.assert_close(replay, plain, atol=1e-6, rtol=1e-5)
     assert sum('kai_lastkv_gate' in name for name in plain[1]) == 5
@@ -393,7 +394,7 @@ def test_verify_checks_differentiable_history(hybrid):
     from training.benchmarking.lastkv import HistoryGradients, gate_gradients
 
     model = apply_architecture(load(hybrid), lastkv_chunk_size=3)
-    model.activation_checkpointing_enable(activation_checkpointing_kwargs={'use_reentrant': False})
+    enable_checkpointing(model)
     history = HistoryGradients(model)
     model.model(torch.arange(1, 11).unsqueeze(0)).last_hidden_state[0, -1, 1].backward()
     assert set(history.finish()) == {'key', 'value', 'conv_tail', 'recurrent_state'}
@@ -430,13 +431,13 @@ def test_eval_kv_storage_generation_beams_and_reset(hybrid, backend):
 
     def retained(tokens):
         return tokens + min(tokens, 3) + (tokens % 3 if tokens >= 3 else 0)
-    stock = base(ids[:, :9], use_cache=True).cache
+    stock = output_cache(base(ids[:, :9], use_cache=True))
     assert cache_bytes(stock) == 2 * 9 * per_layer_token
     start, cache = 0, None
     for end in (1, 2, 3, 4, 8, 9):
         out = model(ids[:, start:end], attention_mask=mask[:, :end], position_ids=positions[:, start:end],
-                    use_cache=True, cache=cache)
-        cache = out.cache
+                    use_cache=True, **cache_kw(cache))
+        cache = output_cache(out)
         torch.testing.assert_close(out.logits[:, -1], expected[:, end-1], rtol=1e-4, atol=2e-5)
         assert cache.get_seq_length() == end
         assert cache_bytes(cache) == sum(retained(int(n)) for n in mask[:, :end].sum(1)) * per_row_token
@@ -445,16 +446,16 @@ def test_eval_kv_storage_generation_beams_and_reset(hybrid, backend):
     cache.reorder_cache(order)
     assert cache_bytes(cache) == sum(retained(int(n)) for n in mask[order, :9].sum(1)) * per_row_token
     output = model(ids[order, 9:], attention_mask=mask[order], position_ids=positions[order, 9:],
-                   cache=cache, use_cache=True)
+                   use_cache=True, **cache_kw(cache))
     torch.testing.assert_close(output.logits[:, -1], expected[order, -1], rtol=1e-4, atol=2e-5)
     with pytest.raises(ValueError, match='rollback'):
         cache.crop(-1)
     other = apply_architecture(load(hybrid, backend), lastkv_chunk_size=3).eval()
     with pytest.raises(ValueError, match='request-local'):
-        other(ids[:, -1:], cache=cache, use_cache=True)
+        other(ids[:, -1:], use_cache=True, **cache_kw(cache))
     cache.reset()
     assert not cache.is_initialized and not list(cache.kv_tensors())
-    prefill = model(ids, attention_mask=mask, position_ids=positions, cache=cache, use_cache=True)
+    prefill = model(ids, attention_mask=mask, position_ids=positions, use_cache=True, **cache_kw(cache))
     torch.testing.assert_close(prefill.logits, expected, rtol=1e-4, atol=2e-5)
     options = dict(max_new_tokens=3, do_sample=False, pad_token_id=0, attention_mask=mask)
     assert torch.equal(model.generate(ids, use_cache=True, **options),
@@ -471,12 +472,12 @@ def test_lastkv_cached_padding_beam_divergence_and_implicit_positions(hybrid):
     mask = ids.ne(0).long()
     prefill = model(ids, attention_mask=mask, use_cache=True)
     order = torch.tensor([0, 0, 1])
-    prefill.cache.reorder_cache(order)
+    output_cache(prefill).reorder_cache(order)
     new_ids = torch.tensor([[11, 12], [13, 14], [15, 16]])
     # The caller may omit the new all-valid mask after masked prefill; the
     # physical generation length and each row's logical length both advance.
-    output = model(new_ids, cache=prefill.cache, use_cache=True)
-    assert output.cache.get_seq_length() == 9
+    output = model(new_ids, use_cache=True, **cache_kw(output_cache(prefill)))
+    assert output_cache(output).get_seq_length() == 9
     for row, original in enumerate(order):
         valid = ids[original, mask[original].bool()]
         isolated = model(torch.cat((valid, new_ids[row]))[None], use_cache=False).logits
@@ -484,13 +485,13 @@ def test_lastkv_cached_padding_beam_divergence_and_implicit_positions(hybrid):
     # Reject rewriting a past padding mask: it would change chunk history.
     with pytest.raises(ValueError, match='padding mask'):
         model(torch.ones((3, 1), dtype=torch.long), attention_mask=torch.ones((3, 10), dtype=torch.long),
-              cache=output.cache, use_cache=True)
+              use_cache=True, **cache_kw(output_cache(output)))
 
 
 @pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16])
 def test_mixed_compute_backward_is_finite(hybrid, dtype):
     model = apply_architecture(load(hybrid), lastkv_chunk_size=4)
-    model.activation_checkpointing_enable(activation_checkpointing_kwargs={'use_reentrant': False})
+    enable_checkpointing(model)
     with torch.autocast('cpu', dtype=dtype):
         out = model.model(torch.arange(1, 14).unsqueeze(0)).last_hidden_state
         loss = out[0, -1, 2].float()

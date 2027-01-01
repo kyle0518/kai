@@ -15,6 +15,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from tokenizers import Tokenizer
 
+if __package__:
+    from .stdlib_compat import file_digest
+else:
+    from stdlib_compat import file_digest
+
 ROOT = Path(__file__).resolve().parents[1] / 'data/zh-tw'
 OUTPUT = ROOT / 'prepared/wiki-zh-hant-v1'
 SOURCE = 'bigscience-data/roots_zh-tw_wikipedia'
@@ -47,7 +52,7 @@ CORPUS_ORDER_SEED = bytes.fromhex('6b61692d7a682d68616e742d7631')
 
 def checksum(path):
     with path.open('rb') as f:
-        return hashlib.file_digest(f, 'sha256').hexdigest()
+        return file_digest(f, 'sha256').hexdigest()
 
 
 def sha(text):

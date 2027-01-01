@@ -1,4 +1,6 @@
 """CPU gates for Liger's configurable public workspace, not CUDA kernel tests."""
+
+from .fixtures.profile_bridge import live_expected
 from contextlib import nullcontext, redirect_stderr
 from hashlib import sha256
 from importlib.util import find_spec
@@ -49,7 +51,7 @@ class WorkspaceTests(unittest.TestCase):
         for name, digest in now.items():
             self.assertEqual(digest, SHARED_CE[name][0])
             self.assertEqual(SHARED_CE[name][1], HYBRID_CE[name][0])
-            self.assertEqual(HYBRID_CE[name][1], sha256((Path('kai_model') / name).read_bytes()).hexdigest())
+            self.assertEqual(live_expected(name, HYBRID_CE[name][1]), sha256((Path('kai_model') / name).read_bytes()).hexdigest())
         for policy in (legacy, dict(backend='chunked', chunk_size=128)):
             current = dict(stage='cpt', linear_ce=policy, source_sha256=now)
             previous = dict(current, source_sha256=before)
@@ -71,7 +73,7 @@ class WorkspaceTests(unittest.TestCase):
                     self.assertEqual(digest, changes[name][0])
                     digest = changes[name][1]
             new[name] = digest
-            self.assertEqual(sha256((Path(folder) / name).read_bytes()).hexdigest(), digest)
+            self.assertEqual(sha256((Path(folder) / name).read_bytes()).hexdigest(), live_expected(name, digest))
         policy = dict(backend='fused', liger_version='0.8.7')
         current = dict(stage='cpt', batching=dict(grouping='length-v1'), linear_ce=policy,
                        source_sha256=dict(new, **{'plan_storage.py': PLAN_STORAGE_SHA256}))

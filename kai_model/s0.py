@@ -4,14 +4,17 @@ from torch import nn
 from torch.nn import functional as F
 from transformers.models.qwen3_5 import modeling_qwen3_5 as dense
 from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as moe
+from .hf_compat import LEGACY, causal_conv_prefill, recurrent_state, take_cache
 
 
 class _LearnedStart:
     def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
         # CacheOffset translates the logical Loop visit. Never replace a live
         # history, including during speculative verification and rollback.
-        if cache is not None and cache.get_recurrent_state(self.layer_idx, state_idx=0) is not None:
-            return super().forward(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
+        cache = take_cache(cache, kwargs, "cache_params")
+        if recurrent_state(cache, self.layer_idx) is not None:
+            key = 'cache_params' if LEGACY else 'cache'
+            return super().forward(hidden_states, attention_mask=attention_mask, **{key: cache}, **kwargs)
 
         # A fresh prefill needs a differentiable initial_state even with no
         # generation cache. Keep the pinned Qwen convolutions and GDN dispatch.
@@ -21,12 +24,14 @@ class _LearnedStart:
         qkv = self.in_proj_qkv(x).transpose(1, 2)
         z = self.in_proj_z(x).reshape(batch, length, -1, self.head_v_dim)
         b, a = self.in_proj_b(x), self.in_proj_a(x)
-        qkv = ops.causal_conv1d_forward(self.conv1d, qkv, cache, self.layer_idx,
-                                       activation=self.activation, **kwargs).transpose(1, 2)
+        qkv = causal_conv_prefill(ops, self, qkv, cache, **kwargs).transpose(1, 2)
         q, k, v = qkv.split((self.key_dim, self.key_dim, self.value_dim), dim=-1)
         q = q.reshape(batch, length, -1, self.head_k_dim)
         k = k.reshape(batch, length, -1, self.head_k_dim)
         v = v.reshape(batch, length, -1, self.head_v_dim)
+        if LEGACY and self.num_v_heads > self.num_k_heads:
+            group = self.num_v_heads // self.num_k_heads
+            q, k = q.repeat_interleave(group, dim=2), k.repeat_interleave(group, dim=2)
         beta = b.sigmoid()
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
         if attention_mask is not None:

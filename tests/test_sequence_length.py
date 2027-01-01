@@ -1,4 +1,6 @@
 """Fresh formal-training length and legacy checkpoint migration regressions."""
+
+from .fixtures.profile_bridge import live_expected
 import json
 from hashlib import sha256
 from pathlib import Path
@@ -72,7 +74,7 @@ def test_exact_source_bridge_keeps_old_cpt_window_and_effective_data():
     old_sources = {k: v[0] for k, v in CONTEXT_DEFAULT.items()}
     for path, digest in current_sources.items():
         source = Path(__file__).resolve().parents[1] / 'training' / path
-        assert sha256(source.read_bytes()).hexdigest() == digest
+        assert sha256(source.read_bytes()).hexdigest() == live_expected(path, digest)
     current = dict(stage='cpt', max_length=2048, data={'train':'same'}, source_sha256=current_sources)
     old = dict(current, source_sha256=old_sources)
     assert pre_cpt_tokens_match(old, current)

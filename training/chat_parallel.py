@@ -18,6 +18,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from kai_model.loop_lora import LoopProjection, _active_layer
+from kai_model.hf_compat import cache_kw, output_cache
 
 
 def _frozen(value, device):
@@ -313,7 +314,7 @@ def _witness(model, device):
         first = model(input_ids=ids[:, :-1], attention_mask=mask[:, :-1],
                       use_cache=True, logits_to_keep=1)
         next_token = model(input_ids=ids[:, -1:], attention_mask=mask,
-                           cache=first.cache, use_cache=True, logits_to_keep=1)
+                           use_cache=True, logits_to_keep=1, **cache_kw(output_cache(first)))
         return torch.cat((first.logits, next_token.logits), dim=1).float().cpu()
 
 

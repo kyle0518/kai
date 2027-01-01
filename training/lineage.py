@@ -45,6 +45,9 @@ def training_model(args, stage):
         signature = checkpoint.get('signature') if isinstance(checkpoint, dict) else None
         if not isinstance(signature, dict) or signature.get('stage') != stage:
             raise ValueError('--resume requires a KAI checkpoint from the same training stage')
+        from . import runtime_identity
+        runtime_identity.require_resume_profile(signature,runtime_identity.record(),
+                                                runtime_identity.run_versions(args.resume,signature))
         recorded.append(_model_record(signature))
         del checkpoint
     parent = args.init_full

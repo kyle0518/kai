@@ -80,9 +80,11 @@ def launch(argv, *, stage, prog, run):
     from .. import mp_pipeline
     mp_pipeline.add_option(p, argparse)
     data_cache.add_options(p)
-    parallel = p.add_mutually_exclusive_group()
-    parallel.add_argument('--ddp', action='store_true', help=argparse.SUPPRESS)
-    parallel.add_argument('--fsdp2', action='store_true', help=argparse.SUPPRESS)
+    # A group containing only suppressed actions leaves an extra space in
+    # CPython 3.10's generated usage; its formatter then raises AssertionError.
+    # Keep both legacy options hidden and enforce their mutual exclusion below.
+    p.add_argument('--ddp', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--fsdp2', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--fsdp-cpu-offload', action='store_true',
                    help='with --parallelism fsdp2 on CUDA and AdamW, keep shards on host CPU')
     p.add_argument('--nproc', type=int, metavar='N',
@@ -145,6 +147,8 @@ def launch(argv, *, stage, prog, run):
     p.add_argument('--max-bad-batch-ratio', type=float,
                    help='maximum cumulative skipped fraction (default: 0.05; first 20 attempts use a grace denominator)')
     args = p.parse_args(argv)
+    if args.ddp and args.fsdp2:
+        p.error('--ddp cannot be combined with --fsdp2')
     try:
         import sys
         lineage.inherit_cpt_parent(args, sys.argv[1:] if argv is None else argv)

@@ -10,6 +10,7 @@ from torch.utils.checkpoint import checkpoint
 
 from .mtp_config import DEFAULT_DEPTH, LOGIT_CHUNK
 from .loss_config import grouped_mtp
+from .hf_compat import cache_kw
 
 PREFIX = 'mtp.'
 
@@ -79,7 +80,7 @@ class Predictor(nn.Module):
                          for size in sizes])
         out = self.norm(self.layers[0](
             x, position_embeddings=rotary(x, pos.view(1, 1, -1).expand(3, 1, -1)),
-            attention_mask=None, position_ids=pos[None], cache=None, use_cache=False,
+            attention_mask=None, position_ids=pos[None], use_cache=False, **cache_kw(None),
             cu_seqlens=torch.tensor(boundaries, dtype=torch.int32, device='cpu'),
             max_seqlen=max(sizes), kai_seq_ranges=compact_ranges))
         # Subsequent hops still index physical packed offsets. Restore zero
@@ -163,9 +164,9 @@ class Predictor(nn.Module):
         pos = torch.arange(start, start + x.size(1), device=x.device).view(1, 1, -1).expand(4, x.size(0), -1)
         text_pos, rope_pos = pos[0], pos[1:]
         mask = create_causal_mask(config=self.config, inputs_embeds=x,
-                                  attention_mask=attention_mask, cache=cache, position_ids=text_pos)
+                                  attention_mask=attention_mask, position_ids=text_pos, **cache_kw(cache))
         x = self.layers[0](x, position_embeddings=rotary(x, rope_pos),
-                           attention_mask=mask, position_ids=text_pos, cache=cache, use_cache=cache is not None)
+                           attention_mask=mask, position_ids=text_pos, use_cache=cache is not None, **cache_kw(cache))
         return self.norm(x)
 
 

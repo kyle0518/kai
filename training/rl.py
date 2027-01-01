@@ -368,6 +368,8 @@ def train(args, stack):
         signature['verifier'] = args.verifier
     if args.rollout_batch_size != 1:
         signature['rollout_batch_size'] = args.rollout_batch_size
+    from . import runtime_identity
+    runtime_identity.bind(signature)
     signature['source_sha256'].update(engine_sources())
     if device.type == 'cuda':
         from . import acceleration

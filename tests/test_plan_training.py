@@ -1323,7 +1323,7 @@ class RealModelPlan(unittest.TestCase):
             return dict(status='passed', tokens_per_second=380,
                         measured_peak_bytes=[p.estimated for p in layout.peaks])
 
-        doc = self.dual_t4_plan(4096, measure, '--batch-size', '1', '--no-compare-streamed')
+        doc = self.dual_t4_plan(4096, measure, '--batch-size', '1', '--no-compare-streamed', '--no-compare-fused', '--fused-ops', 'torch', '--compile', 'off')
         runs = doc['benchmark']['runs']
         self.assertLess(len(runs), len(doc['ce_candidates']))
         self.assertEqual({(r['mode'], r['mp_pipeline']) for r in doc['ce_candidates']},

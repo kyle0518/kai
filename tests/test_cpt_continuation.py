@@ -1,4 +1,6 @@
 """Separate real CPT corpora, actual optimizer updates, offline fake W&B and Hub."""
+
+from .fixtures.profile_bridge import live_expected
 from contextlib import ExitStack, redirect_stdout
 import io
 import json
@@ -213,7 +215,7 @@ def test_source_bridge_preserves_same_data_only(version):
     sources = {}
     for name, pair in pairs.items():
         folder = 'kai_model' if name == 'lastkv.py' else 'training'
-        assert file_hash(root / folder / name) == pair[1]
+        assert file_hash(root / folder / name) == live_expected(name, pair[1])
         if name not in ('lineage.py', 'rl.py'):
             sources[name] = pair[1]
     config = legacy_config() if version == 1 else optimizer_mix.load()

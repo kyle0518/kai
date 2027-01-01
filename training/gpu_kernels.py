@@ -1,7 +1,6 @@
 """Install KAI CUDA training kernels without replacing the active PyTorch."""
 import argparse
 from email.parser import BytesParser
-from hashlib import file_digest
 from importlib.metadata import PackageNotFoundError, version
 import json
 import os
@@ -15,6 +14,13 @@ import sys
 from tempfile import TemporaryDirectory
 from urllib.request import Request, urlopen
 from zipfile import BadZipFile, ZipFile
+
+if __package__:
+    from .dependency_profiles import profile_for_runtime
+    from .stdlib_compat import file_digest
+else:
+    from dependency_profiles import profile_for_runtime
+    from stdlib_compat import file_digest
 
 
 FLA = '0.6.2'
@@ -420,6 +426,9 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None):
     if not torch.version.cuda:
         raise RuntimeError('CUDA-enabled PyTorch is required before installing CUDA training packages')
     installed = version('torch')
+    # Select the exact supported Torch/Python profile before running any
+    # installer. The legacy profile must never negotiate primary HF pins.
+    profile = profile_for_runtime(torch_version=installed)
     if causal_wheel is not None and wheelhouse is not None:
         raise ValueError('Use --causal-wheel for one file or --wheelhouse for all offline dependencies, not both')
     if uv:
@@ -467,7 +476,7 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None):
 
         protected = tmp / 'required.txt'
         _protected_constraints(protected, outcomes)
-        rest = [*command, '-c', str(protected), '-c', str(Path(__file__).with_name('requirements-sft.txt'))]
+        rest = [*command, '-c', str(protected), '-c', str(profile.requirements)]
         package_command = [*rest, *(binary if wheelhouse is not None else ())]
         # The [cuda] FLA extra does not include the separate [conv1d] extra.
         # A failed causal build therefore never prevents installing FLA or

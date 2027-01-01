@@ -218,6 +218,9 @@ def load_evaluation_model(state, device, *, dtype='fp32', attention_backend='eag
     with torch.device('meta'):
         model = causal_lm(config)
         model.tie_weights()
+        from kai_model.hf_compat import attach_batched_logits
+
+        attach_batched_logits(model)
         if mtp is not None:
             mtp_module.attach(model, mtp_module.Predictor(config), mtp['weight'], mtp['depth'])
         compose_model(model, architecture, ple_index=ple_index)

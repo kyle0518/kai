@@ -595,6 +595,8 @@ def train(args, stack):
                                          if 'studio_export' in source]),
                      lr=args.learning_rate, attention_backend=hardware['attention_backend'],
                      gdn_kernel_packages=hardware.get('gdn_kernel_packages', {}))
+    from . import runtime_identity
+    runtime_identity.bind(signature)
     record_features(signature, args, model, hardware, device=device, batching_policy=batching_policy,
                     settings=settings, schedule=schedule, validation_datasets=validation_datasets,
                     group=group, sharded=sharded, scheme=scheme if args.stage == 'qat' else None)

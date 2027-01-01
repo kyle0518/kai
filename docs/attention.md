@@ -47,7 +47,7 @@ Optional environment verification:
 ./kai doctor
 ```
 
-With an existing CUDA PyTorch environment, use `./kai setup` instead. The installer checks the official release catalog first and uses a matching wheel if one is published. If no wheel matches, setup moves straight to the pinned source build. If it must build `causal-conv1d`, install a CUDA toolkit with `nvcc` matching the active PyTorch CUDA build and a compatible C++ compiler. For offline setup, include both packages and their dependencies in a local `--wheelhouse`; use a causal-conv1d wheel built for the same Python, PyTorch, CUDA and C++ ABI.
+With an existing CUDA PyTorch environment, use `./kai setup` instead. The installer checks the official release catalog first and uses a matching wheel if one is published. If no wheel matches, setup moves straight to the pinned source build. If it must build `causal-conv1d`, install a CUDA toolkit with `nvcc` matching the active PyTorch CUDA build and a compatible C++ compiler. For offline setup, include both packages and their dependencies in a local `--wheelhouse`; use a causal-conv1d wheel built for the same Python, PyTorch, CUDA and C++ ABI. A primary-profile wheel is not interchangeable with a legacy-profile wheel. See the [supported profiles](guides/environment.md).
 
 `doctor` verifies that both packages import and probes their CUDA forward and backward passes on the actual GPUs. Training also probes them before using them. Installed packages are not proof that a device supports every kernel; if a device fails the probe, KAI reports why and uses the PyTorch reference path.
 
@@ -57,7 +57,7 @@ The pinned FLA 0.6.2 CUDA extra does not depend on causal-conv1d (that dependenc
 
 ### Prebuild and export the causal-conv1d wheel
 
-On a Linux GPU machine, prepare the target Python 3.12 and pinned CUDA PyTorch without installing or compiling the kernels:
+On a Linux GPU machine, prepare the target pinned Python/CUDA PyTorch profile without installing or compiling the kernels:
 
 ```bash
 bash training/setup-uv.sh --skip-kernels
@@ -71,7 +71,7 @@ command -v nvcc && nvcc --version
 .venv/bin/python -c 'import torch; from torch.utils.cpp_extension import CUDA_HOME; print("PyTorch CUDA:", torch.version.cuda); print("CUDA_HOME:", CUDA_HOME)'
 ```
 
-Build with the prepared Python (or use the active Python in a separate compatible CUDA environment, Python 3.11 or newer):
+Build with the prepared Python (or use the active Python in a separate compatible CUDA environment, matching either supported profile):
 
 ```bash
 .venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse

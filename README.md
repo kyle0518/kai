@@ -72,7 +72,18 @@ KAI-exported wheels can be renamed and installed from read-only storage: setup c
 bash training/setup-uv.sh
 ```
 
-Setup detects the active Python, installed PyTorch, NVIDIA driver and actual CUDA toolkit. On a compatible prebuilt image (including PyTorch + JupyterLab), it reuses pinned Torch in a checkout-local overlay and installs only missing dependencies; otherwise it creates the standard isolated Python 3.12 `.venv`, without replacing image packages. A CUDA 12.x toolkit (12.6 or newer) with a compatible driver selects the pinned `cu126` build even when the driver reports CUDA 13. Use `--cuda-backend cu126` or `--cuda-backend cu130` to override. It installs pinned Liger Kernel and detects compatible optional FlashAttention backends. If no compatible official wheel is available, it compiles causal-conv1d with local `nvcc`, which can take a while.
+Setup automatically detects the active Python, installed PyTorch, NVIDIA driver and actual CUDA toolkit, then selects the matching pinned stack:
+
+| Profile | CPython | PyTorch | Transformers | CUDA wheels |
+| --- | --- | --- | --- | --- |
+| Primary | 3.11 / 3.12 | 2.12.0 | 5.27.1 | cu126, cu130 |
+| Legacy compatibility | 3.10 | 2.11.0 | 5.20.2 | cu128 |
+
+With a compatible preinstalled image, KAI creates a checkout-local overlay and installs only missing or mismatched dependencies while preserving the original PyTorch and native libraries. Without a compatible image, auto mode creates an isolated primary Python 3.12 environment. Use `--profile primary` or `--profile legacy` to request a particular stack; `--cuda-backend cu126`, `cu128` or `cu130` selects the corresponding build and must agree with an explicitly requested profile.
+
+**Already have Python 3.10 and PyTorch 2.11.0+cu128?** Prevent a large replacement Torch download with `bash training/setup-uv.sh --reuse-image` (add `--skip-kernels` to prepare only the training dependencies). A compatible existing `.venv` is normally reused ahead of the image; if it belongs to another stack or is incomplete, deactivate it and move it aside (for example, `mv .venv .venv-old`, if that destination is unused), then rerun with `--reuse-image` from the source image's Python.
+
+Setup installs pinned Liger Kernel and detects compatible optional FlashAttention backends. If no compatible causal-conv1d wheel is available, it compiles from source with local `nvcc`, which can take a while. See the [environment guide](docs/guides/environment.md) for selection details.
 
 If one required CUDA package fails, setup still attempts the independent packages and reports each as READY, FAILED or SKIPPED. A failing causal-conv1d build does not stop FLA or Liger installation. Successful packages remain installed; setup exits nonzero until every required package passes its applicable checks.
 

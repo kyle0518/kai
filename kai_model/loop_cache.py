@@ -4,6 +4,7 @@ from copy import copy
 import torch
 
 from transformers.cache_utils import DynamicCache
+from .hf_compat import LEGACY, recurrent_state
 
 
 class KAICache(DynamicCache):
@@ -74,6 +75,14 @@ class CacheOffset:
     def __init__(self, cache, offset):
         self.cache = cache
         self.offset = offset
+        if LEGACY:
+            self.layers = self
+
+    def __getitem__(self, index):
+        return self.cache.layers[self.offset + index]
+
+    def has_previous_state(self, layer_idx, state_idx=0):
+        return self.cache.has_previous_state(self.offset + layer_idx, state_idx=state_idx)
 
     def update(self, key, value, layer_idx, **kwargs):
         return self.cache.update(key, value, self.offset + layer_idx, **kwargs)
@@ -85,7 +94,7 @@ class CacheOffset:
         return self.cache.update_conv_state(state, self.offset + layer_idx, **kwargs)
 
     def get_recurrent_state(self, layer_idx, **kwargs):
-        return self.cache.get_recurrent_state(self.offset + layer_idx, **kwargs)
+        return recurrent_state(self.cache, self.offset + layer_idx, **kwargs)
 
     def update_recurrent_state(self, state, layer_idx, **kwargs):
         return self.cache.update_recurrent_state(state, self.offset + layer_idx, **kwargs)

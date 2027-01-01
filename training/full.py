@@ -243,7 +243,8 @@ def create(args, dtype, device, hardware):
     model._kai_full = True
     model._kai_muon_compute_dtype = muon_compute_dtype
     model._kai_amp = dtype if device.type == 'cuda' and dtype != torch.float32 else None
-    model.activation_checkpointing_enable(activation_checkpointing_kwargs={'use_reentrant': False})
+    from kai_model.hf_compat import enable_checkpointing
+    enable_checkpointing(model)
     if count > 1:
         _place_split(model, parts)
         torch.cuda.empty_cache()
@@ -461,7 +462,9 @@ def inspect(folder, stage, model, revision, tokenizer, snapshots, *, wandb_state
             # Monitoring offsets are not training lineage or optimizer state.
             wandb_state.update(wandb=state.get('wandb'), step=state['step'], attempt=summary['attempt'])
         del state
+    from .runtime_identity import FIELD, parent_record
     return dict(stage=sig['stage'], architecture=arch, loop_init=sig['loop_init'],
+                **{FIELD: parent_record(sig,run.get('versions'))},
                 **continuation,
                 **({'mtp': sig['mtp']} if 'mtp' in sig else {}),
                 **({'ple': sig['ple']} if 'ple' in sig else {}),

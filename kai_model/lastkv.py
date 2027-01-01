@@ -5,6 +5,8 @@ state belong to a specific logical visit. No history lives on the model.
 See https://zefancai.com/en/blog/lastkv/ for the previous-chunk blend.
 """
 from functools import lru_cache
+from types import SimpleNamespace
+from .hf_compat import LEGACY, cache_kw
 
 import torch
 from torch import nn
@@ -21,6 +23,17 @@ class _LayerCache:
         self.gate = gate
         self.partial = partial
         self.present = None
+        if LEGACY:
+            # The old GDN reads its recurrent tensor via cache.layers[index]
+            # and uses record_past to select the out-of-place convolution.
+            # It must NEVER mutate the checkpointed chunk's prior state.
+            self.layers = self
+
+    def __getitem__(self, layer_idx):
+        return SimpleNamespace(record_past=True, recurrent_states={0: self.get_recurrent_state(layer_idx)})
+
+    def has_previous_state(self, layer_idx, state_idx=0):
+        return self.previous is not None
 
     def update(self, key, value, layer_idx, **kwargs):
         # Qwen has already applied the global RoPE positions. Save the current
@@ -149,7 +162,7 @@ class _LastKVLayer:
         decoder_forward = getattr(self, '_kai_lastkv_decoder_forward', None)
         if decoder_forward is None:
             decoder_forward = super().forward
-        result = decoder_forward(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
+        result = decoder_forward(hidden_states, attention_mask=attention_mask, **cache_kw(cache), **kwargs)
         if cache is None and gate is not None and torch.is_grad_enabled():
             # Short rows must participate in the same DDP gradient reductions.
             result = result + gate.sum().to(result.dtype) * 0

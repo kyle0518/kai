@@ -7,19 +7,18 @@ UV_PREBUILD_HINT = (
     '  .venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse'
 )
 
-# Check before importing hashlib.file_digest (introduced in Python 3.11)
-# or the CUDA installer, including when launched as python -m on Python 3.10.
-if sys.version_info[:2] < (3, 11):
+# Reject unsupported interpreters before importing the CUDA installer.
+if sys.version_info[:2] < (3, 10):
     found = '.'.join(str(n) for n in sys.version_info[:3])
     message = (f'Python {found} ({sys.executable}) is too old: causal-conv1d export requires '
-               f'Python 3.11 or newer. The standard KAI uv setup uses Python 3.12.\n{UV_PREBUILD_HINT}')
+               f'Python 3.10 or newer. The standard KAI uv setup uses Python 3.12.\n{UV_PREBUILD_HINT}')
     if __name__ == '__main__':
         raise SystemExit(message)
     raise ImportError(message)
 
 import argparse
 from email.parser import BytesParser
-from hashlib import file_digest, sha256
+from hashlib import sha256
 from importlib.metadata import version
 import io
 import json
@@ -32,6 +31,11 @@ import tarfile
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 from zipfile import BadZipFile, ZipFile
+
+if __package__:
+    from .stdlib_compat import file_digest
+else:
+    from stdlib_compat import file_digest
 
 if __package__:
     from . import gpu_kernels, wheel_arch
@@ -55,6 +59,10 @@ def extract_source(destination, archive=None):
             data = stream.read(1024 * 1024)
     if sha256(data).hexdigest() != SOURCE_SHA256:
         raise ValueError('Source archive does not match the pinned PyPI SHA-256')
+    # PEP 706 extraction filters are backported to maintained 3.10 releases.
+    # Never fall back to unfiltered tar extraction on unpatched interpreters.
+    if not hasattr(tarfile, 'data_filter'):
+        raise ValueError('Safe tar extraction is unavailable; update to a patched Python 3.10 or newer release.')
     with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as source:
         source.extractall(destination, filter='data')
     return destination / SOURCE_NAME

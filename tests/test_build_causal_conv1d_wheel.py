@@ -17,7 +17,9 @@ from training import build_causal_conv1d_wheel as export
 
 class WheelExportTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
         self.torch = SimpleNamespace(version=SimpleNamespace(cuda='13.0'),
                                      _C=SimpleNamespace(_GLIBCXX_USE_CXX11_ABI=True))
         self.version = '1.7.0+cu130.torch2.12.0.cu130.abi1'
@@ -31,18 +33,18 @@ class WheelExportTests(unittest.TestCase):
             source.addfile(entry, io.BytesIO(text))
         return archive
 
-    def test_legacy_python_exits_before_loading_hashlib_file_digest(self):
-        # Exercise the actual module entry point and force the 3.10 version
+    def test_unsupported_python_exits_before_importing_cuda_installer(self):
+        # Exercise the actual module entry point and force the 3.9 version
         # guard without requiring a second interpreter on every CPU CI runner.
-        code = ("import runpy, sys; sys.version_info = (3, 10, 14); "
+        code = ("import runpy, sys; sys.version_info = (3, 9, 19); "
                 "sys.argv = ['training.build_causal_conv1d_wheel', '--output', 'unused']; "
                 "runpy.run_module('training.build_causal_conv1d_wheel', run_name='__main__')")
         result = subprocess.run([sys.executable, '-c', code],
                                 cwd=Path(__file__).resolve().parents[1],
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode, 1)
-        self.assertIn('Python 3.10.14', result.stderr)
-        self.assertIn('Python 3.11 or newer', result.stderr)
+        self.assertIn('Python 3.9.19', result.stderr)
+        self.assertIn('Python 3.10 or newer', result.stderr)
         self.assertIn('Python 3.12', result.stderr)
         self.assertIn('bash training/setup-uv.sh --skip-kernels', result.stderr)
         self.assertIn('.venv/bin/python -m training.build_causal_conv1d_wheel', result.stderr)
@@ -66,6 +68,19 @@ class WheelExportTests(unittest.TestCase):
         with patch.object(export, 'SOURCE_SHA256', sha256(archive.read_bytes()).hexdigest()):
             source = export.extract_source(self.root, archive)
         self.assertTrue((source / 'setup.py').is_file())
+
+    def test_pinned_archive_rejects_escape(self):
+        archive = self.root / 'bad.tar.gz'
+        destination = self.root / 'destination'
+        destination.mkdir()
+        with tarfile.open(archive, 'w:gz') as source:
+            entry = tarfile.TarInfo('../escaped')
+            entry.size = 1
+            source.addfile(entry, io.BytesIO(b'x'))
+        with patch.object(export, 'SOURCE_SHA256', sha256(archive.read_bytes()).hexdigest()):
+            with self.assertRaises(tarfile.TarError):
+                export.extract_source(destination, archive)
+        self.assertFalse((self.root / 'escaped').exists())
 
     def test_export_is_abi_tagged_and_keeps_the_original_torch(self):
         out = self.root / 'exports'

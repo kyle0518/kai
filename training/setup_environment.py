@@ -10,14 +10,17 @@ import site
 import subprocess
 import sys
 
+if __package__:
+    from .dependency_profiles import PROFILES, profile_for_stack, profile_for_runtime
+else:
+    from dependency_profiles import PROFILES, profile_for_stack, profile_for_runtime
+
 ROOT = Path(__file__).resolve().parents[1]
 VENV = ROOT / '.venv'
 PYTHON = VENV / 'bin/python'
 RECORD = VENV / 'kai-image.json'
-BACKENDS = {'cu126': (12, 6), 'cu130': (13, 0)}
-# Existing-PyTorch KAI supports 3.11+. Keep the standard isolated path on
-# the project's tested Python 3.12 and only inherit matching CPython ABIs.
-IMAGE_PYTHONS = {(3, 11), (3, 12)}
+BACKENDS = {'cu126': (12, 6), 'cu128': (12, 8), 'cu130': (13, 0)}
+PRIMARY = PROFILES['primary']
 
 
 def release(text):
@@ -25,13 +28,6 @@ def release(text):
     if not match:
         raise ValueError(f'Invalid CUDA version: {text}')
     return tuple(map(int, match.groups()))
-
-
-def torch_pin():
-    match = re.search(r'^torch==(\d+\.\d+\.\d+)$', (ROOT/'requirements.txt').read_text(), re.M)
-    if not match:
-        raise ValueError('Expected one exact torch version in requirements.txt.')
-    return match[1]
 
 
 def driver_cuda():
@@ -69,38 +65,59 @@ def compatible_toolkit(backend, toolkit):
     return toolkit is not None and toolkit[0] == needed[0] and toolkit >= needed
 
 
-def select_backend(driver, toolkit, requested=None):
-    available = [name for name, needed in BACKENDS.items() if needed <= driver]
+def select_backend(driver, toolkit, profile, requested=None):
+    available = [name for name in profile.cuda_backends if BACKENDS[name] <= driver]
     if requested:
+        if requested not in profile.cuda_backends:
+            raise ValueError(f'--cuda-backend {requested} is not supported by --profile {profile.name}. '
+                             f'Choose one of {", ".join(profile.cuda_backends)}.')
         if requested not in available:
             raise ValueError(f'--cuda-backend {requested} is not supported by the driver CUDA {".".join(map(str, driver))}.')
         return requested
+    if not available:
+        raise ValueError(f'Driver CUDA {".".join(map(str, driver))} cannot support the '
+                         f'{profile.name} profile ({", ".join(profile.cuda_backends)}).')
     # Actual nvcc, not the maximum driver API advertised by nvidia-smi,
     # determines the useful CUDA family for local native compilation.
     return next((name for name in available if compatible_toolkit(name, toolkit)), available[-1])
 
 
-def probe(pin):
+def requested_profile(args):
+    explicit = PROFILES[args.profile] if args.profile != 'auto' else None
+    if args.cuda_backend:
+        backend_profile = next(p for p in PROFILES.values() if args.cuda_backend in p.cuda_backends)
+        if explicit is not None and explicit != backend_profile:
+            raise ValueError(f'--cuda-backend {args.cuda_backend} is not supported by --profile {explicit.name}.')
+        return backend_profile
+    return explicit
+
+
+def probe(profile_name='auto'):
     info = dict(python=sys.executable, prefix=sys.prefix, python_version=list(sys.version_info[:2]),
                 sites=[], status='incompatible')
-    if sys.implementation.name != 'cpython' or tuple(sys.version_info[:2]) not in IMAGE_PYTHONS:
-        return dict(info, reason='KAI image reuse requires CPython 3.11 or 3.12.')
+    supported = {v for profile in PROFILES.values() for v in profile.python_versions}
+    if sys.implementation.name != 'cpython' or tuple(sys.version_info[:2]) not in supported:
+        return dict(info, reason='KAI image reuse requires a supported CPython ABI (3.10, 3.11 or 3.12).')
     try:
         installed = metadata.version('torch')
     except metadata.PackageNotFoundError:
         return dict(info, status='missing', reason='PyTorch is not installed.')
     info['torch'] = installed
-    if installed.split('+')[0] != pin:
-        return dict(info, reason=f'PyTorch {installed} is not the pinned {pin}.')
+    profile = profile_for_stack(sys.version_info[:2], installed)
+    if profile is None or (profile_name != 'auto' and profile.name != profile_name):
+        wanted = PROFILES.get(profile_name)
+        pins = wanted.torch if wanted else 'primary 2.12.0 or legacy 2.11.0'
+        return dict(info, reason=f'PyTorch {installed} on this Python ABI is not the pinned {pins} stack.')
+    info['profile'] = profile.name
     try:
         import torch
         cuda = torch.version.cuda
-        backend = {'12.6': 'cu126', '13.0': 'cu130', None: 'cpu'}.get(cuda)
+        backend = {'12.6': 'cu126', '12.8': 'cu128', '13.0': 'cu130', None: 'cpu'}.get(cuda)
         info.update(cuda=cuda, backend=backend, origin=str(Path(torch.__file__).resolve()),
                     abi=int(torch._C._GLIBCXX_USE_CXX11_ABI), git_version=getattr(torch.version, 'git_version', None))
-        if not backend or getattr(torch.version, 'hip', None):
+        if backend not in ('cpu', *profile.cuda_backends) or getattr(torch.version, 'hip', None):
             return dict(info, reason=f'PyTorch CUDA build {cuda} is not one of the supported pinned builds.')
-        if torch.__version__ != installed or installed not in (pin, f'{pin}+{backend}'):
+        if torch.__version__ != installed or installed not in (profile.torch, f'{profile.torch}+{backend}'):
             return dict(info, reason='Installed PyTorch metadata and binary build do not agree.')
         sites = [str(Path(p).resolve()) for p in site.getsitepackages() if Path(p).is_dir()]
         info['sites'] = list(dict.fromkeys(sites))
@@ -139,14 +156,14 @@ def clean_env():
     # installer into the image; all writes must target the checkout venv.
     for key in ('PYTHONPATH', 'PYTHONHOME', 'PIP_TARGET', 'PIP_PREFIX', 'PIP_USER', 'PIP_CONSTRAINT'):
         env.pop(key, None)
-    env.update(PYTHONNOUSERSITE='1', PIP_REQUIRE_VIRTUALENV='1',
+    env.update(PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1', PIP_REQUIRE_VIRTUALENV='1',
                PIP_CONFIG_FILE=os.devnull)
     return env
 
 
-def inspect(python, pin):
+def inspect(python, profile_name='auto'):
     try:
-        run = subprocess.run([str(python), __file__, '_probe', pin], check=True, text=True,
+        run = subprocess.run([str(python), __file__, '_probe', profile_name], check=True, text=True,
                              capture_output=True, env=clean_env())
         return json.loads(run.stdout.splitlines()[-1])
     except (OSError, subprocess.CalledProcessError, ValueError, IndexError) as error:
@@ -155,18 +172,24 @@ def inspect(python, pin):
 
 def argv(argv):
     parser = argparse.ArgumentParser(prog='bash training/setup-uv.sh', description=__doc__)
+    parser.add_argument('--profile', choices=('auto', *PROFILES), default='auto',
+                        help='auto reuses a compatible image, otherwise primary; legacy pins Transformers 5.20.2')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--cpu', action='store_true', help='install only the isolated CPU environment')
     mode.add_argument('--cuda-backend', choices=BACKENDS, help='explicitly choose the pinned CUDA wheel rather than detecting nvcc')
     reuse = parser.add_mutually_exclusive_group()
     reuse.add_argument('--reuse-image', action='store_true', help='require reuse of a compatible installed image without falling back')
-    reuse.add_argument('--no-reuse-image', action='store_true', help='use the standard isolated Python 3.12 setup, not image packages')
+    reuse.add_argument('--no-reuse-image', action='store_true', help='use the isolated environment for the selected profile, not image packages')
     parser.add_argument('--image-python', help='interpreter to inspect (default active python/python3; useful from JupyterLab)')
     kernels = parser.add_mutually_exclusive_group()
     kernels.add_argument('--skip-kernels', action='store_true',
                          help='prepare pinned CUDA PyTorch only, then run .venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse')
     kernels.add_argument('--causal-wheel', type=Path, help='reuse this wheel; install other packages normally')
     args = parser.parse_args(argv)
+    try:
+        requested_profile(args)
+    except ValueError as error:
+        parser.error(str(error))
     if args.cpu and (args.skip_kernels or args.causal_wheel or args.reuse_image or args.image_python):
         parser.error('--cpu is not compatible with --skip-kernels, --causal-wheel, --reuse-image or --image-python')
     if args.no_reuse_image and args.image_python:
@@ -196,7 +219,7 @@ def validate_prefix():
         raise ValueError('Existing .venv is not a working checkout-local environment. Move it aside and rerun setup.')
 
 
-def overlay(source, pin):
+def overlay(source, profile):
     # Do not symlink or modify the image's environment. A new local venv
     # takes missing packages first, and then imports the preinstalled
     # distributions from the source's known site directories via plain paths.
@@ -220,7 +243,7 @@ def overlay(source, pin):
         raise ValueError('Invalid source image site-packages locations.')
     RECORD.write_text(json.dumps(source, indent=2)+'\n')
     (local/'kai-image.pth').write_text('\n'.join(sites)+'\n', encoding='utf-8')
-    current = inspect(PYTHON, pin)
+    current = inspect(PYTHON, profile.name)
     same_image(source, current)
     return current
 
@@ -230,25 +253,29 @@ def same_image(source, current):
         raise ValueError('Invalid image-backed .venv record. Move .venv aside and rerun setup.')
     if (current['status'] != 'ready'
             or any(current.get(k) != source.get(k) for k in ('torch', 'cuda', 'abi', 'origin', 'git_version'))
+            or (source.get('profile') is not None and current.get('profile') != source['profile'])
             or any(current.get('native', {}).get(k) != value for k, value in source.get('native', {}).items())):
         raise ValueError('The image-backed .venv no longer imports the exact original PyTorch/CUDA/ABI. '
                          'Move .venv aside and rerun setup. No replacement PyTorch was requested. '
                          + current.get('reason', ''))
 
 
-def validate_installed(current, requested, driver, cpu, *, standard=False):
+def validate_installed(current, profile, requested, driver, cpu, *, standard=False):
     if current['status'] != 'ready':
         raise ValueError('Existing .venv is incompatible: ' + current.get('reason', '') +
                          ' Move it aside and rerun setup; existing packages were not replaced.')
+    if current.get('profile') != profile.name:
+        raise ValueError(f'Existing .venv uses profile {current.get("profile")}, not {profile.name}. Move it aside; setup will not replace it.')
     backend = current['backend']
     if (cpu and backend != 'cpu' or not cpu and (
-            backend not in BACKENDS or BACKENDS[backend] > driver or requested and backend != requested)):
+            backend not in profile.cuda_backends or BACKENDS[backend] > driver or requested and backend != requested)):
         raise ValueError(f'Existing .venv uses PyTorch {current["torch"]} ({backend}), not the requested CUDA/CPU environment. '
                          'Move it aside; setup will not change this installed PyTorch.')
-    if standard and (tuple(current['python_version']) != (3, 12)
-                     or current['torch'] != f'{torch_pin()}+{backend}'
+    if standard and (tuple(current['python_version']) != tuple(map(int, profile.venv_python.split('.')))
+                     or current['torch'] != f'{profile.torch}+{backend}'
                      or not Path(current['origin']).is_relative_to(VENV)):
-        raise ValueError('Standard isolated setup requires Python 3.12 and the official exact local wheel build. Move .venv aside.')
+        raise ValueError(f'Isolated {profile.name} setup requires Python {profile.venv_python} '
+                         'and the official exact local wheel build. Move .venv aside.')
     return backend
 
 
@@ -264,95 +291,125 @@ def image_candidates(explicit):
     return list(dict.fromkeys(str(Path(value).absolute()) for value in options if Path(value).is_file()))
 
 
-def image_match(args, pin, driver, toolkit, backend):
+def image_match(args, wanted, driver, toolkit):
     reasons = []
     for interpreter in image_candidates(args.image_python):
-        current = inspect(interpreter, pin)
+        current = inspect(interpreter, wanted.name if wanted else 'auto')
+        profile = PROFILES.get(current.get('profile'))
         candidate = current.get('backend')
-        okay = (current['status'] == 'ready' and candidate in BACKENDS
+        okay = (current['status'] == 'ready' and profile is not None and candidate in profile.cuda_backends
                 and BACKENDS[candidate] <= driver and (args.cuda_backend is None or candidate == args.cuda_backend))
-        # --skip-kernels is also the documented prebuild path; it must
-        # select the usable toolkit family rather than prepare a mismatched
-        # image for the very next nvcc compilation.
-        if (okay and not args.cuda_backend and not args.causal_wheel
-                and compatible_toolkit(backend, toolkit) and candidate != backend):
-            okay = False
-            current['reason'] = f'Image uses {candidate}, but the installed toolkit matches {backend}.'
         if okay:
-            return current, None
+            backend = select_backend(driver, toolkit, profile, args.cuda_backend)
+            # --skip-kernels is also the prebuild path; do not pick a
+            # conflicting image when a matching compiler family is available.
+            if (not args.cuda_backend and not args.causal_wheel
+                    and compatible_toolkit(backend, toolkit) and candidate != backend):
+                okay = False
+                current['reason'] = f'Image uses {candidate}, but the installed toolkit matches {backend}.'
+        if okay:
+            return current, profile, None
         reasons.append(f'{interpreter}: ' + current.get('reason',
-                      f'Image build {candidate} does not match the requested CUDA backend or driver.'))
-    return None, '; '.join(reasons) or 'No active Python interpreter was found.'
+                      f'Image build {candidate} does not match the requested profile, CUDA backend or driver.'))
+    return None, None, '; '.join(reasons) or 'No active Python interpreter was found.'
 
-def prepare(args):
-    pin = torch_pin()
-    driver = None if args.cpu else driver_cuda()
-    toolkit, nvcc = (None, None) if args.cpu else toolkit_cuda()
-    backend = 'cpu' if args.cpu else select_backend(driver, toolkit, args.cuda_backend)
-    if not args.cpu:
-        print(f'Driver CUDA: {".".join(map(str, driver))}; toolkit nvcc: '
-              f'{(".".join(map(str, toolkit)) if toolkit else "not found/unknown")} ({nvcc})', flush=True)
-    source = None
-    if VENV.exists() or VENV.is_symlink():
-        validate_prefix()
-        if RECORD.is_file():
-            if args.no_reuse_image or args.cpu:
-                raise ValueError('Existing .venv is image-backed. Move it aside to use an isolated installation.')
-            source = json.loads(RECORD.read_text())
-        current = inspect(PYTHON, pin)
-        if source is not None:
-            same_image(source, current)
-        if current['status'] == 'ready':
-            backend = validate_installed(current, args.cuda_backend, driver, args.cpu, standard=source is None)
-            print(f'Reusing checkout PyTorch {current["torch"]} ({backend}).', flush=True)
-        elif current['status'] != 'missing' or source is not None:
-            validate_installed(current, args.cuda_backend, driver, args.cpu)
-        elif args.reuse_image:
-            raise ValueError('Existing .venv has no PyTorch. Move it aside to create an image-backed environment.')
-        elif tuple(current.get('python_version', ())) != (3, 12):
-            raise ValueError('Existing empty .venv is not Python 3.12. Move it aside and rerun setup.')
-        else:
-            print('Existing .venv has no Torch; continuing its isolated installation. '
-                  'Move it aside first if you want to reuse the image.', flush=True)
-    elif not args.cpu and not args.no_reuse_image:
-        source, why = image_match(args, pin, driver, toolkit, backend)
-        if source is not None:
-            backend = source['backend']
-            print(f'Reusing image PyTorch {source["torch"]} from {source["python"]}; creating a local overlay.', flush=True)
-            overlay(source, pin)
-        else:
-            if args.reuse_image:
-                raise ValueError(f'Image reuse unavailable: {why} Use the standard isolated setup instead.')
-            print(f'Image reuse unavailable: {why} Using the standard checkout-local environment; image Python is unchanged.', flush=True)
-    if not VENV.exists():
-        run(['uv', 'venv', '--python', '3.12', '.venv'])
-        validate_prefix()
-    if not args.cpu and not compatible_toolkit(backend, toolkit):
-        print(f'Warning: CUDA {BACKENDS[backend][0]}.{BACKENDS[backend][1]} PyTorch can use the driver/runtime, '
-              'but the active nvcc is missing or does not match its toolkit. '
-              'Native source builds may need a matching toolkit; use --skip-kernels or a compatible --causal-wheel.', flush=True)
+
+def install_training_dependencies(profile, source, backend):
+    """Install pinned requirements into the local environment, preserving image Torch."""
     if source is None:
-        print(f'Installing/checking pinned PyTorch {pin} ({backend}) in .venv', flush=True)
+        constraint = None
+        print(f'Installing/checking pinned PyTorch {profile.torch} ({backend}) in .venv', flush=True)
         run(['uv', 'pip', 'install', '--python', '.venv/bin/python', f'--torch-backend={backend}',
-             '-r', 'requirements.txt', f'torch=={pin}+{backend}'])
+             '-r', profile.root_requirements.relative_to(ROOT), f'torch=={profile.torch}+{backend}'])
     else:
         # uv deliberately does not resolve plain .pth-inherited distributions.
         # pip sees the image packages and installs only missing pinned
         # dependencies in the local venv, with original Torch constrained.
         print('Checking pinned training dependencies in the image-backed overlay (no Torch download).', flush=True)
         constraint = VENV/'kai-image-constraints.txt'
-        constraints = {'torch': source['torch'], **source.get('native', {})}
-        for line in (ROOT/'training/requirements-sft.txt').read_text().splitlines():
-            if line.strip() and not line.startswith('#'):
-                name, expected = line.strip().split('==')
-                constraints[name] = expected
+        constraints = {'torch': source['torch'], **source.get('native', {}), **profile.package_pins()}
         constraint.write_text(''.join(f'{name}==={value}\n' for name, value in constraints.items()))
         run([PYTHON, '-m', 'pip', 'install', '--disable-pip-version-check', '-c', constraint,
-             '-r', ROOT/'training/requirements-sft.txt'])
-        same_image(source, inspect(PYTHON, pin))
-    current = inspect(PYTHON, pin)
-    validate_installed(current, None if args.cpu else backend, driver, args.cpu, standard=source is None)
-    run([PYTHON, __file__, '_verify-training'])
+             '-r', profile.requirements])
+        same_image(source, inspect(PYTHON, profile.name))
+    return constraint
+
+
+def prepare(args):
+    wanted = requested_profile(args)
+    profile = wanted
+    driver = None if args.cpu else driver_cuda()
+    toolkit, nvcc = (None, None) if args.cpu else toolkit_cuda()
+    if not args.cpu:
+        print(f'Driver CUDA: {".".join(map(str, driver))}; toolkit nvcc: '
+              f'{(".".join(map(str, toolkit)) if toolkit else "not found/unknown")} ({nvcc})', flush=True)
+    source = None
+    backend = None
+    if VENV.exists() or VENV.is_symlink():
+        validate_prefix()
+        if RECORD.is_file():
+            if args.no_reuse_image or args.cpu:
+                raise ValueError('Existing .venv is image-backed. Move it aside to use an isolated installation.')
+            source = json.loads(RECORD.read_text())
+        if args.reuse_image and source is None:
+            raise ValueError('Existing .venv is isolated, not image-backed. Move it aside to reuse an image.')
+        # Inspect an existing environment before choosing any installation
+        # profile. Auto preserves it, and explicit changes fail closed.
+        current = inspect(PYTHON)
+        if current['status'] == 'ready':
+            profile = PROFILES[current['profile']]
+            if wanted is not None and profile != wanted:
+                raise ValueError(f'Existing .venv uses profile {profile.name}, not {wanted.name}. '
+                                 'Move it aside; setup will not replace the installed PyTorch.')
+            if source is not None:
+                same_image(source, current)
+            backend = validate_installed(current, profile, args.cuda_backend, driver, args.cpu,
+                                         standard=source is None)
+            print(f'Reusing checkout PyTorch {current["torch"]} ({backend}).', flush=True)
+        elif current['status'] != 'missing' or source is not None:
+            raise ValueError('Existing .venv is incompatible: ' + current.get('reason', '') +
+                             ' Move it aside and rerun setup; existing packages were not replaced.')
+        elif args.reuse_image:
+            raise ValueError('Existing .venv has no PyTorch. Move it aside to create an image-backed environment.')
+        else:
+            # An interrupted isolated setup has no Torch to identify it,
+            # so use the exact ABI of its created interpreter.
+            py = tuple(current.get('python_version', ()))
+            profile = wanted or next((p for p in PROFILES.values()
+                                      if py == tuple(map(int, p.venv_python.split('.')))), None)
+            if profile is None or py != tuple(map(int, profile.venv_python.split('.'))):
+                raise ValueError('Existing empty .venv has the wrong Python ABI for the selected profile. '
+                                 'Move it aside and rerun setup.')
+            print('Existing .venv has no Torch; continuing its isolated installation. '
+                  'Move it aside first if you want to reuse the image.', flush=True)
+    elif not args.cpu and not args.no_reuse_image:
+        source, profile, why = image_match(args, wanted, driver, toolkit)
+        if source is not None:
+            backend = source['backend']
+            print(f'Reusing image PyTorch {source["torch"]} from {source["python"]}; creating a local overlay.', flush=True)
+            overlay(source, profile)
+        else:
+            if args.reuse_image:
+                raise ValueError(f'Image reuse unavailable: {why} Use an isolated setup instead.')
+            print(f'Image reuse unavailable: {why} Using the standard checkout-local environment; image Python is unchanged.', flush=True)
+    profile = profile or wanted or PRIMARY
+    if backend is None:
+        backend = 'cpu' if args.cpu else select_backend(driver, toolkit, profile, args.cuda_backend)
+    python_version = '.'.join(map(str, source['python_version'])) if source else profile.venv_python
+    print(f'KAI profile: {profile.name} | PyTorch {profile.torch} | '
+          f'Transformers {profile.transformers} | Python {python_version}', flush=True)
+    if not VENV.exists():
+        run(['uv', 'venv', '--python', profile.venv_python, '.venv'])
+        validate_prefix()
+    if not args.cpu and not compatible_toolkit(backend, toolkit):
+        print(f'Warning: CUDA {BACKENDS[backend][0]}.{BACKENDS[backend][1]} PyTorch can use the driver/runtime, '
+              'but the active nvcc is missing or does not match its toolkit. '
+              'Native source builds may need a matching toolkit; use --skip-kernels or a compatible --causal-wheel.', flush=True)
+    constraint = install_training_dependencies(profile, source, backend)
+    current = inspect(PYTHON, profile.name)
+    validate_installed(current, profile, None if args.cpu else backend, driver, args.cpu,
+                       standard=source is None)
+    run([PYTHON, __file__, '_verify-training', profile.name])
     if args.skip_kernels:
         print('CUDA base environment ready; GPU kernel setup was skipped.\n'
               'Build the wheel: .venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse\n'
@@ -364,21 +421,22 @@ def prepare(args):
         run([PYTHON, '-m', 'training.gpu_kernels', *flags],
             extra_env={'PIP_CONSTRAINT': str(constraint)} if source else None)
         if source is not None:
-            same_image(source, inspect(PYTHON, pin))
+            same_image(source, inspect(PYTHON, profile.name))
     print('Next in this terminal: source .venv/bin/activate', flush=True)
 
 
-def verify_training():
+def verify_training(profile_name=None):
     # The shell wrapper executes a file inside training/. Avoid shadowing
     # third-party packages (notably Transformers' external "kernels") with
     # identically named KAI modules in that directory.
     if Path(sys.path[0]).absolute() == ROOT/'training':
         sys.path[0] = str(ROOT)
-    for line in (ROOT/'training/requirements-sft.txt').read_text().splitlines():
-        if line.strip() and not line.startswith('#'):
-            name, expected = line.strip().split('==')
-            if metadata.version(name) != expected:
-                raise ValueError(f'{name} does not match pinned version {expected}.')
+    profile = profile_for_runtime()
+    if profile_name is not None and profile.name != profile_name:
+        raise ValueError(f'Installed {profile.name} stack does not match requested {profile_name}.')
+    for name, expected in profile.package_pins().items():
+        if metadata.version(name) != expected:
+            raise ValueError(f'{name} does not match pinned {profile.name} version {expected}.')
     from transformers import Qwen3_5ForCausalLM
     from torch.optim import Adafactor, Muon
     import accelerate
@@ -390,8 +448,8 @@ def verify_training():
 if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == '_probe':
         print(json.dumps(probe(sys.argv[2])))
-    elif sys.argv[1:] == ['_verify-training']:
-        verify_training()
+    elif len(sys.argv) in (2, 3) and sys.argv[1] == '_verify-training':
+        verify_training(sys.argv[2] if len(sys.argv) == 3 else None)
     else:
         try:
             prepare(argv(sys.argv[1:]))

@@ -17,9 +17,11 @@ class UVSetupTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory(prefix='kai uv ')))
         (self.root/'training').mkdir()
-        for name in ('setup-uv.sh', 'setup_environment.py', 'requirements-sft.txt'):
+        for name in ('setup-uv.sh', 'setup_environment.py', 'dependency_profiles.py',
+                     'requirements-sft.txt', 'requirements-sft-legacy.txt'):
             shutil.copy(ROOT/'training'/name, self.root/'training')
-        shutil.copy(ROOT/'requirements.txt', self.root)
+        for name in ('requirements.txt', 'requirements-legacy.txt'):
+            shutil.copy(ROOT/name, self.root)
         self.bin = self.root/'bin'
         self.bin.mkdir()
         self.trace = self.root/'uv.log'
@@ -30,14 +32,25 @@ class UVSetupTests(unittest.TestCase):
         self.fake('uv', """printf '%s\\n' "$*" >> "$TRACE"
 if [ "$1" = venv ]; then
     shift
+    seeded=no
     if [ "$1" = --seed ]; then
-        "$TEST_PYTHON" -m venv .venv
+        seeded=yes
+        shift
+    fi
+    requested="$2"
+    case "$requested" in
+        3.12) executable="$TEST_PYTHON";;
+        3.10) executable="$TEST_LEGACY_PYTHON";;
+        *) executable="$requested";;
+    esac
+    if [ "$seeded" = yes ]; then
+        "$executable" -m venv .venv
     else
-        "$TEST_PYTHON" -m venv --without-pip .venv
+        "$executable" -m venv --without-pip .venv
     fi
 elif [ "$1" = pip ]; then
     for arg in "$@"; do last="$arg"; done
-    "$TEST_PYTHON" "$TEST_FIXTURE" .venv "${last#torch==}"
+    .venv/bin/python "$TEST_FIXTURE" .venv "${last#torch==}"
 fi
 """)
         self.fake('nvidia-smi', """[ "${CUDA_RESULT:-}" != fail ] || exit 9
@@ -63,10 +76,20 @@ printf 'Cuda compilation tools, release %s, V%s\\n' "$NVCC_RESULT" "$NVCC_RESULT
                               cwd=self.bin, env={**self.env, 'CUDA_RESULT': driver},
                               text=True, capture_output=True)
 
-    def make_image(self, version):
+    def legacy_python(self):
+        python = os.environ.get('KAI_TEST_LEGACY_PYTHON') or shutil.which('python3.10')
+        if not python:
+            self.skipTest('requires an already installed CPython 3.10 (KAI_TEST_LEGACY_PYTHON)')
+        self.assertEqual(subprocess.check_output(
+            [python, '-c', 'import sys; print(sys.version_info[:2])'], text=True).strip(), '(3, 10)')
+        self.env['TEST_LEGACY_PYTHON'] = str(python)
+        return python
+
+    def make_image(self, version, python=None):
         image = self.root/'image'
-        venv.EnvBuilder(with_pip=False).create(image)
-        subprocess.run([sys.executable, str(self.fixture), str(image), version], check=True)
+        python = python or sys.executable
+        subprocess.run([python, '-m', 'venv', '--without-pip', str(image)], check=True)
+        subprocess.run([python, str(self.fixture), str(image), version], check=True)
         return image/'bin/python'
 
     def test_picks_published_wheel_and_installs_into_the_checkout(self):
@@ -246,3 +269,80 @@ printf 'Cuda compilation tools, release %s, V%s\\n' "$NVCC_RESULT" "$NVCC_RESULT
         self.assertNotEqual(denied.returncode, 0)
         self.assertIn('cannot initialize a visible GPU', denied.stderr)
         self.assertFalse(self.trace.exists())
+
+    def test_exact_legacy_cu128_image_is_auto_selected_without_torch_download(self):
+        from hashlib import sha256
+        source = self.make_image('2.11.0+cu128', self.legacy_python())
+        self.env['PATH'] = str(source.parent)+os.pathsep+self.env['PATH']
+        self.env['VIRTUAL_ENV'] = str(source.parent.parent)
+        def image_files():
+            return {str(path.relative_to(source.parent.parent)): sha256(path.read_bytes()).hexdigest()
+                    for path in (source.parent.parent/'lib/python3.10/site-packages').rglob('*')
+                    if path.is_file()}
+        before = image_files()
+        result = self.run_setup('13.0', '--reuse-image', '--skip-kernels')
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        self.assertIn('KAI profile: legacy', result.stdout)
+        self.assertIn('Transformers 5.20.2', result.stdout)
+        self.assertIn('not found/unknown', result.stdout)
+        record = json.loads((self.root/'.venv/kai-image.json').read_text())
+        self.assertEqual((record['profile'],record['torch'],record['python_version']),
+                         ('legacy','2.11.0+cu128',[3,10]))
+        self.assertEqual(len(self.trace.read_text().splitlines()), 1)
+        self.assertNotIn('pip install', self.trace.read_text())
+        self.assertEqual(image_files(), before)
+        versions = subprocess.check_output(
+            [str(self.root/'.venv/bin/python'), '-c',
+             'import sys, torch, transformers, accelerate; print(sys.version_info[:2], torch.__version__, transformers.__version__ if hasattr(transformers,"__version__") else "fixture")'],
+            env={**self.env, 'PYTHONDONTWRITEBYTECODE': '1'}, text=True)
+        self.assertIn('2.11.0+cu128',versions)
+        wheel = self.bin/'legacy wheel.whl'
+        wheel.touch()
+        again = self.run_setup('13.0','--causal-wheel',wheel.name)
+        self.assertEqual(again.returncode,0,again.stdout+again.stderr)
+        self.assertTrue(self.trace.read_text().endswith(f'gpu-kernels --causal-wheel {wheel}\n'))
+        prior_trace = self.trace.read_text()
+        for flags in (('--profile','primary'),('--cuda-backend','cu130')):
+            denied = self.run_setup('13.0',*flags,'--skip-kernels')
+            self.assertNotEqual(denied.returncode,0)
+            self.assertIn('Move it aside',denied.stderr)
+            self.assertEqual(self.trace.read_text(),prior_trace)
+        self.assertEqual(image_files(),before)
+
+    def test_legacy_isolated_profile_pins_python_torch_and_requirements(self):
+        self.legacy_python()
+        for driver,backend,flags in (
+            ('12.8','cu128',('--profile','legacy','--no-reuse-image','--skip-kernels')),
+            ('13.0','cu128',('--cuda-backend','cu128','--no-reuse-image','--skip-kernels')),
+            ('fail','cpu',('--profile','legacy','--cpu')),
+        ):
+            with self.subTest(backend=backend,flags=flags):
+                result=self.run_setup(driver,*flags)
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+                self.assertIn('KAI profile: legacy',result.stdout)
+                calls=self.trace.read_text().splitlines()
+                self.assertEqual(calls[-2],'venv --python 3.10 .venv')
+                self.assertIn(f'--torch-backend={backend}',calls[-1])
+                self.assertIn('-r requirements-legacy.txt',calls[-1])
+                self.assertTrue(calls[-1].endswith(f'torch==2.11.0+{backend}'))
+                shutil.rmtree(self.root/'.venv')
+
+    def test_profile_and_driver_mismatch_refuse_before_install(self):
+        for driver,flags in (
+            ('13.0',('--profile','primary','--cuda-backend','cu128')),
+            ('13.0',('--profile','legacy','--cuda-backend','cu130')),
+            ('12.6',('--profile','legacy','--no-reuse-image')),
+        ):
+            result=self.run_setup(driver,*flags,'--skip-kernels')
+            self.assertNotEqual(result.returncode,0)
+            self.assertFalse(self.trace.exists())
+        # Exact Torch but the wrong Python ABI is not a legacy image.
+        source=self.make_image('2.11.0+cu128')
+        denied=self.run_setup('13.0','--profile','legacy','--reuse-image','--image-python',str(source),'--skip-kernels')
+        self.assertNotEqual(denied.returncode,0)
+        self.assertIn('not the pinned',denied.stderr)
+        self.assertFalse(self.trace.exists())
+        fallback=self.run_setup('13.0','--image-python',str(source),'--skip-kernels')
+        self.assertEqual(fallback.returncode,0,fallback.stdout+fallback.stderr)
+        self.assertIn('KAI profile: primary',fallback.stdout)
+        self.assertIn('torch==2.12.0+cu130',self.trace.read_text())

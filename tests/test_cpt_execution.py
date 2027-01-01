@@ -1,4 +1,6 @@
 """Training execution choices must be explicit, reproducible and safe to resume."""
+
+from .fixtures.profile_bridge import live_expected
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -36,7 +38,7 @@ def test_reviewed_transition_is_pinned_and_does_not_rewrite_architecture():
                 reviewed, after = reviewed_pair[name]
                 assert reviewed == live
                 live = after
-        assert sha256(path.read_bytes()).hexdigest() == live and current != prev
+        assert sha256(path.read_bytes()).hexdigest() == live_expected(name, live) and current != prev
         sig['source_sha256'][name] = 'unknown'
         assert compat.before_cpt_execution(sig) is None
         sig['source_sha256'][name] = current

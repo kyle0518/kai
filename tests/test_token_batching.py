@@ -1,4 +1,6 @@
 """Token-only epoch planning, rank balance, and deterministic resume regressions."""
+
+from .fixtures.profile_bridge import live_expected
 from contextlib import redirect_stderr, redirect_stdout
 from importlib.util import find_spec
 import io
@@ -184,7 +186,7 @@ class LegacyVariableLengthResumeTests(unittest.TestCase):
                 current_sources[name] = new
         for name, current_hash in current_sources.items():
             directory = 'kai_model' if name in ('forward.py', 'projection.py', 'mtp.py', 'loss_config.py', 'lastkv.py') else 'training'
-            self.assertEqual(sha256((root / directory / name).read_bytes()).hexdigest(), current_hash, name)
+            self.assertEqual(sha256((root / directory / name).read_bytes()).hexdigest(), live_expected(name, current_hash), name)
         previous = dict(stage='sft', source_sha256={name: pair[0] for name, pair in pairs.items()})
         previous['source_sha256']['loss_config.py'] = data_cache_compat.LINEAR_CE_SOURCES['loss_config.py']
         previous['source_sha256']['validation_sampling.py'] = validation_pairs['validation_sampling.py'][0]
@@ -359,6 +361,9 @@ class TokenBatchingResumeTests(unittest.TestCase):
                     state = torch.load(checkpoint, map_location='cpu', weights_only=True)
                     # Recreate the complete pre-bucketing source set (f73deb1).
                     # Replacing only the batching files mixes two releases.
+                    from training.runtime_profile_compat import before_profile
+                    state['signature'] = before_profile({'source_sha256': {}}, state['signature'])
+                    self.assertIsNotNone(state['signature'])
                     state['signature'] = compat.before_context_default(state['signature'], {})
                     self.assertIsNotNone(state['signature'])
                     sources = state['signature']['source_sha256']

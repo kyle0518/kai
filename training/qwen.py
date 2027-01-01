@@ -168,7 +168,9 @@ def load_model(model=MODEL_ID, revision=None, *, dtype, attention_backend='eager
         if info.get(field):
             raise ValueError(f'Incomplete Qwen3.5 text weights: {field}={info[field]}')
     from kai_model import varlen
+    from kai_model.hf_compat import attach_batched_logits
 
+    attach_batched_logits(base)
     varlen.attach(base)
     return base
 

@@ -90,7 +90,11 @@ def _selective_forward(self, *args, **kwargs):
     if not args and 'hidden_states' in kwargs:
         # Checkpoint uses positional tensors to discover devices for RNG replay.
         args = (kwargs.pop('hidden_states'),)
-    cache = kwargs.pop('cache', None)
+    from kai_model.hf_compat import take_cache, mixer_cache_kw
+    from kai_model.varlen import _kind
+
+    cache = take_cache(kwargs.pop('cache', None), kwargs, 'cache_params')
+    cache = take_cache(cache, kwargs, 'past_key_values')
     if cache is not None:
         from kai_model.lastkv import _LayerCache
 
@@ -103,7 +107,7 @@ def _selective_forward(self, *args, **kwargs):
 
         def body(*inputs, **options):
             local = _LayerCache(*past)
-            result = self._kai_plain_forward(*inputs, cache=local, **options)
+            result = self._kai_plain_forward(*inputs, **mixer_cache_kw(self, _kind(self), local), **options)
             return result, local.present
 
     if self._kai_loop_visit:

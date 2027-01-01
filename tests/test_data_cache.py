@@ -1,4 +1,6 @@
 """Determinism, portable cache replay, invalidation, and tokenizer parity."""
+
+from .fixtures.profile_bridge import live_expected, before_profile_sources
 from contextlib import ExitStack
 from importlib.util import find_spec
 import json
@@ -345,7 +347,7 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(compat.CPT_WANDB_CONTINUOUS['train.py'][1], compat.CHECKPOINT_TIMER['train.py'][0])
         self.assertEqual(compat.LR_TELEMETRY['rl.py'][1], compat.CHECKPOINT_TIMER['rl.py'][0])
         for name, (_, latest) in {**compat.LR_TELEMETRY, **compat.CPT_WANDB_CONTINUOUS, **compat.CHECKPOINT_TIMER}.items():
-            self.assertEqual(latest, file_hash(root / 'training' / name))
+            self.assertEqual(live_expected(name, latest), file_hash(root / 'training' / name))
         self.assertEqual(compat.VALIDATION_SAMPLING['train.py'][1], prior)
         self.assertEqual(compat.TESTED['train.py'], prior)
         self.assertEqual(compat.VALIDATION_SAMPLING['train.py'][0], new)
@@ -488,7 +490,7 @@ class CacheTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         paths = {name: root / ('kai_model' if name in ('projection.py', 'forward.py', 'mtp.py') else 'training') / name
                  for name in compat.MULTI_DATASET_VALIDATION_PRE_MERGE}
-        current_sources = {name: file_hash(path) for name, path in paths.items()}
+        current_sources = before_profile_sources({name: file_hash(path) for name, path in paths.items()})
         for changes in (compat.CONTEXT_DEFAULT, compat.CHECKPOINT_TIMER, compat.CPT_WANDB_CONTINUOUS, compat.LR_TELEMETRY, compat.CPT_CONTINUATION_SOURCES, compat.MODEL_RUNTIME_FIXES,
                         compat.CHECKPOINT_STORAGE, compat.PACKED_PROJECTION_BATCH, compat.HYBRID_CE, compat.PACKING_RUNTIME,
                         compat.LASTKV_COMPILE_SEAM, compat.LIGER_OPS_COVERAGE,
@@ -582,7 +584,7 @@ class CacheTests(unittest.TestCase):
         from training import data_cache_compat as compat, mp_pipeline
 
         old_hash, new_hash = compat.MP_STREAM_OWNERSHIP['mp_pipeline.py']
-        self.assertEqual(sha256(Path(mp_pipeline.__file__).read_bytes()).hexdigest(), new_hash)
+        self.assertEqual(sha256(Path(mp_pipeline.__file__).read_bytes()).hexdigest(), live_expected('mp_pipeline.py', new_hash))
         for version in (mp_pipeline.VERSION, 'lastkv-two-slot-v1', 'dualloop-two-slot-stage-v1',
                         'multi-stage-tied-head-v1'):
             current = dict(stage='cpt', mp_pipeline=version, optimizer='adafactor',

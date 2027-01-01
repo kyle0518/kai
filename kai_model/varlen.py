@@ -11,6 +11,7 @@ from types import MethodType
 
 import torch
 from torch.nn import functional as F
+from .hf_compat import LEGACY, mixer_cache_kw, take_cache
 
 
 KEYS = ('kai_cu_seqlens', 'kai_max_seqlen', 'kai_seq_ranges')
@@ -38,7 +39,12 @@ def _unwrapped_forward(module, kind):
             continue
         if kind == 'linear' and implementation is _linear_forward:
             continue
-        return MethodType(implementation, module)
+        bound = MethodType(implementation, module)
+        if LEGACY:
+            def invoke(*args, cache=None, **kwargs):
+                return bound(*args, **mixer_cache_kw(module, kind, cache, unwrapped=True), **kwargs)
+            return invoke
+        return bound
     raise RuntimeError(f'No unwrapped {kind} forward for {type(module).__name__}')
 
 
@@ -199,6 +205,7 @@ def _segmented_attention(module, query, key, value, ranges, dropout, **kwargs):
 
 def _attention_forward(self, hidden_states, position_embeddings, attention_mask=None,
                        position_ids=None, cache=None, **kwargs):
+    cache = take_cache(cache, kwargs, "past_key_values")
     packed = _packed_arguments(kwargs, hidden_states)
     if packed is None:
         return _unwrapped_forward(self, 'attention')(
@@ -252,6 +259,7 @@ def _attention_forward(self, hidden_states, position_embeddings, attention_mask=
 
 
 def _linear_forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
+    cache = take_cache(cache, kwargs, "cache_params")
     packed = _packed_arguments(kwargs, hidden_states)
     if packed is None:
         return _unwrapped_forward(self, 'linear')(

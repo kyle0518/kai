@@ -1,4 +1,6 @@
 """Ordinary checkpoint retention and filesystem/runtime failure protection."""
+
+from .fixtures.profile_bridge import live_expected
 import errno
 import json
 from pathlib import Path
@@ -138,9 +140,9 @@ def test_exact_source_bridge():
     latest = {**CHECKPOINT_STORAGE, **MODEL_RUNTIME_FIXES, **CPT_CONTINUATION_SOURCES,
               **LR_TELEMETRY, **CPT_WANDB_CONTINUOUS, **CHECKPOINT_TIMER, **CONTEXT_DEFAULT}
     expected = {name: latest[name][1] for name in names}
-    assert sources == expected
+    assert sources == {name: live_expected(name, digest) for name, digest in expected.items()}
     previous = dict(stage='cpt', data={'train': 'same'}, source_sha256=before)
-    current = dict(previous, source_sha256=sources)
+    current = dict(previous, source_sha256=expected)
     assert pre_cpt_tokens_match(previous,current)
     assert not pre_cpt_tokens_match(dict(previous,data={'train':'changed'}),current)
     assert not pre_cpt_tokens_match(previous, dict(current,source_sha256={**sources,'engine/options.py':'unknown'}))

@@ -1,4 +1,6 @@
 """Production model defaults, full smoke, safe padding and exact source compatibility."""
+
+from .fixtures.profile_bridge import live_expected
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,7 +64,7 @@ def test_runtime_source_bridge_exact_and_refuses_changed_mask_arithmetic():
     expected = {**latest, **{name: pair[1] for name, pair in telemetry.items()},
                 **{name: pair[1] for name, pair in tracking.items()},
                 **{name: pair[1] for name, pair in timer.items()}}
-    assert expected == {name: sha256((root / ('kai_model' if name == 'lastkv.py' else 'training') / name).read_bytes()).hexdigest()
+    assert {name: live_expected(name, value) for name, value in expected.items()} == {name: sha256((root / ('kai_model' if name == 'lastkv.py' else 'training') / name).read_bytes()).hexdigest()
                         for name in expected}
     current = dict(stage='cpt', model=qwen.MODEL_ID, revision=qwen.MODEL_REVISION,
                    architecture={'lastkv_chunk_size': 256}, mtp={'depth': 2},

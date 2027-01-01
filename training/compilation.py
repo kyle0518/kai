@@ -354,15 +354,18 @@ def _dense_regions(model, mode, stats, torch, inductor):
                 if kai_loop_second:
                     kwargs['kai_loop_second'] = True
                 return eager(hidden_states, position_embeddings, attention_mask, position_ids, cache, **kwargs)
+            from kai_model.hf_compat import mixer_cache_kw
+
             token = _active_layer.set(layer.kai_layer_key) if kai_loop_second else None
             try:
                 normed = layer.input_layernorm(hidden_states)
                 if layer.block_type == 'linear_attention':
-                    update = layer.linear_attn(hidden_states=normed, cache=cache, attention_mask=attention_mask, **kwargs)
+                    update = layer.linear_attn(hidden_states=normed, attention_mask=attention_mask,
+                                               **mixer_cache_kw(layer.linear_attn, 'linear', cache), **kwargs)
                 else:
                     update, _ = layer.self_attn(hidden_states=normed, attention_mask=attention_mask,
-                                               position_ids=position_ids, cache=cache,
-                                               position_embeddings=position_embeddings, **kwargs)
+                                               position_ids=position_ids, position_embeddings=position_embeddings,
+                                               **mixer_cache_kw(layer.self_attn, 'attention', cache), **kwargs)
                 return layer._kai_compiled_post_mixer(hidden_states, normed, update)
             finally:
                 if token is not None:

@@ -1,4 +1,6 @@
 """CPU regressions for one weighted tied-head gradient and per-depth evidence."""
+
+from .fixtures.profile_bridge import live_expected
 from contextlib import nullcontext, redirect_stdout
 from hashlib import sha256
 from importlib.util import find_spec
@@ -232,7 +234,7 @@ class PolicyAndEvidenceTests(unittest.TestCase):
                 if name in bridge:
                     self.assertEqual(b, bridge[name][0])
                     b = after[name] = bridge[name][1]
-            self.assertEqual(b,sha256((Path('kai_model')/name).read_bytes()).hexdigest())
+            self.assertEqual(live_expected(name, b),sha256((Path('kai_model')/name).read_bytes()).hexdigest())
         current = dict(stage='cpt',mtp={'depth':2},linear_ce=dict(backend='streamed',chunk_size=128),source_sha256=after)
         previous = dict(current,source_sha256=before)
         self.assertTrue(pre_cpt_tokens_match(previous,current))

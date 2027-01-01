@@ -3,7 +3,7 @@ import torch
 from torch import nn
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeDecoderLayer
-from transformers.utils.deprecation import deprecate_kwarg
+from .hf_compat import mixer_cache_kw, take_cache
 
 
 class ResidualGate(nn.Module):
@@ -24,15 +24,17 @@ class _GatedForward:
     # Match the pinned Transformers decoder's mixer/cache and MLP calls; only
     # the two residual writebacks change. Keep GradientCheckpointingLayer's
     # __call__ and all pretrained child modules/parameter names intact.
-    @deprecate_kwarg('past_key_values', '5.40.0', new_name='cache')
     def forward(self, hidden_states, position_embeddings, attention_mask=None, position_ids=None,
                 cache=None, **kwargs):
+        cache = take_cache(cache, kwargs, "past_key_values")
         normed = self.input_layernorm(hidden_states)
         if self.block_type == 'linear_attention':
-            update = self.linear_attn(hidden_states=normed, cache=cache, attention_mask=attention_mask, **kwargs)
+            update = self.linear_attn(hidden_states=normed, attention_mask=attention_mask,
+                                      **mixer_cache_kw(self.linear_attn, "linear", cache), **kwargs)
         else:
             update, _ = self.self_attn(hidden_states=normed, attention_mask=attention_mask, position_ids=position_ids,
-                                       cache=cache, position_embeddings=position_embeddings, **kwargs)
+                                       position_embeddings=position_embeddings,
+                                       **mixer_cache_kw(self.self_attn, "attention", cache), **kwargs)
         hidden_states = self.kai_attn_residual(hidden_states, normed, update)
         normed = self.post_attention_layernorm(hidden_states)
         update = self.mlp(normed)

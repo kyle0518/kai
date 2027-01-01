@@ -53,14 +53,13 @@ def bounded_detail(value):
 
 
 def expected_transformers():
+    from .dependency_profiles import profile_for_runtime
     try:
-        req = ROOT / 'training' / 'requirements-sft.txt'
-        for line in req.read_text(encoding='utf-8').splitlines():
-            if line.startswith('transformers=='):
-                return line.partition('==')[2].strip()
-    except OSError:
-        pass
-    return None
+        return profile_for_runtime().transformers
+    except ValueError:
+        # Diagnostics must not assume the primary pin for an unidentified
+        # interpreter/Torch ABI, or hide the original worker exception.
+        return None
 
 
 def exception_diagnostic(error, phase):
@@ -490,6 +489,9 @@ def random_model(config, dtype, attention_backend):
     _, causal_lm = text_classes(config.model_type)
     model = causal_lm._from_config(config, dtype=dtype, attn_implementation=attention_backend)
     model.tie_weights()
+    from kai_model.hf_compat import attach_batched_logits
+
+    attach_batched_logits(model)
     return model
 
 

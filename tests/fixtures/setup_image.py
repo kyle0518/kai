@@ -6,7 +6,7 @@ from pathlib import Path
 def install(prefix, version):
     folder = Path(prefix)/'lib'/f'python{sys.version_info[0]}.{sys.version_info[1]}'/'site-packages'
     backend = version.split('+')[-1]
-    cuda = {'cu126': '12.6', 'cu130': '13.0', 'cpu': None}.get(backend)
+    cuda = {'cu126': '12.6', 'cu128': '12.8', 'cu130': '13.0', 'cpu': None}.get(backend)
     def package(name, ver, code=''):
         path = folder/name.replace('-', '_')
         path.mkdir(parents=True, exist_ok=True)
@@ -25,10 +25,13 @@ class Scalar:
 def ones(*args, **kwargs): return Scalar()
 """)
     (folder/'torch/optim.py').write_text('class Adafactor: pass\nclass Muon: pass\n')
-    package('transformers', '5.27.1', 'class Qwen3_5ForCausalLM: pass\n')
+    legacy = version.startswith('2.11.0')
+    package('transformers', '5.20.2' if legacy else '5.27.1', 'class Qwen3_5ForCausalLM: pass\n')
     package('tokenizers', '0.23.3')
-    package('accelerate', '1.16.0')
+    package('accelerate', '1.15.0' if legacy else '1.16.0')
     package('safetensors', '0.8.0')
+    if legacy:
+        package('huggingface-hub', '2.9.0')
 
 
 if __name__ == '__main__':

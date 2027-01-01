@@ -71,7 +71,18 @@ KAI 匯出的 wheel 就算被改名、放在唯讀目錄也能用；安裝程式
 bash training/setup-uv.sh
 ```
 
-腳本會自動偵測現有 Python、PyTorch、NVIDIA 驅動與實際 CUDA 工具組。PyTorch + JupyterLab 等預裝映像若相容，會在專案 `.venv` 中沿用固定版本 Torch，只補缺少的依賴；不相容則建立獨立 Python 3.12 環境，不改動映像原始套件。即使驅動回報 CUDA 13，實際工具組為 CUDA 12.x（12.6 以上）時仍優先選 `cu126`；可用 `--cuda-backend cu126` 或 `--cuda-backend cu130` 指定。腳本也會安裝固定版 Liger Kernel 並偵測相容的外部 FlashAttention 後端。如果找不到相容的官方 wheel，會用本機 `nvcc` 編譯 causal-conv1d，可能要等較久。
+腳本會自動偵測現有 Python、PyTorch、NVIDIA 驅動與實際 CUDA 工具組，選擇相符的固定版本配置：
+
+| 配置 | CPython | PyTorch | Transformers | CUDA wheel |
+| --- | --- | --- | --- | --- |
+| 主要（Primary） | 3.11／3.12 | 2.12.0 | 5.27.1 | cu126、cu130 |
+| 相容（Legacy） | 3.10 | 2.11.0 | 5.20.2 | cu128 |
+
+預裝映像相容時，KAI 會在專案 `.venv` 建立 overlay，保留原有 PyTorch 和 native libraries，只補缺少或版本不符的訓練套件。無法沿用映像時，自動模式會建立獨立的主要 Python 3.12 環境。使用 `--profile primary` 或 `--profile legacy` 指定固定配置；`--cuda-backend cu126`、`cu128` 或 `cu130` 指定對應的 CUDA wheel，必須和明確指定的配置相符。
+
+**已有 Python 3.10 和 PyTorch 2.11.0+cu128？** 用 `bash training/setup-uv.sh --reuse-image` 避免重新下載大量 Torch 套件（若只想備妥訓練套件，加上 `--skip-kernels`）。自動模式通常優先沿用已有的相容 `.venv`；若先前安裝的是另一套配置或安裝不完整，請先退出該環境、移走舊目錄（例如目的地尚不存在時執行 `mv .venv .venv-old`），再從映像原生 Python 的環境執行 `--reuse-image`。
+
+腳本也會安裝固定版 Liger Kernel 並偵測相容的外部 FlashAttention 後端。如果找不到相容的 causal-conv1d wheel，會用本機 `nvcc` 編譯原始碼，可能要等較久。配置選擇細節見 [Linux GPU 訓練環境](docs/guides/environment.zh-TW.md)。
 
 若某項 CUDA 必裝套件失敗，安裝器仍會嘗試不依賴該項目的其他套件，最後逐項顯示 READY、FAILED 或 SKIPPED。causal-conv1d 編譯失敗也不會阻擋 FLA 與 Liger 安裝。成功的套件會保留；所有必裝套件通過各自檢查前，setup 仍會以非零狀態結束。
 

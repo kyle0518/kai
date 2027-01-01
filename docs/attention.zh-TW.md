@@ -57,7 +57,7 @@ source .venv/bin/activate
 
 ### 預先編譯與匯出 causal-conv1d wheel
 
-在 Linux GPU 主機先建立目標 Python 3.12 與固定版本的 CUDA PyTorch，不安裝或編譯 GPU 核心：
+在 Linux GPU 主機先建立目標固定版本的 Python／CUDA PyTorch 配置，不安裝或編譯 GPU 核心：
 
 ```bash
 bash training/setup-uv.sh --skip-kernels
@@ -71,7 +71,7 @@ command -v nvcc && nvcc --version
 .venv/bin/python -c 'import torch; from torch.utils.cpp_extension import CUDA_HOME; print("PyTorch CUDA:", torch.version.cuda); print("CUDA_HOME:", CUDA_HOME)'
 ```
 
-使用剛建立的 Python 編譯（若已有另外一套相符的 CUDA 環境，則使用該環境的 Python 3.11 以上）：
+使用剛建立的 Python 編譯（若已有另外一套相符的 CUDA 環境，則使用符合任一受支援配置的 Python）：
 
 ```bash
 .venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse

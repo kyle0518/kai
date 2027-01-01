@@ -1,4 +1,6 @@
 """Hybrid CE uses the real training path; CUDA Liger itself is not emulated as a GPU benchmark."""
+
+from .fixtures.profile_bridge import live_expected
 from contextlib import contextmanager, nullcontext, redirect_stdout, redirect_stderr
 from hashlib import sha256
 from importlib.util import find_spec
@@ -197,7 +199,7 @@ class HybridTests(unittest.TestCase):
             if n in CONTEXT_DEFAULT:
                 self.assertEqual(b, CONTEXT_DEFAULT[n][0])
                 b = CONTEXT_DEFAULT[n][1]
-            self.assertEqual(sha256(path.read_bytes()).hexdigest(), b)
+            self.assertEqual(sha256(path.read_bytes()).hexdigest(), live_expected(n, b))
         for p in (dict(backend='chunked',chunk_size=128), loss_config.streamed_policy(128,mtp=True),
                   loss_config.liger_policy('0.8.7',mode='deferred')):
             before = dict(stage='cpt',linear_ce=p,source_sha256=old)

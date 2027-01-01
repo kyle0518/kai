@@ -45,6 +45,24 @@ class EntryTests(unittest.TestCase):
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             train.main(['--data', 'one', '--train', 'two/train.jsonl', '--dry-run'])
 
+    def test_hidden_parallelism_flags_remain_exclusive_and_help_formats(self):
+        # CPython 3.10 argparse crashes while formatting a mutually-exclusive
+        # group where every flag has help=SUPPRESS (including invalid usage).
+        for stage in ('cpt', 'sft', 'qat'):
+            with self.subTest(stage=stage):
+                help_text = self.command('train', stage, '--help').stdout
+                self.assertIn('--parallelism', help_text)
+                self.assertNotRegex(help_text, r'(?m)^  --(?:ddp|fsdp2)(?:\s|$)')
+                result = self.command('train', stage, '--data', 'unused',
+                                      '--ddp', '--fsdp2', success=False)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn('--ddp cannot be combined with --fsdp2', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+                result = self.command('train', stage, '--output', 'runs/a', success=False)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn('--data', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+
     def test_training_benchmark_is_available(self):
         self.assertIn('bench-train', self.command('--help').stdout)
         help_text = self.command('bench-train', '--help').stdout
@@ -516,13 +534,13 @@ class EntryTests(unittest.TestCase):
         for operation in (runtime.setup, runtime.doctor):
             err = io.StringIO()
             with (self.subTest(operation=operation.__name__), redirect_stderr(err),
-                  patch.object(runtime.sys, 'version_info', (3, 10, 12)),
+                  patch.object(runtime.sys, 'version_info', (3, 9, 12)),
                   patch.object(runtime.sys, 'executable', '/usr/bin/python3'),
                   patch.object(runtime, 'version') as package_probe):
                 with self.assertRaises(SystemExit) as caught:
                     operation([])
                 self.assertEqual(caught.exception.code, 1)
-                self.assertIn('Python 3.10.12 (/usr/bin/python3)', err.getvalue())
+                self.assertIn('Python 3.9.12 (/usr/bin/python3)', err.getvalue())
                 self.assertIn('bash training/setup-uv.sh', err.getvalue())
                 package_probe.assert_not_called()
 
@@ -616,8 +634,10 @@ class EntryTests(unittest.TestCase):
 
     def test_doctor_flushes_current_stage_before_a_gpu_probe(self):
         from kai_model import ce
-        from training import acceleration, cpu_resources, gpu_kernels, prep_workers, triton_warmup
+        from training import acceleration, cpu_resources, dependency_profiles, gpu_kernels, prep_workers, triton_warmup
 
+        profile = SimpleNamespace(name='primary', transformers='5.27.1',
+                                  package_pins=lambda: {'fixture-one': '1', 'fixture-two': '2'})
         flushed = []
         class Output(io.StringIO):
             def flush(self):
@@ -675,6 +695,7 @@ class EntryTests(unittest.TestCase):
                                 nn=SimpleNamespace(functional=SimpleNamespace(scaled_dot_product_attention=sdpa)))
         stdout, stderr = io.StringIO(), Output()
         with (patch.dict(sys.modules, torch=torch), patch.dict(os.environ, WORLD_SIZE='1'),
+              patch.object(dependency_profiles, 'profile_for_runtime', return_value=profile),
               patch.object(gpu_kernels, 'check_installed', side_effect=packages),
               patch.object(acceleration, 'gdn_plan', side_effect=gdn),
               patch.object(prep_workers.os, 'sched_getaffinity', return_value=set(range(12)), create=True),
@@ -697,8 +718,6 @@ class EntryTests(unittest.TestCase):
         self.assertNotIn('Doctor [', stdout.getvalue())
 
         stop_on_second = False
-        req = self.work / 'doctor-requirements.txt'
-        req.write_text('fixture-one==1\nfixture-two==2\n', encoding='utf-8')
         fake_packages = dict(torch=torch, transformers=SimpleNamespace(Qwen3_5ForCausalLM=object()))
         torch.optim = fake_packages['torch.optim'] = SimpleNamespace(Adafactor=object(), Muon=object())
         ce_report = dict(ok=True, liger=dict(version=None), backends={
@@ -709,7 +728,8 @@ class EntryTests(unittest.TestCase):
         with (patch.dict(sys.modules, fake_packages), patch.dict(os.environ, WORLD_SIZE='1'),
               patch.object(gpu_kernels, 'check_installed', side_effect=packages),
               patch.object(acceleration, 'gdn_plan', side_effect=gdn),
-              patch.object(runtime, 'REQ', req), patch.object(runtime, 'version', side_effect=['1', '2']),
+              patch.object(dependency_profiles, 'profile_for_runtime', return_value=profile),
+              patch.object(runtime, 'version', side_effect=['1', '2']),
               patch.object(ce, 'probe', return_value=ce_report) as ce_probe,
               patch.object(ce, 'format_probe', return_value='standard=ok; chunked=ok; fused=unavailable'),
               redirect_stdout(stdout), redirect_stderr(stderr)):
@@ -740,7 +760,8 @@ class EntryTests(unittest.TestCase):
             if '-c' in argv:
                 self.assertEqual(Path(argv[argv.index('-c') + 1]).read_text(), 'torch===2.12.0+cu130\n')
         torch = SimpleNamespace(version=SimpleNamespace(cuda='13.0'))
-        with (patch.dict(sys.modules, torch=torch), patch.object(runtime, 'version', return_value='2.12.0+cu130'),
+        with (patch.dict(sys.modules, torch=torch), patch.object(runtime.sys, 'version_info', (3, 12, 16)),
+              patch.object(runtime, 'version', return_value='2.12.0+cu130'),
               patch.object(runtime.subprocess, 'run', side_effect=spy), redirect_stdout(io.StringIO())):
             cli.main(['setup', '--wheelhouse', '/mnt/wheels'])
             self.assertIn('--no-index', calls[0])
@@ -755,7 +776,8 @@ class EntryTests(unittest.TestCase):
         wheel = self.work / 'renamed wheel'
         wheel.touch()
         torch = SimpleNamespace(version=SimpleNamespace(cuda='13.0'))
-        with (patch.dict(sys.modules, torch=torch), patch.object(runtime, 'version', return_value='2.12.0+cu130'),
+        with (patch.dict(sys.modules, torch=torch), patch.object(runtime.sys, 'version_info', (3, 12, 16)),
+              patch.object(runtime, 'version', return_value='2.12.0+cu130'),
               patch.object(runtime.subprocess, 'run') as run, redirect_stdout(io.StringIO())):
             cli.main(['setup', '--causal-wheel', str(wheel)])
             calls = [c.args[0] for c in run.call_args_list]

@@ -627,6 +627,14 @@ def probe(module, device, dtype, *, training, _execute=True):
     if missing:
         report['reason'] = 'installed API lacks ' + ', '.join(missing)
         return report
+    # The packed adapter invokes the newer HF convolution wrapper in both
+    # the parity probe and the actual forward. Legacy Transformers 5.20.2
+    # exposes only the lower-level causal_conv1d_fn, so importing the native
+    # package alone does not establish native packed support.
+    if not callable(getattr(ops, 'causal_conv1d_forward', None)):
+        report['reason'] = ('installed Transformers lacks causal_conv1d_forward; '
+                            'use segmented packed GDN or the primary dependency profile')
+        return report
     if _routed_to_reference(ops.causal_conv1d_fn, device) or _routed_to_reference(
             ops.torch_chunk_gated_delta_rule, device):
         report['reason'] = 'training.acceleration forced the reference dispatcher on this device'
@@ -707,6 +715,9 @@ def _segmented_from_ranges(module, hidden_states, ranges, **kwargs):
 def _attached_forward(module, hidden_states, cache=None, attention_mask=None, **kwargs):
     from kai_model import varlen
 
+    from .hf_compat import take_cache
+
+    cache = take_cache(cache, kwargs, "cache_params")
     original = module._kai_varlen_gdn_original_forward
     mode = module._kai_varlen_gdn_mode
     if mode == 'off':

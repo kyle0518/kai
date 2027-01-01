@@ -1,4 +1,6 @@
 """Offline contracts and tiny Qwen3.5 round trips for structure experiments."""
+
+from .fixtures.profile_bridge import live_expected
 from contextlib import redirect_stdout
 from importlib.util import find_spec
 import io
@@ -106,7 +108,7 @@ class PackageCompatibilityTests(unittest.TestCase):
                 self.assertEqual(old, expected[path])
             expected[path] = current
         for path, digest in expected.items():
-            self.assertEqual(file_hash(root / path), digest, path)
+            self.assertEqual(file_hash(root / path), live_expected(path, digest), path)
 
     def test_s0_migration_preserves_original_zero_state_only(self):
         from training.data_cache_compat import S0_OFF, pre_cpt_tokens_match

@@ -104,12 +104,12 @@ def decoder_batch(model, rows, pad, device):
 
 
 def projection_loss(model, decoded, lengths=None):
-    from transformers.modeling_utils import slice_logits_to_keep
     from . import full, train
 
     h, positions, labels = decoded
     with full.precision(model):
-        selected = slice_logits_to_keep(h, positions)
+        from kai_model.hf_compat import slice_logits
+        selected = slice_logits(h, positions)
         policy = getattr(model, '_kai_linear_ce', None)
         if policy is not None:
             from kai_model.projection import linear_ce

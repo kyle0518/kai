@@ -12,10 +12,10 @@ UV_SETUP_HINT = 'From the KAI checkout, run bash training/setup-uv.sh, then sour
 
 
 def check_python(parser):
-    if sys.version_info[:2] < (3, 11):
+    if sys.version_info[:2] < (3, 10):
         found = '.'.join(str(n) for n in sys.version_info[:3])
         parser.exit(1, f'Python {found} ({sys.executable}) is too old: the pinned training '
-                       f'dependencies need Python 3.11 or newer. {UV_SETUP_HINT}\n')
+                       f'dependencies need Python 3.10 or newer. {UV_SETUP_HINT}\n')
 
 
 def setup(argv):
@@ -34,6 +34,11 @@ def setup(argv):
         p.exit(1, f'Cannot import the current Python environment’s PyTorch: {error}. Install CUDA-enabled PyTorch into the active Python environment.\n')
     if torch.version.cuda is None:
         p.exit(1, 'CPU-only PyTorch: install CUDA-enabled PyTorch in the active environment. Nothing was installed.\n')
+    from .dependency_profiles import profile_for_runtime
+    try:
+        profile = profile_for_runtime(torch_version=installed)
+    except ValueError as error:
+        p.exit(1, f'{error} Nothing was installed.\n')
     # pip can otherwise silently replace the image’s CUDA build while resolving training dependencies.
     with TemporaryDirectory(prefix='kai-install-') as tmp:
         constraint = Path(tmp) / 'torch.txt'
@@ -41,11 +46,11 @@ def setup(argv):
         source = ['--no-index', '--find-links', str(args.wheelhouse)] if args.wheelhouse else []
         try:
             subprocess.run([sys.executable, '-m', 'pip', 'install', *source, '-c', str(constraint),
-                            '-r', str(REQ)], check=True)
+                            '-r', str(profile.requirements)], check=True)
             gpu_flags = ['--wheelhouse', str(args.wheelhouse)] if args.wheelhouse else []
             if args.causal_wheel is not None:
                 gpu_flags.extend(['--causal-wheel', str(args.causal_wheel.absolute())])
-            subprocess.run([sys.executable, str(REQ.with_name('gpu_kernels.py')), *gpu_flags], check=True)
+            subprocess.run([sys.executable, str(Path(__file__).with_name('gpu_kernels.py')), *gpu_flags], check=True)
         except (subprocess.CalledProcessError, OSError) as exc:
             p.exit(1, f'Could not install the training packages with {sys.executable}: {exc}. '
                       f'{UV_SETUP_HINT}\n')
@@ -165,12 +170,10 @@ def _record_torch(environment, torch):
     }
 
 
-def _check_packages(progress, environment):
-    progress.stage(3, 'Package versions', 'Checking the pinned versions')
-    requirements = [line.strip() for line in REQ.read_text(encoding='utf-8').splitlines()
-                    if line.strip() and not line.lstrip().startswith('#')]
-    for i, requirement in enumerate(requirements):
-        name, expected = requirement.split('==')
+def _check_packages(progress, environment, profile):
+    progress.stage(3, 'Package versions', f'Checking the pinned {profile.name} versions')
+    requirements = list(profile.package_pins().items())
+    for i, (name, expected) in enumerate(requirements):
         progress.update(f'Checking {name}', count=(i, len(requirements), 'packages'), tty_only=True)
         try:
             found = version(name)
@@ -179,7 +182,7 @@ def _check_packages(progress, environment):
         environment['packages'][name] = {'expected': expected, 'found': found}
         if found != expected:
             progress.finish(f'{name} does not match the pinned version.', status='FAIL')
-            raise RuntimeError(f'{name}: expected {expected}, got {found}. {UV_SETUP_HINT}')
+            raise RuntimeError(f'{name}: {profile.name} profile expects {expected}, got {found}. {UV_SETUP_HINT}')
     progress.finish('All pinned versions match.', count=(len(requirements), len(requirements), 'packages'))
 
 
@@ -225,6 +228,13 @@ def check_environment(args, progress, *, report=None):
     _record_torch(environment, torch)
     progress.clear()
     print(f'PyTorch: {torch.__version__}; CUDA build: {torch.version.cuda}', flush=True)
+    from .dependency_profiles import profile_for_runtime
+    try:
+        profile = profile_for_runtime(torch_version=torch.__version__)
+    except ValueError as error:
+        fail('Unsupported dependency profile.', str(error))
+    environment['profile'] = profile.name
+    print(f'KAI profile: {profile.name}; expected Transformers: {profile.transformers}', flush=True)
     if int(os.environ.get('WORLD_SIZE', '1')) != 1:
         fail('Multiple worker processes detected.', 'Run doctor once before launching DDP workers.')
 
@@ -267,7 +277,7 @@ def check_environment(args, progress, *, report=None):
                                    for name, row in ce_report['backends'].items() if row['status'] != 'ok')
                 fail('cpu failed the CE check.', f'cpu: CE check failed ({failed})')
         progress.finish('CPU probes finished.')
-        _check_packages(progress, environment)
+        _check_packages(progress, environment, profile)
         _check_training_imports(progress, environment)
         print('CPU environment checks passed. No model or data was downloaded.')
         return environment
@@ -371,7 +381,7 @@ def check_environment(args, progress, *, report=None):
                 fail(f'{label} failed the CE check.', f'{label}: CE check failed ({failed})')
     progress.finish('All GPU probes finished.', count=(count, count, 'GPUs'))
 
-    _check_packages(progress, environment)
+    _check_packages(progress, environment, profile)
     _check_training_imports(progress, environment)
     if getattr(args, 'architecture', 'dense') in ('loop', 'dualloop'):
         print('Loop gate backward OK. Two central groups run twice.')

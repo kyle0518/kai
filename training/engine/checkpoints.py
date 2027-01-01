@@ -245,7 +245,7 @@ def verify_best_checkpoint(path, *, step=None, loss=None, phase=None, signature=
     return state, digest, size
 
 
-def resume_signature_matches(previous, current, completed):
+def resume_signature_matches(previous, current, completed, *, versions=None):
     """Apply the ordinary resume compatibility rules to a saved signature.
 
     The original best may predate a WSD extension or a reviewed source-only
@@ -255,6 +255,10 @@ def resume_signature_matches(previous, current, completed):
     from ..mp_pipeline import serial_resume
 
     if not isinstance(previous, dict) or not isinstance(current, dict):
+        return False
+    from ..runtime_identity import normalize_signature
+    current = normalize_signature(previous,current,versions)
+    if current is None:
         return False
     normalized = wsd.compatible_signature(previous, current, completed)
     if normalized is None:
@@ -289,7 +293,9 @@ def resolve_best_for_resume(path, *, step, loss, score, signature):
         try:
             state, digest, _ = verify_best_checkpoint(
                 candidate, step=step, loss=loss, require_optimizer=True)
-            if not resume_signature_matches(state.get('signature'), signature, state['step']):
+            from ..runtime_identity import run_versions
+            if not resume_signature_matches(state.get('signature'), signature, state['step'],
+                                            versions=run_versions(candidate,state.get('signature'))):
                 raise ValueError('Best checkpoint signature mismatch')
             if (state.get('extra') or {}).get('best_score') != score:
                 raise ValueError('Best checkpoint score does not match validation resume state')
@@ -629,8 +635,12 @@ def resume(path, signature, model, optimizer, scaler, *, extra=None, tracking=No
     from ..model_flags import check_resume_switches
 
     previous = state['signature']
+    from ..runtime_identity import FIELD, require_resume_profile, run_versions
+    versions = run_versions(path,previous)
+    if FIELD in signature:
+        require_resume_profile(previous,signature[FIELD],versions)
     check_resume_switches(previous, signature)
-    if not resume_signature_matches(previous, signature, state['step']):
+    if not resume_signature_matches(previous, signature, state['step'], versions=versions):
         raise ValueError('Resume mismatch: model, data or training settings changed')
     if wsd.compatible_signature(previous, signature, state['step']) is not None:
         print(f'KAI | resuming with a re-planned WSD horizon: '

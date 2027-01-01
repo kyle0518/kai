@@ -20,6 +20,7 @@ import torch
 from torch import nn
 
 from .architecture_config import LOOP_GROUP_SIZE
+from .hf_compat import cache_kw
 
 
 class CachelessBackbone(nn.Module):
@@ -59,7 +60,7 @@ class CachelessBackbone(nn.Module):
             hidden = self.run_decoder(hidden, (rotary, masks, positions), kwargs, cache, values)
         hidden = self.norm(hidden.to(self.norm.weight.device))
         output = MoeModelOutputWithPast if self.config.model_type == 'qwen3_5_moe_text' else BaseModelOutputWithPast
-        return output(last_hidden_state=hidden, cache=cache)
+        return output(last_hidden_state=hidden, **cache_kw(cache))
 
     hidden_dump_error = 'Cacheless backbone currently returns logits, not per-pass attention/hidden dumps'
 
@@ -117,7 +118,7 @@ class CachelessBackbone(nn.Module):
         if isinstance(attention_mask, dict):
             return attention_mask
         args = dict(config=self.config, inputs_embeds=hidden, attention_mask=attention_mask,
-                    cache=cache, position_ids=positions)
+                    position_ids=positions, **cache_kw(cache))
         return {'full_attention': create_causal_mask(**args),
                 'linear_attention': create_recurrent_attention_mask(**args)}
 
@@ -197,7 +198,7 @@ class LayerVisits:
                 hidden = self.chunk.visit(layer, index, first_visit, hidden, pos, mask, ids, kwargs)
             else:
                 hidden = layer(hidden, position_embeddings=pos, attention_mask=mask,
-                               position_ids=ids, cache=cache, use_cache=cache is not None, **kwargs)
+                               position_ids=ids, use_cache=cache is not None, **cache_kw(cache), **kwargs)
             if read_ple:
                 hidden = backbone._ple_after(hidden, index, self.ple_values)
         return hidden

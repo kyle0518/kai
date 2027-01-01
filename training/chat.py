@@ -302,6 +302,7 @@ class CheckpointChat:
         from transformers import GenerationConfig, StoppingCriteria, StoppingCriteriaList
 
         from . import full, qwen
+        from kai_model.hf_compat import CACHE_NAME, cache_kw, output_cache
 
         # Gradio sliders preprocess integral values as floats. Normalize those
         # before passing the limit to Transformers, while rejecting fractions.
@@ -398,8 +399,8 @@ class CheckpointChat:
                         stage_ids = inputs["input_ids"][:, reused:stable_length]
                         state = self.model(input_ids=stage_ids,
                                            attention_mask=inputs["attention_mask"][:, :stable_length],
-                                           cache=cache, use_cache=True, logits_to_keep=1)
-                        cache = state.cache
+                                           use_cache=True, logits_to_keep=1, **cache_kw(cache))
+                        cache = output_cache(state)
                         del state
                         if cache is not None and cache.get_seq_length() == stable_length:
                             # Keep one independent stable state while generate
@@ -418,7 +419,7 @@ class CheckpointChat:
                                 except (torch.cuda.OutOfMemoryError, TypeError):
                                     snapshot = None
                     if cache is not None:
-                        generate_options["cache"] = cache
+                        generate_options[CACHE_NAME] = cache
                     output = self.model.generate(**generate_options)
             except torch.cuda.OutOfMemoryError as error:
                 raise RuntimeError('Not enough GPU memory for this conversation. Shorten history or the generation '
@@ -429,7 +430,7 @@ class CheckpointChat:
             stop = "cancelled" if cancelled else "eos" if generated and generated[-1] in stops else "limit"
             text = self.tokenizer.decode(generated, skip_special_tokens=True).strip()
             if prefix_enabled and not cancelled:
-                completed_cache = snapshot if snapshot is not None else output.cache
+                completed_cache = snapshot if snapshot is not None else output_cache(output)
                 if completed_cache is not None:
                     length = completed_cache.get_seq_length()
                     # Generation usually returns the cache before its final

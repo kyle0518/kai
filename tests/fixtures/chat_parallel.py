@@ -3,6 +3,7 @@ import torch
 
 from kai_model.architecture import apply_architecture
 from kai_model import ple
+from kai_model.hf_compat import cache_kw, output_cache
 from training import qwen
 
 
@@ -49,8 +50,8 @@ def replay(model, device):
         prefill = model(ids[:, :5], attention_mask=mask[:, :5], use_cache=True)
         # LastKV crosses a chunk boundary and PLE carries two-token context.
         one = model(ids[:, 5:6], attention_mask=mask[:, :6],
-                    cache=prefill.cache, use_cache=True)
-        two = model(ids[:, 6:], attention_mask=mask, cache=one.cache, use_cache=True)
+                    use_cache=True, **cache_kw(output_cache(prefill)))
+        two = model(ids[:, 6:], attention_mask=mask, use_cache=True, **cache_kw(output_cache(one)))
         cached = torch.cat([prefill.logits, one.logits, two.logits], dim=1).cpu()
         # A fresh request must reproduce its first logits.
         again = model(ids[:, :5], attention_mask=mask[:, :5], use_cache=True).logits.cpu()
