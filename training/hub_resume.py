@@ -5,7 +5,7 @@ import sys
 from . import timebox, hub_generation as gen
 
 
-def fetch_latest(repo, stage, *, revision=None, require_completed=False):
+def fetch_latest(repo, stage, *, revision=None, require_completed=False, return_revision=False):
     """Pin every file in a backup generation before handing it to the trainer."""
     from huggingface_hub import hf_hub_download
     from huggingface_hub.errors import HfHubHTTPError
@@ -71,7 +71,7 @@ def fetch_latest(repo, stage, *, revision=None, require_completed=False):
                          + (f' (HTTP {status})' if status is not None else '')
                          + '; check hf auth login, repo access and the backup path.') from None
     print(f'Resume checkpoint: {repo}@{revision}:{latest}', flush=True)
-    return path
+    return (path, revision) if return_revision else path
 
 
 def _option(argv, name):
@@ -228,7 +228,7 @@ def restore_completed_run(repo, stage, output, *, revision=None):
         raise FileExistsError('Choose a new restore output directory')
     if not output.parent.is_dir():
         raise ValueError('Create the restore output parent directory first')
-    source = fetch_latest(repo, stage, revision=revision, require_completed=True)
+    source, pinned = fetch_latest(repo, stage, revision=revision, require_completed=True, return_revision=True)
     latest = timebox.remote_path(stage)
     manifest = gen.parse_manifest(source.with_name(gen.MANIFEST), latest, stage)
     sources = {name: source if name == gen.PRIMARY else source.with_name(name) for name in manifest['files']}
@@ -246,6 +246,8 @@ def restore_completed_run(repo, stage, output, *, revision=None):
             _atomic_copy(path, target)
             gen.check_file(target, manifest['files'][name])
         _atomic_copy(source.with_name(gen.MANIFEST), temporary / gen.MANIFEST)
+        timebox.atomic_json(temporary / 'restore-origin.json', dict(repo=repo, revision=pinned, path=latest,
+                                                                     files=manifest['files']))
         _fsync_directory(temporary)
         # Reserve the destination exclusively, then publish the whole verified
         # directory atomically. An interrupted copy cannot expose a run.

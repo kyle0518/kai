@@ -122,6 +122,21 @@ def completed_metadata(state, run, summary, digest):
     return {'signature': run['signature']}, summary
 
 
+def cpt_lineage(signature):
+    """Small inspectable dataset/parent record; no original prose or local paths."""
+    if signature.get('stage') != 'cpt':
+        return None
+    data = signature.get('data') or {}
+    train, validation = (data.get(name, {}).get('sha256') for name in ('train', 'validation'))
+    if not all(isinstance(v, str) and SHA256.fullmatch(v) for v in (train, validation)):
+        return None  # Older standalone backups may not have complete split metadata.
+    history = (signature.get('parent') or {}).get('cpt_history', [])
+    return dict(dataset_number=len(history) + 1, train_sha256=train, validation_sha256=validation,
+                history=[{k: v for k, v in record.items() if k in (
+                    'checkpoint_sha256', 'step', 'train_sha256', 'validation_sha256', 'data_manifest_sha256', 'hub')}
+                         for record in history])
+
+
 def prepare(checkpoint, latest, stage):
     """Select exactly the files referenced by the ordinary checkpoint, never a newer unrelated best."""
     _checkpoint_file(checkpoint)
@@ -187,6 +202,8 @@ def prepare(checkpoint, latest, stage):
         completed = True
     manifest = dict(format=COMPLETED_FORMAT if completed else FORMAT, stage=stage, step=state['step'],
                     best_step=reference['step'] if reference else None, files=records)
+    if cpt := cpt_lineage(state['signature']):
+        manifest['cpt_lineage'] = cpt
     sources[MANIFEST] = _json_bytes(manifest)
     return sources, manifest
 
@@ -233,6 +250,8 @@ def verify_restored(paths, manifest, stage):
     reference = best_reference(state)
     if state['step'] != manifest['step'] or (reference['step'] if reference else None) != manifest['best_step']:
         raise ValueError('Checkpoint does not match its Hub generation manifest')
+    if 'cpt_lineage' in manifest and manifest['cpt_lineage'] != cpt_lineage(state['signature']):
+        raise ValueError('CPT dataset lineage does not match its Hub checkpoint manifest')
     if manifest['format'] == COMPLETED_FORMAT:
         for name in (RUN, SUMMARY):
             check_file(paths[name], records[name])

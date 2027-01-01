@@ -28,7 +28,7 @@ def launch(argv, *, stage, prog, run):
         p.add_argument('--stage', choices=('sft', 'cpt', 'qat'), default='sft')
     else:
         p.set_defaults(stage=stage)
-    p.add_argument('--init-full', type=Path, help='previous full run directory, with checkpoint.pt + run/summary')
+    p.add_argument('--init-full', type=Path, help='completed full run directory; new CPT data or next stage, fresh optimizer and cursor')
     p.add_argument('--validation-windows', type=int, default=128, help='maximum validation rows selected by supervised-length quartiles')
     p.add_argument('--validation-config', type=Path,
                    help='YAML multi-dataset validation config; omitted keeps legacy validation behavior')
@@ -106,6 +106,11 @@ def launch(argv, *, stage, prog, run):
     p.add_argument('--max-bad-batch-ratio', type=float,
                    help='maximum cumulative skipped fraction (default: 0.05; first 20 attempts use a grace denominator)')
     args = p.parse_args(argv)
+    try:
+        import sys
+        lineage.inherit_cpt_parent(args, sys.argv[1:] if argv is None else argv)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        p.error(str(error))
     execution.check(p, args)
     args._eval_every_explicit = args.eval_every is not None
     if args.eval_every is None:

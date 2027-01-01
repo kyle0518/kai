@@ -322,8 +322,6 @@ def train(args, stack):
         raise ValueError('QAT needs an SFT or RL --init-full')
     if args.stage == 'cpt':
         from . import cpt, cpt_tokens, prepare_stage
-        if args.init_full:
-            raise ValueError('Start CPT from a fresh backbone')
         if args.train.name != 'train.jsonl' or args.validation != args.train.parent / 'validation.jsonl':
             raise ValueError('Supply the two files from a single CPT split')
         def verify_data():
@@ -671,7 +669,11 @@ def train(args, stack):
     if resume_best:
         _synchronize_rank_error(group, device, resume_best_error)
     if lead:
-        monitor = wandb_monitor.start(args, out, args.stage, tracking.get('wandb'), stack)
+        if args.stage == 'cpt' and parent and parent.get('cpt_history'):
+            monitor = wandb_monitor.start(args, out, args.stage, tracking.get('wandb'), stack,
+                                          cpt_history=parent['cpt_history'], dataset=splits['train']['sha256'])
+        else:
+            monitor = wandb_monitor.start(args, out, args.stage, tracking.get('wandb'), stack)
     info = dict(signature=signature, hardware=hardware, start_step=start, stop_step=stop,
                 start_attempt=start_attempt, attempt_limit=attempt_limit, finalize_only=finalize_only,
                 start_consecutive_bad_batches=start_streak, bad_batch_policy=policy,
@@ -685,6 +687,11 @@ def train(args, stack):
                 **({'validation_config': args.validation_config_obj.to_dict()} if validation_engine is not None else {}),
                 **restore_info,
                 versions={name: version(name) for name in ('torch', 'transformers', 'accelerate')})
+    if args.stage == 'cpt' and parent and parent.get('cpt_history'):
+        history = parent['cpt_history']
+        info['cpt_continuation'] = dict(dataset_number=len(history) + 1, parent_checkpoint_sha256=history[-1]['checkpoint_sha256'],
+                                        train_sha256=splits['train']['sha256'], validation_sha256=splits['validation']['sha256'],
+                                        same_validation=splits['validation']['sha256'] == history[-1]['validation_sha256'])
     if budget:
         info['budget'] = budget.info()
     if batching_policy is not None:

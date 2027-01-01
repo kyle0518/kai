@@ -176,7 +176,7 @@ def checked_lineage(manifest, family_rows):
     return lineage
 
 
-def spool(stage, inputs, tmp, reserved, jobs=None, *, progress=False, previous_train=None):
+def spool(stage, inputs, tmp, reserved, jobs=None, *, progress=False, previous_train=None, fixed_validation=None):
     # Keep text on disk. Linked documents, aliases, duplicate prompts and declared
     # near-duplicate families cannot bridge the two splits.
     groups, seen, blocked = audit.Families(), {}, set()
@@ -222,6 +222,7 @@ def spool(stage, inputs, tmp, reserved, jobs=None, *, progress=False, previous_t
                 record = dict(id=uid, source=index, row=line, **payload)
                 dest.write(json.dumps(record, ensure_ascii=False) + '\n')
     links = []
+    fixed_nodes = set()
     previous = set()
     historical, legacy = set(), False
     if overlaps is not None:
@@ -230,11 +231,24 @@ def spool(stage, inputs, tmp, reserved, jobs=None, *, progress=False, previous_t
         # A legacy reference missing its original training rows has no reliable
         # alias index. Never let that uncertainty enlarge the old holdout.
         legacy = inherited_incomplete or missing_aliases and bool(previous.difference(seen))
+        if fixed_validation is not None:
+            fixed_manifest, fixed_rows = fixed_validation
+            fixed_nodes.update(fixed_manifest.get('fixed_validation_aliases', ()))
+            for row in fixed_rows:
+                uid = row['id']
+                fixed_nodes.add(uid)
+                if uid not in overlaps.documents:
+                    overlaps.add(uid, containment.text_signature(row['text']))
         for match in overlaps.matches:
             if containment.related(match):
                 groups.link(match['shorter'], match['longer'])
                 links.append(match)
-    excluded = {groups.root(uid) for uid in blocked}
+    fixed_roots = {groups.root(uid) for uid in fixed_nodes}
+    if fixed_roots.intersection(groups.root(uid) for uid in previous | historical):
+        raise ValueError('New CPT data links the fixed validation family to previous training; rebuild a clean holdout')
+    excluded = {groups.root(uid) for uid in blocked} | fixed_roots
+    if fixed_validation is not None:
+        counts['fixed_validation_excluded'] = sum(groups.root(uid) in fixed_roots for uid in seen)
     kept = {uid: groups.root(uid) for uid in seen if groups.root(uid) not in excluded}
     # Later duplicate rows can connect two families after their weights were counted.
     # Aggregate only after all unions, using the final roots of accepted rows.
@@ -252,9 +266,17 @@ def spool(stage, inputs, tmp, reserved, jobs=None, *, progress=False, previous_t
             g = groups.root(alias)
             if g in active:
                 lineage[g].append(alias)
+        if fixed_validation is not None:
+            fixed_manifest, fixed_rows = fixed_validation
+            for row in fixed_rows:
+                family = row['family_id']
+                aliases = (fixed_manifest.get('family_lineage') or {}).get(family, [family, row['id']])
+                lineage.setdefault(family, []).extend(aliases)
+            manifest['fixed_validation_aliases'] = sorted(alias for alias in groups.parent if groups.root(alias) in fixed_roots)
+            manifest['fixed_validation_sha256'] = fixed_manifest['files']['validation']['sha256']
         manifest.update(overlap_links=links, containment_sha256=audit.file_hash(Path(containment.__file__)),
                         previous_train_sha256=audit.file_hash(previous_train) if previous_train else None,
-                        family_lineage={g: sorted(aliases) for g, aliases in sorted(lineage.items())},
+                        family_lineage={g: sorted(set(aliases)) for g, aliases in sorted(lineage.items())},
                         historical_train_aliases=sorted(historical | previous),
                         legacy_prior_lineage_incomplete=legacy)
     return kept, weight, manifest, {groups.root(uid) for uid in previous | historical}
@@ -325,6 +347,15 @@ def verify(folder, stage, *, previous_ids=(), previous_train=None, jobs=None, pr
         lineage = checked_lineage(manifest, family_rows)
         history, missing_aliases, inherited_incomplete = prior_lineage(previous_train)
         if lineage is not None:
+            fixed_aliases = manifest.get('fixed_validation_aliases')
+            if fixed_aliases is not None:
+                if (not isinstance(fixed_aliases, list) or any(not isinstance(v, str) or not re.fullmatch('[0-9a-f]{64}', v) for v in fixed_aliases)
+                        or fixed_aliases != sorted(set(fixed_aliases))
+                        or manifest.get('fixed_validation_sha256') != manifest['files']['validation']['sha256']
+                        or any(not set(lineage[g]) <= set(fixed_aliases) for g in validation_groups)
+                        or any(set(fixed_aliases).intersection(lineage[g]) for g in family_rows if g not in validation_groups)
+                        or set(fixed_aliases).intersection(history | set(manifest.get('historical_train_aliases', ())))):
+                    raise ValueError('Invalid fixed evaluation lineage or training overlap')
             history.update(manifest.get('historical_train_aliases', ()))
             if any(history.intersection(lineage[g]) for g in validation_groups):
                 raise ValueError('Previously trained CPT family in validation')
@@ -419,7 +450,17 @@ def exact_weights(tmp, kept, model, revision, progress):
 
 def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, budget=None, jobs=None,
             tokenizer=None, revision=None, progress=False, overwrite=False, validation_families=None,
-            previous_train=None):
+            previous_train=None, fixed_validation=None):
+    fixed = None
+    if fixed_validation is not None:
+        if stage != 'cpt' or keep or previous_train is not None or fraction is not None or validation_families is not None:
+            raise ValueError('--fixed-validation is a separate CPT mode; it cannot select or enlarge validation families')
+        prior = Path(fixed_validation)
+        previous_train = prior / 'train.jsonl'
+        meta = verify(prior, 'cpt', jobs=jobs, progress=progress)
+        with (prior / 'validation.jsonl').open(encoding='utf-8') as stream:
+            fixed_rows = list(map(json.loads, stream))
+        fixed = meta, fixed_rows
     if validation_families is not None and (stage != 'cpt' or fraction is not None or validation_families < 1):
         raise ValueError('Use a positive --validation-families with CPT token budgets only')
     if (tokenizer is not None and stage != 'cpt') or (revision is not None and tokenizer is None):
@@ -439,6 +480,8 @@ def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, bu
         nested[cpt_tokens.SUBDIR] = token_files
         files.update(cpt_tokens.PREFIX + name for name in token_files)
     protected = list(inputs or ())
+    if fixed_validation is not None:
+        protected.append(Path(fixed_validation))
     if tokenizer and Path(tokenizer).is_dir():
         protected.append(tokenizer)
     prepared_output.check_inputs(output, protected, directory=True)
@@ -450,10 +493,61 @@ def prepare(stage, output, inputs=None, *, fraction=None, seed=42, keep=None, bu
         tmp, folder = Path(td) / 'rows', Path(td) / 'ready'
         folder.mkdir()
         kept, weight, manifest, excluded = spool(stage, inputs, tmp, reserved, jobs, progress=progress,
-                                                previous_train=previous_train)
+                                                previous_train=previous_train, fixed_validation=fixed)
         groups = sorted(set(kept.values()), key=lambda g: audit.digest([seed, g]))
-        if len(groups) < 2:
-            raise ValueError('Need at least two usable independent families: ' + str(manifest['counts']))
+        if len(groups) < (1 if fixed is not None else 2):
+            raise ValueError('Need usable independent training families: ' + str(manifest['counts']) if fixed is not None
+                             else 'Need at least two usable independent families: ' + str(manifest['counts']))
+        if fixed is not None:
+            # No prior training documents are copied. Keep the validation file
+            # byte-for-byte, including order, and only train on the new inputs.
+            fixed_manifest, fixed_rows = fixed
+            previous_ids = {r['id'] for r in fixed_rows}
+            val_ids = {r['id']: r['family_id'] for r in fixed_rows}
+            val_weight = Counter()
+            if tokenizer is not None:
+                from . import qwen
+                revision = qwen.training_revision(tokenizer, revision)
+                weight = exact_weights(tmp, kept, tokenizer, revision, progress)
+                val_weight = exact_weights(Path(fixed_validation) / 'validation.jsonl', val_ids, tokenizer, revision, progress)
+            else:
+                for r in fixed_rows:
+                    val_weight[r['family_id']] += tokens(r['text'])
+            manifest.update(token_count_method='tokenizer' if tokenizer else 'estimated_han',
+                            train_tokens=sum(weight.values()), validation_families=len(val_weight), train_families=len(groups),
+                            validation_family_tokens=dict(val_weight))
+            # Source/row fields in the byte-identical validation file refer to
+            # its original reference, not to B's fresh train source indices.
+            manifest['fixed_validation_source_manifest_sha256'] = fixed_manifest.get(
+                'fixed_validation_source_manifest_sha256', audit.file_hash(Path(fixed_validation) / 'manifest.json'))
+            manifest['fixed_validation_sources'] = fixed_manifest.get('fixed_validation_sources', fixed_manifest['sources'])
+            manifest['counts']['fixed_validation_rows'] = len(fixed_rows)
+            manifest['counts']['accepted'] += len(fixed_rows)
+            manifest.update(schema=SCHEMA[stage], seed=seed, validation_fraction=None, validation_budget=None,
+                            validation_tokens=sum(val_weight.values()), kept_from_previous=len(val_weight),
+                            kept_from_previous_rows=len(previous_ids), held_out_sha256=reserved.sha256,
+                            review_required=False, files={}, pipeline_sha256=audit.file_hash(Path(__file__)))
+            import shutil
+            shutil.copyfile(Path(fixed_validation) / 'validation.jsonl', folder / 'validation.jsonl')
+            with (tmp.open(encoding='utf-8') as rows, (folder / 'train.jsonl').open('w', encoding='utf-8') as train,
+                  DataProgress('CPT | Writing new training split', len(kept), enabled=progress) as meter):
+                for line in rows:
+                    row = json.loads(line)
+                    if row['id'] in kept:
+                        row['family_id'] = kept[row['id']]
+                        train.write(json.dumps(row, ensure_ascii=False) + '\n')
+                        meter.advance()
+            for name, count in (('train', len(kept)), ('validation', len(fixed_rows))):
+                manifest['files'][name] = dict(rows=count, sha256=audit.file_hash(folder / f'{name}.jsonl'))
+            (folder / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+            verify(folder, stage, previous_ids=previous_ids, previous_train=previous_train, jobs=jobs, progress=progress)
+            if tokenizer is not None:
+                from . import cpt_tokens
+                meta = cpt_tokens.build(folder, tokenizer, revision, verified=manifest, progress=progress)
+                if any(meta['splits'][s]['tokens'] != manifest[s + '_tokens'] for s in ('train', 'validation')):
+                    raise ValueError('CPT token count changed between splitting and encoding')
+            prepared_output.publish_split(folder, output, overwrite, SCHEMA[stage], files, nested)
+            return manifest
         # More chapters or aliases can change the canonical root. Resolve each old
         # validation row against the new graph, then preserve its entire family.
         previous_ids = set(keep or ())
@@ -543,13 +637,19 @@ def main(argv=None):
                         '(default 100000)')
     p.add_argument('--validation-families', type=int,
                    help='CPT: balance this many whole families within --validation-tokens')
-    p.add_argument('--keep-validation', type=Path,
-                   help='retain previous validation rows and keep old CPT training content out of validation')
+    holdouts = p.add_mutually_exclusive_group()
+    holdouts.add_argument('--keep-validation', type=Path,
+                          help='retain previous validation rows and keep old CPT training content out of validation')
+    holdouts.add_argument('--fixed-validation', type=Path,
+                          help='CPT: copy only the exact prior validation split; train on new inputs, excluding related families')
     prep_workers.job_count(p)
     add_progress_option(p)
     add_preview_option(p, what='show split sizes and the first N samples in each split')
     args = p.parse_args(argv)
     prep_workers.check_jobs(p, args.jobs)
+    if args.fixed_validation is not None and (args.stage != 'cpt' or args.input is None
+            or args.validation_fraction is not None or args.validation_families is not None):
+        p.error('--fixed-validation requires CPT --input and cannot select new validation families')
     if args.validation_families is not None and (args.check or args.tokenize_existing):
         p.error('--validation-families is only for creating a split')
     if args.overwrite and (args.check or args.tokenize_existing):
@@ -565,6 +665,10 @@ def main(argv=None):
     tokenization = None
     progress = not args.no_progress
     try:
+        if args.keep_validation and args.stage == 'cpt' and not (args.check or args.tokenize_existing):
+            old = json.loads((args.keep_validation / 'manifest.json').read_text(encoding='utf-8'))
+            if old.get('fixed_validation_aliases'):
+                raise ValueError('This reference has a fixed validation family history; use --fixed-validation to preserve it')
         prior = previous_validation(args.keep_validation, args.stage, jobs=args.jobs,
                                     progress=progress) if args.keep_validation else {}
         if args.tokenize_existing:
@@ -586,7 +690,7 @@ def main(argv=None):
                                seed=args.seed, keep=prior, budget=budget, jobs=args.jobs,
                                tokenizer=args.tokenizer, revision=args.revision, progress=progress,
                                overwrite=args.overwrite, validation_families=args.validation_families,
-                               previous_train=previous_train)
+                               previous_train=previous_train, fixed_validation=args.fixed_validation)
             if args.tokenizer:
                 from . import cpt_tokens
 
@@ -598,6 +702,9 @@ def main(argv=None):
         result['validation'] = dict(families=manifest['validation_families'],
                                     tokens=manifest['validation_tokens'], method=manifest['token_count_method'],
                                     largest_family_tokens=max(manifest['validation_family_tokens'].values()))
+    if args.fixed_validation is not None and manifest.get('legacy_prior_lineage_incomplete'):
+        result['warning'] = ('Legacy reference lacks complete family aliases; exact validation and known text overlaps are checked, '
+                             'but rebuild original reference lineage to identify every renamed family.')
     if tokenization is not None:
         result['tokenization'] = {k: tokenization[k] for k in ('model', 'revision', 'splits')}
     print(json.dumps(result, ensure_ascii=False))

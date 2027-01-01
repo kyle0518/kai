@@ -166,7 +166,8 @@ def upload(checkpoint, repo, path_in_repo):
                 raise RuntimeError(f'Hub checkpoint metadata checksum mismatch: {path}')
     return {'repo': repo, 'path': path_in_repo, 'revision': revision,
             'bytes': expected[path_in_repo][0], 'manifest': paths[gen.MANIFEST],
-            'files': manifest['files']}
+            'files': manifest['files'],
+            **({'cpt_lineage': manifest['cpt_lineage']} if 'cpt_lineage' in manifest else {})}
 
 
 def remote_path(stage):

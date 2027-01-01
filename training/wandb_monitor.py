@@ -62,7 +62,7 @@ def add_options(parser):
                         help='pause tracking for this invocation without discarding a checkpoint run ID')
 
 
-def _target(args, saved):
+def _target(args, saved, cpt_history=None):
     # Stored coordinates are authoritative; inherited runs do not follow a different shell default.
     explicit = (getattr(args, 'wandb_project', None), getattr(args, 'wandb_entity', None))
     if saved is not None:
@@ -79,11 +79,12 @@ def _target(args, saved):
         name = 'WANDB_' + key.upper()
         return os.environ.get(name) or None
 
-    project = explicit[0] or env('project')
+    parent = (cpt_history[-1].get('wandb') or {}) if cpt_history else {}
+    project = explicit[0] or env('project') or parent.get('project')
     if explicit[1] and not project:
         raise ValueError('--wandb-entity requires a W&B project')
     # An ambient team setting alone is not a request to start monitoring.
-    entity = (explicit[1] or env('entity')) if project else None
+    entity = (explicit[1] or env('entity') or (parent.get('entity') if parent.get('project') == project else None)) if project else None
     if any(value is not None and not re.fullmatch(r'[A-Za-z0-9_.-]+', value) for value in (project, entity)):
         raise ValueError('W&B project and entity must be a name, not a URL or entity/project pair')
     return project, entity, uuid4().hex if project else None
@@ -147,9 +148,9 @@ class Monitor:
                 _warn(exc)
 
 
-def start(args, out, stage, saved, stack):
+def start(args, out, stage, saved, stack, *, cpt_history=None, dataset=None):
     """Return a metadata-only monitor if disabled or unavailable; never create a replacement on resume."""
-    project, entity, run_id = _target(args, saved)
+    project, entity, run_id = _target(args, saved, cpt_history)
     monitor = Monitor(identity=saved, stage=stage)
     if not project or getattr(args, 'no_wandb', False):
         return monitor
@@ -165,9 +166,13 @@ def start(args, out, stage, saved, stack):
                        x_disable_meta=True, x_disable_stats=True, x_save_requirements=False,
                        init_timeout=15, finish_timeout=15)
         settings = wandb.Settings(**options) if hasattr(wandb, 'Settings') else options
+        continuation = {}
+        if cpt_history and not saved:
+            continuation = dict(group='cpt-' + cpt_history[0]['checkpoint_sha256'][:12],
+                                name=f'cpt-data-{len(cpt_history) + 1}-{run_id[:8]}')
         run = wandb.init(project=project, entity=entity, id=run_id,
                          resume='must' if saved else 'never', mode='online',
-                         dir=str(out), job_type=stage, save_code=False, settings=settings)
+                         dir=str(out), job_type=stage, save_code=False, settings=settings, **continuation)
         monitor.run = run
         actual = dict(project=run.project, entity=run.entity, id=run.id)
         if (actual['project'] != project or not actual['entity']
@@ -175,6 +180,16 @@ def start(args, out, stage, saved, stack):
             raise RuntimeError('W&B returned a different run identity')
         monitor.identity = actual
         _define_curves(run, stage)
+        if cpt_history:
+            old = cpt_history[-1]
+            context = dict(cpt_dataset_number=len(cpt_history) + 1, cpt_dataset_sha256=dataset,
+                           cpt_parent_checkpoint_sha256=old['checkpoint_sha256'],
+                           cpt_root_checkpoint_sha256=cpt_history[0]['checkpoint_sha256'])
+            # Only identify a prior W&B run inside the same project/team.
+            prior = old.get('wandb') or {}
+            if (prior.get('project'), prior.get('entity')) == (actual['project'], actual['entity']):
+                context['cpt_parent_wandb_run_id'] = prior['id']
+            monitor.mark(**context)
         # The SDK's .step is a synchronous RPC; read starting_step once instead.
         monitor.next_step = run.starting_step
         stack.callback(monitor.finish)

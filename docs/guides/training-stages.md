@@ -21,6 +21,22 @@ D="$PWD/work"
 
 `clean` removes non-prose such as page numbers. Spot-check the rejection reasons. If you already have JSONL with `doc_id` and `text` on each line, skip cleaning. Assign chapters from the same book the same `family_id` so they cannot leak into validation. On GPU Linux, CPT defaults to 2,048-token windows; the example trains one full pass. Long documents are split into successive windows, and context does not carry across windows. See [training options](../reference/cli-reference.md#train) for sequence length, batch size, learning rate and GPU settings.
 
+### Continue CPT with another dataset
+
+Finish the current run first. `--resume` restores the optimizer, schedule, cursor, and W&B run for **the same prepared data**; changing its dataset is rejected. To continue on new data B, `--init-full` uses the completed A weights and pinned model, but starts B at step zero with a fresh optimizer, learning-rate schedule, and data cursor. The complete saved architecture, including LastKV, MTP and the trained PLE index, is inherited; incompatible feature changes are refused. Select the new stage's optimizer/runtime flags as usual.
+
+```bash
+./kai prepare cpt --input books-B.jsonl --fixed-validation data/cpt-A --output data/cpt-B
+./kai train cpt --data data/cpt-B --init-full runs/cpt-A --output runs/cpt-B --optimizer mix --epochs 1
+# If B is interrupted, resume its checkpoint with unchanged B data and original model/runtime switches.
+./kai train cpt --data data/cpt-B --resume runs/cpt-B/checkpoint.pt --output runs/cpt-B-resumed --optimizer mix --epochs 1
+# After B completes, repeat with C and the completed B directory.
+```
+
+`--fixed-validation` copies only the earlier validation file byte-for-byte, excludes matching training families, and does not copy A's training corpus. Legacy splits without family aliases cannot guarantee every renamed family is identified; rebuild that reference from its original inputs when that guarantee is needed. Keep the same validation window cap, context length and seed to compare losses directly.
+
+W&B creates a distinct B/C run in the same configured project, with a parent run ID and a shared CPT lineage group; resuming B keeps its existing run ID. Set `--no-wandb` to disable. For Hugging Face, use `--hf-repo OWNER/PRIVATE_REPO` or the existing environment setting. The new CPT dataset updates `latest` in that private repo; the checkpoint records its data fingerprint, lineage, and any verified parent Hub revision. Restore an earlier completed stage with `./kai restore-run --repo OWNER/PRIVATE_REPO --stage cpt --revision COMMIT --output runs/parent`, then use that folder with `--init-full`. Retain the immutable revision from each `backup.json`.
+
 <a id="sft"></a>
 ## 02 · Supervised fine-tuning (SFT): demonstrate good replies
 

@@ -21,6 +21,22 @@ D="$PWD/work"
 
 `clean` 去除頁碼等非正文段落，請抽查丟棄原因。已有 JSONL 可跳過清洗：每行含 `doc_id`、`text`；同一本書分章時都給相同的 `family_id`，避免混進驗證集。GPU Linux 的 CPT 每段預設 2,048 tokens，指令會完整訓練一輪。長文分成接續的視窗，訓練不跨視窗保留上下文。若要調整序列長度、批次、學習率或多卡配置，見[常用參數](../reference/cli-reference.zh-TW.md#train)。
 
+### CPT 分批資料接續訓練
+
+同一批 A 中斷，用 `--resume` 接回原權重、optimizer、學習率進度、資料游標與 W&B run，必須保留原資料與訓練設定。A 完成後要訓練新收集的 B，使用 `--init-full`：接手 A 完整權重、原底模版本、LastKV、MTP 和已訓練的 PLE 索引，B 的 optimizer、學習率排程和資料游標重設，步數由 0 開始。不可意外改變模型構造；新階段的 optimizer 與執行參數自行指定。
+
+```bash
+./kai prepare cpt --input books-B.jsonl --fixed-validation data/cpt-A --output data/cpt-B
+./kai train cpt --data data/cpt-B --init-full runs/cpt-A --output runs/cpt-B --optimizer mix --epochs 1
+# B 中斷時，保留 B 的原資料與模型／執行參數續跑。
+./kai train cpt --data data/cpt-B --resume runs/cpt-B/checkpoint.pt --output runs/cpt-B-resumed --optimizer mix --epochs 1
+# B 完成後，換 C 資料及完成的 B 目錄，重複相同步驟。
+```
+
+`--fixed-validation` 會直接複製前一批的驗證檔案（逐位元相同），排除與其相關的訓練家族，不複製 A 的訓練語料。舊版切分若缺少家族別名，不能保證辨識所有改名家族；若需要此保證，請用原始輸入重建參考切分。要直接比較驗證 loss，另保持相同的 validation window 上限、context 長度和 seed。
+
+W&B 的 B／C 使用各自 run ID，保留下游家族的共享 group 與父 run ID；B 中斷後 resume 則回到原 B run。`--no-wandb` 可關閉。Hugging Face 備份仍用 `--hf-repo OWNER/PRIVATE_REPO` 或環境設定，同一私人 repo 的 CPT `latest` 更新為新資料的訓練存檔；checkpoint 記錄資料 fingerprint、前階段 lineage 與已驗證的父 Hub revision。請保存各階段 `backup.json` 中的 commit；較早完成版本可用 `./kai restore-run --repo OWNER/PRIVATE_REPO --stage cpt --revision COMMIT --output runs/parent` 還原，再用 `--init-full` 接續。
+
 <a id="sft"></a>
 ## 02 · SFT：用示範教模型怎麼回答
 

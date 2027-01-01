@@ -449,7 +449,17 @@ def inspect(folder, stage, model, revision, tokenizer, snapshots):
     if (progress < 0 or (recovery and not finalized) or (progress == 0 and not finalized)
             or summary['checkpoint_sha256'] != prepare_sft.file_hash(folder / 'checkpoint.pt')):
         raise ValueError('Previous full run is incomplete or its checkpoint changed')
+    continuation = {}
+    if stage == 'cpt':
+        import torch
+        from .hub_generation import completed_metadata
+
+        state = torch.load(folder / 'checkpoint.pt', map_location='cpu', weights_only=True, mmap=True)
+        completed_metadata(state, run, summary, summary['checkpoint_sha256'])
+        continuation['cpt_history'] = lineage.cpt_parent_record(folder, state, summary)
+        del state
     return dict(stage=sig['stage'], architecture=arch, loop_init=sig['loop_init'],
+                **continuation,
                 **({'mtp': sig['mtp']} if 'mtp' in sig else {}),
                 **({'ple': sig['ple']} if 'ple' in sig else {}),
                 data_lineage=sig.get('data_lineage'),
@@ -640,6 +650,13 @@ def resolve(args, tokenizer, snapshots):
     if args.stage != 'sft':
         if prior != target:
             raise ValueError('Architecture mismatch with the previous full run')
+        if args.stage == 'cpt':
+            from kai_model import mtp_config
+            if bool(parent.get('ple')) != bool(getattr(args, 'ple', False)):
+                raise ValueError('CPT continuation requires the identical trained PLE index')
+            mtp = mtp_config.from_args(args) if getattr(args, 'mtp', False) else None
+            if mtp != parent.get('mtp'):
+                raise ValueError('CPT continuation requires the identical trained MTP settings')
         return parent
 
     if prior['architecture'] != target['architecture']:

@@ -1659,6 +1659,20 @@ def before_mix_adaptation_rates(current):
         **sources, **{name: pair[0] for name, pair in MIX_ADAPTATION_RATES.items()}})
 
 
+# Completed CPT-to-CPT initialization changes only fresh-run lineage. Existing
+# resume restores the same parameters, optimizer, cursor and data signature.
+CPT_CONTINUATION_SOURCES = {
+    'train.py': ('e4f5e2e35bdb0258372100876576ea7913852737fddc163cd04fc50fc7baf51c',
+        '9f0c40e4adfa5c081a8450397469ca82dd543694635e255e049893f385662fc7'),
+    'full.py': ('625f8e3904b91a1f5919de5bb12759d3583095474ccbd73f95fb6451897c8521',
+        '911dd326deebdcb292e6a75ed3260c6b799de84bd16efebcdc8bf435c2a221b9'),
+    'engine/options.py': ('c2a542ae6f9e5913bf67083ee50512864d45a5521532be7693cb0c02039429de',
+        'c83026e51fbd8b4eb163caacc89e3e3b1686d32094744d384b889e6e0966ab6a'),
+    'lineage.py': ('da334ef37c3e82e40df74e738f497e698c53ada65ca0be2c0cfe97ae0dd8b0f8',
+        '59a1e8a49c7bd6c1079c32b57f3ab1bd3ef29fd43e05d25899fe58f6249fa0e5'),
+}
+
+
 def pre_cpt_tokens_match(previous, current):
     """Match resume signatures without accepting a missing execution pin."""
     if not isinstance(current, dict) or not _plan_storage_pin_matches(current):
@@ -1672,6 +1686,10 @@ def _pre_cpt_tokens_match(previous, current):
     if not isinstance(previous, dict):
         return False
     sources, old = current.get('source_sha256', {}), previous.get('source_sha256', {})
+    if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
+           for name, pair in CPT_CONTINUATION_SOURCES.items()):
+        prior = _before_source_change(current, CPT_CONTINUATION_SOURCES, anchor='train.py')
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
            for name, pair in MODEL_RUNTIME_FIXES.items()):
         prior = before_model_runtime_fixes(current)
