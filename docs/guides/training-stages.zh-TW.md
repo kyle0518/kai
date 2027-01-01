@@ -19,7 +19,7 @@ D="$PWD/work"
   --epochs 1
 ```
 
-`clean` 去除頁碼等非正文段落，請抽查丟棄原因。已有 JSONL 可跳過清洗：每行含 `doc_id`、`text`；同一本書分章時都給相同的 `family_id`，避免混進驗證集。GPU Linux 的 CPT 每段預設 2,048 tokens，指令會完整訓練一輪。長文分成接續的視窗，訓練不跨視窗保留上下文。若要調整序列長度、批次、學習率或多卡配置，見[常用參數](../reference/cli-reference.zh-TW.md#train)。
+`clean` 去除頁碼等非正文段落，請抽查丟棄原因。已有 JSONL 可跳過清洗：每行含 `doc_id`、`text`；同一本書分章時都給相同的 `family_id`，避免混進驗證集。GPU Linux 的 CPT 每段預設 4,096 tokens，指令會完整訓練一輪。長文分成接續的視窗，訓練不跨視窗保留上下文。若要調整序列長度、批次、學習率或多卡配置，見[常用參數](../reference/cli-reference.zh-TW.md#train)。
 
 ### CPT 分批資料接續訓練
 
@@ -40,7 +40,7 @@ W&B 的 B／C 沿用直接父 checkpoint 的 run ID，圖表累計 optimizer ste
 <a id="sft"></a>
 ## 02 · SFT：用示範教模型怎麼回答
 
-**資料**：每行一段審閱過的對話。預設上限 2,048 tokens 包含對話歷史、聊天格式和最後一個助理回答。程式只對最後的回答計算 loss；超限會報錯，不會自動截掉前文。
+**資料**：每行一段審閱過的對話。預設上限 4,096 tokens 包含對話歷史、聊天格式和最後一個助理回答。程式只對最後的回答計算 loss；超限會報錯，不會自動截掉前文。
 ```json
 {"family_id":"meeting","messages":[{"role":"user","content":"會議改到四點了，請幫我重述。"},{"role":"assistant","content":"會議改到下午四點。"}]}
 ```
@@ -49,7 +49,7 @@ W&B 的 B／C 沿用直接父 checkpoint 的 run ID，圖表累計 optimizer ste
 D="$PWD/work"
 ./kai prepare sft --input "$D/private/dialogues.jsonl" --reviewed --output "$D/data/sft"
 ./kai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft" \
-  --max-length 2048 --epochs 1
+  --max-length 4096 --epochs 1
 ```
 
 **學習率**：第一輪可直接用預設。全量 Adafactor 的相對步長上限是 `2e-4`；改用 AdamW 或 Muon 時自動是 `1e-5`。見[各階段預設與公開配方對照](../reference/optimizers.zh-TW.md#learning-rate)。
@@ -60,7 +60,7 @@ D="$PWD/work"
 
 ```bash
 ./kai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft-resumed" \
-  --resume "$D/runs/sft/checkpoint.pt" --max-length 2048 --epochs 2
+  --resume "$D/runs/sft/checkpoint.pt" --max-length 4096 --epochs 2
 ```
 
 保留 `run.json`、`summary.json`、`metrics.jsonl` 和 `checkpoint.pt`。訓練預設使用 `--eval-every auto`：量測初始驗證與前三次成功更新，以 `median` 聚合更新時間（或改用 `--calibration-method ema`，固定 alpha `0.5`），再選出 `ceil(validation_seconds / (update_seconds * 0.05))`，最小為 1、fallback 為 50。第一次週期性驗證完成後會重新校準一次。間隔從本次輸出的成功更新開始計算；可用 `--eval-every N` 手動指定，或用 `--eval-every 0` 關閉週期性驗證。開始與結束仍會驗證。校準輸入、算出的間隔，以及驗證／checkpoint 時間、額外開銷與延後情況都會記錄在 metrics 與摘要中。
@@ -84,11 +84,11 @@ D="$PWD/work"
 <a id="qat"></a>
 ## 04 · QAT：補回 4-bit 量化損失
 
-沿用已審核的 SFT 對話切分與相同的 2,048-token 上限。下例接 SFT；要接 RL 就換成它的完整 run 目錄：
+沿用已審核的 SFT 對話切分與相同的 4,096-token 上限。下例接 SFT；要接 RL 就換成它的完整 run 目錄：
 
 ```bash
 ./kai train qat --data "$D/data/sft" --init-full "$D/runs/sft" --output "$D/runs/qat" \
-  --max-length 2048 --epochs 1
+  --max-length 4096 --epochs 1
 ```
 
 ## 05 · 評估訓練成果

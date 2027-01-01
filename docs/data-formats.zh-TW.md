@@ -55,7 +55,7 @@ KAI 會遞迴掃描子資料夾，並跳過 `.git`、`.hg`、`.svn`、`.venv`、
 
 ### SFT：對話
 
-本機 SFT 和 QAT 預設上限為 2,048 tokens，計入格式化後的整段對話，包括歷史訊息和最後回覆。超限資料會退回，不會默默截斷。
+本機 SFT 和 QAT 預設上限為 4,096 tokens，計入格式化後的整段對話，包括歷史訊息和最後回覆。超限資料會退回，不會默默截斷。
 
 ```json
 {"family_id":"meeting","messages":[{"role":"user","content":"會議改到四點，請重述。"},{"role":"assistant","content":"會議改到下午四點。"}]}

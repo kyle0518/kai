@@ -31,7 +31,7 @@ def test_cpt_verify_defaults_are_isolated_from_plan_and_targeted_checks(monkeypa
         verify.main(flags)
     full, plain, partial, gdn, sft, override = captured
     assert full.kai and full.sweep and full.optimizer == 'mix' and full.repeats == 3
-    assert full.max_length == 1024 and full.lastkv_chunk_size == 256 and full.mtp and full.ple
+    assert full.max_length == 4096 and full.lastkv_chunk_size == 256 and full.mtp and full.ple
     # Explicit Dense/custom CPT still use the documented broad execution
     # sweep; only the automatic model preset is disabled. Targeted GDN and
     # plain SFT are not broad CPT sweeps.

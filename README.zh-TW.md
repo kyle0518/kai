@@ -1,6 +1,6 @@
 # KAI
 
-**用你自己的資料，把語言模型調成台灣繁體中文。**
+**使用自有資料訓練及調整語言模型。**
 
 [English](README.md) · **繁體中文** · [文件索引](docs/README.md) · [KAI 架構](#kai-架構) · [安裝與共通設定](#安裝與共通設定) · [CPT](#cpt) · [SFT](#sft) · [對話](#chat) · [RL](#rl) · [模型開關](#model-switches) · [詳細指南](#詳細指南)
 
@@ -8,7 +8,7 @@ KAI 是開源的語言模型訓練工具，以 Qwen3.5 Dense 系列指令模型�
 
 | 階段 | 適合解決的問題 | 輸入資料 | 是否需要前置階段 |
 | --- | --- | --- | --- |
-| [CPT](#cpt) | 讓模型熟悉台灣繁中正文、術語與書面語感 | 文章、書籍等連續文本 | 否 |
+| [CPT](#cpt) | 使用連續文本進行持續預訓練 | 文章、書籍等連續文本 | 否 |
 | [SFT](#sft) | 教模型如何對話、遵循指令、維持人設與格式 | 審核過的對話 | 否；可接在 CPT 之後 |
 | [RL](#rl) | 用可驗證答案進一步改善正確率 | 有精確答案的任務 | 需要完成的 SFT run |
 
@@ -92,6 +92,20 @@ command -v nvcc && nvcc --version
 ```
 
 若 PyTorch 是 CUDA 13.0 版，需要 CUDA 13 工具組；必要時將 `CUDA_HOME` 指向實際安裝的工具組目錄。若沒有編譯工具，可以改用相容的預編譯 wheel。
+
+若 PyTorch 使用 CUDA 13.0，但機器沒有 `nvcc`，Ubuntu 22.04 x86_64 可從 NVIDIA 官方套件庫安裝 Toolkit（已有 NVIDIA 套件庫可略過前兩行）：
+
+```bash
+wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+sudo dpkg -i cuda-keyring_1.1-1_all.deb
+sudo apt-get update
+sudo apt-get install cuda-toolkit-13-0 build-essential
+export CUDA_HOME=/usr/local/cuda-13.0
+export PATH="$CUDA_HOME/bin:$PATH"
+nvcc --version
+```
+
+這只安裝 Toolkit 和編譯工具，不更換 NVIDIA driver。如果主機或容器沒有管理權限，請使用相容的預編譯 wheel 或請管理員安裝；其他 Linux 發行版參考 [NVIDIA CUDA 13.0 安裝指南](https://docs.nvidia.com/cuda/archive/13.0.3/cuda-installation-guide-linux/index.html)。
 
 用剛建立的 Python 執行編譯，不要使用系統或 Notebook 的 Python：
 
@@ -189,7 +203,7 @@ mkdir -p "$WORK_DIR/data/raw" "$WORK_DIR/private" "$WORK_DIR/runs"
 | `--data DIR` | 指定 `prepare` 產生的資料目錄 |
 | `--output DIR` | 指定訓練輸出目錄；既有目錄會建立新的 `run-NNNN/` 子目錄 |
 | `--model MODEL` | 指定底模或本機權重 |
-| `--max-length N` | CPT 視窗或 SFT 對話的 token 上限 |
+| `--max-length N` | CPT 視窗或 SFT 對話的 token 上限（CPU／CUDA 預設 4096） |
 | `--validation-windows N` | 最多驗證列數；依監督長度分層並可重現選樣（預設 128） |
 | `--validation-config PATH` | 用 YAML 啟用[多層級、多資料集驗證](docs/reference/validation.zh-TW.md) |
 | `--batch-size N` | 每張 GPU 一次處理的樣本數 |
@@ -208,19 +222,13 @@ mkdir -p "$WORK_DIR/data/raw" "$WORK_DIR/private" "$WORK_DIR/runs"
 
 <a id="cpt"></a>
 
-## 1. CPT：正文續訓（Continued Pretraining）
+## 1. CPT：持續預訓練（Continued Pretraining）
 
-**用途：**讓模型接觸大量台灣繁體中文正文，學習語言分布、術語、書面表達與領域知識。CPT 不使用聊天模板，也不是對話微調。
-
-**何時需要：**
-
-- 模型對台灣繁中語感不熟。
-- 你有大量授權文章、書籍或領域文件。
-- SFT 資料量少，但模型缺少背景語料。
-
-如果目標只是改善對話行為，通常可以先直接做 SFT，不必先做 CPT。
+CPT 使用未經對話或指令格式整理的連續文本進行持續預訓練，不套用聊天模板。SFT 則使用指令或對話資料；若只需要調整模型的回答行為，可以直接做 SFT。
 
 ### 1.1 準備正文資料
+
+現有 `clean` 與 `prepare cpt` 的資料篩選為繁中語料設計：`clean --min-han-ratio` 預設 0.3，但仍要求每段有漢字；`prepare cpt` 每篇至少 12 個漢字，且兩者皆會篩掉指定簡化字。純英文等語料目前不能直接使用這套預處理。
 
 每個 UTF-8 TXT 放一本書或一篇文章，存入 `$WORK_DIR/data/raw`，檔名唯一，至少準備兩個獨立來源家族。清理指令明確指定這個原始目錄，將清理後的語料與 manifest 寫到目錄外。已有 JSONL 時，每行提供不重複的 `doc_id` 與 `text`；同一本書的章節要共用 `family_id`。
 
@@ -240,7 +248,7 @@ mkdir -p "$WORK_DIR/data/raw" "$WORK_DIR/private" "$WORK_DIR/runs"
 
 單冊和合集混在同一個資料夾時，可用 `clean --containment-mode auto` 排除高度重複的版本，保留原始 TXT。擴充語料時，用 `prepare cpt --keep-validation` 指定舊切分目錄。搭配 `--tokenizer`、`--validation-families` 和 `--validation-tokens` 可按實際正文 token 數平衡驗證家族。詳見[自動去重與驗證集擴充](docs/data-formats.zh-TW.md#自動去重與驗證集擴充)。
 
-CPT 預設每段 2,048 tokens；長文會切成接續視窗，不跨視窗保留上下文。
+CPT 在 CPU／CUDA 上預設每段 4,096 tokens；長文在訓練時切成接續視窗，不跨視窗保留上下文。既有 prepare 資料可直接沿用。舊 checkpoint 續訓保留原窗口大小（例如 2,048），不會自動改為 4,096。
 
 ### 1.2 預檢
 
@@ -408,7 +416,7 @@ Provider 暴露的 reasoning 文字／摘要與 reasoning token 數會另存到 
 ./kai train sft --data "$WORK_DIR/data/sft" \
   --init-full "$WORK_DIR/runs/cpt" \
   --output "$WORK_DIR/runs/sft-from-cpt" \
-  --max-length 2048 --epochs 1
+  --epochs 1
 ```
 
 ### 2.6 續跑與評估

@@ -1,7 +1,9 @@
 """Deterministic policy for the dimensions that KAI can choose before training."""
 from dataclasses import dataclass
 
-CONTEXT_TARGET = 2048
+from ..sequence_length import DEFAULT_LOCAL_MAX_LENGTH
+
+CONTEXT_TARGET = DEFAULT_LOCAL_MAX_LENGTH
 OPTIMIZERS = ('auto', 'adafactor', 'adamw', 'muon', 'lion', 'mix')
 OPTIMIZER_LABELS = {'adafactor': 'Adafactor', 'adamw': 'AdamW', 'muon': 'Muon', 'lion': 'Lion', 'mix': 'Mix'}
 OPTIMIZER_REASONS = {

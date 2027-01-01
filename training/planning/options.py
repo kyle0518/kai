@@ -58,7 +58,7 @@ def parser_for_plan():
     parser.add_argument('--compare-streamed', action=argparse.BooleanOptionalAction, default=None,
                         help='time single-pass PyTorch CE when it changes the memory tradeoff (auto for CPT)')
     parser.add_argument('--max-length', type=int, metavar='N',
-                        help='fixed context length; omit to try 2048 and shorter windows as needed')
+                        help=f'fixed context length; omit to try {plan_choices.CONTEXT_TARGET} and shorter windows as needed')
     parser.add_argument('--batch-size', type=int, metavar='N',
                         help='fix examples per device. Throughput tunes legal microbatch sizes when omitted')
     add_token_batching_options(parser)

@@ -28,7 +28,10 @@ def test_reviewed_transition_is_pinned_and_does_not_rewrite_architecture():
                               compat.PLAN_PREFETCH_DEFAULTS, compat.INDEPENDENT_OFFLOAD,
                               compat.SHARED_CE, compat.LASTKV_COMPILE_SEAM,
                               compat.LIGER_OPS_COVERAGE, compat.PACKING_RUNTIME, compat.HYBRID_CE,
-                              compat.PACKED_PROJECTION_BATCH, compat.CHECKPOINT_STORAGE):
+                              compat.PACKED_PROJECTION_BATCH, compat.CHECKPOINT_STORAGE,
+                              compat.MODEL_RUNTIME_FIXES, compat.CPT_CONTINUATION_SOURCES,
+                              compat.LR_TELEMETRY, compat.CPT_WANDB_CONTINUOUS, compat.CHECKPOINT_TIMER,
+                              compat.CONTEXT_DEFAULT):
             if name in reviewed_pair:
                 reviewed, after = reviewed_pair[name]
                 assert reviewed == live

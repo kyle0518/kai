@@ -1725,6 +1725,33 @@ def before_checkpoint_timer(current):
     return _before_source_change(current, CHECKPOINT_TIMER)
 
 
+# Fresh context defaults changed from 2048 to 4096. Existing resumes
+# restore the recorded window (or legacy SFT/QAT run metadata), while
+# all actual data/cursor/optimizer and model checks remain unchanged.
+CONTEXT_DEFAULT = {
+    'engine/options.py': ('c83026e51fbd8b4eb163caacc89e3e3b1686d32094744d384b889e6e0966ab6a',
+                          '7d729acb7a0200228d7ad1b6eb9de09772c5dc8fe93fffc6474079033b0507b2'),
+    'engine/signature.py': ('eed90946e0765eba076552bb80e30f4afdaeee66b0bcff33600fc35a43f6ec09',
+                            '065821376033a13d3c1faf37d2484513177761facde00faf813b4be9e140adcb'),
+    'engine/checkpoints.py': ('7d93aea4918143ec0300c4e9b52efbc78626d4b7a3284659e476dd0eb536f5c2',
+                              '47be0fdcd4c43afff974a3fc2cc716fb4698891e56aa679d29b26d19d8b8fb96'),
+}
+
+
+def before_context_default(current, previous):
+    sources = current.get('source_sha256', {})
+    older = previous.get('source_sha256', {})
+    if (not CONTEXT_DEFAULT.keys() <= sources.keys()
+            or not any(older.get(name) != pair[1] for name, pair in CONTEXT_DEFAULT.items())):
+        return None
+    prior = _before_source_change(current, CONTEXT_DEFAULT, anchor='engine/options.py')
+    # Old non-CPT full training signatures have no configured window field,
+    # but their effective data/supervision fingerprints must still match.
+    if prior is not None and current.get('stage') in ('sft', 'qat') and 'max_length' not in previous:
+        prior.pop('max_length', None)
+    return prior
+
+
 def pre_cpt_tokens_match(previous, current):
     """Match resume signatures without accepting a missing execution pin."""
     if not isinstance(current, dict) or not _plan_storage_pin_matches(current):
@@ -1738,6 +1765,10 @@ def _pre_cpt_tokens_match(previous, current):
     if not isinstance(previous, dict):
         return False
     sources, old = current.get('source_sha256', {}), previous.get('source_sha256', {})
+    if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
+           for name, pair in CONTEXT_DEFAULT.items()):
+        prior = before_context_default(current, previous)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
            for name, pair in CHECKPOINT_TIMER.items()):
         prior = before_checkpoint_timer(current)

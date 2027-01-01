@@ -1,6 +1,6 @@
 # KAI
 
-**Adapt a language model to Taiwanese Traditional Chinese with your own data.**
+**Train and adapt a language model with your own data.**
 
 **English** · [繁體中文](README.zh-TW.md) · [Documentation](docs/README.md) · [Architecture](#kai-architecture) · [Setup and shared options](#setup-and-shared-options) · [CPT](#cpt) · [SFT](#sft) · [Chat](#chat) · [RL](#rl) · [Model switches](#model-switches) · [Guides](#guides)
 
@@ -8,7 +8,7 @@ KAI is an open-source training toolkit for adapting the text backbone of the Qwe
 
 | Stage | Best for | Input data | Prerequisite |
 | --- | --- | --- | --- |
-| [CPT](#cpt) | Teach the model Taiwanese Traditional Chinese prose, terminology, and written style | Articles, books, and other continuous text | None |
+| [CPT](#cpt) | Continue pretraining on continuous text | Articles, books, and other continuous text | None |
 | [SFT](#sft) | Teach dialogue, instruction following, persona, and response format | Reviewed conversations | None; may follow CPT |
 | [RL](#rl) | Improve correctness with verifiable answers | Tasks with exact answers | A completed SFT run |
 
@@ -93,6 +93,20 @@ command -v nvcc && nvcc --version
 ```
 
 For CUDA 13.0 PyTorch, you need a CUDA 13 toolkit; point `CUDA_HOME` to the actual installed toolkit if necessary. Use a compatible prebuilt wheel instead if you do not have a compiler.
+
+If PyTorch uses CUDA 13.0 but `nvcc` is missing, install the Toolkit from NVIDIA on Ubuntu 22.04 x86_64 (skip the first two lines if the NVIDIA repository is already configured):
+
+```bash
+wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+sudo dpkg -i cuda-keyring_1.1-1_all.deb
+sudo apt-get update
+sudo apt-get install cuda-toolkit-13-0 build-essential
+export CUDA_HOME=/usr/local/cuda-13.0
+export PATH="$CUDA_HOME/bin:$PATH"
+nvcc --version
+```
+
+This installs the Toolkit and compiler tools without replacing the NVIDIA driver. If you lack admin access, use a compatible prebuilt wheel or ask your administrator to install the Toolkit. For other distributions, see the [NVIDIA CUDA 13.0 installation guide](https://docs.nvidia.com/cuda/archive/13.0.3/cuda-installation-guide-linux/index.html).
 
 Build with the prepared interpreter, not the system or notebook Python:
 
@@ -190,7 +204,7 @@ Shared options:
 | `--data DIR` | Use the directory created by `prepare` |
 | `--output DIR` | Set the run directory; an existing directory gets a new `run-NNNN/` child |
 | `--model MODEL` | Select the base model or local weights |
-| `--max-length N` | Token limit for each CPT window or SFT conversation |
+| `--max-length N` | Token limit for each CPT window or SFT conversation (CPU/CUDA default: 4096) |
 | `--validation-windows N` | Maximum deterministic, length-stratified validation rows (default: 128) |
 | `--validation-config PATH` | Opt into [multi-level, multi-dataset validation](docs/reference/validation.md) from YAML |
 | `--batch-size N` | Examples processed at once per GPU |
@@ -209,19 +223,13 @@ See the [command reference](docs/reference/cli-reference.md) for defaults and al
 
 <a id="cpt"></a>
 
-## 1. CPT: continued pretraining on Traditional Chinese text
+## 1. CPT: continued pretraining
 
-**Purpose:** expose the model to large amounts of Taiwanese Traditional Chinese prose so it can learn language distribution, terminology, written style, and domain knowledge. CPT does not use a chat template and is not dialogue fine-tuning.
-
-**Use CPT when:**
-
-- The model is not familiar enough with Taiwanese Traditional Chinese.
-- You have a large authorized collection of articles, books, or domain documents.
-- SFT data is limited but the model lacks background language data.
-
-If the goal is only to improve dialogue behavior, start with direct SFT instead.
+CPT continues pretraining on continuous text that has not been formatted as instructions or dialogue. It does not apply a chat template. SFT instead uses instruction or dialogue data and can be run directly if you only need to adjust model responses.
 
 ### 1.1 Prepare the text data
+
+The current `clean` and `prepare cpt` filters are designed for Traditional Chinese corpora: `clean --min-han-ratio` defaults to 0.3 and still requires Han characters in each paragraph; `prepare cpt` requires at least 12 Han characters per document, and both reject selected simplified characters. Pure English and other non-Han corpora cannot currently use this preparation pipeline directly.
 
 Put one UTF-8 TXT file per book or article in `$WORK_DIR/data/raw`, with unique filenames and at least two independent source families. The cleaning command reads that explicit folder and writes the cleaned corpus and manifest outside it. Existing JSONL can instead provide a unique `doc_id` and `text` on each line. Chapters from the same book must share a `family_id`.
 
@@ -241,7 +249,7 @@ Put one UTF-8 TXT file per book or article in `$WORK_DIR/data/raw`, with unique 
 
 For books mixed with anthologies, `clean --containment-mode auto` excludes high-confidence duplicates while preserving raw TXT files. When expanding a corpus, pass the earlier split directory to `prepare cpt --keep-validation`. Combine `--tokenizer`, `--validation-families` and `--validation-tokens` to balance validation families by actual body token count. See [automatic deduplication and validation expansion](docs/data-formats.md#automatic-deduplication-and-validation-expansion).
 
-CPT defaults to 2,048-token windows. Long documents are split into consecutive windows, and context does not carry across windows.
+CPT defaults to 4,096-token windows on CPU/CUDA. Long documents are split into consecutive windows during training, and context does not carry across windows. Existing prepared data can be reused. Resuming a checkpoint retains its original window size (for example 2,048), rather than changing it to 4,096.
 
 ### 1.2 Preflight
 
@@ -409,7 +417,7 @@ Copy and run Plan's complete **Recommended usage** command, including any device
 ./kai train sft --data "$WORK_DIR/data/sft" \
   --init-full "$WORK_DIR/runs/cpt" \
   --output "$WORK_DIR/runs/sft-from-cpt" \
-  --max-length 2048 --epochs 1
+  --epochs 1
 ```
 
 ### 2.6 Resume and evaluate

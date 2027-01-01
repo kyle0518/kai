@@ -251,12 +251,17 @@ def resume_signature_matches(previous, current, completed):
     The original best may predate a WSD extension or a reviewed source-only
     change. Compare it at its own completed step, not the latest update's step.
     """
-    from ..data_cache_compat import pre_cpt_tokens_match
+    from ..data_cache_compat import before_context_default, pre_cpt_tokens_match
     from ..mp_pipeline import serial_resume
 
     if not isinstance(previous, dict) or not isinstance(current, dict):
         return False
-    normalized = wsd.compatible_signature(previous, current, completed) or previous
+    normalized = wsd.compatible_signature(previous, current, completed)
+    if normalized is None:
+        prior = before_context_default(current, previous)
+        if prior is not None:
+            normalized = wsd.compatible_signature(previous, prior, completed)
+    normalized = normalized or previous
     return (data_cache.resume_matches(normalized, current)
             or pre_cpt_tokens_match(normalized, current)
             or serial_resume(normalized, current, data_cache.resume_matches))

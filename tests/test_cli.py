@@ -411,7 +411,7 @@ class EntryTests(unittest.TestCase):
         result = self.command('plan', '--help')
         help_text = ' '.join(result.stdout.split())
         for value in ('default: cpt', 'omit for the original Dense backbone', 'default: auto',
-                      'auto uses throughput', 'try 2048', 'default: 1',
+                      'auto uses throughput', 'try 4096', 'default: 1',
                       'data/<stage>', 'runs/<stage>-01', '--json'):
             self.assertIn(value, help_text)
 
@@ -877,7 +877,7 @@ class EntryTests(unittest.TestCase):
                       '黃昏將至，石堤旁的孩童把手中的紙船放入水裡。']),
         ]
         for title, paragraphs in stories:
-            (raw / f'{title}.txt').write_text('\n'.join(line * 20 for line in paragraphs),
+            (raw / f'{title}.txt').write_text('\n'.join(line * 30 for line in paragraphs),
                                              encoding='utf-8')
         self.command('clean', '--input', str(raw), '--output', 'data/corpus.jsonl')
         self.command('prepare', 'cpt', '--input', 'data/corpus.jsonl',
@@ -886,16 +886,16 @@ class EntryTests(unittest.TestCase):
         rows = (self.work / 'data/cpt/train.jsonl').read_text().splitlines()
         count = sum(len(tok.encode(json.loads(row)['text'], add_special_tokens=False)) + 1
                     for row in rows)
-        self.assertGreater(count, 2048)
+        self.assertGreater(count, 4096)
 
         base = ['train', 'cpt', '--data', 'data/cpt', '--model', 'tiny', '--device', 'cpu']
         result = self.command(*base, '--output', 'runs/cpt')
         info = json.loads((self.work / 'runs/cpt/run.json').read_text())
         summary = json.loads(result.stdout.splitlines()[-1])
         signature = info['signature']
-        self.assertEqual((info['epochs'], signature['max_length']), (1, 2048))
+        self.assertEqual((info['epochs'], signature['max_length']), (1, 4096))
         self.assertEqual((signature['batch_size'], signature['gradient_accumulation']), (1, 16))
-        self.assertEqual(signature['data']['train']['max_tokens'], 2048)
+        self.assertEqual(signature['data']['train']['max_tokens'], 4096)
         self.assertGreater(signature['data']['train']['used_windows'], 1)
         self.assertEqual(summary['supervised_tokens_this_run'], count)
         self.assertTrue((self.work / 'runs/cpt/checkpoint.pt').is_file())
@@ -917,7 +917,7 @@ class EntryTests(unittest.TestCase):
             ('植栽', '陽臺有一小塊空地，我想選適合臺灣夏天的盆栽。', '澆水', '在早晨檢查盆土再澆水。'),
         ]
         rows = [dict(family_id=topic, messages=[
-            dict(role='user', content=background * 9),
+            dict(role='user', content=background * 35),
             dict(role='assistant', content='我會把這些條件納入規劃。'),
             dict(role='user', content=f'關於{question}，請只回覆一條建議。'),
             dict(role='assistant', content=answer),
@@ -938,12 +938,13 @@ class EntryTests(unittest.TestCase):
         targets = [train.encode(tok, json.loads(row)['messages']) for row in rows]
         expected = sum(len(example.target) for example in targets)
         longest = max(example.length for example in targets)
-        self.assertGreater(longest, 512)
-        self.assertLessEqual(longest, 2048)
+        self.assertGreater(longest, 2048)
+        self.assertLessEqual(longest, 4096)
         for stage in ('sft', 'qat'):
             run = json.loads((self.work / f'runs/{stage}/run.json').read_text())
             summary = json.loads((self.work / f'runs/{stage}/summary.json').read_text())
-            self.assertEqual(run['max_length'], 2048)
+            self.assertEqual(run['max_length'], 4096)
+            self.assertEqual(run['signature']['max_length'], 4096)
             self.assertEqual(run['signature']['data']['train']['max_tokens'], longest)
             self.assertEqual(summary['supervised_tokens_this_run'], expected)
 

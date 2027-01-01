@@ -4,6 +4,7 @@ from pathlib import Path
 
 from .. import activations, fsdp2, kernels
 from ..arguments import CONTEXT_MODES
+from ..sequence_length import DEFAULT_LOCAL_MAX_LENGTH
 from .recipe import CHECKS, DEFAULT_CHECKS, FEATURES, GROUP_FOCUS, MP, SINGLE_SEQUENCE, fixed_layout, layout, modified_backbone
 
 
@@ -206,7 +207,9 @@ def parse(argv, *, started, description):
                         'cp and cp-fsdp2 split full sequences, ddp compares gradient copies, '
                         'float8 measures speed and drift against BF16, long-ce uses one full sequence, '
                         'fsdp2 compares communication policies, batching compares grouping policies, gdn diagnoses startup, packed-gdn compares GDN training')
-    p.add_argument('--max-length', type=int, help='default 512, 1024 with --kai, 2048 for long-ce, lastkv or cp-fsdp2')
+    p.add_argument('--max-length', type=int,
+                   help=f'default {DEFAULT_LOCAL_MAX_LENGTH} for broad or data-backed training verification; '
+                        'focused synthetic tests: 512, 1024 with --kai, 2048 for long-ce, lastkv or cp-fsdp2')
     p.add_argument('--examples', type=int, help='default 4, fixed at 1 for --focus long-ce or lastkv')
     p.add_argument('--synthetic-shapes', choices=('fixed', 'mixed'),
                    help='choose uniform full-length or mixed-length synthetic rows (no --data)')
@@ -293,7 +296,10 @@ def parse(argv, *, started, description):
         p.error('--streamed and --cut require --focus ce, long-ce or all')
     args._auto_length = args.max_length is None
     if args.max_length is None:
-        args.max_length = 2048 if long_ce or args.focus == 'cp-fsdp2' else 1024 if args.kai or (args.sweep and args.lastkv_chunk_size is not None) else 512
+        if args.focus == 'all' or args.data:
+            args.max_length = DEFAULT_LOCAL_MAX_LENGTH
+        else:
+            args.max_length = 2048 if long_ce or args.focus == 'cp-fsdp2' else 1024 if args.kai else 512
     if args.focus == 'lastkv' and args.lastkv_chunk_size is None:
         args.lastkv_chunk_size = model_preset.LASTKV_CHUNK_SIZE
     if args.lastkv_chunk_size is not None and args.focus not in (

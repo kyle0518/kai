@@ -189,11 +189,14 @@ class HybridTests(unittest.TestCase):
         self.assertLess(peak(loss_config.hybrid_policy('0.8.7',128)), peak(loss_config.liger_policy('0.8.7')))
 
     def test_source_pin_bridge_refuses_unknown_or_new_hybrid(self):
-        from training.data_cache_compat import HYBRID_CE, pre_cpt_tokens_match
+        from training.data_cache_compat import CONTEXT_DEFAULT, HYBRID_CE, pre_cpt_tokens_match
         old = {n: a for n, (a,b) in HYBRID_CE.items()}
         new = {n: b for n, (a,b) in HYBRID_CE.items()}
         for n,b in new.items():
             path = Path('training' if n.startswith('engine/') else 'kai_model') / n
+            if n in CONTEXT_DEFAULT:
+                self.assertEqual(b, CONTEXT_DEFAULT[n][0])
+                b = CONTEXT_DEFAULT[n][1]
             self.assertEqual(sha256(path.read_bytes()).hexdigest(), b)
         for p in (dict(backend='chunked',chunk_size=128), loss_config.streamed_policy(128,mtp=True),
                   loss_config.liger_policy('0.8.7',mode='deferred')):

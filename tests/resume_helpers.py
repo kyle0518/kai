@@ -316,7 +316,8 @@ def validation_at_buckets(signature):
 
     # Walk each current exact source bridge before constructing the older
     # validation-prefix fixture; never mix source pins from different releases.
-    for bridge in (compat.before_checkpoint_timer, compat.before_cpt_wandb_continuous,
+    for bridge in (lambda s: compat.before_context_default(s, {}),
+                   compat.before_checkpoint_timer, compat.before_cpt_wandb_continuous,
                    compat.before_lr_telemetry,
                    lambda s: compat._before_source_change(s, compat.CPT_CONTINUATION_SOURCES),
                    compat.before_model_runtime_fixes,

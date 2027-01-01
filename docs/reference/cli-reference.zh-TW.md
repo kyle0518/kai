@@ -13,7 +13,7 @@
 
 自動布局偵測到多張 CUDA GPU、且有多個驗證群組時，會依每組的顯存估算及核心相容性，把可單卡執行的獨立群組分派到不同 GPU 同時測量。每條測試路徑在同一卡、同精度及同工作量上測自己的對照組，不拿異質卡的結果算加速。需要多卡的群組（包含明確指定的 `parallel`）會單獨安排階段，等其他測試結束釋放 GPU 再啟動。明確指定 `--parallelism single|ddp|fsdp2|mp|mp-pipeline` 或單項 `--focus` 時，仍沿用指定布局。報告會標示各路徑的 GPU、精度、長度及本地對照。並行短測仍會共用 CPU、I/O，重要的效能結論建議再單獨複測。
 
-Verify 預設沒有總時間上限，會嘗試所有相容的選定比較。只有需要限制整場（含程序啟動、編譯與暖機）時才加 `--budget-seconds N`。`--timeout N` 是獨立的無進度保護（預設 900 秒），有實際進度的程序不受固定單組總時長限制。選填 `--json FILE` 保存量測。用 `--focus ce` 測單卡與 DDP 的一般及分塊 CE，`--focus long-ce` 測單卡一條完整合成序列（預設 2048），`--focus packing` 測單卡分組與原生核心。各組比較相同工作量的訓練更新，並核對首步 loss 與梯度。詳見[消融驗證實驗](../guides/verify.zh-TW.md)。
+完整 Verify 訓練比較從 4096 tokens 開始（必要時縮短合成工作量），專項合成診斷保留各自的測試長度。Verify 預設沒有總時間上限，會嘗試所有相容的選定比較。只有需要限制整場（含程序啟動、編譯與暖機）時才加 `--budget-seconds N`。`--timeout N` 是獨立的無進度保護（預設 900 秒），有實際進度的程序不受固定單組總時長限制。選填 `--json FILE` 保存量測。用 `--focus ce` 測單卡與 DDP 的一般及分塊 CE，`--focus long-ce` 測單卡一條完整合成序列（預設 2048），`--focus packing` 測單卡分組與原生核心。各組比較相同工作量的訓練更新，並核對首步 loss 與梯度。詳見[消融驗證實驗](../guides/verify.zh-TW.md)。
 
 CPT 和 SFT 的計畫、驗證與訓練都能使用 `--kai`。例如 `./kai verify cpt --kai --focus combo --optimizer mix --repeats 3` 會保留完整架構和 LastKV，逐項驗證執行設定。只有 `--kai --focus lastkv` 會關閉對照組的 LastKV。
 
@@ -99,7 +99,7 @@ CPT 吞吐量的完整搜尋（`--search thorough`）會在不更改使用者指
 | `--tf32 {auto,on,off}` | `auto` | 選用的顯卡支援時，預設允許適用的 FP32 運算用 TF32；與混合精度獨立。 |
 | `--goal {auto,fit,throughput}` | `auto` | 預設測吞吐，停用測速時選 fit。`fit` 優先少用 GPU。`throughput` 先估算，再短測有競爭力的配置並複測決選組。 |
 | `--parallelism MODE` | 不設定則自動選擇 | 指定後只評估該模式。一般有 `ddp`、`fsdp2`、`mp`、`mp-pipeline`。Dense CPT 另有 `cp`、`cp-fsdp2`。 |
-| `--max-length N` | 先試 `2048` tokens | 只有沒指定時才會嘗試縮短。 |
+| `--max-length N` | 先試 `4096` tokens | 只有沒指定時才會嘗試縮短。 |
 | `--loss-backend` / `--logit-chunk-size` | `auto` | 有測速的 CPT 依精度、套件與顯存篩選可用的 CE。可指定後端或分塊大小。 |
 | `--liger-chunk-mem-const N\|auto` | `auto` | Liger fused CE 的 workspace factor。自動目標是每 tile ≤128 個位置；1 為舊行為。舊 checkpoint 保留其設定。 |
 | `--liger-ce-mode {forward,deferred}` | `forward` | Liger 前向預算梯度或延遲至 backward。deferred 需要 Liger ≥0.8.7，會重算 logits 並共用 MTP 權重梯度。 |
@@ -178,7 +178,7 @@ CPT 吞吐量的完整搜尋（`--search thorough`）會在不更改使用者指
 | `--init-full RUN_DIR` | 不設定 | `./kai train sft … --init-full runs/cpt-01` 用 CPT 權重和原底模版本開始**新階段**，優化器重新初始化。 |
 | `--epochs` | `1`，完整跑一輪 | `--epochs 2` 跑兩輪。 |
 | `--max-steps` | 不設定，沒有步數上限 | `--max-steps 2000` 最多累計更新 2,000 次；輪數先跑完就先停。 |
-| `--max-length` | `2048` tokens | `--max-length 1024` 可縮短視窗。[SFT／QAT](../guides/training-stages.zh-TW.md#sft) 的上限包含對話歷史和最後回答。 |
+| `--max-length` | `4096` tokens | `--max-length 1024` 可縮短視窗；續訓保留 checkpoint 記錄的長度。[SFT／QAT](../guides/training-stages.zh-TW.md#sft) 的上限包含對話歷史和最後回答。 |
 | `--loss-backend {auto,standard,chunked,fused,streamed,cut,fused-hybrid}` | `auto` | CPU 和 CUDA 預設使用 PyTorch 分塊計算。TPU 只支援 `standard`。 |
 | `--liger-chunk-mem-const N\|auto` | `auto` | Liger fused CE 的 workspace factor。自動目標是每 tile ≤128 個位置；1 為舊行為。舊 checkpoint 保留其設定。 |
 | `--liger-ce-mode {forward,deferred}` | `forward` | Liger 前向預算梯度或延遲至 backward。deferred 需要 Liger ≥0.8.7，會重算 logits 並共用 MTP 權重梯度。 |
@@ -322,7 +322,7 @@ python -m unittest -v tests.test_linear_ce
 `--async-checkpoint-mib` 只讓一份已固定的 CPU 快照在背景寫入。複製到 CPU 和 FSDP2 集合仍在前景。預算只限制額外快照的張量，主機還需要容納原有狀態、Python 物件和檔案快取。下一次存檔、需要讀取該檔案的操作及結束前會等候完成。從 `summary.json` 的 `async_checkpoint` 檢查複製時間、等待時間、快照峰值與同步回退次數。背景寫入時間可能和訓練重疊。
 
 - 每個更新的指標在輸出資料夾的 `metrics.jsonl`，結束時的驗證比較在 `summary.json`。驗證列會記錄監督 token 數、tokens／秒、經過時間、checkpoint 時間、wall time 與額外開銷；可延後的選用工作會標成 `periodic_deferred` 或 `best_checkpoint_deferred`。`summary.json` 總計驗證／checkpoint 時間，並記錄校準輸入、延後次數與最佳分數。若腳本需要機器可讀的主控台輸出，用 `--log-format json` 或 `KAI_LOG_FORMAT=json`。
-- 若 CPT 設為 2,048 tokens、每卡 1 筆、累積 16 批，視窗填滿時每張卡約處理 32K tokens／更新；以 `metrics.jsonl` 的實際數量為準。
+- 若 CPT 設為 4,096 tokens、每卡 1 筆、累積 16 批，視窗填滿時每張卡約處理 64K tokens／更新；以 `metrics.jsonl` 的實際數量為準。
 - [備份與續跑](../guides/time-limits.zh-TW.md#重試或續跑)說明同階段續跑、資料指紋與 Hugging Face 備份。切換到 SFT 則用 [`--init-full`](../guides/training-stages.zh-TW.md#sft)，不是 `--resume`。
 - 若要記錄曲線，見 [Weights & Biases](../guides/wandb.zh-TW.md)；測試本機環境則見 [GPU 安裝指南](../guides/environment.zh-TW.md)。
 

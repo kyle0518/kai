@@ -11,6 +11,7 @@ from statistics import median
 
 from ..activations import offload_enabled, split_policy
 from . import batch_search as batches
+from .choices import CONTEXT_TARGET
 from .dominance import clear, measured_clear
 from .failure_search import FailureSearch
 from .timing import memory_headroom
@@ -231,7 +232,7 @@ class QuickSearch:
         if replicas:
             return replicas
         tokens = (sum(self.full_sample[0]) if self.full_sample else
-                  (getattr(self.args,'max_length',None) or 2048) *
+                  (getattr(self.args,'max_length',None) or CONTEXT_TARGET) *
                   (getattr(self.args,'gradient_accumulation',None) or 2*lead.replicas))
         small = (getattr(self.args,'global_batch_size',None) or 100) <= 2*len(lead.cards)
         if lead.mode!='single' and (tokens<=4096 or small):

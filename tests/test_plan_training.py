@@ -239,7 +239,7 @@ class PlanTests(unittest.TestCase):
 
         adjusted = raw()
         self.assertEqual((adjusted['max_length'], adjusted['batch_size']), (512,2))
-        self.assertEqual(configs_trace, [(2048,2,'adafactor'), (1024,2,'adafactor'), (512,2,'adafactor')])
+        self.assertEqual(configs_trace, [(4096,2,'adafactor'), (2048,2,'adafactor'), (1024,2,'adafactor'), (512,2,'adafactor')])
         explicit = raw('--max-length','2048')
         self.assertEqual(explicit['requested_max_length'],2048)
         self.assertNotIn('recommended_usage', explicit)

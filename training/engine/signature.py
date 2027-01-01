@@ -153,9 +153,12 @@ def record_features(signature, args, model, hardware, *, device, batching_policy
         from .. import qat
         signature['quantization'] = scheme
         record(qat)
+    # Record the configured length for every full training stage. SFT/QAT
+    # used to record only the effective data lengths, which cannot recover
+    # an omitted flag after a default change or a checkpoint-only backup.
+    signature['max_length'] = args.max_length
     if args.stage == 'cpt':
         from .. import cpt, cpt_tokens
-        signature['max_length'] = args.max_length
         record(cpt)
         record(cpt_tokens)
     from kai_model import architecture, architecture_config, forward

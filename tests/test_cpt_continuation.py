@@ -208,7 +208,8 @@ def test_source_bridge_preserves_same_data_only(version):
     telemetry = compat.LR_TELEMETRY
     tracking = compat.CPT_WANDB_CONTINUOUS
     timer = compat.CHECKPOINT_TIMER
-    pairs = {**runtime, **mix, **continuation, **telemetry, **tracking, **timer}
+    context = compat.CONTEXT_DEFAULT
+    pairs = {**runtime, **mix, **continuation, **telemetry, **tracking, **timer, **context}
     sources = {}
     for name, pair in pairs.items():
         folder = 'kai_model' if name == 'lastkv.py' else 'training'
@@ -228,13 +229,14 @@ def test_source_bridge_preserves_same_data_only(version):
             old[name] = changes[name][0]
         return dict(signature, source_sha256=old)
 
-    pre_timer = before(current, timer)
+    pre_context = before(current, context)
+    pre_timer = before(pre_context, timer)
     pre_tracking = before(pre_timer, tracking)
     pre_telemetry = before(pre_tracking, telemetry)
     prior = before(pre_telemetry, continuation)
     pre_runtime = before(prior, runtime)
     historic = before(pre_runtime, mix)
-    candidates = [pre_timer, pre_tracking, pre_telemetry, prior, pre_runtime]
+    candidates = [pre_context, pre_timer, pre_tracking, pre_telemetry, prior, pre_runtime]
     if version == 1:
         candidates.append(historic)
     else:

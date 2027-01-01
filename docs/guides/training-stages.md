@@ -19,7 +19,7 @@ D="$PWD/work"
   --epochs 1
 ```
 
-`clean` removes non-prose such as page numbers. Spot-check the rejection reasons. If you already have JSONL with `doc_id` and `text` on each line, skip cleaning. Assign chapters from the same book the same `family_id` so they cannot leak into validation. On GPU Linux, CPT defaults to 2,048-token windows; the example trains one full pass. Long documents are split into successive windows, and context does not carry across windows. See [training options](../reference/cli-reference.md#train) for sequence length, batch size, learning rate and GPU settings.
+`clean` removes non-prose such as page numbers. Spot-check the rejection reasons. If you already have JSONL with `doc_id` and `text` on each line, skip cleaning. Assign chapters from the same book the same `family_id` so they cannot leak into validation. On GPU Linux, CPT defaults to 4,096-token windows; the example trains one full pass. Long documents are split into successive windows, and context does not carry across windows. See [training options](../reference/cli-reference.md#train) for sequence length, batch size, learning rate and GPU settings.
 
 ### Continue CPT with another dataset
 
@@ -40,7 +40,7 @@ W&B continues the direct parent's existing run for B/C with a cumulative optimiz
 <a id="sft"></a>
 ## 02 · Supervised fine-tuning (SFT): demonstrate good replies
 
-**Data:** Use one reviewed conversation per line. The default 2,048-token limit includes the history, chat template and final assistant answer. Only that final answer contributes to loss. An example that exceeds the limit is rejected, not silently truncated.
+**Data:** Use one reviewed conversation per line. The default 4,096-token limit includes the history, chat template and final assistant answer. Only that final answer contributes to loss. An example that exceeds the limit is rejected, not silently truncated.
 
 ```json
 {"family_id":"meeting","messages":[{"role":"user","content":"會議改到四點了，請幫我重述。"},{"role":"assistant","content":"會議改到下午四點。"}]}
@@ -50,7 +50,7 @@ W&B continues the direct parent's existing run for B/C with a cumulative optimiz
 D="$PWD/work"
 ./kai prepare sft --input "$D/private/dialogues.jsonl" --reviewed --output "$D/data/sft"
 ./kai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft" \
-  --max-length 2048 --epochs 1
+  --max-length 4096 --epochs 1
 ```
 
 **Learning rate:** Start with the defaults for the first run. The full Adafactor relative-step cap is `2e-4`. AdamW and Muon use `1e-5` automatically. See [stage defaults and published recipes](../reference/optimizers.md#learning-rate).
@@ -61,7 +61,7 @@ D="$PWD/work"
 
 ```bash
 ./kai train sft --data "$D/data/sft" --init-full "$D/runs/cpt" --output "$D/runs/sft-resumed" \
-  --resume "$D/runs/sft/checkpoint.pt" --max-length 2048 --epochs 2
+  --resume "$D/runs/sft/checkpoint.pt" --max-length 4096 --epochs 2
 ```
 
 Keep `run.json`, `summary.json`, `metrics.jsonl` and `checkpoint.pt`. Training uses `--eval-every auto` by default: it measures initial validation and the first three successful updates, aggregates update time with `median` (or `--calibration-method ema`, fixed alpha `0.5`), then chooses `ceil(validation_seconds / (update_seconds * 0.05))` with a minimum of 1 and a fallback of 50. It recalibrates once after the first completed periodic validation. The interval counts successful updates since the current run started; use `--eval-every N` to set it manually or `--eval-every 0` to disable periodic validation. Initial and final validation still run. Calibration inputs, resolved interval, validation/checkpoint timing, overhead and deferrals are recorded in metrics and summaries.
@@ -85,11 +85,11 @@ A sampling group with all correct or all incorrect answers does not produce an u
 <a id="qat"></a>
 ## 04 · Quantization-aware training (QAT): recover quality after 4-bit quantization
 
-Use the reviewed SFT split and the same 2,048-token limit. This example starts from SFT. To start from RL, select its completed run directory instead:
+Use the reviewed SFT split and the same 4,096-token limit. This example starts from SFT. To start from RL, select its completed run directory instead:
 
 ```bash
 ./kai train qat --data "$D/data/sft" --init-full "$D/runs/sft" --output "$D/runs/qat" \
-  --max-length 2048 --epochs 1
+  --max-length 4096 --epochs 1
 ```
 
 ## 05 · Evaluate the checkpoint

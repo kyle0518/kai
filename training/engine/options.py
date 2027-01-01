@@ -8,13 +8,52 @@ from time import perf_counter
 from kai_model import loss_config
 from kai_model.architecture_config import architecture_settings
 from .. import data_cache, execution, full, lineage, wsd
-from .checkpoints import previous_checkpoint
+from ..sequence_length import DEFAULT_LOCAL_MAX_LENGTH as LOCAL_MAX_LENGTH, LEGACY_LOCAL_MAX_LENGTH, TPU_MAX_LENGTH
+from .checkpoints import previous_checkpoint, resolve_checkpoint
 from .policy import (disable_packed_mp_pipeline, parse_eval_batch_size, parse_eval_every,
                      parse_positive_int, resolve_batching_args)
 
 
-LOCAL_MAX_LENGTH = 2048
-TPU_MAX_LENGTH = 512
+def training_length(args):
+    """Choose the fresh default, or retain the exact recorded resume context."""
+    default = TPU_MAX_LENGTH if args.device == 'tpu' else LOCAL_MAX_LENGTH
+    if not args.resume:
+        return default if args.max_length is None else args.max_length
+
+    import json
+    import sys
+    import torch
+
+    # Use the same rotated-copy recovery as the trainer. Inspect metadata only.
+    args.resume = resolve_checkpoint(args.resume)
+    checkpoint = torch.load(args.resume, map_location='cpu', weights_only=True, mmap=True)
+    signature = checkpoint.get('signature') if isinstance(checkpoint, dict) else None
+    if (not isinstance(signature, dict) or signature.get('stage') != args.stage
+            or signature.get('method') != 'full'):
+        raise ValueError('--resume requires a full KAI checkpoint from the same training stage')
+    recorded = signature.get('max_length')
+    if recorded is None and args.stage in ('sft', 'qat'):
+        # Old SFT/QAT signatures pinned the effective data but did not store
+        # the configured window. A matching local run.json carries that value.
+        try:
+            metadata = json.loads((args.resume.parent / 'run.json').read_text(encoding='utf-8'))
+            if metadata.get('signature') == signature:
+                recorded = metadata.get('max_length')
+        except (OSError, ValueError, AttributeError):
+            pass
+        if recorded is None:
+            if args.max_length is not None:
+                return args.max_length
+            recorded = TPU_MAX_LENGTH if args.device == 'tpu' else LEGACY_LOCAL_MAX_LENGTH
+            print(f'KAI | Legacy {args.stage} checkpoint does not record --max-length; '
+                  f'using the historical default {recorded}. If you used another value, '
+                  'pass the original --max-length explicitly.', file=sys.stderr, flush=True)
+    if type(recorded) is not int or recorded < 2:
+        raise ValueError('Resume checkpoint lacks a valid recorded max length')
+    if args.max_length is not None and args.max_length != recorded:
+        raise ValueError(f'--max-length {args.max_length} cannot change the recorded resume length {recorded}; '
+                         'omit --max-length or pass the original value')
+    return recorded
 
 
 def launch(argv, *, stage, prog, run):
@@ -71,7 +110,7 @@ def launch(argv, *, stage, prog, run):
     wsd.add_options(p)
     p.add_argument('--max-length', type=int,
                    help=f'tokens per CPT window or conversation (default: {LOCAL_MAX_LENGTH} '
-                        f'on CPU/CUDA; {TPU_MAX_LENGTH} on TPU)')
+                        f'on CPU/CUDA; {TPU_MAX_LENGTH} on TPU; resume inherits its recorded length)')
     for name, default in [('epochs', 1), ('max-steps', None),
                           ('batch-size', 1), ('gradient-accumulation', 16),
                           ('save-every', 50)]:
@@ -201,8 +240,10 @@ def launch(argv, *, stage, prog, run):
     from ..precision import check_args as check_precision_args
 
     check_precision_args(p, args)
-    if args.max_length is None:
-        args.max_length = TPU_MAX_LENGTH if args.device == 'tpu' else LOCAL_MAX_LENGTH
+    try:
+        args.max_length = training_length(args)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+        p.error(str(error))
     check_lastkv(p, args)
     resolve_split(p, args)
     args.backup_repo, args.budget = configure(p, args, started)
@@ -238,7 +279,7 @@ def launch(argv, *, stage, prog, run):
         # Strip the launcher-only option. The ordinary parser has already validated the values.
         normalized = []
         it = iter(flags)
-        parent_flags = ('--nproc', '--model', '--revision', '--stage', '--parallelism')
+        parent_flags = ('--nproc', '--model', '--revision', '--stage', '--parallelism', '--max-length')
         parent_prefixes = tuple(f'{flag}=' for flag in parent_flags)
         for flag in it:
             if flag in parent_flags:
@@ -247,7 +288,7 @@ def launch(argv, *, stage, prog, run):
                 normalized.append(flag)
         # Pin symbolic Hub refs once before starting ranks, so they cannot resolve different commits.
         model, revision = lineage.training_model(args, args.stage)
-        normalized.extend(('--model', model))
+        normalized.extend(('--model', model, '--max-length', str(args.max_length)))
         if revision is not None:
             normalized.extend(('--revision', revision))
         settings = dict(context_parallel=True) if getattr(args, 'context_parallel', False) else {}

@@ -489,7 +489,7 @@ class CacheTests(unittest.TestCase):
         paths = {name: root / ('kai_model' if name in ('projection.py', 'forward.py', 'mtp.py') else 'training') / name
                  for name in compat.MULTI_DATASET_VALIDATION_PRE_MERGE}
         current_sources = {name: file_hash(path) for name, path in paths.items()}
-        for changes in (compat.CHECKPOINT_TIMER, compat.CPT_WANDB_CONTINUOUS, compat.LR_TELEMETRY, compat.CPT_CONTINUATION_SOURCES, compat.MODEL_RUNTIME_FIXES,
+        for changes in (compat.CONTEXT_DEFAULT, compat.CHECKPOINT_TIMER, compat.CPT_WANDB_CONTINUOUS, compat.LR_TELEMETRY, compat.CPT_CONTINUATION_SOURCES, compat.MODEL_RUNTIME_FIXES,
                         compat.CHECKPOINT_STORAGE, compat.PACKED_PROJECTION_BATCH, compat.HYBRID_CE, compat.PACKING_RUNTIME,
                         compat.LASTKV_COMPILE_SEAM, compat.LIGER_OPS_COVERAGE,
                         compat.SHARED_CE, compat.INDEPENDENT_OFFLOAD, compat.PLAN_PREFETCH_DEFAULTS,

@@ -55,7 +55,7 @@ With `--tokenizer`, preparation counts body tokens before splitting and checks b
 
 ### SFT: conversations
 
-For local SFT and QAT, the default 2,048-token limit covers the entire formatted dialogue, including history and the final answer. Overlength examples are rejected rather than silently truncated.
+For local SFT and QAT, the default 4,096-token limit covers the entire formatted dialogue, including history and the final answer. Overlength examples are rejected rather than silently truncated.
 
 ```json
 {"family_id":"meeting","messages":[{"role":"user","content":"會議改到四點，請重述。"},{"role":"assistant","content":"會議改到下午四點。"}]}
