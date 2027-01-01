@@ -133,7 +133,7 @@ class GenerationTests(unittest.TestCase):
               patch.object(ValidationEngine, 'commit_best', expire),
               patch.object(timebox, 'monotonic', side_effect=lambda: clock[0])):
             cli.main([*common, '--output', str(source), '--hf-repo', self.repo,
-                      '--time-limit', '100s', '--upload-buffer', '10s'], started=1000.)
+                      '--stop-after', '100s', '--upload-buffer', '10s'], started=1000.)
         receipt = json.loads((source / 'pause.json').read_text())
         self.assertEqual((receipt['status'], receipt['step']), ('paused_uploaded', 1))
         self.assertEqual(set(receipt['remote']['files']), {gen.PRIMARY, gen.BEST, gen.SIDECAR})

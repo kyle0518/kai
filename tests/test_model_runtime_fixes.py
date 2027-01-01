@@ -56,8 +56,12 @@ def test_runtime_source_bridge_exact_and_refuses_changed_mask_arithmetic():
     assert telemetry['rl.py'][0] == latest['rl.py']
     tracking = data_cache_compat.CPT_WANDB_CONTINUOUS
     assert tracking['train.py'][0] == telemetry['train.py'][1]
+    timer = data_cache_compat.CHECKPOINT_TIMER
+    assert timer['train.py'][0] == tracking['train.py'][1]
+    assert timer['rl.py'][0] == telemetry['rl.py'][1]
     expected = {**latest, **{name: pair[1] for name, pair in telemetry.items()},
-                **{name: pair[1] for name, pair in tracking.items()}}
+                **{name: pair[1] for name, pair in tracking.items()},
+                **{name: pair[1] for name, pair in timer.items()}}
     assert expected == {name: sha256((root / ('kai_model' if name == 'lastkv.py' else 'training') / name).read_bytes()).hexdigest()
                         for name in expected}
     current = dict(stage='cpt', model=qwen.MODEL_ID, revision=qwen.MODEL_REVISION,

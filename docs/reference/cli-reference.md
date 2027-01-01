@@ -235,10 +235,11 @@ For a fresh full-weight CPT or SFT run, copy the planner's command. If you build
 | `--fsdp-prefetch-depth {0,1,2}` | `0` | Keep PyTorch defaults at 0 or prefetch 1 or 2 layers in dense FSDP2 at additional memory cost. |
 | `--nproc N` | 2 with multiple processes | Set local worker count for DDP, FSDP2 or CP. MP uses one process with at least two GPUs. Limit the width with `--mp-size N`. |
 | `--hf-repo` | `HF_CHECKPOINT_REPO` if set; otherwise no uploads | `--hf-repo OWNER/PRIVATE_MODEL_REPO` enables periodic and final backup and overrides the shell setting. |
-| `--hf-upload-every N` | 1 when backup enabled | Upload every N scheduled saves; 0 uploads only on completion or timed pause. |
+| `--hf-upload-every N` | 1 when backup enabled | Upload every N scheduled saves; 0 uploads only on completion, an insurance checkpoint or timed pause. |
 | `--wandb-project PROJECT` | `WANDB_PROJECT` if set; otherwise no tracking for a fresh run | `--wandb-project kai-training` enables monitoring. `--resume` reuses the recorded W&B run. |
-| `--time-limit` | Unset (no timer) | `--time-limit 4h` starts the clock at launch and backs up before time runs out. Requires a private repo via `HF_CHECKPOINT_REPO` or `--hf-repo`. See [timed runs](../guides/time-limits.md). |
-| `--upload-buffer` | With a timer, the smaller of 15 minutes and 20% of the time limit | `--upload-buffer 20m` reserves 20 minutes for saving and uploading. |
+| `--checkpoint-after` / `--time-limit` | Unset | One insurance checkpoint at the first safe update boundary after the duration; force upload if a private repo is configured, then keep training. |
+| `--stop-after` | Unset | Explicitly pause before a wall-time deadline, requiring a private Hub repo. Mutually exclusive with the insurance timer. See [timers](../guides/time-limits.md). |
+| `--upload-buffer` | Only with `--stop-after`: min(15m, 20% of limit) | Reserve time for saving and uploading before the explicit stop deadline. |
 
 ### RL-only options
 

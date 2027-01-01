@@ -236,10 +236,11 @@ CPT 吞吐量的完整搜尋（`--search thorough`）會在不更改使用者指
 | `--fsdp-prefetch-depth {0,1,2}` | `0` | 0 沿用 PyTorch 預設，1 或 2 在一般 Dense FSDP2 額外預取指定層數，會多占顯存。 |
 | `--nproc N` | 多程序預設 2 | 指定 DDP、FSDP2 或 CP 的本機程序數量。MP 以單一程序使用至少兩張卡，可用 `--mp-size N` 限定卡數。 |
 | `--hf-repo` | 用 `HF_CHECKPOINT_REPO` 的值；兩者皆未設定就不上傳 | `--hf-repo OWNER/PRIVATE_MODEL_REPO` 可啟用本次訓練的備份，並覆蓋 shell 的設定。 |
-| `--hf-upload-every N` | 啟用備份時預設 1 | 每 N 次排程存檔上傳；0 表示只在完成或限時暫停時上傳。 |
+| `--hf-upload-every N` | 啟用備份時預設 1 | 每 N 次排程存檔上傳；0 表示只在完成、保險計時存檔或限時暫停時上傳。 |
 | `--wandb-project PROJECT` | 新訓練用 `WANDB_PROJECT`；未設定則不監控 | `--wandb-project kai-training` 開啟監控；用 `--resume` 會接回原 W&B run。 |
-| `--time-limit` | 不設定，不計時 | `--time-limit 4h` 從啟動時計時，在到期前備份。須先用 `HF_CHECKPOINT_REPO` 或 `--hf-repo` 指定私人 repo。見[限時訓練](../guides/time-limits.zh-TW.md)。 |
-| `--upload-buffer` | 有設限時時，取 `15m` 和總時間 `20%` 中較短者 | `--upload-buffer 20m` 會預留最後 20 分鐘存檔與上傳。 |
+| `--checkpoint-after` / `--time-limit` | 不設定 | 從啟動時計時，到點後第一個安全更新邊界強制存一次檔；若已配置私人 repo 即上傳，之後繼續訓練。 |
+| `--stop-after` | 不設定 | 明確要求在牆鐘時間期限前安全暫停；須配置私人 Hub repo，與保險計時互斥。見[計時功能](../guides/time-limits.zh-TW.md)。 |
+| `--upload-buffer` | 僅限 `--stop-after`：`15m` 和總時間 `20%` 中較短者 | 為明確的安全停訓期限預留存檔及上傳時間。 |
 
 ### RL 專用參數
 

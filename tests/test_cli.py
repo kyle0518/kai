@@ -312,20 +312,27 @@ class EntryTests(unittest.TestCase):
                 self.assertIs(args.ddp, mode == 'ddp')
                 self.assertIs(args.fsdp2, mode == 'fsdp2')
 
-    def test_fsdp2_time_limit_is_accepted_and_forwarded(self):
+    def test_fsdp2_timer_and_stop_are_accepted_and_forwarded(self):
         from training import train
 
         base = ['train', 'cpt', '--data', 'unused', '--output', 'new-run', '--model', 'fixture',
-                '--parallelism', 'fsdp2', '--nproc', '2', '--time-limit', '100',
+                '--parallelism', 'fsdp2', '--nproc', '2', '--stop-after', '100',
                 '--upload-buffer', '10', '--hf-repo', 'org/private']
         with (patch('training.distributed.launch') as launch,
               patch.object(train.lineage, 'training_model', return_value=('fixture', 'a' * 40))):
             cli.main(base)
         worker = launch.call_args.args[1]
-        self.assertEqual(worker[worker.index('--time-limit') + 1], '100')
+        self.assertEqual(worker[worker.index('--stop-after') + 1], '100')
         self.assertEqual(worker[worker.index('--upload-buffer') + 1], '10')
         self.assertEqual(worker[worker.index('--hf-repo') + 1], 'org/private')
         self.assertTrue(launch.call_args.kwargs['fsdp2'])
+        timer = base[:base.index('--stop-after')] + ['--checkpoint-after', '100']
+        with (patch('training.distributed.launch') as launch,
+              patch.object(train.lineage, 'training_model', return_value=('fixture', 'a' * 40))):
+            cli.main(timer)
+        worker = launch.call_args.args[1]
+        self.assertEqual(worker[worker.index('--checkpoint-after') + 1], '100')
+        self.assertNotIn('--upload-buffer', worker)
 
     def test_parallelism_rejects_conflicts_before_model_load(self):
         for opts, message in (

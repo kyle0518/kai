@@ -274,6 +274,7 @@ def _check_references(data):
 
 def train(args, stack):
     budget = getattr(args, 'budget', None)
+    checkpoint_timer = getattr(args, 'checkpoint_timer', None)
     backup_repo = getattr(args, 'backup_repo', None)
     if backup_repo:
         from .timebox import private_api
@@ -407,6 +408,7 @@ def train(args, stack):
         max_steps=args.max_steps, start_attempt=offset, attempt_limit=attempt_limit,
         eval_every=args.eval_every,
         finalize_only=finalize_only, manifest=manifest, **({'budget': budget.info()} if budget else {}),
+        **({'checkpoint_timer': checkpoint_timer.info()} if checkpoint_timer else {}),
         **({'hf_backup_repo': backup_repo,
             'hf_upload_every': periodic_backup.every if periodic_backup else 0}
            if backup_repo else {}),
@@ -434,6 +436,16 @@ def train(args, stack):
         sft.checkpoint(path, signature, step, model, optimizer, scaler,
                        extra=extra, wandb=monitor.identity)
         saved = (step, attempts, phase)
+
+    def insurance_checkpoint(prior_upload=None):
+        if checkpoint_timer is None or not checkpoint_timer.requested():
+            return None
+        phase = 'finalize' if done() else 'train'
+        same_snapshot = saved == (step, attempts, phase)
+        if not same_snapshot:
+            save_checkpoint(out / 'checkpoint.pt')
+        return checkpoint_timer.publish(out, backup_repo, step, attempts, phase,
+                                        prior_upload=prior_upload if same_snapshot else None)
 
     def pause_if_due(estimate=0.):
         if done():
@@ -492,12 +504,14 @@ def train(args, stack):
                     current.update(lr_metrics)
                     full.zero_grad(model, optimizer)
                 current.update(step=step, seconds=perf_counter() - began)
-                if (('policy_loss' in current and step % args.save_every == 0)
-                        or (done() and step > start)):
+                scheduled = (('policy_loss' in current and step % args.save_every == 0)
+                             or (done() and step > start))
+                if scheduled:
                     save_checkpoint(out / 'checkpoint.pt')
-                    if periodic_backup and not done() and periodic_backup.due(
-                            step, args.save_every, budget=budget):
-                        current['hub_backup'] = periodic_backup.publish(out, step)
+                timer_event = insurance_checkpoint() if 'policy_loss' in current else None
+                if scheduled and timer_event is None and periodic_backup and not done() and periodic_backup.due(
+                        step, args.save_every, budget=budget):
+                    current['hub_backup'] = periodic_backup.publish(out, step)
                 if ('policy_loss' in current and args.eval_every and step % args.eval_every == 0
                         and not done()):
                     validation_start = perf_counter()
@@ -510,6 +524,10 @@ def train(args, stack):
                         periodic_validations += 1
                         current.update(validation_kind='periodic', validation_exact=validation['exact'],
                                        validation_ended=validation['ended'], validation=validation)
+                if 'policy_loss' in current and timer_event is None:
+                    timer_event = insurance_checkpoint(current.get('hub_backup'))
+                if timer_event is not None:
+                    current['checkpoint_timer'] = timer_event
                 longest_attempt = max(longest_attempt, current['seconds'])
                 if device.type == 'tpu':
                     current['peak_allocated_tpu_bytes'] = torch.accelerator.max_memory_allocated()
@@ -562,6 +580,8 @@ def train(args, stack):
                   validation_before=before, validation_after=after, **artifact)
     if periodic_backup:
         result['periodic_hub_backup'] = periodic_backup.report()
+    if checkpoint_timer:
+        result['checkpoint_timer'] = checkpoint_timer.report()
     sft.write_json(out / 'summary.json', result)
     monitor.mark(validation_after=after)
     if backup_repo:
@@ -611,7 +631,7 @@ def main(argv=None, *, prog=None):
             p.error('--probe-groups requires N >= 1 and a fresh run without --dry-run or --resume')
         if args.eval_every:
             p.error('--probe-groups samples training prompts only and cannot run --eval-every')
-        if any((args.hf_repo, args.time_limit, args.upload_buffer, args.wandb_project, args.wandb_entity)):
+        if any((args.hf_repo, args.time_limit, args.stop_after, args.upload_buffer, args.wandb_project, args.wandb_entity)):
             p.error('--probe-groups is local only and does not support uploads, time limits or W&B')
         args.no_hf_upload = args.no_wandb = True
     if not args.resume:

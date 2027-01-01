@@ -73,7 +73,7 @@ class VerifierTests(unittest.TestCase):
 
     def test_invalid_probe_arguments_fail_before_loading(self):
         base = ['--init-full', 'missing', '--data', 'missing', '--probe-groups', '2']
-        for options in (['--dry-run'], ['--hf-repo', 'org/repo'], ['--time-limit', '1h'],
+        for options in (['--dry-run'], ['--hf-repo', 'org/repo'], ['--time-limit', '1h'], ['--stop-after', '1h'],
                         ['--resume', 'missing'], ['--probe-groups', '0'],
                         ['--rollout-batch-size', '5'], ['--rollout-batch-size', '0'],
                         ['--device', 'tpu', '--rollout-batch-size', '2']):

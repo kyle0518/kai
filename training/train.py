@@ -341,6 +341,7 @@ def train(args, stack):
         group = distributed.Group.open(args.device, stack)
     lead = group is None or group.rank == 0
     budget = getattr(args, 'budget', None)
+    checkpoint_timer = getattr(args, 'checkpoint_timer', None)
     backup_repo = getattr(args, 'backup_repo', None)
     if lead and backup_repo:
         from .timebox import private_api
@@ -701,6 +702,8 @@ def train(args, stack):
                                         same_validation=splits['validation']['sha256'] == history[-1]['validation_sha256'])
     if budget:
         info['budget'] = budget.info()
+    if checkpoint_timer:
+        info['checkpoint_timer'] = checkpoint_timer.info()
     if batching_policy is not None:
         info['batching'] = batching_policy.record()
         info['batching_metrics'] = plan_for_epoch.epoch_zero_metrics
@@ -974,6 +977,20 @@ def train(args, stack):
         # Complete its publication before reading and hashing its files.
         blocked = flush_checkpoint()
         return blocked, periodic_backup.publish(out, step, group=group)
+
+    def insurance_checkpoint(prior_upload=None):
+        if checkpoint_timer is None or not checkpoint_timer.requested(group, device):
+            return 0., None
+        # This runs only after a successful update. Reuse the ordinary scheduled
+        # (or terminal pre-validation) snapshot, including an in-flight writer.
+        blocked = flush_checkpoint()
+        phase = 'finalize' if done() else 'train'
+        same_snapshot = saved == (step, attempt, phase) and not validation_dirty
+        if not same_snapshot:
+            blocked += save_checkpoint(out / 'checkpoint.pt')
+        event = checkpoint_timer.publish(out, backup_repo, step, attempt, phase,
+                                         group=group, prior_upload=prior_upload if same_snapshot else None)
+        return blocked, event
 
     def best_write_deferred_by_budget():
         if budget is None:
@@ -1294,11 +1311,13 @@ def train(args, stack):
                 # this step is scheduled for saving or promotes a new best.
                 with update_stream.span('checkpoint'):
                     checkpoint_elapsed = save_for_attempt(True)
+                    blocked, timer_event = insurance_checkpoint()
+                    checkpoint_elapsed += blocked
                 # The legacy best path can replace a referenced best during
                 # validation without refreshing the pre-validation ordinary
                 # checkpoint. Back up before that replacement. The validation
                 # engine refreshes its ordinary snapshot after validation.
-                if validation_engine is None:
+                if validation_engine is None and timer_event is None:
                     blocked, backup_event = upload_periodic()
                     checkpoint_elapsed += blocked
                     if backup_event is not None:
@@ -1468,10 +1487,21 @@ def train(args, stack):
                     if validation_dirty and (step % args.save_every == 0
                                              or validation_engine.best_step != previous_best_step):
                         checkpoint_elapsed += save_checkpoint(out / 'checkpoint.pt')
-                    blocked, backup_event = upload_periodic()
+                    if timer_event is None:
+                        blocked, timer_event = insurance_checkpoint()
+                        checkpoint_elapsed += blocked
+                    if timer_event is None:
+                        blocked, backup_event = upload_periodic()
+                        checkpoint_elapsed += blocked
+                        if backup_event is not None:
+                            row['hub_backup'] = backup_event
+                # A timer may mature during validation or an ordinary upload at
+                # this same update. Reuse the exact snapshot and confirmed upload.
+                if timer_event is None:
+                    blocked, timer_event = insurance_checkpoint(row.get('hub_backup'))
                     checkpoint_elapsed += blocked
-                    if backup_event is not None:
-                        row['hub_backup'] = backup_event
+                if timer_event is not None:
+                    row['checkpoint_timer'] = timer_event
                 if profiler:
                     update_stream.finish(profiler, n, rank_metrics)
                 row['checkpoint_seconds'] = checkpoint_elapsed + best_elapsed
@@ -1639,6 +1669,8 @@ def train(args, stack):
         summary['async_checkpoint'] = writer.report()
     if periodic_backup:
         summary['periodic_hub_backup'] = periodic_backup.report()
+    if checkpoint_timer:
+        summary['checkpoint_timer'] = checkpoint_timer.report()
     accounted_seconds = training_seconds_total + validation_seconds_total + checkpoint_seconds_total
     summary['validation_overhead_fraction'] = (
         validation_seconds_total / accounted_seconds if accounted_seconds > 0 else 0.)

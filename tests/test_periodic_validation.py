@@ -296,7 +296,7 @@ class PeriodicValidationTests(unittest.TestCase):
                 '--data', str(self.root / 'cpt'), '--max-steps', '2',
                 '--batch-size', '1', '--gradient-accumulation', '1',
                 '--eval-every', '1', '--save-best', '--no-data-cache', '--no-wandb',
-                '--time-limit', '100s', '--upload-buffer', '10s', '--hf-repo', 'org/private',
+                '--stop-after', '100s', '--upload-buffer', '10s', '--hf-repo', 'org/private',
                 '--output', str(self.root / 'paused'),
             ], started=1000.)
 
@@ -336,7 +336,7 @@ class PeriodicValidationTests(unittest.TestCase):
                 '--batch-size', '1', '--gradient-accumulation', '1',
                 '--eval-every', '1', '--save-best', '--save-every', '1',
                 '--no-data-cache', '--no-wandb',
-                '--time-limit', '100s', '--upload-buffer', '10s', '--hf-repo', 'org/private',
+                '--stop-after', '100s', '--upload-buffer', '10s', '--hf-repo', 'org/private',
                 '--output', str(self.root / 'deferred'),
             ], started=1000.)
 
@@ -377,7 +377,7 @@ class PeriodicValidationTests(unittest.TestCase):
                 '--batch-size', '1', '--gradient-accumulation', '1',
                 '--eval-every', '1', '--save-best', '--save-every', '1',
                 '--no-data-cache', '--no-wandb',
-                '--time-limit', '100s', '--upload-buffer', '10s', '--hf-repo', 'org/private',
+                '--stop-after', '100s', '--upload-buffer', '10s', '--hf-repo', 'org/private',
                 '--output', str(self.root / 'best-deferred'),
             ], started=1000.)
 
@@ -399,7 +399,7 @@ class PeriodicValidationTests(unittest.TestCase):
                 '--batch-size', '1', '--gradient-accumulation', '1',
                 '--eval-every', '1', '--save-best', '--save-every', '100',
                 '--no-data-cache', '--no-wandb',
-                '--time-limit', '100s', '--upload-buffer', '10s', '--hf-repo', 'org/private',
+                '--stop-after', '100s', '--upload-buffer', '10s', '--hf-repo', 'org/private',
                 '--output', str(self.root / 'first-best-deferred'),
             ], started=1000.)
 
@@ -436,7 +436,7 @@ class PeriodicValidationTests(unittest.TestCase):
                 '--data', str(self.root / 'cpt'), '--max-steps', '2',
                 '--batch-size', '1', '--gradient-accumulation', '1',
                 '--eval-every', '1', '--no-data-cache', '--no-wandb',
-                '--time-limit', '100s', '--upload-buffer', '10s', '--hf-repo', 'org/private',
+                '--stop-after', '100s', '--upload-buffer', '10s', '--hf-repo', 'org/private',
                 '--output', str(self.root / 'no-best'),
             ], started=1000.)
 

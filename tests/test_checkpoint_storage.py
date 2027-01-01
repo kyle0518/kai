@@ -124,7 +124,7 @@ def test_exact_source_bridge():
     from hashlib import sha256
     from training.data_cache_compat import (
         CHECKPOINT_STORAGE, MODEL_RUNTIME_FIXES, CPT_CONTINUATION_SOURCES,
-        LR_TELEMETRY, CPT_WANDB_CONTINUOUS, pre_cpt_tokens_match)
+        LR_TELEMETRY, CPT_WANDB_CONTINUOUS, CHECKPOINT_TIMER, pre_cpt_tokens_match)
 
     root = Path(__file__).resolve().parents[1] / 'training'
     # Keep the older storage bridge as a historical anchor, then verify the
@@ -135,7 +135,7 @@ def test_exact_source_bridge():
     before['qwen.py'] = MODEL_RUNTIME_FIXES['qwen.py'][0]
     before['full.py'] = CPT_CONTINUATION_SOURCES['full.py'][0]
     latest = {**CHECKPOINT_STORAGE, **MODEL_RUNTIME_FIXES, **CPT_CONTINUATION_SOURCES,
-              **LR_TELEMETRY, **CPT_WANDB_CONTINUOUS}
+              **LR_TELEMETRY, **CPT_WANDB_CONTINUOUS, **CHECKPOINT_TIMER}
     expected = {name: latest[name][1] for name in names}
     assert sources == expected
     previous = dict(stage='cpt', data={'train': 'same'}, source_sha256=before)

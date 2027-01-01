@@ -136,7 +136,7 @@ class FSDP2Tests(unittest.TestCase):
                 return run_command([
                     sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nproc-per-node=2',
                     str(worker), '--fsdp2', '--device', 'cpu', '--model', 'tiny', '--data', 'data',
-                    '--output', name, '--time-limit', '100', '--upload-buffer', '10',
+                    '--output', name, '--stop-after', '100', '--upload-buffer', '10',
                     '--hf-repo', 'org/private', '--gradient-accumulation', '1', '--max-steps', '2',
                     '--save-every', str(save_every), '--eval-every', '0', '--validation-windows', '1',
                     '--no-data-cache', '--no-wandb',

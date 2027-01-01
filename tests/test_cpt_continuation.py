@@ -79,7 +79,7 @@ def test_real_A_pause_B_resume_B_then_C_with_fixed_validation_and_backups():
             result=update(*args,**kwargs);now[0]=1093.;return result
         with patch.object(timebox,'monotonic',side_effect=lambda:now[0]), patch.object(train,'update',side_effect=after_update):
             result=cli.main([*common,'--data',str(b),'--output',str(part),'--init-full',str(restored),
-                             '--max-steps','3','--time-limit','100s','--upload-buffer','10s','--hf-repo',repo],started=1000.)
+                             '--max-steps','3','--stop-after','100s','--upload-buffer','10s','--hf-repo',repo],started=1000.)
         assert (part/'pause.json').is_file() and not (part/'summary.json').exists()
         bpart=state(part);assert bpart['step']==1
         assert {int(v['step']) for v in bpart['optimizer']['state'].values()}=={1}
@@ -207,7 +207,8 @@ def test_source_bridge_preserves_same_data_only(version):
     # by CPT's execution signature.
     telemetry = compat.LR_TELEMETRY
     tracking = compat.CPT_WANDB_CONTINUOUS
-    pairs = {**runtime, **mix, **continuation, **telemetry, **tracking}
+    timer = compat.CHECKPOINT_TIMER
+    pairs = {**runtime, **mix, **continuation, **telemetry, **tracking, **timer}
     sources = {}
     for name, pair in pairs.items():
         folder = 'kai_model' if name == 'lastkv.py' else 'training'
@@ -227,12 +228,13 @@ def test_source_bridge_preserves_same_data_only(version):
             old[name] = changes[name][0]
         return dict(signature, source_sha256=old)
 
-    pre_tracking = before(current, tracking)
+    pre_timer = before(current, timer)
+    pre_tracking = before(pre_timer, tracking)
     pre_telemetry = before(pre_tracking, telemetry)
     prior = before(pre_telemetry, continuation)
     pre_runtime = before(prior, runtime)
     historic = before(pre_runtime, mix)
-    candidates = [pre_tracking, pre_telemetry, prior, pre_runtime]
+    candidates = [pre_timer, pre_tracking, pre_telemetry, prior, pre_runtime]
     if version == 1:
         candidates.append(historic)
     else:

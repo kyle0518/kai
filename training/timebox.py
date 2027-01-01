@@ -32,15 +32,19 @@ def seconds(raw):
 
 
 def add_options(p):
-    p.add_argument('--time-limit', type=seconds, metavar='4h',
-                   help='wall time from command startup; terminal validation/publication may finish; '
-                        'requires a private Hub repo')
-    p.add_argument('--upload-buffer', type=seconds, metavar='15m', help='reserve for saving and uploading (default: min(15m, 20%% of limit))')
+    timers = p.add_mutually_exclusive_group()
+    timers.add_argument('--checkpoint-after', '--time-limit', dest='time_limit', type=seconds, metavar='4h',
+                        help='one insurance checkpoint after wall time from command startup; '
+                             'upload if a private Hub repo is configured, then keep training')
+    timers.add_argument('--stop-after', type=seconds, metavar='4h',
+                        help='safely pause training before a wall-time deadline; requires a private Hub repo')
+    p.add_argument('--upload-buffer', type=seconds, metavar='15m',
+                   help='only with --stop-after: reserve for saving and uploading (default: min(15m, 20%% of limit))')
     p.add_argument('--hf-repo', metavar='OWNER/PRIVATE_MODEL_REPO',
                    help='back up to this private Hugging Face model repo (overrides HF_CHECKPOINT_REPO)')
     p.add_argument('--hf-upload-every', type=int, metavar='N',
                    help='upload every N scheduled local checkpoints (default 1 with a private repo; '
-                        '0 uploads only at completion or a timed pause)')
+                        '0 uploads only at completion, an insurance checkpoint or a timed pause)')
     p.add_argument('--no-hf-upload', action='store_true',
                    help='ignore HF_CHECKPOINT_REPO and do not back up this run')
 
@@ -52,8 +56,12 @@ def configure(p, args, started):
         p.error('--finalize-only cannot be combined with --dry-run')
     if args.hf_repo is not None and args.no_hf_upload:
         p.error('--hf-repo and --no-hf-upload are mutually exclusive')
-    if args.dry_run and any(v is not None for v in (args.time_limit, args.upload_buffer, args.hf_repo)):
-        p.error('Hub backup and time limits require an actual training run, not --dry-run')
+    stop_after = getattr(args, 'stop_after', None)
+    args.checkpoint_timer = None
+    if args.upload_buffer is not None and stop_after is None:
+        p.error('--upload-buffer now requires --stop-after; --time-limit / --checkpoint-after saves once and continues')
+    if args.dry_run and any(v is not None for v in (args.time_limit, stop_after, args.upload_buffer, args.hf_repo)):
+        p.error('Hub backup and checkpoint/stop timers require an actual training run, not --dry-run')
     repo = None
     if not args.no_hf_upload and not args.dry_run:
         repo = args.hf_repo if args.hf_repo is not None else (os.environ.get(REPO_ENV) or None)
@@ -65,16 +73,17 @@ def configure(p, args, started):
             p.error('--hf-upload-every must be nonnegative')
         if cadence > 0 and not repo:
             p.error('--hf-upload-every requires an enabled private Hub backup repo')
-    if args.time_limit is None:
-        if args.upload_buffer is not None:
-            p.error('--upload-buffer requires --time-limit')
+    if args.time_limit is not None:
+        args.checkpoint_timer = CheckpointTimer(started, args.time_limit)
+        return repo, None
+    if stop_after is None:
         return repo, None
     if not repo:
-        p.error('--time-limit needs --hf-repo OWNER/PRIVATE_MODEL_REPO or HF_CHECKPOINT_REPO')
-    reserve = args.upload_buffer if args.upload_buffer is not None else min(900., args.time_limit * .2)
-    if reserve >= args.time_limit:
-        p.error('--upload-buffer must be shorter than --time-limit')
-    return repo, Budget(started, args.time_limit, reserve, repo)
+        p.error('--stop-after needs --hf-repo OWNER/PRIVATE_MODEL_REPO or HF_CHECKPOINT_REPO')
+    reserve = args.upload_buffer if args.upload_buffer is not None else min(900., stop_after * .2)
+    if reserve >= stop_after:
+        p.error('--upload-buffer must be shorter than --stop-after')
+    return repo, Budget(started, stop_after, reserve, repo)
 
 
 def private_api(repo, *, with_info=False):
@@ -370,6 +379,110 @@ def _pause_failure_message(rank, local_error, failures):
     reports = '; '.join(f'rank {source}: {message}' for source, message in sorted(failures.items()))
     return (f'Checkpoint pause failed on rank {rank}: {local_text}; '
             f'originating rank {source}: {message}; rank reports: {reports}')
+
+
+@dataclass
+class CheckpointTimer:
+    """One insurance snapshot at the first safe boundary at/after the timer.
+
+    It establishes a durable recovery point, not a training stop or a new
+    optimizer schedule. A resumed command starts its own one-shot timer.
+    """
+    started: float
+    limit: float
+    event: dict | None = None
+    triggered_elapsed: float | None = None
+
+    def elapsed(self):
+        return max(0., monotonic() - self.started)
+
+    def info(self):
+        return dict(checkpoint_after_seconds=self.limit, mode='one_shot_continue')
+
+    def report(self):
+        return {**self.info(), **(self.event or {'status': 'not_triggered'})}
+
+    def requested(self, group=None, device=None):
+        if self.event is not None:
+            return False
+        due = False
+        if group is None or group.rank == 0:
+            elapsed = self.elapsed()
+            due = elapsed >= self.limit
+            if due and self.triggered_elapsed is None:
+                self.triggered_elapsed = elapsed
+        if group is None:
+            return due
+        import torch
+        import torch.distributed as dist
+        flag = torch.tensor([int(due)], dtype=torch.uint8, device=device)
+        dist.broadcast(flag, src=0)
+        return bool(flag.item())
+
+    def publish(self, out, repo, step, attempt, phase, *, group=None, prior_upload=None):
+        """Use the already-durable ordinary snapshot; synchronize all ranks.
+
+        Upload failures retain the local snapshot and do not stop training.
+        A local checkpoint that cannot be verified is a hard error instead.
+        """
+        outcome = None
+        receipt_path = out / 'backup.timer.json'
+        if group is None or group.rank == 0:
+            try:
+                from . import hub_generation as gen
+
+                stage = _resolve_stage(out)
+                state = gen.load_checkpoint(out / gen.PRIMARY, stage)
+                extra = state.get('extra') or {}
+                attempt_key = 'attempts' if stage == 'rl' else 'attempt'
+                if (state['step'], extra.get(attempt_key), extra.get('phase')) != (step, attempt, phase):
+                    raise RuntimeError('Insurance timer requires the exact durable checkpoint for this update')
+                del state
+                result = dict(step=step, attempt=attempt, phase=phase, checkpoint='checkpoint.pt',
+                              checkpoint_after_seconds=self.limit,
+                              triggered_elapsed_seconds=(self.triggered_elapsed
+                                                         if self.triggered_elapsed is not None else self.elapsed()),
+                              saved_elapsed_seconds=self.elapsed(), elapsed_seconds=self.elapsed(),
+                              status='saved_locally', stage=stage)
+                previous = None
+                if repo and prior_upload and prior_upload.get('status') == 'periodic_uploaded':
+                    try:
+                        saved = json.loads((out / 'backup.periodic.json').read_text(encoding='utf-8'))
+                        if (saved.get('step') == step and saved.get('status') == 'periodic_uploaded'
+                                and saved['remote'].get('repo') == repo):
+                            previous = saved['remote']
+                    except (OSError, ValueError, KeyError, TypeError):
+                        pass
+                try:
+                    if previous is not None:
+                        result.update(status='timer_uploaded', remote=previous, coalesced_periodic=True)
+                        atomic_json(receipt_path, result)
+                    elif repo:
+                        result['hf_repo'] = repo
+                        _publish(out, repo, receipt_path.name, result, stage=stage,
+                                 uploaded_status='timer_uploaded', elapsed=self.elapsed)
+                    else:
+                        atomic_json(receipt_path, result)
+                except Exception as error:
+                    if repo and previous is None:
+                        result.update(status='upload_unverified', elapsed_seconds=self.elapsed())
+                    print(f'Warning: insurance checkpoint at step {step} is saved locally; '
+                          f'backup/receipt not confirmed ({type(error).__name__}). Training continues.',
+                          flush=True)
+                print(json.dumps({'checkpoint_timer': result}, ensure_ascii=False), flush=True)
+                outcome = (result, None)
+            except Exception as error:
+                outcome = (None, f'{type(error).__name__}: {error}')
+        if group is not None:
+            import torch.distributed as dist
+            message = [outcome]
+            dist.broadcast_object_list(message, src=0)
+            outcome = message[0]
+        result, failure = outcome
+        if failure:
+            raise RuntimeError(f'Insurance checkpoint failed: {failure}')
+        self.event = result
+        return result
 
 
 @dataclass

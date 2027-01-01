@@ -314,9 +314,17 @@ def validation_at_buckets(signature):
     """Build the last source manifest before reverting length buckets for resume tests."""
     from training import data_cache_compat as compat
 
-    signature = compat.before_packed_projection_batch(signature)
-    if signature is None:
-        raise AssertionError('Validation fixture no longer matches before_packed_projection_batch')
+    # Walk each current exact source bridge before constructing the older
+    # validation-prefix fixture; never mix source pins from different releases.
+    for bridge in (compat.before_checkpoint_timer, compat.before_cpt_wandb_continuous,
+                   compat.before_lr_telemetry,
+                   lambda s: compat._before_source_change(s, compat.CPT_CONTINUATION_SOURCES),
+                   compat.before_model_runtime_fixes,
+                   lambda s: compat._before_source_change(s, compat.CHECKPOINT_STORAGE),
+                   compat.before_packed_projection_batch):
+        signature = bridge(signature)
+        if signature is None:
+            raise AssertionError(f'Validation fixture no longer matches {bridge.__name__}')
     if signature['source_sha256'].get('execution.py') == compat.PLAN_PREFETCH_DEFAULTS['execution.py'][1]:
         signature = compat._before_source_change(signature, compat.PLAN_PREFETCH_DEFAULTS, anchor='execution.py')
     for bridge in (compat.before_hybrid_ce, compat.before_packing_runtime, compat.before_shared_ce, compat.before_independent_offload,

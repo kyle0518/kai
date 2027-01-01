@@ -1707,6 +1707,24 @@ def before_cpt_wandb_continuous(current):
     return _before_source_change(current, CPT_WANDB_CONTINUOUS)
 
 
+# The insurance timer affects only durable checkpoints and their publication.
+# The ordinary optimizer, data cursor, schedule and signature stay exact.
+CHECKPOINT_TIMER = {
+    'train.py': ('83a0ef9fa239d42f8bbf4eaca120a6614745deb90e43d3abb5f7f3e8e1a62e38',
+        'ab96d7776676a06ea7cb9832331c651556cf1add2d726c44ad50db3ae46ffae7'),
+    'rl.py': ('c065b2193c1255db36aaddd584a3b593d278ee0ee1b17806d3acdf50162c19fb',
+        'd17781eb7b4e34878e6035487337140f2217c8b07b1cfb396db219368c645771'),
+}
+
+
+def before_checkpoint_timer(current):
+    sources = current.get('source_sha256', {})
+    required = {'train.py', 'rl.py'} if current.get('stage') == 'rl' else {'train.py'}
+    if not required <= sources.keys():
+        return None
+    return _before_source_change(current, CHECKPOINT_TIMER)
+
+
 def pre_cpt_tokens_match(previous, current):
     """Match resume signatures without accepting a missing execution pin."""
     if not isinstance(current, dict) or not _plan_storage_pin_matches(current):
@@ -1720,6 +1738,10 @@ def _pre_cpt_tokens_match(previous, current):
     if not isinstance(previous, dict):
         return False
     sources, old = current.get('source_sha256', {}), previous.get('source_sha256', {})
+    if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
+           for name, pair in CHECKPOINT_TIMER.items()):
+        prior = before_checkpoint_timer(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
            for name, pair in CPT_WANDB_CONTINUOUS.items()):
         prior = before_cpt_wandb_continuous(current)

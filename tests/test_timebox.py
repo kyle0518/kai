@@ -118,13 +118,39 @@ class BudgetTests(unittest.TestCase):
                 timebox.seconds(bad)
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()), patch.dict(os.environ):
             os.environ.pop('HF_CHECKPOINT_REPO', None)
-            cli.main(['train','cpt','--time-limit','1h','--data','does-not-exist','--output','nothing'])
+            cli.main(['train','cpt','--stop-after','1h','--data','does-not-exist','--output','nothing'])
         with TemporaryDirectory() as td:
             f = Path(td)/'checkpoint.pt'; f.write_bytes(b'example')
             with patch('huggingface_hub.HfApi') as api, self.assertRaisesRegex(ValueError,'PRIVATE'):
                 api.return_value.repo_info.return_value.private = False
                 timebox.upload(f, 'example/private', 'test/checkpoint.pt')
             api.return_value.create_commit.assert_not_called()
+
+    def test_insurance_timer_cli_and_explicit_stop_are_unambiguous(self):
+        from argparse import ArgumentParser
+
+        p = ArgumentParser()
+        p.add_argument('--dry-run', action='store_true')
+        timebox.add_options(p)
+        with patch.dict(os.environ, {}, clear=True), redirect_stderr(io.StringIO()) as errors:
+            for alias in ('--time-limit', '--checkpoint-after'):
+                args = p.parse_args([alias, '100s'])
+                self.assertEqual(timebox.configure(p, args, 1000.), (None, None))
+                self.assertEqual(args.checkpoint_timer.info(), dict(checkpoint_after_seconds=100.,
+                                                                    mode='one_shot_continue'))
+                with patch.object(timebox, 'monotonic', return_value=1099.):
+                    self.assertFalse(args.checkpoint_timer.requested())
+                with patch.object(timebox, 'monotonic', return_value=1100.):
+                    self.assertTrue(args.checkpoint_timer.requested())
+            with self.assertRaises(SystemExit):
+                timebox.configure(p, p.parse_args(['--time-limit','100s','--upload-buffer','10s']), 1000.)
+            self.assertIn('--upload-buffer now requires --stop-after', errors.getvalue())
+            with self.assertRaises(SystemExit):
+                p.parse_args(['--time-limit','100s','--stop-after','100s'])
+            args = p.parse_args(['--stop-after','100s','--hf-repo','test/private'])
+            repo, budget = timebox.configure(p, args, 1000.)
+            self.assertEqual((repo,budget.reserve), ('test/private',20.))
+            self.assertIsNone(args.checkpoint_timer)
 
     def test_checkpoint_environment_name_and_precedence(self):
         from argparse import ArgumentParser
@@ -280,7 +306,7 @@ class BudgetTests(unittest.TestCase):
 
     def test_dry_run_rejects_explicit_upload_options(self):
         with patch.dict(os.environ, HF_CHECKPOINT_REPO='org/default'), redirect_stderr(io.StringIO()):
-            for flags in (['--hf-repo', 'org/private'], ['--time-limit', '100s'],
+            for flags in (['--hf-repo', 'org/private'], ['--time-limit', '100s'], ['--stop-after', '100s'],
                           ['--upload-buffer', '10s']):
                 with self.subTest(flags=flags), self.assertRaises(SystemExit), patch.object(
                         timebox, 'private_api', side_effect=AssertionError):
@@ -333,6 +359,161 @@ class BudgetTests(unittest.TestCase):
                              json.loads((root/'flag/summary.json').read_text()))
 
     @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'needs training dependencies')
+    def test_insurance_timer_forces_one_backup_at_50_or_100_and_keeps_training(self):
+        import torch
+        from .test_sft import tiny_model
+        from .resume_helpers import state_digest
+
+        with TemporaryDirectory() as td, ExitStack() as st:
+            root = Path(td)
+            tiny_model(root/'tiny')
+            cli.main(['prepare','cpt','--smoke','--output',str(root/'data')])
+            st.enter_context(redirect_stdout(io.StringIO()))
+            st.enter_context(patch.dict(os.environ, HF_HUB_OFFLINE='1', KAI_LOG_FORMAT='json'))
+            os.environ.pop('HF_CHECKPOINT_REPO', None)
+            st.callback(torch.set_num_threads,torch.get_num_threads())
+            torch.set_num_threads(1)
+            base = ['train','cpt','--device','cpu','--model',str(root/'tiny'),'--data',str(root/'data'),
+                    '--gradient-accumulation','1','--epochs','100','--max-length','16','--validation-windows','1',
+                    '--eval-every','0','--no-wandb','--no-data-cache','--optimizer','adamw','--save-every','50']
+            update, save = train.update, train.checkpoint
+            for threshold, failed in ((50,False),(100,False),(150,True)):
+                with self.subTest(threshold=threshold,failed=failed):
+                    out = root/f'run-{threshold}'
+                    hub = Hub()
+                    now, updates, writes, captured = [1000.],[0],[],[]
+                    timer_file = root/f'timer-{threshold}.pt'
+                    def clocked(*args, **kwargs):
+                        if updates[0] == threshold:
+                            snapshot = torch.load(out/'checkpoint.pt', map_location='cpu', weights_only=True)
+                            self.assertEqual((snapshot['step'], snapshot['extra']['phase']), (threshold,'train'))
+                            timer_file.write_bytes((out/'checkpoint.pt').read_bytes())
+                            receipt = json.loads((out/'backup.timer.json').read_text())
+                            self.assertEqual(receipt['step'],threshold)
+                            self.assertEqual(receipt['elapsed_seconds'],threshold)
+                            self.assertEqual(receipt['triggered_elapsed_seconds'],threshold)
+                            if failed:
+                                self.assertEqual(receipt['status'],'upload_unverified')
+                                prior = json.loads((out/'backup.periodic.json').read_text())
+                                self.assertEqual(prior['step'],100)
+                                self.assertEqual(prior['remote']['revision'],hub.heads['test/private'])
+                            else:
+                                self.assertEqual(receipt['status'],'timer_uploaded')
+                                self.assertEqual(receipt['remote']['revision'],hub.heads['test/private'])
+                            captured.append(receipt)
+                            hub.fail_upload=False
+                        result=update(*args,**kwargs)
+                        updates[0]+=1
+                        now[0]=1000.+updates[0]
+                        if failed and updates[0]==threshold: hub.fail_upload=True
+                        return result
+                    def record(path,signature,step,*args,**kwargs):
+                        writes.append((step,kwargs.get('extra',{}).get('phase')))
+                        return save(path,signature,step,*args,**kwargs)
+                    with (patch.object(timebox,'monotonic',side_effect=lambda:now[0]),
+                          patch.object(timebox,'private_api',side_effect=hub.private_api),
+                          patch.object(train,'update',side_effect=clocked),
+                          patch.object(train,'checkpoint',side_effect=record)):
+                        result=cli.main([*base,'--output',str(out),'--max-steps',str(threshold+1),
+                                         '--time-limit',f'{threshold}s','--hf-repo','test/private',
+                                         '--hf-upload-every','2',
+                                         *(['--async-checkpoint-mib','32'] if threshold==50 else [])],started=1000.)
+                    self.assertTrue(result['training_complete'])
+                    self.assertEqual(result['step'],threshold+1)
+                    self.assertEqual(writes.count((threshold,'train')),1)
+                    self.assertEqual(len(captured),1)
+                    self.assertEqual(result['checkpoint_timer']['step'],threshold)
+                    self.assertFalse((out/'pause.json').exists())
+                    uploaded=[]
+                    for call in hub.calls:
+                        payload=hub.revisions[('test/private',call['revision'])][timebox.remote_path('cpt')]
+                        remote=torch.load(io.BytesIO(payload),weights_only=True,map_location='cpu')
+                        uploaded.append((remote['step'],remote['extra']['phase']))
+                    self.assertEqual(uploaded, [(100,'train'),(151,'publish')] if failed else
+                                     [(threshold,'train'),(threshold+1,'publish')])
+                    if threshold==50:
+                        resumed=root/'resumed'
+                        # A new command independently starts its one-shot timer.
+                        now[0]=2000.
+                        def next_update(*args,**kwargs):
+                            result=update(*args,**kwargs);now[0]=2001.;return result
+                        with (patch.object(timebox,'monotonic',side_effect=lambda:now[0]),
+                              patch.object(train,'update',side_effect=next_update)):
+                            summary=cli.main([*base,'--output',str(resumed),'--max-steps','51',
+                                              '--resume',str(timer_file),'--checkpoint-after','1s',
+                                              '--no-hf-upload'],started=2000.)
+                        self.assertEqual(summary['checkpoint_timer']['step'],51)
+                        self.assertEqual(summary['checkpoint_timer']['status'],'saved_locally')
+                        a,b=[torch.load(x/'checkpoint.pt',weights_only=True,map_location='cpu')
+                             for x in (out,resumed)]
+                        self.assertEqual(state_digest(a['full']),state_digest(b['full']))
+                        self.assertEqual(state_digest(a['optimizer']),state_digest(b['optimizer']))
+
+    @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'needs training dependencies')
+    def test_insurance_timer_matures_during_regular_upload_and_reuses_receipt(self):
+        import torch
+        from .test_sft import tiny_model
+        with TemporaryDirectory() as td, ExitStack() as st:
+            root=Path(td);tiny_model(root/'tiny')
+            cli.main(['prepare','sft','--output',str(root/'data')])
+            st.enter_context(redirect_stdout(io.StringIO()))
+            st.enter_context(patch.dict(os.environ,HF_HUB_OFFLINE='1'))
+            st.callback(torch.set_num_threads,torch.get_num_threads())
+            torch.set_num_threads(1)
+            hub=Hub();now=[1000.]
+            commit=hub.create_commit
+            def clocked_commit(**kwargs):
+                result=commit(**kwargs)
+                if len(hub.calls)==1:
+                    now[0]=1001.
+                return result
+            with (patch.object(timebox,'monotonic',side_effect=lambda:now[0]),
+                  patch.object(timebox,'private_api',side_effect=hub.private_api),
+                  patch.object(hub,'create_commit',side_effect=clocked_commit)):
+                result=cli.main(['train','sft','--model',str(root/'tiny'),'--data',str(root/'data'),
+                                 '--device','cpu','--max-steps','2','--gradient-accumulation','1',
+                                 '--save-every','1','--output',str(root/'run'),'--checkpoint-after','1s',
+                                 '--hf-repo','test/private','--no-wandb'],started=1000.)
+            self.assertEqual(len(hub.calls),2)
+            receipt=json.loads((root/'run/backup.timer.json').read_text())
+            self.assertEqual(receipt['step'],1)
+            self.assertTrue(receipt['coalesced_periodic'])
+            self.assertEqual(receipt['remote']['revision'],hub.calls[0]['revision'])
+            self.assertTrue(result['training_complete'])
+
+    @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'needs training dependencies')
+    def test_insurance_timer_works_without_hub_and_coalesces_terminal_save(self):
+        import torch
+        from .test_sft import tiny_model
+        with TemporaryDirectory() as td, ExitStack() as st:
+            root=Path(td);tiny_model(root/'tiny')
+            cli.main(['prepare','sft','--output',str(root/'data')])
+            st.enter_context(redirect_stdout(io.StringIO()))
+            st.enter_context(patch.dict(os.environ, HF_HUB_OFFLINE='1'))
+            st.callback(torch.set_num_threads,torch.get_num_threads())
+            torch.set_num_threads(1)
+            update,save=train.update,train.checkpoint
+            now=[1000.]
+            writes=[]
+            def clocked(*args,**kwargs):
+                res=update(*args,**kwargs);now[0]=1001.;return res
+            def record(path,signature,step,*args,**kwargs):
+                writes.append((step,kwargs['extra']['phase']))
+                return save(path,signature,step,*args,**kwargs)
+            with (patch.object(timebox,'monotonic',side_effect=lambda:now[0]),
+                  patch.object(train,'update',side_effect=clocked),
+                  patch.object(train,'checkpoint',side_effect=record),
+                  patch.object(timebox,'private_api',side_effect=AssertionError('no Hub access'))):
+                result=cli.main(['train','sft','--model',str(root/'tiny'),'--data',str(root/'data'),
+                                 '--device','cpu','--max-steps','1','--gradient-accumulation','1',
+                                 '--save-every','50','--output',str(root/'run'),'--checkpoint-after','1s',
+                                 '--no-hf-upload','--no-wandb'],started=1000.)
+            self.assertEqual(writes,[(1,'finalize'),(1,'publish')])
+            self.assertEqual(result['checkpoint_timer']['status'],'saved_locally')
+            self.assertEqual(result['checkpoint_timer']['phase'],'finalize')
+            self.assertTrue(result['training_complete'])
+
+    @unittest.skipUnless(all(find_spec(p) for p in ('torch','transformers')), 'needs training dependencies')
     def test_real_update_upload_once_and_exact_resume(self):
         import torch
         from .test_sft import tiny_model
@@ -352,7 +533,7 @@ class BudgetTests(unittest.TestCase):
             st.enter_context(patch.object(timebox,'private_api',side_effect=hub.private_api))
             st.enter_context(patch.object(timebox,'monotonic',side_effect=lambda:now[0]))
             with patch.object(train,'update',side_effect=after_update):
-                cli.main([*base,'--output',str(stopped),'--time-limit','100s','--upload-buffer','10s',
+                cli.main([*base,'--output',str(stopped),'--stop-after','100s','--upload-buffer','10s',
                           '--hf-repo','test/private'],started=1000.)
             self.assertEqual(len(hub.calls),1)
             self.assertEqual(hub.source,stopped/'checkpoint.pt')
@@ -451,7 +632,7 @@ class BudgetTests(unittest.TestCase):
 
             with patch.object(train, 'update', side_effect=expire_after_update):
                 result = cli.main([*base, '--max-steps', '1', '--output', str(root / 'terminal'),
-                                   '--time-limit', '100s', '--upload-buffer', '10s',
+                                   '--stop-after', '100s', '--upload-buffer', '10s',
                                    '--hf-repo', 'org/private'], started=1000.)
             self.assertEqual(result['step'], 1)
             self.assertTrue((root / 'terminal/summary.json').is_file())
@@ -469,7 +650,7 @@ class BudgetTests(unittest.TestCase):
             with (patch.object(train, 'update', side_effect=fail_expired_update),
                   self.assertRaisesRegex(RuntimeError, 'No successful optimizer updates')):
                 cli.main([*base, '--epochs', '1', '--batch-size', '100', '--skip-bad-batch',
-                          '--output', str(root / 'no-updates'), '--time-limit', '100s',
+                          '--output', str(root / 'no-updates'), '--stop-after', '100s',
                           '--upload-buffer', '10s', '--hf-repo', 'org/private'], started=1000.)
             self.assertEqual(len(hub.calls), uploads)
             self.assertFalse((root / 'no-updates/summary.json').exists())
@@ -666,7 +847,7 @@ class BudgetTests(unittest.TestCase):
             with (patch.object(rl, 'rollout', side_effect=mixed),
                   patch.object(rl, 'policy_step', side_effect=expire_after_policy)):
                 result = cli.main([*base, '--max-steps', '1', '--output', str(root / 'terminal'),
-                                   '--time-limit', '100s', '--upload-buffer', '10s',
+                                   '--stop-after', '100s', '--upload-buffer', '10s',
                                    '--hf-repo', 'org/private'], started=1000.)
             self.assertEqual((result['step'], result['attempts']), (1, 2))
             self.assertTrue((root / 'terminal/summary.json').is_file())
@@ -686,7 +867,7 @@ class BudgetTests(unittest.TestCase):
             with (patch.object(rl, 'rollout', side_effect=equal_reward_until_deadline),
                   self.assertRaisesRegex(RuntimeError, 'No mixed-reward groups')):
                 cli.main([*base, '--epochs', '1', '--max-steps', '1', '--output', str(root / 'no-signal'),
-                          '--time-limit', '100s', '--upload-buffer', '10s',
+                          '--stop-after', '100s', '--upload-buffer', '10s',
                           '--hf-repo', 'org/private'], started=1000.)
             self.assertEqual(len(hub.calls), uploads)
             self.assertFalse((root / 'no-signal/pause.json').exists())
@@ -797,6 +978,117 @@ class BudgetTests(unittest.TestCase):
                           '--resume', str(legacy / 'checkpoint.pt')])
             self.assertEqual(len(hub.calls), 2)
 
+    def test_timer_rank_zero_decision_and_failed_upload_are_shared_with_peer(self):
+        import torch
+
+        with TemporaryDirectory() as td, ExitStack() as stack:
+            out=Path(td)
+            (out/'run.json').write_text(json.dumps({'signature':{'stage':'cpt'}}))
+            path=out/'checkpoint.pt'
+            torch.save(dict(signature=dict(stage='cpt',method='full'),step=50,
+                            extra=dict(attempt=50,phase='train')),path)
+            original=path.read_bytes()
+            hub=Hub()
+            hub.fail_upload=True
+            zero,peer=SimpleNamespace(rank=0),SimpleNamespace(rank=1)
+            a,b=timebox.CheckpointTimer(1000.,50.),timebox.CheckpointTimer(2000.,50.)
+            flag,message=[],[]
+            def broadcast(tensor,src):
+                self.assertEqual(src,0)
+                if not flag:flag.append(tensor.clone())
+                else:tensor.copy_(flag[0])
+            def broadcast_object(items,src):
+                self.assertEqual(src,0)
+                if not message:message.append(items[0])
+                else:items[0]=message[0]
+            stack.enter_context(patch.object(timebox,'private_api',side_effect=hub.private_api))
+            stack.enter_context(patch.object(timebox,'monotonic',return_value=1050.))
+            stack.enter_context(patch('torch.distributed.broadcast',side_effect=broadcast))
+            stack.enter_context(patch('torch.distributed.broadcast_object_list',side_effect=broadcast_object))
+            self.assertTrue(a.requested(zero,torch.device('cpu')))
+            self.assertTrue(b.requested(peer,torch.device('cpu')))  # peer's clock is not due
+            first=a.publish(out,'test/private',50,50,'train',group=zero)
+            second=b.publish(out,'test/private',50,50,'train',group=peer)
+            self.assertEqual(first,second)
+            self.assertEqual(first['status'],'upload_unverified')
+            self.assertEqual(path.read_bytes(),original)
+            self.assertFalse(a.requested(zero,torch.device('cpu')))
+            self.assertFalse(b.requested(peer,torch.device('cpu')))
+            self.assertEqual(len(flag),1)
+            self.assertEqual(len(message),1)
+
+    @unittest.skipUnless(os.environ.get('GITHUB_ACTIONS') == 'true' or os.environ.get('KAI_TEST_DISTRIBUTED') == '1',
+                         'requires a runner allowing Gloo sockets')
+    def test_two_rank_insurance_timer_upload_failure_and_continuation(self):
+        import torch
+        from .test_sft import tiny_model
+
+        with TemporaryDirectory() as td:
+            root=Path(td)
+            tiny_model(root/'tiny')
+            cli.main(['prepare','sft','--output',str(root/'data')])
+            worker=root/'timer_worker.py'
+            worker.write_text(textwrap.dedent("""
+                import json, os, sys, torch
+                from pathlib import Path
+                from training import timebox, train
+                from tests.fake_hub import Hub
+                now=[1000.]
+                timebox.monotonic=lambda:now[0]
+                os.environ[timebox.ORIGIN]='1000'
+                rank=int(os.environ['RANK'])
+                output=Path(sys.argv[sys.argv.index('--output')+1])
+                class RankHub(Hub):
+                    def create_commit(self, **kwargs):
+                        assert rank==0
+                        state=torch.load(output/'checkpoint.pt',map_location='cpu',weights_only=True,mmap=True)
+                        step,phase=state['step'],state['extra']['phase']
+                        with (output/'upload-attempts.jsonl').open('a') as stream:
+                            print(json.dumps([step,phase]),file=stream)
+                        if step==1:
+                            raise ConnectionError('injected timer upload failure')
+                        return super().create_commit(**kwargs)
+                timebox.private_api=RankHub().private_api
+                update,checkpoint,run=train.update,train.checkpoint,train.train
+                writes=[]
+                def clocked(*args,**kwargs):
+                    result=update(*args,**kwargs);now[0]+=1. if rank==0 else .1;return result
+                def save(path,signature,step,*args,**kwargs):
+                    result=checkpoint(path,signature,step,*args,**kwargs)
+                    writes.append([step,kwargs['extra']['phase']]);return result
+                def observe(args,stack):
+                    result=run(args,stack)
+                    (output/f'rank-{rank}-result.json').write_text(json.dumps(
+                        {'timer':args.checkpoint_timer.event,'writes':writes}))
+                    return result
+                train.update,train.checkpoint,train.train=clocked,save,observe
+                train.main(sys.argv[1:],stage='sft')
+            """))
+            env={**os.environ,'HF_HUB_OFFLINE':'1','OMP_NUM_THREADS':'1','MKL_NUM_THREADS':'1',
+                 'GLOO_SOCKET_IFNAME':'lo',
+                 'PYTHONPATH':str(Path(__file__).resolve().parents[1])+os.pathsep+os.environ.get('PYTHONPATH','')}
+            for mode in ('ddp','fsdp2'):
+                with self.subTest(mode=mode):
+                    out=root/mode
+                    proc=run_command([sys.executable,'-m','torch.distributed.run','--standalone',
+                        '--nproc-per-node=2',str(worker),'--'+mode,'--device','cpu','--model','tiny',
+                        '--data','data','--output',str(out),'--time-limit','1s','--hf-repo','test/private',
+                        '--hf-upload-every','2','--save-every','1','--gradient-accumulation','1',
+                        '--max-steps','2','--eval-every','0','--no-data-cache','--no-wandb'],
+                        cwd=root,env=env,capture_output=True,text=True,timeout=180)
+                    self.assertEqual(proc.returncode,0,(proc.stdout+proc.stderr)[-7000:])
+                    events=[json.loads((out/f'rank-{rank}-result.json').read_text()) for rank in (0,1)]
+                    self.assertEqual(events[0]['timer'],events[1]['timer'])
+                    self.assertEqual(events[0]['timer']['status'],'upload_unverified')
+                    for event in events:
+                        self.assertEqual(event['writes'].count([1,'train']),1)
+                        self.assertEqual(event['writes'][-1],[2,'publish'])
+                    self.assertEqual([json.loads(line) for line in
+                                      (out/'upload-attempts.jsonl').read_text().splitlines()],
+                                     [[1,'train'],[2,'publish']])
+                    self.assertEqual(torch.load(out/'checkpoint.pt',weights_only=True,map_location='cpu')['step'],2)
+                    self.assertTrue(json.loads((out/'summary.json').read_text())['training_complete'])
+
     @unittest.skipUnless(os.environ.get('GITHUB_ACTIONS') == 'true', 'requires a runner allowing Gloo sockets')
     def test_real_ddp_only_rank_zero_uploads_at_pause_or_completion(self):
         from .test_sft import tiny_model
@@ -831,10 +1123,10 @@ class BudgetTests(unittest.TestCase):
                 train.main(sys.argv[1:], stage='sft')
             """))
             for name, budget, receipt_file, status, step, max_steps, completed in (
-                    ('paused', ['--time-limit','100','--upload-buffer','10'],
+                    ('paused', ['--stop-after','100','--upload-buffer','10'],
                      'pause.json', 'paused_uploaded', 1, 2, False),
                     ('completed', [], 'backup.json', 'completed_uploaded', 2, 2, True),
-                    ('terminal-budget', ['--time-limit','100','--upload-buffer','10'],
+                    ('terminal-budget', ['--stop-after','100','--upload-buffer','10'],
                      'backup.json', 'completed_uploaded', 1, 1, True)):
                 with self.subTest(name=name):
                     proc = run_command([sys.executable, '-m', 'torch.distributed.run',

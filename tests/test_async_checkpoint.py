@@ -194,7 +194,7 @@ def test_pause_only_uploads_a_finished_snapshot(tmp_path, monkeypatch):
     cli.main(['train', 'cpt', '--model', str(tmp_path / 'tiny'), '--device', 'cpu',
               '--data', str(tmp_path / 'data'), '--max-steps', '3', '--async-checkpoint-mib', '32',
               '--batch-size', '1', '--gradient-accumulation', '1', '--eval-every', '0',
-              '--save-every', '1', '--no-wandb', '--time-limit', '100s', '--upload-buffer', '10s',
+              '--save-every', '1', '--no-wandb', '--stop-after', '100s', '--upload-buffer', '10s',
               '--hf-repo', 'org/private', '--output', str(out)], started=1000.)
     assert len(uploads) == 1 and uploads[0]['step'] == 1 and uploads[0]['extra']['phase'] == 'train'
     assert (out / 'pause.json').exists() and not (out / 'checkpoint.prev.pt').exists()

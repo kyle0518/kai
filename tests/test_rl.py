@@ -101,3 +101,35 @@ class RLTests(unittest.TestCase):
         states = [torch.load(self.root / name / 'checkpoint.pt', weights_only=True, map_location='cpu')['full']
                   for name in ('full', 'resumed')]
         self.assertTrue(all(torch.equal(states[0][k], states[1][k]) for k in states[0]))
+        from training import cli, timebox
+        from .fake_hub import Hub
+        from .resume_helpers import state_digest
+
+        hub=Hub()
+        now=[1000.]
+        policy_step=rl.policy_step
+        replies=iter([no,no]+[yes,no]*5)
+        def clocked(*args,**kwargs):
+            result=policy_step(*args,**kwargs);now[0]=1001.;return result
+        with (patch.object(timebox,'monotonic',side_effect=lambda:now[0]),
+              patch.object(timebox,'private_api',side_effect=hub.private_api),
+              patch.object(rl,'policy_step',side_effect=clocked),
+              patch.object(rl,'rollout',side_effect=mixed)):
+            timed=cli.main(['train','rl',*argv,'--output',str(self.root/'timer'),
+                            '--max-steps','2','--warmup-steps','3','--save-every','50',
+                            '--checkpoint-after','1s','--hf-repo','test/private','--hf-upload-every','0',
+                            '--no-wandb'],started=1000.)
+        self.assertEqual(timed['step'],2)
+        self.assertTrue(timed['training_complete'])
+        self.assertEqual(timed['checkpoint_timer']['step'],1)
+        self.assertEqual(timed['checkpoint_timer']['attempt'],2)
+        self.assertEqual(timed['checkpoint_timer']['status'],'timer_uploaded')
+        self.assertEqual(len(hub.calls),2)
+        first_remote=hub.revisions[('test/private',hub.calls[0]['revision'])][timebox.remote_path('rl')]
+        checkpoint=torch.load(io.BytesIO(first_remote),weights_only=True,map_location='cpu')
+        self.assertEqual((checkpoint['step'], checkpoint['extra']['attempts'],checkpoint['extra']['phase']),
+                         (1,2,'train'))
+        a,b=[torch.load(self.root/name/'checkpoint.pt',weights_only=True,map_location='cpu')
+             for name in ('full','timer')]
+        self.assertEqual(state_digest(a['full']),state_digest(b['full']))
+        self.assertEqual(state_digest(a['optimizer']),state_digest(b['optimizer']))
