@@ -35,7 +35,7 @@ D="$PWD/work"
 
 `--fixed-validation` 會直接複製前一批的驗證檔案（逐位元相同），排除與其相關的訓練家族，不複製 A 的訓練語料。舊版切分若缺少家族別名，不能保證辨識所有改名家族；若需要此保證，請用原始輸入重建參考切分。要直接比較驗證 loss，另保持相同的 validation window 上限、context 長度和 seed。
 
-W&B 的 B／C 使用各自 run ID，保留下游家族的共享 group 與父 run ID；B 中斷後 resume 則回到原 B run。`--no-wandb` 可關閉。Hugging Face 備份仍用 `--hf-repo OWNER/PRIVATE_REPO` 或環境設定，同一私人 repo 的 CPT `latest` 更新為新資料的訓練存檔；checkpoint 記錄資料 fingerprint、前階段 lineage 與已驗證的父 Hub revision。請保存各階段 `backup.json` 中的 commit；較早完成版本可用 `./kai restore-run --repo OWNER/PRIVATE_REPO --stage cpt --revision COMMIT --output runs/parent` 還原，再用 `--init-full` 接續。
+W&B 的 B／C 沿用直接父 checkpoint 的 run ID，圖表累計 optimizer step；本機 optimizer 及資料游標仍重新開始。B 中斷後 resume 會保留相同 run ID 與偏移量。舊版已分開的 run 歷史不會合併，`--no-wandb` 可暫停上傳而不丟失繼承的監控身分。Hugging Face 備份仍用 `--hf-repo OWNER/PRIVATE_REPO` 或環境設定，同一私人 repo 的 CPT `latest` 更新為新資料的訓練存檔；checkpoint 記錄資料 fingerprint、前階段 lineage 與已驗證的父 Hub revision。請保存各階段 `backup.json` 中的 commit；較早完成版本可用 `./kai restore-run --repo OWNER/PRIVATE_REPO --stage cpt --revision COMMIT --output runs/parent` 還原，再用 `--init-full` 接續。
 
 <a id="sft"></a>
 ## 02 · SFT：用示範教模型怎麼回答

@@ -122,17 +122,21 @@ def test_training_low_space_fails_before_update_or_output_creation(tmp_path, mon
 
 def test_exact_source_bridge():
     from hashlib import sha256
-    from training.data_cache_compat import CHECKPOINT_STORAGE, MODEL_RUNTIME_FIXES, pre_cpt_tokens_match
+    from training.data_cache_compat import (
+        CHECKPOINT_STORAGE, MODEL_RUNTIME_FIXES, CPT_CONTINUATION_SOURCES,
+        LR_TELEMETRY, CPT_WANDB_CONTINUOUS, pre_cpt_tokens_match)
 
     root = Path(__file__).resolve().parents[1] / 'training'
     # Keep the older storage bridge as a historical anchor, then verify the
     # exact combined runtime source digests and its chain back to that anchor.
-    names = set(CHECKPOINT_STORAGE) | {'qwen.py'}
+    names = set(CHECKPOINT_STORAGE) | {'qwen.py', 'full.py'}
     sources = {name: sha256((root / name).read_bytes()).hexdigest() for name in names}
     before = {name: pair[0] for name,pair in CHECKPOINT_STORAGE.items()}
     before['qwen.py'] = MODEL_RUNTIME_FIXES['qwen.py'][0]
-    expected = {name: (MODEL_RUNTIME_FIXES if name in MODEL_RUNTIME_FIXES else CHECKPOINT_STORAGE)[name][1]
-                for name in names}
+    before['full.py'] = CPT_CONTINUATION_SOURCES['full.py'][0]
+    latest = {**CHECKPOINT_STORAGE, **MODEL_RUNTIME_FIXES, **CPT_CONTINUATION_SOURCES,
+              **LR_TELEMETRY, **CPT_WANDB_CONTINUOUS}
+    expected = {name: latest[name][1] for name in names}
     assert sources == expected
     previous = dict(stage='cpt', data={'train': 'same'}, source_sha256=before)
     current = dict(previous, source_sha256=sources)

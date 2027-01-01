@@ -393,7 +393,7 @@ def signature(args):
                 loop_init=None, targets=['all_text_parameters'])
 
 
-def inspect(folder, stage, model, revision, tokenizer, snapshots):
+def inspect(folder, stage, model, revision, tokenizer, snapshots, *, wandb_state=None):
     """Validate a complete run before transferring weights; never inherit optimizer state."""
     run = json.loads((folder / 'run.json').read_text(encoding='utf-8'))
     sig = run['signature']
@@ -457,6 +457,9 @@ def inspect(folder, stage, model, revision, tokenizer, snapshots):
         state = torch.load(folder / 'checkpoint.pt', map_location='cpu', weights_only=True, mmap=True)
         completed_metadata(state, run, summary, summary['checkpoint_sha256'])
         continuation['cpt_history'] = lineage.cpt_parent_record(folder, state, summary)
+        if wandb_state is not None:
+            # Monitoring offsets are not training lineage or optimizer state.
+            wandb_state.update(wandb=state.get('wandb'), step=state['step'], attempt=summary['attempt'])
         del state
     return dict(stage=sig['stage'], architecture=arch, loop_init=sig['loop_init'],
                 **continuation,
@@ -620,7 +623,12 @@ def resolve(args, tokenizer, snapshots):
     """Keep compatible trunk weights while honoring explicit switches on a new SFT stage."""
     if not args.init_full:
         return None
-    parent = inspect(args.init_full, args.stage, args.model, args.revision, tokenizer, snapshots)
+    if args.stage == 'cpt' and not getattr(args, 'resume', None):
+        args._kai_cpt_parent_wandb = {}
+        parent = inspect(args.init_full, args.stage, args.model, args.revision, tokenizer, snapshots,
+                         wandb_state=args._kai_cpt_parent_wandb)
+    else:
+        parent = inspect(args.init_full, args.stage, args.model, args.revision, tokenizer, snapshots)
     prior, target = parent['architecture'], args.architecture_config
     if prior.get('lastkv_chunk_size') != target.get('lastkv_chunk_size'):
         raise ValueError('Stage transfer requires the same --lastkv-chunk-size as the previous full run')

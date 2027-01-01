@@ -38,4 +38,6 @@ CUDA_VISIBLE_DEVICES=0 ./kai train cpt --data data/cpt --output runs/cpt-02 \
 
 假設 checkpoint 是第 100 次更新，正常續跑會沿著原圖記第 101 次更新。若被強制中斷時 W&B 已收到比 checkpoint 更新的點，重跑那段仍會寫到本機，但不會覆蓋雲端歷史；超過舊的最大步數才繼續畫。登入或連線失敗不影響本機訓練，KAI 不會用另一個 run ID 代替。
 
-`--no-wandb` 可讓本次只寫本機，checkpoint 仍保留原 run ID，之後可以再接回。`--init-full` 會開始不同的訓練階段；監控開啟時會另開一個 run，不把不同階段的步數混在同一條曲線。
+連續訓練 CPT 資料 A → B → C 時，使用 `--init-full` 接續上一份已完成的 CPT。W&B 沿用父 checkpoint 的 run ID，`optimizer_step` 橫軸累計更新步數（例如 A：1–100，B：101–180）；但新資料的**本機** optimizer、學習率排程及資料游標仍從 0 開始，不繼承 optimizer state。每筆記錄帶有 `cpt_dataset_number`、`cpt_dataset_sha256`、該資料的 optimizer step／attempt，可對照 checkpoint lineage。Checkpoint 保存 W&B 的全域 attempt 和 optimizer-step 偏移量，B 中斷後仍可接續。若 W&B 歷史超前於父 checkpoint，新資料段會接在遠端既有資料之後；同資料續訓則不覆蓋已上傳的資料點。舊版已經分成不同 run 的歷史不會合併，下一份資料接續直接父 checkpoint 所屬的 run。
+
+`--no-wandb` 只讓這次執行不上傳，保留已有的 run ID 與偏移量，不補登先前未上傳的資料點。指定與繼承 run 不同的專案或 entity 會報錯。請勿讓多條 CPT 分支同時寫入同一個 run；若遠端已出現不同或更晚的資料段，KAI 拒絕混入歷史。CPT → SFT 等不同訓練階段仍開新 run。

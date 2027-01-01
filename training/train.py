@@ -668,12 +668,19 @@ def train(args, stack):
                 resume_best_error = error
     if resume_best:
         _synchronize_rank_error(group, device, resume_best_error)
+    monitoring_error = None
     if lead:
-        if args.stage == 'cpt' and parent and parent.get('cpt_history'):
-            monitor = wandb_monitor.start(args, out, args.stage, tracking.get('wandb'), stack,
-                                          cpt_history=parent['cpt_history'], dataset=splits['train']['sha256'])
-        else:
-            monitor = wandb_monitor.start(args, out, args.stage, tracking.get('wandb'), stack)
+        try:
+            if args.stage == 'cpt':
+                monitor = wandb_monitor.start(
+                    args, out, args.stage, tracking.get('wandb'), stack,
+                    cpt_history=(parent or {}).get('cpt_history'), dataset=splits['train']['sha256'],
+                    parent_tracking=getattr(args, '_kai_cpt_parent_wandb', None))
+            else:
+                monitor = wandb_monitor.start(args, out, args.stage, tracking.get('wandb'), stack)
+        except ValueError as error:
+            monitoring_error = error
+    _synchronize_rank_error(group, device, monitoring_error)
     info = dict(signature=signature, hardware=hardware, start_step=start, stop_step=stop,
                 start_attempt=start_attempt, attempt_limit=attempt_limit, finalize_only=finalize_only,
                 start_consecutive_bad_batches=start_streak, bad_batch_policy=policy,

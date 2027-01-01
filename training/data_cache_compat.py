@@ -1690,6 +1690,23 @@ def before_lr_telemetry(current):
     return _before_source_change(current, LR_TELEMETRY)
 
 
+# CPT monitoring continues the same run using checkpoint metadata, without
+# changing weight transfer, optimizer updates, the local cursor or data lineage.
+CPT_WANDB_CONTINUOUS = {
+    'train.py': ('4a5282218504a73373be78610c3349e919363ba94c5c4e928e30678e7733b916',
+        '83a0ef9fa239d42f8bbf4eaca120a6614745deb90e43d3abb5f7f3e8e1a62e38'),
+    'full.py': ('911dd326deebdcb292e6a75ed3260c6b799de84bd16efebcdc8bf435c2a221b9',
+        '2c7753dad53805f6ff42fb9cee6a11d2b52ee3c2fbeb6b5829a62d55b4ce5137'),
+}
+
+
+def before_cpt_wandb_continuous(current):
+    sources = current.get('source_sha256', {})
+    if not CPT_WANDB_CONTINUOUS.keys() <= sources.keys():
+        return None
+    return _before_source_change(current, CPT_WANDB_CONTINUOUS)
+
+
 def pre_cpt_tokens_match(previous, current):
     """Match resume signatures without accepting a missing execution pin."""
     if not isinstance(current, dict) or not _plan_storage_pin_matches(current):
@@ -1703,6 +1720,10 @@ def _pre_cpt_tokens_match(previous, current):
     if not isinstance(previous, dict):
         return False
     sources, old = current.get('source_sha256', {}), previous.get('source_sha256', {})
+    if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
+           for name, pair in CPT_WANDB_CONTINUOUS.items()):
+        prior = before_cpt_wandb_continuous(current)
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
            for name, pair in LR_TELEMETRY.items()):
         prior = before_lr_telemetry(current)

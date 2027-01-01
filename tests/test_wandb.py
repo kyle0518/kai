@@ -27,7 +27,7 @@ class FakeRun:
         self.step = max((step for run, step, _ in service.events if run == identity), default=-1) + 1
         self.starting_step = self.step
         self.config = {}
-        self.summary = {}
+        self.summary = service.summaries.setdefault(identity, {})
         self.finished = False
         self.definitions = {}
 
@@ -37,6 +37,7 @@ class FakeRun:
         if step < self.step:
             raise AssertionError('cannot overwrite a step already recorded by W&B')
         self.service.events.append((self.id, step, dict(metrics)))
+        self.summary.update(metrics)
         self.step = step + 1
 
     def define_metric(self, name, **kwargs):
@@ -52,6 +53,7 @@ class FakeWandb(ModuleType):
         self.__spec__ = ModuleSpec('wandb', loader=None)
         self.__version__ = '0.0.0'
         self.events, self.calls, self.runs = [], [], {}
+        self.summaries = {}
         self.run = None
         self.util = SimpleNamespace(generate_id=self.generate_id)
         self._sequence = 0
@@ -165,6 +167,66 @@ class WandbEnvironmentTests(unittest.TestCase):
             with patch.dict(os.environ, WANDB_PROJECT=''):
                 self.assertEqual(wandb_monitor._target(args, None), (None, None, None))
 
+
+    def test_continuation_of_legacy_distinct_runs_keeps_only_direct_parent(self):
+        from contextlib import ExitStack
+        a = dict(project='p', entity='team', id='a')
+        b = dict(project='p', entity='team', id='b')
+        fake = FakeWandb()
+        for identity, step in ((a, 10), (b, 2)):
+            r = fake.init(**identity, resume='never')
+            r.log({'optimizer_step': step}, step=step)
+            r.finish()
+        history = [dict(checkpoint_sha256='a'*64, train_sha256='1'*64, step=10, wandb=a),
+                   dict(checkpoint_sha256='b'*64, train_sha256='2'*64, step=2, wandb=b)]
+        fake.summaries[b['id']].update(cpt_dataset_number=2, cpt_dataset_sha256='2'*64,
+                                      cpt_parent_checkpoint_sha256='a'*64)
+        parent = dict(wandb=b, step=2, attempt=2)
+        with patch.dict(sys.modules, wandb=fake), ExitStack() as stack:
+            monitor = wandb_monitor.start(SimpleNamespace(), Path('.'), 'cpt', None, stack,
+                                          cpt_history=history, dataset='3'*64, parent_tracking=parent)
+            self.assertEqual(monitor.identity['id'], 'b')
+            self.assertEqual(monitor.identity['cpt']['optimizer_step_offset'], 2)
+            monitor.log(dict(step=0, attempt=1, skipped=True, learning_rate=.123))
+            monitor.log(dict(step=1, attempt=2, loss=1., learning_rate=.123))
+            self.assertEqual(fake.events[-2][1:],
+                             (3, dict(optimizer_step=2, skipped=1, cpt_dataset_number=3,
+                                      cpt_dataset_sha256='3'*64, cpt_local_optimizer_step=0, cpt_local_attempt=1)))
+            self.assertEqual(fake.events[-1][1], 4)
+            self.assertEqual(fake.events[-1][2]['optimizer_step'], 3)
+            self.assertEqual(fake.events[-1][2]['cpt_local_optimizer_step'], 1)
+        self.assertEqual([x[1] for x in fake.events if x[0] == 'a'], [10])
+        self.assertEqual(fake.calls[-1]['resume'], 'must')
+        with ExitStack() as stack:
+            muted = wandb_monitor.start(SimpleNamespace(no_wandb=True), Path('.'), 'cpt', None, stack,
+                                        cpt_history=history, dataset='3'*64, parent_tracking=parent)
+            self.assertEqual(muted.identity['id'], 'b')
+            self.assertEqual(muted.identity['cpt']['attempt_offset'], 2)
+            self.assertIsNone(muted.run)
+        with ExitStack() as stack, self.assertRaisesRegex(ValueError, 'conflicts'):
+            wandb_monitor.start(SimpleNamespace(wandb_project='different'), Path('.'), 'cpt', None, stack,
+                                cpt_history=history, dataset='3'*64, parent_tracking=parent)
+        with patch.dict(sys.modules, wandb=fake), ExitStack() as stack:
+            with self.assertRaisesRegex(ValueError, 'different CPT dataset'):
+                wandb_monitor.start(SimpleNamespace(), Path('.'), 'cpt', None, stack,
+                                    cpt_history=history, dataset='4'*64, parent_tracking=parent)
+        # An earlier remote segment can also be the wrong branch. Even a
+        # numerically later requested child must not splice its history.
+        alternate = {**history[-1], 'train_sha256': '9'*64}
+        fake.summaries[b['id']]['cpt_tracking'] = dict(
+            dataset_number=2, train_sha256='2'*64, parent_checkpoint_sha256='a'*64,
+            optimizer_step_offset=0, attempt_offset=0)
+        with patch.dict(sys.modules, wandb=fake), ExitStack() as stack:
+            with self.assertRaisesRegex(ValueError, 'different CPT dataset'):
+                wandb_monitor.start(SimpleNamespace(), Path('.'), 'cpt', None, stack,
+                                    cpt_history=[history[0],alternate], dataset='3'*64, parent_tracking=parent)
+        # An inherited run survives a failed SDK connection for later resume.
+        with patch.dict(sys.modules, wandb=fake), patch.object(fake, 'init', side_effect=ConnectionError), ExitStack() as stack:
+            offline = wandb_monitor.start(SimpleNamespace(), Path('.'), 'cpt', None, stack,
+                                          cpt_history=history, dataset='3'*64, parent_tracking=parent)
+            self.assertEqual(offline.identity['id'], 'b')
+            self.assertEqual(offline.identity['cpt']['optimizer_step_offset'], 2)
+            self.assertIsNone(offline.run)
 
     def test_team_alone_does_not_enable_monitoring(self):
         with patch.dict(os.environ, {'WANDB_ENTITY': 'team'}, clear=True):

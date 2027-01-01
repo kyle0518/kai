@@ -340,7 +340,9 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(compat.MODEL_RUNTIME_FIXES['train.py'][1], compat.CPT_CONTINUATION_SOURCES['train.py'][0])
         self.assertEqual(compat.CPT_CONTINUATION_SOURCES['train.py'][1], compat.LR_TELEMETRY['train.py'][0])
         self.assertEqual(compat.MODEL_RUNTIME_FIXES['rl.py'][1], compat.LR_TELEMETRY['rl.py'][0])
-        for name, (_, latest) in compat.LR_TELEMETRY.items():
+        self.assertEqual(compat.LR_TELEMETRY['train.py'][1], compat.CPT_WANDB_CONTINUOUS['train.py'][0])
+        self.assertEqual(compat.CPT_CONTINUATION_SOURCES['full.py'][1], compat.CPT_WANDB_CONTINUOUS['full.py'][0])
+        for name, (_, latest) in {**compat.LR_TELEMETRY, **compat.CPT_WANDB_CONTINUOUS}.items():
             self.assertEqual(latest, file_hash(root / 'training' / name))
         self.assertEqual(compat.VALIDATION_SAMPLING['train.py'][1], prior)
         self.assertEqual(compat.TESTED['train.py'], prior)
@@ -485,7 +487,7 @@ class CacheTests(unittest.TestCase):
         paths = {name: root / ('kai_model' if name in ('projection.py', 'forward.py', 'mtp.py') else 'training') / name
                  for name in compat.MULTI_DATASET_VALIDATION_PRE_MERGE}
         current_sources = {name: file_hash(path) for name, path in paths.items()}
-        for changes in (compat.LR_TELEMETRY, compat.CPT_CONTINUATION_SOURCES, compat.MODEL_RUNTIME_FIXES,
+        for changes in (compat.CPT_WANDB_CONTINUOUS, compat.LR_TELEMETRY, compat.CPT_CONTINUATION_SOURCES, compat.MODEL_RUNTIME_FIXES,
                         compat.CHECKPOINT_STORAGE, compat.PACKED_PROJECTION_BATCH, compat.HYBRID_CE, compat.PACKING_RUNTIME,
                         compat.LASTKV_COMPILE_SEAM, compat.LIGER_OPS_COVERAGE,
                         compat.SHARED_CE, compat.INDEPENDENT_OFFLOAD, compat.PLAN_PREFETCH_DEFAULTS,

@@ -62,6 +62,12 @@ def test_real_A_pause_B_resume_B_then_C_with_fixed_validation_and_backups():
         runa,restored,part,finished,reference,runc=[root/name for name in ('run-a','restored-a','part-b','run-b','ref-b','run-c')]
         cmd(a,runa,'--model',model,'--max-steps','1','--hf-repo',repo,'--wandb-project','kai','--wandb-entity','team')
         arev=hub.heads[repo];astate=state(runa)
+        run_id=astate['wandb']['id']
+        assert astate['wandb']['cpt']['optimizer_step_offset']==0
+        # The server can be ahead of A's durable checkpoint by an attempt.
+        # It must not swallow the first update of the newly opened B segment.
+        fake.events.append((run_id,2,dict(optimizer_step=1,skipped=1,cpt_dataset_number=1)))
+        fake.summaries[run_id]['optimizer_step']=1
         cli.main(['restore-run','--repo',repo,'--stage','cpt','--output',str(restored),'--revision',arev])
         assert json.loads((restored/'restore-origin.json').read_text())['revision']==arev
         with pytest.raises((ValueError,SystemExit)):
@@ -73,12 +79,23 @@ def test_real_A_pause_B_resume_B_then_C_with_fixed_validation_and_backups():
             result=update(*args,**kwargs);now[0]=1093.;return result
         with patch.object(timebox,'monotonic',side_effect=lambda:now[0]), patch.object(train,'update',side_effect=after_update):
             result=cli.main([*common,'--data',str(b),'--output',str(part),'--init-full',str(restored),
-                             '--max-steps','2','--time-limit','100s','--upload-buffer','10s','--hf-repo',repo],started=1000.)
+                             '--max-steps','3','--time-limit','100s','--upload-buffer','10s','--hf-repo',repo],started=1000.)
         assert (part/'pause.json').is_file() and not (part/'summary.json').exists()
         bpart=state(part);assert bpart['step']==1
         assert {int(v['step']) for v in bpart['optimizer']['state'].values()}=={1}
-        assert bpart['wandb']['id']!=astate['wandb']['id']
-        assert fake.calls[-1]['resume']=='never'
+        assert bpart['wandb']['id']==run_id
+        assert bpart['wandb']['cpt']['optimizer_step_offset']==1
+        assert bpart['wandb']['cpt']['attempt_offset']==2
+        assert fake.calls[-1]['resume']=='must'
+        assert fake.events[-1][1]==3
+        assert fake.events[-1][2]['optimizer_step']==2
+        assert fake.events[-1][2]['cpt_local_optimizer_step']==1
+        assert fake.events[-1][2]['cpt_dataset_number']==2
+        # Simulate B logging local update 2 after its most recent durable checkpoint.
+        # Resume must recompute that update locally but append only local update 3.
+        fake.events.append((run_id,4,dict(optimizer_step=3,cpt_dataset_number=2,
+                                        cpt_local_optimizer_step=2,cpt_local_attempt=2)))
+        fake.summaries[run_id]['optimizer_step']=3
         history=bpart['signature']['parent']['cpt_history']
         assert len(history)==1 and history[0]['hub']['revision']==arev
         assert history[0]['train_sha256']==astate['signature']['data']['train']['sha256']
@@ -86,11 +103,11 @@ def test_real_A_pause_B_resume_B_then_C_with_fixed_validation_and_backups():
         assert bpart['signature']['data']['train']['sha256']!=astate['signature']['data']['train']['sha256']
         with pytest.raises((ValueError,OSError,SystemExit)):
             cmd(c,root/'premature-c','--init-full',part,'--max-steps','1','--no-hf-upload','--no-wandb')
-        cmd(b,reference,'--init-full',restored,'--max-steps','2','--no-hf-upload','--no-wandb')
+        cmd(b,reference,'--init-full',restored,'--max-steps','3','--no-hf-upload','--no-wandb')
         # Latest is B's paused checkpoint. Same-data resume must not need A's weights.
         restored.rename(root/'lost-parent')
-        result=cmd(b,finished,'--resume',repo,'--max-steps','2','--hf-repo',repo)
-        assert (result['start_step'],result['step'])==(1,2)
+        result=cmd(b,finished,'--resume',repo,'--max-steps','3','--hf-repo',repo)
+        assert (result['start_step'],result['step'])==(1,3)
         resumed=state(finished);control=state(reference)
         torch.testing.assert_close(resumed['full'],control['full'],atol=0,rtol=0)
         torch.testing.assert_close(resumed['optimizer'],control['optimizer'],atol=0,rtol=0)
@@ -102,12 +119,27 @@ def test_real_A_pause_B_resume_B_then_C_with_fixed_validation_and_backups():
         assert final['step']==1 and len(final['signature']['parent']['cpt_history'])==2
         assert final['signature']['parent']['cpt_history'][-1]['hub']['revision']==brev
         assert final['signature']['data']['validation']['sha256']==astate['signature']['data']['validation']['sha256']
-        assert len({astate['wandb']['id'],bpart['wandb']['id'],final['wandb']['id']})==3
-        assert fake.calls[-1]['resume']=='never'
+        assert {astate['wandb']['id'],bpart['wandb']['id'],final['wandb']['id']}=={run_id}
+        assert fake.calls[-1]['resume']=='must'
+        assert final['wandb']['cpt']['optimizer_step_offset']==4
+        assert final['wandb']['cpt']['attempt_offset']==5
         assert fake.run.summary['cpt_dataset_number']==3
         assert fake.run.summary['cpt_parent_wandb_run_id']==resumed['wandb']['id']
-        assert wandb_kwargs[1]['group']==wandb_kwargs[-1]['group']
-        assert wandb_kwargs[1]['name'].startswith('cpt-data-2-') and wandb_kwargs[-1]['name'].startswith('cpt-data-3-')
+        assert [event[1] for event in fake.events]==[1,2,3,4,5,6]
+        assert [event[2]['optimizer_step'] for event in fake.events]==[1,1,2,3,4,5]
+        assert [event[2]['cpt_dataset_number'] for event in fake.events]==[1,1,2,2,2,3]
+        assert fake.events[4][2]['cpt_local_optimizer_step']==3
+        assert fake.events[5][2]['cpt_local_optimizer_step']==1
+        assert [call['resume'] for call in fake.calls]==['never','must','must','must']
+        assert set(fake.summaries[run_id]) >= {'cpt_segment_1','cpt_segment_2','cpt_segment_3'}
+        assert fake.run.summary['optimizer_step']==5
+        assert fake.run.summary['attempt']==6
+        before_events=list(fake.events)
+        # A later dataset has already been recorded; an old B resume must not
+        # silently splice a branch into the same W&B run.
+        with pytest.raises(ValueError,match='later CPT dataset'):
+            cmd(b,root/'old-b', '--resume',part/'checkpoint.pt','--max-steps','3','--no-hf-upload')
+        assert fake.events==before_events
         receipt=json.loads((runc/'backup.json').read_text())['remote']
         assert receipt['cpt_lineage']['dataset_number']==3
         assert receipt['cpt_lineage']['history'][-1]['hub']['revision']==brev
@@ -174,7 +206,8 @@ def test_source_bridge_preserves_same_data_only(version):
     # migration chain (not just train.py). RL and lineage.py are not recorded
     # by CPT's execution signature.
     telemetry = compat.LR_TELEMETRY
-    pairs = {**runtime, **mix, **continuation, **telemetry}
+    tracking = compat.CPT_WANDB_CONTINUOUS
+    pairs = {**runtime, **mix, **continuation, **telemetry, **tracking}
     sources = {}
     for name, pair in pairs.items():
         folder = 'kai_model' if name == 'lastkv.py' else 'training'
@@ -194,11 +227,12 @@ def test_source_bridge_preserves_same_data_only(version):
             old[name] = changes[name][0]
         return dict(signature, source_sha256=old)
 
-    pre_telemetry = before(current, telemetry)
+    pre_tracking = before(current, tracking)
+    pre_telemetry = before(pre_tracking, telemetry)
     prior = before(pre_telemetry, continuation)
     pre_runtime = before(prior, runtime)
     historic = before(pre_runtime, mix)
-    candidates = [pre_telemetry, prior, pre_runtime]
+    candidates = [pre_tracking, pre_telemetry, prior, pre_runtime]
     if version == 1:
         candidates.append(historic)
     else:

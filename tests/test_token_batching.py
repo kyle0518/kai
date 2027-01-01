@@ -175,7 +175,8 @@ class LegacyVariableLengthResumeTests(unittest.TestCase):
                         data_cache_compat.LIGER_OPS_COVERAGE, data_cache_compat.PACKING_RUNTIME,
                         data_cache_compat.HYBRID_CE, data_cache_compat.PACKED_PROJECTION_BATCH,
                         data_cache_compat.CHECKPOINT_STORAGE, data_cache_compat.MODEL_RUNTIME_FIXES,
-                        data_cache_compat.CPT_CONTINUATION_SOURCES, data_cache_compat.LR_TELEMETRY):
+                        data_cache_compat.CPT_CONTINUATION_SOURCES, data_cache_compat.LR_TELEMETRY,
+                        data_cache_compat.CPT_WANDB_CONTINUOUS):
             for name in current_sources.keys() & changes.keys():
                 old, new = changes[name]
                 self.assertEqual(current_sources[name], old)
@@ -358,7 +359,7 @@ class TokenBatchingResumeTests(unittest.TestCase):
                     # Recreate the complete pre-bucketing source set (f73deb1).
                     # Replacing only the batching files mixes two releases.
                     sources = state['signature']['source_sha256']
-                    for changes in (compat.LR_TELEMETRY, compat.CPT_CONTINUATION_SOURCES,
+                    for changes in (compat.CPT_WANDB_CONTINUOUS, compat.LR_TELEMETRY, compat.CPT_CONTINUATION_SOURCES,
                                     compat.MODEL_RUNTIME_FIXES, compat.CHECKPOINT_STORAGE,
                                     compat.PACKED_PROJECTION_BATCH, compat.HYBRID_CE, compat.PACKING_RUNTIME,
                                     compat.LASTKV_COMPILE_SEAM, compat.LIGER_OPS_COVERAGE,
