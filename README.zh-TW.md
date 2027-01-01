@@ -2,9 +2,9 @@
 
 **用你自己的資料，把語言模型調成台灣繁體中文。**
 
-[English](README.md) · **繁體中文** · [文件索引](docs/README.md) · [安裝與共通設定](#安裝與共通設定) · [CPT](#cpt) · [SFT](#sft) · [對話](#chat) · [RL](#rl) · [模型開關](#model-switches) · [詳細指南](#詳細指南)
+[English](README.md) · **繁體中文** · [文件索引](docs/README.md) · [KAI 架構](#kai-架構) · [安裝與共通設定](#安裝與共通設定) · [CPT](#cpt) · [SFT](#sft) · [對話](#chat) · [RL](#rl) · [模型開關](#model-switches) · [詳細指南](#詳細指南)
 
-KAI 是開源的語言模型訓練工具，以 Qwen3.5 系列指令模型的文字主幹為起點。下表列出三種能力訓練方式。若要部署 4-bit 模型，可再進行獨立的 [QAT 量化感知訓練](docs/guides/training-stages.zh-TW.md#qat)。
+KAI 是開源的語言模型訓練工具，以 Qwen3.5 Dense 系列指令模型的文字主幹為基礎。架構設計適用於整個系列，不綁定特定模型尺寸。下表列出三種能力訓練方式。若要部署 4-bit 模型，可再進行獨立的 [QAT 量化感知訓練](docs/guides/training-stages.zh-TW.md#qat)。
 
 | 階段 | 適合解決的問題 | 輸入資料 | 是否需要前置階段 |
 | --- | --- | --- | --- |
@@ -14,11 +14,30 @@ KAI 是開源的語言模型訓練工具，以 Qwen3.5 系列指令模型的文�
 
 **推薦順序是先做 SFT，再視需要加入 CPT 或 RL。** CPT 與 RL 都是選配實驗，不是每條流程都必須執行。規劃與訓練預設使用原版 Dense 主幹；加上 `--loop` 才啟用 [Loop](#model-switches)。兩種架構都更新完整文字主幹權重。本 repo 提供工具，不附 KAI 成品權重或語料。
 
-[四個候選模型](ROADMAP.md#四個候選模型)分成兩條路線。Dense 用 Qwen3.5-0.8B 快速驗證，再用 4B 做取捨。MoE 用 Qwen4-35B-A3B 探索能力上限，並評估 LFM2.5-24B-A2B 的技術與替代潛力。
-
-[Qwen3.5 各尺寸與自動選層表](docs/reference/architecture-lab.zh-TW.md)涵蓋 0.8B 到 397B-A17B 的 Dense 和 MoE 文字主幹。
+[Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) 是快速驗證架構與訓練流程的輕量選擇。可透過 `--model` 依硬體資源與品質目標，自由選擇相容的 Qwen3.5 Dense 模型或本機 snapshot。Loop 與 PLE 的位置會依所選模型的深度調整，詳見[架構參考](docs/reference/architecture-lab.zh-TW.md)。
 
 ![KAI 流程：備料、訓練與評估](docs/assets/kai-workflow.svg)
+
+## KAI 架構
+
+下圖說明 Qwen3.5 Dense 搭配 `--kai` 預設組合的架構。層編號從零開始，圖中的預設位置會依所選模型的深度調整。PLE 在指定層首次執行後寫回。
+
+![Qwen3.5 Dense 與 KAI 主幹](docs/assets/kai-overview.PNG)
+
+![預設層區間與 PLE 位置](docs/assets/kai-layer-positions.PNG)
+
+<details>
+<summary>各層與模組細節</summary>
+
+![KAI 解碼器層](docs/assets/kai-layer.PNG)
+
+![LastKV 分塊重用](docs/assets/kai-lastkv.PNG)
+
+![PLE 讀取與寫回](docs/assets/kai-ple.PNG)
+
+![Loop 第二輪閘門](docs/assets/kai-loop-gate.PNG)
+
+</details>
 
 ## 安裝與共通設定
 
@@ -118,7 +137,7 @@ export WANDB_PROJECT=YOUR_PROJECT
 
 ```bash
 D="$PWD/work"
-MODEL="Qwen/Qwen3.5-0.8B" # 範例；可換成你選擇的支援模型或本機 snapshot。
+MODEL="Qwen/Qwen3.5-0.8B" # 快速驗證範例；可換成相容的 Dense 模型或本機 snapshot。
 mkdir -p "$D/data" "$D/runs"
 ```
 
@@ -492,7 +511,7 @@ reward 上升不代表真實品質上升。若可讀性、誠實度或一般對�
 
 ## 模型開關
 
-KAI 在 Qwen3.5 文字主幹上提供五項選配改進。把想用的參數加到 `./kai plan` 或 `./kai train`，也可以一起使用。
+KAI 在 Qwen3.5 Dense 文字主幹上提供選配架構改進。規劃或執行 CPT／SFT 時，可自由搭配需要的開關，或用 `--kai` 啟用完整組合。不指定任何架構開關時，保留原版 Dense 主幹作為對照。
 
 | 改進 | 做什麼 | 開啟參數 |
 | --- | --- | --- |
@@ -502,6 +521,7 @@ KAI 在 Qwen3.5 文字主幹上提供五項選配改進。把想用的參數加�
 | <a id="esc"></a>[ESC](docs/reference/architecture-lab.zh-TW.md#esc) | 各層首次執行前，用獨立的零初始化係數加回正規化後的輸入 embedding。 | `--esc` |
 | <a id="gated-residual"></a>[Gated Residual](docs/reference/architecture-lab.zh-TW.md) | 在每層替 DeltaNet／Attention 和 MLP 各加一道閘門，調整各分支寫回主幹的幅度。 | `--gated-residual` |
 | <a id="loop"></a>[Loop Transformer](docs/reference/dual-loop.zh-TW.md) | 中間兩個核心各多跑一輪，共用原本權重，並以獨立閘門控制第二輪寫回。 | `--loop`；可加 `--loop-layers N` |
+| [LastKV](docs/reference/architecture-lab.zh-TW.md#lastkv) | 重用最後一個全注意力層的較早 KV 歷史，前一個完整分塊使用可訓練閘門混合。 | `--lastkv-chunk-size N`（`--kai` 預設 256） |
 | [MTP](docs/reference/mtp.zh-TW.md) | 除了下一個 token，訓練時也預測後面幾個 token；不會開啟推測解碼。 | `--mtp` |
 
 搭配 `--loop --loop-lora` 可在 A、B 兩個核心每層的第二輪加上 [Loop LoRA](docs/reference/dual-loop.zh-TW.md#loop-lora)，預設 rank 為 8。新建時每層的第二輪另有兩組獨立 RMSNorm，從第一輪權重複製。主幹仍參與全參數訓練。
@@ -511,7 +531,7 @@ Loop 預設使用 8 層中央核心，並依模型 config 自動調整位置。`
 **量測訓練成本：**
 
 ```bash
-./kai bench-train --model Qwen/Qwen3.5-0.8B --device cuda --kai \
+./kai bench-train --model "$MODEL" --device cuda --kai \
   --max-length 1024 --optimizer mix --mixed-precision auto --gdn-kernels off \
   --gradient-accumulation 2 --warmup 1 --repeats 3 --json architecture.json
 ```
@@ -521,7 +541,7 @@ Loop 預設使用 8 層中央核心，並依模型 config 自動調整位置。`
 在兩張 GPU 上比較完整投影與不同的 [CE 分塊大小](docs/reference/cli-reference.zh-TW.md#詞表投影與交叉熵)。
 
 ```bash
-./kai bench-train --model Qwen/Qwen3.5-0.8B --parallelism mp \
+./kai bench-train --model "$MODEL" --parallelism mp \
   --lengths 1024 2048 --chunks 128 256 512
 ```
 
@@ -537,6 +557,5 @@ Loop 預設使用 8 層中央核心，並依模型 config 自動調整位置。`
 - **評估：**[與原始模型比較](docs/research/stages/04-evaluation.zh-TW.md)
 - **效能：**[消融驗證實驗](docs/guides/verify.zh-TW.md) · [多卡與精度](docs/guides/multi-gpu.zh-TW.md) · [優化器與學習率](docs/reference/optimizers.zh-TW.md) · [MTP](docs/reference/mtp.zh-TW.md)
 - **長跑：**[私有備份、限時與續跑](docs/guides/time-limits.zh-TW.md) · [Weights & Biases](docs/guides/wandb.zh-TW.md)
-- **專案：**[開發路線圖](ROADMAP.md)
 
 **授權：**請使用有訓練許可的資料。第三方模型與工具各自適用原授權；本專案目前未附整體授權條款。

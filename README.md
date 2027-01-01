@@ -2,9 +2,9 @@
 
 **Adapt a language model to Taiwanese Traditional Chinese with your own data.**
 
-**English** · [繁體中文](README.zh-TW.md) · [Documentation](docs/README.md) · [Setup and shared options](#setup-and-shared-options) · [CPT](#cpt) · [SFT](#sft) · [Chat](#chat) · [RL](#rl) · [Model switches](#model-switches) · [Guides](#guides)
+**English** · [繁體中文](README.zh-TW.md) · [Documentation](docs/README.md) · [Architecture](#kai-architecture) · [Setup and shared options](#setup-and-shared-options) · [CPT](#cpt) · [SFT](#sft) · [Chat](#chat) · [RL](#rl) · [Model switches](#model-switches) · [Guides](#guides)
 
-KAI is an open-source training toolkit for adapting Qwen3.5 instruction models through their text backbone. CPT, SFT and RL cover language adaptation. For 4-bit deployment, [QAT](docs/guides/training-stages.md#qat) is an optional follow-up stage.
+KAI is an open-source training toolkit for adapting the text backbone of the Qwen3.5 Dense instruction-model family. The architecture is designed for the family rather than a specific model size. CPT, SFT and RL cover language adaptation. For 4-bit deployment, [QAT](docs/guides/training-stages.md#qat) is an optional follow-up stage.
 
 | Stage | Best for | Input data | Prerequisite |
 | --- | --- | --- | --- |
@@ -14,15 +14,13 @@ KAI is an open-source training toolkit for adapting Qwen3.5 instruction models t
 
 **Start with SFT, then add CPT or RL only when needed.** CPT and RL are optional experiments, not mandatory steps. Planning and training use the stock Dense backbone by default; add `--loop` to opt into [Loop](#model-switches). Both architectures train all text weights. This repository ships tools, not KAI weights or a corpus.
 
-The [four candidate models](ROADMAP.en.md#four-candidate-models) serve two research tracks. Screen Dense changes on Qwen3.5-0.8B and weigh trade-offs on 4B. Explore the MoE capability ceiling with Qwen4-35B-A3B and evaluate LFM2.5-24B-A2B as a design reference and possible alternative.
-
-[Qwen3.5 family and layer placement](docs/reference/architecture-lab.md) covers Dense and MoE text backbones from 0.8B to 397B-A17B.
+[Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) is a lightweight option for rapid architecture and training-pipeline validation. Choose any compatible Qwen3.5 Dense model or local snapshot with `--model`, according to your hardware and quality goals. Loop and PLE placement adapt to the selected model's depth; see the [architecture reference](docs/reference/architecture-lab.md).
 
 ![KAI workflow: prepare data, train and evaluate](docs/assets/kai-workflow.svg)
 
 ## KAI architecture
 
-The `--kai` preset on Qwen3.5 Dense; layer positions below are defaults and numbered from zero. PLE writes back after the indicated layer's first visit.
+The diagrams illustrate the `--kai` preset on Qwen3.5 Dense. Layer numbers start at zero; the illustrated default positions adapt to the selected model's depth. PLE writes back after the indicated layer's first visit.
 
 ![Qwen3.5 Dense and KAI backbone](docs/assets/kai-overview.PNG)
 
@@ -140,7 +138,7 @@ The examples below use:
 
 ```bash
 D="$PWD/work"
-MODEL="Qwen/Qwen3.5-0.8B" # Example; choose a supported model or local snapshot.
+MODEL="Qwen/Qwen3.5-0.8B" # Example for rapid validation; select a compatible Dense model or local snapshot.
 mkdir -p "$D/data" "$D/runs"
 ```
 
@@ -514,7 +512,7 @@ Higher reward does not necessarily mean better quality. Roll back to SFT if read
 
 ## Model switches
 
-KAI provides five optional improvements on the Qwen3.5 text backbone. Add the flags you want to `./kai plan` or `./kai train`; you can combine them.
+KAI's architecture changes are optional and apply to the Qwen3.5 Dense text backbone. Combine the switches you want for CPT or SFT planning and training, or use `--kai` to enable the full preset. Omit all architecture switches to keep the stock Dense baseline.
 
 | Improvement | What it does | Flag |
 | --- | --- | --- |
@@ -524,6 +522,7 @@ KAI provides five optional improvements on the Qwen3.5 text backbone. Add the fl
 | <a id="esc"></a>[ESC](docs/reference/architecture-lab.md#esc) | Add the normalized input embedding before each layer’s first visit using a separate scalar initialized to zero. | `--esc` |
 | <a id="gated-residual"></a>[Gated Residual](docs/reference/architecture-lab.md) | Gives the DeltaNet/Attention and MLP branches separate gates to control how much each writes back to the backbone. | `--gated-residual` |
 | <a id="loop"></a>[Loop Transformer](docs/reference/dual-loop.md) | Runs two central cores one extra time each with shared weights and independent second-pass gates. | `--loop`; optional `--loop-layers N` |
+| [LastKV](docs/reference/architecture-lab.md#lastkv) | Reuse the final full-attention layer's earlier KV history, with a learned blend for the preceding chunk. | `--lastkv-chunk-size N` (256 with `--kai`) |
 | [MTP](docs/reference/mtp.md) | Trains the model to predict later tokens as well as the next token. It does not enable speculative decoding. | `--mtp` |
 
 Use `--loop --loop-lora` for [Loop LoRA](docs/reference/dual-loop.md#loop-lora) on the second visit to every layer in both cores. The default rank is 8. Fresh runs also copy both RMSNorms per core layer for independent use on the second visit. Training still updates the full backbone.
@@ -533,7 +532,7 @@ Loop defaults to an 8-layer central core and adapts its position to the model co
 **Measure training cost:**
 
 ```bash
-./kai bench-train --model Qwen/Qwen3.5-0.8B --device cuda --kai \
+./kai bench-train --model "$MODEL" --device cuda --kai \
   --max-length 1024 --optimizer mix --mixed-precision auto --gdn-kernels off \
   --gradient-accumulation 2 --warmup 1 --repeats 3 --json architecture.json
 ```
@@ -543,7 +542,7 @@ This compares Dense against full KAI using the same pinned model and synthetic t
 Compare standard projection with several [CE chunk sizes](docs/reference/cli-reference.md#vocabulary-projection-and-cross-entropy) on two GPUs.
 
 ```bash
-./kai bench-train --model Qwen/Qwen3.5-0.8B --parallelism mp \
+./kai bench-train --model "$MODEL" --parallelism mp \
   --lengths 1024 2048 --chunks 128 256 512
 ```
 
@@ -559,6 +558,5 @@ For the implementation, start with [the transformer forward pass](kai_model/forw
 - **Evaluation:** [Compare with the original model](docs/research/stages/04-evaluation.md)
 - **Performance:** [GPU ablations](docs/reference/cli-reference.md#verify) · [Multi-GPU and precision](docs/guides/multi-gpu.md) · [Optimizers and learning rates](docs/reference/optimizers.md) · [MTP](docs/reference/mtp.md)
 - **Long runs:** [Private backups, time limits and resume](docs/guides/time-limits.md) · [Weights & Biases](docs/guides/wandb.md)
-- **Project:** [Roadmap](ROADMAP.en.md)
 
 **Licensing:** Use data you have permission to train on. Third-party models and tools retain their own licenses. This repository does not currently include a project-wide license.
