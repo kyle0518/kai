@@ -20,7 +20,29 @@ The [four candidate models](ROADMAP.en.md#four-candidate-models) serve two resea
 
 ![KAI workflow: prepare data, train and evaluate](docs/assets/kai-workflow.svg)
 
+## KAI architecture
+
+The `--kai` preset on Qwen3.5 Dense; layer positions below are defaults and numbered from zero. PLE writes back after the indicated layer's first visit.
+
+![Qwen3.5 Dense and KAI backbone](docs/assets/kai-overview.PNG)
+
+![Default layer ranges and PLE positions](docs/assets/kai-layer-positions.PNG)
+
+<details>
+<summary>Layer and module details</summary>
+
+![KAI decoder layer](docs/assets/kai-layer.PNG)
+
+![LastKV chunk reuse](docs/assets/kai-lastkv.PNG)
+
+![PLE readout and writeback](docs/assets/kai-ple.PNG)
+
+![Loop pass gate](docs/assets/kai-loop-gate.PNG)
+
+</details>
+
 ## Setup and shared options
+
 
 ### 1. Install the environment
 
