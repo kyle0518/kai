@@ -221,8 +221,13 @@ def print_search(benchmark, details):
         print(f'  Deferred screening to reserve {reserve:.0f}s for both training-size trials')
     if full := benchmark.get('full_update'):
         if full['status'] == 'measured':
-            print(f"  Full update | {full['examples']} examples | {full['supervised_tokens']:,} supervised tokens | "
-                  f"{full['samples']} timed steps per finalist | shorter trials excluded from ranking")
+            if full.get('scope') == 'selected_recipe':
+                print(f"  Selected full update | {full['examples']} examples | {full['supervised_tokens']:,} supervised tokens | "
+                      f"{full['measured_microbatches']} microbatches | {full['samples']} timed step; "
+                      "shorter trials screened alternatives only")
+            else:
+                print(f"  Full update | {full['examples']} examples | {full['supervised_tokens']:,} supervised tokens | "
+                      f"{full['samples']} timed steps per finalist | shorter trials excluded from ranking")
         else:
             reason = full['reason']
             if full['status'] == 'skipped' and 'estimated_seconds' in full and full.get('available_seconds') is not None:

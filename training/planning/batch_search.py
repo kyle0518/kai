@@ -88,6 +88,17 @@ def sample(prepared, count, seed):
     return tuple(zip(*rows))
 
 
+def sample_with_longest(prepared, count, seed):
+    """Representative rows with the longest available shape kept as evidence."""
+    rows = sample(prepared,count,seed)
+    longest = max(zip(*prepared))
+    if longest not in zip(*rows):
+        pairs = list(zip(*rows))
+        pairs[max(range(len(pairs)), key=pairs.__getitem__)] = longest
+        rows = tuple(zip(*pairs))
+    return rows
+
+
 def matched_rows(args, profiles, prepared, trial_units, minimum):
     if args.goal != 'throughput':
         return None

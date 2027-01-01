@@ -328,6 +328,8 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                     recipes[id(layout)] = recipes[id(estimated)]
                     timing['memory_probe_measured'] = True
                     timing['original_required_bytes'] = list(layout.original_required_bytes)
+            if quick:
+                quick.observe_failure(layout, timing, override=override)
             profiles.append(layout)
             if not override and goal == 'throughput' and spec['packing'] == 'bfd':
                 native = [key for key in ('varlen_attention', 'varlen_gdn')
@@ -341,6 +343,11 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                     fallback = [k for k in ('varlen_attention', 'varlen_gdn') if payload[k] in (None, 'auto')]
                     if fallback:
                         alternatives.append(fallback)
+                if quick and timing['status'] != 'passed' and alternatives:
+                    # After a failed native path, one combined segmented
+                    # rescue is more useful than launching every subset of
+                    # the very same fallback path.
+                    alternatives = [list(dict.fromkeys(k for group in alternatives for k in group))]
                 for keys in alternatives:
                     if quick and not quick.kernel_challenger(layout,keys):
                         continue
@@ -425,6 +432,9 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                     pending.append(fallback)
 
     screen()
+    if quick:
+        quick.finish_expansion(reports)
+        sample.rows = quick.sample
     winner, decision = plan_search.select_trial(profiles, reports, quick=bool(quick))
     selected_run = next((r for r in reports if r.get('selected')), None)
     measurement_timeout = max((r['measurement_timeout'] for r in reports), default=plan_benchmark.TIMEOUT)
@@ -451,6 +461,8 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                     if row['status'] != 'passed':
                         recovered.extend(shortlist.restore(p, row, phase='fresh recheck'))
                         if index in fresh_failures:
+                            if quick:
+                                quick.observe_failure(p, row)
                             shortlist.observe(p, row)
                             recovered.extend(shortlist.hierarchy_rescue(p, row, sample.rows))
                     elif not row.get('screening_only'):

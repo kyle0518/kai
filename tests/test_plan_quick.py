@@ -26,14 +26,16 @@ def test_default_quick_t4_real_meta_model_and_large_capacity(tmp_path,monkeypatc
     assert b['budget_seconds'] is None and not b['budget_limited']
     assert all(p['end_by'] is None for _,p in calls)
     assert len(b['recheck_order'])<=2
-    # A short common update now bounds every worker. The competitive
-    # family still exercises a genuine larger batch, not an oversized
-    # allocation boundary. The untested larger sizes remain in thorough.
+    # The short common screen remains small. At most one nearby capacity
+    # pair uses an expanded matched sample, and only the selected recipe
+    # pays for a real-size update verification.
     fixed=[r for r in b['runs'] if r['screening_round']=='capacity']
     assert ('fsdp2' if kai else 'split') in {r['mode'] for r in fixed}
-    assert doc['batch_size']==2 and doc['recommendation']==('fsdp2' if kai else 'split')
-    assert len(calls)<old_workers and b['sample']['examples']==4 and b['sample_limited']
-    assert all(p['workload']['examples']==4 for _,p in calls)
+    assert doc['batch_size'] in (2,4) and doc['recommendation']==('fsdp2' if kai else 'split')
+    assert len(calls)<=old_workers+1 and b['sample']['examples'] in (4,8) and b['sample_limited']
+    assert calls[0][1]['workload']['examples']==4 and calls[1][1]['workload']['examples']==4
+    assert b['workers_by_phase'].get('selected full update',0)<=1
+    assert len([p for _,p in calls if p['workload']['examples']>8])<=1
     assert max(p['batch_size'] for _,p in calls)<=4
     assert b['recheck']=='selected_recipe_verified'
     assert doc['parameters']==(813585767 if kai else 752393024)
@@ -209,7 +211,11 @@ def test_quick_real_report_pattern_avoids_capacity_timeouts_and_rechecks_only_sa
     assert doc['recommendation']=='fsdp2' and doc['linear_ce']['backend']=='chunked'
     assert b['workers_launched']==len(calls)<=7 and b['workers_by_phase']['matched rechecks']==1
     assert b['workers_by_phase'].get('runtime tuning',0)<=1
-    assert all(p['workload']['examples']==4 and p['batch_size']<=4 for _,p in calls)
+    assert calls[0][1]['workload']['examples']==4 and calls[1][1]['workload']['examples']==4
+    assert all(p['batch_size']<=4 for _,p in calls)
+    assert len([p for _,p in calls if p['workload']['examples']>8])<=1
+    assert b['workers_by_phase'].get('selected full update',0)==1
+    assert b['elapsed_seconds']<800  # deterministic scheduling simulation, not T4 wall-clock guarantee
     assert not any(r['status']=='timeout' for r in b['runs'])
     assert b['search']['quick']['capacity_deferred'].get('family substantially slower',0)>=1
     assert b['first_matched_comparison']['worker']==2 and b['sample_limited']

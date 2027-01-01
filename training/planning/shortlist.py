@@ -457,14 +457,15 @@ class Shortlist:
                       and sample_fits(p, sample)]
         return self._bounded_rescues(candidates, 'fresh recheck: bounded alternate recipe')
 
-    def fallback(self, sample=None):
+    def fallback(self, sample=None, *, eligible=None):
         """Finite rescue waves if nothing passed; never walk every deferral."""
         from .batch_search import RESCUE_PER_STRATEGY, safe_candidate, sample_fits
         candidates = [p for p in [*self.fallbacks, *self.shortlisted]
                       if (id(p) in self.dominated or id(p) in self.hierarchy_pending)
                       and id(p) not in self.used and id(p) not in self.attempted
                       and self.rescue_counts[strategy(p)] < RESCUE_PER_STRATEGY
-                      and sample_fits(p, sample) and not self.retry_redundant(p)]
+                      and sample_fits(p, sample) and not self.retry_redundant(p)
+                      and (eligible is None or eligible(p))]
         if candidates:
             count = min(self.rescue_counts[strategy(p)] for p in candidates)
             p = safe_candidate([p for p in candidates if self.rescue_counts[strategy(p)] == count])

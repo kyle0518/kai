@@ -244,10 +244,15 @@ def select_trial(profiles, reports, *, quick=False):
     if not passing:
         return None, 'failed'
     if quick:
-        from .planning.quick_search import best, near_tie
+        from .planning.quick_search import best, near_tie, noisy_comparison
         winner, selected = best(passing)
-        decision = ('only_completed' if len(passing)==1 else
-                    'near_tie' if any(row is not selected and near_tie(row,selected) for _,row in passing) else 'faster')
+        rivals = [row for _,row in passing if row is not selected]
+        # If the largest measured rival is noisy, the chosen candidate is
+        # the current measured leader, not a confidently established gain.
+        rival = max(rivals, key=score, default=None)
+        decision = ('only_completed' if rival is None else
+                    'noisy' if noisy_comparison(rival, selected) else
+                    'near_tie' if any(near_tie(row, selected) for row in rivals) else 'faster')
         selected['selected'] = True
         return winner, decision
     passing.sort(key=lambda pair: -score(pair[1]))

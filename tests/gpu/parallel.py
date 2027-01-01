@@ -1,4 +1,4 @@
-"""Two-device DDP and serial vs pipelined update parity."""
+"""Two-device DDP, pipelined update and sharded chat inference parity."""
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -29,6 +29,23 @@ def no_accumulate_grad_stream_mismatch(torch):
 
 
 class ParallelTests(unittest.TestCase):
+    def test_two_gpu_full_kai_cuda_parity(self):
+        """Keep physical chat sharding parity in the explicit Doctor parallel group."""
+        import torch
+
+        if torch.cuda.device_count() < 2:
+            self.skipTest('requires two physical CUDA GPUs')
+        from ..fixtures.chat_parallel import make_model, replay
+        from training.chat_parallel import _split
+
+        model = make_model(True, 'cuda:0', torch.float32)
+        expected = replay(model, 'cuda:0')
+        _split(model, 'cuda:1')
+        self.assertEqual(model.model.layers[0].mlp.remote.gate_proj.weight.device.index, 1)
+        self.assertEqual(model.lm_head.remote_weight.device.index, 1)
+        for wanted, observed in zip(expected, replay(model, 'cuda:0')):
+            torch.testing.assert_close(wanted, observed, atol=5e-5, rtol=5e-4)
+
     def test_two_cuda_devices_run_ddp_trial(self):
         import torch
 

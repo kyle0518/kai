@@ -27,6 +27,8 @@ def t4_plan(tmp_path, monkeypatch, kai=False, fail=False, search='thorough', *, 
     monkeypatch.setattr(kernels, 'for_model', lambda *_, **__: ())
     monkeypatch.setattr(kernels, 'installed', lambda *_: None)
     monkeypatch.setattr(checkpoint_trials, 'available_host_bytes', lambda: 8*GIB)
+    from training import host_memory
+    monkeypatch.setattr(host_memory, 'available_bytes', lambda: 64*GIB)
     calls = []
 
     def worker(layout, visible, *, payload, **kw):

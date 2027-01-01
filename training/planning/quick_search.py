@@ -5,12 +5,14 @@ worker. Estimates set the order and the information value of experiments,
 not the measured ranking or a claim of an exhaustive optimum.
 """
 from collections import Counter
-from math import log2, lcm
+from copy import copy
+from math import isfinite, log2, lcm
 from statistics import median
 
 from ..activations import offload_enabled, split_policy
 from . import batch_search as batches
 from .dominance import clear, measured_clear
+from .failure_search import FailureSearch
 from .timing import memory_headroom
 
 
@@ -58,30 +60,30 @@ def initial_sample(args, full, units, profiles):
                  if n % multiple == 0 and n <= goal), default=len(full[0]))
     if count>=len(full[0]):
         return full
-    rows = batches.sample(full,count,getattr(args,'seed',42))
-    # Include the longest shape available in the matched pool so a short
-    # sample does not accidentally avoid the difficult length boundary.
-    longest = max(zip(*full))
-    if longest not in zip(*rows):
-        pairs = list(zip(*rows))
-        pairs[max(range(len(pairs)),key=pairs.__getitem__)] = longest
-        rows = tuple(zip(*pairs))
-    return rows
+    return batches.sample_with_longest(full,count,getattr(args,'seed',42))
 
 
 def jitter(row):
     values = row.get('step_seconds') or ()
-    if len(values) < 2 or min(values) <= 0:
+    if len(values) < 2 or any(not isfinite(v) or v <= 0 for v in values):
         return None
     center = median(values)
     return median(abs(v-center) for v in values)/center
 
 
 def near_tie(a,b):
-    """Treat unresolved speed differences as ties, not proof of dominance."""
+    """Favor safer recipes only within a small, bounded throughput difference.
+
+    A noisy two-step sample warrants uncertainty, not an arbitrarily broad
+    memory-based promotion of a substantially slower candidate.
+    """
     from ..plan_search import score
     noise = max(jitter(a) or 0., jitter(b) or 0.)
-    return min(score(a),score(b)) >= max(score(a),score(b)) * (1-min(.50,max(.05,2*noise)))
+    return min(score(a),score(b)) >= max(score(a),score(b)) * (1-min(.10,max(.05,2*noise)))
+
+
+def noisy_comparison(a,b):
+    return max(jitter(a) or 0., jitter(b) or 0.) > .10
 
 
 def _safe_key(item):
@@ -108,8 +110,9 @@ def best(items):
 class QuickSearch:
     """Progressively admit only useful representatives.
 
-    Before any pass there is no global worker-count cap: other hardware
-    families and distinct memory rescues remain available until exhausted.
+    Before any pass there is no global worker-count or elapsed-time cap:
+    independent hardware families retain a representative and a shared
+    bounded rescue allowance rather than each rescue queue spending its own.
     After a pass, compare one credible rival (a second rescue turn if that
     rival fails), up to one higher capacity per successful strategy, then
     one independent recipe refinement. Explicit
@@ -130,7 +133,9 @@ class QuickSearch:
         self.rescue_arms = set()
         self.safe_rescue_families = set()
         self.kernel_challenges = set()
+        self.failures = FailureSearch(shortlist.requested_ce)
         self.had_pass = False
+        self.expansion = None
 
     def offer(self, candidates):
         for p in candidates:
@@ -154,11 +159,25 @@ class QuickSearch:
         return (p.probe_only, self.effort(p) * (1.08 if not clear(p,p.peaks) else 1.),
                 batches._rank(p), -p.spare)
 
+    def observe_failure(self, p, row, *, override=None):
+        self.failures.observe(p, row, override=override)
+
+    def allow_retry(self, p, *, override=None):
+        if self.failures.allow(p, override=override):
+            return True
+        # A deferred trial is not an infeasible layout; thorough search can
+        # still try it. Preserve the reason in the ordinary shortlist report.
+        if not override:
+            self.shortlist.deferred[id(p)] = self.failures.deferred[id(p)]
+            self.shortlist.hierarchy_pending.add(id(p))
+        return False
+
     def candidates(self):
         all_candidates = {**self.pool, **self.offered}
         return [p for key,p in all_candidates.items()
                 if key not in self.shortlist.attempted and key not in self.planned
                 and batches.sample_fits(p,self.sample)
+                and self.allow_retry(p)
                 and not self.shortlist.retry_redundant(p)]
 
     def representative(self, group):
@@ -293,6 +312,104 @@ class QuickSearch:
             return p
         return None
 
+    def _expanded_capacity(self, passing, reports):
+        """One nearby, genuinely fitting batch outside the short common sample.
+
+        Compare the current measured leader and its nearby challenger again
+        on the *same* enlarged specimen. Never enlarge every initial worker.
+        Optional enlargement at most doubles sampled rows and cannot turn a
+        far-away allocation boundary into a costly default probe.
+        """
+        if self.expansion is not None or not self.sample or not self.full_sample:
+            return None
+        if getattr(self.args, 'global_batch_size', None) or getattr(self.args, 'token_budget', None):
+            return None
+        lead, row = best(passing)
+        if not batches._fixed(lead) or not measured_clear(lead, row):
+            return None
+        family = batches.strategy(lead)
+        if family in self.capacity_checked:
+            # A capacity step already passed, but a second step is justified
+            # only when the larger measured specimen is now the leader.
+            largest = max(batches._size(p) for p, _ in passing if batches.strategy(p) == family)
+            if batches._size(lead) < largest:
+                return None
+        size = batches._size(lead)
+        current = len(self.sample[0])
+        available = len(self.full_sample[0])
+        pool = {**self.pool, **self.offered}
+        options = [p for key, p in pool.items()
+                   if key not in self.shortlist.attempted and key not in self.planned
+                   and batches.strategy(p) == family and batches._fixed(p)
+                   and size < batches._size(p) <= 2 * size and not p.probe_only
+                   and not batches.sample_fits(p, self.sample) and clear(p, p.peaks)
+                   and not self.shortlist.retry_redundant(p)
+                   and self.allow_retry(p)
+                   and self.effort(p) <= 1.25 * self.effort(lead)]
+        if not options:
+            return None
+        target_size = min(map(batches._size, options))
+        challenger = self.representative([p for p in options if batches._size(p) == target_size])
+        # Fill both devices and both candidate batches exactly. Pipeline
+        # stages need two local microbatches to exercise their path.
+        a = size * lead.replicas
+        b = target_size * challenger.replicas
+        count = lcm(a, b)
+        minimum = max(a * (2 if lead.mp_pipeline else 1),
+                      b * (2 if challenger.mp_pipeline else 1), current + 1)
+        count = ((minimum + count - 1) // count) * count
+        if count > min(available, 2 * current):
+            self.capacity_deferred['larger matched specimen exceeds one nearby step'] += 1
+            return None
+        previous = self.sample
+        self.sample = self.full_sample if count == available else batches.sample_with_longest(
+            self.full_sample, count, getattr(self.args, 'seed', 42))
+        control = copy(lead)
+        if id(lead) in self.shortlist.estimates:
+            self.shortlist.estimates[id(control)] = self.shortlist.estimates[id(lead)]
+        self.expansion = dict(start=len(reports), previous=previous, control=control,
+                              challenger=challenger, status='pending',
+                              initial_examples=current, expanded_examples=count)
+        self.capacity_checked.add(family)
+        return self.admit(control, 'capacity', 'nearby batch: enlarged matched control')
+
+    def _next_expansion(self, reports):
+        state = self.expansion
+        if state is None or state['status'] != 'pending':
+            return None
+        rows = reports[state['start']:]
+        # Until the pair is complete, preserve the old short race. A partly
+        # measured enlarged workload cannot outrank those shorter trials.
+        for row in rows:
+            row['screening_only'] = True
+        if len(rows) == 1:
+            if not self.allow_retry(state['challenger']):
+                self.finish_expansion(reports)
+                return None
+            return self.admit(state['challenger'], 'capacity', 'nearby batch: enlarged matched challenger')
+        if len(rows) == 2:
+            passing = [r for r in rows if r['status'] == 'passed']
+            if passing:
+                for row in reports[:state['start']]:
+                    if row['status'] == 'passed':
+                        row['screening_only'] = True
+                for row in passing:
+                    row['screening_only'] = False
+                state['status'] = 'measured'
+            else:
+                self.sample = state['previous']
+                state['status'] = 'failed'
+        return None
+
+    def finish_expansion(self, reports):
+        """Explicit budget interrupts a pair without comparing unlike work."""
+        state = self.expansion
+        if state is not None and state['status'] == 'pending':
+            for row in reports[state['start']:]:
+                row['screening_only'] = True
+            self.sample = state['previous']
+            state['status'] = 'incomplete'
+
     def _refinement(self, candidates, passing, reports, profiles):
         # The highest measured throughput, not the estimate, owns the next
         # adjustment. Try one informative axis, then reconsider.
@@ -378,6 +495,8 @@ class QuickSearch:
                 ('packing',grouping),('kernel',kernel),('sharding',p.fsdp_policy,p.fsdp_prefetch_depth)}
 
     def kernel_challenger(self,layout,keys):
+        if not self.allow_retry(layout, override=dict.fromkeys(keys, 'segmented')):
+            return False
         key = (batches.strategy(layout),tuple(keys),layout.required_varlen_attention,layout.probe_only)
         if key in self.kernel_challenges:
             return False
@@ -411,6 +530,8 @@ class QuickSearch:
         return None
 
     def next(self, profiles, reports):
+        if self.expansion is not None and self.expansion['status'] == 'pending':
+            return self._next_expansion(reports)
         candidates = self.candidates()
         passing = [(p,r) for p,r in zip(profiles,reports,strict=True)
                    if r['status']=='passed' and not r.get('screening_only')]
@@ -436,7 +557,7 @@ class QuickSearch:
                 return self.admit(p,'initial' if not reports else 'rescue','untried hardware strategy')
             if p := self._rescue(candidates,profiles,reports):
                 return self.admit(p,'rescue','no recipe has passed; independent memory path')
-            restored = self.shortlist.fallback(self.sample)
+            restored = self.shortlist.fallback(self.sample, eligible=self.allow_retry)
             if restored is not None:
                 return self.admit(restored,'rescue','no recipe has passed; held dominance backup')
             if self.full_sample and self.sample is not self.full_sample:
@@ -481,6 +602,20 @@ class QuickSearch:
                 return self.admit(min(options,key=self.order),'refinement','explicit token budget: alternate grouping')
         if p := self._capacity(candidates,passing):
             return self.admit(p,'capacity','larger feasible matched capacity on measured strategy')
+        if self.expansion is None:
+            if choice := self._expanded_capacity(passing, reports):
+                return choice
+        # Spend the ordinary optional refinement on actual accumulated
+        # runtime work instead when the leading recipe was screened in only
+        # one microbatch. A CE tile at the same tiny update cannot settle
+        # delayed FSDP communication or H2D overlap.
+        control,row = best(passing)
+        if (row.get('microbatches_per_step') == 1 and row.get('gradient_accumulation',1) > 1
+                and (control.mode=='fsdp2' and not control.fsdp_cpu_offload
+                     and getattr(self.args,'fsdp_policy',None) is None
+                     or getattr(self.args,'h2d_prefetch',None)=='auto' and not control.mp_pipeline)):
+            self.capacity_deferred['reserved refinement for accumulation-dependent runtime'] += 1
+            return None
         if self.refinements<1:
             if option := self._refinement(candidates,passing,reports,profiles):
                 p,reason = option
@@ -496,4 +631,7 @@ class QuickSearch:
                     capacity_witnesses=len(self.shortlist.rounds.get('capacity',())),
                     capacity_deferred=dict(self.capacity_deferred), initial_examples=self.initial_examples,
                     available_examples=len(self.full_sample[0]) if self.full_sample else None,
-                    rival_trials=self.rivals)
+                    rival_trials=self.rivals, failure_rescue=self.failures.report(),
+                    workload_expansion=({k: self.expansion[k] for k in
+                                         ('status', 'initial_examples', 'expanded_examples')}
+                                        if self.expansion is not None else None))
