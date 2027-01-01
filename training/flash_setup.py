@@ -156,8 +156,17 @@ def import_probe(number):
 def source_env(number, capabilities):
     env = dict(os.environ, BUILD_TARGET='cuda', FLASH_ATTENTION_FORCE_BUILD='TRUE',
                FLASH_ATTENTION_SKIP_CUDA_BUILD='FALSE', FLASH_ATTENTION_FORCE_CXX11_ABI='FALSE',
-               FLASH_ATTENTION_TRITON_AMD_ENABLE='FALSE',
-               MAX_JOBS='2', NVCC_THREADS='2')
+               FLASH_ATTENTION_TRITON_AMD_ENABLE='FALSE')
+    if __package__:
+        from . import cpu_resources
+    else:
+        import cpu_resources
+
+    # FA2 targets the actual visible SM versions; FA3 uses Hopper.
+    architectures = len({major for major, _ in capabilities}) if number == 2 else 1
+    jobs, threads, reason = cpu_resources.flash_build_jobs(env, architectures=architectures)
+    env.update(MAX_JOBS=str(jobs), NVCC_THREADS=str(threads))
+    print(reason, flush=True)
     # Avoid environment overrides that silently compile a forward-only or
     # head-dimension-restricted training kernel. Keep the full upstream API.
     for key in list(env):

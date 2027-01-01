@@ -105,6 +105,8 @@ class EntryTests(unittest.TestCase):
         opts = ('prepare','cpt','--input','books.jsonl','--jobs','2')
         shown = self.command(*opts, '--output','shown')
         quiet = self.command(*opts, '--output','quiet','--no-progress')
+        automatic = self.command('prepare','cpt','--input','books.jsonl','--output','automatic','--no-progress')
+        self.assertEqual(shown.stdout, automatic.stdout)
         self.assertEqual(shown.stdout, quiet.stdout)
         self.assertIsInstance(json.loads(shown.stdout)['counts']['accepted'], int)
         for part in ('Reading input', 'Writing splits', 'Verifying train', 'Verifying validation'):
@@ -114,6 +116,7 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(quiet.stderr, '')
         for name in ('train.jsonl','validation.jsonl','manifest.json'):
             self.assertEqual((self.work/'shown'/name).read_bytes(), (self.work/'quiet'/name).read_bytes())
+            self.assertEqual((self.work/'shown'/name).read_bytes(), (self.work/'automatic'/name).read_bytes())
         checked = self.command('prepare','cpt','--check','--output','shown')
         self.assertIn('Verifying validation', checked.stderr)
         self.assertEqual(checked.stdout, shown.stdout)

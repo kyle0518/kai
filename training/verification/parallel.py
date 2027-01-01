@@ -6,7 +6,6 @@ from dataclasses import dataclass, replace
 from threading import Event
 
 from .. import plan_memory, precision
-from ..prep_workers import cpu_workers
 from . import budget, display, experiment, selection, sweep
 from .recipe import DEFAULT_CHECKS
 from .runner import Runner
@@ -218,15 +217,15 @@ def plan(initial, original, torch, *, clock):
     flush()
     for phase_number, phase in enumerate(phases, 1):
         used = set()
-        for lane in phase:
+        for lane_index, lane in enumerate(phase):
             if used & set(lane.spec.indices):
                 raise RuntimeError('Parallel Verify lanes overlap GPU ownership')
             used.update(lane.spec.indices)
             lane.label = f'p{phase_number}-gpu' + '+'.join(map(str, lane.spec.indices))
             lane.spec.args.checks = lane.groups
             lane.spec.args._verify_lane = lane.label
-            if original.gdn_compile_workers is None and len(phase) > 1:
-                lane.spec.args.gdn_compile_workers = max(1, cpu_workers() // len(phase))
+            lane.spec.args._cpu_compile_lanes = len(phase)
+            lane.spec.args._cpu_compile_lane_index = lane_index
     return phases
 
 

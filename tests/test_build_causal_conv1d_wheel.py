@@ -98,6 +98,7 @@ class WheelExportTests(unittest.TestCase):
                   patch.object(export, 'SOURCE_SHA256', digest),
                   patch.object(export, 'version', return_value='2.12.0+cu130'),
                   patch.object(export.gpu_kernels, 'check_compiler', return_value='13.0'),
+                  patch.object(export.wheel_arch, 'cubin_arches', return_value=[75, 80, 90, 100, 120]),
                   patch.object(export.shutil, 'which', return_value=uv),
                   patch.object(export.subprocess, 'run', side_effect=invoke)):
                 dest = out / ('uv' if uv else 'pip')
@@ -105,6 +106,7 @@ class WheelExportTests(unittest.TestCase):
                 info = json.loads((dest / (wheel.name + '.json')).read_text())
                 self.assertEqual(info['torch'], '2.12.0+cu130')
                 self.assertEqual(info['cxx11_abi'], 1)
+                self.assertEqual(info['cuda_cubins'], [75, 80, 90, 100, 120])
                 self.assertEqual(info['sha256'], sha256(wheel.read_bytes()).hexdigest())
                 self.assertEqual(len(list(dest.iterdir())), 2)
                 with self.assertRaises(FileExistsError):

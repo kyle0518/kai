@@ -83,11 +83,24 @@ Finish installation with the exported wheel, for example, when the wheelhouse co
 bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
-The script builds the checksum-verified PyPI source against the active PyTorch. It exports a compiled `.whl` and a JSON file with the exact Python, PyTorch, CUDA, C++ ABI and wheel checksum. It does not start training or replace PyTorch. Use `--source-archive PATH` to supply your own copy of the pinned source tarball, and `--jobs N` to set compiler parallelism.
+The script builds the checksum-verified PyPI source against the active PyTorch. It exports a compiled `.whl` and a JSON file with the exact Python, PyTorch, CUDA, C++ ABI and wheel checksum. It does not start training or replace PyTorch. Use `--source-archive PATH` to supply your own copy of the pinned source tarball.
 
 Keep one wheelhouse per target environment. Copy the wheel and JSON to a matching Linux environment, and pass the `.whl` path to `bash training/setup-uv.sh --causal-wheel PATH_TO_WHEEL`, or use `./kai setup --causal-wheel PATH_TO_WHEEL` when CUDA PyTorch is already installed. Setup validates the wheel against the active ABI and installs the remaining dependencies normally; optionally validate the GPU kernels with `./kai doctor --require-gdn-kernels`. The exported wheel is **only** causal-conv1d; a fully offline `./kai setup --wheelhouse ...` also needs FLA and the other dependencies.
 
 [FLA installation](https://github.com/fla-org/flash-linear-attention/blob/v0.6.2/INSTALL.md) · [causal-conv1d project and wheels](https://github.com/Dao-AILab/causal-conv1d) · [Transformers local kernel selection](https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/integrations/hub_kernels.py)
+
+<a id="cpu-compilation-and-workers"></a>
+
+## CPU compilation and workers
+
+KAI automatically detects CPU affinity, cgroup CPU quotas and available RAM bounded by cgroup headroom, then shares that budget across local training ranks and concurrent Verify lanes.
+
+- **causal-conv1d:** the pinned 1.7.0 source has three CUDA files (`nvcc --threads 4` each) and one C++ file, so at most four build jobs are useful. Auto chooses the highest job count whose estimated CPU and memory demand fits, with headroom reserved for the build process. Both wheel export and setup's source fallback print the decision. The builder's `--jobs N` takes precedence over `MAX_JOBS=N`; if neither is provided, no fixed two-job limit applies.
+- **FlashAttention 2/3 source builds:** auto allocates Ninja `MAX_JOBS` and internal `NVCC_THREADS` using the number of actual architecture targets, available CPU and RAM. Explicit environment values take precedence. A prebuilt wheel or FlashAttention 4 installation does not compile native sources here.
+- **Triton/GDN and Inductor:** cold, supported FLA candidate compilation uses the effective rank/lane CPU/RAM budget. `--gdn-compile-workers N` is an optional ceiling; `1` keeps serial compilation. GPU autotuning remains sequential. `torch.compile` sets its Inductor pool from the same budget, without a fixed 32-worker cap, unless `TORCHINDUCTOR_COMPILE_THREADS` is explicitly set.
+- **Preparation:** `clean` and `prepare` size Python workers by the effective budget and useful input batches; `--jobs N` overrides. Tokenization shares CPU capacity across ranks and respects explicit `RAYON_NUM_THREADS`.
+
+Memory-per-job costs are conservative scheduling estimates, not measured peak memory. If the RAM estimate is unavailable or even one job exceeds the available budget, auto falls back to one and a build may still need more RAM. CPU math thread settings in controlled benchmarks and asynchronous I/O/transactional pools are separate; they are not expanded as compiler jobs.
 
 ## Measure the effect
 

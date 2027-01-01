@@ -160,8 +160,8 @@ def add_attention_options(parser):
 
 def add_compile_workers(parser):
     parser.add_argument('--gdn-compile-workers', type=int, metavar='N',
-                        help='CPU workers for cold Triton candidates (default: all available CPUs '
-                             'shared across local ranks, 1 for serial)')
+                        help='CPU workers for cold Triton candidates (default: auto CPU/RAM '
+                             'shared across local ranks/verification lanes; 1 for serial)')
 
 
 def check_compile_workers(parser, args):

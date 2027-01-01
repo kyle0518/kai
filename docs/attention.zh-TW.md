@@ -83,11 +83,24 @@ command -v nvcc && nvcc --version
 bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
-腳本會核對 PyPI 原始碼的 SHA-256，再用目前的 PyTorch 編譯。產出包括真正的 `.whl` 和一份 JSON，記錄 Python、PyTorch、CUDA、C++ ABI 及 wheel 雜湊。不會開始訓練，也不會更換 PyTorch。若已備妥固定版原始碼壓縮檔，可用 `--source-archive PATH`；用 `--jobs N` 可指定編譯並行數。
+腳本會核對 PyPI 原始碼的 SHA-256，再用目前的 PyTorch 編譯。產出包括真正的 `.whl` 和一份 JSON，記錄 Python、PyTorch、CUDA、C++ ABI 及 wheel 雜湊。不會開始訓練，也不會更換 PyTorch。若已備妥固定版原始碼壓縮檔，可用 `--source-archive PATH`。
 
 不同目標環境請分開放。把 wheel 和 JSON 複製到環境相符的 Linux 訓練機，用 `bash training/setup-uv.sh --causal-wheel PATH_TO_WHEEL` 指定 wheel。若已裝好 CUDA PyTorch，可改用 `./kai setup --causal-wheel PATH_TO_WHEEL`。安裝會確認 wheel 與目標環境相容，其他依賴照常安裝；可另外用 `./kai doctor --require-gdn-kernels` 檢查 GPU 核心。這支腳本只匯出 causal-conv1d；若要完全離線用 `./kai setup --wheelhouse ...`，還要準備 FLA 和其他依賴。
 
 [FLA 安裝說明](https://github.com/fla-org/flash-linear-attention/blob/v0.6.2/INSTALL.md) · [causal-conv1d 專案與 wheel](https://github.com/Dao-AILab/causal-conv1d) · [Transformers 的本機核心選擇](https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/integrations/hub_kernels.py)
+
+<a id="cpu-compilation-and-workers"></a>
+
+## CPU 編譯與平行工作
+
+KAI 自動偵測 CPU affinity、容器 CPU 配額及受 cgroup 限制的可用 RAM。本機訓練 ranks 與同時執行的 Verify lanes 共用資源，不會每個程序各自用滿整台主機。
+
+- **causal-conv1d：**固定 1.7.0 原始碼只有 3 個 CUDA 檔案（每個 `nvcc --threads 4`）和 1 個 C++ 檔案，因此最多有 4 個可同時編譯的工作。預設依 CPU、RAM 估算選最大的合理並行數並預留空間。wheel 編譯及 setup 的原始碼編譯都會印出選擇依據。wheel 編譯的 `--jobs N` 優先於環境變數 `MAX_JOBS=N`，兩者都沒指定才自動選擇。
+- **FlashAttention 2／3 原始碼編譯：**依實際架構數、CPU 和 RAM 分配 Ninja 的 `MAX_JOBS` 及 nvcc 內部的 `NVCC_THREADS`，可用同名環境變數覆寫。已編譯的 wheel 或 FlashAttention 4 安裝不走這套原始碼編譯。
+- **Triton／GDN 與 Inductor：**支援的 FLA 冷啟動候選編譯依各 rank／lane 的 CPU 和 RAM 自動分配，可用 `--gdn-compile-workers N` 設上限（1 為串行）；GPU 調校仍依序執行。`torch.compile` 的 Inductor 也採同一套資源分配，不固定限制 32 workers；可用 `TORCHINDUCTOR_COMPILE_THREADS` 覆寫。
+- **資料準備：**`clean`、`prepare` 按 CPU、RAM 和實際資料量決定 workers，可用 `--jobs N` 覆寫。Tokenizer 會分配每個 rank 的 CPU，並保留 `RAYON_NUM_THREADS` 明確設定。
+
+記憶體需求是排程估算，不是實測峰值。若讀不到有效 RAM，或 RAM 不足以估算單一工作，預設仍只開 1 個工作；可能需要更多 RAM 才能編譯。受控 benchmark 的 CPU 運算執行緒及 I/O／存檔專用 worker 是不同用途，不會一起提高。
 
 ## 看加速有沒有用
 

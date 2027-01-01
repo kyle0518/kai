@@ -48,6 +48,39 @@ def check_causal_installed():
         raise RuntimeError('causal-conv1d did not expose its expected convolution entry points')
 
 
+
+def check_causal_runtime():
+    """Witness actual forward, backward and cached update on every target GPU."""
+    import torch
+    from causal_conv1d import causal_conv1d_fn, causal_conv1d_update
+
+    if not torch.cuda.is_available():
+        print('No CUDA GPU visible: causal-conv1d import/ABI only; run ./kai doctor on the target GPU.', flush=True)
+        return
+    for i in range(torch.cuda.device_count()):
+        device = f'cuda:{i}'
+        try:
+            x = torch.ones(1, 8, 4, device=device, requires_grad=True)
+            w = torch.ones(8, 3, device=device, requires_grad=True)
+            result = causal_conv1d_fn(x, w)
+            expected = torch.tensor([1., 2., 3., 3.], device=device).expand_as(result)
+            torch.testing.assert_close(result, expected)
+            result.sum().backward()
+            torch.testing.assert_close(x.grad, torch.tensor([3., 3., 2., 1.], device=device).expand_as(x))
+            torch.testing.assert_close(w.grad, torch.tensor([2., 3., 4.], device=device).expand_as(w))
+            with torch.no_grad():
+                state = torch.zeros(1, 8, 3, device=device)
+                output = causal_conv1d_update(x.detach()[..., 0].contiguous(), state, w.detach())
+                torch.testing.assert_close(output, torch.ones_like(output))
+                expected_state = torch.tensor([0., 0., 1.], device=device).expand_as(state)
+                torch.testing.assert_close(state, expected_state)
+            torch.cuda.synchronize(i)
+        except (RuntimeError, AssertionError) as error:
+            major, minor = torch.cuda.get_device_capability(i)
+            raise RuntimeError(f'causal-conv1d execution failed on {device} SM{major}{minor}: {error}. '
+                               'Check wheel CUDA architecture compatibility; use a target-compatible build.') from error
+        print(f'causal-conv1d CUDA forward/backward/update verified on {device}', flush=True)
+
 def check_fla_installed():
     for name in ('flash-linear-attention', 'fla-core'):
         present = installed_release(name)
@@ -138,7 +171,7 @@ def wheel_identity(wheel):
 
 def check_wheel_checksum(wheel, manifest):
     if not manifest.is_file():
-        return
+        return None
     try:
         info = json.loads(manifest.read_text(encoding='utf-8'))
     except ValueError as error:
@@ -148,6 +181,7 @@ def check_wheel_checksum(wheel, manifest):
     # The wheel and sidecar may have been renamed; the digest associates them.
     if not isinstance(info, dict) or info.get('sha256') != digest:
         raise ValueError(f'Wheel does not match the checksum in {manifest.name}')
+    return info
 
 
 def prebuilt_wheel(path, torch, torch_release, staging):
@@ -162,7 +196,7 @@ def prebuilt_wheel(path, torch, torch_release, staging):
     staged = staging / 'explicit-wheel.whl'
     copyfile(path, staged)
     supplied_manifest = path.with_name(path.name + '.json')
-    check_wheel_checksum(staged, supplied_manifest)
+    manifest = check_wheel_checksum(staged, supplied_manifest)
     try:
         release, build, tags = wheel_identity(staged)
     except (BadZipFile, ValueError) as error:
@@ -191,8 +225,38 @@ def prebuilt_wheel(path, torch, torch_release, staging):
                              'or keep the original compatible upstream release filename.')
 
     canonical_manifest = path.with_name(filename + '.json')
+    canonical_info = None
     if canonical_manifest != supplied_manifest:
-        check_wheel_checksum(staged, canonical_manifest)
+        canonical_info = check_wheel_checksum(staged, canonical_manifest)
+    if manifest is None:
+        manifest = canonical_info
+    elif canonical_info is not None:
+        a, b = manifest.get('cuda_cubins'), canonical_info.get('cuda_cubins')
+        if a is not None and b is not None and a != b:
+            raise ValueError('Conflicting CUDA architecture evidence between wheel sidecars.')
+        if a is None and b is not None:
+            manifest = canonical_info
+    if __package__:
+        from . import wheel_arch
+    else:
+        import wheel_arch
+    arches = (manifest or {}).get('cuda_cubins')
+    # A locally inspected archive is stronger than a sidecar. Runtime-only
+    # images may lack cuobjdump; they will still execute an actual GPU smoke.
+    try:
+        inspected = wheel_arch.cubin_arches(staged)
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        print(f'Could not inspect wheel cubins locally: {error}; target GPU execution is required.', flush=True)
+        inspected = None
+    if inspected is not None:
+        if arches is not None and arches != inspected:
+            raise ValueError('CUDA cubin architecture sidecar does not match the compiled wheel.')
+        arches = inspected
+    if arches is not None:
+        wheel_arch.check_visible(torch, arches)
+    else:
+        print('CUDA wheel architecture evidence unavailable; ABI alone does not certify target GPU support. '
+              'Running a target GPU convolution check after installation.', flush=True)
     return staged.rename(staging / filename)
 
 
@@ -257,15 +321,33 @@ def check_compiler(torch_cuda):
     return found[1]
 
 
-def causal_build_env():
+def causal_build_env(*, jobs=None):
+    if __package__:
+        from . import cpu_resources
+    else:
+        import cpu_resources
+
     env = dict(os.environ, CAUSAL_CONV1D_FORCE_BUILD='TRUE', CAUSAL_CONV1D_SKIP_CUDA_BUILD='FALSE',
                CAUSAL_CONV1D_FORCE_CXX11_ABI='FALSE')
-    env.setdefault('MAX_JOBS', '2')
+    # The exact upstream CUDA source specifies its portable multiarch set.
+    # A notebook's GPU-local Torch override must not narrow the wheel.
+    env.pop('TORCH_CUDA_ARCH_LIST', None)
+    count, reason = cpu_resources.causal_build_jobs(env, jobs=jobs)
+    env['MAX_JOBS'] = str(count)
+    print(reason, flush=True)
     return env
 
 
 INSTALL_ERRORS = (RuntimeError, ImportError, ValueError, OSError, subprocess.CalledProcessError, BadZipFile)
 
+
+
+def causal_runtime_ready(installed):
+    """Test a previously installed wheel before choosing reuse vs rebuild."""
+    return subprocess.run([sys.executable, '-m', 'training.gpu_kernels', '--check-package',
+                           'causal-conv1d', '--expect-torch', installed],
+                          cwd=Path(__file__).resolve().parents[1],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 def _install_causal(torch, installed, command, *, tmp, wheelhouse, causal_wheel, binary, reinstall, no_cache):
     # An explicit wheel is authoritative: never fetch another or start a source build here.
@@ -274,9 +356,7 @@ def _install_causal(torch, installed, command, *, tmp, wheelhouse, causal_wheel,
         staged = prebuilt_wheel(causal_wheel, torch, installed, tmp)
         print(f'Using prebuilt causal-conv1d wheel: {causal_wheel}', flush=True)
         subprocess.run([*native, str(staged)], check=True)
-    elif not (installed_release('causal-conv1d') == CAUSAL and
-                 subprocess.run([sys.executable, '-c', 'from causal_conv1d import causal_conv1d_fn'],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0):
+    elif not (installed_release('causal-conv1d') == CAUSAL and causal_runtime_ready(installed)):
         if wheelhouse is not None:
             subprocess.run([*native, *binary, f'causal-conv1d=={CAUSAL}'], check=True)
         else:
@@ -285,8 +365,10 @@ def _install_causal(torch, installed, command, *, tmp, wheelhouse, causal_wheel,
             if status is True:
                 download_env = dict(os.environ, PIP_RETRIES='0', PIP_DEFAULT_TIMEOUT='8',
                                     UV_HTTP_RETRIES='0', UV_HTTP_TIMEOUT='8')
-                build_causal = subprocess.run([*native, wheel], env=download_env).returncode != 0
-                reason = 'The published wheel could not be installed.'
+                downloaded = subprocess.run([*native, wheel], env=download_env).returncode == 0
+                build_causal = not (downloaded and causal_runtime_ready(installed))
+                reason = ('The published wheel could not run on the visible GPU(s).' if downloaded
+                          else 'The published wheel could not be installed.')
             else:
                 build_causal = True
                 reason = ('Cannot verify the official wheel catalog.' if status is None else
@@ -429,8 +511,8 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None):
             outcomes[name] = ('FAILED', 'cannot verify against the changed PyTorch')
             continue
         try:
-            subprocess.run([sys.executable, __file__, '--check-package', name,
-                            '--expect-torch', installed], check=True)
+            subprocess.run([sys.executable, '-m', 'training.gpu_kernels', '--check-package', name,
+                            '--expect-torch', installed], check=True, cwd=Path(__file__).resolve().parents[1])
         except INSTALL_ERRORS as error:
             outcomes[name] = ('FAILED', f'import/version verification: {error}')
         else:
@@ -469,6 +551,8 @@ def main(argv=None):
                 {'causal-conv1d': check_causal_installed,
                  'flash-linear-attention': check_fla_installed,
                  'liger-kernel': check_liger_installed}[args.check_package]()
+                if args.check_package == 'causal-conv1d':
+                    check_causal_runtime()
             else:
                 check_installed()
                 check_liger_installed()

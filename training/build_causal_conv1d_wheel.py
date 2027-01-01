@@ -34,9 +34,10 @@ from urllib.request import urlopen
 from zipfile import BadZipFile, ZipFile
 
 if __package__:
-    from . import gpu_kernels
+    from . import gpu_kernels, wheel_arch
 else:
     import gpu_kernels
+    import wheel_arch
 
 SOURCE_NAME = f'causal_conv1d-{gpu_kernels.CAUSAL}'
 SOURCE_URL = ('https://files.pythonhosted.org/packages/f4/d1/'
@@ -98,10 +99,8 @@ def build(output, torch, *, archive=None, jobs=None):
             builder = [sys.executable, '-m', 'pip', 'wheel', '--wheel-dir', str(out),
                        '--no-build-isolation', '--no-deps', '--no-cache-dir', str(source)]
         subprocess.run([*installer, '-c', str(constraint), *gpu_kernels.CAUSAL_BUILD_TOOLS], check=True)
-        env = gpu_kernels.causal_build_env()
+        env = gpu_kernels.causal_build_env(jobs=jobs)
         env['CAUSAL_CONV1D_LOCAL_VERSION'] = build_tag
-        if jobs is not None:
-            env['MAX_JOBS'] = str(jobs)
         print(f'Building causal-conv1d {expected} with nvcc {compiler}. No training is launched.', flush=True)
         subprocess.run(builder, env=env, check=True)
         wheels = list(out.glob('*.whl'))
@@ -111,7 +110,17 @@ def build(output, torch, *, archive=None, jobs=None):
         wheel_metadata(wheel, expected)
         with wheel.open('rb') as stream:
             checksum = file_digest(stream, 'sha256').hexdigest()
+        # Upstream v1.7.0 builds a toolkit-dependent multi-architecture
+        # fatbin, not just the currently visible GPU. Record actual generic
+        # cubins rather than guessing compatibility from Torch/CUDA ABI.
+        arches = wheel_arch.cubin_arches(wheel)
+        if arches is None:
+            print('cuobjdump not found: exported wheel has unverified GPU architecture coverage; '
+                  'the target setup must run its GPU convolution check.', flush=True)
+        else:
+            print(f'Exported generic CUDA cubins: SM {arches}', flush=True)
         metadata = dict(wheel=wheel.name, sha256=checksum, version=expected, torch=installed,
+                        cuda_cubins=arches,
                         cuda=torch.version.cuda, nvcc=compiler, cxx11_abi=abi,
                         python=platform.python_version(), python_tag=sys.implementation.cache_tag,
                         machine=platform.machine(), source_sha256=SOURCE_SHA256)
@@ -132,7 +141,7 @@ def main(argv=None):
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--output', type=Path, default=Path('wheelhouse'), help='export directory (default: wheelhouse)')
     p.add_argument('--source-archive', type=Path, help='use a local copy of the exact pinned PyPI source archive')
-    p.add_argument('--jobs', type=int, help='limit compiler process count (default: 2 unless MAX_JOBS is set)')
+    p.add_argument('--jobs', type=int, help='compiler jobs (default: auto from CPU quota/RAM; overrides MAX_JOBS)')
     args = p.parse_args(argv)
     if not sys.platform.startswith('linux'):
         p.error('causal-conv1d export requires Linux')

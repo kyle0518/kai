@@ -3,23 +3,29 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 import os
+import sys
 from threading import Lock, get_ident
 from weakref import WeakKeyDictionary
 
+from . import cpu_resources
 from .prep_workers import cpu_workers
 
 
 _PATCH = Lock()
 
 
-def available_workers(requested=None):
-    """Use the process's full available CPU capacity unless explicitly limited."""
+def available_workers(requested=None, *, kind='triton'):
+    """Use the effective per-rank/lane CPU and RAM, with an optional ceiling."""
     if requested == 1:
         return 1
-    # torchrun ranks on one host normally see the same CPU affinity and quota.
-    ranks = max(1, int(os.environ.get('LOCAL_WORLD_SIZE', '1')))
-    available = max(1, cpu_workers(round_up_quota=True) // ranks)
-    return available if requested is None else max(1, min(available, requested))
+    resources = cpu_resources.budget(cpu_total=cpu_workers(round_up_quota=True, local_share=False))
+    ram = cpu_resources.INDUCTOR_RAM_PER_WORKER if kind == 'inductor' else cpu_resources.TRITON_RAM_PER_WORKER
+    available = resources.workers(ram)
+    selected = available if requested is None else max(1, min(available, requested))
+    ceiling = '' if requested is None else f'; requested ceiling {requested}'
+    print(f'CPU compiler | {kind} | {selected} worker(s) | {resources.describe()}{ceiling}',
+          file=sys.stderr, flush=True)
+    return selected
 
 
 @dataclass

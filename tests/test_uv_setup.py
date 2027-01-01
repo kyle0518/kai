@@ -1,4 +1,5 @@
-"""Cover the README setup plumbing without downloading a wheel or requiring a GPU."""
+"""Exercise setup's real CLI without downloading GPU wheels or requiring a GPU."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -11,96 +12,119 @@ import venv
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@unittest.skipUnless(sys.platform == 'linux', 'Linux setup')
+@unittest.skipUnless(sys.platform == 'linux' and sys.version_info[:2] == (3, 12), 'Linux Python 3.12 setup')
 class UVSetupTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory(prefix='kai uv ')))
-        (self.root / 'training').mkdir()
-        shutil.copy(ROOT / 'training/setup-uv.sh', self.root / 'training')
-        shutil.copy(ROOT / 'requirements.txt', self.root)
-        self.bin = self.root / 'bin'
+        (self.root/'training').mkdir()
+        for name in ('setup-uv.sh', 'setup_environment.py', 'requirements-sft.txt'):
+            shutil.copy(ROOT/'training'/name, self.root/'training')
+        shutil.copy(ROOT/'requirements.txt', self.root)
+        self.bin = self.root/'bin'
         self.bin.mkdir()
-        self.trace = self.root / 'uv.log'
-        (self.root / 'training/gpu_kernels.py').write_text(
+        self.trace = self.root/'uv.log'
+        (self.root/'training/gpu_kernels.py').write_text(
             'import os, pathlib, sys\nwith pathlib.Path(os.environ["TRACE"]).open("a") as out:\n'
             '    print("gpu-kernels", *sys.argv[1:], file=out)\n')
+        self.fixture = ROOT/'tests/fixtures/setup_image.py'
         self.fake('uv', """printf '%s\\n' "$*" >> "$TRACE"
-if [ "$1" = venv ]; then "$TEST_PYTHON" -m venv --without-pip "$4"; fi
+if [ "$1" = venv ]; then
+    shift
+    if [ "$1" = --seed ]; then
+        "$TEST_PYTHON" -m venv .venv
+    else
+        "$TEST_PYTHON" -m venv --without-pip .venv
+    fi
+elif [ "$1" = pip ]; then
+    for arg in "$@"; do last="$arg"; done
+    "$TEST_PYTHON" "$TEST_FIXTURE" .venv "${last#torch==}"
+fi
 """)
         self.fake('nvidia-smi', """[ "${CUDA_RESULT:-}" != fail ] || exit 9
-printf '| NVIDIA-SMI 570.00  Driver Version: 570.00   CUDA Version: %s |\\n' "$CUDA_RESULT"
+printf '| NVIDIA-SMI 570.00  Driver Version: 570.00 CUDA Version: %s |\\n' "$CUDA_RESULT"
 """)
-        self.env = {**os.environ, 'PATH': str(self.bin) + os.pathsep + os.environ['PATH'],
-                    'TEST_PYTHON': sys.executable, 'TRACE': str(self.trace)}
+        self.fake('nvcc', """[ -n "${NVCC_RESULT:-}" ] || exit 9
+printf 'Cuda compilation tools, release %s, V%s\\n' "$NVCC_RESULT" "$NVCC_RESULT"
+""")
+        self.env = {**os.environ, 'PATH': str(self.bin)+os.pathsep+os.environ['PATH'],
+                    'TEST_PYTHON': sys.executable, 'TEST_FIXTURE': str(self.fixture),
+                    'TRACE': str(self.trace), 'PIP_NO_INDEX': '1',
+                    'CUDA_HOME': str(self.root/'fake-cuda')}
+        (self.root/'fake-cuda/bin').mkdir(parents=True)
+        shutil.copy(self.bin/'nvcc', self.root/'fake-cuda/bin/nvcc')
 
     def fake(self, name, body):
-        path = self.bin / name
-        path.write_text('#!/bin/sh\n' + body, encoding='utf-8')
+        path = self.bin/name
+        path.write_text('#!/bin/sh\n'+body, encoding='utf-8')
         path.chmod(0o755)
 
     def run_setup(self, driver, *args):
-        return subprocess.run(['bash', str(self.root / 'training/setup-uv.sh'), *args],
+        return subprocess.run(['bash', str(self.root/'training/setup-uv.sh'), *args],
                               cwd=self.bin, env={**self.env, 'CUDA_RESULT': driver},
                               text=True, capture_output=True)
 
-    @unittest.skipUnless(sys.version_info[:2] == (3, 12), 'installer targets Python 3.12')
+    def make_image(self, version):
+        image = self.root/'image'
+        venv.EnvBuilder(with_pip=False).create(image)
+        subprocess.run([sys.executable, str(self.fixture), str(image), version], check=True)
+        return image/'bin/python'
+
     def test_picks_published_wheel_and_installs_into_the_checkout(self):
         for driver, backend, args in [('12.8', 'cu126', ()), ('12.9', 'cu126', ()),
                                       ('13.2', 'cu130', ()), ('fail', 'cpu', ('--cpu',))]:
             with self.subTest(driver=driver):
-                result = self.run_setup(driver, *args)
-                self.assertEqual(result.returncode, 0, result.stderr)
+                result = self.run_setup(driver, '--no-reuse-image', *args)
+                self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
                 self.assertIn('source .venv/bin/activate', result.stdout)
                 calls = self.trace.read_text().splitlines()
                 last = [c for c in calls if c.startswith('pip install')][-1]
                 self.assertEqual(calls[-1], 'gpu-kernels --uv' if backend != 'cpu' else last)
                 self.assertIn(f'--python .venv/bin/python --torch-backend={backend}', last)
-                self.assertTrue(last.endswith('+' + backend))
-        self.assertEqual(self.trace.read_text().count('venv --python 3.12 .venv'), 1)
+                self.assertTrue(last.endswith('+'+backend))
+                if backend != 'cpu':
+                    before = self.trace.read_text()
+                    incompatible = self.run_setup(driver, '--cpu')
+                    self.assertNotEqual(incompatible.returncode, 0)
+                    self.assertIn('Move it aside', incompatible.stderr)
+                    self.assertEqual(self.trace.read_text(), before)
+                    shutil.rmtree(self.root/'.venv')
+        self.assertEqual(self.trace.read_text().count('venv --python 3.12 .venv'), 4)
         activated = subprocess.check_output(
             ['bash', '-c', 'source .venv/bin/activate && python -c "import sys; print(sys.prefix)"'],
             cwd=self.root, env=self.env, text=True).strip()
-        self.assertEqual(Path(activated), self.root / '.venv')
+        self.assertEqual(Path(activated), self.root/'.venv')
 
-    @unittest.skipUnless(sys.version_info[:2] == (3, 12), 'installer targets Python 3.12')
     def test_causal_wheel_passes_one_file_without_disabling_package_indexes(self):
-        file = self.bin / 'already built wheel'
+        file = self.bin/'already built wheel'
         file.touch()
-        result = self.run_setup('13.2', '--causal-wheel', file.name)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_setup('13.2', '--no-reuse-image', '--causal-wheel', file.name)
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
         self.assertTrue(self.trace.read_text().endswith(f'gpu-kernels --uv --causal-wheel {file}\n'))
         self.assertNotIn('--no-index', self.trace.read_text())
         before = self.trace.read_text()
         failed = self.run_setup('13.2', '--cpu', '--causal-wheel', file.name)
         self.assertNotEqual(failed.returncode, 0)
-        self.assertIn('not --cpu', failed.stderr)
+        self.assertIn('--cpu', failed.stderr)
         self.assertEqual(self.trace.read_text(), before)
 
-    @unittest.skipUnless(sys.version_info[:2] == (3, 12), 'installer targets Python 3.12')
     def test_cuda_base_then_explicit_wheel_reuses_identical_environment(self):
-        wheel = self.bin / 'my causal wheel.whl'
+        wheel = self.bin/'my causal wheel.whl'
         wheel.touch()
-        prepared = self.run_setup('13.2', '--skip-kernels')
-        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        prepared = self.run_setup('13.2', '--no-reuse-image', '--skip-kernels')
+        self.assertEqual(prepared.returncode, 0, prepared.stdout+prepared.stderr)
         self.assertIn('GPU kernel setup was skipped', prepared.stdout)
         self.assertIn('.venv/bin/python -m training.build_causal_conv1d_wheel', prepared.stdout)
         first = self.trace.read_text().splitlines()
         self.assertEqual(len(first), 2)
         self.assertEqual(first[0], 'venv --python 3.12 .venv')
         self.assertIn('--torch-backend=cu130', first[1])
-        self.assertTrue(first[1].endswith('+cu130'))
-        self.assertFalse(any('gpu-kernels' in line for line in first))
         complete = self.run_setup('13.2', '--causal-wheel', wheel.name)
-        self.assertEqual(complete.returncode, 0, complete.stderr)
-        calls = self.trace.read_text().splitlines()
-        self.assertEqual(calls[:2], first)
-        self.assertEqual(calls[2], first[1])
-        self.assertEqual(calls[3], f'gpu-kernels --uv --causal-wheel {wheel}')
-        self.assertEqual(len(calls), 4)
-        self.assertEqual(self.trace.read_text().count('venv --python 3.12 .venv'), 1)
+        self.assertEqual(complete.returncode, 0, complete.stdout+complete.stderr)
+        self.assertEqual(self.trace.read_text().splitlines(),
+                         [*first, first[1], f'gpu-kernels --uv --causal-wheel {wheel}'])
 
     def test_skip_kernels_conflicts_fail_before_install(self):
-        wheel = self.bin / 'ready.whl'
+        wheel = self.bin/'ready.whl'
         wheel.touch()
         for flags in (('--cpu', '--skip-kernels'),
                       ('--skip-kernels', '--causal-wheel', wheel.name),
@@ -122,24 +146,103 @@ printf '| NVIDIA-SMI 570.00  Driver Version: 570.00   CUDA Version: %s |\\n' "$C
                 result = self.run_setup(driver)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(msg, result.stderr)
-        old = self.root / '.venv'
+        old = self.root/'.venv'
         old.mkdir()
-        (old / 'keep-me').touch()
+        (old/'keep-me').touch()
         result = self.run_setup('12.8')
-        self.assertIn('not a working Python 3.12 environment', result.stderr)
-        self.assertTrue((old / 'keep-me').exists())
+        self.assertIn('not a working checkout-local environment', result.stderr)
+        self.assertTrue((old/'keep-me').exists())
         self.assertFalse(self.trace.exists())
 
     def test_public_launcher_prefers_checkout_venv_in_a_new_shell(self):
-        shutil.copy(ROOT / 'kai', self.root)
-        (self.root / 'training/cli.py').write_text(
-            'import sys\ndef main(**kwargs): print(sys.prefix)\n', encoding='utf-8')
-        venv.EnvBuilder(with_pip=False).create(self.root / '.venv')
-        venv.EnvBuilder(with_pip=False).create(self.root / 'external')
+        shutil.copy(ROOT/'kai', self.root)
+        (self.root/'training/cli.py').write_text('import sys\ndef main(**kwargs): print(sys.prefix)\n')
+        venv.EnvBuilder(with_pip=False).create(self.root/'.venv')
+        venv.EnvBuilder(with_pip=False).create(self.root/'external')
         env = {key: val for key, val in self.env.items() if key not in ('CONDA_PREFIX', 'VIRTUAL_ENV')}
         for python, expected in ((sys._base_executable, '.venv'),
-                                 (str(self.root / 'external/bin/python'), 'external')):
+                                 (str(self.root/'external/bin/python'), 'external')):
             with self.subTest(environment=expected):
-                output = subprocess.check_output([python, str(self.root / 'kai')], cwd=self.bin,
-                                                 env=env, text=True)
-                self.assertEqual(Path(output.strip()), self.root / expected)
+                output = subprocess.check_output([python, str(self.root/'kai')], cwd=self.bin, env=env, text=True)
+                self.assertEqual(Path(output.strip()), self.root/expected)
+
+    def test_driver13_toolkit12_prefers_cu126_and_explicit_override(self):
+        self.env['NVCC_RESULT'] = '12.8'
+        result = self.run_setup('13.2', '--no-reuse-image', '--skip-kernels')
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        self.assertIn('--torch-backend=cu126', self.trace.read_text())
+        self.assertIn('toolkit nvcc: 12.8', result.stdout)
+        before = self.trace.read_text()
+        denied = self.run_setup('13.2', '--cuda-backend', 'cu130')
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertEqual(self.trace.read_text(), before)
+        shutil.rmtree(self.root/'.venv')
+        override = self.run_setup('13.2', '--cuda-backend', 'cu130', '--no-reuse-image', '--skip-kernels')
+        self.assertEqual(override.returncode, 0, override.stdout+override.stderr)
+        self.assertIn('Warning', override.stdout)
+        self.assertIn('--torch-backend=cu130', self.trace.read_text())
+
+    def test_compatible_image_overlay_reuses_imported_torch_and_keeps_source_pristine(self):
+        source = self.make_image('2.12.0+cu126')
+        self.env['NVCC_RESULT'] = '12.8'
+        self.env['PATH'] = str(source.parent)+os.pathsep+self.env['PATH']
+        self.env['VIRTUAL_ENV'] = str(source.parent.parent)
+        result = self.run_setup('13.2', '--skip-kernels')
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        record = json.loads((self.root/'.venv/kai-image.json').read_text())
+        self.assertEqual(record['torch'], '2.12.0+cu126')
+        self.assertIn('Reusing image PyTorch', result.stdout)
+        calls = self.trace.read_text().splitlines()
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].startswith('venv --python '))
+        self.assertNotIn('pip install', self.trace.read_text())
+        origin = subprocess.check_output([str(self.root/'.venv/bin/python'), '-c',
+                                         'import torch;print(torch.__file__)'], env=self.env, text=True).strip()
+        self.assertTrue(Path(origin).is_relative_to(source.parent.parent))
+        before = self.trace.read_text()
+        again = self.run_setup('13.2', '--causal-wheel', str(self.bin/'wheel.whl'))
+        self.assertNotEqual(again.returncode, 0)
+        self.assertEqual(self.trace.read_text(), before)
+        (self.bin/'wheel.whl').touch()
+        again = self.run_setup('13.2', '--causal-wheel', str(self.bin/'wheel.whl'))
+        self.assertEqual(again.returncode, 0, again.stdout+again.stderr)
+        self.assertTrue(self.trace.read_text().endswith(f'gpu-kernels --causal-wheel {self.bin/"wheel.whl"}\n'))
+        self.assertNotIn('gpu-kernels --uv', self.trace.read_text())
+        shutil.copy(ROOT/'kai', self.root)
+        (self.root/'training/cli.py').write_text('import sys\ndef main(**kwargs): print(sys.prefix)\n')
+        observed = subprocess.check_output([str(source), str(self.root/'kai')], env=self.env, text=True).strip()
+        self.assertEqual(Path(observed), self.root/'.venv')
+
+    def test_incompatible_image_requires_isolated_fallback_and_never_changes_source(self):
+        source = self.make_image('2.11.0+cu126')
+        result = self.run_setup('13.2', '--reuse-image', '--image-python', str(source))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('not the pinned', result.stderr)
+        self.assertFalse(self.trace.exists())
+        fallback = self.run_setup('13.2', '--image-python', str(source), '--skip-kernels')
+        self.assertEqual(fallback.returncode, 0, fallback.stdout+fallback.stderr)
+        self.assertIn('image Python is unchanged', fallback.stdout)
+        self.assertIn('torch==2.12.0+cu130', self.trace.read_text())
+        version = subprocess.check_output([str(source), '-c', 'import torch;print(torch.__version__)'], text=True)
+        self.assertEqual(version.strip(), '2.11.0+cu126')
+
+    def test_prebuild_prefers_toolkit_over_incompatible_image_cuda_family(self):
+        source = self.make_image('2.12.0+cu130')
+        self.env['NVCC_RESULT'] = '12.8'
+        result = self.run_setup('13.2', '--image-python', str(source), '--skip-kernels')
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        self.assertIn('installed toolkit matches cu126', result.stdout)
+        self.assertIn('torch==2.12.0+cu126', self.trace.read_text())
+        self.assertFalse((self.root/'.venv/kai-image.json').exists())
+
+    def test_unsupported_explicit_backend_and_unusable_image_fail_before_install(self):
+        denied = self.run_setup('12.8', '--cuda-backend', 'cu130')
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn('not supported by the driver', denied.stderr)
+        source = self.make_image('2.12.0+cu126')
+        torch_module = source.parent.parent/'lib/python3.12/site-packages/torch/__init__.py'
+        torch_module.write_text(torch_module.read_text().replace('is_available=lambda: True', 'is_available=lambda: False'))
+        denied = self.run_setup('13.2', '--reuse-image', '--image-python', str(source))
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn('cannot initialize a visible GPU', denied.stderr)
+        self.assertFalse(self.trace.exists())

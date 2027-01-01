@@ -529,7 +529,7 @@ class EntryTests(unittest.TestCase):
     def test_doctor_lists_and_checks_compile_worker_flag(self):
         help_text = self.command('doctor', '--help').stdout
         self.assertIn('--gdn-compile-workers', help_text)
-        self.assertIn('all available CPUs', ' '.join(help_text.split()))
+        self.assertIn('auto CPU/RAM', ' '.join(help_text.split()))
         self.assertIn('--check-ce', help_text)
         self.assertIn('--mixed-precision', help_text)
         self.assertIn('--gpu-smoke', help_text)
@@ -616,7 +616,7 @@ class EntryTests(unittest.TestCase):
 
     def test_doctor_flushes_current_stage_before_a_gpu_probe(self):
         from kai_model import ce
-        from training import acceleration, gpu_kernels, prep_workers, triton_warmup
+        from training import acceleration, cpu_resources, gpu_kernels, prep_workers, triton_warmup
 
         flushed = []
         class Output(io.StringIO):
@@ -679,6 +679,7 @@ class EntryTests(unittest.TestCase):
               patch.object(acceleration, 'gdn_plan', side_effect=gdn),
               patch.object(prep_workers.os, 'sched_getaffinity', return_value=set(range(12)), create=True),
               patch.object(prep_workers, '_cpu_quotas', return_value=()),
+              patch.object(cpu_resources, 'available_ram', return_value=(64 * cpu_resources.GIB, None)),
               patch.object(triton_warmup, '_triton_runtime',
                            return_value=(SimpleNamespace(prune_configs=None, _bench=None), None, None, None)),
               redirect_stdout(stdout), redirect_stderr(stderr), self.assertRaises(SystemExit) as outcome):

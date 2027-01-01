@@ -65,6 +65,8 @@ def payload_for(experiment, arm, name, spec, *, deadline, gdn_mode, snapshot, re
                    end_by=None if math.isinf(deadline) else deadline, progress_timeout=True,
                    gdn_kernels=gdn_mode, compile_mode=arm.compile_mode,
                    gdn_compile_workers=getattr(args, 'gdn_compile_workers', None),
+                   cpu_compile_lanes=getattr(args, '_cpu_compile_lanes', 1),
+                   cpu_compile_lane_index=getattr(args, '_cpu_compile_lane_index', 0),
                    probe_seconds=experiment.probe_seconds if not experiment.cpu and gdn_mode == 'auto' else None)
     payload.update(experiment.model_options)
     if getattr(args, 'quick_verify', False):

@@ -20,13 +20,27 @@ Optional environment verification (independent of activation):
 ./kai doctor
 ```
 
-The script creates a local Python 3.12 environment and uses a published PyTorch wheel: CUDA 13.0 if `nvidia-smi` reports CUDA 13.0 or newer, or CUDA 12.6 if it reports CUDA 12.6–12.9. It does not fall back to a CPU build. If the driver reports CUDA 12.5 or older, update it first. [Official PyTorch wheel matrix](https://pytorch.org/get-started/previous-versions/#v2120)
+Setup detects the actual GPU environment, including the driver CUDA compatibility reported by `nvidia-smi`, the compiler located through `CUDA_HOME` / `CUDA_PATH` / `nvcc`, and the active Python/PyTorch. The pinned KAI wheel builds are CUDA 12.6 (`cu126`) and CUDA 13.0 (`cu130`); CUDA 13 is not required. If the driver supports CUDA 13 but the installed toolkit is CUDA 12.6–12.x, a new build prefers `cu126`. Without a matching toolkit, setup chooses the compatible published wheel from the driver and warns that native source compilation needs a toolkit. A driver reporting 12.5 or older is insufficient. [Official PyTorch 2.12.0 wheel matrix](https://pytorch.org/get-started/previous-versions/#v2120)
 
-- **Wrong Python:** `./kai doctor` prints the interpreter path. After activation it should be in `.venv/bin` and report Python 3.12. In a new shell, run `source .venv/bin/activate` again. If your notebook runs each command in its own shell, use `.venv/bin/python kai doctor` directly.
-- **Old or broken `.venv`:** move it aside with `mv .venv .venv-old`, then rerun setup. Setup leaves the system Python and PyTorch alone.
-- **Prebuild causal-conv1d first:** `bash training/setup-uv.sh --skip-kernels` prepares Python 3.12 and the pinned CUDA PyTorch without the kernel installers. With a matching actual toolkit/compiler, run `.venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse`; then rerun setup with `--causal-wheel PATH_TO_WHEEL`. `nvidia-smi` reports driver compatibility, not whether `nvcc` is installed.
-- **Already have a separate CUDA environment?** Activate that environment and run `./kai setup` from the checkout to install the training libraries without replacing its PyTorch. This alternative requires Python 3.11 or newer and working pip; it is not an extra step after the standard uv setup.
-- **CPU-only development:** run `bash training/setup-uv.sh --cpu`, activate `.venv`, and use `./kai --help` or the offline tests. `./kai doctor` still requires a GPU.
+**Prebuilt PyTorch / JupyterLab image:** use the same one-line setup. It checks the actual image, not the template name or its mutable `latest` tag. If the active CPython is 3.11 or 3.12 and PyTorch matches the exact pinned release and supported CUDA build, including a small arithmetic operation on each visible CUDA device, KAI creates a local overlay with the original Torch and native libraries, and installs only missing/mismatched pinned training dependencies into `.venv`. The image's package directories are not modified. Otherwise, setup explains why it cannot reuse the image and creates the standard independent Python 3.12 environment instead. An incompatible *existing* `.venv` is never silently replaced.
+
+- Require reuse without downloading a different Torch: `bash training/setup-uv.sh --reuse-image`.
+- Force an independent environment: `bash training/setup-uv.sh --no-reuse-image`.
+- Force the CUDA wheel family: `bash training/setup-uv.sh --cuda-backend cu126` or `--cuda-backend cu130`. A driver that cannot support the chosen wheel is rejected.
+- If Jupyter's kernel is different from the shell Python, explicitly inspect it in a notebook cell:
+
+  ```python
+  import sys, subprocess
+  subprocess.run(["bash", "training/setup-uv.sh", "--image-python", sys.executable], check=True)
+  ```
+
+  Then use `%load_ext training.notebook` and `%kai doctor`; the relay uses the checkout `.venv`. In a terminal, activate it with `source .venv/bin/activate`.
+
+- **Old or broken `.venv`:** use `mv .venv .venv-old` to retain the old environment before intentionally starting another installation.
+- **Prebuild causal-conv1d first:** `bash training/setup-uv.sh --skip-kernels` prepares the selected pinned CUDA environment without GPU kernel installation. With a compatible toolkit/compiler, run `.venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse`; then rerun setup with `--causal-wheel PATH_TO_WHEEL`. A runtime-only image may run PyTorch without `nvcc` but cannot compile native extensions.
+- **Portable wheel:** keep the exported `.whl.json` alongside the wheel. The pinned source builds several architectures according to the actual toolkit (not only the build GPU); when `cuobjdump` is available, the manifest records the compiled generic CUDA cubins. Setup checks those against visible targets and executes a tiny CUDA forward/backward/cache-update convolution. CUDA binary compatibility within a major architecture is not universal across GPU generations; an older CUDA toolkit may omit newer GPU architectures. A wheel without recorded architecture evidence is not assumed portable just because its Torch ABI matches. Run `./kai doctor` on any new target.
+- **Explicit legacy external setup:** after intentionally activating another CUDA environment, `./kai setup` uses that environment's pip to install training packages while preserving its existing Torch. The automated overlay above is normally safer; it does not modify the source environment.
+- **CPU-only development:** run `bash training/setup-uv.sh --cpu`, activate `.venv`, and use `./kai --help` or the offline tests. `./kai doctor` normally requires a GPU.
 
 GPU training uses native PyTorch SDPA for full attention. See [CUDA training acceleration](../attention.md) for the required Gated DeltaNet packages and how to reuse a prebuilt wheel. The checkout is the command-line application; no editable package install is needed.
 
@@ -36,7 +50,7 @@ Use `./kai` for new runs. Previously prepared datasets and checkpoints stay on d
 
 `doctor`, `bench-train`, `train`, `smoke` and CUDA trials in `plan` share the GDN probe. Before loading model weights onto the GPU, Triton may need CPU time to compile candidate kernels. Progress messages show the probe phase and the parallel worker limit when available. Different precisions or shapes can trigger compilation even with a causal-conv1d wheel installed.
 
-KAI estimates the CPU budget per process from CPU affinity, container quotas and local rank count. Set `--gdn-compile-workers 2` to cap it at two. Use `1` for serial compilation. Incompatible Triton runtimes also use the serial path. Parallel compilation covers distinct uncached candidates. GPU timings still run sequentially, followed by forward and backward checks.
+KAI shares the available CPU affinity/cgroup quota, RAM/cgroup headroom and CPU compilation budget across local ranks and concurrent Verify lanes. Set `--gdn-compile-workers N` to cap the per-path worker count; use `1` for serial compilation. Inductor auto uses the same resource budget unless `TORCHINDUCTOR_COMPILE_THREADS` is explicitly set, and native builds select `MAX_JOBS` automatically. Incompatible Triton runtimes also use the serial path. Parallel compilation covers distinct uncached candidates. GPU timings still run sequentially, followed by forward and backward checks.
 
 ### Cross-entropy preflight
 

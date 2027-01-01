@@ -413,7 +413,9 @@ def configure(model, mode, hardware):
     if os.environ.get('TORCH_COMPILE_DISABLE') == '1' or torch._dynamo.config.disable:
         raise RuntimeError('torch.compile is disabled by the environment')
     if 'TORCHINDUCTOR_COMPILE_THREADS' not in os.environ:
-        config.compile_threads = min(config.compile_threads or 32, available_workers())
+        # The library's default can cap an ample host at 32, or ignore a
+        # tight cgroup. Set the effective share before the async pool starts.
+        config.compile_threads = available_workers(kind='inductor')
 
     layers = list(model.model.layers)
     if mode not in ('block', 'mlp') or not layers:

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from training import prep_workers, triton_warmup as warmup
+from training import cpu_resources, prep_workers, triton_warmup as warmup
 
 
 class Candidate:
@@ -109,6 +109,11 @@ def runtime_fixture(*, fail=None):
 
 
 class DoctorTritonWarmupTests(TestCase):
+    def setUp(self):
+        # These CPU/rank scheduling fixtures assume plentiful RAM. Other
+        # tests explicitly exercise memory-limited pools and cgroups.
+        self.enterContext(patch.object(cpu_resources, 'available_ram', return_value=(128 * cpu_resources.GIB, None)))
+
     def test_parallel_compilation_preserves_sequential_benchmark_and_tensor_specialization(self):
         fixture = runtime_fixture()
         kernel = fixture.jit()
@@ -258,6 +263,11 @@ class DoctorTritonWarmupTests(TestCase):
 
 
 class SharedWarmupTests(TestCase):
+    def setUp(self):
+        # These CPU/rank scheduling fixtures assume plentiful RAM. Other
+        # tests explicitly exercise memory-limited pools and cgroups.
+        self.enterContext(patch.object(cpu_resources, 'available_ram', return_value=(128 * cpu_resources.GIB, None)))
+
     def test_rank_budget_divides_local_capacity(self):
         with patch.object(warmup, 'cpu_workers', return_value=8), patch.dict(warmup.os.environ, LOCAL_WORLD_SIZE='2'):
             self.assertEqual(warmup.available_workers(), 4)

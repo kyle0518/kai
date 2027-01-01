@@ -100,6 +100,14 @@ class PhaseFusionTests(unittest.TestCase):
         self.assertEqual(len(reduced['phase_timing']['phases']), 3)
         self.assertEqual(len(ordered['phase_timing']['phases']), 4)
         self.assertEqual(len(calls), len(ordered_calls) - 1)
+        # Actual request payloads inherit the phase share for both GDN
+        # and Inductor child pools, not a GDN-only manual worker cap.
+        concurrent = [(cards, payload) for cards, payload in calls if len(cards) == 1]
+        self.assertTrue(concurrent)
+        self.assertTrue(all(payload['cpu_compile_lanes'] == 2 for _, payload in concurrent))
+        self.assertEqual({payload['cpu_compile_lane_index'] for _, payload in concurrent}, {0, 1})
+        self.assertTrue(all(payload['gdn_compile_workers'] is None for _, payload in concurrent))
+        self.assertTrue(all(payload['cpu_compile_lanes'] == 1 for cards, payload in calls if len(cards) == 2))
         self.assertEqual(sum(r['name'].startswith('chunked@') for r in reduced['runs']), 4)
         self.assertEqual(sum(r['name'].startswith('chunked@') for r in ordered['runs']), 5)
         self.assertEqual(reduced['coverage']['requested_measured'], len(TRIALS))

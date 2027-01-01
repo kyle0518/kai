@@ -64,7 +64,7 @@ cd kai
 bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
-KAI-exported wheels can be renamed and installed from read-only storage: setup checks compatibility inside the archive and uses a temporary filename for the installer. Keep the matching `.whl.json` beside the wheel when available so setup can verify its checksum.
+KAI-exported wheels can be renamed and installed from read-only storage: setup checks compatibility inside the archive and uses a temporary filename for the installer. Keep the matching `.whl.json` beside the wheel for checksum and recorded CUDA architecture evidence. Setup verifies a real convolution on every visible target GPU; a matching Torch/CUDA ABI alone does not guarantee GPU compatibility.
 
 #### B. Install without a prebuilt wheel
 
@@ -72,13 +72,13 @@ KAI-exported wheels can be renamed and installed from read-only storage: setup c
 bash training/setup-uv.sh
 ```
 
-Setup creates a Python 3.12 `.venv`, selects the CUDA PyTorch build, and installs dependencies, including pinned Liger Kernel for the optional fused CE and decoder kernels, and detects compatible optional FlashAttention backends. If no compatible official wheel is available, it compiles causal-conv1d with local `nvcc`, which can take a while.
+Setup detects the active Python, installed PyTorch, NVIDIA driver and actual CUDA toolkit. On a compatible prebuilt image (including PyTorch + JupyterLab), it reuses pinned Torch in a checkout-local overlay and installs only missing dependencies; otherwise it creates the standard isolated Python 3.12 `.venv`, without replacing image packages. A CUDA 12.x toolkit (12.6 or newer) with a compatible driver selects the pinned `cu126` build even when the driver reports CUDA 13. Use `--cuda-backend cu126` or `--cuda-backend cu130` to override. It installs pinned Liger Kernel and detects compatible optional FlashAttention backends. If no compatible official wheel is available, it compiles causal-conv1d with local `nvcc`, which can take a while.
 
-If one required CUDA package fails, setup still attempts the independent packages and reports each as READY, FAILED or SKIPPED. A failing causal-conv1d build does not stop FLA or Liger installation. Successful packages remain installed; setup exits nonzero until every required package passes its import/version check.
+If one required CUDA package fails, setup still attempts the independent packages and reports each as READY, FAILED or SKIPPED. A failing causal-conv1d build does not stop FLA or Liger installation. Successful packages remain installed; setup exits nonzero until every required package passes its applicable checks.
 
 #### C. Build your own wheel before installing CUDA kernels
 
-Prepare the same pinned Python 3.12 and CUDA PyTorch environment **without** installing or compiling GPU kernels:
+Prepare the same pinned CUDA PyTorch environment **without** installing or compiling GPU kernels:
 
 ```bash
 bash training/setup-uv.sh --skip-kernels
@@ -120,7 +120,7 @@ Finish setup using the exported wheel (the glob below requires exactly one match
 bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
-This reuses the existing pinned PyTorch and installs the remaining CUDA packages without rebuilding causal-conv1d. Use `--jobs N` to limit parallel compiler processes; use `--jobs 1` when RAM is tight. Save the `.whl` and `.whl.json` on persistent storage and copy both to a matching training environment if needed.
+This reuses the existing pinned PyTorch and installs the remaining CUDA packages without rebuilding causal-conv1d. The wheel build automatically chooses the largest useful compiler pool from available CPU cores and RAM, including container limits; use the builder’s `--jobs N` or `MAX_JOBS=N` to override. See [CPU compilation policy](docs/attention.md#cpu-compilation-and-workers). Save the `.whl` and `.whl.json` on persistent storage and copy both to a matching training environment if needed.
 
 #### Activate the environment
 

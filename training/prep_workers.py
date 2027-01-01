@@ -4,93 +4,43 @@ from concurrent.futures import ProcessPoolExecutor
 from itertools import islice
 from multiprocessing import get_context
 import os
-from pathlib import Path
-import re
 
 
-def _read_text(path):
-    try:
-        return Path(path).read_text(encoding='utf-8')
-    except (OSError, UnicodeError):
-        return ''
+# Keep the existing test seams while using one cgroup implementation for
+# preparation, Triton, Inductor and native builds.
+from . import cpu_resources
 
 
-def _mount_path(value):
-    # Linux mountinfo octal-escapes whitespace and backslashes in paths.
-    return Path(re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), value))
+_read_text = cpu_resources.read_text
+_mount_path = cpu_resources.mount_path
 
 
 def _cpu_quotas():
-    memberships = {}
-    for line in _read_text('/proc/self/cgroup').splitlines():
-        fields = line.split(':', 2)
-        if len(fields) == 3 and fields[2].startswith('/'):
-            if not fields[1]:
-                memberships['cgroup2'] = Path(fields[2])
-            elif 'cpu' in fields[1].split(','):
-                memberships['cgroup'] = Path(fields[2])
-
-    if not memberships:
-        return
-    for line in _read_text('/proc/self/mountinfo').splitlines():
-        left, sep, right = line.partition(' - ')
-        mount, fs = left.split(), right.split()
-        if not sep or len(mount) < 5 or len(fs) < 3:
-            continue
-        group = memberships.get(fs[0])
-        if group is None or '..' in group.parts or (fs[0] == 'cgroup' and 'cpu' not in fs[2].split(',')):
-            continue
-        root, point = _mount_path(mount[3]), _mount_path(mount[4])
-        try:
-            relative = group.relative_to(root)
-        except ValueError:
-            if group != Path('/'):  # The container can mount its own namespace root.
-                continue
-            relative = Path('.')
-        directory = point / relative
-        # A parent quota can be stricter than a child's, even if the child says "max".
-        while True:
-            try:
-                if fs[0] == 'cgroup2':
-                    quota, period = map(int, _read_text(directory / 'cpu.max').split())
-                else:
-                    quota = int(_read_text(directory / 'cpu.cfs_quota_us'))
-                    period = int(_read_text(directory / 'cpu.cfs_period_us'))
-                if quota > 0 and period > 0:
-                    yield quota, period
-            except ValueError:
-                pass  # No limit, controller unavailable, or a disappearing cgroup.
-            if directory == point:
-                break
-            directory = directory.parent
+    return cpu_resources.cpu_quotas(read=_read_text)
 
 
-def cpu_workers(*, round_up_quota=False):
-    try:
-        count = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        count = getattr(os, 'process_cpu_count', os.cpu_count)() or os.cpu_count() or 1
-    # Affinity includes cpusets. CFS bandwidth can impose a separate, smaller quota.
-    for quota, period in _cpu_quotas():
-        # Doctor can use the fractional remainder by starting one more worker;
-        # long-lived data-preparation pools retain their conservative rounding.
-        slots = (quota + (period - 1 if round_up_quota else 0)) // period
-        count = min(count, max(1, slots))
-    return max(1, count)
+def cpu_workers(*, round_up_quota=False, local_share=True):
+    count = cpu_resources.effective_cpus(round_up_quota=round_up_quota, quotas=_cpu_quotas())
+    return cpu_resources.cpu_share(count) if local_share else count
 
 
 def job_count(parser):
     parser.add_argument('--jobs', type=int, metavar='N',
-                        help='CPU workers; default: auto uses available CPUs for larger inputs, 1 disables multiprocessing')
+                        help='CPU workers; default: auto uses available CPU/RAM and useful input batches, 1 disables multiprocessing')
 
 
 def check_jobs(parser, jobs):
-    if jobs is not None and not 1 <= jobs <= 64:
-        parser.error('--jobs must be between 1 and 64')
+    if jobs is not None and jobs < 1:
+        parser.error('--jobs must be a positive integer')
 
 
 def select(jobs, byte_size):
-    return jobs if jobs is not None else (min(cpu_workers(), max(1, byte_size // (512 * 1024))))
+    if jobs is not None:
+        return jobs
+    # Do not spawn more processes than the useful input batches, and
+    # leave room for each worker's interpreter and document buffers.
+    resources = cpu_resources.budget(cpu_total=cpu_workers(local_share=False))
+    return min(resources.workers(cpu_resources.PREP_RAM_PER_WORKER), max(1, byte_size // (512 * 1024)))
 
 
 def chunked(items, size_of, *, max_rows=128, max_bytes=512 * 1024):

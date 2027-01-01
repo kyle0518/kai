@@ -346,6 +346,11 @@ def _launch(layout, visible, payload, raw, *, timeout, startup_timeout, show_pro
     if visible is not None:
         env['CUDA_VISIBLE_DEVICES'] = visible
     env.update(HF_HUB_OFFLINE='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1')
+    if payload.get('cpu_compile_lanes', 1) > 1:
+        from .cpu_resources import LANE_INDEX_ENV, LANES_ENV
+
+        env[LANES_ENV] = str(payload['cpu_compile_lanes'])
+        env[LANE_INDEX_ENV] = str(payload.get('cpu_compile_lane_index', 0))
     if payload.get('device', 'cuda') == 'cuda':
         # Share Triton's kernel tuning across isolated trials.
         env.setdefault('TRITON_CACHE_AUTOTUNING', '1')

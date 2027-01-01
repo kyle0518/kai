@@ -160,9 +160,16 @@ class FlashSetupTests(unittest.TestCase):
               patch.object(flash, 'published_fa2_wheel') as online):
             kernels.install(torch, uv=True, wheelhouse=Path('/offline'))
         self.assertEqual(sum(str(wheel) in call for call in calls), 1)
-        self.assertEqual([cmd[-4:] for cmd in calls if '--check-package' in cmd],
-                         [['--check-package', name, '--expect-torch', '2.12.0+cu126']
-                          for name in ('causal-conv1d', 'flash-linear-attention', 'liger-kernel')])
+        # An already installed causal wheel is target-executed before
+        # deciding it can be reused; the final package checks still verify
+        # all three after the remaining dependencies were installed.
+        checks = [cmd[-4:] for cmd in calls if '--check-package' in cmd]
+        self.assertEqual(checks, [
+            ['--check-package', name, '--expect-torch', '2.12.0+cu126']
+            for name in ('causal-conv1d', 'causal-conv1d', 'flash-linear-attention', 'liger-kernel')])
+        early = next(i for i, cmd in enumerate(calls) if '--check-package' in cmd)
+        fla = next(i for i, cmd in enumerate(calls) if 'flash-linear-attention[cuda]==0.6.2' in cmd)
+        self.assertLess(early, fla)
         probe.assert_called_once_with(2)
         online.assert_not_called()
 

@@ -63,7 +63,7 @@ cd kai
 bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
-KAI 匯出的 wheel 就算被改名、放在唯讀目錄也能用；安裝程式會從檔內確認相容性，再用暫存檔安裝。有對應的 `.whl.json` 時放在 wheel 旁邊，以便驗證校驗碼。
+KAI 匯出的 wheel 就算被改名、放在唯讀目錄也能用；安裝程式會從檔內確認相容性，再用暫存檔安裝。有對應的 `.whl.json` 時放在 wheel 旁邊，以便驗證校驗碼及 CUDA 架構紀錄。安裝會在每張可見目標 GPU 實際執行卷積檢查；Torch／CUDA ABI 相符不表示任何 GPU 都可使用。
 
 #### B. 沒有 wheel，直接安裝
 
@@ -71,13 +71,13 @@ KAI 匯出的 wheel 就算被改名、放在唯讀目錄也能用；安裝程式
 bash training/setup-uv.sh
 ```
 
-腳本會建立 Python 3.12 的 `.venv`、選擇 CUDA PyTorch 並安裝依賴，包含供選用的融合 CE 與解碼器 kernel 使用的固定版本 Liger Kernel，並偵測相容的外部 FlashAttention 後端。如果找不到相容的官方 wheel，會用本機 `nvcc` 編譯 causal-conv1d，可能要等較久。
+腳本會自動偵測現有 Python、PyTorch、NVIDIA 驅動與實際 CUDA 工具組。PyTorch + JupyterLab 等預裝映像若相容，會在專案 `.venv` 中沿用固定版本 Torch，只補缺少的依賴；不相容則建立獨立 Python 3.12 環境，不改動映像原始套件。即使驅動回報 CUDA 13，實際工具組為 CUDA 12.x（12.6 以上）時仍優先選 `cu126`；可用 `--cuda-backend cu126` 或 `--cuda-backend cu130` 指定。腳本也會安裝固定版 Liger Kernel 並偵測相容的外部 FlashAttention 後端。如果找不到相容的官方 wheel，會用本機 `nvcc` 編譯 causal-conv1d，可能要等較久。
 
-若某項 CUDA 必裝套件失敗，安裝器仍會嘗試不依賴該項目的其他套件，最後逐項顯示 READY、FAILED 或 SKIPPED。causal-conv1d 編譯失敗也不會阻擋 FLA 與 Liger 安裝。成功的套件會保留；所有必裝套件通過版本及匯入檢查前，setup 仍會以非零狀態結束。
+若某項 CUDA 必裝套件失敗，安裝器仍會嘗試不依賴該項目的其他套件，最後逐項顯示 READY、FAILED 或 SKIPPED。causal-conv1d 編譯失敗也不會阻擋 FLA 與 Liger 安裝。成功的套件會保留；所有必裝套件通過各自檢查前，setup 仍會以非零狀態結束。
 
 #### C. 先自行編譯 wheel，再安裝 CUDA 核心
 
-先建立相同的 Python 3.12、固定版本 CUDA PyTorch 環境，**不安裝或編譯 GPU 核心**：
+先建立相同的固定版本 CUDA PyTorch 環境，**不安裝或編譯 GPU 核心**：
 
 ```bash
 bash training/setup-uv.sh --skip-kernels
@@ -119,7 +119,7 @@ nvcc --version
 bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
-這一步沿用已建立的固定 PyTorch，安裝其餘 CUDA 套件，不會重新編譯 causal-conv1d。`--jobs N` 可限制並行編譯數；記憶體吃緊時用 `--jobs 1`。將匯出的 `.whl` 與 `.whl.json` 一起存到持久儲存，需要時再複製到相符的訓練環境。
+這一步沿用已建立的固定 PyTorch，安裝其餘 CUDA 套件，不會重新編譯 causal-conv1d。編譯會自動偵測可用 CPU、RAM 和容器配額，選擇合理的最高並行數；可用 wheel 編譯指令的 `--jobs N` 或 `MAX_JOBS=N` 覆寫。詳見 [CPU 編譯設定](docs/attention.zh-TW.md#cpu-compilation-and-workers)。將匯出的 `.whl` 與 `.whl.json` 一起存到持久儲存，需要時再複製到相符的訓練環境。
 
 #### 啟用環境
 

@@ -38,6 +38,8 @@ jobs:
       - name: Check the other training entry points
         run: |
           python -m unittest -v tests.test_cli tests.test_chat_ui tests.test_evaluate tests.test_acceptance tests.test_doctor_dispatch tests.test_lr_schedule tests.test_prepare_stage tests.test_prepare_sft tests.test_uv_setup tests.test_gpu_kernels tests.test_triton_warmup tests.test_build_causal_conv1d_wheel tests.test_progress tests.test_activation_offload tests.test_attention tests.test_model_selection tests.test_wandb tests.test_timebox tests.test_mtp tests.test_linear_ce tests.test_liger_workspace tests.test_shared_ce tests.test_hybrid_ce tests.test_distributed tests.test_full
+      - name: Test target wheel architectures and CPU resource policies
+        run: python -m pytest -q tests/test_wheel_arch.py tests/test_cpu_resources.py
       - name: Test checkpoint storage and periodic private Hub backup
         run: python -m pytest -q tests/test_checkpoint_storage.py tests/test_async_checkpoint.py tests/test_hub_generation.py tests/test_host_recovery.py tests/test_cpt_continuation.py tests/test_model_runtime_fixes.py tests/test_token_batching.py tests/test_mixed_optimizer.py::MixConfig tests/test_mixed_optimizer.py::MixedOptimizerTests::test_public_cpt_sft_stage_rate_and_exact_resume
       - name: Install the pinned optional chat UI
