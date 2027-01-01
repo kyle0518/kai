@@ -21,6 +21,7 @@ COMMANDS = {
     'train': 'train a stage: train {cpt,sft,rl,qat} --data DIR --output NEW_DIR [options]',
     'eval': 'compare a completed run against the base model',
     'evaluate': 'run quick or full multi-dataset validation on a saved checkpoint',
+    'chat': 'chat with a saved KAI checkpoint in a local Gradio UI',
     'release': 'verify or approve a reviewed SFT Studio canary/release chain',
     'bench-train': 'compare full training updates or sweep CE chunk sizes and sequence lengths',
     'upload-checkpoint': 'retry one checkpoint backup to an explicitly named private Hugging Face repo',
@@ -203,7 +204,7 @@ def main(argv=None, *, started=None):
                 # The exclusive mkdir remains necessary in case a concurrent run wins after preflight.
                 stage_parser.error(str(error))
     target = {'clean': 'training.clean_text', 'eval': 'evaluation.sft',
-              'evaluate': 'training.evaluate',
+              'evaluate': 'training.evaluate', 'chat': 'training.chat',
               'bench-train': 'evaluation.training_speed'}
     main_command = import_module(target[command]).main
     if command == 'bench-train':

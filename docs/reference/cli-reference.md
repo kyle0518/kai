@@ -2,7 +2,7 @@
 
 [Home](../../README.md) · **English** · [繁體中文](cli-reference.zh-TW.md)
 
-These tables cover commonly used options. Use `./kai --help`, `./kai plan --help`, or `./kai train cpt --help` for the full list and current defaults.
+These tables cover commonly used options. Use `./kai --help`, `./kai chat --help`, `./kai plan --help`, or `./kai train cpt --help` for the full list and current defaults.
 
 <a id="verify"></a>
 ## GPU ablations with `./kai verify`
@@ -332,6 +332,35 @@ On two GPUs, this sweep uses pinned Qwen3.5-0.8B, FP32, serial MP, Adafactor and
 ```
 
 `--mode quick|full` and `--validation-config` are required. `--batch-size N|auto` controls validation batching, `--max-length N` overrides checkpoint tokenization length, and `--benchmark` runs the YAML capability benchmark. See [multi-dataset validation](validation.md) for the schema, metrics, selection, reports, and resume behavior.
+
+<a id="chat"></a>
+
+## Interactive checkpoint chat
+
+`./kai chat` serves a saved full-parameter KAI checkpoint through an optional Gradio UI. Install the UI dependency separately; training and `./kai chat --help` do not require Gradio:
+
+```sh
+uv pip install -r training/requirements-chat.txt
+./kai chat --checkpoint runs/sft-01 --device cuda
+./kai chat --checkpoint runs/sft-01/checkpoint.best.pt --device cpu --port 7861
+```
+
+The command accepts a checkpoint file or run directory. A directory prefers `checkpoint.pt` over `checkpoint.best.pt`. It reconstructs the recorded architecture, PLE index and MTP modules, restores the FP32 checkpoint weights, and never creates an optimizer. The original base snapshot or pinned Hub revision must remain available for configuration and tokenizer files. Local snapshot and chat-template hashes are checked when recorded by the checkpoint.
+
+| Option | Default | What it controls |
+| --- | --- | --- |
+| `--checkpoint PATH` | Required | Checkpoint file or run directory. |
+| `--device {auto,cpu,cuda}` | `auto` | Use CUDA when available, otherwise CPU. Select one GPU with `CUDA_VISIBLE_DEVICES` on multi-GPU hosts. |
+| `--host HOST` | `127.0.0.1` | Bind address. The default keeps the UI local; use `0.0.0.0` only on a trusted network. |
+| `--port N` | `7860` | HTTP port. |
+| `--share` | Off | Create a public Gradio share link; enable only for trusted use. |
+| `--system-prompt TEXT` | Unset | Prepend a system message to every rendered conversation. |
+| `--max-new-tokens N` | `256` | Default UI generation limit, from 1 to 4096. Prompts that would exceed model context are rejected. |
+| `--temperature T` | `0.7` | Default UI sampling temperature in `[0, 2]`; `0` selects greedy decoding. |
+| `--top-p P` | `0.9` | Default UI nucleus sampling probability in `[0.05, 1]`. |
+| `--seed N` | `42` | Seed applied before each generation for reproducible requests. |
+
+Use an SFT checkpoint for dialogue. The loader keeps FP32 master weights on the selected device and replays recorded CUDA autocast; it is correctness-oriented rather than the lowest-memory deployment path. CPU execution is intended for small local tests.
 
 ## Evaluation and reviewed release
 

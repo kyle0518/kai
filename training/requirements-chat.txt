@@ -1,0 +1,2 @@
+# Optional local Gradio chat UI; training does not require this file.
+gradio==6.34.0

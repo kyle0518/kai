@@ -2,7 +2,7 @@
 
 **用你自己的資料，把語言模型調成台灣繁體中文。**
 
-[English](README.md) · **繁體中文** · [文件索引](docs/README.md) · [安裝與共通設定](#安裝與共通設定) · [CPT](#cpt) · [SFT](#sft) · [RL](#rl) · [模型開關](#model-switches) · [詳細指南](#詳細指南)
+[English](README.md) · **繁體中文** · [文件索引](docs/README.md) · [安裝與共通設定](#安裝與共通設定) · [CPT](#cpt) · [SFT](#sft) · [對話](#chat) · [RL](#rl) · [模型開關](#model-switches) · [詳細指南](#詳細指南)
 
 KAI 是開源的語言模型訓練工具，以 [Qwen3.5-2B 指令模型](https://huggingface.co/Qwen/Qwen3.5-2B) 的文字主幹為起點。下表列出三種能力訓練方式。若要部署 4-bit 模型，可再進行獨立的 [QAT 量化感知訓練](docs/guides/training-stages.zh-TW.md#qat)。
 
@@ -392,6 +392,23 @@ Studio canary 要先封存 protocol，並綁定實際的 prepared 資料：
 填完 `review.jsonl` 的所有 labels 後，用 `--report-only` 更新報表，再以 `./kai release` 驗證並核准產物鏈。
 
 更多細節見 [SFT 階段說明](docs/guides/training-stages.zh-TW.md#sft)、[對話資料與評估](docs/research/sft-data-eval.md)。
+
+<a id="chat"></a>
+
+### 2.7 與已存 checkpoint 對話
+
+先安裝選用的 Gradio 介面，再直接載入 SFT checkpoint：
+
+```bash
+uv pip install -r training/requirements-chat.txt
+./kai chat --checkpoint "$D/runs/sft-direct" --device cuda
+```
+
+開啟 `http://127.0.0.1:7860`。預設只綁定 loopback；`--share` 會明確建立公開的 Gradio 連結。`--host 0.0.0.0` 會將 UI 暴露到 loopback 之外，請只在可信網路使用。`--checkpoint` 可接 checkpoint 檔案或 run 目錄；傳目錄時優先使用 `checkpoint.pt`，要與最佳存檔對話請明確傳入 `checkpoint.best.pt`。
+
+載入器會依 checkpoint 記錄重建架構，還原 FP32 權重且不建立 optimizer。模型設定與 tokenizer 檔案仍需要原底層 snapshot 或已 pin 的 Hub revision。對話請使用 SFT checkpoint；CPT checkpoint 並未針對對話微調。小型本機測試可用 `--device cpu`，`--device auto` 則在有 CUDA 時自動選用。多 GPU 主機可用 `CUDA_VISIBLE_DEVICES` 指定一張卡；介面一次在一張裝置上提供一個模型。
+
+生成預設值也會出現在 UI 控制項：`--max-new-tokens`、`--temperature`（`0` 為貪心解碼）與 `--top-p`。`--system-prompt` 會在每段對話前加入 system 訊息，`--seed` 讓重複請求可重現。此載入器以正確性為先，保留 FP32 master 權重並重現訓練記錄的 CUDA autocast，請據此預留 GPU 記憶體。
 
 <a id="rl"></a>
 

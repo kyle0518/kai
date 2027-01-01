@@ -2,7 +2,7 @@
 
 **Adapt a language model to Taiwanese Traditional Chinese with your own data.**
 
-**English** · [繁體中文](README.zh-TW.md) · [Documentation](docs/README.md) · [Setup and shared options](#setup-and-shared-options) · [CPT](#cpt) · [SFT](#sft) · [RL](#rl) · [Model switches](#model-switches) · [Guides](#guides)
+**English** · [繁體中文](README.zh-TW.md) · [Documentation](docs/README.md) · [Setup and shared options](#setup-and-shared-options) · [CPT](#cpt) · [SFT](#sft) · [Chat](#chat) · [RL](#rl) · [Model switches](#model-switches) · [Guides](#guides)
 
 KAI is an open-source training toolkit built on the text backbone of the [Qwen3.5-2B instruction model](https://huggingface.co/Qwen/Qwen3.5-2B). CPT, SFT and RL cover language adaptation. For 4-bit deployment, [QAT](docs/guides/training-stages.md#qat) is an optional follow-up stage.
 
@@ -392,6 +392,23 @@ For a Studio canary, preregister the protocol and bind evaluation to the exact p
 Complete all labels in `review.jsonl`, rerun with `--report-only`, then verify and approve the artifact chain with `./kai release`.
 
 See the [SFT stage guide](docs/guides/training-stages.md#sft) and [dialogue data and evaluation](docs/guides/paired-evaluation.md) for details.
+
+<a id="chat"></a>
+
+### 2.7 Chat with a saved checkpoint
+
+Install the optional Gradio UI, then serve an SFT checkpoint directly:
+
+```bash
+uv pip install -r training/requirements-chat.txt
+./kai chat --checkpoint "$D/runs/sft-direct" --device cuda
+```
+
+Open `http://127.0.0.1:7860`. The interface stays on loopback by default; `--share` explicitly creates a public Gradio link. `--host 0.0.0.0` exposes the UI beyond loopback and should only be used on a trusted network. `--checkpoint` accepts a checkpoint file or run directory. A directory prefers `checkpoint.pt`; pass `checkpoint.best.pt` explicitly to chat with the best saved weights.
+
+The loader rebuilds the architecture recorded in the checkpoint and restores its FP32 weights without creating an optimizer. The original base snapshot or pinned Hub revision must still be available for model configuration and tokenizer files. Use an SFT checkpoint for dialogue; CPT checkpoints are not chat-tuned. `--device cpu` supports small local tests, while `--device auto` selects CUDA when available. On a multi-GPU host, choose one GPU with `CUDA_VISIBLE_DEVICES`; the UI serves one model on one device.
+
+Generation defaults are exposed as UI controls: `--max-new-tokens`, `--temperature` (`0` is greedy), and `--top-p`. `--system-prompt` prepends a system message, and `--seed` makes repeated requests reproducible. The correctness-oriented loader keeps FP32 master weights and replays recorded CUDA autocast, so budget GPU memory accordingly.
 
 <a id="rl"></a>
 

@@ -2,7 +2,7 @@
 
 [首頁](../../README.zh-TW.md) · [English](cli-reference.md) · **繁體中文**
 
-下表整理常用選項。完整旗標與當前預設值可用 `./kai --help`、`./kai plan --help` 或 `./kai train cpt --help` 查看。
+下表整理常用選項。完整旗標與當前預設值可用 `./kai --help`、`./kai chat --help`、`./kai plan --help` 或 `./kai train cpt --help` 查看。
 
 <a id="verify"></a>
 ## GPU 消融實驗 `./kai verify`
@@ -333,6 +333,35 @@ python -m unittest -v tests.test_linear_ce
 ```
 
 `--mode quick|full` 與 `--validation-config` 為必填。`--batch-size N|auto` 控制驗證批次，`--max-length N` 覆蓋 checkpoint 的 tokenize 長度，`--benchmark` 執行 YAML 的 capability benchmark。格式、指標、挑選、報告與續跑行為見[多資料集驗證](validation.zh-TW.md)。
+
+<a id="chat"></a>
+
+## Checkpoint 互動對話
+
+`./kai chat` 透過選用的 Gradio UI 提供已存 full-parameter KAI checkpoint。UI 依賴分開安裝；訓練與 `./kai chat --help` 都不需要 Gradio：
+
+```sh
+uv pip install -r training/requirements-chat.txt
+./kai chat --checkpoint runs/sft-01 --device cuda
+./kai chat --checkpoint runs/sft-01/checkpoint.best.pt --device cpu --port 7861
+```
+
+指令可接 checkpoint 檔案或 run 目錄；傳目錄時優先使用 `checkpoint.pt`，其次才是 `checkpoint.best.pt`。它會重建記錄中的架構、PLE index 與 MTP 模組，還原 FP32 checkpoint 權重，且不建立 optimizer。模型設定與 tokenizer 檔案仍需要原底層 snapshot 或已 pin 的 Hub revision。checkpoint 若有記錄本地 snapshot 與 chat template 雜湊，載入時也會檢查。
+
+| 參數 | 預設 | 用途 |
+| --- | --- | --- |
+| `--checkpoint PATH` | 必填 | Checkpoint 檔案或 run 目錄。 |
+| `--device {auto,cpu,cuda}` | `auto` | 有 CUDA 時使用 CUDA，否則使用 CPU。多 GPU 主機可用 `CUDA_VISIBLE_DEVICES` 選一張卡。 |
+| `--host HOST` | `127.0.0.1` | 綁定位址；預設只在本機提供，`0.0.0.0` 請只在可信網路使用。 |
+| `--port N` | `7860` | HTTP port。 |
+| `--share` | 關 | 建立公開 Gradio 連結；只在可信環境使用。 |
+| `--system-prompt TEXT` | 未設定 | 在每段渲染對話前加入 system 訊息。 |
+| `--max-new-tokens N` | `256` | UI 預設生成上限，範圍 1–4096；提示加生成長度超過模型上下文時會拒絕。 |
+| `--temperature T` | `0.7` | UI 預設取樣溫度，範圍 `[0, 2]`；`0` 使用貪心解碼。 |
+| `--top-p P` | `0.9` | UI 預設 nucleus sampling 機率，範圍 `[0.05, 1]`。 |
+| `--seed N` | `42` | 每次生成前設定 seed，讓請求可重現。 |
+
+對話請使用 SFT checkpoint。載入器會在選定裝置上保留 FP32 master 權重並重現訓練記錄的 CUDA autocast，以正確性為先，不是最低顯存的部署路徑。CPU 執行主要用於小型本機測試。
 
 ## 評估與人工發版
 
