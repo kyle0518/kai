@@ -88,7 +88,7 @@ class MemoryCombinations(unittest.TestCase):
         self.assertTrue(any(p.replicas==2 and p.linear_ce.get('chunk_size')==128 and p.spare>=0 for p in ddp))
         self.assertTrue(any(p.replicas==4 and p.linear_ce.get('chunk_size')==128 and p.spare<0 for p in ddp))
         winner, = [p for p in ddp if p.replicas==4 and p.linear_ce.get('chunk_size')==64 and p.spare>=0]
-        self.assertAlmostEqual(winner.peaks[0].required/GIB,14.410,places=2)
+        self.assertAlmostEqual(winner.peaks[0].required/GIB,14.425,places=2)
 
     def test_packed_native_and_segmented_have_distinct_eligible_arms(self):
         _,budget = self.memory('--optimizer','adafactor','--max-length','8192','--loss-backend','chunked',
@@ -141,7 +141,10 @@ class MemoryCombinations(unittest.TestCase):
 
     def test_flash_offload_reaches_real_plan_worker_and_command(self):
         calls=[]
-        cards=[self.gpu(0,10.499)]
+        # Actual Plan defaults to multiple microbatches. Use a synthetic
+        # capacity between the corrected joint (11.005 GiB) and Flash-only
+        # (11.361 GiB) forecasts, so only the joint recipe is estimated to fit.
+        cards=[self.gpu(0,11.18)]
         def worker(layout, visible, *, payload, **kwargs):
             calls.append(payload.copy())
             if (payload['attention_backend'],payload['activation_checkpointing'])==('flash_attention_2','offload'):

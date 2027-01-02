@@ -23,11 +23,14 @@ class _LayerCache:
         self.gate = gate
         self.partial = partial
         self.present = None
-        if LEGACY:
-            # The old GDN reads its recurrent tensor via cache.layers[index]
-            # and uses record_past to select the out-of-place convolution.
-            # It must NEVER mutate the checkpointed chunk's prior state.
-            self.layers = self
+
+    if LEGACY:
+        @property
+        def layers(self):
+            # The old GDN reads cache.layers[index] and record_past. Expose the
+            # same adapter without a self-reference: one cyclic cache per
+            # forward/replay would keep seam tensors alive until Python GC.
+            return self
 
     def __getitem__(self, layer_idx):
         return SimpleNamespace(record_past=True, recurrent_states={0: self.get_recurrent_state(layer_idx)})

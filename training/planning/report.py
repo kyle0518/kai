@@ -1,5 +1,5 @@
 """Build a Plan recommendation from environment, model, and candidate evidence."""
-from copy import copy
+from copy import copy, deepcopy
 import os
 from types import SimpleNamespace
 
@@ -8,7 +8,7 @@ from kai_model.architecture_config import public_architecture
 
 from .. import mp_layout, plan_eta, plan_search, precision
 from ..arguments import CONTEXT_MODES
-from . import choices as plan_choices
+from . import budget as trial_budget, choices as plan_choices
 from .batching import batching_memory_shape, batching_metrics, batching_policy, bucket_row_limit
 from .candidates import layouts as candidate_layouts
 from .commands import command, unused_output
@@ -91,6 +91,69 @@ def report(args, torch, *, progress=None, hooks=None):
         result['reason'] = 'FSDP2 CPU state offload requires NCCL, compatible AdamW and sufficient verified host RAM.'
         return result
     decision = search.select()
+    # Every optimizer attempt shares one deadline. The estimated preference is
+    # not a proof of fit; a measured CUDA allocation failure may invalidate it.
+    started = trial_budget.perf_counter()
+    if getattr(args, 'budget_seconds', None) is not None:
+        args._trial_deadline = started + args.budget_seconds
+    original = deepcopy(result)
+    result = _report_decision(h, h.copy_fn(args), result, search, decision, cards, count, nccl,
+                              revision, allowed, progress=progress)
+    if args.optimizer != 'auto' or getattr(args, 'no_benchmark', False) or not _memory_failure(result):
+        return result
+    preferred = result['optimizer']
+    attempts = [_optimizer_attempt(result)]
+    for kind in allowed[allowed.index(preferred) + 1:]:
+        if trial_budget.perf_counter() >= getattr(args, '_trial_deadline', float('inf')):
+            break
+        choices = tuple(c for c in decision.candidates if c.optimizer == kind)
+        selected = plan_choices.pick(choices, planning_goal, (kind,))
+        if selected is None:
+            # Preserve the original context and hardware pins. Only try a
+            # lower-state optimizer with an eligible measured layout.
+            continue
+        retry = h.copy_fn(args)
+        retry._optimizer_memory_rescue = True
+        if progress is not None:
+            progress.stage(3, 'Memory fit', f'{preferred} memory check failed; trying {kind} at the same context')
+        attempt = _report_decision(h, retry, deepcopy(original), search,
+                                   plan_choices.Decision(decision.max_length, selected, choices),
+                                   cards, count, nccl, revision, allowed, progress=progress)
+        attempts.append(_optimizer_attempt(attempt))
+        # Do not turn an estimate-only recommendation into a successful rescue.
+        if not (attempt.get('benchmark') or {}).get('runs'):
+            continue
+        result = attempt
+        if result.get('recommendation'):
+            result['optimizer_reason'] = (f'{preferred} failed the measured memory check; {kind} '
+                                          'completed the training trial at the same context')
+            break
+        if not _memory_failure(result):
+            break
+    if len(attempts) > 1:
+        result['optimizer_attempts'] = attempts
+        result['optimizer_search_elapsed_seconds'] = trial_budget.perf_counter() - started
+        result['notes'].append('Auto optimizer rescue preserves the selected context and requested model; '
+                               'timings and checkpoint storage refer to the final optimizer.')
+    return result
+
+
+def _memory_failure(result):
+    """Only a measured allocation failure can trigger an automatic optimizer switch."""
+    rows = (result.get('benchmark') or {}).get('runs', ())
+    return (not result.get('recommendation') and any(r['status'] in ('oom', 'insufficient_vram') for r in rows)
+            and not any(r['status'] == 'passed' and not r.get('screening_only') for r in rows))
+
+
+def _optimizer_attempt(result):
+    comparison = result.get('benchmark') or {}
+    return dict(optimizer=result['optimizer'], recommendation=result.get('recommendation'),
+                reason=result.get('reason'), workers_launched=comparison.get('workers_launched', 0),
+                elapsed_seconds=comparison.get('elapsed_seconds', 0.), runs=comparison.get('runs', []))
+
+
+def _report_decision(h, args, result, search, decision, cards, count, nccl, revision, allowed, *, progress):
+    planning_goal = 'throughput' if args.parallelism == 'ddp' else args.goal
     candidates_at = search.candidates_at
     budgets = search.budgets
     best = decision.choice
@@ -156,7 +219,8 @@ def report(args, torch, *, progress=None, hooks=None):
         result['lastkv'] = dict(chunk_size=size, chunks=(args.max_length - 2) // size + 1,
                                 full_attention_layers=layers, gate_parameters=(layers - 1) * shape.kv_heads)
         result['notes'].append('LastKV changes attention history. Training retains differentiable chunk states. '
-                               'The long-term inference KV ratio does not predict peak training VRAM.')
+                               'The long-term inference KV ratio does not predict peak training VRAM. '
+                               'The estimate includes pending history gradients and overlapping unsharded parameter gradients across accumulation microbatches.')
     if getattr(args, 'esc', False):
         result['esc'] = dict(parameters=len(budget['shape'].layer_types))
         result['notes'].append('ESC injects once per physical layer and uses serial MP for split models.')

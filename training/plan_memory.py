@@ -4,6 +4,7 @@ Kept separate from the static placement in full.plan: estimate exactly the cut
 the trainer will use, not a hypothetical cut the emitted command can't request.
 All coefficients below are budgeting allowances, not measured CUDA allocations.
 """
+from collections import Counter
 from dataclasses import dataclass
 from math import prod
 
@@ -43,6 +44,8 @@ class Shape:
     kv_heads: int = 0
     conv_kernel: int = 4
     delta_key_heads: int = 0
+    tied_head: bool = False
+    mtp_elements: int = 0
 
     @classmethod
     def from_model(cls, model, config):
@@ -85,7 +88,9 @@ class Shape:
                          if hasattr(getattr(layer, 'linear_attn', None), 'kai_s0')),
                    getattr(decoder, 'kai_lastkv_chunk_size', None),
                    getattr(config, 'num_key_value_heads', 0), getattr(config, 'linear_conv_kernel_dim', 4),
-                   getattr(config, 'linear_num_key_heads', 0))
+                   getattr(config, 'linear_num_key_heads', 0),
+                   model.lm_head.weight is decoder.embed_tokens.weight,
+                   sum(p.numel() for p in model.mtp.parameters()) if getattr(model, 'mtp', None) is not None else 0)
 
 
 def fsdp_state(shapes, count, optimizer='adamw', *, muon_masks=None, optimizer_methods=None,
@@ -155,7 +160,7 @@ def fsdp_peaks(peaks, policy, parameters, mixed_precision):
 def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_pipeline=False,
                     mtp_depth=0, linear_ce=None, tiled_fused=False, padded_rows=None, pipeline_window=2,
                     activation_checkpointing='full', activation_offload_mib=0, context_size=1, flash=False,
-                    attention_max_length=None):
+                    attention_max_length=None, gradient_accumulation=1):
     """One allowance per position in the trainer's placement, in CUDA bytes."""
     from .activations import split_policy
     activation_checkpointing, activation_offload = split_policy(activation_checkpointing)
@@ -304,17 +309,58 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
         groups = tuple(g for g in shape.checkpoint_groups if start <= g[0] < end)
         mask = 0 if flash else 4 * rectangle * context_size ** 2
         stash = boundary * len(groups) + mask
+        backward_overlap = head_overlap = 0
         if seams:
             # Differentiable state at every seam. Never divide all training
             # activations by layer count as one might for a decoding KV cache.
             full = sum(shape.layer_types[g[0]] == 'full_attention' for g in groups)
             archived = full + int(full > 0 and end < len(shape.layer_types))
-            stash += 2 * 4 * n * shape.kv_heads * shape.attention_head_dim * archived
+            kv_history = 2 * 4 * n * shape.kv_heads * shape.attention_head_dim * archived
             channels = 2 * (shape.delta_key_heads or shape.delta_heads) * dk + shape.delta_heads * dv
             state = shape.delta_heads * dk * dv + (shape.conv_kernel - 1) * channels
-            stash += 4 * batch_size * seams * state * (len(groups) - full)
+            recurrent_history = 4 * batch_size * seams * state * (len(groups) - full)
+            stash += kv_history + recurrent_history
+            # Backward traverses the recurrent and archived-KV branches as
+            # well as the hidden stream. Their pending gradients may coexist
+            # with still-live forward histories, including Loop's second visit.
+            backward_overlap += kv_history + recurrent_history
             if part == 0:
                 stash += 4 * hidden  # concatenated decoder output
+        # FSDP2's unsharded gathers, local shards and delayed-sync gradient
+        # buffers have separate allowances below/in fsdp_peaks. Do not charge
+        # a second full unsharded replica for its local grad.
+        if gradient_accumulation > 1 and mode != 'fsdp2':
+            # The previous microbatch already populated .grad. Autograd can
+            # hold a second gradient for a shared physical parameter until
+            # all of its uses in the current graph have contributed.
+            visits = Counter(g[0] for g in groups)
+            repeated = sum(shape.layer_elements[i] for i, count in visits.items()
+                           if seams or count > 1)
+            owns_shared = mode != 'split' or part == 0
+            shared = 0
+            if owns_shared:
+                if seams:
+                    shared = shape.shared_elements
+                    if shape.ple_layers:
+                        from kai_model.ple_config import ROWS, WIDTH
+
+                        # Both tables are looked up once before the chunk loop.
+                        # Their dense gradient is computed after the readers'
+                        # input partials have joined, not pending throughout replay.
+                        shared = max(0, shared - 2 * ROWS * WIDTH)
+                    head_overlap = 4 * shared
+                else:
+                    # Even with no LastKV seam, the tied vocabulary gradient
+                    # can wait for the input embedding's backward, and MTP's
+                    # one physical draft predictor is reused across horizons.
+                    shared = shape.head_elements if shape.tied_head else 0
+                    head_overlap = 4 * shape.mtp_elements if mtp_depth > 1 else 0
+                    # Chunked/fused/streamed CE already allows a pending dW or
+                    # a separate full weight-gradient accumulator at the head;
+                    # its persistent tied contribution still overlaps trunk replay.
+            # Count physical weights once, not the number of logical visits.
+            # A Loop with a single chunk (or no LastKV) still has repeated cores.
+            backward_overlap += 4 * (repeated + shared)
         if activation_checkpointing in ('alternate', 'off'):
             # Live non-checkpointed layers keep their forward saves across the decoder.
             stash += sum(retained[g[0]] for g in groups if activation_checkpointing == 'off' or g[0] % 2)
@@ -365,9 +411,15 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
             # Initial states and gradients for a rematerialized batch. Model
             # weights and optimizer state are already counted per physical layer.
             work += 2 * 4 * rows * shape.delta_heads * dk * dv
-        work = max(work, block_work)
+        work = max(work, block_work) + backward_overlap
+        if shape.ple_layers and (mode != 'split' or part == 0):
+            from kai_model.ple_config import ROWS, WIDTH
+
+            # Dense PLE table gradients may join a prior microbatch's
+            # .grad at the end of backward.
+            work = max(work, 2 * 4 * ROWS * WIDTH)
         if mode != 'split' or part == 0:
-            work = max(work, head_backward)
+            work = max(work, head_backward + head_overlap)
             if mtp_depth:
                 # MTP keeps a hidden boundary per hop but recomputes one
                 # full-attention draft block and one vocabulary chunk at a time.
@@ -378,7 +430,11 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
                     # while keeping the attention segments independent. Allow
                     # compact gather/reassembly and expanded GQA buffers.
                     compact = 8 * 4 * hidden + 6 * qkv_bytes * n
-                work = max(work, base_per_token * n + score_bytes * tokens_squared + head_backward + compact)
+                work = max(work, base_per_token * n + score_bytes * tokens_squared + head_backward
+                           + compact + head_overlap)
+        # The loss/MTP backward must supply its hidden gradient before
+        # decoder replay. Do not add the full decoder gradient input
+        # buffers to the peak of the already-consumed loss tile.
         backward = static + stash + work
         if mode == 'split' and mp_pipeline:
             # At most one active decoder kernel per stage for N-way MP.

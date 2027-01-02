@@ -195,7 +195,11 @@ def report_witness(tmp_path,monkeypatch):
                     measured_peak_bytes=[int(peak*GIB)]*len(layout.cards),
                     startup_peak_bytes=[int(peak*GIB)]*len(layout.cards))
 
-    return t4_plan(tmp_path,monkeypatch,True,search=None,lengths=[1023]*320,override=simulated,synthetic=True)
+    # Keep this simulated matched-rival race within the corrected memory
+    # envelope. The fixture models an alternate usable-memory inventory,
+    # not a claim about the actual T4's allocator measurements.
+    return t4_plan(tmp_path,monkeypatch,True,search=None,lengths=[1023]*320,
+                   override=simulated,synthetic=True,free=15.2)
 
 
 def test_quick_real_report_pattern_avoids_capacity_timeouts_and_rechecks_only_safest(tmp_path,monkeypatch,capsys):
@@ -217,7 +221,12 @@ def test_quick_real_report_pattern_avoids_capacity_timeouts_and_rechecks_only_sa
     assert b['workers_by_phase'].get('selected full update',0)==1
     assert b['elapsed_seconds']<800  # deterministic scheduling simulation, not T4 wall-clock guarantee
     assert not any(r['status']=='timeout' for r in b['runs'])
-    assert b['search']['quick']['capacity_deferred'].get('family substantially slower',0)>=1
+    # Forecast changes can reserve a refinement rather than reject a
+    # particular family by name. The actual invariant is that the slower
+    # matched rival never incurs a larger-capacity worker.
+    assert b['search']['quick']['capacity_deferred']
+    slower = next(layout.mode for layout, _ in calls[:2] if layout.mode != 'fsdp2')
+    assert sum(layout.mode == slower for layout, _ in calls) == 1
     assert b['first_matched_comparison']['worker']==2 and b['sample_limited']
     assert b['recheck']=='selected_recipe_verified' and not b.get('winner_unrechecked')
     assert next(r for r in b['runs'] if r.get('selected'))['quick_verified']

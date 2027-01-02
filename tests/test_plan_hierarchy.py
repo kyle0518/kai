@@ -14,8 +14,9 @@ from training.planning.shortlist import Shortlist
 from .test_plan_training import card
 
 
-def t4_plan(tmp_path, monkeypatch, kai=False, fail=False, search='thorough', *, lengths=None, override=None, synthetic=False):
-    cards = [plan_training.GPU(i, 'Tesla T4', int(14.46*GIB), int(14.56*GIB),
+def t4_plan(tmp_path, monkeypatch, kai=False, fail=False, search='thorough', *, lengths=None, override=None,
+            synthetic=False, free=14.46):
+    cards = [plan_training.GPU(i, 'Tesla T4', int(free*GIB), int((free+.10)*GIB),
                                False, True, False, 40, ()) for i in range(2)]
     if not synthetic:
         (tmp_path / 'train.jsonl').touch()

@@ -31,13 +31,14 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     from ..activations import offload_enabled
     eta = plan_eta.has_training_file(args) if hasattr(args, 'data') else False
     goal = 'throughput' if getattr(args, 'parallelism', None) == 'ddp' else args.goal
+    rescue_optimizer = getattr(args, '_optimizer_memory_rescue', False)
     if (getattr(args, 'no_benchmark', False) or selected is None
-            or (goal != 'throughput' and selected.mode == 'single' and not eta
+            or (not rescue_optimizer and goal != 'throughput' and selected.mode == 'single' and not eta
                 and not offload_enabled(selected.activation_checkpointing))):
         return selected, None
     estimates = list(plan_search.representatives(candidates, selected, goal))
     profiles = [layout for layout in estimates if layout.spare >= 0 or layout.probe_only]
-    if not profiles or (len(profiles) < 2 and selected.mode not in ('ddp', 'cp', 'cp-fsdp2') and not eta and
+    if not profiles or (not rescue_optimizer and len(profiles) < 2 and selected.mode not in ('ddp', 'cp', 'cp-fsdp2') and not eta and
                         not offload_enabled(selected.activation_checkpointing) and
                         (args.goal != 'throughput' or not selected.linear_ce)):
         return selected, None
@@ -113,6 +114,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
     overrides = {}
     recipes = {}
     clock = TrialBudget(getattr(args, 'budget_seconds', None))
+    clock.deadline = min(clock.deadline, getattr(args, '_trial_deadline', clock.deadline))
     clock.display = TrialDisplay(clock, progress, reports)
     reserved = None
     def screen(*, recovery=False, full=None):
@@ -139,7 +141,7 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                     deadline = clock.deadline - reserve
                     if not clock.can_start(deadline):
                         reserved = reserve
-            if reports and not clock.can_start(deadline):
+            if (reports or rescue_optimizer) and not clock.can_start(deadline):
                 clock.skipped += len(pending)
                 break
             layout = pending.popleft()

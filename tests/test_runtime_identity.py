@@ -73,6 +73,24 @@ def test_historical_primary_allowed_unreviewed_sources_and_legacy_rejected():
     assert not resume_signature_matches(incomplete,current,1)
 
 
+def test_lastkv_cache_lifetime_resume_pins_are_exact_on_both_profiles():
+    from training.data_cache_compat import LASTKV_CACHE_LIFETIME
+
+    previous, current = sample()
+    old, new = LASTKV_CACHE_LIFETIME['lastkv.py']
+    assert current['source_sha256']['lastkv.py'] == new
+    assert resume_signature_matches(previous, current, 1)  # pre-profile primary
+    for name in ('primary', 'legacy'):
+        actual = dict(current, runtime_profile=profile(name))
+        saved = dict(actual, source_sha256={**actual['source_sha256'], 'lastkv.py': old})
+        assert resume_signature_matches(saved, actual, 1)
+        assert not resume_signature_matches(dict(saved, data={'train':'different'}), actual, 1)
+        tampered = dict(actual, source_sha256={**actual['source_sha256'], 'lastkv.py': 'bad'})
+        assert not resume_signature_matches(saved, tampered, 1)
+        other = 'legacy' if name == 'primary' else 'primary'
+        assert not resume_signature_matches(saved, dict(actual, runtime_profile=profile(other)), 1)
+
+
 def test_parent_profile_is_diagnostic_for_old_weights_only_lineage():
     previous,current=sample()
     previous['parent']={'stage':'cpt'}

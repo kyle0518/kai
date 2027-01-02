@@ -174,7 +174,7 @@ class SearchSpace:
                               mixed_precision=args.mixed_precision, tf32=args.tf32, pipeline=args.mp_pipeline,
                               parallelism=args.parallelism, nproc=args.nproc,
                               token_batching=token_shape is not None, mp_size=args.mp_size,
-                              accumulation=units or args.gradient_accumulation,
+                              accumulation=units or args.gradient_accumulation or plan_eta.TRAIN_ACCUMULATION,
                               activation_checkpointing=args.activation_checkpointing,
                               auto_activations=args._auto_activations and not args.no_benchmark,
                               auto_offload=getattr(args, '_auto_offload', True) and not args.no_benchmark

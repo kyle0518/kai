@@ -177,6 +177,41 @@ def test_packed_padded_and_distributed_dummy_match_isolated(hybrid):
     torch.testing.assert_close(padded, expected, atol=4e-5, rtol=5e-5)
 
 
+def test_lastkv_cache_adapters_release_without_cyclic_gc(hybrid, monkeypatch):
+    import gc
+    import weakref
+    from kai_model.hf_compat import LEGACY
+    from kai_model.lastkv import _LayerCache
+
+    model = apply_architecture(load(hybrid), lastkv_chunk_size=3, s0=True)
+    enable_checkpointing(model)
+    refs = []
+    original = _LayerCache.__init__
+
+    def watch(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        if LEGACY:
+            assert self.layers is self
+            assert self[0].record_past
+            assert self[0].recurrent_states[0] is self.get_recurrent_state(0)
+        else:
+            assert not hasattr(self, 'layers')
+        refs.append(weakref.ref(self))
+
+    monkeypatch.setattr(_LayerCache, '__init__', watch)
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        loss = model.model(torch.arange(1, 10).unsqueeze(0), use_cache=False).last_hidden_state.sum()
+        loss.backward()
+        # Keep the actual loss graph live as a training loop does. No
+        # gc.collect(), GPU allocator workaround or detached seam is needed.
+        assert refs and all(ref() is None for ref in refs)
+    finally:
+        if enabled:
+            gc.enable()
+
+
 def test_loop_logical_visits_and_checkpoint_replay(tmp_path):
     tiny_model(tmp_path, (('linear_attention',) * 3 + ('full_attention',)) * 6)
     model = apply_architecture(load(tmp_path), 'loop', loop_lora=True, block_attnres=True, s0=True,
@@ -227,7 +262,18 @@ def test_real_cpt_checkpoint_resume_transfer_and_evaluation(hybrid, tmp_path):
         with pytest.raises(ValueError, match='lastkv-chunk-size 4'):
             run('wrong', 2, *resume, size=size)
     resumed = run('resumed', 2, *resume)
+    # Recreate the exact preceding source identity. The old cache view has
+    # the same numerical behavior; its source hash must not block resumption.
+    from training.data_cache_compat import LASTKV_CACHE_LIFETIME
+    before = deepcopy(first)
+    before['signature']['source_sha256']['lastkv.py'] = LASTKV_CACHE_LIFETIME['lastkv.py'][0]
+    old_path = tmp_path / 'old-cache-lifetime.pt'
+    torch.save(before, old_path)
+    resumed_old = run('resumed-old-cache-lifetime', 2, '--resume', str(old_path))
     direct = run('direct', 2)
+    torch.testing.assert_close(resumed_old['full'], resumed['full'], atol=0, rtol=0)
+    assert resumed_old['optimizer']['param_groups'] == resumed['optimizer']['param_groups']
+    torch.testing.assert_close(resumed_old['optimizer']['state'], resumed['optimizer']['state'], atol=0, rtol=0)
     torch.testing.assert_close(resumed['full'], direct['full'], atol=0, rtol=0)
     assert resumed['optimizer']['param_groups'] == direct['optimizer']['param_groups']
     # CPU depthwise Conv1d can change its FP32 reduction order after a
@@ -306,7 +352,13 @@ def test_plan_budgets_live_prefixes_separately_from_ce_and_recurrent_state():
     # Decoding keeps one live GDN state per visit. Training keeps all seams.
     extra = peak(replace(chunked, conv_kernel=5)) - peak(chunked)
     channels = dense.delta_heads * (2 * dense.delta_key_dim + dense.delta_value_dim)
+    # At the head-dominated peak only forward histories are resident.
     assert extra == 4 * channels * 31 * 2
+    # A tiny head exposes decoder replay, where the pending history gradient
+    # can coexist with the saved history.
+    decoder = replace(chunked, vocab=32, head_elements=32 * chunked.hidden)
+    extra = peak(replace(decoder, conv_kernel=5)) - peak(decoder)
+    assert extra == 8 * channels * 31 * 2
 
 
 def test_plan_sizes_all_shapes_and_runs_the_requested_architecture(monkeypatch, tmp_path):

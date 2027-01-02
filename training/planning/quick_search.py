@@ -6,6 +6,7 @@ not the measured ranking or a claim of an exhaustive optimum.
 """
 from collections import Counter
 from copy import copy
+from dataclasses import replace
 from math import isfinite, log2, lcm
 from statistics import median
 
@@ -133,6 +134,7 @@ class QuickSearch:
         self.refined_axes = set()
         self.rescue_arms = set()
         self.safe_rescue_families = set()
+        self.offload_rescues = {}
         self.kernel_challenges = set()
         self.failures = FailureSearch(shortlist.requested_ce)
         self.had_pass = False
@@ -162,6 +164,46 @@ class QuickSearch:
 
     def observe_failure(self, p, row, *, override=None):
         self.failures.observe(p, row, override=override)
+        if not override and row['status'] in ('oom', 'insufficient_vram'):
+            self.offer_offload_rescue(p)
+
+    def offer_offload_rescue(self, failed):
+        """Promote one existing offload recipe before exhausting CE-only retries.
+
+        Optional activation menus normally belong to a successful-control
+        tournament. A real CUDA allocation failure is evidence that waiting
+        for that tournament can hide a legal, distinct memory path.
+        """
+        from .checkpoint_trials import available_host_bytes
+        family = batches.strategy(failed)
+        cap = getattr(self.args, 'activation_offload_mib', 0) << 20
+        if (self.had_pass or family in self.offload_rescues or offload_enabled(failed.activation_checkpointing)
+                or getattr(self.args, 'activation_offload', None) == 'off'
+                or getattr(self.args, 'compile_mode', 'off') not in ('auto', 'off')
+                or getattr(self.args, 'float8', 'off') not in (None, 'off')
+                or not cap or available_host_bytes() < 2*cap*failed.replicas):
+            return
+        variants = []
+        for p in self.shortlist.all:
+            if (p.probe_only or batches.strategy(p) != family or p.batches != failed.batches
+                    or _static_path(p) != _static_path(failed)):
+                continue
+            for mode, peaks in p.activation_options:
+                if not offload_enabled(mode) or any(m.required > g.free for g,m in zip(p.cards, peaks, strict=True)):
+                    continue
+                # This is a measured rescue, not an estimate-only discount.
+                # It uses the existing full-capacity/physical offload witness.
+                trial = replace(p, activation_checkpointing=mode, activation_options=(), peaks=peaks,
+                                probe_only=True, memory_probe=(('activation_offload', 'on'),))
+                if trial.spare > failed.spare and self.failures.reason(trial) is None:
+                    variants.append((trial, p))
+        if not variants:
+            return
+        trial, base = min(variants, key=lambda pair: (-pair[0].spare, self.order(pair[0])))
+        if id(base) in self.shortlist.estimates:
+            self.shortlist.estimates[id(trial)] = self.shortlist.estimates[id(base)]
+        self.offload_rescues[family] = trial
+        self.offer([trial])
 
     def allow_retry(self, p, *, override=None):
         if self.failures.allow(p, override=override):
@@ -514,7 +556,9 @@ class QuickSearch:
         for family,group in groups.items():
             history = attempted.get(family,())
             if family not in self.safe_rescue_families:
-                choices.append((batches.safe_candidate(group),True))
+                offload = self.offload_rescues.get(family)
+                rescue = offload if any(p is offload for p in group) else batches.safe_candidate(group)
+                choices.append((rescue,True))
                 continue
             exercised = set().union(*(self._rescue_axes(p) for p in history))
             different = [p for p in group if _rescue_arm(p) not in self.rescue_arms
@@ -633,6 +677,7 @@ class QuickSearch:
                     capacity_deferred=dict(self.capacity_deferred), initial_examples=self.initial_examples,
                     available_examples=len(self.full_sample[0]) if self.full_sample else None,
                     rival_trials=self.rivals, failure_rescue=self.failures.report(),
+                    offload_rescues=sum(id(p) in self.shortlist.attempted for p in self.offload_rescues.values()),
                     workload_expansion=({k: self.expansion[k] for k in
                                          ('status', 'initial_examples', 'expanded_examples')}
                                         if self.expansion is not None else None))

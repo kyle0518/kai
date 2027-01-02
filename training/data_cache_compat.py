@@ -1752,6 +1752,14 @@ def before_context_default(current, previous):
     return prior
 
 
+# Legacy LastKV cache adapter no longer owns a reference to itself. The
+# cache API, tensors, gradient computation and optimizer update are unchanged.
+LASTKV_CACHE_LIFETIME = {
+    'lastkv.py': ('8c002aa02e756de268deb07ca1cd5f3302b33ad1e717cd098ca6342e97bd3928',
+                  'b55d9490eeb3b9a0454dc8635b43ee64949dbb16ac117172f2175355555c33db'),
+}
+
+
 def pre_cpt_tokens_match(previous, current):
     """Match resume signatures without accepting a missing execution pin."""
     if not isinstance(current, dict) or not _plan_storage_pin_matches(current):
@@ -1765,6 +1773,10 @@ def _pre_cpt_tokens_match(previous, current):
     if not isinstance(previous, dict):
         return False
     sources, old = current.get('source_sha256', {}), previous.get('source_sha256', {})
+    if (sources.get('lastkv.py') == LASTKV_CACHE_LIFETIME['lastkv.py'][1]
+            and old.get('lastkv.py') != LASTKV_CACHE_LIFETIME['lastkv.py'][1]):
+        prior = _before_source_change(current, LASTKV_CACHE_LIFETIME, anchor='lastkv.py')
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
     if any(sources.get(name) == pair[1] and old.get(name) != pair[1]
            for name, pair in CONTEXT_DEFAULT.items()):
         prior = before_context_default(current, previous)

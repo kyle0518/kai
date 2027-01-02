@@ -105,12 +105,16 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                     continue
                 if pipelined and (token_batching or mtp_depth or shape.ple_layers or shape.esc or shape.block_attnres):
                     continue
+                replicas = len(cards) if mode in ('ddp', 'fsdp2') else 1
+                units = budget.get('global_units')
+                local_accumulation = max(1, units // replicas) if units is not None else (accumulation or 1)
                 options = dict(batch_size=layout_batch_size, max_length=layout_max_length, mixed_precision=mixed,
                                mp_pipeline=pipelined, mtp_depth=mtp_depth, linear_ce=budget.get('linear_ce'),
                                tiled_fused=measure and goal == 'throughput' and stage == 'cpt',
                                pipeline_window=(2 if shape.lastkv_chunk_size else
                                                 min(len(cards), accumulation or len(cards))),
-                               activation_offload_mib=activation_offload_mib if measure else 0, **envelope)
+                               activation_offload_mib=activation_offload_mib if measure else 0,
+                               gradient_accumulation=local_accumulation, **envelope)
                 packed = budget.get('packed_attention')
                 if packed and not shape.lastkv_chunk_size:
                     # A packed row cannot attend across document boundaries.

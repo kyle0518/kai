@@ -404,6 +404,17 @@ def print_report(result, *, details=False, default_data=False):
                       'compatible model with --model and omit --loop, then re-run plan.')
         else:
             print(result['reason'])
+    if attempts := result.get('optimizer_attempts'):
+        labels = []
+        for attempt in attempts:
+            optimizer = plan_choices.OPTIMIZER_LABELS[attempt['optimizer']]
+            status = 'passed' if attempt['recommendation'] else 'not verified'
+            if not attempt['recommendation'] and any(r['status'] in ('oom', 'insufficient_vram')
+                                                     for r in attempt['runs']):
+                status = 'memory failed'
+            labels.append(f"{optimizer}: {status} ({attempt['workers_launched']} workers)")
+        print('Auto optimizer rescue | ' + ' | '.join(labels) +
+              f" | total {result['optimizer_search_elapsed_seconds']:.1f}s; context unchanged")
     if (storage := result.get('checkpoint_storage')) and storage['status'] == 'ok':
         from ..checkpoint_storage import describe
         print(describe(storage))
