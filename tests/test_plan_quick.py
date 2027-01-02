@@ -35,7 +35,8 @@ def test_default_quick_t4_real_meta_model_and_large_capacity(tmp_path,monkeypatc
     assert len(calls)<=old_workers+1 and b['sample']['examples'] in (4,8) and b['sample_limited']
     assert calls[0][1]['workload']['examples']==4 and calls[1][1]['workload']['examples']==4
     assert b['workers_by_phase'].get('selected full update',0)<=1
-    assert len([p for _,p in calls if p['workload']['examples']>8])<=1
+    assert len([p for _,p in calls if p['workload']['examples']>8 and p['workload']['kind']!='capacity-envelope'])<=1
+    assert sum(p['workload']['kind']=='capacity-envelope' for _,p in calls)<=1
     assert max(p['batch_size'] for _,p in calls)<=4
     assert b['recheck']=='selected_recipe_verified'
     assert doc['parameters']==(813585767 if kai else 752393024)
@@ -217,9 +218,13 @@ def test_quick_real_report_pattern_avoids_capacity_timeouts_and_rechecks_only_sa
     assert b['workers_by_phase'].get('runtime tuning',0)<=1
     assert calls[0][1]['workload']['examples']==4 and calls[1][1]['workload']['examples']==4
     assert all(p['batch_size']<=4 for _,p in calls)
-    assert len([p for _,p in calls if p['workload']['examples']>8])<=1
+    assert len([p for _,p in calls if p['workload']['examples']>8 and p['workload']['kind']!='capacity-envelope'])<=1
+    assert sum(p['workload']['kind']=='capacity-envelope' for _,p in calls)<=1
     assert b['workers_by_phase'].get('selected full update',0)==1
-    assert b['elapsed_seconds']<800  # deterministic scheduling simulation, not T4 wall-clock guarantee
+    # The regular selection budget remains small; a distinct final safety
+    # witness may force maximum MTP depth even on the same physical rows.
+    capacity_seconds=b.get('capacity_witness',{}).get('worker_seconds',0.)
+    assert b['elapsed_seconds']-capacity_seconds<800  # deterministic scheduling simulation, not T4 wall-clock guarantee
     assert not any(r['status']=='timeout' for r in b['runs'])
     # Forecast changes can reserve a refinement rather than reject a
     # particular family by name. The actual invariant is that the slower

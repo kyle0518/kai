@@ -65,7 +65,8 @@ class LoopLoRATests(unittest.TestCase):
             self.assertEqual(list(seen.values()), [2] * 66)
             self.assertFalse(torch.equal(before, after))
             prefix = model(self.ids[:, :-1], use_cache=True)
-            last = model(self.ids[:, -1:], cache=prefix.cache, use_cache=True).logits
+            from kai_model.hf_compat import cache_kw, output_cache
+            last = model(self.ids[:, -1:], use_cache=True, **cache_kw(output_cache(prefix))).logits
             torch.testing.assert_close(last[:, -1], after[:, -1], atol=2e-5, rtol=1e-4)
 
     def test_closed_gate_then_open_gate_checkpoint_replay(self):
@@ -106,7 +107,8 @@ class LoopLoRATests(unittest.TestCase):
                     params[k].normal_(std=.1)
         model.zero_grad(set_to_none=True)
         replay = deepcopy(model)
-        replay.activation_checkpointing_enable(activation_checkpointing_kwargs={'use_reentrant': False})
+        from kai_model.hf_compat import enable_checkpointing
+        enable_checkpointing(replay)
         for m in (model, replay):
             m(self.ids, use_cache=False).logits.square().mean().backward()
         for name, p in replay.named_parameters():
@@ -153,7 +155,8 @@ class LoopLoRATests(unittest.TestCase):
         self.assertEqual(list(seen.values()), [2] * 16)
         self.assertFalse(torch.equal(changed, reference))
         prefix = model(self.ids[:, :-1], use_cache=True)
-        last = model(self.ids[:, -1:], cache=prefix.cache, use_cache=True).logits
+        from kai_model.hf_compat import cache_kw, output_cache
+        last = model(self.ids[:, -1:], use_cache=True, **cache_kw(output_cache(prefix))).logits
         torch.testing.assert_close(last[:, -1], changed[:, -1], atol=2e-5, rtol=1e-4)
 
     def test_v2_has_all_projections_but_shared_norms(self):
@@ -204,11 +207,16 @@ class LoopLoRATests(unittest.TestCase):
                 self.assertEqual(spec['shape'].checkpoint_groups, base['shape'].checkpoint_groups)
 
     def test_public_plan_emits_matching_loop_flags(self):
-        from .test_plan_training import card
+        from training import checkpoint_storage
+        from training.planning.hardware import GPU
 
+        # This is a synthetic 4B Plan fixture, not a disk-capacity test.
+        # Use the public GPU record without the Python 3.11-only test helper.
+        card = GPU(0, 'fixture', 80 << 30, 81 << 30, True)
         for rank in (None, 16):
             extra = ['--loop-lora-rank', str(rank)] if rank else []
-            with (patch.object(plan_training, 'detect', return_value=([card(0, 80)], 1, False, [])),
+            with (patch.object(plan_training, 'detect', return_value=([card], 1, False, [])),
+                  patch.object(checkpoint_storage.shutil, 'disk_usage', return_value=SimpleNamespace(free=256 << 30)),
                   redirect_stdout(io.StringIO())):
                 report = cli.main(['plan', 'cpt', '--model', 'Qwen/Qwen3.5-4B', '--loop', '--loop-lora',
                                    '--max-length', '128', '--no-benchmark', '--json', *extra])

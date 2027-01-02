@@ -59,6 +59,7 @@ def configure(model, args, hardware):
                      mixed_precision=hardware['mixed_precision'], mp_pipeline=True, pipeline_window=window,
                      activation_checkpointing=hardware.get('activation_checkpointing', 'full'),
                      tiled_fused=args.stage == 'cpt',
+                     gradient_accumulation=getattr(args, 'gradient_accumulation', 2),
                      linear_ce=getattr(model, '_kai_linear_ce', None))
     too_tight = [(i, p.required, part['free_bytes']) for i, (p, part) in enumerate(zip(peaks, cards, strict=True))
                  if p.required > part['free_bytes']]

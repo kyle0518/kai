@@ -242,6 +242,13 @@ def print_search(benchmark, details):
             print(f"  Periodic checkpoint | measured save + updates | staging {checkpoint['selected_mib']} MiB")
         elif details:
             print('  Periodic checkpoint | ' + checkpoint.get('reason', 'not tested'))
+    if proof := benchmark.get('capacity_witness'):
+        if proof['status'] == 'passed':
+            print('  Capacity witness | ' + proof['scope'])
+        elif proof['status'] == 'unverified':
+            print('  Provisional capacity | ' + proof['reason'])
+        else:
+            print('  Capacity witness failed | ' + proof.get('error', proof['status']))
     if benchmark.get('winner_unrechecked'):
         print('  Provisional | the selected recipe did not complete a fresh recheck')
 

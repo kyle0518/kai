@@ -21,6 +21,8 @@ def fp32_newton_schulz(gradient, coefficients, steps, eps):
             gram = x @ x.T
             update = torch.addmm(gram, gram, gram, beta=b, alpha=c)
             x = torch.addmm(x, update, x, beta=a)
+            # The next Newton-Schulz round needs neither previous Gram.
+            del gram, update
     return x.T if transposed else x
 
 
@@ -44,6 +46,8 @@ class FP32Muon(torch.optim.Muon):
                 update = fp32_newton_schulz(direction, group['ns_coefficients'], group['ns_steps'], group['eps'])
                 param.mul_(1 - lr * group['weight_decay'])
                 param.add_(update, alpha=-_adjust_lr(lr, group['adjust_lr_fn'], param.shape))
+                # Do not overlap a finished matrix with the next update.
+                del direction, update
         return loss
 
 

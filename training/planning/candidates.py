@@ -83,7 +83,8 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                 # Sharded master parameters, gradients and AdamW moments stay
                 # on CPU. Keep one largest FP32 shard transfer allowance on
                 # GPU in addition to estimate()'s gathered weights/grad buffers.
-                state = (4 * max(shape.shared_elements, max(shape.layer_elements)), 0)
+                root, layers = shape.fsdp_ownership
+                state = (4 * max(root, max(layers)), 0)
             states = (state,) * len(cards)
         elif mode == 'split':
             states = profile['split']
@@ -141,8 +142,10 @@ def layouts(cards, budget, *, goal, optimizer, batch_size, max_length, nccl,
                 sharding = (fsdp_policy or 'full') if mode == 'fsdp2' else 'full'
                 from ..fsdp2 import workspace_bytes
                 depth = (fsdp_prefetch_depth or 0) if mode == 'fsdp2' else 0
-                prefetch_slot = (workspace_bytes(shape, 1, mixed) if mode == 'fsdp2' and not cpu_offload and
-                                 not shape.dual_cores and not shape.lastkv_chunk_size else 0)
+                prefetch_slot = 0
+                if mode == 'fsdp2' and not cpu_offload and not shape.dual_cores and not shape.lastkv_chunk_size:
+                    from dataclasses import replace
+                    prefetch_slot = workspace_bytes(replace(shape, layer_elements=shape.fsdp_ownership[1]), 1, mixed)
 
                 def safe(estimates):
                     return all(p.required <= g.free for p, g in zip(estimates, cards, strict=True))

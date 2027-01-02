@@ -80,6 +80,7 @@ class DualLoopTests(unittest.TestCase):
     def test_nonzero_gate_cached_decode_matches_full_and_l15_uses_two_slots(self):
         import torch
         from kai_model.loop_cache import DualLoopCache
+        from kai_model.hf_compat import cache_kw, output_cache
 
         ids = torch.tensor([[3, 5, 13, 34, 25, 18, 42, 31], [0, 0, 9, 11, 24, 39, 31, 19]])
         mask = (ids != 0).long()
@@ -91,20 +92,20 @@ class DualLoopTests(unittest.TestCase):
                 m.model.loop_gates[1].gain.fill_(.33)
                 reference = m(ids, attention_mask=mask, position_ids=pos, use_cache=False).logits
                 prefill = m(ids[:, :5], attention_mask=mask[:, :5], position_ids=pos[:, :5], use_cache=True)
-                cache = prefill.cache
+                cache = output_cache(prefill)
                 self.assertIsInstance(cache, DualLoopCache)
                 self.assertEqual(len(cache.layers), 32)
                 self.assertEqual(cache.get_seq_length(), 5)
                 for i in range(5, ids.shape[1]):
                     out = m(ids[:, i:i+1], attention_mask=mask[:, :i+1], position_ids=pos[:, i:i+1],
-                            cache=cache, use_cache=True)
+                            use_cache=True, **cache_kw(cache))
                     torch.testing.assert_close(out.logits[:, -1], reference[:, i], rtol=1e-4, atol=2e-5)
                 self.assertIsNot(cache.layers[15], cache.layers[31])
                 self.assertIsNot(cache.layers[8], cache.layers[24])
                 self.assertEqual(cache.get_seq_length(15), 8)
                 self.assertEqual(cache.get_seq_length(31), 8)
                 with self.assertRaisesRegex(ValueError, 'request-local'):
-                    self.load().eval()(ids[:, -1:], cache=cache, use_cache=True)
+                    self.load().eval()(ids[:, -1:], use_cache=True, **cache_kw(cache))
                 from transformers import GenerationConfig
                 conf = GenerationConfig(do_sample=False, use_cache=True, max_new_tokens=3,
                                         eos_token_id=None, pad_token_id=0)
@@ -114,6 +115,7 @@ class DualLoopTests(unittest.TestCase):
     def test_custom_asymmetric_width_uses_cumulative_cache_slots(self):
         import torch
         from kai_model.architecture import apply_architecture
+        from kai_model.hf_compat import cache_kw, output_cache
 
         model = self.load('dense').eval()
         apply_architecture(model, 'loop', loop_layers=12)
@@ -128,13 +130,13 @@ class DualLoopTests(unittest.TestCase):
             backbone.loop_gates[1].gain.fill_(.15)
             reference = model(ids, use_cache=False).logits
             prefill = model(ids[:, :4], use_cache=True)
-            cache = prefill.cache
+            cache = output_cache(prefill)
             self.assertEqual(len(cache.layers), 36)
             # B's second visit starts at D + len(A) = 28, not D + len(B) = 32.
             self.assertIsNot(cache.layers[28], cache.layers[8])
             self.assertIsNot(cache.layers[35], cache.layers[15])
             for i in range(4, ids.shape[1]):
-                out = model(ids[:, i:i+1], cache=cache, use_cache=True)
+                out = model(ids[:, i:i+1], use_cache=True, **cache_kw(cache))
                 torch.testing.assert_close(out.logits[:, -1], reference[:, i], rtol=2e-4, atol=3e-5)
         model.train()
         model(ids, use_cache=False).logits.square().mean().backward()

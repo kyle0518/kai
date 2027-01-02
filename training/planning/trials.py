@@ -286,10 +286,11 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                     view = None  # The next worker has its own, newer dashboard entry.
                     # Throughput ranking stays matched. Only the safety gate sees
                     # this intentionally worst-case full optimizer update.
-                    capacity_payload = dict(payload, workload=witness, microbatches=train_accumulation,
+                    witness_microbatches = max(map(len, witness['ranks']))
+                    capacity_payload = dict(payload, workload=witness, microbatches=witness_microbatches,
                                             startup_peak=True, samples=1, end_by=clock.worker_deadline(),
                                             measurement_timeout=(getattr(args, 'benchmark_timeout', None)
-                                                or plan_benchmark.TIMEOUT * max(1., train_accumulation / plan_benchmark.MICROBATCHES)))
+                                                or plan_benchmark.TIMEOUT * max(1., witness_microbatches / plan_benchmark.MICROBATCHES)))
                     capacity_payload.pop('benchmark_cache', None)
                     if reuse_snapshot and capacity_payload.get('snapshot_path'):
                         capacity_payload['reuse_snapshot'] = True
@@ -377,7 +378,8 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
                                 sequences_per_batch=spec['sequences_per_batch'], padding_ratio=spec['padding_ratio'],
                                 global_batch_size=(None if spec['token_budget'] else
                                                    options.batch_size * train_accumulation * layout.replicas),
-                                required_bytes=[p.required for p in layout.peaks], **timing))
+                                required_bytes=[p.required for p in layout.peaks],
+                                _capacity_payload=payload, _capacity_visible=visible, **timing))
             # A calibration pilot or an unmatched workload cannot count as
             # the first comparable result. These are observed launch/elapsed
             # milestones, not a promise that the provisional leader wins.
@@ -548,6 +550,36 @@ def _compare(args, selected, candidates, budget, count, progress, snapshot_path)
             for key in ('finalists', 'full_update', 'recheck_order', 'recheck', 'compilation',
                         'checkpoint_trial', 'winner_unrechecked'):
                 comparison.pop(key, None)
+    # A conventional estimate-fit recipe is not immune to a wrong peak
+    # allowance. Check only the final winner, and at most one already timed
+    # backup after a real full-shape failure. Do not pool capacity timing.
+    for attempt in range(2):
+        if winner is None or selected_run is None:
+            break
+        proof = capacity.final_witness(args, winner, selected_run, prepared, budget, clock, progress,
+                                       snapshot_path=snapshot_path, reuse_snapshot=reuse_snapshot)
+        selected_run['capacity_witness'] = comparison['capacity_witness'] = proof
+        comparison['capacity_verified'] = proof['status'] == 'passed'
+        if proof['status'] in ('passed', 'unverified'):
+            break
+        selected_run.update(status=proof['status'], error=proof.get('error', proof['status']))
+        comparison.setdefault('capacity_failures', []).append(proof)
+        if attempt:
+            for row in reports:
+                if row['status'] == 'passed':
+                    row['screening_only'] = True
+        winner, decision = plan_search.select_trial(profiles, reports, quick=bool(quick))
+        selected_run = next((r for r in reports if r.get('selected')), None)
+        # Any compilation/checkpoint summary for the failed winner is stale.
+        comparison.pop('compilation', None)
+        comparison.pop('checkpoint_trial', None)
+        comparison.pop('full_update', None)
+        comparison['recheck'] = 'capacity_witness_recovery'
+        if selected_run is not None and not selected_run.get('quick_verified'):
+            comparison['winner_unrechecked'] = True
+    for row in reports:
+        row.pop('_capacity_payload', None)
+        row.pop('_capacity_visible', None)
     if selected_run:
         comparison['microbatches_per_step'] = selected_run['microbatches_per_step']
         measurement_timeout = max(r['measurement_timeout'] for r in reports)

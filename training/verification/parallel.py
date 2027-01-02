@@ -45,7 +45,8 @@ def _required(exp, model, native_bf16, arm):
             attention_max_length=max(n for _, n, _ in batch) if arm.packed else None,
             activation_checkpointing=arm.checkpointing,
             activation_offload_mib=exp.args.activation_offload_mib,
-            flash=arm.dense_attention.startswith('flash_attention_'))
+            flash=arm.dense_attention.startswith('flash_attention_'),
+            gradient_accumulation=max(map(len, spec['ranks'])))
         result = max(result, estimate(0, 0, len(shape.layer_types), state).required)
     return result
 

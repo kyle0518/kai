@@ -91,6 +91,34 @@ def test_lastkv_cache_lifetime_resume_pins_are_exact_on_both_profiles():
         assert not resume_signature_matches(saved, dict(actual, runtime_profile=profile(other)), 1)
 
 
+def test_combined_memory_lifetime_and_mp_preflight_resume_pins_are_exact():
+    from training.data_cache_compat import (
+        LASTKV_CACHE_LIFETIME, MEMORY_LIFETIME, MP_PIPELINE_PREFLIGHT_ACCUMULATION,
+    )
+
+    previous, current = sample()
+    changes = {**LASTKV_CACHE_LIFETIME, **MEMORY_LIFETIME, **MP_PIPELINE_PREFLIGHT_ACCUMULATION}
+    actual_sources = {name: pair[1] for name, pair in changes.items()}
+    older_sources = {name: pair[0] for name, pair in changes.items()}
+    root = Path(__file__).resolve().parents[1]
+    assert sha256((root / 'training' / 'mp_pipeline.py').read_bytes()).hexdigest() == actual_sources['mp_pipeline.py']
+    current['source_sha256'].update(actual_sources)
+    # Historical primary normalizes the profile-reviewed source files first,
+    # then bridges the independently pinned optimizer lifetime-only changes.
+    previous['source_sha256'].update({k: v for k, v in older_sources.items() if k not in bridge.REVIEWED})
+    assert resume_signature_matches(previous, current, 1)
+    for name in ('primary', 'legacy'):
+        actual = dict(current, runtime_profile=profile(name))
+        saved = dict(actual, source_sha256={**actual['source_sha256'], **older_sources})
+        assert resume_signature_matches(saved, actual, 1)
+        for key in changes:
+            bad = dict(saved, source_sha256={**saved['source_sha256'], key:'unknown'})
+            assert not resume_signature_matches(bad, actual, 1)
+        assert not resume_signature_matches(dict(saved, data={'train':'different'}), actual, 1)
+        other = 'legacy' if name == 'primary' else 'primary'
+        assert not resume_signature_matches(saved, dict(actual, runtime_profile=profile(other)), 1)
+
+
 def test_parent_profile_is_diagnostic_for_old_weights_only_lineage():
     previous,current=sample()
     previous['parent']={'stage':'cpt'}

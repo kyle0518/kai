@@ -303,9 +303,14 @@ def _report_decision(h, args, result, search, decision, cards, count, nccl, revi
                     if not run.get('screening_only')}) > 1:
                 result['batch_warning'] = ('Fixed per-rank accumulation gives different global batches. '
                                            'Use --global-batch-size for equal work per update.')
+            if comparison.get('capacity_verified') is False and layout is not None:
+                result['notes'].append('Provisional capacity: the selected recipe passed its representative trial, '
+                                       'but the complete legal training shape was not verified.')
             if layout is None:
                 result.pop('linear_ce', None)
-                result['reason'] = 'None of the tested layouts completed the synthetic training trial.'
+                result['reason'] = ('No candidate passed the final full-capacity witness.'
+                                    if comparison.get('capacity_failures') else
+                                    'None of the tested layouts completed the synthetic training trial.')
     if layout and layout.required_varlen_attention and not chosen.get('varlen'):
         args.varlen_attention = layout.required_varlen_attention
     from ..activations import split_policy

@@ -201,3 +201,22 @@ def test_oom_preserves_resident_and_startup_memory_without_more_collectives():
     error = RuntimeError('CUDA out of memory')
     error._kai_trial_memory = note
     assert note in plan_benchmark.exception_diagnostic(error, 'Measuring')['detail']
+
+
+def test_verify_fit_accounts_for_per_rank_accumulation(machine,monkeypatch):
+    from training import plan_memory
+    run,free,calls=machine
+    free[:]=[64.,64.]
+    original=plan_memory.stage_estimator
+    accumulations=[]
+    def stage(*a,**kw):
+        accumulations.append(kw['gradient_accumulation'])
+        return original(*a,**kw)
+    monkeypatch.setattr(plan_memory,'stage_estimator',stage)
+    report=run('--parallelism','single','--max-length','1024','--batch-size','1','--examples','2')
+    assert report['max_length']==1024 and accumulations and set(accumulations)=={2}
+    assert calls and all(p['microbatches']==2 for p in calls)
+    accumulations.clear()
+    run('--parallelism','ddp','--nproc','2','--max-length','1024','--batch-size','1','--examples','4')
+    assert accumulations and set(accumulations)=={2}
+    assert calls and all(p['microbatches']==2 for p in calls)

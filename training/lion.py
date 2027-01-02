@@ -57,4 +57,7 @@ class Lion(torch.optim.Optimizer):
                         weight.mul_(1 - lr * decay)
                     weight.add_(direction, alpha=-lr)
                     momentum.mul_(beta2).add_(gradient, alpha=1 - beta2)
+                    # Bound live scratch to one chunk, including allocation
+                    # of the following chunk's direction.
+                    del direction
         return loss

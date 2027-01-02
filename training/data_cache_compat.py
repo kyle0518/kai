@@ -1760,6 +1760,27 @@ LASTKV_CACHE_LIFETIME = {
 }
 
 
+# Source-only lifetime changes: no arithmetic, weight, or optimizer state changes.
+MEMORY_LIFETIME = {
+    'loop_cache.py': ('65b7cdca13d77e049599e7ba8a85d46aea137e1ae262fbee083675d375968a71',
+                       'd853d8f0aba3e22d8df7f6bec038de4f55563dc67d8a9fa774d05284e46dab6c'),
+    'muon_precision.py': ('dddbb41102ab4b9ec82ff528e031b9b9c9a9ed083b4e34257aece9c2b3cf89b9',
+                       '84ea4f2b694fd3e4fe69d0b081ba67e6507926785b5e6ba8636c85a49ab1e172'),
+    'fsdp_optimizers.py': ('bb3e9e5174ee1b9cfeb9b12ca0cbfed3824e8fe88d8807588285dd807ef21d4e',
+                       'bfeeedeb75b60049140ee5269a967a3bceda23e02db95d0700fc6bb022638b6f'),
+    'lion.py': ('9b157f7a5f18d1446dd2a7e25fc540099a2570bf3e72dc831c39c1652727d61b',
+                       'd0cf9192893fcacd2bc65658d3881cb09510fe5d5fc7fcbda88a5954fe85386e'),
+}
+
+
+# MP pipeline's preflight now estimates the actual configured accumulation.
+# Neither the pipeline backward nor any optimizer update has changed.
+MP_PIPELINE_PREFLIGHT_ACCUMULATION = {
+    'mp_pipeline.py': ('eaa7671f50a43efaea63fa5b69d5524ae15c913216d51fdd564b112faeec4239',
+                       'e1070eac7d6cd319a7212c035159fc5a8129ed053953515be3f0f06297c9ab23'),
+}
+
+
 def pre_cpt_tokens_match(previous, current):
     """Match resume signatures without accepting a missing execution pin."""
     if not isinstance(current, dict) or not _plan_storage_pin_matches(current):
@@ -1773,6 +1794,14 @@ def _pre_cpt_tokens_match(previous, current):
     if not isinstance(previous, dict):
         return False
     sources, old = current.get('source_sha256', {}), previous.get('source_sha256', {})
+    if (sources.get('mp_pipeline.py') == MP_PIPELINE_PREFLIGHT_ACCUMULATION['mp_pipeline.py'][1]
+            and old.get('mp_pipeline.py') != MP_PIPELINE_PREFLIGHT_ACCUMULATION['mp_pipeline.py'][1]):
+        prior = _before_source_change(current, MP_PIPELINE_PREFLIGHT_ACCUMULATION, anchor='mp_pipeline.py')
+        return prior is not None and (resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior))
+    for name, (before, after) in MEMORY_LIFETIME.items():
+        if sources.get(name) == after and old.get(name) != after:
+            prior = dict(current, source_sha256={**sources, name: before})
+            return resume_matches(previous, prior) or pre_cpt_tokens_match(previous, prior)
     if (sources.get('lastkv.py') == LASTKV_CACHE_LIFETIME['lastkv.py'][1]
             and old.get('lastkv.py') != LASTKV_CACHE_LIFETIME['lastkv.py'][1]):
         prior = _before_source_change(current, LASTKV_CACHE_LIFETIME, anchor='lastkv.py')

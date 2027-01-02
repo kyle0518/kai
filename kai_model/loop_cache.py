@@ -75,8 +75,13 @@ class CacheOffset:
     def __init__(self, cache, offset):
         self.cache = cache
         self.offset = offset
-        if LEGACY:
-            self.layers = self
+
+    if LEGACY:
+        @property
+        def layers(self):
+            # Do not keep a self-reference: each completed decode request
+            # should release its KV/recurrent cache without waiting for GC.
+            return self
 
     def __getitem__(self, index):
         return self.cache.layers[self.offset + index]

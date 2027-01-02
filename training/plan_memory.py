@@ -46,12 +46,22 @@ class Shape:
     delta_key_heads: int = 0
     tied_head: bool = False
     mtp_elements: int = 0
+    # Serial MP colocates Loop gates and PLE readers with their decoder layer.
+    # FSDP wraps physical layers only; auxiliary modules belong to its root.
+    fsdp_root_elements: int | None = None
+    fsdp_layer_elements: tuple = ()
+
+    @property
+    def fsdp_ownership(self):
+        return (self.shared_elements if self.fsdp_root_elements is None else self.fsdp_root_elements,
+                self.fsdp_layer_elements or self.layer_elements)
 
     @classmethod
     def from_model(cls, model, config):
         decoder = model.model
         layers = tuple(tuple(layer.parameters()) for layer in decoder.layers)
-        elements = tuple(sum(p.numel() for p in params) for params in layers)
+        elements = physical = tuple(sum(p.numel() for p in params) for params in layers)
+        fsdp_root = sum(p.numel() for p in model.parameters()) - sum(physical)
         groups = tuple((i,) for i in range(len(layers)))
         dual = tuple(getattr(decoder, 'cores', ()))
         if dual:
@@ -90,7 +100,8 @@ class Shape:
                    getattr(config, 'num_key_value_heads', 0), getattr(config, 'linear_conv_kernel_dim', 4),
                    getattr(config, 'linear_num_key_heads', 0),
                    model.lm_head.weight is decoder.embed_tokens.weight,
-                   sum(p.numel() for p in model.mtp.parameters()) if getattr(model, 'mtp', None) is not None else 0)
+                   sum(p.numel() for p in model.mtp.parameters()) if getattr(model, 'mtp', None) is not None else 0,
+                   fsdp_root, physical)
 
 
 def fsdp_state(shapes, count, optimizer='adamw', *, muon_masks=None, optimizer_methods=None,
@@ -450,7 +461,8 @@ def stage_estimator(shape, *, mode, batch_size, max_length, mixed_precision, mp_
             # Root contains the tied embedding/head and shared parameters. A decoder
             # unit can be gathered/prefetched while root owns its full weights.
             # Include gather/grad buffers beyond the persistent local shards.
-            backward += (precision + 4) * shape.shared_elements + 2 * precision * max(shape.layer_elements)
+            root, layers = shape.fsdp_ownership
+            backward += (precision + 4) * root + 2 * precision * max(layers)
             comms = GIB // 2
         peak = max(static + largest_update, backward)
         # Keep room for CUDA context, libraries, allocation granularity and

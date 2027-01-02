@@ -1,6 +1,7 @@
 """Choose one layout for all fixed-shape ablations using Plan's VRAM model."""
 from copy import copy
-from dataclasses import dataclass
+from math import ceil
+from dataclasses import dataclass, replace
 
 from .. import kernels, mp_layout, plan_memory, precision
 from .recipe import DEFAULT_CHECKS, MP, recipes
@@ -83,14 +84,11 @@ def _estimate(args, model, mode, devices, free, native, length):
     kind = 'split' if split else mode
     shape = model['shape']
     def estimate_shapes(arm):
-        if not (arm.get('packed') or arm.get('grouped') or arm.get('bucket')):
-            return {(opts.batch_size, length, None, None)}
         from .workload import batch_shapes, configure_combo_workload, fixed_workload, shapes, spec_for
 
         budget = opts.token_budget or length * 5 // 4
-        # Real preparation happens after choosing placement. With prepared
-        # data conservatively bound the physical positions and recurrent rows;
-        # with synthetic lengths estimate the actual rectangles.
+        # Resolve the same default workload before estimating physical shape
+        # and per-rank accumulation, even for ordinary fixed-size batches.
         world = len(devices) if mode in ('ddp', 'fsdp2') else 1
         shape_options = copy(opts)
         from .selection import workload_groups
@@ -98,14 +96,21 @@ def _estimate(args, model, mode, devices, free, native, length):
         varied = getattr(opts, 'sweep', False) and ('packing' in selected or getattr(opts, 'synthetic_shapes', None) == 'mixed')
         configure_combo_workload(shape_options, world=world, layout=mode, varied=varied, selected=selected)
         samples = shape_options.examples
+        if not (arm.get('packed') or arm.get('grouped') or arm.get('bucket')):
+            return {(opts.batch_size, length, None, None, max(1, ceil(samples/(opts.batch_size*world))))}
+        # Prepared data are read after placement, so use the maximum number
+        # of bins (one complete example each). Synthetic bins are known exactly.
         if opts.data:
-            return {(1, max(length, budget + 1), min(samples, budget), length if arm.get('packed') else None)}
+            return {(1, max(length, budget + 1), min(samples, budget),
+                     length if arm.get('packed') else None, max(1, ceil(samples/world)))}
         rows = shapes(shape_options, None, fixed=fixed_workload(shape_options, combo=True, varied=varied))
         spec = spec_for(rows, world, arm.get('packed', False), budget, False,
                         grouped=arm.get('grouped', False), bucket=arm.get('bucket', False),
                         batch_size=opts.batch_size)
+        accumulation = max(map(len, spec['ranks']))
         return {(b, n + 1, len(batch) if arm.get('packed') else None,
-                 max(source_length for _, source_length, _ in batch) if arm.get('packed') else None)
+                 max(source_length for _, source_length, _ in batch) if arm.get('packed') else None,
+                 accumulation)
                 for rank, sizes in zip(spec['ranks'], batch_shapes(spec), strict=True)
                 for batch, (b, n) in zip(rank, sizes, strict=True)}
 
@@ -117,8 +122,9 @@ def _estimate(args, model, mode, devices, free, native, length):
                 attention_max_length=attention_length,
                 activation_checkpointing=arm['checkpointing'], activation_offload_mib=opts.activation_offload_mib,
                 mp_pipeline=arm['pipeline'], pipeline_window=2 if shape.lastkv_chunk_size else len(devices),
-                flash=bool(narrowed and arm.get('dense_attention', '').startswith('flash_attention_')))
-            for batch, seq_length, rows, attention_length in estimate_shapes(arm)]
+                flash=bool(narrowed and arm.get('dense_attention', '').startswith('flash_attention_')),
+                gradient_accumulation=accumulation)
+            for batch, seq_length, rows, attention_length, accumulation in estimate_shapes(arm)]
         return lambda *a: max((stage(*a) for stage in functions), key=lambda peak: peak.required)
 
     estimators = {name: estimator(arm) for name, arm in arms.items()}
@@ -155,7 +161,7 @@ def _estimate(args, model, mode, devices, free, native, length):
             arm = arms[name]
             if depth := arm['fsdp_depth']:
                 from ..fsdp2 import workspace_bytes
-                peaks = plan_memory.add_workspace(peaks, workspace_bytes(shape, depth, mixed))
+                peaks = plan_memory.add_workspace(peaks, workspace_bytes(replace(shape, layer_elements=shape.fsdp_ownership[1]), depth, mixed))
             peaks = plan_memory.fsdp_peaks(peaks, arm['fsdp_policy'], model['parameters'], mixed)
         memory[name] = [p.required for p in peaks]
     return Fit(mode, devices, length, cuts, memory, free, len(arms)-1 if narrowed else None)

@@ -67,6 +67,7 @@ def promote(p, payload, measured, args):
         measured = dict(measured)
         merge_memory(measured, row)
     row.update(measured, timed_steps=len(measured['step_seconds']), screening_only=False)
+    row['_capacity_payload'] = payload
     row.pop('amortized_tokens_per_second', None)
     p.tokens = training_tokens(args, row, payload)
     p.report['estimated_training_tokens'] = p.tokens

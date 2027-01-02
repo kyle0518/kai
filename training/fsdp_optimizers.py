@@ -104,6 +104,8 @@ class ShardedAdafactor(torch.optim.Adafactor):
                 update_sq = sum_ranks(update.norm().square(), param)
                 clip = max(1., sqrt(update_sq.item() / param.numel()) / group['d'])
                 weight.add_(update, alpha=-scale / clip)
+                # variance and update alias a full local scratch matrix.
+                del variance, update
         return loss
 
 
@@ -144,4 +146,7 @@ class ShardedMuon(torch.optim.Muon):
                 if group['weight_decay']:
                     weight.mul_(1 - lr * group['weight_decay'])
                 weight.add_(update, alpha=-_adjust_lr(lr, group['adjust_lr_fn'], param.shape))
+                # A narrow update still owns the whole gathered result.
+                # Release all completed scratch before gathering another matrix.
+                del direction, full, result, update
         return loss

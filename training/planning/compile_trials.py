@@ -454,6 +454,7 @@ class Finalist:
             measured = dict(measured)
             merge_memory(measured, original)
         original.update(measured, timed_steps=len(measured['step_seconds']))
+        original['_capacity_payload'] = self.payload
         if self.layout.mode != 'fsdp2':
             original.pop('fsdp_policy', None)
         self.report['selected'] = original['compile_mode']
