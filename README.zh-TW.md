@@ -55,46 +55,85 @@ git clone https://github.com/kyle0518/kai.git
 cd kai
 ```
 
+#### 共通環境選擇（A、B、C 均適用）
+
+三種安裝路線都使用相同的環境選擇機制，與 causal-conv1d wheel 的取得方式無關。腳本會自動偵測現有 Python、PyTorch、NVIDIA 驅動與實際 CUDA 工具組，選擇相符的固定版本配置：
+
+| 配置 | CPython | PyTorch | Transformers | CUDA wheel |
+| --- | --- | --- | --- | --- |
+| `primary`（主要） | 3.11／3.12 | 2.12.0 | 5.27.1 | `cu126`、`cu130` |
+| `legacy`（相容） | 3.10 | 2.11.0 | 5.20.2 | `cu128` |
+
+以下任一 setup 指令都可以選擇環境模式：
+
+- **自動（預設）：** 優先沿用相容的現有 `.venv`。尚未建立時，先嘗試沿用相容的預裝映像（含 PyTorch + JupyterLab），若無法沿用映像才建立獨立的主要 Python 3.12 環境。已存在但不相容的 `.venv` 不會被默默替換。
+- **強制沿用映像（`--reuse-image`）：** 要求沿用相容的映像式 `.venv`，或從相容的預裝映像建立專案環境（overlay）。保留映像原有的 PyTorch 與原生函式庫，只在專案環境補足缺少或版本不符的訓練套件。無法沿用時直接停止，不會改為下載另一個 PyTorch；仍可能下載其他依賴套件或編譯原始碼。
+- **獨立安裝（`--no-reuse-image`）：** 不使用映像的套件。若已有映像式 `.venv`，請先將它移走再切換。可搭配 `--profile primary` 或 `--profile legacy` 指定配置；沒有現有環境且未指定配置或 CUDA wheel 時，預設使用主要配置。
+- **選用指定參數：** `--profile primary`／`--profile legacy` 和 `--cuda-backend cu126`／`cu128`／`cu130` 都適用於三種路線。指定 CUDA wheel 時會選擇對應配置，必須與明確指定的配置相符；配置衝突或驅動不支援時會停止。主要配置需要支援至少 CUDA 12.6 的驅動，相容配置則需要至少 CUDA 12.8。
+
+如果預裝映像已有 Python 3.10 與 PyTorch 2.11.0+cu128，強制沿用映像會自動選擇 `legacy`，不必重新下載主要配置的 Torch。請從映像原本的 Python 環境執行；若 shell 和 Jupyter 使用不同的 Python，可在 Notebook 中查看 `sys.executable`，建立 overlay 時以 `--image-python` 指定該直譯器的絕對路徑。
+
+**切換舊的 `.venv`：** 先停止使用該專案環境的工作，若目前已啟用該環境也請先退出。即使 PyTorch 版本相符，強制沿用映像仍會拒絕既有的獨立 `.venv`，也不會替換不相容或損壞的映像式環境。請保留舊環境，不必刪除：
+
+```bash
+mv -T -n -- .venv .venv-old
+```
+
+如果 `.venv-old` 已存在，請另選尚未使用的備份名稱；這個指令不會覆蓋它，也不會把 `.venv` 移入其中。回到映像原本的 Python 後，再執行所選路線的 `--reuse-image` 指令。C 路線兩次 setup 之間不要改名或移走新環境。
+
+配置選擇與相容配置的 packed kernel 限制詳見 [Linux GPU 訓練環境](docs/guides/environment.zh-TW.md)。
+
 **安裝三選一：**有 causal-conv1d wheel 就走 A；想直接安裝走 B；想先自行編譯 wheel 則走 C。
 
 #### A. 用預編譯 wheel 安裝
+
+自動選擇環境：
 
 ```bash
 bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
-KAI 匯出的 wheel 就算被改名、放在唯讀目錄也能用；安裝程式會從檔內確認相容性，再用暫存檔安裝。有對應的 `.whl.json` 時放在 wheel 旁邊，以便驗證校驗碼及 CUDA 架構紀錄。安裝會在每張可見目標 GPU 實際執行卷積檢查；Torch／CUDA ABI 相符不表示任何 GPU 都可使用。
+強制沿用映像：
+
+```bash
+bash training/setup-uv.sh --reuse-image --causal-wheel wheelhouse/causal_conv1d-*.whl
+```
+
+以上（以及 C）萬用字元必須恰好符合一個 wheel，否則請指定確切檔名。wheel 必須符合目標平台、Python ABI、PyTorch build、CUDA build 與 C++ ABI。主要配置的 wheel 即使同樣使用 CUDA，也不能直接套用在相容配置。KAI 匯出的 wheel 就算被改名、放在唯讀目錄也能用；安裝程式會從檔內確認相容性，再用暫存檔安裝。有對應的 `.whl.json` 時放在 wheel 旁邊，以便驗證校驗碼及 CUDA 架構紀錄。安裝會在每張可見目標 GPU 實際執行卷積檢查；ABI 相符不表示任何 GPU 都可使用。
 
 #### B. 沒有 wheel，直接安裝
+
+自動選擇環境：
 
 ```bash
 bash training/setup-uv.sh
 ```
 
-腳本會自動偵測現有 Python、PyTorch、NVIDIA 驅動與實際 CUDA 工具組，選擇相符的固定版本配置：
+強制沿用映像：
 
-| 配置 | CPython | PyTorch | Transformers | CUDA wheel |
-| --- | --- | --- | --- | --- |
-| 主要（Primary） | 3.11／3.12 | 2.12.0 | 5.27.1 | cu126、cu130 |
-| 相容（Legacy） | 3.10 | 2.11.0 | 5.20.2 | cu128 |
+```bash
+bash training/setup-uv.sh --reuse-image
+```
 
-預裝映像相容時，KAI 會在專案 `.venv` 建立 overlay，保留原有 PyTorch 和 native libraries，只補缺少或版本不符的訓練套件。無法沿用映像時，自動模式會建立獨立的主要 Python 3.12 環境。使用 `--profile primary` 或 `--profile legacy` 指定固定配置；`--cuda-backend cu126`、`cu128` 或 `cu130` 指定對應的 CUDA wheel，必須和明確指定的配置相符。
-
-**已有 Python 3.10 和 PyTorch 2.11.0+cu128？** 用 `bash training/setup-uv.sh --reuse-image` 避免重新下載大量 Torch 套件（若只想備妥訓練套件，加上 `--skip-kernels`）。自動模式通常優先沿用已有的相容 `.venv`；若先前安裝的是另一套配置或安裝不完整，請先退出該環境、移走舊目錄（例如目的地尚不存在時執行 `mv .venv .venv-old`），再從映像原生 Python 的環境執行 `--reuse-image`。
-
-腳本也會安裝固定版 Liger Kernel 並偵測相容的外部 FlashAttention 後端。如果找不到相容的 causal-conv1d wheel，會用本機 `nvcc` 編譯原始碼，可能要等較久。配置選擇細節見 [Linux GPU 訓練環境](docs/guides/environment.zh-TW.md)。
-
-若某項 CUDA 必裝套件失敗，安裝器仍會嘗試不依賴該項目的其他套件，最後逐項顯示 READY、FAILED 或 SKIPPED。causal-conv1d 編譯失敗也不會阻擋 FLA 與 Liger 安裝。成功的套件會保留；所有必裝套件通過各自檢查前，setup 仍會以非零狀態結束。
+腳本會安裝 CUDA 必裝套件（含固定版 Liger Kernel）並偵測相容的外部 FlashAttention 後端。如果找不到相容的 causal-conv1d wheel，會用本機 `nvcc` 編譯原始碼，可能要等較久。強制沿用映像不代表可以略過編譯工具；如果映像缺乏適用的編譯器，可以改走 A 路線，使用相符的預編譯 wheel。
 
 #### C. 先自行編譯 wheel，再安裝 CUDA 核心
 
-先建立相同的固定版本 CUDA PyTorch 環境，**不安裝或編譯 GPU 核心**：
+先備妥所選的固定版本 CUDA 環境，**不安裝或編譯 GPU 核心**。
+
+自動選擇環境：
 
 ```bash
 bash training/setup-uv.sh --skip-kernels
 ```
 
-從原始碼編譯需要真正安裝含相容 `nvcc` 的 CUDA 工具組和 C++ 編譯器。`nvidia-smi` 顯示的 CUDA 版本是驅動支援版本，不代表本機已安裝該版本的編譯工具。編譯前確認實際環境：
+強制沿用映像：
+
+```bash
+bash training/setup-uv.sh --reuse-image --skip-kernels
+```
+
+從原始碼編譯需要真正安裝含相容 `nvcc` 的 CUDA 工具組和 C++ 編譯器。`nvidia-smi` 顯示的 CUDA 版本是驅動支援版本，不代表本機已安裝該版本的編譯工具。編譯前確認剛備妥的環境：
 
 ```bash
 nvidia-smi
@@ -102,35 +141,77 @@ command -v nvcc && nvcc --version
 .venv/bin/python -c 'import torch; from torch.utils.cpp_extension import CUDA_HOME; print("PyTorch CUDA:", torch.version.cuda); print("CUDA_HOME:", CUDA_HOME)'
 ```
 
-若 PyTorch 是 CUDA 13.0 版，需要 CUDA 13 工具組；必要時將 `CUDA_HOME` 指向實際安裝的工具組目錄。若沒有編譯工具，可以改用相容的預編譯 wheel。
+請使用與該環境 PyTorch CUDA build 相符的工具組（`cu126`：CUDA 12.6、`cu128`：CUDA 12.8、`cu130`：CUDA 13.0；同一主要版本中相容的較新次版本也可能可用）。必要時將 `CUDA_HOME` 指向實際安裝的工具組目錄。自動安裝會依相容的編譯工具組選擇 CUDA wheel；若要保留特定相容映像的 CUDA build，可指定對應的 `--cuda-backend`，但仍須在編譯前確認工具組相容。僅有 CUDA runtime 的映像可能通過 PyTorch 檢查，但不能編譯 CUDA 擴充套件；若沒有編譯工具，可以改用相容的預編譯 wheel。
 
-若 PyTorch 使用 CUDA 13.0，但機器沒有 `nvcc`，Ubuntu 22.04 x86_64 可從 NVIDIA 官方套件庫安裝 Toolkit（已有 NVIDIA 套件庫可略過前兩行）：
+**Ubuntu 22.04 x86_64 找不到 `nvcc`？** 請從 NVIDIA 官方套件庫安裝指定版本且只含 Toolkit 的套件，不要直接安裝發行版未指定版本的 `nvidia-cuda-toolkit`（可能裝到不相符的 CUDA 版本）。先設定 NVIDIA 套件庫一次（若已設定，可略過前兩行）：
 
 ```bash
 wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
 sudo dpkg -i cuda-keyring_1.1-1_all.deb
 sudo apt-get update
+```
+
+依剛備妥環境的 `torch.version.cuda` 選擇下列**其中一組**，不要依驅動回報的 CUDA 版本安裝。管理平台或預裝映像中，請先查看被鎖定（hold）的套件，並模擬安裝所選版本（以 CUDA 12.8 為例，其他版本請替換成對應套件）：
+
+```bash
+apt-mark showhold
+apt-get -s install cuda-toolkit-12-8 build-essential
+```
+
+下列完整 Toolkit 安裝流程只適用於沒有套件衝突的環境。平台可能將 cuBLAS、cuDNN 或 NCCL 等 runtime 函式庫鎖定在較舊的修補版本。若模擬安裝回報依賴衝突，或準備更換平台保護的 runtime 套件，請停止；不要解除 hold、強制升級或向下更換平台函式庫。請管理員提供與現有 runtime 相容的 compiler／development 套件，或改用相符的預編譯 wheel（A 路線）。
+
+**CUDA 12.8（相容配置 PyTorch 2.11.0+cu128）**
+
+```bash
+sudo apt-get install cuda-toolkit-12-8 build-essential
+export CUDA_HOME=/usr/local/cuda-12.8
+export PATH="$CUDA_HOME/bin:$PATH"
+nvcc -V
+```
+
+**CUDA 12.6（主要配置 PyTorch 2.12.0+cu126）**
+
+```bash
+sudo apt-get install cuda-toolkit-12-6 build-essential
+export CUDA_HOME=/usr/local/cuda-12.6
+export PATH="$CUDA_HOME/bin:$PATH"
+nvcc -V
+```
+
+**CUDA 13.0（主要配置 PyTorch 2.12.0+cu130）**
+
+```bash
 sudo apt-get install cuda-toolkit-13-0 build-essential
 export CUDA_HOME=/usr/local/cuda-13.0
 export PATH="$CUDA_HOME/bin:$PATH"
-nvcc --version
+nvcc -V
 ```
 
-這只安裝 Toolkit 和編譯工具，不更換 NVIDIA driver。如果主機或容器沒有管理權限，請使用相容的預編譯 wheel 或請管理員安裝；其他 Linux 發行版參考 [NVIDIA CUDA 13.0 安裝指南](https://docs.nvidia.com/cuda/archive/13.0.3/cuda-installation-guide-linux/index.html)。
+這些指定版本的 Toolkit 套件不包含 NVIDIA 驅動程式，也不會替換映像中的 PyTorch。此處不要安裝包含驅動程式的 `cuda` 套件。請在設定環境變數的同一個 shell 裡執行編譯（Notebook 中不同的 shell 指令不會互相繼承 `export` 的設定）。如無管理權限，請使用相容的預編譯 wheel 或請管理員安裝 Toolkit；其他 Linux 發行版請參考 NVIDIA 官方安裝指南：[CUDA 12.6](https://docs.nvidia.com/cuda/archive/12.6.3/cuda-installation-guide-linux/index.html)、[CUDA 12.8](https://docs.nvidia.com/cuda/archive/12.8.2/cuda-installation-guide-linux/index.html)、[CUDA 13.0](https://docs.nvidia.com/cuda/archive/13.0.3/cuda-installation-guide-linux/index.html)。
 
-用剛建立的 Python 執行編譯，不要使用系統或 Notebook 的 Python：
+用剛備妥的 Python 執行編譯，不要使用系統或 Notebook 的 Python：
 
 ```bash
 .venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse
 ```
 
-最後使用匯出的 wheel 完成安裝（下列萬用字元只適用於恰好有一個符合的 wheel，否則請指定確切檔名）：
+最後使用匯出的 wheel 完成安裝。保留前一步的同一個 `.venv` 與相同的環境模式。
+
+自動選擇環境：
 
 ```bash
 bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
-這一步沿用已建立的固定 PyTorch，安裝其餘 CUDA 套件，不會重新編譯 causal-conv1d。編譯會自動偵測可用 CPU、RAM 和容器配額，選擇合理的最高並行數；可用 wheel 編譯指令的 `--jobs N` 或 `MAX_JOBS=N` 覆寫。詳見 [CPU 編譯設定](docs/attention.zh-TW.md#cpu-compilation-and-workers)。將匯出的 `.whl` 與 `.whl.json` 一起存到持久儲存，需要時再複製到相符的訓練環境。
+強制沿用映像（前一步使用了 `--reuse-image --skip-kernels`）：
+
+```bash
+bash training/setup-uv.sh --reuse-image --causal-wheel wheelhouse/causal_conv1d-*.whl
+```
+
+若前一步手動指定了配置或 CUDA wheel，完成安裝時也請使用相同參數。這一步沿用已建立的固定 PyTorch，安裝其餘 CUDA 套件，不會重新編譯 causal-conv1d。編譯會自動偵測可用 CPU、RAM 和容器配額，選擇合理的最高並行數；可用 wheel 編譯指令的 `--jobs N` 或 `MAX_JOBS=N` 覆寫。詳見 [CPU 編譯設定](docs/attention.zh-TW.md#cpu-compilation-and-workers)。將匯出的 `.whl` 與 `.whl.json` 一起存到持久儲存，需要時再複製到 Python／PyTorch／CUDA／C++ ABI 相容且 wheel 涵蓋其 GPU 架構的訓練環境。
+
+**三種路線均適用：**若某項 CUDA 必裝套件失敗，安裝器仍會嘗試不依賴該項目的其他套件，最後逐項顯示 READY、FAILED 或 SKIPPED。causal-conv1d 編譯失敗也不會阻擋 FLA 與 Liger 安裝。成功的套件會保留；所有必裝套件通過各自檢查前，setup 仍會以非零狀態結束。
 
 #### 啟用環境
 
