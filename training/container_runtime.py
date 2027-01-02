@@ -23,9 +23,16 @@ def setup(argv):
     source = p.add_mutually_exclusive_group()
     source.add_argument('--wheelhouse', type=Path, help='install all dependencies from local wheels only')
     source.add_argument('--causal-wheel', type=Path, help='reuse a single prebuilt causal-conv1d wheel; keep the index for other packages')
-    p.add_argument('--flash-wheelhouse', type=Path, help='FlashAttention-only wheel cache/export directory')
+    flash = p.add_mutually_exclusive_group()
+    flash.add_argument('--flash-wheel', type=Path, help='install this exact KAI FA2/FA3 wheel and manifest; no fallback')
+    flash.add_argument('--flash-wheelhouse', type=Path, help='FlashAttention-only wheel cache/export directory')
     args = p.parse_args(argv)
     check_python(p)
+    if args.flash_wheel is not None:
+        if args.wheelhouse is not None:
+            p.error('--flash-wheel cannot be combined with offline --wheelhouse')
+        if not args.flash_wheel.is_file() or not args.flash_wheel.with_name(args.flash_wheel.name+'.json').is_file():
+            p.error('--flash-wheel requires a wheel and its matching .whl.json manifest')
     if args.flash_wheelhouse is not None:
         if args.wheelhouse is not None:
             p.error('--flash-wheelhouse cannot be combined with offline --wheelhouse')
@@ -63,6 +70,8 @@ def setup(argv):
             gpu_flags = ['--wheelhouse', str(args.wheelhouse)] if args.wheelhouse else []
             if args.causal_wheel is not None:
                 gpu_flags.extend(['--causal-wheel', str(args.causal_wheel.absolute())])
+            if args.flash_wheel is not None:
+                gpu_flags.extend(['--flash-wheel', str(args.flash_wheel.absolute())])
             if args.flash_wheelhouse is not None:
                 gpu_flags.extend(['--flash-wheelhouse', str(args.flash_wheelhouse.absolute())])
             subprocess.run([sys.executable, str(Path(__file__).with_name('gpu_kernels.py')), *gpu_flags], check=True,

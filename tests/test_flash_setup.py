@@ -140,6 +140,34 @@ class FlashSetupTests(unittest.TestCase):
                                   wheelhouse=None, check_compiler=lambda _: '12.6')
             run.assert_not_called()
 
+    def test_explicit_install_reinstalls_only_chosen_wheel_and_verifies_gpu(self):
+        prepared = (2, Path('/staged/exact.whl'), [0,1], ['einops'])
+        for installer, expected in ((['uv','pip','install'], '--reinstall-package'),
+                                    (['pip','install'], '--force-reinstall')):
+            with (self.subTest(installer=installer),
+                  patch.object(flash, 'installed', return_value='2.12.0+cu126'),
+                  patch.object(flash, 'import_probe') as probe,
+                  patch.object(flash.subprocess, 'run') as run):
+                flash.install_explicit(prepared,fake_torch((8,0)), '2.12.0+cu126', installer)
+                self.assertEqual(run.call_count,2)
+                first, second = (call.args[0] for call in run.call_args_list)
+                self.assertEqual(first[-1], 'einops')
+                self.assertNotIn(expected, first)
+                self.assertIn(expected,second)
+                self.assertIn('--no-deps',second)
+                self.assertEqual(second[-1], '/staged/exact.whl')
+                self.assertNotIn('--no-build-isolation',second)
+                probe.assert_called_once_with(2)
+        self.runtime.assert_called_with(2,[0,1])
+        self.export.assert_not_called()
+
+    def test_explicit_prepare_rejects_shared_fa4_namespace(self):
+        with (patch.object(flash.flash_wheel, 'explicit_backend',return_value=2),
+              patch.object(flash,'installed',return_value='4.0.0b45')):
+            with self.assertRaisesRegex(ValueError,'overlap the installed FA4'):
+                flash.prepare_explicit('/fixture/fa2.whl',fake_torch((8,0)),
+                                       '2.12.0+cu126',Path('/staging'))
+
     def test_cached_export_reused_without_compiler_source_or_network(self):
         self.cache.return_value = Path('/fixture/exact-cache.whl')
         with (patch.object(flash, 'published_fa2_wheel') as online,

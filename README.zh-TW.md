@@ -66,20 +66,22 @@ cd kai
 - **強制沿用（`--reuse-image`）：** 保留映像的 PyTorch 與原生函式庫，無法沿用即停止，不另行下載 Torch。Python 3.10 + Torch 2.11.0+cu128 會自動選擇 `legacy`。
 - **選用：** `--no-reuse-image` 強制獨立安裝，`--profile` 和 `--cuda-backend` 指定相容配置。不會替換不相容的既有 `.venv`；詳見[環境選擇與安全切換](docs/guides/environment.zh-TW.md#環境選擇)。
 
-以下選一種路線及一種環境模式。wheel 萬用字元須恰好符合一個相容檔案，並保留對應的 `.whl.json`。
+以下選一種路線及一種環境模式。wheel 萬用字元須恰好符合一個相容檔案，並保留對應的 `.whl.json`。沒有哪個 wheel 就省略該選項；FA3 使用 `--flash-wheel wheelhouse/flash_attn_3-*.whl`，明確指定 Flash wheel 時須提供相符的 KAI 匯出檔與 JSON。
 
 #### A. 用預編譯 wheel 安裝
 
 自動：
 
 ```bash
-bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
+bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl \
+  --flash-wheel wheelhouse/flash_attn-*.whl
 ```
 
 強制沿用：
 
 ```bash
-bash training/setup-uv.sh --reuse-image --causal-wheel wheelhouse/causal_conv1d-*.whl
+bash training/setup-uv.sh --reuse-image --causal-wheel wheelhouse/causal_conv1d-*.whl \
+  --flash-wheel wheelhouse/flash_attn-*.whl
 ```
 
 #### B. 沒有 wheel，直接安裝
@@ -116,27 +118,24 @@ bash training/setup-uv.sh --reuse-image --skip-kernels
 
 ```bash
 .venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse
+.venv/bin/python -m training.build_flash_attention_wheel --backend fa2 --output wheelhouse
 ```
 
 沿用相同的 `.venv`、配置與環境模式完成安裝。自動：
 
 ```bash
-bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
+bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl \
+  --flash-wheel wheelhouse/flash_attn-*.whl
 ```
 
 強制沿用：
 
 ```bash
-bash training/setup-uv.sh --reuse-image --causal-wheel wheelhouse/causal_conv1d-*.whl
+bash training/setup-uv.sh --reuse-image --causal-wheel wheelhouse/causal_conv1d-*.whl \
+  --flash-wheel wheelhouse/flash_attn-*.whl
 ```
 
-選用的 FlashAttention 2／3 原始碼編譯也會自動保存 wheel 與 JSON。若要先編譯：
-
-```bash
-.venv/bin/python -m training.build_flash_attention_wheel --backend fa2 --output wheelhouse
-```
-
-相容的 Hopper GPU 可指定 `fa3`；一般 setup 會重用完全相符的已存 wheel。FA4 僅安裝預編譯版本。
+相容 Hopper GPU 可指定 `--backend fa3`。一般 setup 也會自動保存／重用完全相符的 FA2/3 wheel；FA4 僅安裝預編譯版本。
 
 詳見 [wheel 相容性與安裝排錯](docs/guides/environment.zh-TW.md#wheel-安裝與匯出)。
 

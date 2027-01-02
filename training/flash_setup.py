@@ -195,6 +195,50 @@ def source_identity(number, torch, torch_release, capabilities):
     return flash_wheel.identity(number, name, pin, spec, torch, torch_release, capabilities)
 
 
+def prepare_explicit(path, torch, torch_release, staging):
+    """Fail before any native package build when an explicit wheel mismatches."""
+    flash_wheel._overlay_identity(torch, torch_release)
+    number = flash_wheel.explicit_backend(path)
+    if number in SHARED_NAMESPACE and installed(BACKENDS[SHARED_NAMESPACE[number]][0]):
+        raise ValueError('Explicit FlashAttention 2 would overlap the installed FA4 namespace; '
+                         'preserve it and use a separate environment instead.')
+    devices = visible_devices(torch)
+    cuda = tuple(map(int, torch.version.cuda.split('.')[:2]))
+    driver = driver_cuda() if any(cap[0] >= 9 for cap in devices.values()) else None
+    indices = [index for index, cap in devices.items() if compatible(number, cap, cuda, driver)]
+    if not indices:
+        raise ValueError(f'No visible GPU is eligible for the explicitly selected FlashAttention {number} wheel')
+    info = source_identity(number, torch, torch_release, [devices[i] for i in indices])
+    wheel = flash_wheel.explicit_artifact(path, info, staging)
+    dependencies = flash_wheel.runtime_requirements(wheel, info)
+    print(f'Explicit FlashAttention {number} wheel verified: {path}', flush=True)
+    return number, wheel, indices, dependencies
+
+
+def install_explicit(prepared, torch, torch_release, command):
+    """Install precisely the staged artifact; never use an alternate backend/source."""
+    number, wheel, indices, dependencies = prepared
+    name, _ = BACKENDS[number]
+    # Resolve only the known pinned distribution's runtime dependencies
+    # normally, preserving the installer's original Torch/native constraints.
+    # Then reinstall just the specified wheel, even if the same version is
+    # already present. Do not force-reinstall its dependencies.
+    if dependencies:
+        subprocess.run([*command, '--only-binary=:all:', *dependencies], check=True)
+    flash_wheel._overlay_identity(torch, torch_release)
+    if installed('torch') != torch_release:
+        raise RuntimeError('Original PyTorch changed before explicit FlashAttention wheel installation')
+    reinstall = ['--reinstall-package', name] if command[0] == 'uv' else ['--force-reinstall']
+    subprocess.run([*command, *reinstall, '--no-deps', '--only-binary=:all:', str(wheel)], check=True)
+    flash_wheel._overlay_identity(torch, torch_release)
+    if installed('torch') != torch_release:
+        raise RuntimeError('Original PyTorch changed during explicit FlashAttention wheel installation')
+    import_probe(number)
+    flash_wheel.runtime_probe(number, indices)
+    print(f'Explicit FlashAttention {number} wheel installed and GPU forward/backward verified; '
+          'no alternate FlashAttention source or backend installed.', flush=True)
+
+
 def prebuild_native(number, torch, torch_release, capabilities, command, *, output, check_compiler):
     if number not in (2, 3) or not capabilities:
         raise ValueError('Only FA2/FA3 on an eligible visible GPU support native wheel export')

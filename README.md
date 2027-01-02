@@ -67,20 +67,22 @@ cd kai
 - **Strict reuse (`--reuse-image`):** keep the image's PyTorch and native libraries; stop instead of downloading another Torch. Python 3.10 + Torch 2.11.0+cu128 automatically selects `legacy`.
 - **Optional:** `--no-reuse-image` forces isolation; `--profile` and `--cuda-backend` select a compatible stack. An incompatible existing `.venv` is never replaced; see [environment selection and safe migration](docs/guides/environment.md#environment-selection).
 
-Choose one route and one environment mode below. Wheel globs must match exactly one compatible wheel; keep its `.whl.json` alongside it.
+Choose one route and one environment mode below. Wheel globs must match exactly one compatible wheel; keep its `.whl.json` alongside it. Omit either wheel option if you do not have that wheel. For FA3 use `--flash-wheel wheelhouse/flash_attn_3-*.whl`; the explicit Flash option requires a matching KAI export and JSON.
 
 #### A. Install with a prebuilt wheel
 
 Auto:
 
 ```bash
-bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
+bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl \
+  --flash-wheel wheelhouse/flash_attn-*.whl
 ```
 
 Strict reuse:
 
 ```bash
-bash training/setup-uv.sh --reuse-image --causal-wheel wheelhouse/causal_conv1d-*.whl
+bash training/setup-uv.sh --reuse-image --causal-wheel wheelhouse/causal_conv1d-*.whl \
+  --flash-wheel wheelhouse/flash_attn-*.whl
 ```
 
 #### B. Install without a prebuilt wheel
@@ -117,27 +119,24 @@ A compatible CUDA Toolkit and C++ compiler are required. If `nvcc` is missing, s
 
 ```bash
 .venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse
+.venv/bin/python -m training.build_flash_attention_wheel --backend fa2 --output wheelhouse
 ```
 
 Finish with the same `.venv`, profile and environment mode. Auto:
 
 ```bash
-bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
+bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl \
+  --flash-wheel wheelhouse/flash_attn-*.whl
 ```
 
 Strict reuse:
 
 ```bash
-bash training/setup-uv.sh --reuse-image --causal-wheel wheelhouse/causal_conv1d-*.whl
+bash training/setup-uv.sh --reuse-image --causal-wheel wheelhouse/causal_conv1d-*.whl \
+  --flash-wheel wheelhouse/flash_attn-*.whl
 ```
 
-Optional FlashAttention 2/3 source builds also save their wheel and JSON automatically. To prebuild one explicitly:
-
-```bash
-.venv/bin/python -m training.build_flash_attention_wheel --backend fa2 --output wheelhouse
-```
-
-Use `fa3` on eligible Hopper GPUs. Normal setup reuses the exact saved wheel; FA4 is binary-only.
+Use `--backend fa3` on eligible Hopper GPUs. Normal setup also saves/reuses exact FA2/3 wheels; FA4 is binary-only.
 
 See [wheel compatibility and setup troubleshooting](docs/guides/environment.md#wheel-installation-and-export).
 

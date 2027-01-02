@@ -84,7 +84,7 @@ source .venv/bin/activate
 # 相容 Hopper GPU 改用 --backend fa3。
 ```
 
-請保留 wheel 原始檔名及同名 `.whl.json`。資料會記錄精確 Torch/CUDA/C++ ABI、CPython ABI 與版本、目標 GPU 架構、固定原始碼、nvcc、SHA-256，並在 cuobjdump 可用時記錄實際 cubin。沒有 cubin 證據不等於 GPU 已驗證；setup 安裝後會實測目標 forward/backward。只裝好套件、沒有保存 wheel 時，不代表可回復原 wheel；要保存需明確預編譯。setup 的 `--flash-wheelhouse DIR` 可指定 FlashAttention 專用的快取及輸出目錄，其他依賴照常安裝；既有 `./kai setup --wheelhouse DIR` 仍為完全離線路徑，須備齊所有必要 wheel。編譯沿用 Ninja 自動偵測／修復及 CPU/RAM 設定；FA4 仍只安裝預編譯版本，失敗不會自動重試。
+請保留 wheel 原始檔名及同名 `.whl.json`。資料會記錄精確 Torch/CUDA/C++ ABI、CPython ABI 與版本、目標 GPU 架構、固定原始碼、nvcc、SHA-256，並在 cuobjdump 可用時記錄實際 cubin。沒有 cubin 證據不等於 GPU 已驗證；setup 安裝後會實測目標 forward/backward。只裝好套件、沒有保存 wheel 時，不代表可回復原 wheel；要保存需明確預編譯。用 `--flash-wheel PATH_TO_WHEEL`（可與 `--causal-wheel` 同時指定）安裝指定的 KAI FA2/3 wheel 與相符 manifest；依 wheel METADATA 判斷後端、驗證 SHA-256、精確 ABI 和目標架構、暫存原始位元組，並實測 GPU forward/backward。不相容或安裝失敗會使 setup 失敗，不會改選其他 FlashAttention 後端或重新編譯。省略該明確選項則使用自動模式。setup 的 `--flash-wheelhouse DIR` 可指定 FlashAttention 專用的快取及輸出目錄，其他依賴照常安裝；既有 `./kai setup --wheelhouse DIR` 仍為完全離線路徑，須備齊所有必要 wheel。編譯沿用 Ninja 自動偵測／修復及 CPU/RAM 設定；FA4 仍只安裝預編譯版本，失敗不會自動重試。
 
 ### CUDA Toolkit
 

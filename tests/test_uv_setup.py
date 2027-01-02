@@ -426,6 +426,7 @@ else:
         before=snapshot()
         prepared=self.run_setup('13.2','--reuse-image','--image-python',str(source),'--skip-kernels')
         self.assertEqual(prepared.returncode,0,prepared.stdout+prepared.stderr)
+        gpu_stub = (self.root/'training/gpu_kernels.py').read_text()
         for name in ('build_flash_attention_wheel.py','flash_setup.py','flash_wheel.py','gpu_kernels.py',
                      'wheel_arch.py','stdlib_compat.py','cpu_resources.py'):
             shutil.copy(ROOT/'training'/name,self.root/'training')
@@ -440,8 +441,11 @@ elif args[0]=="install":
     wheel=args[-1]
     if wheel.endswith(".whl"):
         assert "--only-binary=:all:" in args
+    elif "--only-binary=:all:" in args and wheel in ("einops","ninja","packaging"):
+        pass
     else:
-        assert "--no-deps" in args
+        if wheel not in ("flash-linear-attention[cuda]==0.6.2","liger-kernel==0.8.7") and "-r" not in args:
+            assert "--no-deps" in args
         constraint=pathlib.Path(args[args.index("-c")+1])
         with open(os.environ["TRACE"],"a") as trace:
             trace.write(constraint.read_text())
@@ -458,7 +462,9 @@ elif args[0]=="wheel":
     path=pathlib.Path(args[args.index("--wheel-dir")+1])/(package+"-"+ver+"-"+tag+".whl")
     with zipfile.ZipFile(path,"w") as wheel:
         wheel.writestr("flash_attn_3/_C.abi3.so" if number==3 else "flash_attn_2_cuda.so",b"fixture")
-        wheel.writestr(folder+"/METADATA","Name: "+package.replace("_","-")+"\nVersion: "+ver+"\n")
+        deps=["torch","einops"]+(["packaging","ninja"] if number==3 else [])
+        wheel.writestr(folder+"/METADATA","Name: "+package.replace("_","-")+"\nVersion: "+ver+"\n"
+                       +"".join("Requires-Dist: "+dep+"\n" for dep in deps))
         wheel.writestr(folder+"/WHEEL","Root-Is-Purelib: false\nTag: "+tag+"\n")
 else:
     raise RuntimeError("unexpected pip call")
@@ -500,6 +506,54 @@ flash_setup.install_one({int(backend[-1])},torch,{version!r},[{cap!r}],
         self.assertEqual(install.returncode,0,install.stdout+install.stderr)
         self.assertIn(wheel.name,self.trace.read_text())
         self.assertEqual(self.trace.read_text().count('flash-pip ["wheel"'),1)
+        # Run the actual gpu_kernels parser/installer using fake GPU and package
+        # witness boundaries, but real explicit artifact/metadata/SHA checks.
+        explicit_code=r'''import sys, subprocess
+from types import SimpleNamespace
+from training import gpu_kernels as k, flash_setup as f
+from importlib.metadata import version
+known={"causal-conv1d":k.CAUSAL,"flash-linear-attention":k.FLA,"fla-core":k.FLA,"liger-kernel":k.LIGER}
+k.version=lambda name: known[name] if name in known else version(name)
+k._install_causal=lambda *a,**kw: None
+f.import_probe=lambda n: print("fixture import",n)
+f.flash_wheel.runtime_probe=lambda n,idx: print("fixture GPU probe",n,idx)
+def fail(*a,**kw): raise RuntimeError("automatic FlashAttention fallback called")
+f.install_optional=fail
+run=subprocess.run
+def invoke(command,**kwargs):
+    if "--check-package" in command:
+        return SimpleNamespace(returncode=0)
+    return run(command,**kwargs)
+k.subprocess.run=invoke
+k.main(["--flash-wheel",sys.argv[1]])
+'''
+        explicit=subprocess.run([command[0],'-c',explicit_code,str(wheel)],cwd=self.root,
+                                env={**env,'NVCC_RESULT':''},text=True,capture_output=True)
+        self.assertEqual(explicit.returncode,0,explicit.stdout+explicit.stderr)
+        self.assertIn('Explicit FlashAttention',explicit.stdout)
+        self.assertIn('fixture GPU probe '+backend[-1],explicit.stdout)
+        self.assertIn('--force-reinstall',self.trace.read_text())
+        self.assertEqual(self.trace.read_text().count('flash-pip ["wheel"'),1)
+        corrupted=self.root/'bad-flash.whl'
+        shutil.copyfile(wheel,corrupted)
+        info_copy=json.loads((wheel.parent/(wheel.name+'.json')).read_text())
+        info_copy['sha256']='0'*64
+        corrupted.with_name(corrupted.name+'.json').write_text(json.dumps(info_copy))
+        trace_before=self.trace.read_text()
+        rejected=subprocess.run([command[0],'-c',explicit_code,str(corrupted)],cwd=self.root,
+                                env={**env,'NVCC_RESULT':''},text=True,capture_output=True)
+        self.assertNotEqual(rejected.returncode,0)
+        self.assertIn('SHA-256 mismatch',rejected.stderr)
+        self.assertEqual(self.trace.read_text(),trace_before)
+        # Actual shell setup forwards both explicit files on this profile;
+        # replace only the kernel entrypoint with the existing trace fixture
+        # so it does not attempt training or a real CUDA extension installation.
+        (self.root/'training/gpu_kernels.py').write_text(gpu_stub)
+        causal=self.root/'causal.whl'
+        causal.touch()
+        finish=self.run_setup('13.2','--reuse-image','--causal-wheel',str(causal),'--flash-wheel',str(wheel))
+        self.assertEqual(finish.returncode,0,finish.stdout+finish.stderr)
+        self.assertIn(f'gpu-kernels --causal-wheel {causal} --flash-wheel {wheel}',self.trace.read_text())
         self.assertEqual(before,snapshot())
 
     def test_flash2_legacy_overlay_exports_and_reuses_exact_wheel(self):

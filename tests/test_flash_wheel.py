@@ -1,6 +1,7 @@
 """CPU-only persistent FlashAttention wheel contracts, not native GPU verification."""
 from pathlib import Path
 import json
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -26,7 +27,9 @@ def fixture_wheel(root, info):
     extension = 'flash_attn_2_cuda.so' if info['backend']==2 else 'flash_attn_3/_C.abi3.so'
     with ZipFile(wheel, 'w') as archive:
         archive.writestr(extension, b'fixture native extension')
-        archive.writestr(folder+'/METADATA', f'Name: {info["name"]}\nVersion: {ver}\n')
+        deps = ['torch','einops'] + (['packaging','ninja'] if info['backend']==3 else [])
+        archive.writestr(folder+'/METADATA', f'Name: {info["name"]}\nVersion: {ver}\n'
+                         + ''.join(f'Requires-Dist: {dep}\n' for dep in deps))
         archive.writestr(folder+'/WHEEL', f'Root-Is-Purelib: false\nTag: {tag}\n')
     return wheel
 
@@ -67,6 +70,33 @@ class FlashWheelTests(unittest.TestCase):
                     self.assertIsNone(native.matching(self.root, different))
                     sidecar.unlink()
                     self.assertIsNone(native.matching(self.root, info))
+
+    def test_explicit_backend_stages_exact_bytes_and_rejects_mismatch(self):
+        for info, code in ((self.info,'80'),(self.info3(),'90a')):
+            with self.subTest(info=info):
+                wheel = fixture_wheel(self.root, info)
+                note = self.note(wheel, info, [code])
+                renamed = self.root/f'renamed-{info["backend"]}.whl'
+                shutil.copyfile(wheel, renamed)
+                renamed_note = renamed.with_name(renamed.name+'.json')
+                shutil.copyfile(note, renamed_note)
+                self.assertEqual(native.explicit_backend(renamed), info['backend'])
+                with patch.object(native, 'arch_evidence', return_value=[code]):
+                    staged = native.explicit_artifact(renamed, info, self.root/f'stage-{info["backend"]}')
+                    self.assertEqual(staged.name,wheel.name)
+                    self.assertEqual(staged.read_bytes(),wheel.read_bytes())
+                    deps = native.runtime_requirements(staged, info)
+                    self.assertEqual(set(deps), {'einops'} if info['backend']==2 else {'einops','packaging','ninja'})
+                    with self.assertRaisesRegex(ValueError,'exact target ABI'):
+                        native.explicit_artifact(renamed,{**info,'cuda':'13.0'},self.root/'wrong')
+                    bad=json.loads(renamed_note.read_text())
+                    bad['sha256']='0'*64
+                    renamed_note.write_text(json.dumps(bad))
+                    with self.assertRaisesRegex(ValueError,'SHA-256 mismatch'):
+                        native.explicit_artifact(renamed,info,self.root/f'bad-{info["backend"]}')
+                    renamed_note.unlink()
+                    with self.assertRaisesRegex(ValueError,'matching .whl.json'):
+                        native.explicit_artifact(renamed,info,self.root/'missing')
 
     def test_export_builds_once_preserves_wheel_and_reuses(self):
         builds = []

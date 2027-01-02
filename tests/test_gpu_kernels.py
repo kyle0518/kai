@@ -57,6 +57,64 @@ class KernelInstallTests(unittest.TestCase):
             kernels.install(self.torch, wheelhouse=wheelhouse, uv=uv)
         return calls, upstream, compiler, catalog
 
+    def test_explicit_flash_and_causal_forward_through_public_setup_cli(self):
+        from training import container_runtime
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            causal = root/'causal.whl'
+            flash = root/'flash.whl'
+            causal.touch()
+            flash.touch()
+            flash.with_name(flash.name+'.json').write_text('{}')
+            with (patch.dict(sys.modules, torch=self.torch),
+                  patch.object(container_runtime,'version',return_value='2.12.0+cu126'),
+                  patch.object(container_runtime.subprocess,'run',return_value=SimpleNamespace(returncode=0)) as run):
+                container_runtime.setup(['--causal-wheel',str(causal),'--flash-wheel',str(flash)])
+                self.assertEqual(run.call_args.args[0][-4:],['--causal-wheel',str(causal),'--flash-wheel',str(flash)])
+            with (patch.dict(sys.modules, torch=self.torch),
+                  patch.object(kernels,'install') as install):
+                kernels.main(['--causal-wheel',str(causal),'--flash-wheel',str(flash)])
+                self.assertEqual(install.call_args.kwargs['flash_wheel'],flash)
+                self.assertEqual(install.call_args.kwargs['causal_wheel'],causal)
+
+    def test_explicit_flash_preflight_failure_prevents_any_source_install(self):
+        from training import flash_setup
+        with (patch.object(kernels,'version',return_value='2.12.0+cu126'),
+              patch.object(flash_setup,'prepare_explicit',side_effect=ValueError('wrong ABI')),
+              patch.object(flash_setup,'install_optional') as auto,
+              patch.object(kernels,'_install_causal') as causal,
+              patch.object(kernels.subprocess,'run') as run):
+            with self.assertRaisesRegex(ValueError,'wrong ABI'):
+                kernels.install(self.torch,flash_wheel=Path('/fixture/explicit.whl'))
+            auto.assert_not_called()
+            causal.assert_not_called()
+            run.assert_not_called()
+
+    def test_explicit_flash_success_or_failure_never_uses_auto_backend(self):
+        from training import flash_setup
+        available={'torch':'2.12.0+cu126','causal-conv1d':kernels.CAUSAL,
+                   'flash-linear-attention':kernels.FLA,'fla-core':kernels.FLA,
+                   'liger-kernel':kernels.LIGER}
+        def release(name):
+            if name not in available:
+                raise kernels.PackageNotFoundError(name)
+            return available[name]
+        for fail in (False,True):
+            with (self.subTest(fail=fail),
+                  patch.object(kernels,'version',side_effect=release),
+                  patch.object(kernels,'_install_causal'),
+                  patch.object(kernels.subprocess,'run',return_value=SimpleNamespace(returncode=0)),
+                  patch.object(flash_setup,'prepare_explicit',return_value='fixture'),
+                  patch.object(flash_setup,'install_explicit',side_effect=RuntimeError('GPU check failed') if fail else None) as explicit,
+                  patch.object(flash_setup,'install_optional') as auto):
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError,'Explicit FlashAttention wheel setup failed.*No alternate'):
+                        kernels.install(self.torch,flash_wheel=Path('/fixture/explicit.whl'))
+                else:
+                    kernels.install(self.torch,flash_wheel=Path('/fixture/explicit.whl'))
+                explicit.assert_called_once()
+                auto.assert_not_called()
+
     def test_online_uses_exact_active_torch_and_builds_when_official_wheel_is_missing(self):
         wheel = ('https://github.com/Dao-AILab/causal-conv1d/releases/download/v1.7.0/'
                  'causal_conv1d-1.7.0+cu13torch2.12cxx11abiTRUE-cp312-cp312-linux_x86_64.whl')

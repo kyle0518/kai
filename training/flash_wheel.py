@@ -12,6 +12,7 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile, BadZipFile
 
+from packaging.requirements import Requirement
 from packaging.tags import parse_tag, sys_tags
 from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import Version
@@ -171,6 +172,76 @@ def matching(output, info):
         except (ValueError, OSError, KeyError, BadZipFile) as error:
             print(f'Rejecting cached FlashAttention wheel {wheel}: {error}', flush=True)
     return None
+
+
+def _metadata(wheel):
+    with ZipFile(wheel) as archive:
+        paths = [entry for entry in archive.namelist() if re.fullmatch(r'[^/]+\.dist-info/METADATA', entry)]
+        if len(paths) != 1:
+            raise ValueError('Expected exactly one native FlashAttention METADATA')
+        return _headers(archive, paths[0])
+
+
+def explicit_backend(wheel):
+    """Select FA2/FA3 from actual archive metadata, not a guessed filename."""
+    try:
+        meta = _metadata(wheel)
+    except BadZipFile as error:
+        raise ValueError(f'Invalid FlashAttention wheel archive: {wheel}') from error
+    backends = {'flash-attn': 2, 'flash-attn-3': 3}
+    name = canonicalize_name(meta.get('Name', ''))
+    if name not in backends:
+        raise ValueError('--flash-wheel requires a native FA2 or FA3 export; FA4 is binary-only via normal setup')
+    return backends[name]
+
+
+def explicit_artifact(path, info, staging):
+    """Stage immutable bytes under the verified original native filename."""
+    path = Path(path).absolute()
+    note = path.with_name(path.name+'.json')
+    if not path.is_file() or not note.is_file():
+        raise ValueError('--flash-wheel requires the wheel and its matching .whl.json SHA/ABI manifest')
+    raw = note.read_bytes()
+    data = json.loads(raw)
+    original = data.get('wheel') if isinstance(data, dict) else None
+    if (not isinstance(original, str) or Path(original).name != original or not original.endswith('.whl')
+            or data.get('schema') != SCHEMA or data.get('identity') != info):
+        raise ValueError('Explicit FlashAttention wheel manifest does not match the exact target ABI/architecture')
+    if explicit_backend(path) != info['backend']:
+        raise ValueError('Explicit FlashAttention wheel backend does not match its metadata')
+    staging.mkdir(parents=True, exist_ok=False)
+    target = staging/original
+    shutil.copyfile(path, target)
+    target.with_name(original+'.json').write_bytes(raw)
+    try:
+        return validate(target, info)
+    except (BadZipFile, KeyError) as error:
+        raise ValueError(f'Invalid explicit FlashAttention wheel: {error}') from error
+
+
+def runtime_requirements(wheel, info):
+    """Install only the pinned upstream's declared runtime dependencies.
+
+    Torch itself is already verified and constrained. Do not let an explicit
+    wheel request unexpected packages or direct URL dependencies.
+    """
+    allowed = {'torch', 'einops'} if info['backend'] == 2 else {'torch', 'einops', 'packaging', 'ninja'}
+    dependencies = {}
+    for line in _metadata(wheel).get_all('Requires-Dist', []):
+        requirement = Requirement(line)
+        name = canonicalize_name(requirement.name)
+        if name not in allowed or requirement.url or requirement.extras:
+            raise ValueError(f'Unexpected dependency in explicit FlashAttention wheel: {line}')
+        if requirement.marker and not requirement.marker.evaluate():
+            continue
+        if name in dependencies:
+            raise ValueError(f'Duplicate dependency in explicit FlashAttention wheel: {line}')
+        dependencies[name] = requirement
+    if set(dependencies) != allowed:
+        raise ValueError('Explicit FlashAttention wheel is missing declared upstream runtime dependencies')
+    if not dependencies['torch'].specifier.contains(info['torch'], prereleases=True):
+        raise ValueError('Explicit FlashAttention wheel requires a different PyTorch build')
+    return [str(dependencies[name]) for name in sorted(allowed-{'torch'})]
 
 
 def _constraints(command):

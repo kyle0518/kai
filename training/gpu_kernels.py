@@ -401,7 +401,7 @@ def _protected_constraints(path, outcomes):
     path.write_text('\n'.join(pins) + '\n', encoding='utf-8')
 
 
-def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None, flash_wheelhouse=None):
+def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None, flash_wheelhouse=None, flash_wheel=None):
     if not torch.version.cuda:
         raise RuntimeError('CUDA-enabled PyTorch is required before installing CUDA training packages')
     installed = version('torch')
@@ -418,6 +418,8 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None, flash_wheelh
         # same baseline constraints even when invoked directly via kai setup.
         uv = False
         print('CUDA setup: preserving the image-backed Torch/native packages.', flush=True)
+    if flash_wheel is not None and (wheelhouse is not None or flash_wheelhouse is not None):
+        raise ValueError('--flash-wheel cannot be combined with --wheelhouse or --flash-wheelhouse')
     if flash_wheelhouse is not None and wheelhouse is not None:
         raise ValueError('--flash-wheelhouse cannot be combined with offline --wheelhouse')
     if causal_wheel is not None and wheelhouse is not None:
@@ -433,6 +435,7 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None, flash_wheelh
     if wheelhouse is not None:
         command.extend(['--no-index', '--find-links', str(wheelhouse)])
     outcomes = {}
+    explicit_error = None
 
     def same_torch():
         try:
@@ -462,6 +465,13 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None, flash_wheelh
 
     with TemporaryDirectory(prefix='kai-cuda-packages-') as folder:
         tmp = Path(folder)
+        explicit_flash = None
+        if flash_wheel is not None:
+            if __package__:
+                from . import flash_setup
+            else:
+                import flash_setup
+            explicit_flash = flash_setup.prepare_explicit(flash_wheel, torch, installed, tmp/'flash-wheel')
         constraint = tmp / 'torch.txt'
         pins = (setup_environment.image_constraints(image, profile) if image is not None
                 else {'torch': installed})
@@ -500,12 +510,20 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None, flash_wheelh
                     except PackageNotFoundError:
                         continue
                 optional_constraint.write_text('\n'.join(pins) + '\n', encoding='utf-8')
-                flash_setup.install_optional(torch, installed, [*rest, '-c', str(optional_constraint)],
-                                             wheelhouse=wheelhouse, check_compiler=check_compiler,
-                                             **({'flash_wheelhouse': flash_wheelhouse} if flash_wheelhouse is not None else {}))
+                attention_command = [*rest, '-c', str(optional_constraint)]
+                if explicit_flash is not None:
+                    flash_setup.install_explicit(explicit_flash, torch, installed, attention_command)
+                else:
+                    flash_setup.install_optional(torch, installed, attention_command,
+                                                 wheelhouse=wheelhouse, check_compiler=check_compiler,
+                                                 **({'flash_wheelhouse': flash_wheelhouse} if flash_wheelhouse is not None else {}))
             except INSTALL_ERRORS as error:
+                if explicit_flash is not None:
+                    explicit_error = str(error)
                 print(f'FlashAttention | FAILED: {error}; keep SDPA.', flush=True)
         else:
+            if explicit_flash is not None:
+                explicit_error = 'The original pinned PyTorch is missing or changed.'
             print('FlashAttention | SKIPPED: the original pinned PyTorch is missing or changed.', flush=True)
 
     # Use fresh interpreters after installation so cached imports cannot mask
@@ -529,6 +547,10 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None, flash_wheelh
     for name, (status, detail) in outcomes.items():
         print(f'  {name}: {status} ({detail})', flush=True)
     failed = [name for name, (status, _) in outcomes.items() if status != 'READY']
+    if explicit_error is not None:
+        required = (' Required packages also incomplete: ' + ', '.join(failed)) if failed else ''
+        raise RuntimeError('Explicit FlashAttention wheel setup failed: ' + explicit_error
+                           + '. No alternate FlashAttention backend or source build was attempted.' + required)
     if failed:
         raise RuntimeError('CUDA setup incomplete: ' + ', '.join(failed)
                            + '. Successful packages were retained; fix the failed prerequisites and rerun setup.')
@@ -542,7 +564,9 @@ def main(argv=None):
     source = p.add_mutually_exclusive_group()
     source.add_argument('--wheelhouse', type=Path, help='install all dependencies from local wheels only')
     source.add_argument('--causal-wheel', type=Path, help='reuse a single compatible causal-conv1d wheel')
-    p.add_argument('--flash-wheelhouse', type=Path, help='FlashAttention-only wheel cache/export directory')
+    flash = p.add_mutually_exclusive_group()
+    flash.add_argument('--flash-wheel', type=Path, help='install this exact KAI FA2/FA3 wheel and manifest; no fallback')
+    flash.add_argument('--flash-wheelhouse', type=Path, help='FlashAttention-only wheel cache/export directory')
     checks = p.add_mutually_exclusive_group()
     checks.add_argument('--check', action='store_true', help='verify packages without installing')
     checks.add_argument('--check-package', choices=('causal-conv1d', 'flash-linear-attention', 'liger-kernel'),
@@ -551,6 +575,8 @@ def main(argv=None):
     args = p.parse_args(argv)
     if not sys.platform.startswith('linux'):
         p.error('KAI CUDA setup requires Linux')
+    if args.flash_wheel is not None and (args.check or args.check_package):
+        p.error('--flash-wheel is an installation option, not a check')
     try:
         if args.check or args.check_package:
             if args.expect_torch and version('torch') != args.expect_torch:
@@ -568,7 +594,7 @@ def main(argv=None):
             import torch
 
             install(torch, uv=args.uv, wheelhouse=args.wheelhouse, causal_wheel=args.causal_wheel,
-                    flash_wheelhouse=args.flash_wheelhouse)
+                    flash_wheelhouse=args.flash_wheelhouse, flash_wheel=args.flash_wheel)
     except (RuntimeError, ImportError, ValueError, OSError, subprocess.CalledProcessError) as exc:
         p.exit(1, f'Could not set up CUDA training kernel packages: {exc}\n')
     if args.check:
