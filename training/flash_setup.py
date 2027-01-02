@@ -11,15 +11,17 @@ import re
 import subprocess
 import sys
 from urllib.request import Request, urlopen
+from zipfile import BadZipFile
 
 from packaging.tags import sys_tags
 from packaging.utils import parse_wheel_filename
 from packaging.version import Version
 
 if __package__:
-    from . import cuda_toolchain
+    from . import cuda_toolchain, flash_wheel
 else:
     import cuda_toolchain
+    import flash_wheel
 
 FA2 = '2.8.3.post2'
 FA3 = '3.0.0b1'
@@ -185,7 +187,39 @@ def source_env(number, capabilities):
     return env
 
 
-def install_one(number, torch, torch_release, capabilities, command, *, wheelhouse, check_compiler):
+def source_identity(number, torch, torch_release, capabilities):
+    name, pin = BACKENDS[number]
+    # PyPI FA3 is an empty yanked release; use the exact official hopper source.
+    spec = (f'{name}=={pin}' if number == 2 else
+            f'{name} @ git+{SOURCE_REPO}.git@{SOURCE}#subdirectory=hopper')
+    return flash_wheel.identity(number, name, pin, spec, torch, torch_release, capabilities)
+
+
+def prebuild_native(number, torch, torch_release, capabilities, command, *, output, check_compiler):
+    if number not in (2, 3) or not capabilities:
+        raise ValueError('Only FA2/FA3 on an eligible visible GPU support native wheel export')
+    name, _ = BACKENDS[number]
+    flash_wheel._overlay_identity(torch, torch_release)
+    info = source_identity(number, torch, torch_release, capabilities)
+    if cached := flash_wheel.matching(output, info):
+        print(f'Reusing verified FlashAttention wheel: {cached}', flush=True)
+        return cached
+    try:
+        compiler = check_compiler(torch.version.cuda)
+    except (RuntimeError, OSError) as error:
+        raise RuntimeError('no verified ABI-matched FlashAttention wheel and no suitable local nvcc; '
+                           'use a compatible prebuilt wheel or matching CUDA toolkit') from error
+    compiler_version = tuple(map(int, compiler.split('.')[:2]))
+    if compiler_version < ((12, 3) if number == 3 else (12, 8)
+                           if any(cap[0] >= 10 for cap in capabilities) else (12, 0)):
+        raise RuntimeError('local nvcc is too old for this FlashAttention backend/device')
+    print(f'{name}: building pinned official source into a reusable native wheel.', flush=True)
+    return flash_wheel.export(output, info, torch, command, BUILD_TOOLS,
+                              source_env(number, capabilities), compiler)
+
+
+def install_one(number, torch, torch_release, capabilities, command, *, wheelhouse, check_compiler,
+                flash_wheelhouse=None):
     name, pin = BACKENDS[number]
     if number == 4:
         # No native source build here: require published wheels for this
@@ -198,49 +232,27 @@ def install_one(number, torch, torch_release, capabilities, command, *, wheelhou
         cutlass = f'nvidia-cutlass-dsl{extra}=={CUTLASS}'
         subprocess.run([*command, '--only-binary=:all:', f'{name}{extra}=={pin}', cutlass], check=True)
         return
-    wheel = (local_native_wheel(number, wheelhouse, torch, torch_release)
-             if wheelhouse is not None else published_fa2_wheel(torch, torch_release) if number == 2 else None)
+    flash_wheel._overlay_identity(torch, torch_release)
+    output = Path(wheelhouse or flash_wheelhouse or flash_wheel.DEFAULT_WHEELHOUSE)
+    info = source_identity(number, torch, torch_release, capabilities)
+    wheel = flash_wheel.matching(output, info)
     if wheel is not None:
-        subprocess.run([*command, '--only-binary=:all:', str(wheel)], check=True)
-        return
-    if wheelhouse is not None:
-        raise RuntimeError('no ABI-matched wheel in the offline wheelhouse; not using the network or building')
-    try:
-        compiler = check_compiler(torch.version.cuda)
-    except (RuntimeError, OSError) as error:
-        raise RuntimeError('no verified ABI-matched FlashAttention wheel and no suitable local nvcc; '
-                           'use a compatible prebuilt wheel or matching CUDA toolkit') from error
-    compiler_version = tuple(map(int, compiler.split('.')[:2]))
-    if compiler_version < ((12, 3) if number == 3 else (12, 8)
-                           if any(cap[0] >= 10 for cap in capabilities) else (12, 0)):
-        raise RuntimeError('local nvcc is too old for this FlashAttention backend/device')
-    print(f'{name}: no matched published wheel; building pinned official source (this can take a while).',
-          flush=True)
-    subprocess.run([*command, *BUILD_TOOLS], check=True)
-    # The public PyPI flash-attn-3 distribution is an empty yanked release.
-    # Use only the pinned official upstream hopper subdirectory instead.
-    spec = (f'{name}=={pin}' if number == 2 else
-            f'{name} @ git+{SOURCE_REPO}.git@{SOURCE}#subdirectory=hopper')
-    no_cache = '--no-cache' if command[0] == 'uv' else '--no-cache-dir'
-    source_only = [f'--no-binary={name}'] if number == 2 else []
-    env = cuda_toolchain.ninja_build_env(source_env(number, capabilities), installer=command)
-    try:
-        subprocess.run([*command, no_cache, *source_only, '--no-build-isolation', spec],
-                       env=env, check=True)
-    except subprocess.CalledProcessError as error:
-        jobs, threads = int(env['MAX_JOBS']), int(env['NVCC_THREADS'])
-        lower = max(1, min(2, jobs // 2)) if jobs > 0 else 1
-        retry = (f'If memory pressure is evident, retry with MAX_JOBS={lower} NVCC_THREADS=1.'
-                 if jobs != 1 or threads != 1 else
-                 'Already using a single job/thread; inspect compiler diagnostics and available RAM.')
-        raise RuntimeError(f'{name} source compilation failed (exit {error.returncode}) with '
-                           f'MAX_JOBS={jobs}, NVCC_THREADS={threads}. '
-                           'Check the actual compiler output and cgroup memory.events/peak against its limit; '
-                           'a memory limit hit by itself does not prove an OOM kill. '
-                           + retry + ' No automatic retry was started.') from error
+        print(f'Using verified exported FlashAttention wheel: {wheel}', flush=True)
+    else:
+        wheel = local_native_wheel(number, output, torch, torch_release)
+        if wheel is None and wheelhouse is None and number == 2:
+            wheel = published_fa2_wheel(torch, torch_release)
+    if wheel is None:
+        if wheelhouse is not None:
+            raise RuntimeError('no ABI-matched wheel in the offline wheelhouse; not using the network or building')
+        wheel = prebuild_native(number, torch, torch_release, capabilities, command,
+                                output=output, check_compiler=check_compiler)
+    # A native source build now lands in wheelhouse before this separate
+    # installation. Never launch a second source compilation to install it.
+    subprocess.run([*command, '--only-binary=:all:', str(wheel)], check=True)
 
 
-def install_optional(torch, torch_release, command, *, wheelhouse, check_compiler):
+def install_optional(torch, torch_release, command, *, wheelhouse, check_compiler, flash_wheelhouse=None):
     """Install candidate kernels without enabling them or failing baseline setup."""
     try:
         devices = visible_devices(torch)
@@ -274,15 +286,26 @@ def install_optional(torch, torch_release, command, *, wheelhouse, check_compile
             try:
                 if current is not None:
                     import_probe(number)
-                    result[name] = ('available', f'existing {current}; import verified; eligible GPUs {indices}')
+                    if number in (2, 3):
+                        flash_wheel.runtime_probe(number, indices)
+                        # A previously installed extension is usable, but
+                        # installation alone does not recreate its wheel.
+                        result[name] = ('available', f'existing {current}; GPU forward/backward verified; '
+                                                     'installed files are not an exported wheel')
+                    else:
+                        result[name] = ('available', f'existing {current}; import verified; eligible GPUs {indices}')
                 elif number in SHARED_NAMESPACE and installed(BACKENDS[SHARED_NAMESPACE[number]][0]):
                     result[name] = ('skipped', 'shared flash_attn/cute files with an installed backend; preserving it')
                 else:
                     install_one(number, torch, torch_release, [devices[i] for i in indices], command,
-                                wheelhouse=wheelhouse, check_compiler=check_compiler)
+                                wheelhouse=wheelhouse, check_compiler=check_compiler,
+                                **({'flash_wheelhouse': flash_wheelhouse} if flash_wheelhouse is not None else {}))
                     import_probe(number)
-                    result[name] = ('available', f'{installed(name) or pin}; import verified; eligible GPUs {indices}')
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    if number in (2, 3):
+                        flash_wheel.runtime_probe(number, indices)
+                    detail = 'GPU forward/backward verified' if number in (2, 3) else 'import verified'
+                    result[name] = ('available', f'{installed(name) or pin}; {detail}; eligible GPUs {indices}')
+            except (OSError, RuntimeError, ValueError, BadZipFile, subprocess.SubprocessError) as error:
                 result[name] = ('failed', str(error))
         status, detail = result[name]
         print(f'FlashAttention | {name} | {status.upper()}: {detail}', flush=True)

@@ -22,8 +22,10 @@ def fake_torch(*caps, cuda='12.6'):
 class FlashSetupTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(redirect_stdout(io.StringIO()))
-        self.ninja = self.enterContext(patch.object(flash.cuda_toolchain, 'ninja_build_env',
-                                                     side_effect=lambda env, **_: env))
+        self.runtime = self.enterContext(patch.object(flash.flash_wheel, 'runtime_probe'))
+        self.cache = self.enterContext(patch.object(flash.flash_wheel, 'matching', return_value=None))
+        self.export = self.enterContext(patch.object(flash.flash_wheel, 'export',
+                                                     return_value=Path('/fixture/exported.whl')))
 
     def test_capability_and_driver_policy(self):
         cuda = (12, 6)
@@ -104,24 +106,23 @@ class FlashSetupTests(unittest.TestCase):
                                   wheelhouse='/offline', check_compiler=lambda _: self.fail('compiler'))
             online.assert_not_called()
             run.assert_not_called()
-            self.ninja.assert_not_called()
+            self.export.assert_not_called()
             flash.install_one(3, torch, '2.12.0+cu126', [(9, 0)], command,
                               wheelhouse=None, check_compiler=lambda _: '12.6')
-            source = run.call_args.args[0]
-            self.assertIn(f'flash-attn-3 @ git+{flash.SOURCE_REPO}.git@{flash.SOURCE}#subdirectory=hopper', source)
-            self.assertNotIn('flash-attn-3==0.0.0', source)
-            self.assertIn('--no-build-isolation', source)
-            self.assertIn('-c', source)
-            self.assertEqual(run.call_args.kwargs['env']['FLASH_ATTENTION_FORCE_BUILD'], 'TRUE')
-            self.assertEqual(run.call_args.kwargs['env']['FLASH_ATTENTION_DISABLE_SM80'], 'TRUE')
+            self.assertIn('/fixture/exported.whl', run.call_args.args[0])
+            output, info, _, passed_command, _, env, compiler = self.export.call_args.args
+            self.assertEqual(info['source'], f'flash-attn-3 @ git+{flash.SOURCE_REPO}.git@{flash.SOURCE}#subdirectory=hopper')
+            self.assertEqual(info['requested_archs'], ['90a'])
+            self.assertIn('-c', passed_command)
+            self.assertEqual(env['FLASH_ATTENTION_FORCE_BUILD'], 'TRUE')
+            self.assertEqual(env['FLASH_ATTENTION_DISABLE_SM80'], 'TRUE')
 
             flash.install_one(2, torch, '2.12.0+cu126', [(9, 0)], command,
                               wheelhouse=None, check_compiler=lambda _: '12.6')
-            source = run.call_args.args[0]
-            self.assertIn(f'flash-attn=={flash.FA2}', source)
-            self.assertIn('--no-binary=flash-attn', source)
-            self.assertIn('--no-cache', source)
-            self.assertEqual(run.call_args.kwargs['env']['FLASH_ATTN_CUDA_ARCHS'], '90')
+            self.assertIn('/fixture/exported.whl', run.call_args.args[0])
+            _, info, _, _, _, env, _ = self.export.call_args.args
+            self.assertEqual(info['source'], f'flash-attn=={flash.FA2}')
+            self.assertEqual(env['FLASH_ATTN_CUDA_ARCHS'], '90')
             for cuda, extra in [('12.6', ''), ('13.0', '[cu13]')]:
                 with patch.object(flash, 'installed', return_value=None):
                     flash.install_one(4, fake_torch((9, 0), cuda=cuda), '2.12.0', [(9, 0)], command,
@@ -130,27 +131,24 @@ class FlashSetupTests(unittest.TestCase):
                 self.assertIn(f'flash-attn-4{extra}=={flash.FA4}', run.call_args.args[0])
                 self.assertIn(f'nvidia-cutlass-dsl{extra}=={flash.CUTLASS}', run.call_args.args[0])
 
-    def test_failed_ninja_repair_never_starts_source_build(self):
-        self.ninja.side_effect = RuntimeError('Ninja repair failed')
+    def test_failed_export_never_installs_source(self):
+        self.export.side_effect = RuntimeError('Ninja repair failed')
         with (patch.object(flash, 'published_fa2_wheel', return_value=None),
               patch.object(flash.subprocess, 'run') as run):
             with self.assertRaisesRegex(RuntimeError, 'Ninja repair failed'):
                 flash.install_one(2, fake_torch((8, 0)), '2.12.0+cu126', [(8, 0)], ['pip', 'install'],
                                   wheelhouse=None, check_compiler=lambda _: '12.6')
-            run.assert_called_once()
-            self.assertNotIn('--no-build-isolation', run.call_args.args[0])
+            run.assert_not_called()
 
-    def test_source_failure_explains_memory_pressure_without_automatic_retry(self):
-        torch = fake_torch((8, 0))
-        with (patch.object(flash, 'published_fa2_wheel', return_value=None),
-              patch.object(flash, 'source_env', return_value={'MAX_JOBS':'8','NVCC_THREADS':'1'}),
-              patch.object(flash.subprocess, 'run', side_effect=[None, subprocess.CalledProcessError(1, 'build')]) as run):
-            with self.assertRaisesRegex(RuntimeError, 'memory limit hit by itself does not prove an OOM kill') as failure:
-                flash.install_one(2, torch, '2.12.0+cu126', [(8, 0)], ['pip', 'install'],
-                                  wheelhouse=None, check_compiler=lambda _: '12.6')
-            self.assertIn('MAX_JOBS=2 NVCC_THREADS=1', str(failure.exception))
-            self.assertIn('No automatic retry', str(failure.exception))
-            self.assertEqual(run.call_count, 2)
+    def test_cached_export_reused_without_compiler_source_or_network(self):
+        self.cache.return_value = Path('/fixture/exact-cache.whl')
+        with (patch.object(flash, 'published_fa2_wheel') as online,
+              patch.object(flash.subprocess, 'run') as run):
+            flash.install_one(2, fake_torch((8, 0)), '2.12.0+cu126', [(8, 0)], ['pip', 'install'],
+                              wheelhouse=None, check_compiler=lambda _: self.fail('compiler should not run'))
+        online.assert_not_called()
+        self.export.assert_not_called()
+        self.assertEqual(run.call_args.args[0][-1], '/fixture/exact-cache.whl')
 
     def test_shared_cuda_installer_uses_same_pinned_torch_and_offline_mode(self):
         torch = fake_torch((8, 0))

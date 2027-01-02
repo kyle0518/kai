@@ -75,6 +75,15 @@ Follow the [three install routes in the README](../../README.md#1-install-the-en
 
 - **Portable wheel:** save both the `.whl` and matching `.whl.json` on persistent storage. The pinned source builds several architectures according to the actual toolkit (not only the build GPU); when `cuobjdump` is available, the manifest records compiled generic CUDA cubins. Setup checks those against visible targets and executes a tiny CUDA forward/backward/cache-update convolution. CUDA binary compatibility within a major architecture is not universal across GPU generations; older toolkits may omit newer GPU architectures. A wheel without recorded architecture evidence is not assumed portable just because its Torch ABI matches. Run `./kai doctor` on any new target.
 
+**FlashAttention 2/3 persistent wheels:** automatic source compilation first exports a native wheel and JSON manifest to the checkout `wheelhouse/`, then installs that very wheel. A later setup reuses an exact match before considering a published wheel or new compilation. To prebuild without installing:
+
+```bash
+.venv/bin/python -m training.build_flash_attention_wheel --backend fa2 --output wheelhouse
+# Use --backend fa3 for an eligible Hopper GPU.
+```
+
+Keep the original filename and matching `.whl.json` together. The exporter records the exact Torch release/build, CUDA version, C++ ABI, CPython ABI/patch, native wheel tags, target architecture set, pinned source, nvcc, SHA-256 and actual cubins when cuobjdump is available. Unknown cubin coverage is not GPU certification; setup runs a small target forward/backward check after installation. An already installed FlashAttention package with no saved wheel is not recovered as a wheel; explicitly prebuild to create one. Set `--flash-wheelhouse DIR` on setup to choose a different FlashAttention-only cache/output while other dependencies install normally. Existing `./kai setup --wheelhouse DIR` remains fully offline and needs every required wheel. Source builds use the same Ninja discovery/repair and CPU/RAM controls; FA4 stays binary-only. No failed build is automatically retried.
+
 **For all three routes:** if one required CUDA package fails, setup still attempts the independent packages and reports each as READY, FAILED or SKIPPED. A failing causal-conv1d build does not stop FLA or Liger installation. Successful packages remain installed; setup exits nonzero until every required package passes its applicable checks.
 
 ### CUDA Toolkit

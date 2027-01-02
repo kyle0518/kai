@@ -131,6 +131,14 @@ Strict reuse:
 bash training/setup-uv.sh --reuse-image --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
+Optional FlashAttention 2/3 source builds also save their wheel and JSON automatically. To prebuild one explicitly:
+
+```bash
+.venv/bin/python -m training.build_flash_attention_wheel --backend fa2 --output wheelhouse
+```
+
+Use `fa3` on eligible Hopper GPUs. Normal setup reuses the exact saved wheel; FA4 is binary-only.
+
 See [wheel compatibility and setup troubleshooting](docs/guides/environment.md#wheel-installation-and-export).
 
 <a id="activate-the-environment"></a>

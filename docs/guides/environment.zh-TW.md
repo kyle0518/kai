@@ -77,6 +77,15 @@ source .venv/bin/activate
 
 **三種路線均適用：**若某項 CUDA 必裝套件失敗，安裝器仍會嘗試不依賴該項目的其他套件，最後逐項顯示 READY、FAILED 或 SKIPPED。causal-conv1d 編譯失敗也不會阻擋 FLA 與 Liger 安裝。成功的套件會保留；所有必裝套件通過各自檢查前，setup 仍會以非零狀態結束。
 
+**FlashAttention 2／3 持久化 wheel：** setup 若需原始碼編譯，先匯出 wheel 與 JSON 至 checkout 的 `wheelhouse/`，再安裝同一個 wheel。之後 setup 優先重用完全相符的已存成果，再考慮官方 wheel 或重新編譯。也可事先匯出而不安裝：
+
+```bash
+.venv/bin/python -m training.build_flash_attention_wheel --backend fa2 --output wheelhouse
+# 相容 Hopper GPU 改用 --backend fa3。
+```
+
+請保留 wheel 原始檔名及同名 `.whl.json`。資料會記錄精確 Torch/CUDA/C++ ABI、CPython ABI 與版本、目標 GPU 架構、固定原始碼、nvcc、SHA-256，並在 cuobjdump 可用時記錄實際 cubin。沒有 cubin 證據不等於 GPU 已驗證；setup 安裝後會實測目標 forward/backward。只裝好套件、沒有保存 wheel 時，不代表可回復原 wheel；要保存需明確預編譯。setup 的 `--flash-wheelhouse DIR` 可指定 FlashAttention 專用的快取及輸出目錄，其他依賴照常安裝；既有 `./kai setup --wheelhouse DIR` 仍為完全離線路徑，須備齊所有必要 wheel。編譯沿用 Ninja 自動偵測／修復及 CPU/RAM 設定；FA4 仍只安裝預編譯版本，失敗不會自動重試。
+
 ### CUDA Toolkit
 
 從原始碼編譯需要真正安裝含相容 `nvcc` 的 CUDA 工具組和 C++ 編譯器。`nvidia-smi` 顯示的 CUDA 版本是驅動支援版本，不代表本機已安裝該版本的編譯工具。編譯前確認剛備妥的環境：

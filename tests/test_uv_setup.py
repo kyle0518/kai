@@ -405,6 +405,114 @@ else:
     def test_legacy_image_overlay_exports_via_inherited_pip(self):
         self._export_after_reuse(self.legacy_python(), '2.11.0+cu128', '12.8', '5.20.2')
 
+    def _flash_export_after_reuse(self, python, version, backend, compiler, cap):
+        import hashlib
+        import packaging
+        source = self.make_image(version, python)
+        sites = source.parent.parent/'lib'/('python3.10' if version.startswith('2.11') else 'python3.12')/'site-packages'
+        shutil.copytree(Path(packaging.__file__).parent, sites/'packaging')
+        with (sites/'torch/__init__.py').open('a') as file:
+            file.write(f'cuda.get_device_capability = lambda index: {cap!r}\n')
+        (sites/'torch/utils').mkdir()
+        (sites/'torch/utils/__init__.py').touch()
+        (sites/'torch/utils/cpp_extension.py').write_text('import os\nCUDA_HOME = os.environ.get("CUDA_HOME")\n')
+        for package,pin in (('nvidia_cublas_cu12','12.8.4.1'),('triton','3.6.0')):
+            info=sites/f'{package}-{pin}.dist-info'
+            info.mkdir()
+            (info/'METADATA').write_text(f'Name: {package.replace("_","-")}\nVersion: {pin}\n')
+        def snapshot():
+            return {str(p.relative_to(sites)):hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in sites.rglob('*') if p.is_file()}
+        before=snapshot()
+        prepared=self.run_setup('13.2','--reuse-image','--image-python',str(source),'--skip-kernels')
+        self.assertEqual(prepared.returncode,0,prepared.stdout+prepared.stderr)
+        for name in ('build_flash_attention_wheel.py','flash_setup.py','flash_wheel.py','gpu_kernels.py',
+                     'wheel_arch.py','stdlib_compat.py','cpu_resources.py'):
+            shutil.copy(ROOT/'training'/name,self.root/'training')
+        overlay=self.root/'.venv/lib'/sites.parent.name/'site-packages'
+        (overlay/'pip/__main__.py').write_text(r"""import json, os, pathlib, sys, zipfile, subprocess
+args=sys.argv[1:]
+with open(os.environ["TRACE"],"a") as trace:
+    trace.write("flash-pip "+json.dumps(args)+"\n")
+if "--version" in args:
+    print("pip fixture")
+elif args[0]=="install":
+    wheel=args[-1]
+    if wheel.endswith(".whl"):
+        assert "--only-binary=:all:" in args
+    else:
+        assert "--no-deps" in args
+        constraint=pathlib.Path(args[args.index("-c")+1])
+        with open(os.environ["TRACE"],"a") as trace:
+            trace.write(constraint.read_text())
+elif args[0]=="wheel":
+    assert "--no-build-isolation" in args and "--no-deps" in args
+    assert subprocess.check_output(["ninja","--version"],text=True).strip()=="1.13.2"
+    number=3 if "subdirectory=hopper" in args[-1] else 2
+    package="flash_attn_3" if number==3 else "flash_attn"
+    pin="3.0.0b1" if number==3 else "2.8.3.post2"
+    ver=pin+"+"+os.environ["FLASH_ATTN_LOCAL_VERSION"]
+    interp="cp"+str(sys.version_info.major)+str(sys.version_info.minor)
+    tag="cp39-abi3-linux_x86_64" if number==3 else interp+"-"+interp+"-linux_x86_64"
+    folder=package+"-"+ver+".dist-info"
+    path=pathlib.Path(args[args.index("--wheel-dir")+1])/(package+"-"+ver+"-"+tag+".whl")
+    with zipfile.ZipFile(path,"w") as wheel:
+        wheel.writestr("flash_attn_3/_C.abi3.so" if number==3 else "flash_attn_2_cuda.so",b"fixture")
+        wheel.writestr(folder+"/METADATA","Name: "+package.replace("_","-")+"\nVersion: "+ver+"\n")
+        wheel.writestr(folder+"/WHEEL","Root-Is-Purelib: false\nTag: "+tag+"\n")
+else:
+    raise RuntimeError("unexpected pip call")
+""")
+        self.fake('ninja','printf "1.13.2\\n"')
+        env={**self.env,'PATH':str(self.bin),'NVCC_RESULT':compiler,'CUDA_RESULT':'13.2',
+             'MAX_JOBS':'1','NVCC_THREADS':'1','PYTHONDONTWRITEBYTECODE':'1'}
+        command=[str(self.root/'.venv/bin/python'),'-m','training.build_flash_attention_wheel',
+                 '--backend',backend,'--output','wheelhouse']
+        result=subprocess.run(command,cwd=self.root,env=env,text=True,capture_output=True)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        wheel=next((self.root/'wheelhouse').glob('*.whl'))
+        info=json.loads((wheel.parent/(wheel.name+'.json')).read_text())
+        self.assertEqual(info['identity']['torch'],version)
+        self.assertEqual(info['identity']['backend'],int(backend[-1]))
+        self.assertEqual(info['sha256'],hashlib.sha256(wheel.read_bytes()).hexdigest())
+        trace=self.trace.read_text()
+        self.assertEqual(trace.count('flash-pip ["wheel"'),1)
+        self.assertIn('nvidia-cublas-cu12===12.8.4.1',trace)
+        self.assertIn('triton===3.6.0',trace)
+        # No nvcc is needed to reuse the exact stored artifact.
+        again=subprocess.run(command,cwd=self.root,env={**env,'NVCC_RESULT':''},
+                             text=True,capture_output=True)
+        self.assertEqual(again.returncode,0,again.stdout+again.stderr)
+        self.assertIn('Reusing verified FlashAttention wheel',again.stdout)
+        self.assertEqual(self.trace.read_text(),trace)
+        # Automatic setup's same cache path installs the verified wheel and
+        # cannot start a compile or fetch a different release.
+        code=f"""import torch, sys
+from pathlib import Path
+from training import flash_setup
+def fail(*args): raise RuntimeError("compiler called despite matching cache")
+flash_setup.install_one({int(backend[-1])},torch,{version!r},[{cap!r}],
+                        [sys.executable,"-m","pip","install"],wheelhouse=None,
+                        flash_wheelhouse=Path("wheelhouse"),check_compiler=fail)
+"""
+        install=subprocess.run([command[0],'-c',code],cwd=self.root,env={**env,'NVCC_RESULT':''},
+                               text=True,capture_output=True)
+        self.assertEqual(install.returncode,0,install.stdout+install.stderr)
+        self.assertIn(wheel.name,self.trace.read_text())
+        self.assertEqual(self.trace.read_text().count('flash-pip ["wheel"'),1)
+        self.assertEqual(before,snapshot())
+
+    def test_flash2_legacy_overlay_exports_and_reuses_exact_wheel(self):
+        self._flash_export_after_reuse(self.legacy_python(),'2.11.0+cu128','fa2','12.8',(8,0))
+
+    def test_flash3_primary_overlay_exports_and_reuses_exact_wheel(self):
+        self._flash_export_after_reuse(sys.executable,'2.12.0+cu130','fa3','13.0',(9,0))
+
+    def test_explicit_flash_wheelhouse_forwarded_by_setup(self):
+        result=self.run_setup('13.2','--no-reuse-image','--flash-wheelhouse','native wheels')
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertIn('gpu-kernels --uv --flash-wheelhouse '+str(self.bin/'native wheels'),self.trace.read_text())
+
     def test_unsupported_explicit_backend_and_unusable_image_fail_before_install(self):
         denied = self.run_setup('12.8', '--cuda-backend', 'cu130')
         self.assertNotEqual(denied.returncode, 0)

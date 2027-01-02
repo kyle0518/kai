@@ -130,6 +130,14 @@ bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 bash training/setup-uv.sh --reuse-image --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
+選用的 FlashAttention 2／3 原始碼編譯也會自動保存 wheel 與 JSON。若要先編譯：
+
+```bash
+.venv/bin/python -m training.build_flash_attention_wheel --backend fa2 --output wheelhouse
+```
+
+相容的 Hopper GPU 可指定 `fa3`；一般 setup 會重用完全相符的已存 wheel。FA4 僅安裝預編譯版本。
+
 詳見 [wheel 相容性與安裝排錯](docs/guides/environment.zh-TW.md#wheel-安裝與匯出)。
 
 <a id="啟用環境"></a>

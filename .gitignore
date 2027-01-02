@@ -63,3 +63,6 @@ __pycache__/
 
 # Verified source-build tooling (standalone, no image package writes)
 .kai-build-tools/
+
+# Persistent compiled native wheels and their build manifests
+wheelhouse/

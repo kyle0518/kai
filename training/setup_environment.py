@@ -183,19 +183,27 @@ def argv(argv):
     kernels.add_argument('--skip-kernels', action='store_true',
                          help='prepare pinned CUDA PyTorch only, then run .venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse')
     kernels.add_argument('--causal-wheel', type=Path, help='reuse this wheel; install other packages normally')
+    parser.add_argument('--flash-wheelhouse', type=Path,
+                        help='look for/export FlashAttention 2/3 wheels here; other packages use normal install')
     args = parser.parse_args(argv)
     try:
         requested_profile(args)
     except ValueError as error:
         parser.error(str(error))
-    if args.cpu and (args.skip_kernels or args.causal_wheel or args.reuse_image or args.image_python):
-        parser.error('--cpu is not compatible with --skip-kernels, --causal-wheel, --reuse-image or --image-python')
+    if args.cpu and (args.skip_kernels or args.causal_wheel or args.flash_wheelhouse or args.reuse_image or args.image_python):
+        parser.error('--cpu is not compatible with --skip-kernels, --causal-wheel, --flash-wheelhouse, --reuse-image or --image-python')
     if args.no_reuse_image and args.image_python:
         parser.error('--image-python cannot be combined with --no-reuse-image')
     if args.causal_wheel:
         args.causal_wheel = args.causal_wheel.absolute()
         if not args.causal_wheel.is_file():
             parser.error(f'No file at --causal-wheel path: {args.causal_wheel}')
+    if args.flash_wheelhouse:
+        args.flash_wheelhouse = args.flash_wheelhouse.absolute()
+        if args.skip_kernels:
+            parser.error('--flash-wheelhouse cannot be combined with --skip-kernels')
+        if args.flash_wheelhouse.exists() and not args.flash_wheelhouse.is_dir():
+            parser.error('--flash-wheelhouse must be a directory')
     if not shutil.which('uv'):
         parser.error('uv was not found. Install it first using the README.')
     return args
@@ -440,6 +448,8 @@ def prepare(args):
         flags = ['--uv'] if source is None else []
         if args.causal_wheel:
             flags += ['--causal-wheel', str(args.causal_wheel)]
+        if args.flash_wheelhouse:
+            flags += ['--flash-wheelhouse', str(args.flash_wheelhouse)]
         run([PYTHON, '-m', 'training.gpu_kernels', *flags],
             extra_env={'PIP_CONSTRAINT': str(constraint)} if source else None)
         if source is not None:

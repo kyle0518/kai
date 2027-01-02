@@ -15,7 +15,7 @@ KAI 的 Qwen3.5-2B 包含 **6 層完整注意力**和 **18 層 Gated DeltaNet**�
 
 ### 選用的外部 FlashAttention
 
-標準 CUDA setup 與 `./kai setup` 都會辨識可見 GPU 架構，評估外部 FlashAttention 後端。只在相容時安裝，不會將訓練從 SDPA 自動切換；每個後端會顯示 AVAILABLE（套件可匯入）、UNSUPPORTED（不支援）、SKIPPED（略過）或 FAILED（失敗）。實際啟用前仍要用 GPU 驗證數值與吞吐量。
+標準 CUDA setup 與 `./kai setup` 都會辨識可見 GPU 架構，評估外部 FlashAttention 後端。只在相容時安裝，不會將訓練從 SDPA 自動切換；每個後端會顯示 AVAILABLE（FA2/3 目標 forward/backward 已驗證；FA4 套件可匯入）、UNSUPPORTED（不支援）、SKIPPED（略過）或 FAILED（失敗）。實際啟用前仍要用 GPU 驗證數值與吞吐量。
 
 - FA2 使用固定版 `flash-attn==2.8.3.post2`，支援符合條件的 SM8／SM9（CUDA 12.8 以上亦可考慮 SM100／SM120）。優先使用符合 ABI 的官方 wheel；沒有 wheel 時，使用相容的本機 CUDA 編譯器建置固定版原始碼。FA3 只在 SM90 使用固定的原廠 Hopper 原始碼，不安裝 PyPI 上已撤回的空套件。編譯可能需要較久。
 - FA4 使用固定版官方 `flash-attn-4` beta wheel 和 CUTLASS DSL，支援相容的新一代 GPU；驅動程式需支援 DSL 對應的 CUDA 12.9 或 13.1（依 PyTorch CUDA 系列而定）。FA2 和 FA4 共用套件檔案，安裝器保留已安裝的版本，避免互相覆蓋。混合 GPU 環境可為符合條件的卡安裝後端，但訓練所選的每張卡都需相容。
@@ -96,7 +96,7 @@ bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 KAI 自動偵測 CPU affinity、容器 CPU 配額及受 cgroup 限制的可用 RAM。本機訓練 ranks 與同時執行的 Verify lanes 共用資源，不會每個程序各自用滿整台主機。
 
 - **causal-conv1d：**固定 1.7.0 原始碼只有 3 個 CUDA 檔案（每個 `nvcc --threads 4`）和 1 個 C++ 檔案，因此最多有 4 個可同時編譯的工作。預設依 CPU、RAM 估算選最大的合理並行數並預留空間。wheel 編譯及 setup 的原始碼編譯都會印出選擇依據。wheel 編譯的 `--jobs N` 優先於環境變數 `MAX_JOBS=N`，兩者都沒指定才自動選擇。
-- **FlashAttention 2／3 原始碼編譯：**依實際架構數、CPU 和 RAM 分配 Ninja 的 `MAX_JOBS` 及 nvcc 內部的 `NVCC_THREADS`，可用同名環境變數覆寫。已編譯的 wheel 或 FlashAttention 4 安裝不走這套原始碼編譯。
+- **FlashAttention 2／3 原始碼編譯：**依實際架構數、CPU 和 RAM 分配 Ninja 的 `MAX_JOBS` 及 nvcc 內部的 `NVCC_THREADS`，可用同名環境變數覆寫。原始碼編譯結果與 ABI/SHA 資料會保留在 FlashAttention 快取（預設 wheelhouse）；相符的已存 wheel、官方預編譯 wheel 或 FlashAttention 4 安裝不走這套原始碼編譯。
 - **Triton／GDN 與 Inductor：**支援的 FLA 冷啟動候選編譯依各 rank／lane 的 CPU 和 RAM 自動分配，可用 `--gdn-compile-workers N` 設上限（1 為串行）；GPU 調校仍依序執行。`torch.compile` 的 Inductor 也採同一套資源分配，不固定限制 32 workers；可用 `TORCHINDUCTOR_COMPILE_THREADS` 覆寫。
 - **資料準備：**`clean`、`prepare` 按 CPU、RAM 和實際資料量決定 workers，可用 `--jobs N` 覆寫。Tokenizer 會分配每個 rank 的 CPU，並保留 `RAYON_NUM_THREADS` 明確設定。
 
