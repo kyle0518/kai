@@ -9,11 +9,14 @@ import shutil
 import site
 import subprocess
 import sys
+import sysconfig
 
 if __package__:
     from .dependency_profiles import PROFILES, profile_for_stack, profile_for_runtime
+    from . import cuda_toolchain
 else:
     from dependency_profiles import PROFILES, profile_for_stack, profile_for_runtime
+    import cuda_toolchain
 
 ROOT = Path(__file__).resolve().parents[1]
 VENV = ROOT / '.venv'
@@ -33,8 +36,8 @@ def release(text):
 def driver_cuda():
     try:
         output = subprocess.run(['nvidia-smi'], check=True, text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, LC_ALL='C')).stdout
-    except (OSError, subprocess.CalledProcessError) as error:
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, LC_ALL='C'), timeout=10).stdout
+    except (OSError, subprocess.SubprocessError) as error:
         detail = getattr(error, 'stdout', None) or str(error)
         raise ValueError(f'Cannot see an NVIDIA GPU with nvidia-smi. Check GPU allocation and the driver. {detail}') from error
     match = re.search(r'CUDA\s+Version:\s*([0-9]+\.[0-9]+)', output)
@@ -51,18 +54,12 @@ def toolkit_cuda():
     # An explicitly set but broken CUDA_HOME is not a different toolkit.
     root = os.environ.get('CUDA_HOME') or os.environ.get('CUDA_PATH')
     nvcc = Path(root) / 'bin/nvcc' if root else Path(shutil.which('nvcc') or '/usr/local/cuda/bin/nvcc')
-    try:
-        output = subprocess.check_output([str(nvcc), '--version'], text=True, stderr=subprocess.STDOUT,
-                                         env=dict(os.environ, LC_ALL='C'))
-        match = re.search(r'\brelease (\d+\.\d+)', output)
-        return (release(match[1]), str(nvcc)) if match else (None, str(nvcc))
-    except (OSError, subprocess.CalledProcessError, ValueError):
-        return None, str(nvcc)
+    compiler, _ = cuda_toolchain.read_nvcc(nvcc)
+    return compiler, str(nvcc)
 
 
 def compatible_toolkit(backend, toolkit):
-    needed = BACKENDS[backend]
-    return toolkit is not None and toolkit[0] == needed[0] and toolkit >= needed
+    return cuda_toolchain.compatible(BACKENDS[backend], toolkit)
 
 
 def select_backend(driver, toolkit, profile, requested=None):
@@ -92,7 +89,7 @@ def requested_profile(args):
     return explicit
 
 
-def probe(profile_name='auto'):
+def probe(profile_name='auto', *, require_gpu=True):
     info = dict(python=sys.executable, prefix=sys.prefix, python_version=list(sys.version_info[:2]),
                 sites=[], status='incompatible')
     supported = {v for profile in PROFILES.values() for v in profile.python_versions}
@@ -127,7 +124,7 @@ def probe(profile_name='auto'):
             overlay = Path(sys.prefix) / 'kai-image.json'
             if not overlay.is_file():
                 return dict(info, reason='PyTorch is not installed in a known Python site-packages directory.')
-        if backend != 'cpu':
+        if backend != 'cpu' and require_gpu:
             if not torch.cuda.is_available() or not torch.cuda.device_count():
                 return dict(info, reason='Installed CUDA PyTorch cannot initialize a visible GPU.')
             # Validate the actual runtime and device kernel support, not just
@@ -161,9 +158,10 @@ def clean_env():
     return env
 
 
-def inspect(python, profile_name='auto'):
+def inspect(python, profile_name='auto', *, require_gpu=True):
     try:
-        run = subprocess.run([str(python), __file__, '_probe', profile_name], check=True, text=True,
+        flags = [] if require_gpu else ['--no-gpu-check']
+        run = subprocess.run([str(python), __file__, '_probe', profile_name, *flags], check=True, text=True,
                              capture_output=True, env=clean_env())
         return json.loads(run.stdout.splitlines()[-1])
     except (OSError, subprocess.CalledProcessError, ValueError, IndexError) as error:
@@ -303,7 +301,7 @@ def image_match(args, wanted, driver, toolkit):
             backend = select_backend(driver, toolkit, profile, args.cuda_backend)
             # --skip-kernels is also the prebuild path; do not pick a
             # conflicting image when a matching compiler family is available.
-            if (not args.cuda_backend and not args.causal_wheel
+            if (not args.reuse_image and not args.cuda_backend and not args.causal_wheel
                     and compatible_toolkit(backend, toolkit) and candidate != backend):
                 okay = False
                 current['reason'] = f'Image uses {candidate}, but the installed toolkit matches {backend}.'
@@ -312,6 +310,28 @@ def image_match(args, wanted, driver, toolkit):
         reasons.append(f'{interpreter}: ' + current.get('reason',
                       f'Image build {candidate} does not match the requested profile, CUDA backend or driver.'))
     return None, None, '; '.join(reasons) or 'No active Python interpreter was found.'
+
+
+def image_constraints(source, profile):
+    return {'torch': source['torch'], **source.get('native', {}), **profile.package_pins()}
+
+
+def verify_image_overlay():
+    # Only the setup-created overlay uses inherited image packages. Validate
+    # identity in a fresh interpreter without requiring a visible GPU to compile.
+    record = Path(sys.prefix)/'kai-image.json'
+    if not record.is_file():
+        if (Path(sysconfig.get_path('purelib'))/'kai-image.pth').is_file():
+            raise ValueError('Image overlay record is missing; move .venv aside and rerun setup.')
+        return None, None
+    if record != RECORD:
+        raise ValueError('Image-backed setup/build must use this checkout’s .venv/bin/python.')
+    validate_prefix()
+    source = json.loads(record.read_text())
+    current = inspect(sys.executable, require_gpu=False)
+    same_image(source, current)
+    profile = PROFILES[current['profile']]
+    return source, profile
 
 
 def install_training_dependencies(profile, source, backend):
@@ -327,7 +347,7 @@ def install_training_dependencies(profile, source, backend):
         # dependencies in the local venv, with original Torch constrained.
         print('Checking pinned training dependencies in the image-backed overlay (no Torch download).', flush=True)
         constraint = VENV/'kai-image-constraints.txt'
-        constraints = {'torch': source['torch'], **source.get('native', {}), **profile.package_pins()}
+        constraints = image_constraints(source, profile)
         constraint.write_text(''.join(f'{name}==={value}\n' for name, value in constraints.items()))
         run([PYTHON, '-m', 'pip', 'install', '--disable-pip-version-check', '-c', constraint,
              '-r', profile.requirements])
@@ -404,14 +424,16 @@ def prepare(args):
     if not args.cpu and not compatible_toolkit(backend, toolkit):
         print(f'Warning: CUDA {BACKENDS[backend][0]}.{BACKENDS[backend][1]} PyTorch can use the driver/runtime, '
               'but the active nvcc is missing or does not match its toolkit. '
-              'Native source builds may need a matching toolkit; use --skip-kernels or a compatible --causal-wheel.', flush=True)
+              'Native source builds may need a matching toolkit; use --skip-kernels or a compatible --causal-wheel. '
+              'Run ./kai doctor --toolchain for build prerequisites.', flush=True)
     constraint = install_training_dependencies(profile, source, backend)
     current = inspect(PYTHON, profile.name)
     validate_installed(current, profile, None if args.cpu else backend, driver, args.cpu,
                        standard=source is None)
     run([PYTHON, __file__, '_verify-training', profile.name])
     if args.skip_kernels:
-        print('CUDA base environment ready; GPU kernel setup was skipped.\n'
+        print('CUDA base environment ready; GPU kernel setup was skipped. Native build readiness is not certified.\n'
+              'Diagnose: ./kai doctor --toolchain\n'
               'Build the wheel: .venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse\n'
               'Finish setup: bash training/setup-uv.sh --causal-wheel PATH_TO_WHEEL', flush=True)
     elif not args.cpu:
@@ -446,8 +468,8 @@ def verify_training(profile_name=None):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 3 and sys.argv[1] == '_probe':
-        print(json.dumps(probe(sys.argv[2])))
+    if sys.argv[1:2] == ['_probe'] and (len(sys.argv) == 3 or sys.argv[3:] == ['--no-gpu-check']):
+        print(json.dumps(probe(sys.argv[2], require_gpu=len(sys.argv) == 3)))
     elif len(sys.argv) in (2, 3) and sys.argv[1] == '_verify-training':
         verify_training(sys.argv[2] if len(sys.argv) == 3 else None)
     else:

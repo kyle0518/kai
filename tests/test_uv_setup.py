@@ -17,7 +17,7 @@ class UVSetupTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory(prefix='kai uv ')))
         (self.root/'training').mkdir()
-        for name in ('setup-uv.sh', 'setup_environment.py', 'dependency_profiles.py',
+        for name in ('setup-uv.sh', 'setup_environment.py', 'dependency_profiles.py', 'cuda_toolchain.py',
                      'requirements-sft.txt', 'requirements-sft-legacy.txt'):
             shutil.copy(ROOT/'training'/name, self.root/'training')
         for name in ('requirements.txt', 'requirements-legacy.txt'):
@@ -257,6 +257,114 @@ printf 'Cuda compilation tools, release %s, V%s\\n' "$NVCC_RESULT" "$NVCC_RESULT
         self.assertIn('installed toolkit matches cu126', result.stdout)
         self.assertIn('torch==2.12.0+cu126', self.trace.read_text())
         self.assertFalse((self.root/'.venv/kai-image.json').exists())
+
+    def test_strict_reuse_preserves_compatible_image_with_mismatched_compiler(self):
+        source = self.make_image('2.12.0+cu130')
+        self.env['NVCC_RESULT'] = '12.8'
+        result = self.run_setup('13.2', '--reuse-image', '--image-python', str(source), '--skip-kernels')
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        self.assertIn('Native build readiness is not certified', result.stdout)
+        self.assertIn('active nvcc is missing or does not match', result.stdout)
+        self.assertEqual(json.loads((self.root/'.venv/kai-image.json').read_text())['torch'], '2.12.0+cu130')
+        self.assertNotIn('pip install', self.trace.read_text())
+
+    def _export_after_reuse(self, python, version, compiler, transformer):
+        import hashlib
+        import tarfile
+        import io
+        from training import build_causal_conv1d_wheel as exporter
+        source = self.make_image(version, python)
+        sites = source.parent.parent / 'lib' / ('python3.10' if version.startswith('2.11') else 'python3.12') / 'site-packages'
+        # Provide inherited native package metadata and the exact CUDA_HOME
+        # selection of the fake Torch image. Do not touch actual Torch/GPU.
+        for package, pin in (('nvidia_cublas_cu12', '12.8.4.1'), ('triton', '3.6.0')):
+            info = sites/f'{package}-{pin}.dist-info'
+            info.mkdir()
+            (info/'METADATA').write_text(f'Name: {package.replace("_", "-")}\nVersion: {pin}\n')
+        (sites/'torch/utils').mkdir()
+        (sites/'torch/utils/__init__.py').touch()
+        (sites/'torch/utils/cpp_extension.py').write_text('import os\nCUDA_HOME = os.environ.get("CUDA_HOME")\n')
+        def snapshot():
+            return {str(p.relative_to(sites)): hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in sites.rglob('*') if p.is_file()}
+        before = snapshot()
+        prepared = self.run_setup('13.2', '--reuse-image', '--image-python', str(source), '--skip-kernels')
+        self.assertEqual(prepared.returncode, 0, prepared.stdout+prepared.stderr)
+        initial_trace = self.trace.read_text()
+        self.assertNotIn('pip install', initial_trace)
+        # Use the actual module entry point and an exact hash-pinned synthetic
+        # source. Fake only the pip boundary/native output so no CUDA/index
+        # access is necessary. Retain the actual overlay identity probes.
+        for name in ('build_causal_conv1d_wheel.py', 'gpu_kernels.py', 'wheel_arch.py',
+                     'stdlib_compat.py', 'cpu_resources.py'):
+            shutil.copy(ROOT/'training'/name, self.root/'training')
+        archive = self.root/'source.tar.gz'
+        with tarfile.open(archive, 'w:gz') as tar:
+            content = b'# source fixture'
+            member = tarfile.TarInfo(exporter.SOURCE_NAME + '/setup.py')
+            member.size = len(content)
+            tar.addfile(member, io.BytesIO(content))
+        path = self.root/'training/build_causal_conv1d_wheel.py'
+        path.write_text(path.read_text().replace(exporter.SOURCE_SHA256,
+                        hashlib.sha256(archive.read_bytes()).hexdigest()))
+        overlay_sites = self.root/'.venv/lib'/sites.parent.name/'site-packages'
+        (overlay_sites/'pip/__main__.py').write_text(r"""import json, os, pathlib, sys, zipfile
+args = sys.argv[1:]
+with open(os.environ["TRACE"], "a") as trace:
+    trace.write("image-pip " + json.dumps(args) + "\n")
+if args[0] == "install":
+    assert "--no-deps" in args
+    path = pathlib.Path(args[args.index("-c")+1])
+    with open(os.environ["TRACE"], "a") as trace:
+        trace.write(path.read_text())
+elif args[0] == "wheel":
+    assert "--no-deps" in args and "--no-build-isolation" in args
+    tag = "1.7.0+" + os.environ["CAUSAL_CONV1D_LOCAL_VERSION"]
+    dest = pathlib.Path(args[args.index("--wheel-dir")+1])
+    with zipfile.ZipFile(dest / ("causal_conv1d-" + tag + "-fixture.whl"), "w") as wheel:
+        wheel.writestr("causal_conv1d_cuda.so", b"fixture")
+        wheel.writestr("causal_conv1d-" + tag + ".dist-info/METADATA",
+                       "Name: causal-conv1d\nVersion: " + tag + "\n")
+else:
+    raise RuntimeError("unexpected pip call")
+""")
+        exported = subprocess.run([str(self.root/'.venv/bin/python'), '-m',
+                                   'training.build_causal_conv1d_wheel', '--source-archive', str(archive),
+                                   '--output', 'wheelhouse', '--jobs', '1'],
+                                  cwd=self.root, env={**self.env, 'NVCC_RESULT': compiler,
+                                                      'PYTHONDONTWRITEBYTECODE': '1'},
+                                  text=True, capture_output=True)
+        self.assertEqual(exported.returncode, 0, exported.stdout+exported.stderr)
+        trace = self.trace.read_text()[len(initial_trace):]
+        self.assertIn('image-pip ["install"', trace)
+        self.assertIn('image-pip ["wheel"', trace)
+        self.assertIn('torch==='+version, trace)
+        self.assertIn('nvidia-cublas-cu12===12.8.4.1', trace)
+        self.assertIn('triton===3.6.0', trace)
+        self.assertIn('transformers==='+transformer, trace)
+        self.assertNotIn('uv', trace.replace(str(self.root), ''))
+        self.assertEqual(before, snapshot())
+        info = json.loads(next((self.root/'wheelhouse').glob('*.whl.json')).read_text())
+        self.assertEqual((info['torch'], info['nvcc']), (version, compiler))
+        shadow = self.root/'shadow'
+        (shadow/'torch').mkdir(parents=True)
+        shutil.copy(sites/'torch/__init__.py', shadow/'torch/__init__.py')
+        trace_before = self.trace.read_text()
+        blocked = subprocess.run([str(self.root/'.venv/bin/python'), '-m',
+                                  'training.build_causal_conv1d_wheel', '--source-archive', str(archive),
+                                  '--output', 'blocked-wheelhouse'], cwd=self.root,
+                                 env={**self.env, 'NVCC_RESULT': compiler, 'PYTHONPATH': str(shadow),
+                                      'PYTHONDONTWRITEBYTECODE': '1'}, text=True, capture_output=True)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn('different PyTorch than the protected image', blocked.stderr)
+        self.assertEqual(self.trace.read_text(), trace_before)
+        self.assertFalse((self.root/'blocked-wheelhouse').exists())
+
+    def test_primary_image_overlay_exports_via_inherited_pip(self):
+        self._export_after_reuse(sys.executable, '2.12.0+cu130', '13.0', '5.27.1')
+
+    def test_legacy_image_overlay_exports_via_inherited_pip(self):
+        self._export_after_reuse(self.legacy_python(), '2.11.0+cu128', '12.8', '5.20.2')
 
     def test_unsupported_explicit_backend_and_unusable_image_fail_before_install(self):
         denied = self.run_setup('12.8', '--cuda-backend', 'cu130')

@@ -396,6 +396,45 @@ class KernelInstallTests(unittest.TestCase):
         self.assertIn('liger-kernel: SKIPPED', out.getvalue())
         self.assertNotIn('CUDA packages ready:', out.getvalue())
 
+    def test_direct_image_install_preserves_native_pins_even_with_uv_requested(self):
+        from training import dependency_profiles, setup_environment, container_runtime
+        profile = dependency_profiles.PROFILES['legacy']
+        installed = '2.11.0+cu128'
+        image = {'torch': installed, 'native': {'nvidia-cublas-cu12': '12.8.4.1', 'triton': '3.6.0'}}
+        torch = SimpleNamespace(version=SimpleNamespace(cuda='12.8'))
+        versions = {'torch': installed, 'causal-conv1d': kernels.CAUSAL,
+                    'flash-linear-attention': kernels.FLA, 'fla-core': kernels.FLA,
+                    'liger-kernel': kernels.LIGER, 'triton': '3.6.0'}
+        def release(name):
+            if name not in versions:
+                raise kernels.PackageNotFoundError(name)
+            return versions[name]
+        calls = []
+        def invoke(command, **kwargs):
+            calls.append(command)
+            if '-c' in command:
+                pins = Path(command[command.index('-c')+1]).read_text()
+                self.assertIn('torch===2.11.0+cu128', pins)
+                self.assertIn('nvidia-cublas-cu12===12.8.4.1', pins)
+                self.assertIn('triton===3.6.0', pins)
+                self.assertIn('transformers===5.20.2', pins)
+                self.assertEqual(command[:4], [sys.executable, '-m', 'pip', 'install'])
+            return SimpleNamespace(returncode=0)
+        with (patch.object(sys, 'version_info', (3, 10)),
+              patch.object(setup_environment, 'verify_image_overlay', return_value=(image, profile)),
+              patch.object(setup_environment, 'inspect', return_value=image),
+              patch.object(setup_environment, 'same_image') as same,
+              patch.object(kernels, 'version', side_effect=release),
+              patch.object(kernels, '_install_causal'),
+              patch.object(kernels.subprocess, 'run', side_effect=invoke),
+              patch('training.flash_setup.install_optional'),
+              patch.dict(sys.modules, torch=torch),
+              patch.object(container_runtime, 'version', return_value=installed)):
+            kernels.install(torch, uv=True)
+            container_runtime.setup([])
+        self.assertGreater(same.call_count, 1)
+        self.assertEqual(sum('install' in call for call in calls), 3)
+
     def test_compiler_errors_distinguish_driver_and_toolkit(self):
         with (patch.dict(sys.modules, {'torch.utils.cpp_extension': SimpleNamespace(CUDA_HOME=None)}),
               patch.object(kernels.subprocess, 'check_output') as invoke,
@@ -415,7 +454,8 @@ class KernelInstallTests(unittest.TestCase):
                   patch.object(kernels.subprocess, 'check_output', return_value='Cuda tools, release 12.6, V12.6') as nvcc,
                   self.assertRaisesRegex(RuntimeError, r'12.6.*does not match PyTorch CUDA 13.0')):
                 kernels.check_compiler('13.0')
-            nvcc.assert_called_once_with([str(root/'bin/nvcc'), '--version'], text=True)
+            self.assertEqual(nvcc.call_args.args[0], [str(root/'bin/nvcc'), '--version'])
+            self.assertEqual(nvcc.call_args.kwargs['timeout'], 10)
             with (patch.dict(sys.modules, {'torch.utils.cpp_extension': SimpleNamespace(CUDA_HOME=folder)}),
                   patch.object(kernels.subprocess, 'check_output', return_value='Cuda tools, release 13.0, V13.0')):
                 self.assertEqual(kernels.check_compiler('13.0'), '13.0')

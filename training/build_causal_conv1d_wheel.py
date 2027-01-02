@@ -38,10 +38,11 @@ else:
     from stdlib_compat import file_digest
 
 if __package__:
-    from . import gpu_kernels, wheel_arch
+    from . import gpu_kernels, wheel_arch, setup_environment
 else:
     import gpu_kernels
     import wheel_arch
+    import setup_environment
 
 SOURCE_NAME = f'causal_conv1d-{gpu_kernels.CAUSAL}'
 SOURCE_URL = ('https://files.pythonhosted.org/packages/f4/d1/'
@@ -84,7 +85,19 @@ def wheel_metadata(wheel, expected):
 def build(output, torch, *, archive=None, jobs=None):
     if not torch.version.cuda:
         raise ValueError(f'Activate the target CUDA-enabled PyTorch environment first.\n{UV_PREBUILD_HINT}')
+    # In a setup-created image overlay, uv does not resolve inherited .pth
+    # distributions. Use the active pip and preserve the entire native stack.
+    image, profile = setup_environment.verify_image_overlay()
     installed = version('torch')
+    if image is not None:
+        actual = (torch.__version__, torch.version.cuda, int(torch._C._GLIBCXX_USE_CXX11_ABI),
+                  str(Path(torch.__file__).resolve()), getattr(torch.version, 'git_version', None))
+        expected_identity = tuple(image.get(k) for k in ('torch', 'cuda', 'abi', 'origin', 'git_version'))
+        if actual != expected_identity or installed != image['torch']:
+            raise ValueError('Active Python imported a different PyTorch than the protected image; '
+                             'remove PYTHONPATH overrides and use the checkout .venv.')
+    if not hasattr(tarfile, 'data_filter'):
+        raise ValueError('Safe tar extraction is unavailable; update to a patched Python 3.10 or newer release.')
     compiler = gpu_kernels.check_compiler(torch.version.cuda)
     abi = int(torch._C._GLIBCXX_USE_CXX11_ABI)
     build_tag = gpu_kernels.causal_build_tag(torch, installed)
@@ -96,8 +109,10 @@ def build(output, torch, *, archive=None, jobs=None):
         out = tmp / 'dist'
         out.mkdir()
         constraint = tmp / 'torch.txt'
-        constraint.write_text(f'torch==={installed}\n', encoding='utf-8')
-        uv = shutil.which('uv')
+        pins = (setup_environment.image_constraints(image, profile) if image is not None
+                else {'torch': installed})
+        constraint.write_text(''.join(f'{name}==={value}\n' for name, value in pins.items()), encoding='utf-8')
+        uv = shutil.which('uv') if image is None else None
         if uv:
             installer = [uv, 'pip', 'install', '--python', sys.executable]
             builder = [uv, 'build', '--wheel', '--python', sys.executable, '--out-dir', str(out),
@@ -106,11 +121,23 @@ def build(output, torch, *, archive=None, jobs=None):
             installer = [sys.executable, '-m', 'pip', 'install']
             builder = [sys.executable, '-m', 'pip', 'wheel', '--wheel-dir', str(out),
                        '--no-build-isolation', '--no-deps', '--no-cache-dir', str(source)]
-        subprocess.run([*installer, '-c', str(constraint), *gpu_kernels.CAUSAL_BUILD_TOOLS], check=True)
+        # An image install must never replace the source Torch/native ABI.
+        options = {'env': setup_environment.clean_env()} if image is not None else {}
+        no_deps = ['--no-deps'] if image is not None else []
+        subprocess.run([*installer, '-c', str(constraint), *no_deps, *gpu_kernels.CAUSAL_BUILD_TOOLS], check=True, **options)
+        if image is not None:
+            setup_environment.same_image(image, setup_environment.inspect(sys.executable, require_gpu=False))
         env = gpu_kernels.causal_build_env(jobs=jobs)
+        if image is not None:
+            # Retain compiler flags but remove unsafe package/path overrides.
+            for key in ('PYTHONPATH', 'PYTHONHOME', 'PIP_TARGET', 'PIP_PREFIX', 'PIP_USER', 'PIP_CONSTRAINT'):
+                env.pop(key, None)
+            env.update({k: v for k, v in setup_environment.clean_env().items() if k.startswith(('PIP_', 'PYTHON'))})
         env['CAUSAL_CONV1D_LOCAL_VERSION'] = build_tag
         print(f'Building causal-conv1d {expected} with nvcc {compiler}. No training is launched.', flush=True)
         subprocess.run(builder, env=env, check=True)
+        if image is not None:
+            setup_environment.same_image(image, setup_environment.inspect(sys.executable, require_gpu=False))
         wheels = list(out.glob('*.whl'))
         if len(wheels) != 1:
             raise ValueError(f'Expected exactly one compiled wheel, got {len(wheels)}')

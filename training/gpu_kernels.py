@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import platform
 import re
-from shlex import quote
 from shutil import copyfile
 import subprocess
 import sys
@@ -302,29 +301,11 @@ def wheel_published(wheel):
 def check_compiler(torch_cuda):
     from torch.utils.cpp_extension import CUDA_HOME
 
-    # The NVIDIA driver may advertise CUDA 13 even when the host has no
-    # toolkit or only a CUDA 12 nvcc. Check the toolkit picked by PyTorch.
-    probe = ('import torch; from torch.utils.cpp_extension import CUDA_HOME; '
-             'print("PyTorch CUDA:", torch.version.cuda); print("CUDA_HOME:", CUDA_HOME)')
-    hint = (f'\nCUDA_HOME: {CUDA_HOME or "not found"}. '
-            "nvidia-smi reports driver CUDA compatibility, not the installed CUDA toolkit or nvcc.\n"
-            'Check the target environment and compiler:\n'
-            '  nvidia-smi\n  command -v nvcc && nvcc --version\n'
-            f'  {quote(sys.executable)} -c {quote(probe)}\n'
-            f'Install a matching CUDA {torch_cuda} toolkit and C++ compiler, set CUDA_HOME to its actual '
-            'installation directory, or use --causal-wheel with a matching prebuilt wheel.')
-    if not CUDA_HOME or not (nvcc := Path(CUDA_HOME) / 'bin/nvcc').is_file():
-        raise RuntimeError(f'Building causal-conv1d from source requires a CUDA toolkit '
-                           f'with nvcc matching PyTorch CUDA {torch_cuda}.' + hint)
-    try:
-        release = subprocess.check_output([str(nvcc), '--version'], text=True)
-    except (OSError, subprocess.CalledProcessError) as error:
-        raise RuntimeError(f'Could not run CUDA compiler {nvcc} --version: {error}.' + hint) from error
-    found = re.search(r'\brelease (\d+\.\d+)', release)
-    if not found or found[1].split('.')[0] != torch_cuda.split('.')[0]:
-        actual = found[1] if found else 'unknown version'
-        raise RuntimeError(f'CUDA compiler {nvcc} ({actual}) does not match PyTorch CUDA {torch_cuda}.' + hint)
-    return found[1]
+    if __package__:
+        from . import cuda_toolchain
+    else:
+        import cuda_toolchain
+    return cuda_toolchain.check_compiler(torch_cuda, CUDA_HOME)
 
 
 def causal_build_env(*, jobs=None):
@@ -429,6 +410,16 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None):
     # Select the exact supported Torch/Python profile before running any
     # installer. The legacy profile must never negotiate primary HF pins.
     profile = profile_for_runtime(torch_version=installed)
+    if __package__:
+        from . import setup_environment
+    else:
+        import setup_environment
+    image, _ = setup_environment.verify_image_overlay()
+    if image is not None:
+        # Inherited .pth distributions are visible to pip, not uv. Carry the
+        # same baseline constraints even when invoked directly via kai setup.
+        uv = False
+        print('CUDA setup: preserving the image-backed Torch/native packages.', flush=True)
     if causal_wheel is not None and wheelhouse is not None:
         raise ValueError('Use --causal-wheel for one file or --wheelhouse for all offline dependencies, not both')
     if uv:
@@ -445,8 +436,12 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None):
 
     def same_torch():
         try:
-            return version('torch') == installed
-        except PackageNotFoundError:
+            if version('torch') != installed:
+                return False
+            if image is not None:
+                setup_environment.same_image(image, setup_environment.inspect(sys.executable, require_gpu=False))
+            return True
+        except (PackageNotFoundError, ValueError):
             return False
 
     def attempt(name, operation):
@@ -468,7 +463,9 @@ def install(torch, *, uv=False, wheelhouse=None, causal_wheel=None):
     with TemporaryDirectory(prefix='kai-cuda-packages-') as folder:
         tmp = Path(folder)
         constraint = tmp / 'torch.txt'
-        constraint.write_text(f'torch==={installed}\n', encoding='utf-8')
+        pins = (setup_environment.image_constraints(image, profile) if image is not None
+                else {'torch': installed})
+        constraint.write_text(''.join(f'{name}==={value}\n' for name, value in pins.items()), encoding='utf-8')
         command.extend(['-c', str(constraint)])
         attempt('causal-conv1d', lambda: _install_causal(
             torch, installed, command, tmp=tmp, wheelhouse=wheelhouse, causal_wheel=causal_wheel,

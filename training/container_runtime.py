@@ -35,29 +35,41 @@ def setup(argv):
     if torch.version.cuda is None:
         p.exit(1, 'CPU-only PyTorch: install CUDA-enabled PyTorch in the active environment. Nothing was installed.\n')
     from .dependency_profiles import profile_for_runtime
+    from . import setup_environment
     try:
         profile = profile_for_runtime(torch_version=installed)
-    except ValueError as error:
+        image, _ = setup_environment.verify_image_overlay()
+    except (ValueError, OSError) as error:
         p.exit(1, f'{error} Nothing was installed.\n')
     # pip can otherwise silently replace the image’s CUDA build while resolving training dependencies.
     with TemporaryDirectory(prefix='kai-install-') as tmp:
         constraint = Path(tmp) / 'torch.txt'
-        constraint.write_text(f'torch==={installed}\n', encoding='utf-8')
+        pins = (setup_environment.image_constraints(image, profile) if image is not None
+                else {'torch': installed})
+        constraint.write_text(''.join(f'{name}==={value}\n' for name, value in pins.items()), encoding='utf-8')
         source = ['--no-index', '--find-links', str(args.wheelhouse)] if args.wheelhouse else []
         try:
             subprocess.run([sys.executable, '-m', 'pip', 'install', *source, '-c', str(constraint),
-                            '-r', str(profile.requirements)], check=True)
+                            '-r', str(profile.requirements)], check=True,
+                            **({'env': setup_environment.clean_env()} if image is not None else {}))
+            if image is not None:
+                setup_environment.same_image(image, setup_environment.inspect(sys.executable, require_gpu=False))
             gpu_flags = ['--wheelhouse', str(args.wheelhouse)] if args.wheelhouse else []
             if args.causal_wheel is not None:
                 gpu_flags.extend(['--causal-wheel', str(args.causal_wheel.absolute())])
-            subprocess.run([sys.executable, str(Path(__file__).with_name('gpu_kernels.py')), *gpu_flags], check=True)
-        except (subprocess.CalledProcessError, OSError) as exc:
+            subprocess.run([sys.executable, str(Path(__file__).with_name('gpu_kernels.py')), *gpu_flags], check=True,
+                           **({'env': setup_environment.clean_env()} if image is not None else {}))
+        except (subprocess.CalledProcessError, OSError, ValueError) as exc:
             p.exit(1, f'Could not install the training packages with {sys.executable}: {exc}. '
                       f'{UV_SETUP_HINT}\n')
     print(f'Installed training dependencies; kept torch {installed}. Next: ./kai doctor')
 
 
 def doctor(argv):
+    if '--toolchain' in argv or '--compile-probe' in argv:
+        from . import cuda_toolchain
+        return cuda_toolchain.main(argv)
+
     from .diagnostics import gpu_suite
     if any(flag == '--gpu-tests' or flag.startswith('--gpu-tests=') for flag in argv):
         check_python(argparse.ArgumentParser(prog='kai doctor'))
@@ -72,6 +84,7 @@ def doctor(argv):
 
     p = argparse.ArgumentParser(prog='kai doctor', description='Check the actual training Python and visible GPUs.')
     gpu_suite.add_option(p)
+    p.add_argument('--toolchain', action='store_true', help='diagnose native build prerequisites without training; see --toolchain --help')
     add_gdn_options(p)
     add_token_batching_options(p)
     from . import execution
