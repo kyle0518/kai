@@ -16,9 +16,11 @@ from zipfile import BadZipFile, ZipFile
 
 if __package__:
     from .dependency_profiles import profile_for_runtime
+    from . import cuda_toolchain
     from .stdlib_compat import file_digest
 else:
     from dependency_profiles import profile_for_runtime
+    import cuda_toolchain
     from stdlib_compat import file_digest
 
 
@@ -26,7 +28,7 @@ FLA = '0.6.2'
 CAUSAL = '1.7.0'
 LIGER = '0.8.7'
 PACKAGES = {'flash-linear-attention': FLA, 'causal-conv1d': CAUSAL}
-CAUSAL_BUILD_TOOLS = ('setuptools>=77.0.3', 'wheel', 'packaging', 'ninja')
+CAUSAL_BUILD_TOOLS = ('setuptools>=77.0.3', 'wheel', 'packaging')
 RELEASES = 'https://github.com/Dao-AILab/causal-conv1d/releases/download'
 RELEASE_API = 'https://api.github.com/repos/Dao-AILab/causal-conv1d/releases/tags'
 
@@ -301,10 +303,6 @@ def wheel_published(wheel):
 def check_compiler(torch_cuda):
     from torch.utils.cpp_extension import CUDA_HOME
 
-    if __package__:
-        from . import cuda_toolchain
-    else:
-        import cuda_toolchain
     return cuda_toolchain.check_compiler(torch_cuda, CUDA_HOME)
 
 
@@ -371,7 +369,7 @@ def _install_causal(torch, installed, command, *, tmp, wheelhouse, causal_wheel,
                 check_compiler(torch.version.cuda)
                 subprocess.run([*command, *CAUSAL_BUILD_TOOLS], check=True)
                 subprocess.run([*native, *no_cache, '--no-build-isolation', f'causal-conv1d=={CAUSAL}'],
-                               env=causal_build_env(), check=True)
+                               env=cuda_toolchain.ninja_build_env(causal_build_env(), installer=command), check=True)
 
 
 def _protected_constraints(path, outcomes):

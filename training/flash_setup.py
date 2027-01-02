@@ -16,6 +16,11 @@ from packaging.tags import sys_tags
 from packaging.utils import parse_wheel_filename
 from packaging.version import Version
 
+if __package__:
+    from . import cuda_toolchain
+else:
+    import cuda_toolchain
+
 FA2 = '2.8.3.post2'
 FA3 = '3.0.0b1'
 FA4 = '4.0.0b45'
@@ -23,7 +28,7 @@ CUTLASS = '4.6.2'
 SOURCE = '49774b31c8d1172a5b28f72e9aed0f322bf4ccba'  # official FA2 v2.8.3.post2 tag, includes FA3 hopper/
 SOURCE_REPO = 'https://github.com/Dao-AILab/flash-attention'
 BACKENDS = {2: ('flash-attn', FA2), 3: ('flash-attn-3', FA3), 4: ('flash-attn-4', FA4)}
-BUILD_TOOLS = ('setuptools>=77.0.3', 'wheel', 'packaging', 'ninja', 'psutil')
+BUILD_TOOLS = ('setuptools>=77.0.3', 'wheel', 'packaging', 'psutil')
 # FA2's pinned distribution also contains flash_attn/cute; FA4 would overwrite
 # those files and uninstalling/reinstalling either could break the other one.
 SHARED_NAMESPACE = {2: 4, 4: 2}
@@ -218,8 +223,21 @@ def install_one(number, torch, torch_release, capabilities, command, *, wheelhou
             f'{name} @ git+{SOURCE_REPO}.git@{SOURCE}#subdirectory=hopper')
     no_cache = '--no-cache' if command[0] == 'uv' else '--no-cache-dir'
     source_only = [f'--no-binary={name}'] if number == 2 else []
-    subprocess.run([*command, no_cache, *source_only, '--no-build-isolation', spec],
-                   env=source_env(number, capabilities), check=True)
+    env = cuda_toolchain.ninja_build_env(source_env(number, capabilities), installer=command)
+    try:
+        subprocess.run([*command, no_cache, *source_only, '--no-build-isolation', spec],
+                       env=env, check=True)
+    except subprocess.CalledProcessError as error:
+        jobs, threads = int(env['MAX_JOBS']), int(env['NVCC_THREADS'])
+        lower = max(1, min(2, jobs // 2)) if jobs > 0 else 1
+        retry = (f'If memory pressure is evident, retry with MAX_JOBS={lower} NVCC_THREADS=1.'
+                 if jobs != 1 or threads != 1 else
+                 'Already using a single job/thread; inspect compiler diagnostics and available RAM.')
+        raise RuntimeError(f'{name} source compilation failed (exit {error.returncode}) with '
+                           f'MAX_JOBS={jobs}, NVCC_THREADS={threads}. '
+                           'Check the actual compiler output and cgroup memory.events/peak against its limit; '
+                           'a memory limit hit by itself does not prove an OOM kill. '
+                           + retry + ' No automatic retry was started.') from error
 
 
 def install_optional(torch, torch_release, command, *, wheelhouse, check_compiler):

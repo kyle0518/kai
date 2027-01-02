@@ -60,3 +60,6 @@ __pycache__/
 .vscode/
 .idea/
 .DS_Store
+
+# Verified source-build tooling (standalone, no image package writes)
+.kai-build-tools/

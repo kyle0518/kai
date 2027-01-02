@@ -38,11 +38,12 @@ else:
     from stdlib_compat import file_digest
 
 if __package__:
-    from . import gpu_kernels, wheel_arch, setup_environment
+    from . import gpu_kernels, wheel_arch, setup_environment, cuda_toolchain
 else:
     import gpu_kernels
     import wheel_arch
     import setup_environment
+    import cuda_toolchain
 
 SOURCE_NAME = f'causal_conv1d-{gpu_kernels.CAUSAL}'
 SOURCE_URL = ('https://files.pythonhosted.org/packages/f4/d1/'
@@ -133,6 +134,7 @@ def build(output, torch, *, archive=None, jobs=None):
             for key in ('PYTHONPATH', 'PYTHONHOME', 'PIP_TARGET', 'PIP_PREFIX', 'PIP_USER', 'PIP_CONSTRAINT'):
                 env.pop(key, None)
             env.update({k: v for k, v in setup_environment.clean_env().items() if k.startswith(('PIP_', 'PYTHON'))})
+        env = cuda_toolchain.ninja_build_env(env, installer=installer)
         env['CAUSAL_CONV1D_LOCAL_VERSION'] = build_tag
         print(f'Building causal-conv1d {expected} with nvcc {compiler}. No training is launched.', flush=True)
         subprocess.run(builder, env=env, check=True)

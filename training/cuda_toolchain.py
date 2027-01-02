@@ -1,5 +1,6 @@
 """Read-only native build diagnostics. Never install or change OS packages."""
 import argparse
+import importlib
 import os
 from pathlib import Path
 import re
@@ -7,8 +8,11 @@ import shlex
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tarfile
 from tempfile import TemporaryDirectory
+
+NINJA_PIN = "1.13.2"
 
 
 def compatible(runtime, compiler):
@@ -25,6 +29,123 @@ def read_nvcc(path):
         return None, f'Could not run CUDA compiler {path} --version: {error}'
     match = re.search(r'\brelease (\d+)\.(\d+)', output)
     return (tuple(map(int, match.groups())), None) if match else (None, 'Unknown nvcc release')
+
+
+def _ninja_probe(directory, env, scripts):
+    executable = Path(directory)/'ninja'
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        return None
+    # This exact environment goes to the native build's subprocess.
+    paths = dict.fromkeys([str(executable.parent), *scripts, *env.get('PATH', os.defpath).split(os.pathsep)])
+    build_env = dict(env, PATH=os.pathsep.join(p for p in paths if p))
+    try:
+        result = subprocess.run([str(executable), '--version'], env=build_env,
+                                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    version = result.stdout.strip()
+    if result.returncode or not re.match(r'\d+\.\d+', version):
+        return None
+    return build_env, executable, version
+
+
+def _report_ninja(result):
+    build_env, executable, version = result
+    target = executable.parent.parent
+    if target.parent == _ninja_tools_root() and target.name.startswith('ninja-'):
+        # FA2's setup_requires and FA3's install_requires reference Ninja
+        # metadata. Expose only our no-deps tool target to the build child,
+        # never add it to the active interpreter or write image site-packages.
+        prior = build_env.get('PYTHONPATH')
+        build_env['PYTHONPATH'] = os.pathsep.join([str(target), *([prior] if prior else [])])
+    print(f'Ninja source build | {executable} ({version}) | '
+          f'MAX_JOBS={build_env.get("MAX_JOBS", "auto")}, '
+          f'NVCC_THREADS={build_env.get("NVCC_THREADS", "upstream default")}', flush=True)
+    return build_env
+
+
+def _ninja_tools_root():
+    return Path(__file__).resolve().parents[1]/'.kai-build-tools'
+
+
+def _install_ninja(env, scripts, installer, wheelhouse, root):
+    # Never reinstall into the active image/venv: even if its Ninja metadata
+    # exists but its executable is missing, a fresh target has no packages to
+    # uninstall or replace. Publish only a verified, standalone tool.
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise RuntimeError(f'Unsafe Ninja tools directory: {root}')
+    root.mkdir(mode=0o700, exist_ok=True)
+    with TemporaryDirectory(prefix='.ninja-stage-', dir=root) as folder:
+        staging = Path(folder)
+        command = [*installer, '--target', str(staging), '--no-deps', '--only-binary=:all:']
+        if wheelhouse is not None:
+            command += ['--no-index', '--find-links', str(wheelhouse)]
+        command.append(f'ninja=={NINJA_PIN}')
+        clean = dict(env)
+        # An explicit target is the only package destination. Do not consult
+        # host pip config or inherited PYTHONPATH site packages.
+        for key in ('PYTHONPATH', 'PYTHONHOME', 'PIP_TARGET', 'PIP_PREFIX', 'PIP_USER',
+                    'UV_TARGET', 'UV_PREFIX', 'UV_SYSTEM_PYTHON'):
+            clean.pop(key, None)
+        clean.update(PIP_CONFIG_FILE=os.devnull, PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
+        print(f'No working Ninja found; installing only ninja=={NINJA_PIN} into {root} '
+              '(no dependencies or image changes).', flush=True)
+        try:
+            subprocess.run(command, env=clean, check=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RuntimeError(f'Could not install project-local Ninja: {error}. '
+                               'Provide a working Ninja or compatible offline wheel; no serial build started.') from error
+        if _ninja_probe(staging/'bin', env, scripts) is None:
+            raise RuntimeError('Ninja installation did not produce a working executable; '
+                               'no serial build started. Check the wheel and build environment.')
+        # Preserve existing cache entries (including broken ones); this unique
+        # atomic directory rename also allows concurrent build invocations.
+        target = root/f'ninja-{NINJA_PIN}-{staging.name.rsplit("-", 1)[-1]}'
+        staging.rename(target)
+    result = _ninja_probe(target/'bin', env, scripts)
+    if result is None:
+        raise RuntimeError('Project-local Ninja failed its final executable check; no serial build started.')
+    return result
+
+
+def ninja_build_env(env, *, installer=None, wheelhouse=None):
+    """Find, install if necessary and expose a real Ninja executable.
+
+    Package metadata is not sufficient: validate the actual executable, even
+    if setup invoked an absolute .venv Python without activating its bin dir.
+    Prefer already-installed active, inherited or system tools; otherwise use
+    a private target-only installation. Never allow silent serial fallback.
+    """
+    scripts = [str(Path(sys.executable).absolute().parent), sysconfig.get_path('scripts')]
+    candidates = list(scripts)
+    try:
+        importlib.invalidate_caches()
+        package = importlib.import_module('ninja')
+        if directory := getattr(package, 'BIN_DIR', None):
+            candidates.append(str(directory))
+    except (ImportError, OSError, RuntimeError, AttributeError):
+        pass
+    candidates.extend(env.get('PATH', os.defpath).split(os.pathsep))
+    root = _ninja_tools_root()
+    if root.is_dir() and not root.is_symlink():
+        candidates.extend(str(folder/'bin') for folder in sorted(root.glob('ninja-*'))
+                          if folder.is_dir() and not folder.is_symlink())
+    checked = set()
+    for candidate in candidates:
+        if not candidate:
+            continue
+        directory = os.path.abspath(candidate)
+        if directory in checked:
+            continue
+        checked.add(directory)
+        if result := _ninja_probe(directory, env, scripts):
+            return _report_ninja(result)
+    if installer is not None:
+        return _report_ninja(_install_ninja(env, scripts, installer, wheelhouse, root))
+    raise RuntimeError(
+        'No working Ninja executable found for the active Python or on PATH. '
+        'An installed ninja Python package is not sufficient: its binary may be missing or broken. '
+        'No serial build started; run a normal source setup to install a project-local Ninja.')
 
 
 def installed_version(package):

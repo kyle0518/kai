@@ -124,6 +124,7 @@ def test_already_installed_or_published_wheel_that_fails_gpu_is_rebuilt(tmp_path
           patch.object(gpu_kernels, 'wheel_published', return_value=True),
           patch.object(gpu_kernels, 'check_compiler') as compiler,
           patch.object(gpu_kernels, 'causal_build_env', return_value={}),
+          patch.object(gpu_kernels.cuda_toolchain, 'ninja_build_env', side_effect=lambda env, **_:env),
           patch.object(gpu_kernels.subprocess, 'run', side_effect=invoke)):
         gpu_kernels._install_causal(target,'2.12.0+cu126',['pip','install'],
                                     tmp=tmp_path,wheelhouse=None,causal_wheel=None,

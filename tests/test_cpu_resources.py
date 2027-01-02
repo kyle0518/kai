@@ -121,14 +121,24 @@ def test_native_build_overrides_and_automatic_env_use_exact_shared_policy(capsys
 
 
 def test_flash_attention_controls_real_nvcc_threads_without_fixed_two_job_ceiling():
-    ample=cpu.Budget(64,160*G,None)
+    # No fixed two-job ceiling: a genuinely ample memory budget can use
+    # every core. A narrower cgroup follows the per-TU memory floor.
+    ample=cpu.Budget(64,600*G,None)
     assert cpu.flash_build_jobs({},architectures=1,resources=ample)[:2]==(64,1)
     assert cpu.flash_build_jobs({},architectures=2,resources=ample)[:2]==(32,2)
     assert cpu.flash_build_jobs({},architectures=2,resources=cpu.Budget(5,80*G,None))[:2]==(5,1)
     assert cpu.flash_build_jobs({},architectures=2,resources=cpu.Budget(8,4*G,None))[:2]==(1,1)
     limited=cpu.Budget(24,12*G,7*G)
-    assert cpu.flash_build_jobs({},architectures=1,resources=limited)[:2]==(2,1)
+    assert cpu.flash_build_jobs({},architectures=1,resources=limited)[:2]==(1,1)
     assert cpu.flash_build_jobs({'NVCC_THREADS':'2'},architectures=1,resources=limited)[:2]==(1,2)
+    gpu_tw=cpu.Budget(8,80*G,21*G)
+    jobs, threads, reason=cpu.flash_build_jobs({},architectures=1,resources=gpu_tw)
+    assert (jobs,threads)==(2,1)
+    assert '9.0 GiB/job' in reason and 'not measured' in reason
+    jobs, threads, reason=cpu.flash_build_jobs({'MAX_JOBS':'8','NVCC_THREADS':'1'},architectures=1,resources=gpu_tw)
+    assert (jobs,threads)==(8,1) and 'estimate exceeds detected headroom' in reason
+    # Threads no longer linearly reduce the large backward TU footprint.
+    assert cpu.flash_build_jobs({},architectures=1,resources=cpu.Budget(64,160*G,None))[:2]==(17,1)
     assert cpu.flash_build_jobs({'MAX_JOBS':'7','NVCC_THREADS':'5'},architectures=1,resources=limited)[:2]==(7,5)
     assert cpu.flash_build_jobs({'NVCC_THREADS':'0'},architectures=1,resources=ample)[:2]==(1,0)
     with patch.object(cpu,'budget',return_value=ample),patch.dict(flash_setup.os.environ,{},clear=True):

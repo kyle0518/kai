@@ -308,17 +308,38 @@ printf 'Cuda compilation tools, release %s, V%s\\n' "$NVCC_RESULT" "$NVCC_RESULT
         path.write_text(path.read_text().replace(exporter.SOURCE_SHA256,
                         hashlib.sha256(archive.read_bytes()).hexdigest()))
         overlay_sites = self.root/'.venv/lib'/sites.parent.name/'site-packages'
-        (overlay_sites/'pip/__main__.py').write_text(r"""import json, os, pathlib, sys, zipfile
+        # Broken metadata is present but its executable is absent; PATH is
+        # isolated from the host Ninja. The real source entry point must
+        # repair only a checkout-local target and preserve image identity.
+        (overlay_sites/'ninja').mkdir()
+        (overlay_sites/'ninja/__init__.py').write_text(f'BIN_DIR = {str(self.root/".venv/bin")!r}\n')
+        (overlay_sites/'ninja-1.13.2.dist-info').mkdir()
+        (overlay_sites/'ninja-1.13.2.dist-info/METADATA').write_text('Name: ninja\nVersion: 1.13.2\n')
+        (overlay_sites/'pip/__main__.py').write_text(r"""import json, os, pathlib, subprocess, sys, zipfile
 args = sys.argv[1:]
 with open(os.environ["TRACE"], "a") as trace:
     trace.write("image-pip " + json.dumps(args) + "\n")
 if args[0] == "install":
     assert "--no-deps" in args
-    path = pathlib.Path(args[args.index("-c")+1])
-    with open(os.environ["TRACE"], "a") as trace:
-        trace.write(path.read_text())
+    if "--target" in args:
+        assert "--only-binary=:all:" in args
+        assert args[-1] == "ninja==1.13.2"
+        target = pathlib.Path(args[args.index("--target")+1])
+        assert target.parent.name == ".kai-build-tools"
+        (target / "bin").mkdir()
+        binary = target / "bin/ninja"
+        binary.write_text("#!/bin/sh\n echo 1.13.2\n")
+        binary.chmod(0o755)
+    else:
+        assert "ninja" not in args
+        path = pathlib.Path(args[args.index("-c")+1])
+        with open(os.environ["TRACE"], "a") as trace:
+            trace.write(path.read_text())
 elif args[0] == "wheel":
     assert "--no-deps" in args and "--no-build-isolation" in args
+    ninja_version = subprocess.check_output(["ninja", "--version"], text=True).strip()
+    with open(os.environ["TRACE"], "a") as trace:
+        trace.write("build ninja " + ninja_version + "\n")
     tag = "1.7.0+" + os.environ["CAUSAL_CONV1D_LOCAL_VERSION"]
     dest = pathlib.Path(args[args.index("--wheel-dir")+1])
     with zipfile.ZipFile(dest / ("causal_conv1d-" + tag + "-fixture.whl"), "w") as wheel:
@@ -331,7 +352,7 @@ else:
         exported = subprocess.run([str(self.root/'.venv/bin/python'), '-m',
                                    'training.build_causal_conv1d_wheel', '--source-archive', str(archive),
                                    '--output', 'wheelhouse', '--jobs', '1'],
-                                  cwd=self.root, env={**self.env, 'NVCC_RESULT': compiler,
+                                  cwd=self.root, env={**self.env, 'NVCC_RESULT': compiler, 'PATH': str(self.bin),
                                                       'PYTHONDONTWRITEBYTECODE': '1'},
                                   text=True, capture_output=True)
         self.assertEqual(exported.returncode, 0, exported.stdout+exported.stderr)
@@ -342,6 +363,24 @@ else:
         self.assertIn('nvidia-cublas-cu12===12.8.4.1', trace)
         self.assertIn('triton===3.6.0', trace)
         self.assertIn('transformers==='+transformer, trace)
+        self.assertIn('build ninja 1.13.2', trace)
+        self.assertEqual(trace.count('"--target"'), 1)
+        self.assertFalse((self.root/'.venv/bin/ninja').exists())
+        self.assertTrue(any((self.root/'.kai-build-tools').glob('ninja-*/bin/ninja')))
+        # Reuse a working system/PATH executable instead of repairing again,
+        # even though the active Ninja package is still broken.
+        self.fake('ninja', 'printf "1.11.1\\n"')
+        start = self.trace.read_text()
+        reused = subprocess.run([str(self.root/'.venv/bin/python'), '-m',
+                                 'training.build_causal_conv1d_wheel', '--source-archive', str(archive),
+                                 '--output', 'system-wheelhouse', '--jobs', '1'],
+                                cwd=self.root, env={**self.env, 'NVCC_RESULT': compiler, 'PATH': str(self.bin),
+                                                    'PYTHONDONTWRITEBYTECODE': '1'},
+                                text=True, capture_output=True)
+        self.assertEqual(reused.returncode, 0, reused.stdout+reused.stderr)
+        extra = self.trace.read_text()[len(start):]
+        self.assertIn('build ninja 1.11.1', extra)
+        self.assertNotIn('"--target"', extra)
         self.assertNotIn('uv', trace.replace(str(self.root), ''))
         self.assertEqual(before, snapshot())
         info = json.loads(next((self.root/'wheelhouse').glob('*.whl.json')).read_text())

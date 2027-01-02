@@ -18,6 +18,12 @@ from training import gpu_kernels as kernels
 class KernelInstallTests(unittest.TestCase):
     torch = SimpleNamespace(version=SimpleNamespace(cuda='12.6'))
 
+    def setUp(self):
+        # These tests mock the package installer and CUDA, so inject only the
+        # executable boundary; the real Ninja path/repair is tested separately.
+        self.ninja = self.enterContext(patch.object(kernels.cuda_toolchain, 'ninja_build_env',
+                                                     side_effect=lambda env, **_: env))
+
     def calls(self, *, wheelhouse=None, wheel='https://official.example/package.whl', uv=False,
               published=False, download_returncode=0):
         calls = []
@@ -59,6 +65,7 @@ class KernelInstallTests(unittest.TestCase):
         self.assertFalse(any(wheel in cmd for cmd, _ in calls))
         upstream.assert_called_once_with(self.torch, '2.12.0+cu126')
         compiler.assert_called_once_with('12.6')
+        self.ninja.assert_called_once()
         installs = [cmd for cmd, _ in calls if 'install' in cmd]
         self.assertTrue(all('--torch-backend=cu126' in cmd for cmd in installs))
         builds = [(cmd, kwargs) for cmd, kwargs in calls if '--no-build-isolation' in cmd]
@@ -81,6 +88,7 @@ class KernelInstallTests(unittest.TestCase):
 
     def test_wheelhouse_has_no_network_or_source_fallback(self):
         calls, upstream, compiler, catalog = self.calls(wheelhouse=Path('/staged/wheels'))
+        self.ninja.assert_not_called()
         upstream.assert_not_called()
         catalog.assert_not_called()
         compiler.assert_not_called()

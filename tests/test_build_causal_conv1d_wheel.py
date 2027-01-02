@@ -23,6 +23,8 @@ class WheelExportTests(unittest.TestCase):
         self.torch = SimpleNamespace(version=SimpleNamespace(cuda='13.0'),
                                      _C=SimpleNamespace(_GLIBCXX_USE_CXX11_ABI=True))
         self.version = '1.7.0+cu130.torch2.12.0.cu130.abi1'
+        self.ninja = self.enterContext(patch.object(export.cuda_toolchain, 'ninja_build_env',
+                                                     side_effect=lambda env, **_: env))
 
     def archive(self):
         archive = self.root / 'causal-source.tar.gz'
@@ -128,6 +130,7 @@ class WheelExportTests(unittest.TestCase):
                     export.build(dest, self.torch, archive=archive, jobs=3)
                 self.assertEqual(info['sha256'], sha256(wheel.read_bytes()).hexdigest())
         self.assertEqual(len(calls), 8)
+        self.assertEqual(self.ninja.call_count, 4)
 
     def test_empty_wheel_is_not_a_successful_cuda_build(self):
         wheel = self.root / 'cpu.whl'

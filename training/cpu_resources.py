@@ -20,8 +20,12 @@ CAUSAL_NVCC_THREADS = 4
 CAUSAL_CUDA_RAM = 4 * GIB
 CAUSAL_CPP_RAM = GIB
 BUILD_RESERVE = GIB
-# FA2 v2.8.3.post2 setup.py estimates 8–9 GiB/job with four nvcc
-# threads. Use its upper estimate, scaled by actual nvcc threads.
+# FA2 v2.8.3.post2 documents 8–9 GiB per job. A large backward CUDA
+# translation unit also has substantial base compiler memory: reducing
+# --threads does not make the entire TU footprint scale linearly.
+# Keep the upstream upper estimate as a per-job floor and scale above it
+# for larger explicit thread counts. This is conservative, not measured.
+FLASH_MIN_RAM_PER_JOB = 9 * GIB
 FLASH_RAM_PER_THREAD = 9 * GIB // 4
 TRITON_RAM_PER_WORKER = GIB
 INDUCTOR_RAM_PER_WORKER = 2 * GIB
@@ -275,11 +279,14 @@ def flash_build_jobs(env, *, architectures, resources=None):
     jobs = _job_override(env, 'MAX_JOBS')
     explicit_jobs = jobs is not None
 
+    def job_ram(n):
+        return max(FLASH_MIN_RAM_PER_JOB, FLASH_RAM_PER_THREAD * n)
+
     def pool(n):
         # NVCC_THREADS=0 explicitly requests all underlying CPUs; do not
         # multiply it by a pool of additional automatic ninja jobs.
         demand = n if n > 0 else resources.cpus
-        return (resources.workers(FLASH_RAM_PER_THREAD * demand, reserve=BUILD_RESERVE,
+        return (resources.workers(job_ram(demand), reserve=BUILD_RESERVE,
                                   cpu_per_worker=demand) if jobs is None else jobs)
 
     if threads is None:
@@ -289,16 +296,16 @@ def flash_build_jobs(env, *, architectures, resources=None):
         # more translation units and/or avoid a single-job memory failure.
         choices = [(pool(n), n) for n in range(1, min(resources.cpus, max(1, architectures)) + 1)]
         feasible = [(j, n) for j, n in choices if j > 0 and resources.fits(
-            cpu=j * n, ram=BUILD_RESERVE + j * n * FLASH_RAM_PER_THREAD)]
+            cpu=j * n, ram=BUILD_RESERVE + j * job_ram(n))]
         _, threads = max(feasible, key=lambda x: (x[0]*x[1], x[1]), default=choices[0])
     if jobs is None:
         jobs = pool(threads)
     thread_demand = threads if threads > 0 else resources.cpus
-    demand = BUILD_RESERVE + jobs * thread_demand * FLASH_RAM_PER_THREAD
+    demand = BUILD_RESERVE + jobs * job_ram(thread_demand)
     warning = ('; estimate exceeds detected headroom' if jobs > 0 and
                not resources.fits(cpu=jobs * thread_demand, ram=demand) else '')
     memory = ('unlimited Ninja jobs: total peak unknown' if jobs == 0 else
-              f'estimated minimum RAM {demand/GIB:.1f} GiB')
+              f'conservative RAM estimate {demand/GIB:.1f} GiB ({job_ram(thread_demand)/GIB:.1f} GiB/job; not measured)')
     if threads == 0:
         memory += '; explicit nvcc all-CPU mode may exceed the detected quota'
     return jobs, threads, (f'FlashAttention compile | MAX_JOBS={jobs} '

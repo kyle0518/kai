@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 import io
 import json
+import subprocess
 from pathlib import Path
 from importlib.metadata import PackageNotFoundError
 from tempfile import TemporaryDirectory
@@ -21,6 +22,8 @@ def fake_torch(*caps, cuda='12.6'):
 class FlashSetupTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(redirect_stdout(io.StringIO()))
+        self.ninja = self.enterContext(patch.object(flash.cuda_toolchain, 'ninja_build_env',
+                                                     side_effect=lambda env, **_: env))
 
     def test_capability_and_driver_policy(self):
         cuda = (12, 6)
@@ -101,6 +104,7 @@ class FlashSetupTests(unittest.TestCase):
                                   wheelhouse='/offline', check_compiler=lambda _: self.fail('compiler'))
             online.assert_not_called()
             run.assert_not_called()
+            self.ninja.assert_not_called()
             flash.install_one(3, torch, '2.12.0+cu126', [(9, 0)], command,
                               wheelhouse=None, check_compiler=lambda _: '12.6')
             source = run.call_args.args[0]
@@ -125,6 +129,28 @@ class FlashSetupTests(unittest.TestCase):
                 self.assertIn('--only-binary=:all:', run.call_args.args[0])
                 self.assertIn(f'flash-attn-4{extra}=={flash.FA4}', run.call_args.args[0])
                 self.assertIn(f'nvidia-cutlass-dsl{extra}=={flash.CUTLASS}', run.call_args.args[0])
+
+    def test_failed_ninja_repair_never_starts_source_build(self):
+        self.ninja.side_effect = RuntimeError('Ninja repair failed')
+        with (patch.object(flash, 'published_fa2_wheel', return_value=None),
+              patch.object(flash.subprocess, 'run') as run):
+            with self.assertRaisesRegex(RuntimeError, 'Ninja repair failed'):
+                flash.install_one(2, fake_torch((8, 0)), '2.12.0+cu126', [(8, 0)], ['pip', 'install'],
+                                  wheelhouse=None, check_compiler=lambda _: '12.6')
+            run.assert_called_once()
+            self.assertNotIn('--no-build-isolation', run.call_args.args[0])
+
+    def test_source_failure_explains_memory_pressure_without_automatic_retry(self):
+        torch = fake_torch((8, 0))
+        with (patch.object(flash, 'published_fa2_wheel', return_value=None),
+              patch.object(flash, 'source_env', return_value={'MAX_JOBS':'8','NVCC_THREADS':'1'}),
+              patch.object(flash.subprocess, 'run', side_effect=[None, subprocess.CalledProcessError(1, 'build')]) as run):
+            with self.assertRaisesRegex(RuntimeError, 'memory limit hit by itself does not prove an OOM kill') as failure:
+                flash.install_one(2, torch, '2.12.0+cu126', [(8, 0)], ['pip', 'install'],
+                                  wheelhouse=None, check_compiler=lambda _: '12.6')
+            self.assertIn('MAX_JOBS=2 NVCC_THREADS=1', str(failure.exception))
+            self.assertIn('No automatic retry', str(failure.exception))
+            self.assertEqual(run.call_count, 2)
 
     def test_shared_cuda_installer_uses_same_pinned_torch_and_offline_mode(self):
         torch = fake_torch((8, 0))
