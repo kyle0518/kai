@@ -58,205 +58,91 @@ cd kai
 
 #### Common environment selection (A, B and C)
 
-All three routes use the same environment selector, independent of how you obtain the causal-conv1d wheel. Setup detects the active Python, installed PyTorch, NVIDIA driver and actual CUDA toolkit, then selects a matching pinned stack:
-
 | Profile | CPython | PyTorch | Transformers | CUDA wheels |
 | --- | --- | --- | --- | --- |
 | `primary` | 3.11 / 3.12 | 2.12.0 | 5.27.1 | `cu126`, `cu130` |
 | `legacy` | 3.10 | 2.11.0 | 5.20.2 | `cu128` |
 
-Choose the environment policy for any setup command below:
+- **Auto (default):** reuse a compatible `.venv` or preinstalled image; otherwise create an isolated primary Python 3.12 environment.
+- **Strict reuse (`--reuse-image`):** keep the image's PyTorch and native libraries; stop instead of downloading another Torch. Python 3.10 + Torch 2.11.0+cu128 automatically selects `legacy`.
+- **Optional:** `--no-reuse-image` forces isolation; `--profile` and `--cuda-backend` select a compatible stack. An incompatible existing `.venv` is never replaced; see [environment selection and safe migration](docs/guides/environment.md#environment-selection).
 
-- **Auto (default):** preserve a compatible existing `.venv` first. If none exists, reuse a compatible preinstalled image (including PyTorch + JupyterLab); if no compatible image is available, create an isolated primary Python 3.12 environment. An incompatible existing `.venv` is not silently replaced.
-- **Strict image reuse (`--reuse-image`):** require a compatible image-backed `.venv` or create an overlay from a compatible image. KAI preserves the image's PyTorch and native libraries, installing only missing or mismatched training dependencies locally. If reuse is not possible, setup stops instead of downloading a replacement PyTorch. This does not prohibit downloads of other dependencies or source compilation.
-- **Isolated installation (`--no-reuse-image`):** do not use the image's packages. Use `--profile primary` or `--profile legacy` to select an explicit stack. Without an existing environment or an explicit profile/backend, the default is primary.
-- **Optional overrides:** `--profile primary` / `--profile legacy` and `--cuda-backend cu126` / `cu128` / `cu130` work with every route. An explicit backend selects its associated profile and must agree with an explicit profile. A mismatched profile or unsupported driver is rejected. Primary requires driver support for at least CUDA 12.6; legacy requires at least CUDA 12.8.
-
-For an image with Python 3.10 and PyTorch 2.11.0+cu128, strict image reuse automatically selects `legacy` instead of downloading primary Torch. Run from the image's original Python environment; if the shell uses a different interpreter than Jupyter, check `sys.executable` in the notebook and pass its absolute path with `--image-python` when creating the overlay.
-
-**Switching from an old `.venv`:** stop any jobs using that checkout environment and deactivate it if active. Strict reuse rejects an isolated `.venv`, even if its Torch matches; it also rejects an incompatible or broken image-backed environment. Keep the old environment rather than deleting it:
-
-```bash
-mv -T -n -- .venv .venv-old
-```
-
-If `.venv-old` already exists, choose another unused backup name; this command will not overwrite it or move `.venv` inside it. Return to the image's original interpreter and rerun your chosen route with `--reuse-image`. Do not rename the new overlay between C's two setup steps.
-
-See the [environment guide](docs/guides/environment.md) for selection details, including the legacy profile's packed-kernel limitations.
-
-**Choose one install route.** Use A when you have a causal-conv1d wheel, B for direct installation, or C to build your own wheel first.
+Choose one route and one environment mode below. Wheel globs must match exactly one compatible wheel; keep its `.whl.json` alongside it.
 
 #### A. Install with a prebuilt wheel
 
-Auto environment selection:
+Auto:
 
 ```bash
 bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
-Strict image reuse:
+Strict reuse:
 
 ```bash
 bash training/setup-uv.sh --reuse-image --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
-The glob in these examples (and in C) must match exactly one wheel; otherwise specify its exact filename. Choose a wheel for the target platform, Python ABI, PyTorch build, CUDA build and C++ ABI. A primary-profile wheel cannot be reused on the legacy stack merely because both have CUDA. KAI-exported wheels can be renamed and installed from read-only storage: setup checks compatibility inside the archive and uses a temporary filename for the installer. Keep the matching `.whl.json` beside the wheel for checksum and recorded CUDA architecture evidence. Setup verifies a real convolution on every visible target GPU; matching the ABI alone does not guarantee GPU compatibility.
-
 #### B. Install without a prebuilt wheel
 
-Auto environment selection:
+Auto:
 
 ```bash
 bash training/setup-uv.sh
 ```
 
-Strict image reuse:
+Strict reuse:
 
 ```bash
 bash training/setup-uv.sh --reuse-image
 ```
 
-Setup installs the required CUDA packages (including pinned Liger Kernel) and detects compatible optional FlashAttention backends. If no compatible causal-conv1d wheel is available, it compiles from source with local `nvcc`, which can take a while. Strict image reuse does not bypass that compiler requirement; if your image lacks a suitable compiler, use a matching prebuilt wheel (A) instead.
+If no compatible wheel is available, B may compile with local `nvcc`. Strict reuse does not skip compilation.
 
 #### C. Build your own wheel before installing CUDA kernels
 
-First prepare the chosen pinned CUDA environment **without** installing or compiling GPU kernels.
-
-Auto environment selection:
+Prepare the base environment (no GPU kernels). Auto:
 
 ```bash
 bash training/setup-uv.sh --skip-kernels
 ```
 
-Strict image reuse:
+Strict reuse:
 
 ```bash
 bash training/setup-uv.sh --reuse-image --skip-kernels
 ```
 
-A source build needs a real CUDA toolkit with a compatible `nvcc` and C++ compiler. The CUDA version in `nvidia-smi` is driver compatibility, not proof that the local toolkit is installed. Check the actual prepared environment before compiling:
-
-```bash
-nvidia-smi
-command -v nvcc && nvcc --version
-.venv/bin/python -c 'import torch; from torch.utils.cpp_extension import CUDA_HOME; print("PyTorch CUDA:", torch.version.cuda); print("CUDA_HOME:", CUDA_HOME)'
-```
-
-Use a toolkit matching the prepared PyTorch CUDA build (`cu126`: CUDA 12.6, `cu128`: CUDA 12.8, `cu130`: CUDA 13.0; a compatible newer minor version of the same major family may also work). Point `CUDA_HOME` to the actual installed toolkit if necessary. For auto setup, a compatible compiler family can influence wheel selection; to retain a particular compatible image build, specify its matching `--cuda-backend` but ensure an appropriate toolkit is installed before compiling. A runtime-only image may pass the PyTorch checks and still be unable to compile; use a compatible prebuilt wheel instead if you do not have a compiler.
-
-**Missing `nvcc` on Ubuntu 22.04 x86_64?** Install the versioned, Toolkit-only package from NVIDIA, not the distribution's unversioned `nvidia-cuda-toolkit` (which may select a different CUDA version). Configure the NVIDIA repository once (skip the first two lines if it is already configured):
-
-```bash
-wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
-sudo dpkg -i cuda-keyring_1.1-1_all.deb
-sudo apt-get update
-```
-
-Choose **one** of the following blocks according to the prepared environment's `torch.version.cuda`, not the CUDA version reported by the driver. On a managed or preinstalled image, check held packages and simulate the selected installation first (example for CUDA 12.8; use the corresponding package for other versions):
-
-```bash
-apt-mark showhold
-apt-get -s install cuda-toolkit-12-8 build-essential
-```
-
-The full Toolkit installation below is only for environments without package conflicts. A platform may hold runtime libraries such as cuBLAS, cuDNN or NCCL at an older patch version. If the simulated installation reports unsatisfied dependencies or proposes changing protected runtime components, stop; do not remove the holds, force upgrades or downgrade the platform libraries. Ask the administrator for compiler/development packages compatible with that image's installed runtime, or use a matching prebuilt wheel (A).
-
-**CUDA 12.8 (legacy PyTorch 2.11.0+cu128)**
-
-```bash
-sudo apt-get install cuda-toolkit-12-8 build-essential
-export CUDA_HOME=/usr/local/cuda-12.8
-export PATH="$CUDA_HOME/bin:$PATH"
-nvcc -V
-```
-
-**CUDA 12.6 (primary PyTorch 2.12.0+cu126)**
-
-```bash
-sudo apt-get install cuda-toolkit-12-6 build-essential
-export CUDA_HOME=/usr/local/cuda-12.6
-export PATH="$CUDA_HOME/bin:$PATH"
-nvcc -V
-```
-
-**CUDA 13.0 (primary PyTorch 2.12.0+cu130)**
-
-```bash
-sudo apt-get install cuda-toolkit-13-0 build-essential
-export CUDA_HOME=/usr/local/cuda-13.0
-export PATH="$CUDA_HOME/bin:$PATH"
-nvcc -V
-```
-
-These versioned Toolkit packages do not include the NVIDIA driver and do not replace the image's PyTorch. Do not install the driver-inclusive `cuda` package for this purpose. Run the build in the same shell as the exports (separate notebook shell commands do not inherit each other's exports). If you lack admin access, use a compatible prebuilt wheel or ask your administrator to install the Toolkit. For other distributions, see NVIDIA's official installation guides for [CUDA 12.6](https://docs.nvidia.com/cuda/archive/12.6.3/cuda-installation-guide-linux/index.html), [CUDA 12.8](https://docs.nvidia.com/cuda/archive/12.8.2/cuda-installation-guide-linux/index.html), and [CUDA 13.0](https://docs.nvidia.com/cuda/archive/13.0.3/cuda-installation-guide-linux/index.html).
-
-Build with the prepared interpreter, not the system or notebook Python:
+A compatible CUDA Toolkit and C++ compiler are required. If `nvcc` is missing, see [CUDA Toolkit setup (12.6, 12.8, 13.0) and toolchain diagnostics](docs/guides/environment.md#cuda-toolkit). Do not unhold or force-upgrade protected image packages.
 
 ```bash
 .venv/bin/python -m training.build_causal_conv1d_wheel --output wheelhouse
 ```
 
-Finish setup using the exported wheel. Keep the same `.venv` and environment policy you used for the preparation step.
-
-Auto environment selection:
+Finish with the same `.venv`, profile and environment mode. Auto:
 
 ```bash
 bash training/setup-uv.sh --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
-Strict image reuse (after preparing with `--reuse-image --skip-kernels`):
+Strict reuse:
 
 ```bash
 bash training/setup-uv.sh --reuse-image --causal-wheel wheelhouse/causal_conv1d-*.whl
 ```
 
-If you specified a profile or CUDA backend when preparing, use the same overrides when finishing. This reuses the existing pinned PyTorch and installs the remaining CUDA packages without rebuilding causal-conv1d. The wheel build automatically chooses the largest useful compiler pool from available CPU cores and RAM, including container limits; use the builder’s `--jobs N` or `MAX_JOBS=N` to override. See [CPU compilation policy](docs/attention.md#cpu-compilation-and-workers). Save the `.whl` and `.whl.json` on persistent storage and copy both to a target with the same compatible Python/PyTorch/CUDA/C++ ABI and GPU architecture coverage if needed.
+See [wheel compatibility and setup troubleshooting](docs/guides/environment.md#wheel-installation-and-export).
 
-**For all three routes:** if one required CUDA package fails, setup still attempts the independent packages and reports each as READY, FAILED or SKIPPED. A failing causal-conv1d build does not stop FLA or Liger installation. Successful packages remain installed; setup exits nonzero until every required package passes its applicable checks.
-
-#### Activate the environment
-
-In a Bash terminal, activate the prepared environment once per shell. If notebook commands run in separate shells, use `.venv/bin/python` explicitly instead.
+<a id="activate-the-environment"></a>
+<a id="optional-check-the-environment"></a>
+#### Activate and check the environment
 
 ```bash
 source .venv/bin/activate
-```
-
-#### Optional: check the environment
-
-```bash
 ./kai doctor
 ```
 
-In Jupyter/Kaggle, from the KAI checkout, run `%load_ext training.notebook` once per kernel, then use `%kai doctor` or `%kai verify cpt --kai` in a cell. The same CLI arguments apply, with live logs replaced by the final report on success. See the [notebook CLI instructions](docs/reference/cli-reference.md#train).
-
-If you run Doctor, `GPU environment checks passed` confirms the preflight. To require working Gated DeltaNet acceleration:
-
-```bash
-./kai doctor --require-gdn-kernels
-```
-
-For a portable training acceptance check on another GPU machine, run:
-
-```bash
-./kai doctor --gpu-smoke --output gpu-smoke.json
-```
-
-This runs the environment preflight plus a tiny locally constructed Qwen3.5 forward/backward/optimizer update and checkpoint save/load/resume parity on every visible GPU. It does not download model weights, read datasets, use API keys, or access the network. Add `--check-ce` to include CE backend parity, or use `--gpu-smoke tiny` to skip the resume check. The command exits nonzero on failure and atomically writes the JSON report, including failed checks.
-
-Run the isolated hardware regression suite on the target GPU host separately from the smoke check:
-
-```bash
-./kai doctor --gpu-tests --json gpu-tests.json
-```
-
-It uses small local fixtures rather than model-weight downloads or a training dataset. Doctor GPU tests and Verify attempt their compatible default checks without a total time limit. Select only the relevant groups (for example, `--gpu-tests transfer ce parallel`), or set `--budget-seconds N` when you explicitly need a total limit. The independent `--timeout N` watchdog stops workers without new progress (default 900 seconds). A `partial` result means some checks were skipped; it is **not** full GPU validation. Failures, timeouts, or no passed check exit nonzero. For matched loss/gradient, peak VRAM and throughput comparisons of the actual execution options, use `./kai verify cpt --json verify.json` (execution groups by default; `--checks parallel` is opt-in for distributed strategy comparisons). See the [Verify reference](docs/reference/cli-reference.md#verify).
-
-The acceptance tool itself can be self-tested on CPU:
-
-```bash
-./kai doctor --device cpu --gpu-smoke --output cpu-smoke.json
-```
+In Jupyter/Kaggle, run `%load_ext training.notebook` once per kernel, then `%kai doctor`. Use `.venv/bin/python` for shell commands in separate shells. See [environment verification and GPU acceptance checks](docs/guides/environment.md#environment-verification).
 
 #### Optional: backups and metrics
 
